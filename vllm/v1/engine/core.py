@@ -705,7 +705,7 @@ class EngineCore:
         """
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
+        if self.model_executor.is_sleeping or not self.scheduler.has_requests():
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
@@ -785,7 +785,11 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if (
+            self.deferred_step is None
+            and not self.model_executor.is_sleeping
+            and self.scheduler.should_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -1076,15 +1080,19 @@ class EngineCore:
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
-        if clear_cache and not reset_connector:
-            # Pending connector stores still read the KV cache that a sleep
-            # discards. Step until they finish, as EngineCoreProc does before
-            # it completes a pause.
-            while self.scheduler.has_requests() or self.batch_queue:
-                _, model_executed = self.step_fn()
-                self.post_step(model_executed)
-                if not model_executed:
-                    time.sleep(0.001)
+        # Drain in-flight batches before sleeping. Pending connector stores
+        # also read the KV cache that sleep discards when the connector is kept.
+        while not self.model_executor.is_sleeping and (
+            (
+                self.batch_queue is not None
+                and (bool(self.batch_queue) or self.deferred_step is not None)
+            )
+            or (clear_cache and not reset_connector and self.scheduler.has_requests())
+        ):
+            _, model_executed = self.step_fn()
+            self.post_step(model_executed)
+            if not model_executed:
+                time.sleep(0.001)
         self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
 
         return None
@@ -1879,10 +1887,9 @@ class EngineCoreProc(EngineCore):
 
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
-        return (
-            self.engines_running
-            or self.scheduler.has_requests()
-            or bool(self.batch_queue)
+        return self.engines_running or (
+            not self.model_executor.is_sleeping
+            and (self.scheduler.has_requests() or bool(self.batch_queue))
         )
 
     def is_running(self) -> bool:

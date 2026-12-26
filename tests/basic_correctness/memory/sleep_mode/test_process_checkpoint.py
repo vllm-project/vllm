@@ -25,13 +25,13 @@ def _graph_identity(worker):
         replay = torch.cuda.CUDAGraph.replay
         capture = torch.cuda.CUDAGraph.capture_begin
 
-        def counted_replay(graph):
+        def counted_replay(self: torch.cuda.CUDAGraph) -> None:
             worker._checkpoint_test_replays += 1
-            return replay(graph)
+            replay(self)
 
-        def counted_capture(graph, *args, **kwargs):
+        def counted_capture(self: torch.cuda.CUDAGraph, *args, **kwargs) -> None:
             worker._checkpoint_test_captures += 1
-            return capture(graph, *args, **kwargs)
+            capture(self, *args, **kwargs)
 
         torch.cuda.CUDAGraph.replay = counted_replay
         torch.cuda.CUDAGraph.capture_begin = counted_capture
@@ -43,6 +43,28 @@ def _graph_identity(worker):
         "replays": worker._checkpoint_test_replays,
         "captures": worker._checkpoint_test_captures,
     }
+
+
+def _make_checkpoint_llm(tp):
+    return LLM(
+        os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
+        dtype="bfloat16",
+        tensor_parallel_size=tp,
+        distributed_executor_backend=(
+            "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
+        ),
+        disable_custom_all_reduce=tp > 1,
+        enable_nccl_comm_suspend=tp > 1,
+        enable_sleep_mode=True,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=1024**3,
+        max_model_len=256,
+        max_num_seqs=4,
+        compilation_config={
+            "cudagraph_capture_sizes": [1, 2, 4],
+            "pass_config": {"fuse_allreduce_rms": False},
+        },
+    )
 
 
 @pytest.mark.skipif(
@@ -74,25 +96,7 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
     }
     for key, value in config.items():
         monkeypatch.setenv(key, value)
-    llm = LLM(
-        os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
-        dtype="bfloat16",
-        tensor_parallel_size=tp,
-        distributed_executor_backend=(
-            "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
-        ),
-        disable_custom_all_reduce=tp > 1,
-        enable_nccl_comm_suspend=tp > 1,
-        enable_sleep_mode=True,
-        enable_prefix_caching=False,
-        kv_cache_memory_bytes=1024**3,
-        max_model_len=256,
-        max_num_seqs=4,
-        compilation_config={
-            "cudagraph_capture_sizes": [1, 2, 4],
-            "pass_config": {"fuse_allreduce_rms": False},
-        },
-    )
+    llm = _make_checkpoint_llm(tp)
     try:
         params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
 
@@ -127,6 +131,24 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
                 assert current["replays"] > before_generate["replays"]
                 assert current["captures"] == 0
             graphs = after
-        llm.sleep(level=1)
+
+        request_id = llm.enqueue(
+            ["The capital of France is"],
+            SamplingParams(temperature=0, max_tokens=128, ignore_eos=True),
+            use_tqdm=False,
+        )[0]
+        # Schedule the request so its abort requires worker-state cleanup.
+        llm.llm_engine.step()
+        llm.sleep(level=1, mode="keep")
+        llm.llm_engine.abort_request([request_id], internal=True)
+        # Repeated sleep preserves the abort and must not spin on its finished ID.
+        llm.sleep(level=1, mode="abort", reset_connector=False)
+        assert not llm.wake_up(tags=["weights"])
+        # A partial wake still holds scheduling and zero-token execution steps.
+        llm.llm_engine.step()
+        assert llm.wake_up()
+        # The first fully awake step flushes the coalesced request cleanup.
+        llm.llm_engine.step()
+        assert generate() == reference
     finally:
         llm.llm_engine.engine_core.shutdown()

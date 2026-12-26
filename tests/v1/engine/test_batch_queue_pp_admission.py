@@ -22,6 +22,7 @@ from vllm.v1.engine.core import EngineCore
 )
 def test_free_slot_admission(pp_admission, num_tokens, should_schedule, waits):
     core = MagicMock()
+    core.model_executor.is_sleeping = False
     core.batch_queue_size = 5
     core.batch_queue = deque(maxlen=core.batch_queue_size)
     core._pp_admission = pp_admission
