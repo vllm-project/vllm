@@ -1527,7 +1527,7 @@ mod tests {
 
     #[test]
     fn lower_sampling_params_rejects_out_of_vocab_bad_words() {
-        let tokenizer = TestTokenizer::new().with_regular_token("blocked", 2000);
+        let tokenizer = TestTokenizer::new().with_regular_token("blocked", 1000);
         for (sampling_params, expected_param) in [
             (
                 SamplingParams {
@@ -1538,7 +1538,7 @@ mod tests {
             ),
             (
                 SamplingParams {
-                    bad_words_token_ids: Some(vec![vec![1999, 2000]]),
+                    bad_words_token_ids: Some(vec![vec![999, 1000]]),
                     ..Default::default()
                 },
                 "bad_words_token_ids",
@@ -1559,8 +1559,8 @@ mod tests {
                 Error::TokenIds(TokenIdsError::OutOfVocab {
                     parameter,
                     token_ids,
-                    vocab_size: 2000,
-                }) if *parameter == expected_param && token_ids == &[2000]
+                    vocab_size: 1000,
+                }) if *parameter == expected_param && token_ids == &[1000]
             ));
             assert_eq!(
                 error.kind(),
