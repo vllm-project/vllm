@@ -786,6 +786,7 @@ def test_scheduler_accepts_glm5_next_groups_with_mtp():
     assert "layers.6.tail" in groups[2].layer_names
     assert scheduler._attn_group_ids == [1, 2]
     assert scheduler._mamba_group_ids == [0]
+    assert scheduler._attn_read_block_sizes == [1024, None]
     assert scheduler.blocks_per_sw == [0, 0, 0]
     assert scheduler._num_ssm_scratch_blocks == 1
     # 1 recomputed token + 1 padded spec row + 1 drafter lookahead slot.
@@ -793,8 +794,8 @@ def test_scheduler_accepts_glm5_next_groups_with_mtp():
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("external_tokens", [0, 1500])
-def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
+@pytest.mark.parametrize("external_tokens,cached_pages", [(0, 2), (476, 1), (1500, 0)])
+def test_glm5_next_mtp_read_pairs_every_group(external_tokens, cached_pages):
     """P payload -> D alignment -> zeroing filter across all transfer groups."""
     producer = _glm5_next_mtp_scheduler("kv_producer")
     p_request = SimpleNamespace(
@@ -811,7 +812,7 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
     assert p_params["remote_block_ids"] == [[10, 11], [50], [90]]
 
     consumer = _glm5_next_mtp_scheduler()
-    d_request = _make_read_request(p_params["remote_block_ids"])
+    d_request = _make_read_request(p_params["remote_block_ids"], 1501)
     # The decode's MLA group holds one extra local block for the spec tail.
     d_blocks = _FakeBlocks(([200, 201], [100, 101, 102], [300]))
     consumer.update_state_after_alloc(
@@ -820,9 +821,10 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
 
     local = consumer._reqs_need_recv["req"][1]
     if external_tokens:
-        assert local == [[100, 101], [300], [200]]
+        # Locally cached MLA pages are skipped; the tail ring is always read.
+        assert local == [[100, 101][cached_pages:], [300], [200]]
         assert consumer._req_kv_params["req"]["remote_block_ids"] == [
-            [10, 11],
+            [10, 11][cached_pages:],
             [50],
             [90],
         ]
@@ -832,7 +834,9 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
     output = SchedulerOutput.make_empty()
     output.new_block_ids_to_zero = [100, 101, 102, 300]
     consumer.build_connector_meta(output)
-    expected_zero = [102] if external_tokens else [100, 101, 102, 300]
+    expected_zero = (
+        [100, 101][:cached_pages] + [102] if external_tokens else [100, 101, 102, 300]
+    )
     assert output.new_block_ids_to_zero == expected_zero
 
 
@@ -1037,6 +1041,11 @@ def test_scheduler_accepts_dspark_with_multi_layer_full_attention(
         dcp_world_size=dcp_size,
     )
     imported_tokens = manager.block_size
+    assert scheduler._attn_read_block_sizes == [manager.block_size]
+    request = _make_read_request([[10, 11], [90]], 2 * manager.block_size + 1)
+    assert scheduler._select_read_attention(
+        request, manager.block_size, [100, 101, 102], [10, 11], manager.block_size
+    ) == ([101], [11])
     target_tokens = 1 + vllm_config.num_speculative_tokens
     manager.allocate_new_blocks(
         "decode",
@@ -1052,6 +1061,30 @@ def test_scheduler_accepts_dspark_with_multi_layer_full_attention(
         scheduler._align_read_blocks(
             local + [99], remote, scheduler._max_decode_tail_blocks
         )
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("draft_block_size,expected", [(4, [4, 4]), (8, [None, None])])
+def test_read_selects_pages_only_with_one_attention_lookup(draft_block_size, expected):
+    # A drafter group looked up separately (e.g. EAGLE) can hit a page shorter.
+    def full(name, block_size):
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+        return _attn_group(specs={name: spec})
+
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            _mamba_group(),
+            full("target", 4),
+            full("draft", draft_block_size),
+        ]
+    )
+    config.transfer_groups = tuple(config.kv_cache_groups)
+    scheduler = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(block_size=4), "engine", config
+    )
+    assert scheduler._attn_read_block_sizes == expected
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -1516,13 +1549,18 @@ def _make_read_scheduler():
         _req_kv_params={},
         _write_recvs_in_flight={},
         _max_decode_tail_blocks=1,
+        _attn_read_block_sizes=[128],
     )
 
 
-def _make_read_request(remote_block_ids, num_prompt_tokens=2):
+def _make_read_request(remote_block_ids, num_prompt_tokens=None):
     return SimpleNamespace(
         request_id="req",
-        num_prompt_tokens=num_prompt_tokens,
+        num_prompt_tokens=(
+            len(remote_block_ids[0]) * 128 + 1
+            if num_prompt_tokens is None
+            else num_prompt_tokens
+        ),
         kv_transfer_params={
             "do_remote_prefill": True,
             "transfer_id": "tx",
@@ -1668,7 +1706,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
 ):
     assert _mamba_spec().block_size == 16
     scheduler = _glm5_next_mtp_scheduler(enable_prefix_caching=prefix_caching)
-    request = _make_read_request([[10, 11], [50], [90]])
+    request = _make_read_request([[10, 11], [50], [90]], num_computed_tokens + 1)
     request.num_computed_tokens = num_computed_tokens
     scheduler.update_state_after_alloc(
         request,
@@ -1758,17 +1796,51 @@ def test_failed_read_destination_reused_by_a_read_is_not_zeroed():
     assert next_meta.unzeroed_read_block_ids == {100, 300}
 
 
-def test_update_state_pairs_shorter_local_blocks_with_remote_suffix():
+@pytest.mark.parametrize("local,remote", [([100], [10, 11]), ([100, 101], [10])])
+def test_update_state_rejects_incomplete_attention_tables(local, remote):
+    # Admission supplies complete tables, not an unhashed receive suffix.
     sched = _make_read_scheduler()
-    request = _make_read_request([[10, 11, 12], [92]])
-    blocks = _FakeBlocks(
-        all_groups=([102], [202]),
+    request = _make_read_request([remote, [92]], num_prompt_tokens=257)
+    with pytest.raises(moriio_common.MoRIIOError, match="do not cover"):
+        sched.update_state_after_alloc(
+            request, _FakeBlocks((local, [202])), num_external_tokens=128
+        )
+
+
+@pytest.mark.parametrize("local_tokens", [0, 64, 128, 192, 256])
+def test_update_state_selects_missing_attention_pages(local_tokens):
+    sched = _make_read_scheduler()
+    request = _make_read_request([[10, 11], [90]], num_prompt_tokens=257)
+    blocks = _FakeBlocks(([100, 101, 102], [200]))
+    external, asynchronous = sched.get_num_new_matched_tokens(request, local_tokens)
+    assert (external, asynchronous) == (256 - local_tokens, False)
+    sched.update_state_after_alloc(request, blocks, external)
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [100, 101, 102, 999]
+    meta = sched.build_connector_meta(output).reqs_to_recv["req"]
+    expected = [100, 101][local_tokens // 128 :]
+    if external:
+        assert meta.local_block_ids == [expected, [200]]
+        assert meta.remote_block_ids == [[10, 11][local_tokens // 128 :], [90]]
+    else:
+        # A full local hit reads nothing; the empty lists only release P.
+        assert meta.local_block_ids == [[], []]
+    assert output.new_block_ids_to_zero == [
+        block for block in [100, 101, 102, 999] if block not in expected
+    ]
+
+
+@pytest.mark.parametrize("external", [128, 256])
+def test_update_state_uses_final_external_token_count(external):
+    sched = _make_read_scheduler()
+    request = _make_read_request([[10, 11], [90]], num_prompt_tokens=257)
+    assert sched.get_num_new_matched_tokens(request, 128) == (128, False)
+    sched.update_state_after_alloc(
+        request, _FakeBlocks(([100, 101, 102], [200])), external
     )
-
-    sched.update_state_after_alloc(request, blocks, num_external_tokens=64)
-
-    assert sched._reqs_need_recv["req"][1] == [[102], [202]]
-    assert sched._req_kv_params["req"]["remote_block_ids"] == [[12], [92]]
+    assert sched._reqs_need_recv["req"][1][0] == (
+        [101] if external == 128 else [100, 101]
+    )
 
 
 def test_update_state_pairs_trimmed_mamba_state_with_remote_state():
@@ -2341,11 +2413,10 @@ def test_read_rematch_after_alloc_keeps_queued_transfer():
     """Clearing the flag blocks another external hit, not the queued READ."""
     sched = _make_read_scheduler()
     request = _make_read_request([[10, 11], [91]])
-    request.num_prompt_tokens = 32
-    assert sched.get_num_new_matched_tokens(request, 0) == (31, False)
+    assert sched.get_num_new_matched_tokens(request, 0) == (256, False)
 
     sched.update_state_after_alloc(
-        request, _FakeBlocks(all_groups=([100, 101], [200])), num_external_tokens=31
+        request, _FakeBlocks(all_groups=([100, 101], [200])), num_external_tokens=256
     )
 
     assert sched._reqs_need_recv["req"][1] == [[100, 101], [200]]
