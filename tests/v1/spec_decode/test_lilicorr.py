@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers.models.gemma4.modeling_gemma4 import Gemma4TextScaledWordEmbedding
 
 from vllm.config import (
     CompilationConfig,
@@ -816,9 +817,7 @@ def test_owned_nvfp4_lm_head_loads_required_checkpoint_tensors(owned_head_model)
 def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
     monkeypatch, owned_head_model, owned
 ):
-    from vllm.model_executor.layers.vocab_parallel_embedding import (
-        VocabParallelEmbedding,
-    )
+    from vllm.model_executor.models.transformers.utils import replace_embedding_class
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
 
     model, config = owned_head_model(owned)
@@ -831,7 +830,11 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
         if owned:
             own_head.weight_scale_2.fill_(1)
             target_head.weight_scale_2.fill_(2)
-    embedding = VocabParallelEmbedding(64, 16)
+    # A target on the Transformers backend scales inside its embedding
+    embedding = replace_embedding_class(
+        Gemma4TextScaledWordEmbedding(64, 16, padding_idx=0, embed_scale=4.0)
+    )
+    embedding.weight.data.fill_(1)
     target = SimpleNamespace(
         model=SimpleNamespace(embed_tokens=embedding), lm_head=target_head
     )
@@ -849,7 +852,8 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
     spec.vllm_config = config
     assert spec.load_draft_model(target, set()) is model
     assert model.lm_head is (own_head if owned else target_head)
-    assert spec.target_embeddings is embedding
+    ids = torch.arange(64)
+    torch.testing.assert_close(spec.target_embeddings(ids), embedding.weight[ids])
     if owned:
         target.lm_head = None
         assert spec.load_draft_model(target, set()).lm_head is own_head

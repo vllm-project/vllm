@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
+
 import torch
 import torch.nn as nn
 
@@ -10,6 +12,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer, resolve_lm_head
@@ -89,6 +92,28 @@ def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module
     return resolve_lm_head(target_model, target_language_model)
 
 
+def _is_rebased(embed: nn.Module | None) -> bool:
+    """Whether this is a Transformers embedding rebased on `VocabParallelEmbedding`."""
+    return isinstance(embed, VocabParallelEmbedding) and isinstance(embed, nn.Embedding)
+
+
+def share_embedding_table(
+    target_embed: nn.Module, draft_embed: nn.Module | None = None
+) -> nn.Module:
+    """The embedding to share with a drafter.
+
+    A rebased one may scale or normalize its rows. A drafter on the Transformers backend
+    needs that, a native one gets the raw rows, as from a native target."""
+    if not _is_rebased(target_embed) or _is_rebased(draft_embed):
+        return target_embed
+
+    shared = copy.copy(target_embed)
+    shared.__class__ = VocabParallelEmbedding
+    # Both share one parameter dict, which a layerwise reload of the drafter would empty
+    shared._skip_layerwise_reload = True
+    return shared
+
+
 def maybe_share_target_embed(
     draft_model: nn.Module, draft_inner: nn.Module, target_inner: nn.Module
 ) -> None:
@@ -116,7 +141,7 @@ def maybe_share_target_embed(
     if _should_share(draft_model, "has_own_embed_tokens", draft_embed, target_embed):
         if draft_embed is not None:
             del draft_inner.embed_tokens
-        draft_inner.embed_tokens = target_embed
+        draft_inner.embed_tokens = share_embedding_table(target_embed, draft_embed)
 
 
 def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:

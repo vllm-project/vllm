@@ -26,6 +26,9 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.models.muse_glimmer.modeling_muse_glimmer import (
+    MuseGlimmerTextNormedEmbedding,
+)
 from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.config import (
@@ -720,6 +723,41 @@ def test_replace_is_idempotent(tp_init):
 
     assert again is new_embedding
     assert type(again) is type(new_embedding)
+
+
+@pytest.mark.parametrize(
+    "embed_cls, kwargs",
+    [
+        (ScaledWordEmbedding, {"embed_scale": EMBED_SCALE}),
+        (MuseGlimmerTextNormedEmbedding, {}),
+    ],
+)
+def test_native_draft_shares_only_the_embedding_table(tp_init, embed_cls, kwargs):
+    """A native draft shares the target's table, but not its scale or norm."""
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
+
+    target, draft = nn.Module(), nn.Module()
+    target.embed_tokens = replace(
+        embed_cls(VOCAB_SIZE, HIDDEN_SIZE, padding_idx=0, **kwargs)
+    )
+    maybe_share_target_embed(draft, draft, target)
+
+    weight = target.embed_tokens.weight
+    assert draft.embed_tokens.weight is weight
+    input_ids = torch.arange(VOCAB_SIZE)
+    torch.testing.assert_close(draft.embed_tokens(input_ids), weight[input_ids])
+
+    # A drafter which ships its own copy updates the shared table
+    start_reload(draft)
+    draft_weight = draft.embed_tokens.weight
+    draft_weight.weight_loader(draft_weight, torch.ones(VOCAB_SIZE, HIDDEN_SIZE))
+    finish_reload(draft, None, weight.device)
+    assert target.embed_tokens.weight is weight
+    assert (weight == 1).all()
+
+    draft.embed_tokens = replace(embed_cls(VOCAB_SIZE, HIDDEN_SIZE, padding_idx=0))
+    maybe_share_target_embed(draft, draft, target)
+    assert draft.embed_tokens is target.embed_tokens
 
 
 class FakeVocabModel(nn.Module):
