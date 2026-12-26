@@ -84,10 +84,7 @@ def unsupported_reason(moe: torch.nn.Module, config) -> str | None:
 
 
 def build_weights(moe: torch.nn.Module):
-    """The package's `MoeWeights`; releases checkpoint-layout parameters unless
-    direct weight reload is enabled."""
-    from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
-
+    """The package's `MoeWeights`; the checkpoint-layout parameters are released."""
     P = _pkg(moe)
     # Inside DBO microbatches the shared expert stays on the caller's stream.
     from vllm.v1.worker.ubatching import dbo_enabled
@@ -114,18 +111,17 @@ def build_weights(moe: torch.nn.Module):
         shared=shared,
         routed_scaling_factor=moe.routed_scaling_factor,
     )
-    if not direct_reload_enabled():
-        for layer, names in (
-            (rx, ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")),
-            (se.gate_up_proj, ("weight", "weight_scale")),
-            (se.down_proj, ("weight", "weight_scale")),
-        ):
-            for n in names:
-                p = getattr(layer, n)
-                p.data = torch.empty(0, dtype=p.dtype, device=p.device)
-        if getattr(moe.gate, "_bf16x3_weight", None) is not None:
-            moe.gate._bf16x3_weight = None  # GateLinear's own router split, unused
-        torch.accelerator.empty_cache()
+    for layer, names in (
+        (rx, ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")),
+        (se.gate_up_proj, ("weight", "weight_scale")),
+        (se.down_proj, ("weight", "weight_scale")),
+    ):
+        for n in names:
+            p = getattr(layer, n)
+            p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+    if getattr(moe.gate, "_bf16x3_weight", None) is not None:
+        moe.gate._bf16x3_weight = None  # GateLinear's own router split, unused
+    torch.accelerator.empty_cache()
     P.warm_up_mxfp4_moe(w)
     return w
 
