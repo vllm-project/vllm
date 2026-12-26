@@ -461,7 +461,12 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
     double scale, double norm_eps, const std::string& output_gate_activation,
-    bool enable_pdl);
+    bool enable_pdl, std::optional<torch::stable::Tensor> delta_rows,
+    int64_t block_size);
+
+void commit_gdn_delta(torch::stable::Tensor& state,
+                      const torch::stable::Tensor& rows,
+                      const torch::stable::Tensor& lengths);
 
 #endif
 
