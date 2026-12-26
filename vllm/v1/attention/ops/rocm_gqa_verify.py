@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Decode and speculative-decode verify attention for `ROCM_AITER_FA` (gfx950) on
-GQA 8, head size 64 layers with an FP8 KV cache.
+GQA 8, head size 64 or 128 layers with an FP8 KV cache.
+
+Head size 128 (full attention only) runs `flydsl_kernels.gqa_verify_hd128` for
+speculative-decode verify: 2 to 9 query tokens per request (up to 8 draft tokens),
+ragged query lengths, pages of 16 to 128 tokens, on the same length-balanced grid.
+Like head size 64 it has no switch: it runs whenever the layer qualifies. The rest of
+this docstring describes head size 64.
 
 With an FP8 e4m3 KV cache, 16- or 32-token pages and every decode request having the
 same number of query tokens, 1 to 8 (plain decode, or 1 to 7 draft tokens; head size
@@ -43,6 +49,11 @@ HEAD_SIZE = 64
 BLOCK_SIZES = (16, 32)
 # KV heads per rank: one 64-lane wave each in a workgroup of at most 1024 threads.
 MAX_KV_HEADS = 16
+HEAD_SIZE_128 = 128
+QUERY_LEN_128 = 9  # longest verify: 8 draft tokens + 1
+# Plain decode (1 token) stays on the backend's paged kernels: there the head-128
+# kernel is slower than AITER on uniform contexts.
+MIN_QUERY_LEN_128 = 2
 
 
 def supports_layer(
@@ -52,6 +63,7 @@ def supports_layer(
     alibi_slopes: torch.Tensor | None,
     sinks: torch.Tensor | None,
     logits_soft_cap: float,
+    windowed: bool = False,
 ) -> bool:
     """Whether an attention layer has the shape and features the kernels handle.
 
@@ -59,13 +71,15 @@ def supports_layer(
     imported.
     """
     if not (
-        head_size == HEAD_SIZE
+        head_size in (HEAD_SIZE, HEAD_SIZE_128)
         and num_heads == GQA * num_kv_heads
         and num_kv_heads <= MAX_KV_HEADS
         and alibi_slopes is None
         and sinks is None
         and not logits_soft_cap
     ):
+        return False
+    if head_size == HEAD_SIZE_128 and windowed:
         return False
     try:
         _fly()
@@ -88,6 +102,16 @@ def uniform_query_len(
         MIN_QUERY_LEN <= decode_max_query_len <= QUERY_LEN
         and num_decode_tokens == decode_max_query_len * num_decodes
     )
+
+
+def decode_supported(
+    head_size: int, num_decodes: int, num_decode_tokens: int, decode_max_query_len: int
+) -> bool:
+    """Whether the decode requests of a step fit the kernels: head size 64 needs one
+    query length for all of them, head size 128 takes ragged lengths."""
+    if head_size == HEAD_SIZE_128:
+        return MIN_QUERY_LEN_128 <= decode_max_query_len <= QUERY_LEN_128
+    return uniform_query_len(num_decodes, num_decode_tokens, decode_max_query_len)
 
 
 def layout_supported(
@@ -153,10 +177,11 @@ def _balanced_grid(
 
 
 def map_buffers(
-    max_requests: int, device: torch.device
+    max_requests: int, device: torch.device, head_size: int = HEAD_SIZE
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Persistent storage for `verify_map` (full CUDA graphs keep reading it)."""
-    groups = 2 * num_compute_units(device.index)
+    wg_per_cu = 4 if head_size == HEAD_SIZE_128 else 2
+    groups = wg_per_cu * num_compute_units(device.index)
     return (
         torch.empty((groups, 4), dtype=torch.int32, device=device),
         torch.empty(max_requests + 1, dtype=torch.int32, device=device),
@@ -167,10 +192,19 @@ def verify_map(
     seq_lens: torch.Tensor,
     kv_heads: int,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+    head_size: int = HEAD_SIZE,
+    cu_seqlens_q: torch.Tensor | None = None,
+) -> tuple | None:
     """The full-attention layers' work map for a step's decode `seq_lens`, shared by
-    every layer with `kv_heads` KV heads per rank; None if the batch is too large
-    for the balanced grid. `out` takes buffers from `map_buffers`."""
+    every layer with `kv_heads` KV heads per rank; None if the batch does not fit
+    the balanced grid. `out` takes buffers from `map_buffers`; `cu_seqlens_q` (the
+    decodes' query start locations) is read by head size 128 only."""
+    if head_size == HEAD_SIZE_128:
+        from vllm.v1.attention.ops.flydsl_kernels import gqa_verify_hd128
+
+        return gqa_verify_hd128.compute_balance_map(
+            seq_lens, kv_heads, cu_seqlens_q=cu_seqlens_q, out=out
+        )
     grid = _balanced_grid(seq_lens.numel(), kv_heads, seq_lens.device)
     if grid is None:
         return None
@@ -189,7 +223,7 @@ def fast_verify(
     softmax_scale: float,
     sliding_window: int,
     layer: torch.nn.Module,
-    maps: tuple[torch.Tensor, torch.Tensor] | None = None,
+    maps: tuple | None = None,
 ) -> bool:
     """Attention for the decode requests of a step, if the batch fits.
 
@@ -216,6 +250,21 @@ def fast_verify(
 
     """
     query_len = decode_max_query_len
+    if query.shape[2] == HEAD_SIZE_128:
+        return _fast_verify_128(
+            query,
+            key_cache,
+            value_cache,
+            output,
+            attn_metadata,
+            num_decodes,
+            num_decode_tokens,
+            query_len,
+            softmax_scale,
+            sliding_window,
+            layer,
+            maps,
+        )
     if not uniform_query_len(num_decodes, num_decode_tokens, query_len):
         return False
     grid = None
@@ -260,4 +309,42 @@ def fast_verify(
         "GQA verify attention kernels active for %s layers.",
         "full-attention" if grid else "sliding-window",
     )
+    return True
+
+
+def _fast_verify_128(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    output: torch.Tensor,
+    attn_metadata: "AiterFlashAttentionMetadata",
+    num_decodes: int,
+    num_decode_tokens: int,
+    query_len: int,
+    softmax_scale: float,
+    sliding_window: int,
+    layer: torch.nn.Module,
+    maps: tuple | None,
+) -> bool:
+    if sliding_window > 0 or not MIN_QUERY_LEN_128 <= query_len <= QUERY_LEN_128:
+        return False
+    from vllm.v1.attention.ops.flydsl_kernels import gqa_verify_hd128
+
+    ran = gqa_verify_hd128.fast_verify_hd128(
+        q=query[:num_decode_tokens],
+        k=key_cache,
+        v=value_cache,
+        out=output[:num_decode_tokens],
+        seq_lens=attn_metadata.seq_lens[:num_decodes],
+        block_table=attn_metadata.block_table[:num_decodes],
+        scale=softmax_scale,
+        k_scale=layer._k_scale,
+        v_scale=layer._v_scale,
+        query_len=query_len,
+        cached_map=maps,
+        cu_seqlens_q=attn_metadata.query_start_loc[: num_decodes + 1],
+    )
+    if ran is None:
+        return False
+    logger.info_once("GQA verify attention kernels active for head size 128.")
     return True
