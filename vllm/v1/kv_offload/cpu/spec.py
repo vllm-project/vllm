@@ -78,6 +78,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         "default_retention_ttl_s",
         "eviction_policy",
         "max_tracker_size",
+        "retain_prompt_ends_only",
         "store_threshold",
     }
 
@@ -229,6 +230,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 f"default_retention_ttl_s must be in (0, {MAX_RETENTION_TTL_S:g}], "
                 f"got {self.default_retention_ttl_s}"
             )
+
+        self.retain_prompt_ends_only = get_bool_option(
+            self.extra_config, "retain_prompt_ends_only", False
+        )
 
         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
         if cpu_bytes_to_use < 0:

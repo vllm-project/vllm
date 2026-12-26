@@ -1568,6 +1568,7 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         blocks_per_chunk=2,
         canonical_layout=False,
         offload_prompt_only=False,
+        retain_prompt_ends_only=True,
         self_describing_kv_events=True,
         store_trigger="on_compute",
         sync_load_budget_bytes=1024,
@@ -1575,6 +1576,7 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
     assert spec.blocks_per_chunk == 2
     assert spec.access_mode.can_read and not spec.access_mode.can_write
     assert not spec.offload_prompt_only
+    assert spec.retain_prompt_ends_only
     assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)
 
 

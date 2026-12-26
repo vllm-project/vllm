@@ -150,6 +150,8 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
+    # Demote the window chunks that only an older end of a conversation needs.
+    retain_prompt_ends_only: bool = False
 
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
@@ -318,6 +320,7 @@ class SchedulerOffloadConfig(NamedTuple):
             blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
             offload_prompt_only=spec.offload_prompt_only,
+            retain_prompt_ends_only=spec.retain_prompt_ends_only,
             supports_partial_tail=supports_partial_tail,
             alignment_tokens=alignment_tokens,
             retention_interval=retention_interval,
@@ -543,6 +546,10 @@ class RequestOffloadState:
     num_reported_hashes: int = 0
     last_reported_hash: BlockHash | None = None
     num_reported_boundary_keys: int = 0
+    # Tokens the first admission found cached; None until then.
+    resumed_at: int | None = None
+    # The stored window chunks with their positions, filled by PromptEnds.
+    window_chunks: dict[OffloadKey, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes

@@ -4800,6 +4800,37 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     assert detector._completions == 2
 
 
+def test_tiering_demotes_in_the_primary_tier(manager_lock):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=_mock_mmap_region(2)
+    )
+    secondary = ExampleSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="example",
+    )
+    manager = TieringOffloadingManager(
+        lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    old, superseded, new = to_keys([1, 2, 3])
+    for key in (old, superseded):
+        ctx = ReqContext(req_id=f"store-{key!r}")
+        manager.on_new_request(ctx)
+        assert manager.prepare_store([key], [16], ctx, trigger=trigger) is not None
+        manager.complete_store([key], [16], ctx, trigger=trigger)
+        secondary.drain_jobs()
+        manager.on_request_finished(ctx)
+
+    manager.demote([superseded])
+
+    ctx = ReqContext(req_id="new")
+    manager.on_new_request(ctx)
+    output = manager.prepare_store([new], [16], ctx, trigger=trigger)
+    assert output is not None
+    assert output.evicted_keys == [superseded]
+
+
 def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager_lock):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module

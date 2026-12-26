@@ -68,6 +68,13 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
+A sliding-window or Mamba layer needs only the state at the position where a
+request resumes, and the next turn of a conversation resumes where the last one
+ended. So the states of older turns take up room in the CPU tier, and no request
+reads them. With `"retain_prompt_ends_only": true` they are evicted before
+everything else. The last two turns of a conversation keep their states, for the
+next turn and for a retry. So does a prefix that several requests continued.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash
@@ -192,6 +199,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `default_retention_ttl_s` | no | `300` | both | Lease TTL in seconds of a `cpu.retain` hint without `ttl_s`. Must be > 0 and at most `3600`. See [CPU hint retention](#cpu-hint-retention). |
+| `retain_prompt_ends_only` | no | `false` | both | Evict the sliding-window and Mamba states first that only older turns of a conversation needed. See [Hybrid attention and recurrent models](#hybrid-attention-and-recurrent-models). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
 | `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |

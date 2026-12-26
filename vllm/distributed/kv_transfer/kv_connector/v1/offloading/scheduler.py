@@ -36,6 +36,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prompt_ends import (
+    PromptEnds,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     CommittedLoadPlan,
     GroupOffloadConfig,
@@ -249,14 +252,19 @@ class _StoreJobSink:
     ) -> PrepareStoreOutput | None:
         scheduler = self._scheduler
         manager = scheduler.manager
-        scheduler._report_request_keys(scheduler._req_status[req_context.req_id])
+        req_status = scheduler._req_status[req_context.req_id]
+        scheduler._report_request_keys(req_status)
         if drain:
-            return manager.prepare_store(
+            output = manager.prepare_store(
                 keys, positions, req_context, trigger=self._trigger, drain=True
             )
-        return manager.prepare_store(
-            keys, positions, req_context, trigger=self._trigger
-        )
+        else:
+            output = manager.prepare_store(
+                keys, positions, req_context, trigger=self._trigger
+            )
+        if output is not None and scheduler._prompt_ends is not None:
+            scheduler._prompt_ends.on_chunks_offered(req_status, keys, positions)
+        return output
 
     @property
     def transfers_completed(self) -> bool:
@@ -380,6 +388,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
+        )
+        self._prompt_ends = (
+            PromptEnds(self.config)
+            if self.config.retain_prompt_ends_only and self._sliding_window_groups
+            else None
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
@@ -2082,6 +2095,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ):
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
+        if req_status.resumed_at is None:
+            req_status.resumed_at = num_locally_computed_tokens + num_external_tokens
         if num_external_tokens == 0:
             # Includes sibling-managed loads, whose destinations are unknown here.
             for group_idx, group_blocks in enumerate(blocks.blocks):
@@ -2584,6 +2599,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.finished_signaled = True
                 self._report_request_keys(req_status)
                 self.manager.on_request_finished(req_status.make_req_context())
+                if self._prompt_ends is not None:
+                    superseded = self._prompt_ends.on_request_finished(req_status)
+                    if superseded:
+                        self.manager.demote(superseded)
                 if not req_status.transfer_jobs:
                     self._remove_request(req_id)
         self._current_batch_load_jobs = {}

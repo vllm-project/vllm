@@ -600,6 +600,20 @@ class OffloadingManager(ABC):
         """
         return
 
+    def demote(self, keys: Sequence[OffloadKey]) -> None:
+        """Evict these chunks before others that could go instead.
+
+        The caller expects no request to read them again. This changes only the
+        order of eviction: the chunks stay readable until their room is needed,
+        and a new access ranks them like any other chunk again. Keys that are
+        not cached are ignored. A manager that evicts nothing ignores the call.
+
+        Args:
+            keys: The keys of the chunks.
+
+        """
+        return
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
 
@@ -989,6 +1003,9 @@ class OffloadingSpec(ABC):
         self.config = config
         self.extra_config = config.extra_config
         self.replicated_layout: bool = False
+        # When True, the connector demotes the sliding-window and Mamba chunks
+        # that only an earlier turn of a conversation needed.
+        self.retain_prompt_ends_only: bool = False
         # When True, the worker finishes its setup in the background and the
         # engine serves without offloading until every worker is ready.
         self.async_init: bool = False

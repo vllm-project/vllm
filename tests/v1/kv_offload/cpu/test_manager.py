@@ -1388,6 +1388,102 @@ def test_retention_preserves_tail_first_order_within_class(retention_policy):
     assert [key for key, _ in evicted] == [middle, tail, head]
 
 
+def evicted_by_storing(
+    manager: CPUOffloadingManager, keys: list[OffloadKey]
+) -> list[OffloadKey]:
+    """Store `keys` in one finished request and return what made room for them."""
+    ctx = make_req_context(f"store-{keys!r}")
+    positions, trigger = positions_for(keys), StoreTrigger.ON_COMPUTE
+    output = manager.prepare_store(keys, positions, ctx, trigger=trigger)
+    assert output is not None and output.keys_to_store == keys
+    manager.complete_store(keys, positions, ctx, trigger=trigger)
+    manager.on_request_finished(ctx)
+    return output.evicted_keys
+
+
+def test_demoted_chunks_are_evicted_first(retention_policy_name):
+    """They go before older chunks, but not if a later read ranks them again. A
+    chunk with a lease keeps its place, and a lease outlasts a demotion."""
+    manager = make_cpu_manager(num_chunks=6, cache_policy=retention_policy_name)
+    policy = manager._policy
+    old, used, once, leased, read_again, leased_later, missing = to_keys(range(1, 8))
+    store_independent_keys(manager, [old, used, once, leased, read_again, leased_later])
+    reuse_keys(manager, [used])
+    set_lease_count(policy, leased, 1)
+
+    manager.demote([used, once, leased, read_again, leased_later, missing])
+    reuse_keys(manager, [read_again])
+    set_lease_count(policy, leased, 0)
+    set_lease_count(policy, leased_later, 1)
+
+    evicted = evicted_by_storing(manager, to_keys(range(10, 16)))
+    assert evicted == [used, once, old, leased, read_again, leased_later]
+
+
+def test_demoted_chunk_stays_while_a_load_reads_it(retention_policy_name):
+    manager = make_cpu_manager(num_chunks=3, cache_policy=retention_policy_name)
+    old, loading, other = to_keys([1, 2, 3])
+    store_independent_keys(manager, [old, loading, other])
+    ctx = make_req_context("loading")
+    manager.prepare_load([loading], [16], ctx)
+
+    manager.demote([loading])
+
+    assert evicted_by_storing(manager, to_keys([4])) == [old]
+    manager.complete_load([loading], ctx)
+    assert evicted_by_storing(manager, to_keys([5])) == [loading]
+
+
+def test_store_keeps_a_demoted_chunk_that_it_offers(retention_policy_name):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=retention_policy_name)
+    resident, other, new = to_keys([1, 2, 3])
+    store_independent_keys(manager, [resident, other])
+    ctx = make_req_context("running")
+    manager.prepare_load([resident], [16], ctx)
+    manager.complete_load([resident], ctx)
+
+    manager.demote([resident])
+
+    output = manager.prepare_store(
+        [resident, new], [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert output.evicted_keys == [other]
+
+
+def test_demotion_ends_with_the_chunk(retention_policy_name):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=retention_policy_name)
+    old, superseded, new = to_keys([1, 2, 3])
+    store_independent_keys(manager, [old, superseded])
+    manager.demote([superseded])
+    assert evicted_by_storing(manager, [new]) == [superseded]
+    assert not manager._demoted
+
+    assert evicted_by_storing(manager, [superseded]) == [old]
+    assert evicted_by_storing(manager, to_keys([4])) == [new]
+
+    manager.demote([superseded])
+    manager.reset_cache()
+    assert not manager._demoted
+
+
+def test_arc_does_not_adapt_to_demoted_chunks():
+    """T1 gives up a demoted chunk even while ARC takes from T2, and the chunk
+    leaves no ghost entry."""
+    manager = make_cpu_manager(num_chunks=2, cache_policy="arc")
+    policy = manager._policy
+    assert isinstance(policy, ARCCachePolicy)
+    superseded, frequent = to_keys([1, 2])
+    store_independent_keys(manager, [superseded, frequent])
+    reuse_keys(manager, [frequent])
+    policy.target_t1_size = 2
+
+    manager.demote([superseded])
+
+    assert evicted_by_storing(manager, to_keys([3])) == [superseded]
+    assert not policy.b1 and not policy.b2
+
+
 def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
     manager = make_cpu_manager(num_chunks=2, cache_policy=retention_policy_name)
     old_keys = to_keys([1, 2])
