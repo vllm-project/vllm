@@ -70,7 +70,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheMemory,
     KVCacheTensor,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -79,6 +81,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import allocate_kv_cache
 
 from .utils import (
+    allocate_kv_caches,
     as_pipeline_stage,
     as_single_stage,
     create_model_runner_output,
@@ -100,6 +103,7 @@ class _RecordingNixl:
 
     def __init__(self, *args, **kwargs):
         self.dlists: dict[int, np.ndarray] = {}
+        self.mem_types = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
         self._next_handle = 1
@@ -122,6 +126,7 @@ class _RecordingNixl:
     def prep_xfer_dlist(self, agent, descs, mem_type=None):
         handle = self._next_handle
         self._next_handle += 1
+        self.mem_types[handle] = mem_type
         # Store per-block (addr, len, dev) rows so desc ids index directly.
         self.dlists[handle] = expand_strided_descs(np.asarray(descs, dtype=np.uint64))
         return handle
@@ -2648,7 +2653,14 @@ def _blocks_per_request(group):
     return 1 if issubclass(group.manager_cls, MambaManager) else 2
 
 
-def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
+def _real_model_worker(
+    engine_id,
+    vllm_config,
+    kv_cache_config,
+    caches,
+    tp_rank=0,
+    nixl_wrapper=_RecordingNixl,
+):
     from vllm.config import set_current_vllm_config
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
@@ -2666,9 +2678,13 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
     fake_platform.device_type = "cuda"
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
     with (
-        patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "NixlWrapper", nixl_wrapper),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(
+            bw,
+            "get_tensor_model_parallel_world_size",
+            return_value=vllm_config.parallel_config.tensor_parallel_size,
+        ),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
         patch.object(bw, "select_common_block_size", lambda size, *_: size),
         patch.object(bw, "current_platform", fake_platform),
@@ -2682,6 +2698,135 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
         worker.use_mla = use_mla
         worker.register_kv_caches(caches)
     return worker
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "tp,rank,remote_tp,shared,host,device",
+    [
+        (4, 3, 4, False, 3, 3),
+        (2, 1, 2, True, 0, 1),
+        (4, 3, 4, True, 2, 3),
+        (8, 3, 4, True, 0, 1),
+    ],
+)
+def test_pull_handshake_registered_replicas(tp, rank, remote_tp, shared, host, device):
+    """Pull the indexer from the paired rank and MLA from a registered rank.
+    Only the paired rank gets notified, once both reads finish."""
+    config = create_vllm_config(block_size=16)
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_buffer_device = "cuda"
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=remote_tp,
+        nnodes=remote_tp // 2,
+        distributed_executor_backend="mp",
+    )
+    spec = _mla(head=8)(16, 0).spec
+    page = spec.page_size_bytes
+    layers = ["indexer", "mla"]
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=2,
+            hisparse_host_num_blocks=2,
+            hisparse_shared_host_pool=shared,
+            kv_cache_groups=[
+                make_kv_cache_group([name], spec, host_resident=name == "mla")
+                for name in layers
+            ],
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    2 * page, [name], 2 * page, page, host_resident=name == "mla"
+                )
+                for name in layers
+            ],
+        )
+    )
+    layout = KVCacheLayout[config.cache_config.kv_cache_layout]
+    buffers = tuple(
+        torch.empty(2 * page, dtype=torch.int8, device=device)
+        for device in ("meta", "cpu")
+    )
+    memory = KVCacheMemory(
+        buffers,
+        tuple((t,) for t in buffers),
+        kv_config.segments(layout),
+        kv_config.layer_spans(layout),
+    )
+    caches = KVCacheViews(dict(zip(layers, buffers)), memory, (16, 16))
+    replies = []
+    for r in range(remote_tp):
+        peer = _real_model_worker("D", config, kv_config, caches, tp_rank=r)
+        meta = msgspec.msgpack.decode(
+            peer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+        )
+        assert set(meta.layer_meta_tensors) == (
+            {"indexer"} if shared and r % 2 else set(layers)
+        )
+        meta.device_id = r
+        meta.agent_metadata = f"rank{r}".encode()
+        meta.kv_caches_base_addr = [10000 + 1000 * r, 20000 + 1000 * r]
+        payload = replace(
+            peer.xfer_handshake_metadata,
+            agent_metadata_bytes=msgspec.msgpack.encode(meta),
+        )
+        replies.append([msgspec.msgpack.encode(payload), msgspec.msgpack.encode(0.0)])
+
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=tp, distributed_executor_backend="mp"
+    )
+    local, caches = allocate_kv_caches(
+        config, [make_kv_cache_group(layers, spec)], 2, "cpu"
+    )
+    reader = _real_model_worker(
+        "P", config, as_single_stage(local), caches, rank, _NotifyingNixl
+    )
+    transport = reader.nixl_wrapper
+    transport.add_remote_agent = bytes.decode
+    with patch.object(bw, "zmq_ctx") as ctx, patch.object(bw, "current_platform"):
+        sock = ctx.return_value.__enter__.return_value
+        sock.recv_multipart.side_effect = replies
+        future = reader._ensure_handshake("D", "localhost", 1234, remote_tp)
+        assert future is not None
+        ready = Event()
+        future.add_done_callback(lambda _: ready.set())
+        assert ready.wait(timeout=10)
+        agents, _ = future.result()
+    assert [
+        msgspec.msgpack.decode(c.args[0])[-1] for c in sock.send.call_args_list
+    ] == list(range(remote_tp))
+    assert set(agents) == {(0, device), (0, host)}
+    transport.peers = {agent: _NotifyingNixl() for agent in agents.values()}
+    req = NixlConnectorMetadata()
+    req.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=([1],),
+        kv_transfer_params=dict(
+            remote_block_ids=([0], [1]),
+            remote_engine_id="D",
+            remote_request_id="remote",
+            remote_host="localhost",
+            remote_port=1234,
+            tp_size=remote_tp,
+        ),
+    )
+    reader.start_load_kv(req)
+    assert {
+        (transport.mem_types[h], *transport.dlists[h][ids[0]])
+        for _, _, _, h, ids in transport.xfers
+    } == {
+        ("VRAM", 10000 + device * 1000, page, device),
+        ("DRAM", 20000 + host * 1000 + page, page, 0),
+    }
+    first, second = [h for _, _, _, h, _ in transport.xfers]
+    transport.states[first] = "DONE"
+    assert reader.get_finished()[1] == set()
+    assert transport.sent_notifications == []
+    transport.states[second] = "DONE"
+    assert reader.get_finished()[1] == {"req"}
+    assert transport.sent_notifications == [f"rank{device}"]
+    assert transport.peers[f"rank{device}"].notifications == [
+        f"remote:{tp // remote_tp}".encode()
+    ]
 
 
 def _cache_pages(cache, block):
@@ -2847,7 +2992,7 @@ class _NotifyingNixl(_RecordingNixl):
         state = self.states.get(remote, self.default_state)
         if state == "DONE" and handle not in self.notified:
             self.notified.add(handle)
-            if remote not in self.drop_notifications:
+            if message and remote not in self.drop_notifications:
                 self.peers[remote].notifications.append(message)
         return state
 
@@ -3182,6 +3327,33 @@ def test_pull_from_hma_pp_stages_reads_each_group_from_its_stage(shared, pp_size
     assert pairs == _expected_page_pairs(
         decode, stages, local_block_ids, remote_block_ids
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("decode_hma", [False, True])
+def test_pull_reads_each_layer_at_its_own_cache_group_on_each_side(decode_hma):
+    """One side keeps every layer in one cache group and the other splits
+    them across two: each layer's pages are read at the blocks of its own
+    cache group on each side."""
+    layers = [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]
+    decode = _make_pp_attn_worker("decode", layers, hma=decode_hma)
+    prefill = _make_pp_attn_worker("prefill", layers, hma=not decode_hma)
+    split, whole = ([1, 2], [3, 4]), ([6, 5],)
+    local_block_ids, remote_block_ids = (split, whole) if decode_hma else (whole, split)
+
+    pairs = _pull_page_pairs(decode, [prefill], local_block_ids, remote_block_ids)
+
+    local_group = decode.kv_cache_config.transfer_group_index_by_layer
+    remote_group = prefill.kv_cache_config.transfer_group_index_by_layer
+    assert pairs == {
+        (0, _page_addr(decode, name, local), _page_addr(prefill, name, remote))
+        for name in layers
+        for local, remote in zip(
+            local_block_ids[local_group[name]],
+            remote_block_ids[remote_group[name]],
+            strict=True,
+        )
+    }
 
 
 @pytest.mark.cpu_test

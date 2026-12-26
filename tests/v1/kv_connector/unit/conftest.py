@@ -39,7 +39,9 @@ def _fake_remote_layer_meta_tensors(monkeypatch):
     tp_byte_ranges = NixlBaseConnectorWorker._tp_byte_ranges
 
     def with_remote_views(self, meta, regions, remote_tp_size, *args, **kwargs):
-        fake_remote_layer_meta_tensors(self, meta, regions, remote_tp_size)
+        # A real handshake omits views that a rank didn't register.
+        if kwargs.get("tp_metadata") is None:
+            fake_remote_layer_meta_tensors(self, meta, regions, remote_tp_size)
         return tp_byte_ranges(self, meta, regions, remote_tp_size, *args, **kwargs)
 
     monkeypatch.setattr(NixlBaseConnectorWorker, "_tp_byte_ranges", with_remote_views)
