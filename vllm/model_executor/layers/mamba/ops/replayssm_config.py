@@ -25,9 +25,11 @@ def _dstate_tile(dstate: int, tile: int) -> int:
     return max(16, min(tile, triton.next_power_of_2(dstate)))
 
 
-def _mamba2_output_only(dstate, L, is_blackwell):
+def _mamba2_output_only(dstate, L, is_blackwell, use_tf32x2):
     # (block_size_m, num_warps, nf_dstate_tile, fl_dstate_tile, num_stages);
-    # decoupled dstate tiling, serving-batch optimum, dtype-independent per device.
+    # TF32 operands need smaller flush tiles to limit register pressure.
+    if use_tf32x2:
+        return 32, 2, _dstate_tile(dstate, 64), _dstate_tile(dstate, 32), 2
     if is_blackwell:
         return 64, 1, _dstate_tile(dstate, 32), _dstate_tile(dstate, 64), 2
     return 16, 1, _dstate_tile(dstate, 64), _dstate_tile(dstate, 128), 2
@@ -130,7 +132,9 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     """
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":
-        return _mamba2_output_only(shape["dstate"], shape.get("L", 16), bw)
+        return _mamba2_output_only(
+            shape["dstate"], shape.get("L", 16), bw, shape.get("use_tf32x2", False)
+        )
     if kernel == "gdn_decode":
         return _gdn_decode(
             bw, shape.get("fp32_rings", False), shape.get("num_state_heads", 0)
