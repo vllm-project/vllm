@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from tests.kernels.quant_utils import native_w8a8_block_matmul
 from tests.utils import TestFP8Layer
 from vllm.config import (
     CompilationConfig,
@@ -265,12 +266,19 @@ def test_manual_fusion_fp8_dynamic_128_with_cutlass_block_linear(
             assert y_fused.scale.stride() == (1, num_tokens)
         result_fused = fp8_linear(y_fused)
 
-        assert result_fused.shape == result_unfused.shape
-        # The fused kernel quantizes the fp32 product while the unfused path
-        # rounds it to BF16 first, so some FP8 values differ by one step: about
-        # 1% relative RMS. Row-major scales would give about 50% at M > 1.
-        diff = (result_fused.float() - result_unfused.float()).norm()
-        assert diff / result_unfused.float().norm() < 0.03
+        # Reference GEMM on the same FP8 operands, so only output rounding
+        # differs. Row-major scales typically give over 10% at M > 1.
+        result_ref = native_w8a8_block_matmul(
+            y_fused.data,
+            fp8_linear.weight,
+            y_fused.scale,
+            fp8_linear.weight_scale_inv,
+            fp8_linear.weight_block_size,
+            dtype,
+        )
+        assert result_fused.shape == result_unfused.shape == result_ref.shape
+        diff = (result_fused.float() - result_ref.float()).norm()
+        assert diff / result_ref.float().norm() < 0.01
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
