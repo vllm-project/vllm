@@ -12,7 +12,7 @@ This document shows how to write, load and use a custom logits processor.
 
 A logits processor adjusts the next-token probability distribution, usually with the intention of steering the model towards a desired type of behavior.
 
-In vLLM, logits processors operate at batch granularity. During a given engine step, the logits processor consumes a `(num_logits_rows) x (vocab_size)` tensor of raw logits output by the model. Note that a logits row is not a request: rows are reordered every step, and under speculative decoding a request owns one row per draft token. The logits processor applies a transformation to the rows of the logits tensor, while leaving other rows unmodified. The transformed logits tensor is then used for sampling.
+In vLLM, logits processors operate at batch granularity. During a given engine step, the logits processor consumes a `(num_logits_rows) x (vocab_size)` tensor of raw logits output by the model. Note that a logits row is not a request: rows are reordered every step, and under speculative decoding a request owns one row per draft token plus one (see [Speculative Decoding and Stateful Processors](#speculative-decoding-and-stateful-processors)). The logits processor applies a transformation to the rows of the logits tensor, while leaving other rows unmodified. The transformed logits tensor is then used for sampling.
 
 ## Creating a Custom Logits Processor
 
@@ -93,6 +93,32 @@ The contrived example below implements a custom logits processor which masks out
     ```
 
 Per-request state is keyed by the request slot index, and slots are recycled through a free list. The example keeps a per-slot state where `-1` means disabled; note that `add_request()` overwrites the slot's entry unconditionally, which is what keeps recycled slots from leaking state between requests.
+
+### Speculative Decoding and Stateful Processors
+
+Under speculative decoding, the target model scores the draft tokens of every request in one forward pass, and the rejection sampler passes these verification logits through the same `apply()` pipeline before it accepts or rejects the drafts. A processor like `TargetTokenLogitsProcessor`, whose decision depends only on per-request arguments, needs nothing beyond `ctx.expanded_idx_mapping`. A processor whose decision depends on the tokens generated so far must work out the history of each row.
+
+In a decoding step, a request with `k` draft tokens owns `k + 1` consecutive rows, ordered by `ctx.expanded_local_pos`. With `total_len` read from `req_states.total_len` in `apply()`:
+
+| Row (`expanded_local_pos`) | `ctx.input_ids` | `ctx.pos` | Distribution conditioned on |
+| --- | --- | --- | --- |
+| `0` | last committed token | `total_len - 1` | committed tokens |
+| `j >= 1` | `j`-th draft token of this step | `total_len - 1 + j` | committed tokens and the drafts of rows `1..j` |
+
+The committed tokens are `req_states.all_token_ids[slot, :total_len]`; this step's draft tokens exist only in `ctx.input_ids`. Note that row `j` is conditioned on its own input token, so a decision triggered by draft token `j` already applies to row `j`. A row of a request that is still prefilling is conditioned on `all_token_ids[slot, :pos + 1]`, and any draft rows it has hold placeholders (see below). Without speculative decoding every row has `expanded_local_pos == 0`. The following points keep a stateful processor correct:
+
+* **Mask draft rows too.** Row `j - 1` verifies draft token `j`. Every verification method (greedy, standard, block and FLy) rejects a draft that the processor set to `-inf` there and draws the replacement from the processed logits, so the token cannot be emitted. The drafter does not run custom logits processors, so masking tokens it proposes costs acceptance rate, not correctness. The exceptions are `rejection_sample_method="synthetic"`, which accepts drafts without consulting the target logits, and per-request forcing (thinking budget, trace replay), which overrides processor edits.
+* **Advance persistent state from committed tokens only.** Drafts may be rejected; by the next `apply()` that covers the request, the accepted drafts and the bonus token are in `all_token_ids`. Keep a per-slot cursor of how far the history has been scanned, and do not assume a bound on how far `total_len` has moved past it: an instance may not see a request in every scheduled step, for example with batch-sharded sampling. Derive the state of draft rows inside `apply()` from `ctx.input_ids` and `ctx.expanded_local_pos` without storing it.
+* **Expect partial batches.** `apply()` may be called several times per step, each time with a disjoint subset of the requests, and an instance may not see a request in every scheduled step. Tie updates to the slot and its `total_len`, not to the number of calls.
+* **Treat placeholders as non-matching.** Padded draft slots, for example in the first step after a remote KV load, appear in `ctx.input_ids` as `-1`. Do not index a table with `ctx.input_ids` without handling them.
+* **Rebuild state on admission.** A request resumed after preemption is admitted again, possibly into another slot, with `prefill_len > prompt_len`: its earlier output is at positions `[prompt_len, prefill_len)` of `all_token_ids`. `apply_staged_writes()` runs after the model runner has flushed `req_states`, so it can rebuild such state on the device, using the host-side `prompt_len.np` and `prefill_len.np` for shapes. Read `req_states` fields through `.gpu` at the time of use; do not cache the `.gpu` tensors.
+
+[examples/features/logits_processor/ban_after_trigger.py](../../examples/features/logits_processor/ban_after_trigger.py) applies these points: once a request has generated a trigger token, it bans a set of tokens for the rest of the generation, keeping a per-slot flag advanced from committed tokens and banning every row conditioned on a drafted trigger. It bounds its scan window by the number of draft tokens and therefore refuses batch-sharded sampling. Its `__main__` checks the result end to end, with or without speculative decoding:
+
+```bash
+python examples/features/logits_processor/ban_after_trigger.py \
+    --speculative-config '{"method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 4, "prompt_lookup_min": 2}'
+```
 
 ## Ways to Load Your Custom Logits Processor in vLLM
 
