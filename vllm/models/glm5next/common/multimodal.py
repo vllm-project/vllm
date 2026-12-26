@@ -47,7 +47,11 @@ from vllm.model_executor.models.vision import (
     is_vit_use_data_parallel,
 )
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
-from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
+from vllm.multimodal.inputs import (
+    MultiModalKwargsItem,
+    MultiModalKwargsItems,
+    PlaceholderRange,
+)
 from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -681,6 +685,33 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(processor.video_processor, mm_kwargs)[1]
+
+    def get_mm_max_tokens_per_chunk(
+        self, modality: str, max_patches_per_chunk: int
+    ) -> int | None:
+        mm_config = self.ctx.get_mm_config()
+        if modality != "video" or mm_config.is_multimodal_pruning_enabled():
+            return None
+        video_limit = mm_config.limit_per_prompt.get("video")
+        if not (video_limit and video_limit.width and video_limit.height):
+            return None
+        vision_config = self.get_hf_config().vision_config
+        _, max_frame_tokens = self._get_vision_info(
+            image_width=video_limit.width,
+            image_height=video_limit.height,
+            num_frames=vision_config.temporal_patch_size,
+            max_image_pixels=self._get_video_max_pixels(),
+        )
+        merge_unit = vision_config.spatial_merge_size**2
+        return max(max_frame_tokens, max_patches_per_chunk // merge_unit)
+
+    def get_mm_item_num_patches(
+        self, modality: str, mm_item: MultiModalKwargsItem
+    ) -> int | None:
+        elem = mm_item.get(f"{modality}_grid_thw")
+        if elem is None or not isinstance(elem.data, torch.Tensor):
+            return None
+        return int(elem.data.prod(-1).sum().item())
 
     def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
         processor = self.get_hf_processor().image_processor

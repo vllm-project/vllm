@@ -418,6 +418,12 @@ class MultiModalConfig:
 
     This is usually only valid in disaggregated Encoder process.
     """
+    mm_encoder_max_patches_per_chunk: int | None = Field(default=None, ge=1)
+    """Maximum number of native ViT patches processed per encoder forward chunk.
+    Bounds peak vision encoder activation memory by micro-batching items in
+    the encoder runner and chunking oversized multi-frame/multi-image inputs
+    inside supported vision encoders. `None` disables chunking except for
+    models with a built-in default."""
     mm_encoder_tp_mode: MMEncoderTPMode = "weights"
     """Indicates how to optimize multi-modal encoder inference using tensor
     parallelism (TP).
@@ -729,6 +735,7 @@ class MultiModalConfig:
             "mm_shm_cache_buffer_name",
             "mm_shm_cache_max_object_size_mb",
             "mm_encoder_only",
+            "mm_encoder_max_patches_per_chunk",
             "mm_encoder_fp8_scale_save_path",
             "mm_encoder_fp8_scale_save_margin",
             "interleave_mm_strings",

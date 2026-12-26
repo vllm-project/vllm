@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -119,6 +120,8 @@ pub struct LoadModelBackendsOptions {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum patches per multimodal encoder chunk (`--mm-encoder-max-patches-per-chunk`).
+    pub mm_encoder_max_patches_per_chunk: Option<NonZeroUsize>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
 }

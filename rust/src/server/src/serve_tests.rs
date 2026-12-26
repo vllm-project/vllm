@@ -150,6 +150,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        mm_encoder_max_patches_per_chunk: None,
         media_access: Default::default(),
         media_concurrency: NonZeroUsize::MIN,
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,

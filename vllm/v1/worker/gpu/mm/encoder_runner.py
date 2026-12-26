@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal, supports_realtime
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -44,6 +45,8 @@ class EncoderRunner:
         device: torch.device,
         cudagraph_manager: "EncoderCudaGraphManager | None" = None,
         enable_timing: bool = False,
+        max_patches_per_chunk: int | None = None,
+        item_size_fn: Callable[[str, MultiModalKwargsItem], int | None] | None = None,
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -54,6 +57,8 @@ class EncoderRunner:
         self.is_realtime = supports_realtime(model)
         self.cudagraph_manager = cudagraph_manager
         self.enable_timing = enable_timing
+        self.max_patches_per_chunk = max_patches_per_chunk
+        self.item_size_fn = item_size_fn
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
 
@@ -181,6 +186,17 @@ class EncoderRunner:
             format_gib(cache_bytes),
         )
 
+    def _get_max_items_per_batch(self) -> int | None:
+        cg_manager = self.cudagraph_manager
+        if (
+            self.max_patches_per_chunk is None
+            or cg_manager is None
+            or not cg_manager.is_captured()
+        ):
+            return None
+        tp_size = get_tensor_model_parallel_world_size() if cg_manager.use_dp else 1
+        return cg_manager.max_batch_size * tp_size
+
     @torch.inference_mode()
     def execute_mm_encoder(
         self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
@@ -190,7 +206,12 @@ class EncoderRunner:
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         encoder_outputs: list[torch.Tensor] = []
         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
+            [mm_kwargs[i] for i in order],
+            device=self.device,
+            pin_memory=PIN_MEMORY,
+            max_tokens_per_batch=self.max_patches_per_chunk,
+            item_size_fn=self.item_size_fn,
+            max_items_per_batch=self._get_max_items_per_batch(),
         ):
             cg_manager = self.cudagraph_manager
             cudagraph_output = (

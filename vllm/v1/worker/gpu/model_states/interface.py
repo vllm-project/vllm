@@ -13,7 +13,9 @@ from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
+    supports_multimodal_encoder_tp_data,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.tasks import GenerationTask
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
@@ -88,6 +90,21 @@ class ModelState(ABC):
 
             self.encoder_cache = encoder_cache
             observability_config = vllm_config.observability_config
+            max_patches_per_chunk: int | None = None
+            item_size_fn = None
+            if (mm_config := self.model_config.multimodal_config) is not None and (
+                max_patches_per_chunk := mm_config.mm_encoder_max_patches_per_chunk
+            ) is not None:
+                if (
+                    mm_config.mm_encoder_tp_mode == "data"
+                    and supports_multimodal_encoder_tp_data(model)
+                ):
+                    max_patches_per_chunk *= (
+                        vllm_config.parallel_config.tensor_parallel_size
+                    )
+                item_size_fn = MULTIMODAL_REGISTRY.get_processing_info(
+                    self.model_config
+                ).get_mm_item_num_patches
             self.encoder_runner = EncoderRunner(
                 model=self.model,
                 max_num_tokens=self.max_num_tokens,
@@ -100,6 +117,8 @@ class ModelState(ABC):
                     observability_config
                     and observability_config.enable_mm_processor_stats
                 ),
+                max_patches_per_chunk=max_patches_per_chunk,
+                item_size_fn=item_size_fn,
             )
 
     @property

@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from transformers.processing_utils import ProcessorMixin
 
     from vllm.config import ModelConfig
+    from vllm.multimodal.inputs import MultiModalKwargsItem
     from vllm.renderers import TokenizeParams
 else:
     PreTrainedConfig = object
@@ -879,6 +880,25 @@ class BaseProcessingInfo:
             sizes.
 
         """
+        return None
+
+    def get_mm_max_tokens_per_chunk(
+        self,
+        modality: str,
+        max_patches_per_chunk: int,
+    ) -> int | None:
+        """Analytical upper bound on merged visual tokens per chunk for
+        `modality` when processor-level patch chunking is enabled, or `None`
+        if not chunked."""
+        return None
+
+    def get_mm_item_num_patches(
+        self,
+        modality: str,
+        mm_item: "MultiModalKwargsItem",
+    ) -> int | None:
+        """Return the native ViT patch count of `mm_item` for encoder
+        micro-batching, or `None` to skip size-based splitting for it."""
         return None
 
     def get_dummy_seq_len(

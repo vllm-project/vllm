@@ -10,6 +10,7 @@ use llm_multimodal::{
 };
 
 use super::MmModality;
+use super::chunk::ChunkSpec;
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -56,6 +57,8 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Encoder chunking layout by checkpoint `model_type` and modality.
+    chunk_specs: HashMap<String, HashMap<MmModality, ChunkSpec>>,
     /// Video metadata the model reads under another key than the processor
     /// writes, by checkpoint `model_type`: processor key → model key.
     renamed_video_metadata: HashMap<String, HashMap<String, String>>,
@@ -96,6 +99,18 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
+        self
+    }
+
+    /// Register how a model's preprocessed `modality` item splits into chunks
+    /// under `--mm-encoder-max-patches-per-chunk`.
+    pub(crate) fn set_chunk_spec(
+        &mut self,
+        model_type: &str,
+        modality: MmModality,
+        spec: ChunkSpec,
+    ) -> &mut Self {
+        (self.chunk_specs.entry(model_type.to_string()).or_default()).insert(modality, spec);
         self
     }
 
@@ -176,6 +191,16 @@ impl MultimodalRegistry {
     ) -> Option<usize> {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
+    }
+
+    /// Encoder chunking layout for `modality` of a loaded model, if supported.
+    pub(crate) fn chunk_spec(
+        &self,
+        metadata: &ModelMetadata<'_>,
+        modality: MmModality,
+    ) -> Option<ChunkSpec> {
+        let model_type = metadata.config_model_type()?;
+        self.chunk_specs.get(model_type)?.get(&modality).copied()
     }
 
     /// The model keys of the video metadata a loaded model reads under another
