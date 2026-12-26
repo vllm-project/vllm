@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -224,6 +225,115 @@ def test_non_streaming_nested_tool_call(parser):
     tool_call = result.tool_calls[0]
     assert tool_call.function.name == "create_order"
     assert json.loads(tool_call.function.arguments) == ORDER_ARGUMENTS
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("params", "expected", "repair", "truncated"),
+    [
+        pytest.param(
+            f"{NS}<shipping>{NS}<city>Montreal{NS}</shipping>"
+            f"{NS}<user_id>42{NS}</user_id>",
+            {"shipping": {"city": "Montreal"}, "user_id": 42},
+            "elements closed before ancestor: 1",
+            False,
+            id="ancestor-close",
+        ),
+        pytest.param(
+            f"{NS}</stray>{NS}<note>a{NS}</stray>b{NS}</note>"
+            f"{NS}<user_id>42{NS}</user_id>",
+            {"note": "ab", "user_id": 42},
+            "ignored closing tags: 2",
+            False,
+            id="stray-close",
+        ),
+        pytest.param(
+            f"{NS}<user_id>42{NS}</user_id>{NS}<shipping>{NS}<city>Montreal",
+            {"user_id": 42, "shipping": {"city": "Montreal"}},
+            "elements closed at end: 2",
+            False,
+            id="invoke-end",
+        ),
+        *[
+            pytest.param(
+                f"{NS}<user_id>1{NS}</user_id>{NS}<note>hello{suffix}",
+                {"user_id": 1, "note": "hello"},
+                "elements closed at end: 1",
+                True,
+                id=case,
+            )
+            for case, suffix in (
+                ("partial-close", f"{NS}</no"),
+                ("partial-open", f"{NS}<ci"),
+                ("bare-namespace", NS),
+            )
+        ],
+        *[
+            pytest.param(
+                f"{NS}<note>hello{closer}{NS}<user_id>42{NS}</user_id>\n",
+                {"note": "hello", "user_id": 42},
+                "recovered sibling parameters: 1",
+                False,
+                id=case,
+            )
+            for case, closer in (
+                ("unclosed-scalar", ""),
+                ("wrong-scalar-closer", f"{NS}</notes>"),
+            )
+        ],
+        pytest.param(
+            f"{NS}hello{NS}</note>{NS}<user_id>42{NS}</user_id>",
+            {},
+            "Unexpected text while parsing",
+            False,
+            id="missing-opener-warning",
+        ),
+        pytest.param(
+            f"{NS}<note>hello{NS}<user_id>42{NS}</user_id>{NS}</note>",
+            {"note": {"user_id": "42", "$text": "hello"}},
+            None,
+            False,
+            id="explicitly-closed-parent",
+        ),
+        pytest.param(
+            f"{NS}<shipping>{NS}<user_id>42{NS}</user_id>",
+            {"shipping": {"user_id": "42"}},
+            "elements closed at end: 1",
+            False,
+            id="unclosed-container",
+        ),
+    ],
+)
+def test_recovers_malformed_arguments(
+    parser, params, expected, repair, truncated, streaming, caplog_vllm
+):
+    chunks = [f'{NS}<tool_call>{NS}<invoke name="create_order">', params]
+    if not truncated:
+        chunks.append(f"{NS}</invoke>{NS}</tool_call>")
+    if streaming:
+        deltas = _feed(parser, chunks)
+        if (final := parser.finish_streaming()) is not None:
+            deltas.append(final)
+        tool_call = _collect_tool_calls(deltas)[0]
+        name, arguments = tool_call["name"], tool_call["arguments"]
+    else:
+        result = parser.extract_tool_calls("".join(chunks), request=None)
+        (tool_call,) = result.tool_calls
+        name, arguments = tool_call.function.name, tool_call.function.arguments
+
+    assert name == "create_order"
+    assert json.loads(arguments) == expected
+    warnings = [
+        message
+        for logger, level, message in caplog_vllm.record_tuples
+        if logger == "vllm.parser.minimax_m3" and level == logging.WARNING
+    ]
+    if repair is None:
+        assert warnings == []
+    else:
+        (warning,) = warnings
+        assert repair in warning
+        assert all(repr(name) in warning for name in expected)
 
 
 def test_non_streaming_without_tool_call_keeps_content(parser):
