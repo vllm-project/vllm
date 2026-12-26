@@ -156,27 +156,20 @@ def test_platform_graph_pool_offload(monkeypatch):
         _enum = PlatformEnum.OOT
         device_type = "device"
 
+        def is_sleep_mode_available(self) -> bool:
+            return True
+
         def get_mem_allocator_instance(self):
             return allocator
 
-        def supports_sleep_mode_graph_offload(self, vllm_config: VllmConfig) -> bool:
-            return (
-                vllm_config.parallel_config.pipeline_parallel_size == 1
-                and vllm_config.compilation_config.cudagraph_mode
-                == CUDAGraphMode.FULL_DECODE_ONLY
-            )
-
     config = object.__new__(VllmConfig)
     config.model_config = None
-    config.compilation_config = SimpleNamespace(
-        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
-    )
-    config.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
 
     platform = DevicePlatform()
     with pytest.raises(RuntimeError, match="DevicePlatform"):
         Platform.get_mem_allocator_instance(platform)
-    assert not Platform.supports_sleep_mode_graph_offload(platform, config)
+    assert not Platform.is_sleep_mode_available(platform)
 
     for mod in (device_allocator_mod, vllm_config_mod, cudagraph_pool):
         monkeypatch.setattr(mod, "current_platform", platform)
@@ -184,14 +177,17 @@ def test_platform_graph_pool_offload(monkeypatch):
     assert not config.use_cumem_cudagraph_pool
     config.model_config = SimpleNamespace(
         enable_sleep_mode=True,
-        sleep_mode_offload_cudagraph=True,
-        sleep_mode_backend="other",
+        sleep_mode_offload_cudagraph=False,
+        sleep_mode_backend="cumem",
     )
     assert not config.use_cumem_cudagraph_pool
-    config.model_config.sleep_mode_backend = "cumem"
-    config.parallel_config.pipeline_parallel_size = 2
+    config.model_config.sleep_mode_offload_cudagraph = True
+    config.model_config.sleep_mode_backend = "other"
     assert not config.use_cumem_cudagraph_pool
-    config.parallel_config.pipeline_parallel_size = 1
+    config.model_config.sleep_mode_backend = "cumem"
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    assert not config.use_cumem_cudagraph_pool
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     assert config.use_cumem_cudagraph_pool
 
     selected: list[tuple[int, int]] = []

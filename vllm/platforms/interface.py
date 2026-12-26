@@ -270,10 +270,6 @@ class Platform:
             f"{type(self).__name__} (device_type={self.device_type})."
         )
 
-    def supports_sleep_mode_graph_offload(self, vllm_config: "VllmConfig") -> bool:
-        """Whether captured graphs can use the sleep-mode memory pool."""
-        return self.is_cuda_alike()
-
     def defer_lora_linear_bias(self) -> bool:
         """Whether row-parallel LoRA adds bias after the TP all-reduce.
 
