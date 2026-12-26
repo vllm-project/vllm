@@ -24,7 +24,7 @@ import platform
 import sys
 import tempfile
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from typing import Any, BinaryIO
 
@@ -758,6 +758,30 @@ def gather_errors(group: GroupCoordinator, error: str | None) -> str:
     )
 
 
+def _gather_group_errors(
+    groups: Sequence[GroupCoordinator],
+    error: str | None,
+    labels: Sequence[str] | None = None,
+) -> str:
+    """Collect each failing rank's error across nested node-local groups."""
+    group_labels = (
+        labels if labels is not None else tuple(g.unique_name for g in groups)
+    )
+    failures: dict[str, str] = {}
+    if error is not None:
+        key = "/".join(
+            f"{label} rank {group.rank_in_group}"
+            for label, group in zip(group_labels, groups)
+        )
+        failures[key] = error
+    for group in reversed(groups):
+        gathered: list[dict[str, str]] = [{} for _ in range(group.world_size)]
+        torch.distributed.all_gather_object(gathered, failures, group=group.cpu_group)
+        for item in gathered:
+            failures.update(item)
+    return "; ".join(f"{rank}: {err}" for rank, err in sorted(failures.items()))
+
+
 def _shm_shortfall(num_bytes: int) -> str | None:
     """Why /dev/shm cannot hold a table of this size, or None if it can."""
     if not os.path.isdir(SHM_PATH):
@@ -840,6 +864,86 @@ class DPSharedEngramStorage:
         self._views = split_table(gpu)
 
     @staticmethod
+    def _map_shm_file(
+        num_bytes: int,
+        groups: Sequence[GroupCoordinator],
+        *,
+        labels: Sequence[str] | None = None,
+    ) -> tuple[mmap.mmap, BinaryIO]:
+        """Map one /dev/shm file across node-local groups and unlink its path."""
+        assert groups
+        group_labels = (
+            labels if labels is not None else tuple(g.unique_name for g in groups)
+        )
+        with ExitStack() as stack:
+            path = error = None
+            backing_file = None
+            if all(g.rank_in_group == 0 for g in groups) and not (
+                error := _shm_shortfall(num_bytes)
+            ):
+                try:
+                    backing_file = stack.enter_context(
+                        tempfile.NamedTemporaryFile(prefix="vllm_engram_", dir=SHM_PATH)
+                    )
+                    backing_file.truncate(num_bytes)
+                    path = backing_file.name
+                except Exception as exc:
+                    error = describe_error(exc)
+            for group in groups:
+                path, error = group.broadcast_object((path, error))
+            if error is not None:
+                leader = "/".join(f"{label} rank 0" for label in group_labels)
+                raise RuntimeError(
+                    f"Engram shared-memory creation failed on {leader}: " + error
+                )
+            assert path is not None
+
+            mapping: mmap.mmap | None = None
+            file: BinaryIO | None = None
+            try:
+                file = stack.enter_context(open(path, "r+b"))
+                mapping = stack.enter_context(
+                    mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+                )
+            except Exception as exc:
+                error = describe_error(exc)
+            if failures := _gather_group_errors(groups, error, group_labels):
+                raise RuntimeError(
+                    "Engram shared-memory initialization failed: " + failures
+                )
+            # Unlink while still sparse so a crash during preallocation or
+            # registration below cannot orphan committed tmpfs pages.
+            if backing_file is not None:
+                backing_file.close()
+            assert mapping is not None and file is not None
+            stack.pop_all()
+            return mapping, file
+
+    @staticmethod
+    def map_host_shm_file(
+        num_bytes: int, groups: Sequence[GroupCoordinator]
+    ) -> torch.Tensor:
+        """Map and preallocate one /dev/shm file across node-local groups."""
+        mapping, file = DPSharedEngramStorage._map_shm_file(num_bytes, groups)
+        with file, ExitStack() as stack:
+            stack.enter_context(mapping)
+            error = None
+            # Commit tmpfs pages now so concurrent /dev/shm use cannot cause SIGBUS.
+            if num_bytes > 0 and all(g.rank_in_group == 0 for g in groups):
+                try:
+                    os.posix_fallocate(file.fileno(), 0, num_bytes)
+                except Exception as exc:
+                    error = describe_error(exc)
+            if failures := _gather_group_errors(groups, error):
+                raise RuntimeError(
+                    "Engram shared-memory initialization failed: " + failures
+                )
+            owner = np.frombuffer(mapping, dtype=np.uint8)
+            tensor = torch.from_numpy(owner)
+            stack.pop_all()
+            return tensor
+
+    @staticmethod
     def share_shm_file(
         num_bytes: int, group: GroupCoordinator
     ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
@@ -849,42 +953,12 @@ class DPSharedEngramStorage:
         inode survives unlink). Raises on every rank, leaving nothing mapped
         or open, if any rank fails.
         """
+        mapping, file = DPSharedEngramStorage._map_shm_file(
+            num_bytes, (group,), labels=("EDP",)
+        )
         with ExitStack() as stack:
-            path = error = None
-            backing_file = None
-            if group.rank_in_group == 0 and not (error := _shm_shortfall(num_bytes)):
-                try:
-                    backing_file = stack.enter_context(
-                        tempfile.NamedTemporaryFile(prefix="vllm_engram_", dir=SHM_PATH)
-                    )
-                    backing_file.truncate(num_bytes)
-                    path = backing_file.name
-                except Exception as exc:
-                    error = describe_error(exc)
-            path, error = group.broadcast_object((path, error))
-            if error is not None:
-                raise RuntimeError(
-                    "Engram shared-memory creation failed on EDP rank 0: " + error
-                )
-
-            mapping = None
-            file: BinaryIO | None = None
-            try:
-                file = stack.enter_context(open(path, "r+b"))
-                mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
-            except Exception as exc:
-                error = describe_error(exc)
-            if failures := gather_errors(group, error):
-                del mapping
-                raise RuntimeError(
-                    "Engram shared-memory initialization failed: " + failures
-                )
-            # Unlink while the file is still sparse, so a crash during the slow
-            # registration below cannot orphan the table.
-            if backing_file is not None:
-                backing_file.close()
-            assert mapping is not None and file is not None
-
+            stack.enter_context(file)
+            error = None
             owner = tensor = None
             try:
                 owner = np.frombuffer(mapping, dtype=np.uint8)
