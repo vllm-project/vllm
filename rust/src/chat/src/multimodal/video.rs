@@ -50,10 +50,8 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
-        let support = self
-            .video
-            .as_ref()
-            .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
+        let support =
+            self.video.as_ref().ok_or_else(|| self.unserved_modality(MmModality::Video))?;
 
         let compute =
             async |misses: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>| {

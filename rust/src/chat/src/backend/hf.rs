@@ -18,7 +18,7 @@ use crate::backend::{
     NewChatOutputProcessorOptions,
 };
 use crate::error::{Error, Result, bail_multimodal};
-use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
+use crate::multimodal::{MmModality, MmSupport, MultimodalConfigFiles};
 use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::registry::ModelRegistry;
@@ -30,7 +30,7 @@ use crate::{DynChatOutputProcessor, RendererSelection};
 /// [`ChatBackend`] implementation built on Hugging Face model files.
 pub struct HfChatBackend {
     chat_renderer: DynChatRenderer,
-    multimodal_model_info: Option<MultimodalModelInfo>,
+    mm_support: Option<MmSupport>,
     /// How model output is parsed, resolved from the parser selections.
     output_parsers: ResolvedParsers,
 }
@@ -46,10 +46,10 @@ impl HfChatBackend {
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
-        let multimodal_model_info = if options.language_model_only {
+        let mm_support = if options.language_model_only {
             None
         } else {
-            MultimodalModelInfo::from_paths(
+            MmSupport::load(
                 model_id.clone(),
                 (!model_type.is_empty()).then_some(model_type.to_string()),
                 MultimodalConfigFiles {
@@ -65,10 +65,10 @@ impl HfChatBackend {
                 &registry.multimodal,
             )?
         };
-        if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
+        if mm_support.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
         }
-        let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
+        let multimodal_render_info = resolve_multimodal_render_info(mm_support.as_ref());
         let response_template = load_response_template(&files)?;
         let output_parsers = ResolvedParsers::with_response_template(
             &model_id,
@@ -109,7 +109,7 @@ impl HfChatBackend {
 
         Ok(Self {
             chat_renderer,
-            multimodal_model_info,
+            mm_support,
             output_parsers,
         })
     }
@@ -144,8 +144,8 @@ impl ChatBackend for HfChatBackend {
         self.chat_renderer.clone()
     }
 
-    fn multimodal_model_info(&self) -> Option<&MultimodalModelInfo> {
-        self.multimodal_model_info.as_ref()
+    fn mm_support(&self) -> Option<MmSupport> {
+        self.mm_support.clone()
     }
 
     fn new_chat_output_processor(
@@ -214,15 +214,11 @@ pub(super) async fn load_model_backends(
     })
 }
 
-fn resolve_multimodal_render_info(
-    info: Option<&MultimodalModelInfo>,
-) -> Option<MultimodalRenderInfo> {
-    use llm_multimodal::Modality;
-
-    info.map(|info| MultimodalRenderInfo {
-        image_token: info.placeholder_token(Modality::Image).map(str::to_string),
-        video_token: info.placeholder_token(Modality::Video).map(str::to_string),
-        audio_token: info.placeholder_token(Modality::Audio).map(str::to_string),
+fn resolve_multimodal_render_info(support: Option<&MmSupport>) -> Option<MultimodalRenderInfo> {
+    support.map(|support| MultimodalRenderInfo {
+        image_token: support.placeholder_token(MmModality::Image).map(str::to_string),
+        video_token: support.placeholder_token(MmModality::Video).map(str::to_string),
+        audio_token: support.placeholder_token(MmModality::Audio).map(str::to_string),
     })
 }
 
@@ -1016,7 +1012,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(backend.multimodal_model_info().is_none());
+        assert!(backend.mm_support().is_none());
 
         let invalid_preprocessor_config = r#"{"size":[672,672]"#;
         write_json(&preprocessor_config_path, invalid_preprocessor_config);

@@ -279,7 +279,7 @@ async fn run_mm_processor_with_engine(
     .await
     .context("failed to load model backends")?;
 
-    if backends.chat_backend.multimodal_model_info().is_none() {
+    if backends.chat_backend.mm_support().is_none() {
         anyhow::bail!(
             "model `{}` has no multimodal processor registered",
             args.model

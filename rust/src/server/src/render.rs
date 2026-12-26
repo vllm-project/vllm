@@ -242,7 +242,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     .with_accept_any(config.skip_model_name_validation);
     validate_lora_modules(&served_model_names, &config.lora_modules)?;
     // Only multimodal preprocessing reads the dtype.
-    let model_dtype = (loaded.chat_backend.multimodal_model_info().is_some()).then(|| {
+    let model_dtype = (loaded.chat_backend.mm_support().is_some()).then(|| {
         (config.dtype).unwrap_or_else(|| auto_model_dtype(loaded.text_backend.config_dtype()))
     });
     if let Some(model_dtype) = model_dtype {
