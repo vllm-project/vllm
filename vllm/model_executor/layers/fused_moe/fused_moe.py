@@ -25,6 +25,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     _get_config_dtype_str,
 )
+from vllm.model_executor.layers.fused_moe.gfx115x_int4_moe import (
+    gfx115x_int4_moe_enabled,
+    maybe_invoke_gfx115x_int4_moe,
+)
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
@@ -826,6 +830,25 @@ def invoke_fused_moe_wna16_triton_kernel(
 
     M = A.size(0)
     num_tokens = M * top_k
+
+    if gfx115x_int4_moe_enabled() and maybe_invoke_gfx115x_int4_moe(
+        A,
+        B,
+        C,
+        B_scale,
+        B_zp,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        mul_routed_weight,
+        top_k,
+        config,
+        compute_type,
+        use_int4_w4a16,
+        block_shape,
+    ):
+        return
 
     EM = sorted_token_ids.size(0)
     if A.size(0) < config["BLOCK_SIZE_M"]:
