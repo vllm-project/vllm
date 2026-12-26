@@ -1934,7 +1934,7 @@ def test_dcp_rejects_different_logical_block_sizes():
 
 
 def _make_csa_linear_ple_worker(
-    scratch_aliases: str = "compressed", ple_page_size: int = 256
+    scratch_aliases: str = "compressed", ple_page_size: int = 256, *, host=False
 ):
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
@@ -2048,7 +2048,7 @@ def _make_csa_linear_ple_worker(
         ],
         kv_cache_groups=[
             group(compressed_sparse_specs),
-            group(compressor_state_specs),
+            group(compressor_state_specs, CircularBufferManager if host else None),
             KVCacheGroupSpec(["mamba.sharded"], sharded_mamba_spec),
             KVCacheGroupSpec(["mamba.ple"], ple_spec),
         ],
@@ -2057,7 +2057,7 @@ def _make_csa_linear_ple_worker(
     vllm_config = create_vllm_config(block_size=4)
     vllm_config.cache_config.enable_prefix_caching = False
     assert vllm_config.kv_transfer_config is not None
-    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    vllm_config.kv_transfer_config.kv_buffer_device = "cpu" if host else "cuda"
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
@@ -2081,6 +2081,8 @@ def _make_csa_linear_ple_worker(
         worker = NixlConnectorWorker(
             vllm_config, "local-engine", as_single_stage(kv_cache_config)
         )
+        if host:
+            worker.use_mla = True
         worker.register_kv_caches(
             allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
@@ -2253,7 +2255,9 @@ def test_ring_scratch_without_mamba_registers_and_addresses_its_own_regions():
     assert _regions_by_group(worker) == {0: [0, 1], 1: [2]}
 
 
-def _make_shared_base_ring_worker():
+def _make_shared_base_ring_worker(
+    *, host=False, layout=KVCacheLayout.LBNHC, worker_cls=NixlPullConnectorWorker
+):
     """MLA swa group plus a compressor ring group aliasing the same
     block-major allocation with a larger page: the DeepSeek-V4.1-Flash
     HMA shape where a compressor state cache shares its storage base with
@@ -2263,9 +2267,6 @@ def _make_shared_base_ring_worker():
 
     from vllm.config import set_current_vllm_config
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         KVCacheConfig,
@@ -2277,15 +2278,17 @@ def _make_shared_base_ring_worker():
     # Every 256-byte block holds one 128-byte MLA swa page (4 tokens x 32B)
     # and a 256-byte compressor ring page (8 tokens x 32B) aliased at the
     # same base address.
-    block_stride = 256
+    packed = layout == KVCacheLayout.BLHNC
+    split = layout == KVCacheLayout.LHBNC
+    block_stride = 128 if split else (384 if packed else 256)
 
     swa_spec = MLAAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=32, dtype=torch.uint8
     )
     ring_spec = AttentionSpec(
         block_size=8,
-        num_kv_heads=1,
-        head_size=32,
+        num_kv_heads=2 if split else 1,
+        head_size=16 if split else 32,
         head_size_v=0,
         dtype=torch.uint8,
     )
@@ -2298,9 +2301,10 @@ def _make_shared_base_ring_worker():
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=num_blocks * block_stride,
+                size=num_blocks * (256 if split else block_stride),
                 layers=[name],
-                layer_stride=num_blocks * block_stride,
+                offset=128 if packed else 0,
+                layer_stride=256 if packed else num_blocks * block_stride,
                 block_stride=block_stride,
             )
             for name in (swa_name, ring_name)
@@ -2313,8 +2317,9 @@ def _make_shared_base_ring_worker():
 
     vllm_config = create_vllm_config(block_size=4)
     vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.cache_config.kv_cache_layout = layout.name
     assert vllm_config.kv_transfer_config is not None
-    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    vllm_config.kv_transfer_config.kv_buffer_device = "cpu" if host else "cuda"
     fake_backend = MagicMock()
     fake_backend.get_supported_kernel_block_sizes.return_value = [4]
     fake_backend.get_name.return_value = "TEST_ATTN"
@@ -2331,13 +2336,188 @@ def _make_shared_base_ring_worker():
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(
+        worker = worker_cls(
             vllm_config, "local-engine", as_single_stage(kv_cache_config)
         )
+        worker.use_mla = True
         worker.register_kv_caches(
-            allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
+            allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
         )
     return worker
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("push", [False, True])
+@pytest.mark.parametrize("first_chunk", [12, 16])
+def test_csa_host_final_chunk_includes_existing_ring(first_chunk, push):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_scheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
+        NixlPushConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+
+    config = create_vllm_config(kv_role="kv_producer")
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_buffer_device = "cpu"
+    spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.uint8
+    )
+    cache = KVCacheConfig(
+        16,
+        [],
+        [
+            KVCacheGroupSpec(["paged"], spec),
+            KVCacheGroupSpec(["ring"], spec, manager_cls=CircularBufferManager),
+        ],
+    )
+    manager = KVCacheManager(
+        cache,
+        max_model_len=64,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_caching=False,
+    )
+    with patch.object(base_scheduler.current_platform, "device_type", "cuda"):
+        cls = NixlPushConnectorScheduler if push else NixlPullConnectorScheduler
+        scheduler = cls(config, "producer", cache)
+    scheduler.bind_kv_cache_manager(manager)
+    req = create_request(num_tokens=first_chunk + 2, max_tokens=2)
+    req.kv_transfer_params = {"do_remote_decode": True, "transfer_id": "pair"}
+    scheduler.on_new_request(req)
+    assert req.max_tokens == 1
+    assert req.num_prompt_tokens == first_chunk + 2
+    blocks = manager.allocate_slots(req, first_chunk)
+    assert blocks is not None
+    assert req.prompt_token_ids is not None
+    scheduler.update_state_after_alloc(req, blocks, 0)
+    first = SchedulerOutput.make_empty()
+    first.num_scheduled_tokens = {req.request_id: first_chunk}
+    first.scheduled_new_reqs = [
+        NewRequestData.from_request(
+            req, blocks.get_block_ids(packed=True), req.prompt_token_ids
+        )
+    ]
+    initial = scheduler.build_connector_meta(first)
+    assert isinstance(initial, NixlConnectorMetadata)
+    assert not initial.reqs_to_save
+
+    req.num_computed_tokens = first_chunk
+    added = manager.allocate_slots(req, 2)
+    assert added is not None
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens = {req.request_id: 2}
+    step.scheduled_cached_reqs.req_ids = [req.request_id]
+    step.scheduled_cached_reqs.new_block_ids = [added.get_block_ids(allow_none=True)]
+    meta = scheduler.build_connector_meta(step)
+    assert isinstance(meta, NixlConnectorMetadata)
+    saved = meta.reqs_to_save[req.request_id].local_block_ids
+    assert saved == manager.get_block_ids(req.request_id)
+    assert saved[1] == blocks.get_block_ids()[1]
+    if push:
+        req.num_computed_tokens = req.num_prompt_tokens
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        scheduler.request_finished(req, saved)
+        finished = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(finished, NixlConnectorMetadata)
+        assert finished.push_finished_blocks[req.request_id] == (saved, "pair")
+
+
+@pytest.mark.cpu_test
+def test_csa_host_rejects_mamba_state():
+    with pytest.raises(NotImplementedError, match="without Mamba state"):
+        _make_csa_linear_ple_worker(host=True)
+
+
+@pytest.mark.cpu_test
+def test_csa_host_rejects_head_split_pages():
+    with pytest.raises(NotImplementedError, match="requires contiguous pages"):
+        _make_shared_base_ring_worker(host=True, layout=KVCacheLayout.LHBNC)
+
+
+@pytest.mark.cpu_test
+def test_non_csa_host_registers_independent_layer_buffers():
+    spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.uint8
+    )
+    worker, caches = _register_kernel_rows_worker(spec, KVCacheLayout.LBHNC, 16)
+    buffers = list(worker.host_xfer_buffers.values())
+    assert len(buffers) == 2
+    assert len({t.untyped_storage().data_ptr() for t in buffers}) == 2
+    assert worker.nixl_wrapper.registered[0][0] == [
+        (t.data_ptr(), t.nbytes, 0, "") for t in buffers
+    ]
+    for device, host in zip(caches, buffers, strict=True):
+        assert device.data_ptr() != host.data_ptr()
+        assert device.shape == host.shape
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "worker_cls", [NixlPullConnectorWorker, NixlPushConnectorWorker]
+)
+def test_csa_device_registers_original_allocation(worker_cls):
+    worker = _make_shared_base_ring_worker(worker_cls=worker_cls)
+    try:
+        assert not worker.host_xfer_buffers
+        raw = worker.device_kv_caches["layers.2.compressor"]
+        assert worker.nixl_wrapper.registered[0][0] == [
+            (raw.data_ptr(), raw.nbytes, 0, "")
+        ]
+        assert worker.kv_caches_base_addr[worker.engine_id][0] == [raw.data_ptr()] * 2
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "worker_cls", [NixlPullConnectorWorker, NixlPushConnectorWorker]
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_csa_host_stages_only_the_page_owned_by_each_group(packed, worker_cls, request):
+    layout = KVCacheLayout.BLHNC if packed else KVCacheLayout.LBNHC
+    worker = _make_shared_base_ring_worker(
+        host=True, layout=layout, worker_cls=worker_cls
+    )
+    request.addfinalizer(worker.shutdown)
+    assert worker.block_len_per_layer == [128, 256]
+    assert worker.region_mem_types == ["DRAM", "DRAM"]
+    (registration,) = worker.nixl_wrapper.registered[0][0]
+    base = worker.kv_caches_base_addr[worker.engine_id][0]
+    assert base[0] == base[1] == registration[0] + (128 if packed else 0)
+
+    directions = []
+
+    def copy(src, dst, src_ids, dst_ids, direction):
+        directions.append(direction)
+        for name in src:
+            dst[name][dst_ids] = src[name][src_ids]
+
+    worker.set_host_xfer_buffer_ops(copy)
+    raw = (
+        worker.device_kv_caches["layers.2.compressor"].view(torch.uint8).reshape(2, 256)
+    )
+    raw[0].fill_(37)
+    raw[1].fill_(51)
+    host = worker.host_xfer_buffers["layers.2.compressor"]
+    host.fill_(-1)
+    meta = NixlConnectorMetadata()
+    meta.add_new_req_to_save("req", ([0], [1]), {})
+    worker.save_kv_to_host(meta)
+    assert set(directions) == {"d2h"}
+    assert (host[0, :128] == 37).all()
+    assert (host[0, 128:] == -1).all()
+    assert (host[1] == 51).all()
+    directions.clear()
+    raw.zero_()
+    worker.sync_recved_kv_to_device("req", meta.reqs_to_save["req"])
+    assert (raw[0, :128] == 37).all()
+    assert (raw[0, 128:] == 0).all()
+    assert (raw[1] == 51).all()
+    assert set(directions) == {"h2d"}
 
 
 @pytest.mark.cpu_test
