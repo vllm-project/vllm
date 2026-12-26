@@ -3869,11 +3869,10 @@ def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
         assert stage._lookup_key_prefixes == pp1._lookup_key_prefixes
 
 
-@pytest.mark.parametrize("tp_size", [2, 4])
-@pytest.mark.parametrize("missing_group", [None, 0, 1])
-def test_hybrid_lookup_uses_each_pp_stage_schema(
-    tmp_path, monkeypatch, tp_size, missing_group, exchange_pp_prefixes
+def _hybrid_pp_workers(
+    tmp_path, monkeypatch, tp_size, layer_counts, block_sizes=(16, 16)
 ):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "0")
     store = MagicMock()
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
@@ -3893,8 +3892,6 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
     )
 
     kv_config = _make_hybrid_gdn_kv_cache_config(tp_size)
-    # Layers of each group on each stage.
-    layer_counts = ((2, 1), (1, 2))
     groups = [
         replace(
             group,
@@ -3904,9 +3901,11 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
                     for pp_rank, counts in enumerate(layer_counts)
                     for i in range(counts[g])
                 ),
-                replace(next(iter(group.kv_cache_specs.values())), block_size=16),
+                replace(
+                    next(iter(group.kv_cache_specs.values())), block_size=block_sizes[g]
+                ),
             ),
-            block_size=16,
+            block_size=block_sizes[g],
         )
         for g, group in enumerate(kv_config.kv_cache_groups)
     ]
@@ -3934,8 +3933,17 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         )
         for pp_rank, layers in enumerate(stage_layers)
     ]
+    return store, stages
 
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("missing_group", [None, 0, 1])
+def test_hybrid_lookup_uses_each_pp_stage_schema(
+    tmp_path, monkeypatch, tp_size, missing_group, exchange_pp_prefixes
+):
+    store, stages = _hybrid_pp_workers(tmp_path, monkeypatch, tp_size, ((2, 1), (1, 2)))
     stage_prefixes = exchange_pp_prefixes(stages)
+    assert all(stage.store_tp_size == 4 for stage in stages)
     for g in range(2):
         assert (
             stages[0].token_dbs[g].metadata.store_namespace
@@ -3966,6 +3974,36 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         assert _lookup(stage, 33, hashes).hit_length == (
             32 if missing_group is None else 0
         )
+
+
+@pytest.mark.parametrize(
+    "layer_counts", [((1, 1), (1, 0)), ((1, 0), (1, 1)), ((0, 1), (1, 1))]
+)
+def test_hybrid_pp_lookup_with_empty_stage_group(
+    tmp_path, monkeypatch, exchange_pp_prefixes, layer_counts
+):
+    """One stage lacks GDN or attention layers. A full attention page
+    needs every chunk stored by the stages that hold attention layers."""
+    store, stages = _hybrid_pp_workers(
+        tmp_path, monkeypatch, 2, layer_counts, block_sizes=(32, 16)
+    )
+    prefixes = exchange_pp_prefixes(stages)
+    hashes = _hashes(b"h0", b"h1")
+    present = {
+        PoolKey.build_key_string(prefix, digest.hex())
+        for stage, groups in zip(stages, prefixes, strict=True)
+        for db, group in zip(stage.token_dbs, groups, strict=True)
+        for _, _, digest in db.process_tokens(32, hashes)
+        for prefix in group
+    }
+    store.batch_is_exist.side_effect = lambda keys: [int(k in present) for k in keys]
+    assert _lookup(stages[0], 33, hashes).hit_length == 32
+
+    # Evict the first attention chunk on the non-lookup stage.
+    db = stages[1].token_dbs[0]
+    _, _, first = next(iter(db.process_tokens(32, hashes)))
+    present.remove(PoolKey.build_key_string(prefixes[1][0][0], first.hex()))
+    assert _lookup(stages[0], 33, hashes).hit_length == 0
 
 
 def test_save_decode_cache_keeps_transfer_path_enabled(tmp_path, monkeypatch):

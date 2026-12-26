@@ -261,8 +261,10 @@ normalized value schema. Incompatible configurations use an isolated rank-local
 namespace.
 
 Cache groups marked `prefix_cacheable=False` are excluded from shared-layout
-validation, Store transfers, and prefix lookup. Unsupported layouts in participating
-groups use the rank-local fallback.
+validation, Store transfers, and prefix lookup. If a participating group is
+empty on a pipeline stage or cannot use the same Store chunk size on all
+stages, every stage falls back to the rank-local format. This keeps the
+lookup worker's chunk boundaries aligned with the objects each stage writes.
 
 For backends such as vLLM-Ascend that return multiple tensors per layer,
 use rank-local Store with the same component order and layout on all ranks.

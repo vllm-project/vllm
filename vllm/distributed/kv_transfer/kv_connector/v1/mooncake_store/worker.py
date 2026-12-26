@@ -2016,6 +2016,28 @@ class MooncakeStoreWorker:
                     store_layout_cls,
                     replication_factor,
                 )
+                # Lookup applies one chunk size to all PP prefixes. A stage
+                # with an empty or incompatible group falls back for *all*
+                # groups, so check the same stage projections on every rank.
+                if plan is not None and self.pp_size > 1:
+                    config = self._kv_cache_config
+                    group_id = config.prefix_cacheable_group_ids[group_index]
+                    whole = config.global_kv_cache_groups[group_id]
+                    for rank, stage in enumerate(config.pipeline_stages):
+                        if rank == self.pp_rank:
+                            continue
+                        peer = self._make_store_group_plan(
+                            whole.for_layers(stage.layers),
+                            requested_store_tp_size,
+                            store_layout_cls,
+                            replication_factor,
+                        )
+                        if (
+                            peer is None
+                            or peer.store_chunk_size != plan.store_chunk_size
+                        ):
+                            plan = None
+                            break
                 if plan is None:
                     fallback_reason = (
                         f"cache group {group_index} has an incompatible Store layout"
