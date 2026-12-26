@@ -19,6 +19,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import SchedulerStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -330,5 +331,20 @@ def test_watermark_requests_counter_registration(with_config: bool):
         PrometheusStatLogger(config)
         names = {m.name for m in prometheus_client.REGISTRY.collect()}
         assert ("vllm:watermark_requests" in names) == with_config
+    finally:
+        unregister_vllm_metrics()
+
+
+def test_shared_prefix_misses_counter():
+    config = build_logger_config(ObservabilityConfig())
+    stats = SchedulerStats()
+    stats.prefix_cache_stats.record(
+        num_tokens=16, num_hits=8, preempted=False, shared_prefix_misses=6
+    )
+    try:
+        PrometheusStatLogger(config).record(scheduler_stats=stats, iteration_stats=None)
+        name = "vllm:prefix_cache_shared_prefix_misses_total"
+        labels = {"model_name": TEST_MODEL, "engine": "0"}
+        assert prometheus_client.REGISTRY.get_sample_value(name, labels) == 6
     finally:
         unregister_vllm_metrics()

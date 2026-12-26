@@ -136,12 +136,17 @@ class PrefixCacheStats(BaseCacheStats):
     hits_by_source: dict[CacheHitSource, int] = field(default_factory=dict)
     """`hits` split by the cache tier that supplied them (connector stats only)."""
 
+    shared_prefix_misses: int = 0
+    """Prompt tokens the local hybrid lookup matched and then left out of the
+    reconciled hit. Like `hits`, not counted for preempted requests."""
+
     def record(
         self,
         num_tokens: int,
         num_hits: int,
         preempted: bool,
         hits_by_source: dict[CacheHitSource, int] | None = None,
+        shared_prefix_misses: int = 0,
     ) -> None:
         """Aggregate request information into the stats."""
         if preempted:
@@ -154,6 +159,7 @@ class PrefixCacheStats(BaseCacheStats):
         self.requests += 1
         self.queries += num_tokens
         self.hits += num_hits
+        self.shared_prefix_misses += shared_prefix_misses
         if hits_by_source is None:
             return
         if sum(hits_by_source.values()) != num_hits:
