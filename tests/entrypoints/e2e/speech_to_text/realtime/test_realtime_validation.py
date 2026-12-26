@@ -5,6 +5,7 @@ import json
 import warnings
 from typing import cast
 
+import httpx
 import numpy as np
 import pybase64 as base64
 import pytest
@@ -302,26 +303,59 @@ async def test_commit_without_session_update_returns_error(model_name):
             assert "model_not_validated" in event.get("code", "")
 
 
+QWEN3_ASR_MODEL = "Qwen/Qwen3-ASR-0.6B"
+QWEN3_ASR_ARGS = [
+    "--enforce-eager",
+    "--max-model-len",
+    "2048",
+    "--hf-overrides",
+    json.dumps({"architectures": ["Qwen3ASRRealtimeGeneration"]}),
+] + ROCM_EXTRA_ARGS
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("The Rust frontend does not serve /v1/realtime")
+async def test_realtime_aborted_after_delta(mary_had_lamb_audio_chunks):
+    with RemoteOpenAIServer(
+        QWEN3_ASR_MODEL, QWEN3_ASR_ARGS, env_dict={"VLLM_SERVER_DEV_MODE": "1"}
+    ) as server:
+        async with websockets.connect(_get_websocket_url(server)) as ws:
+            assert (await receive_event(ws))["type"] == "session.created"
+            await send_event(ws, {"type": "session.update", "model": QWEN3_ASR_MODEL})
+            await send_event(ws, {"type": "input_audio_buffer.commit"})
+            # Leave input open so the session is still active at the pause.
+            for chunk in mary_had_lamb_audio_chunks[:50]:
+                await send_event(
+                    ws, {"type": "input_audio_buffer.append", "audio": chunk}
+                )
+            first = await receive_event(ws, timeout=360)
+            assert first["type"] == "transcription.delta", first
+
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    server.url_for("pause"), params={"mode": "abort"}
+                )
+                response.raise_for_status()
+            event = await receive_event(ws)
+            while event["type"] == "transcription.delta":
+                event = await receive_event(ws)
+            assert event["type"] == "error", event
+            assert event["code"] == "processing_error"
+
+
 @pytest.mark.asyncio
 async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks):
     """`language` and `prompt` from session.update must reach the Qwen3-ASR
     realtime prompt as `get_generation_prompt()` builds it for
     /v1/audio/transcriptions."""
-    model_name = "Qwen/Qwen3-ASR-0.6B"
-    server_args = [
-        "--enforce-eager",
-        "--max-model-len",
-        "2048",
-        "--hf-overrides",
-        json.dumps({"architectures": ["Qwen3ASRRealtimeGeneration"]}),
-    ] + ROCM_EXTRA_ARGS
+    model_name = QWEN3_ASR_MODEL
     sessions = {
         "language": {"language": "en"},
         "prompt": {"prompt": "Edison's phonograph."},
         "language+prompt": {"language": "en", "prompt": "Edison's phonograph."},
     }
 
-    with RemoteOpenAIServer(model_name, server_args) as remote_server:
+    with RemoteOpenAIServer(model_name, QWEN3_ASR_ARGS) as remote_server:
         ws_url = _get_websocket_url(remote_server)
 
         async def prompt_tokens(**session) -> int:
