@@ -128,8 +128,7 @@ class WorkerProfiler(ABC):
                 self._call_start()
 
     def step(self) -> None:
-        """Update the profiler state at each worker step,
-        to handle delayed starts and max iteration limits."""
+        """Advance the profiler before each worker iteration."""
         if not self._active:
             return
 
@@ -138,7 +137,7 @@ class WorkerProfiler(ABC):
         if (
             not self._running
             and self._delay_iters > 0
-            and self._active_iteration_count == self._delay_iters
+            and self._active_iteration_count == self._delay_iters + 1
         ):
             logger.info_once("Starting profiler after delay...")
             self._call_start()
