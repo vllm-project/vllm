@@ -25,7 +25,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
-from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+from vllm.models.inkling.nvidia.sconv_swa_attn import (
+    InklingConvState,
+    inkling_nixl_handoff,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
@@ -126,7 +129,11 @@ def _kv_cache_layer_config(
         ),
     )
     if sliding_window is not None:
-        return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
+        return SlidingWindowManager.layer_config(
+            spec,
+            sliding_window=sliding_window,
+            nixl_handoff=inkling_nixl_handoff(vllm_config),
+        )
     return FullAttentionManager.layer_config(spec)
 
 
