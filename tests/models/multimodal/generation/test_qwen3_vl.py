@@ -80,6 +80,47 @@ def test_deepstack_image_with_prompt_embeds(vllm_runner, monkeypatch, model_id):
         assert actual == expected
 
 
+@pytest.mark.core_model
+@pytest.mark.parametrize("model_id", [MODEL, "CohereLabs/North-Micro-Vision-Instruct"])
+def test_deepstack_image_embeds_without_vision_tower(vllm_runner, model_id):
+    """Image embeddings must work the same whether or not the tower is loaded."""
+
+    def generate(image_limit: int):
+        with vllm_runner(
+            model_id,
+            load_format="dummy",
+            hf_overrides={
+                "text_config": {"num_hidden_layers": 2},
+                "vision_config": {"depth": 1, "deepstack_visual_indexes": [0]},
+            },
+            max_model_len=1024,
+            enforce_eager=True,
+            enable_mm_embeds=True,
+            limit_mm_per_prompt={"image": image_limit, "video": 0},
+        ) as runner:
+            hf_config = runner.llm.model_config.hf_config
+            generator = torch.Generator().manual_seed(0)
+            image = {
+                # One 4x4-patch image: 4 tokens, each the visual features
+                # followed by the features of the one DeepStack level.
+                "image_embeds": torch.randn(
+                    4, 2 * hf_config.vision_config.out_hidden_size, generator=generator
+                ),
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+            }
+            prompt = {
+                "prompt_token_ids": [1, 2, 3, hf_config.image_token_id],
+                "multi_modal_data": {"image": image},
+            }
+            (output,) = runner.llm.generate(
+                prompt,
+                SamplingParams(temperature=0, max_tokens=4),
+            )
+            return output.outputs[0].token_ids
+
+    assert generate(image_limit=0) == generate(image_limit=1)
+
+
 def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:
     """Largest logprob difference of a top-k token between the miss and the hit,
     over the steps whose context is still the same (up to and including the first

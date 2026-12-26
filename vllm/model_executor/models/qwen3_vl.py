@@ -85,6 +85,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -164,7 +165,6 @@ from .utils import (
     AutoWeightsLoader,
     DeepStackEmbeddingMixin,
     PPMissingLayer,
-    StageMissingLayer,
     WeightsMapper,
     _merge_multimodal_embeddings,
     maybe_prefix,
@@ -1861,9 +1861,11 @@ class Qwen3VLForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "visual"),
             )
 
-        self.use_deepstack = hasattr(
-            config.vision_config, "deepstack_visual_indexes"
-        ) and not isinstance(self.visual, StageMissingLayer)
+        self.use_deepstack = (
+            hasattr(config.vision_config, "deepstack_visual_indexes")
+            and get_pp_group().is_first_rank
+            and multimodal_config.accepts_any_modality("image", "video")
+        )
         self.deepstack_num_level = (
             len(config.vision_config.deepstack_visual_indexes)
             if self.use_deepstack
@@ -1877,6 +1879,7 @@ class Qwen3VLForConditionalGeneration(
                 torch.zeros(
                     vllm_config.scheduler_config.max_num_batched_tokens,
                     config.text_config.hidden_size,
+                    device=get_runtime_scratch_device(),
                 )
                 for _ in range(self.deepstack_num_level)
             ]
@@ -1913,7 +1916,7 @@ class Qwen3VLForConditionalGeneration(
         num_tokens: int,
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
-            return None  # If vision tower is skipped
+            return None  # If DeepStack is disabled
         start = dbo_current_ubatch_token_offset()
         end = start + num_tokens
         if end > self.deepstack_input_embeds[0].size(0):
