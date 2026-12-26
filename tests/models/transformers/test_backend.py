@@ -48,6 +48,7 @@ from vllm.model_executor import model_loader
 from vllm.model_executor.layers import rotary_embedding
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -94,7 +95,6 @@ from vllm.model_executor.models.utils import (
     StageMissingLayer,
     WeightsMapper,
     _model_to_pp_missing_layer_names,
-    extract_layer_index,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -104,9 +104,12 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
-from vllm.models.deepseek_v4.attention import CompressedAttention
+from vllm.models.deepseek_v4.attention import CompressedAttention, DeepseekV4Indexer
+from vllm.models.deepseek_v4.compressor import (
+    DeepseekCompressor,
+    DeepseekV4CompressorKVScoreLinear,
+)
 from vllm.models.deepseek_v4.nvidia.flashmla import FlashMLACompressedAttention
-from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -1228,57 +1231,8 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
         backend._create_attention_instances()
 
 
-class RecordedCompressor(nn.Module):
-    """Stands in for `DeepseekCompressor`."""
-
-    def __init__(self, config, ratio):
-        super().__init__()
-        self.ape = nn.Parameter(torch.empty(ratio, config.head_dim))
-        self.fused_wkv_wgate = nn.Linear(
-            config.hidden_size, 2 * config.head_dim, bias=False
-        )
-        self.norm = nn.RMSNorm(config.head_dim)
-
-    def forward(self, kv_score, positions, rotary_emb):
-        self.num_tokens = len(kv_score), len(positions)
-
-
-class RecordedIndexer(nn.Module):
-    """Stands in for `DeepseekV4Indexer`."""
-
-    def __init__(self, config, ratio):
-        super().__init__()
-        self.compressor = RecordedCompressor(config, ratio)
-        self.wq_b = nn.Linear(config.q_lora_rank, 1, bias=False)
-        self.weights_proj = nn.Linear(config.hidden_size, 1, bias=False)
-        # vLLM's linear layers return their bias as well
-        self.weights_proj.register_forward_hook(lambda module, args, out: (out, None))
-
-    def forward(self, hidden_states, qr, kv_score, weights, positions, rotary_emb):
-        self.compressor(kv_score, positions, rotary_emb)
-        self.wq_b(qr)
-        assert len(weights) == len(hidden_states)
-        return qr, None, weights
-
-
-class RecordedCompressedAttention(CompressedAttention):
-    """Records what the backend builds and calls it with."""
-
-    get_padded_num_q_heads = forward_mqa = None
-
-    def __init__(self, vllm_config, prefix, scale, topk_indices_buffer):
-        nn.Module.__init__(self)
-        config = vllm_config.model_config.hf_config
-        self.scale, self.head_dim = scale, config.head_dim
-        self.n_local_heads = config.num_attention_heads
-        self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads))
-        self.rotary_emb = self.compressor = self.indexer = None
-        self._index_inputs = None, None, None
-        layer_type = config.layer_types[extract_layer_index(prefix)]
-        if ratio := config.compress_rates.get(layer_type):
-            self.compressor = RecordedCompressor(config, ratio)
-        if layer_type == "compressed_sparse_attention":
-            self.indexer = RecordedIndexer(config, ratio)
+class RecordedCompressedAttention(FlashMLACompressedAttention):
+    """Records what the model passes instead of running the kernels."""
 
     def attend(self, q, kv):
         self.num_tokens = len(q), len(kv)
@@ -1286,8 +1240,19 @@ class RecordedCompressedAttention(CompressedAttention):
         return q
 
 
+def record_compress(self, kv_score, positions, rotary_emb):
+    self.num_tokens = len(kv_score), len(positions)
+
+
+def record_index(self, hidden_states, qr, kv_score, weights, positions, rotary_emb):
+    self.compressor(kv_score, positions, rotary_emb)
+    self.wq_b(qr)
+    assert len(weights) == len(hidden_states)
+    return qr, None, weights
+
+
 @pytest.fixture
-def compressed_backend(monkeypatch) -> Base:
+def compressed_backend(monkeypatch, tp_init) -> Base:
     """A backend on DeepSeek-V4 with its attention built."""
     from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 
@@ -1297,19 +1262,28 @@ def compressed_backend(monkeypatch) -> Base:
         "compressed_sparse_attention",
         "compressed_sparse_attention",
     ]
-    hf_model = build_model("deepseek_v4", layer_types=layer_types)
-    config = hf_model.config
+    config = AutoConfig.for_model(
+        "deepseek_v4", num_hidden_layers=NUM_LAYERS, layer_types=layer_types
+    )
+    with torch.device("meta"):
+        hf_model = AutoModel.from_config(config)
     config._attn_implementation = VLLM_ATTN_IMPL
     compressor_cls = type(hf_model.layers[1].self_attn.compressor)
     # Older Transformers versions don't name it
     monkeypatch.setattr(
         compressor_cls, "kernel_layer_name", "KVCompressor", raising=False
     )
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(base, "current_platform", SimpleNamespace(is_cuda=lambda: True))
     monkeypatch.setattr(
         "vllm.models.deepseek_v4.nvidia.compressed_attention.select_compressed_attn_cls",
         lambda vllm_config: RecordedCompressedAttention,
     )
+    monkeypatch.setattr(DeepseekCompressor, "forward", record_compress)
+    # Its FP32 output has no meta kernel
+    monkeypatch.setattr(DeepseekV4CompressorKVScoreLinear, "forward", nn.Linear.forward)
+    monkeypatch.setattr(DeepseekV4Indexer, "forward", record_index)
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
 
     backend = Base.__new__(Base)
     nn.Module.__init__(backend)
@@ -1319,11 +1293,14 @@ def compressed_backend(monkeypatch) -> Base:
         use_mla=False,
         model_arch_config=[SimpleNamespace(head_size=config.head_dim)] * NUM_LAYERS,
         get_num_attention_heads=lambda parallel_config, arch_config: 4,
+        max_model_len=512,
     )
-    backend.vllm_config = SimpleNamespace(
-        model_config=backend.model_config,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    vllm_config = VllmConfig(
+        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
+        kernel_config=KernelConfig(enable_jit_warmup=False),
     )
+    vllm_config.model_config = backend.model_config
+    backend.vllm_config = vllm_config
     backend.parallel_config = backend.cache_config = None
     unquantized = [
         "model.layers.2.self_attn.compressor.indexer.q_b_proj",
@@ -1341,6 +1318,7 @@ def compressed_backend(monkeypatch) -> Base:
     backend.compressor_weights = [name for name in names if ".compressor." in name]
     for i, layer in enumerate(hf_model.layers):
         prefix, attention = f"model.layers.{i}.self_attn", layer.self_attn
+        attention.scaling = 0.5  # Not the default of vLLM's layer
         backend.attention_fusers[i] = (prefix, get_fuser(attention, AttentionFuser))
         if attention.compressor is not None:
             # Not from the cache, which would keep the patched class
@@ -1349,14 +1327,17 @@ def compressed_backend(monkeypatch) -> Base:
             attention.compressor = fuser.fuse(attention.compressor, prefix, None)
             stacked |= fuser.orig_to_new_stacked(prefix)
     backend.hf_to_vllm_mapper = WeightsMapper(orig_to_new_stacked=stacked)
-    with torch.device("meta"):
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
         backend._create_attention_instances()
+    for module in backend.modules():
+        if isinstance(module, LinearBase):
+            module.quant_method.process_weights_after_loading(module)
     return backend
 
 
 def test_unsupported_compressed_attention_is_rejected(compressed_backend, monkeypatch):
     """Full attention over a compressed layer's window would be silently wrong."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(base.current_platform, "is_cuda", lambda: False)
     with pytest.raises(NotImplementedError, match="only supports on CUDA"):
         compressed_backend._create_attention_instances()
 
@@ -1380,6 +1361,8 @@ def test_compressed_attention_gets_the_new_tokens_only(compressed_backend):
         assert output.shape == hidden_states.shape
         assert attention.sinks is attention.attn.attn_sink
         assert attention.attn.scale == attention.scaling
+        topk_buffer = compressed_backend._topk_indices_buffer
+        assert attention.attn.topk_indices_buffer is topk_buffer
         assert attention.attn.num_tokens == (num_tokens, num_tokens)
         if attention.compressor is not None:
             compressor = attention.attn.compressor
@@ -1393,7 +1376,8 @@ def test_compressed_attention_gets_the_new_tokens_only(compressed_backend):
 
 
 def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
-    """Every checkpoint name reaches the parameter that vLLM's layer applies."""
+    """Every checkpoint name reaches the parameter that vLLM's layer applies, and no
+    parameter is left out, which a quantized checkpoint would load without an error."""
     weights: dict[str, tuple[str, int | None]] = {
         "position_bias": ("compressor.ape", None),
         "kv_norm.weight": ("compressor.norm.weight", None),
@@ -1405,6 +1389,7 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
         "indexer.q_b_proj.weight": ("indexer.wq_b.weight", None),
         "indexer.selector.weights_proj.weight": ("indexer.weights_proj.weight", None),
     }
+    loaded = set()
     for name in compressed_backend.compressor_weights:
         attention, _, weight = name.partition(".compressor.")
         native, shard_id = weights[weight]
@@ -1412,42 +1397,14 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
         assert mapped is not None and mapped[1] == shard_id
         param = compressed_backend.get_parameter(mapped[0])
         assert param is compressed_backend.get_parameter(f"{attention}.attn.{native}")
+        loaded.add(param)
+    for layer in compressed_backend.model.layers:
+        attn = layer.self_attn.attn
+        assert set(attn.parameters()) - loaded == {attn.attn_sink}
 
     for i in (2, 3):
         name = f"model.layers.{i}.self_attn.attn.indexer.wq_b"
         assert compressed_backend.quant_config.is_layer_excluded(name)
-
-
-@pytest.mark.parametrize(
-    "layer_type",
-    [
-        "sliding_attention",
-        "heavily_compressed_attention",
-        "compressed_sparse_attention",
-    ],
-)
-def test_compressed_attention_stand_in_has_the_real_weights(
-    monkeypatch, tp_init, layer_type
-):
-    """A weight that `CompressedAttention` gains has to come from the Transformers model
-    too. A quantized checkpoint loads without a check for missing weights."""
-    config = AutoConfig.for_model(
-        "deepseek_v4", num_hidden_layers=1, layer_types=[layer_type]
-    )
-    vllm_config = VllmConfig(
-        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
-        kernel_config=KernelConfig(enable_jit_warmup=False),
-    )
-    vllm_config.model_config = SimpleNamespace(hf_config=config, max_model_len=512)
-    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
-    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
-    with set_current_vllm_config(vllm_config), torch.device("meta"):
-        real = FlashMLACompressedAttention(vllm_config, "layers.0.attn")
-        stand_in = RecordedCompressedAttention(vllm_config, "layers.0.attn", 1.0, None)
-    names, stand_in_names = (
-        {name for name, _ in m.named_parameters()} for m in (real, stand_in)
-    )
-    assert names == stand_in_names
 
 
 class EchoCompressedAttention(CompressedAttention):
