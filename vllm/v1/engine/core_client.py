@@ -31,6 +31,7 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.plugins.live_changes import LiveChangeResult
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
@@ -1558,6 +1559,28 @@ class AsyncMPClient(MPClient):
             "compute_weight_checksums", model
         )
         return [worker for workers in per_engine for worker in workers]
+
+    async def call_live_change_async(
+        self, name: str, args: tuple = ()
+    ) -> list[LiveChangeResult]:
+        """One result for each engine core, whatever happens on the others."""
+        replies = await asyncio.gather(
+            *[
+                self._call_utility_async("call_live_change", name, args, engine=engine)
+                for engine in self.core_engines
+            ],
+            return_exceptions=True,
+        )
+        results = []
+        for rank, reply in zip(self.engine_ranks_managed, replies, strict=True):
+            result = (
+                LiveChangeResult("unknown", error=repr(reply))
+                if isinstance(reply, BaseException)
+                else msgspec.convert(reply, LiveChangeResult)
+            )
+            result.rank = rank
+            results.append(result)
+        return results
 
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
