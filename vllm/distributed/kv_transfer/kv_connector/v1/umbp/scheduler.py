@@ -900,9 +900,11 @@ class UMBPStoreConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> UMBPConnectorMetadata:
         meta = UMBPConnectorMetadata(async_load=self.load_async)
-        reserved_store_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        reserved_store_keys = (
+            {key for event in self._store_events.values() for key in event.iter_keys()}
+            if self.store_enabled and not self.lazy_offload
+            else set()
+        )
         for request_id in scheduler_output.finished_req_ids:
             self._pending_loads.pop(request_id, None)
             self._load_specs.pop(request_id, None)
