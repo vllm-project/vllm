@@ -1281,8 +1281,7 @@ class MockMLAAttentionLayer(MLAAttention):
     testing MLA backends without the full layer infrastructure.
 
     Subclasses MLAAttention so that backends that filter
-    `static_forward_context` by `isinstance(layer, MLAAttention)` (e.g.
-    FlashInfer prefill, which reads sm_scale through that filter) see the
+    `static_forward_context` by `isinstance(layer, AttentionLayerBase)` see the
     mock as a real MLA layer. MLAAttention.__init__ is intentionally
     skipped — it would create its own impl/prefill_backend and self-register
     in static_forward_context, which fights what the test sets up below.
@@ -2114,9 +2113,7 @@ def run_attention_backend(
         )
         head_size = vllm_config.model_config.get_head_size()
         # Production MLA passes 1/sqrt(qk_head_dim) (the prefill scale) to the
-        # impl and forwards the same value to the prefill backend. FLASHINFER
-        # prefill reads sm_scale back from impl.scale via global_hyperparameters
-        # at plan() time, so impl.scale must agree with prefill_backend.scale.
+        # impl and forwards the same value to the prefill backend.
         scale = (qk_nope_head_dim + qk_rope_head_dim) ** -0.5
         impl = impl_cls(
             num_heads=num_heads,
