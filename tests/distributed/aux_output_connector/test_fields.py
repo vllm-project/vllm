@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -39,7 +40,9 @@ from vllm.distributed.aux_output_connector.object_store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     ObjectAuxOutputWorkerConnector,
+    configure_hidden_state_layers,
 )
+from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
@@ -660,6 +663,144 @@ def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
         assert set(store.objects) == {span[0], other[0]}
     finally:
         worker.close()
+
+
+class _FakeEagle3Model(torch.nn.Module, SupportsEagle3):
+    """Minimal SupportsEagle3 model without EagleModelMixin (e.g. DeepSeek-V3)."""
+
+    def __init__(self, default_layers: tuple[int, ...] = (1, 2)) -> None:
+        super().__init__()
+        self.configured_layers: tuple[int, ...] = ()
+        self._default_layers = default_layers
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.configured_layers = layers
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self._default_layers
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("layer_ids", [[0, 2], [0, 2, -1]])
+@pytest.mark.parametrize("window", [(0, 8), (2, 5)])
+def test_hidden_state_layers_preserve_order_and_snapshot_storage(
+    dist_init, dtype, layer_ids, window
+):
+    """Layer-scoped hidden_states survives source reuse and preserves layer order."""
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=layer_ids,
+            object_key_prefix="aux",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    model = _FakeEagle3Model()
+    worker = ObjectAuxOutputWorkerConnector(vllm_config=config, model=model)
+    assert worker.uses_aux_hidden_states
+    assert model.configured_layers == (0, 2)
+    worker.initialize_output_storage(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    batch = InputBatch.make_dummy(1, 8, InputBuffers(1, 8, torch.device("cpu")))
+    states = [torch.arange(32).reshape(8, 4).to(dtype) + i for i in (1, 2)]
+    final_hidden = torch.arange(32).reshape(8, 4).to(dtype) + 9
+    expected_list = states + ([final_hidden] if layer_ids[-1] == -1 else [])
+    start, end = window
+    expected = torch.stack(expected_list, dim=1)[start:end]
+    span = ("aux/@none/tail-test", start, end)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=batch.req_ids,
+            object_block_size=8,
+            object_windows={batch.req_ids[0]: window},
+        )
+    )
+    try:
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=(final_hidden, states))
+        )
+        assert pending is not None
+        assert pending.field_tensors_gpu[HIDDEN_STATES].shape == expected.shape
+        assert json.loads(pending.extra_metadata["hidden_state_layer_ids"]) == layer_ids
+        for state in states:
+            state.zero_()
+        final_hidden.zero_()
+        pending.enqueue_cpu_copy(
+            np.ones(1, dtype=np.int32), np.zeros(1, dtype=np.int32)
+        )
+        pending.process_output()
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes={batch.req_ids[0]: [span]},
+            )
+        )
+        store = DictObjectStore.created[-1]
+        got, token_ids, positions = read_aux_tensors(
+            store, [span], HIDDEN_STATES, timeout_s=5
+        )
+        assert got.dtype == dtype
+        assert torch.equal(got, expected)
+        np.testing.assert_array_equal(token_ids, batch.input_ids.numpy()[start:end])
+        np.testing.assert_array_equal(positions, np.arange(start, end))
+    finally:
+        worker.close()
+
+
+def test_hidden_state_layers_snapshot_rejects_missing_layers_and_short_rows():
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[0, 2], object_key_prefix="aux"
+        )
+    )
+    capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
+    states = [torch.zeros(3, 4), torch.zeros(3, 4)]
+    with pytest.raises(ValueError, match="configured layer IDs"):
+        capturer.snapshot(3, FieldCaptureContext(hidden_states=(None, states[:1])))
+    with pytest.raises(ValueError, match="scheduled rows"):
+        capturer.snapshot(4, FieldCaptureContext(hidden_states=(None, states)))
+
+
+def test_hidden_state_layer_export_validation_and_eagle3_compat():
+    # Final-only [-1] does not require SupportsEagle3 or model taps.
+    final_cfg = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[-1], object_key_prefix="aux"
+        )
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=final_cfg, model=torch.nn.Linear(4, 4)
+    )
+    assert worker.uses_aux_hidden_states is False
+
+    with pytest.raises(ValueError, match="SupportsEagle3"):
+        configure_hidden_state_layers(torch.nn.Linear(4, 4), (1,))
+
+    # SupportsEagle3 without EagleModelMixin works and honors num_hidden_layers.
+    model = _FakeEagle3Model(default_layers=(1, 2))
+    configure_hidden_state_layers(model, (1, 2), num_hidden_layers=4)
+    assert model.configured_layers == (1, 2)
+
+    with pytest.raises(ValueError, match="exceed the model's layer count"):
+        configure_hidden_state_layers(model, (5,), num_hidden_layers=4)
+
+    # Matching EAGLE3 drafter layers are accepted without mutating taps; mismatch fails.
+    model.configured_layers = ()
+    spec = SimpleNamespace(uses_aux_hidden_states=True, draft_model_config=None)
+    configure_hidden_state_layers(model, (1, 2), num_hidden_layers=4, spec_config=spec)
+    assert model.configured_layers == ()
+
+    with pytest.raises(ValueError, match="must match the drafter's auxiliary layers"):
+        configure_hidden_state_layers(
+            model, (1, 3), num_hidden_layers=4, spec_config=spec
+        )
 
 
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():

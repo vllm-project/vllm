@@ -157,11 +157,14 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 | `enable_return_routed_experts` | Capture routed experts. |
 | `enable_return_hidden_states` | Store final LM-head inputs as `hidden_states`; requires `object_key_prefix`. |
 | `return_topk_logprobs` | Store raw top-k logprobs and token IDs; requires `object_key_prefix`. |
+| `hidden_state_layer_ids` | Export ordered layers in `hidden_states` (`[rows, layers, hidden_size]`); nonnegative IDs use EAGLE layer-boundary indices (requires `SupportsEagle3` and `PP == 1`), optional trailing `-1` selects the final post-norm LM-head input. Requires `object_key_prefix`. |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |
 
 With object-store delivery enabled for any auxiliary field, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
+
+When `hidden_state_layer_ids` is set, read the exported `[rows, layers, hidden_size]` tensor with `read_aux_tensors(store, output.aux_objects, "hidden_states")`; objects also record JSON `hidden_state_layer_ids` metadata. When an EAGLE3 drafter is active, nonnegative layer IDs must match its configured taps.
 
 ## Supported models
 
