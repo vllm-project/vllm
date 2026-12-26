@@ -43,6 +43,8 @@ Unlike built-in logits processors, custom logits processors may require configur
 
 ### Example Custom Logits Processor Implementation
 
+For a working example with speculative decoding, see [UTF-8 validity for ByteLevel BPE](../../examples/features/logits_processor/utf8.py). Register `UTF8LogitsProcessor` and opt in per request with `SamplingParams(extra_args={"utf8": True})`. Each verification row uses the committed output and only the drafts preceding that row in the same request.
+
 The contrived example below implements a custom logits processor which masks out all tokens except for one (`target_token`) for the requests that enable it. The processor is disabled for any request that does not specify `target_token`; `add_request()` reports this via its return value, so the sampler can skip the logits-processing pipeline entirely when no request enables the processor. To determine whether the logits processor is enabled and which token to leave unmasked, the processor checks `SamplingParams.extra_args` for a `target_token` custom argument associated with each request:
 
 ??? code "Example custom logits processor definition"
