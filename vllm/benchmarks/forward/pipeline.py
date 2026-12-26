@@ -307,6 +307,8 @@ class PipelineBench(ForwardBench):
                         group=pp.device_group,
                     ).wait()
             torch.accelerator.synchronize()
+            if torch_profile:
+                time.sleep(0.05)  # Late GPU records; see `profile_graph`.
         if profile and not torch_profile:
             torch.cuda.profiler.stop()
             return
