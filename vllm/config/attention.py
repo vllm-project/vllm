@@ -40,6 +40,49 @@ class HiSparseConfig:
     `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
     with them through `MultiConnector`."""
 
+    shared_hot_pool: bool = False
+    """Use a single GPU-wide shared exact-LRU hot pool (PureLRU) across all
+    active requests and sparse layers instead of static per-request,
+    per-layer hot-buffer partitions."""
+
+    shared_hot_pool_gib: float | None = Field(default=None, gt=0)
+    """Explicit HBM budget in GiB for the GPU-wide shared hot pool when
+    `shared_hot_pool=True`. Defaults to the equivalent total hot-buffer budget
+    (`max_num_seqs * device_buffer_size * num_sparse_layers`)."""
+
+    lookahead_layers: int = Field(default=0, ge=0)
+    """Number of decoder layers ahead of a sparse attention layer (e.g., Qwen4
+    QSA) to launch asynchronous KV prefetch on the shared PureLRU pool's copy
+    stream. Setting this to 2 overlaps host/NVMe KV gathers with 2 intermediate
+    GDN + MoE layers (following MiniMax MFlashKV). Requires
+    `shared_hot_pool=True`. Defaults to 0 (disabled)."""
+
+    lookahead_mode: Literal["speculative", "deterministic"] = "speculative"
+    """How a sparse attention layer consumes its lookahead prefetch:
+    - "speculative" (default): zero-retraining, 100% bit-exact. Runs the exact
+      indexer at layer L and resolves against the PureLRU pool where predicted
+      units are already HBM hits; only residual misses are synchronously
+      gathered.
+    - "deterministic": reuses the lookahead-predicted block selection at layer
+      L (skipping layer-L top-k scoring and avoiding critical-path cold gathers;
+      intended for lookahead-trained checkpoints or approximate evaluation)."""
+
+    nvme_offload_dir: str | None = None
+    """Optional directory for a 4 KiB-aligned Direct-I/O (O_DIRECT) NVMe cold
+    tier backing the shared PureLRU hot pool's pluggable miss-filler hook.
+    Requires `shared_hot_pool=True`."""
+
+    nvme_io_threads: int = Field(default=16, ge=1)
+    """Number of worker threads issuing concurrent 4 KiB-aligned NVMe reads
+    when `nvme_offload_dir` is configured."""
+
+    prefetch_copy_engine: bool = True
+    """Use the GPU hardware Copy Engine (parallel DDR5 staging pack + single
+    contiguous `cudaMemcpyAsync` H2D DMA + HBM D2D scatter) for asynchronous
+    lookahead prefetch instead of SM-based gather kernels. Eliminates SM
+    contention with concurrent GDN + MoE `cuBLASLt` GEMMs when
+    `lookahead_layers > 0`. Set to False to fall back to SM gather kernels."""
+
 
 @config
 class AttentionConfig:

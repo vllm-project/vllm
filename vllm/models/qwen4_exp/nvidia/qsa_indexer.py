@@ -54,11 +54,18 @@ def apply_qsa_rope(
         )
         return tensor.reshape(shape)
 
-    rotated = rotary_emb.apply_rotary_emb.forward_cuda(
-        tensor[..., :rotary_dim],
-        cos,
-        sin,
-    )
+    try:
+        rotated = rotary_emb.apply_rotary_emb.forward_cuda(
+            tensor[..., :rotary_dim],
+            cos,
+            sin,
+        )
+    except ModuleNotFoundError:
+        rotated = rotary_emb.apply_rotary_emb.forward_native(
+            tensor[..., :rotary_dim],
+            cos,
+            sin,
+        )
     return torch.cat((rotated, tensor[..., rotary_dim:]), dim=-1)
 
 
@@ -441,6 +448,68 @@ class QSAIndexer(nn.Module):
                 self.topk_backend,
             )
         return out, main_outputs
+
+    def predict_decode_blocks(
+        self,
+        projected_q: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor,
+    ) -> int:
+        """Read-only decode block prediction for cross-layer lookahead prefetch.
+
+        Scores `projected_q` against historical compressed blocks already present
+        in `compressed_key_cache` without mutating any indexer or KV cache
+        state. Returns the number of decode tokens written into `out`, or 0
+        when the current step is not an eligible pure-decode batch.
+        """
+        if self.skip_topk:
+            return 0
+        metadata = self._metadata()
+        if metadata is None:
+            return 0
+        raw_metadata, compressed_metadata = metadata
+        num_tokens = raw_metadata.num_actual_tokens
+        num_decode_tokens = compressed_metadata.num_decode_tokens
+        decode_query_len = compressed_metadata.decode_query_len
+        num_decodes = compressed_metadata.num_decodes
+        if (
+            num_decode_tokens <= 0
+            or num_decode_tokens != num_tokens
+            or num_decodes * decode_query_len != num_decode_tokens
+            or num_decode_tokens > out.shape[0]
+        ):
+            return 0
+
+        from .ops.qsa_indexer import qsa_select_paged_decode
+
+        q = projected_q[:num_decode_tokens].reshape(
+            -1, self.index_n_heads, self.index_head_dim
+        )
+        q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
+        q = apply_qsa_rope(self.rotary_emb, positions[..., :num_decode_tokens], q)
+        q = q.to(self.indexer_dtype)
+
+        # Restrict to compressed blocks completed in prior steps so lookahead
+        # never reads an open group whose compressed key is written at layer L.
+        already_written = (
+            raw_metadata.logical_positions[:num_decode_tokens] // self.compress_ratio
+        ).to(compressed_metadata.visible_blocks.dtype)
+        visible_blocks = torch.minimum(
+            compressed_metadata.visible_blocks[:num_decode_tokens],
+            already_written,
+        )
+        qsa_select_paged_decode(
+            q,
+            self.compressed_key_cache.kv_cache,
+            compressed_metadata.block_table[:num_decodes],
+            visible_blocks,
+            self.token_topk,
+            self.compress_ratio,
+            decode_query_len,
+            out[:num_decode_tokens],
+            self.topk_backend,
+        )
+        return num_decode_tokens
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]
