@@ -35,6 +35,15 @@ The FP8 types typically supported in hardware have two distinct representations,
     [`KernelConfig`](../../../cli/serve.md#kernelconfig) in the CLI
     reference and shown by `vllm serve --help=KernelConfig`.
 
+## Pre-quantized Ling checkpoints
+
+`inclusionAI/Ling-3.0-tiny-fp8` can be loaded directly with
+`vllm serve inclusionAI/Ling-3.0-tiny-fp8 --trust-remote-code`.
+vLLM reads its FP8 configuration automatically. The checkpoint's
+`modules_to_not_convert` entries for `q_a_proj` and `kv_a_proj_with_mqa`
+also keep their fused MLA projection, `fused_qkv_a_proj`, in BF16.
+No additional exclusion entry is required in the checkpoint configuration.
+
 ## Installation
 
 To produce performant FP8 quantized models with vLLM, you'll need to install the [llm-compressor](https://github.com/vllm-project/llm-compressor/) library:
