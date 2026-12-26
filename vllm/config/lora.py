@@ -11,6 +11,7 @@ from vllm.config.kernel import MEGA_MOE_BACKENDS, KernelConfig
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig
@@ -61,7 +62,8 @@ class LoRAConfig:
     """Maximum number of LoRAs to store in CPU memory. Must be >= than
     `max_loras`."""
     lora_dtype: torch.dtype | LoRADType = "auto"
-    """Data type for LoRA. If auto, will default to base model dtype."""
+    """Data type for LoRA. If auto, will default to base model dtype. On CUDA and
+    ROCm, an explicit value must match the base model dtype."""
     target_modules: list[str] | None = None
     """Restrict LoRA to specific module suffixes (e.g., ["o_proj", "qkv_proj"]).
     An explicit list takes precedence over `enable_lora_embedding_modules`."""
@@ -249,6 +251,18 @@ class LoRAConfig:
             self.lora_dtype = model_config.dtype
         elif isinstance(self.lora_dtype, str):
             self.lora_dtype = getattr(torch, self.lora_dtype)
+
+        # The Triton LoRA kernels need weights in the dtype of the activations.
+        if (
+            model_config.runner_type != "draft"
+            and self.lora_dtype != model_config.dtype
+            and current_platform.get_punica_wrapper().endswith("PunicaWrapperGPU")
+        ):
+            raise ValueError(
+                f"lora_dtype ({self.lora_dtype}) must match the model dtype "
+                f"({model_config.dtype}) on this platform. Use lora_dtype='auto' "
+                "to follow the model dtype."
+            )
 
         architectures = getattr(model_config, "architectures", None) or []
         # Inkling2 has no Lamport fused-collective path.

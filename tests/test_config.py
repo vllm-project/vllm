@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
-from tests.config_utils import create_test_vllm_config
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -610,6 +610,36 @@ def test_lora_allowed_for_drafter_without_lora_support():
     lora_config = LoRAConfig()
     lora_config.verify_with_model_config(draft_config)
     assert lora_config.lora_dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Only the Triton kernels need this"
+)
+@pytest.mark.parametrize(
+    "dtype, lora_dtype", [("float16", "bfloat16"), ("bfloat16", "float16")]
+)
+def test_lora_dtype_mismatch_rejected_at_config_time(dtype, lora_dtype):
+    with pytest.raises(ValidationError, match="must match the model dtype"):
+        LLM(
+            model=create_test_model_config().model,
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            dtype=dtype,
+            enable_lora=True,
+            lora_dtype=lora_dtype,
+            max_model_len=128,
+            gpu_memory_utilization=0.3,
+        )
+
+
+def test_lora_dtype_may_differ_from_drafter_dtype():
+    """A bfloat16 draft can run next to a float16 target."""
+    lora_config = LoRAConfig(lora_dtype="float16")
+    lora_config.verify_with_model_config(create_test_model_config(dtype="float16"))
+    lora_config.verify_with_model_config(
+        create_test_model_config(runner="draft", dtype="bfloat16")
+    )
+    assert lora_config.lora_dtype == torch.float16
 
 
 @pytest.mark.parametrize("enable_tower_connector_lora", [False, True])
