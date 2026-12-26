@@ -79,6 +79,7 @@ def make_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
+            hash_algo="sha256",
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,

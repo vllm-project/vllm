@@ -168,6 +168,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
     mgr._hash_seed = "0"
+    mgr._hash_algo = "sha256"
     mgr._finished_jobs = []
     mgr._failed_req_ids = set()
     mgr._fetching = {}
@@ -225,7 +226,10 @@ def _init_offloading_spec(
 ) -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
-        config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
+        config=SimpleNamespace(
+            parallel=SimpleNamespace(data_parallel_index=0),
+            cache=SimpleNamespace(hash_algo="sha256"),
+        ),
         async_init=False,
         blocks_per_chunk=1,
         store_triggers=store_triggers,
@@ -847,6 +851,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
         transport=FakeDataTransport(),
         local_block_len=4096,
         local_hash_seed="0",
+        local_hash_algo="sha256",
         conn=conn,
     )
     _activate(session, conn, peer_id=peer)
@@ -932,6 +937,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
         transport=FakeDataTransport(),
         local_block_len=4096,
         local_hash_seed="0",
+        local_hash_algo="sha256",
         conn=conn,
     )
     _activate(session, conn, peer_id=peer)
@@ -2988,7 +2994,8 @@ class TestBindHostPortDefaults:
             blocks_per_chunk=1,
             store_triggers=(StoreTrigger.ON_COMPUTE,),
             config=SimpleNamespace(
-                parallel=SimpleNamespace(data_parallel_index=dp_index)
+                parallel=SimpleNamespace(data_parallel_index=dp_index),
+                cache=SimpleNamespace(hash_algo="sha256"),
             ),
         )
         return P2PSecondaryTierManager(spec, _parent_ctx(memoryview(b"")), **kwargs)
@@ -3546,6 +3553,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
         transport=FakeDataTransport(),
         local_block_len=4096,
         local_hash_seed="0",
+        local_hash_algo="sha256",
         conn=conn,
     )
     _activate(session, conn, peer_id=peer)
@@ -4540,6 +4548,7 @@ class TestFailedRequestIsolation:
             transport=FakeDataTransport(),
             local_block_len=4096,
             local_hash_seed="0",
+            local_hash_algo="sha256",
             conn=conn,
         )
         _activate(session, conn, peer_id=peer)

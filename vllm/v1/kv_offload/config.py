@@ -94,6 +94,8 @@ class OffloadingCacheConfig:
     tokens_per_hash: int
     # Blocks coalesced into one offload chunk.
     blocks_per_chunk: int
+    # Algorithm of the block hashes (`--prefix-caching-hash-algo`).
+    hash_algo: str
 
 
 @dataclass(frozen=True, slots=True)

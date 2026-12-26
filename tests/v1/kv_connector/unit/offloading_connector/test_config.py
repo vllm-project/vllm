@@ -790,6 +790,16 @@ def test_group_carries_the_chunks_the_tier_keeps_per_request(
     assert offloading_config.groups[0].sliding_window_size_in_chunks == window_chunks
 
 
+def test_cache_config_carries_the_hash_algorithm():
+    """A tier that shares blocks compares it: equal seeds do not imply equal hashes."""
+    vllm_config = _make_vllm_config()
+    vllm_config.cache_config.prefix_caching_hash_algo = "sha256_cbor"
+
+    offloading_config = build_offloading_config(vllm_config, _make_kv_cache_config())
+
+    assert offloading_config.cache.hash_algo == "sha256_cbor"
+
+
 def test_model_config_carries_the_longest_request():
     """The capacity estimate of a tier holds at max_model_len, so it must travel.
 

@@ -46,6 +46,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         cache=OffloadingCacheConfig(
             tokens_per_hash=kwargs.get("tokens_per_hash", 16),
             blocks_per_chunk=kwargs.get("blocks_per_chunk", 1),
+            hash_algo="sha256",
         ),
         parallel=OffloadingParallelConfig(
             rank=kwargs.get("rank", 0),

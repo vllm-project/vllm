@@ -128,6 +128,8 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        HASH_ALGO: The peer's prefix-cache hash algorithm, which must match for
+            the same reason. Absent from peers that predate the field.
         TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
             on, keyed by wire name (see
             DataTransport.connect_compat_fields). A key absent from the dict
@@ -142,6 +144,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    HASH_ALGO = "hash_algo"
     TRANSPORT_COMPAT = "transport_compat"
 
     @staticmethod

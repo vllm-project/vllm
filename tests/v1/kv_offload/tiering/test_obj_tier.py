@@ -94,7 +94,7 @@ def _make_offloading_config(
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test/model", dtype="float16"),
         cache=OffloadingCacheConfig(
-            tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk
+            tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk, hash_algo="sha256"
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
