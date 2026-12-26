@@ -359,6 +359,18 @@ class DraftModelSpeculator(BaseSpeculator):
         DraftLogitsCache.row_mapping."""
         return False
 
+    def draft_logits_vocab_size(self) -> int:
+        """Vocabulary width of the draft logits cache.
+
+        rejection_sample() requires the cached proposal to be no wider than the
+        target logits it verifies against, and the cache must also be wide
+        enough for every column the speculator writes. Speculators that emit
+        the draft's full lm_head width (the default `compute_draft_logits`)
+        cannot narrow it; DFlash2 writes only its top-k candidate columns and
+        overrides this.
+        """
+        return self.vocab_size
+
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
@@ -371,7 +383,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
             self.num_speculative_steps,
-            self.vocab_size,
+            self.draft_logits_vocab_size(),
             dtype=dtype,
             fill=fill,
             device=self.device,

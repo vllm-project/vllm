@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
@@ -563,6 +564,106 @@ def test_dflash2_rejects_conflicting_sample_from_anchor(monkeypatch):
         pytest.raises(ValueError, match="Conflicting sample_from_anchor"),
     ):
         DFlash2Qwen3Model(vllm_config=vllm_config)
+
+
+def test_selector_cache_is_capped_at_the_candidate_vocabulary(monkeypatch):
+    """The proposal cache must not be wider than the target's logits.
+
+    rejection_sample() asserts `draft_logits.size(-1) <= vocab_size`, and the
+    Inkling-2 target trims its logits to the unpadded vocab while the DFlash2
+    speculator declares the padded one. The cache only ever holds candidate
+    ids, which the candidate head already restricts to min(target, draft), so
+    sizing it to that cap keeps the assertion meaningful (#75376).
+    """
+    _stub_base(monkeypatch, None)
+    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator.model = SimpleNamespace(
+        candidate_logits_processor=SimpleNamespace(vocab_size=11)
+    )
+
+    assert speculator.vocab_size == 17
+    assert speculator.draft_logits_vocab_size() == 11
+
+    # A draft narrower than its candidate cap keeps its own width; the base
+    # class default is the plain draft vocab.
+    speculator.model.candidate_logits_processor.vocab_size = 23
+    assert speculator.draft_logits_vocab_size() == 17
+
+    # Any other speculator keeps the plain draft vocab (the full lm_head width
+    # it writes), so the base class default is unchanged.
+    assert DFlashSpeculator.draft_logits_vocab_size(speculator) == 17
+
+
+def _alloc_speculator(monkeypatch, model):
+    """Run `_init_draft_logits()` on a stubbed speculator with `model` attached."""
+    _stub_base(monkeypatch, None)
+    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
+    speculator.device = torch.device("cpu")
+    speculator.model = model
+    # No TP sharding on CPU: the cache is plain [max_num_reqs, steps, vocab].
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.spec_decode.speculator.batch_sharded_sampling_enabled",
+        lambda *_a, **_kw: False,
+    )
+    speculator._init_draft_logits(target_model=None)
+    return speculator
+
+
+def test_selector_cache_is_allocated_at_the_candidate_vocabulary(monkeypatch):
+    """The allocated cache -- not just the hook -- must respect the cap.
+
+    This is the assertion that fails on main for the reported reason (#75376):
+    the cache is 17 wide while the candidate head only emits ids < 11.
+    """
+    speculator = _alloc_speculator(
+        monkeypatch,
+        SimpleNamespace(candidate_logits_processor=SimpleNamespace(vocab_size=11)),
+    )
+
+    assert speculator.draft_logits.values.shape == (2, 4, 11)
+    assert speculator.draft_logits.values.dtype == torch.float32
+    assert torch.isneginf(speculator.draft_logits.values).all()
+
+
+@pytest.mark.parametrize(
+    "model_module, model_cls",
+    [
+        pytest.param(
+            "vllm.models.beam.nvidia.dflash2", "DFlash2BeamForCausalLM", id="beam"
+        ),
+        pytest.param(
+            "vllm.model_executor.models.qwen3_dspine",
+            "DSpineQwen3ForCausalLM",
+            id="dspine",
+        ),
+    ],
+)
+def test_selector_cache_keeps_draft_width_without_candidate_head(
+    monkeypatch, model_module, model_cls
+):
+    """Models that score the full draft vocab have no `candidate_logits_processor`.
+
+    DFlash2BeamForCausalLM and DSpineQwen3ForCausalLM expose `logits_processor`
+    instead, and both run on this speculator (DSpineSpeculator subclasses it).
+    With `draft_sample_method="probabilistic"` the cache is allocated at startup,
+    so a missing candidate head must not raise.
+
+    Each case uses an instance of the real class so that a candidate head added
+    to either model later is caught here.
+    """
+    # Imported lazily: the NVIDIA beam module only loads on NVIDIA platforms.
+    cls = getattr(importlib.import_module(model_module), model_cls)
+    # Built without `__init__`, so no weights are loaded; attach the one
+    # attribute each class sets in `__init__` that the hook can observe.
+    model = cls.__new__(cls)
+    model.logits_processor = SimpleNamespace(vocab_size=17)
+
+    speculator = _alloc_speculator(monkeypatch, model)
+
+    assert not hasattr(model, "candidate_logits_processor")
+    assert speculator.draft_logits_vocab_size() == 17
+    assert speculator.draft_logits.values.shape == (2, 4, 17)
 
 
 def _dflash2_hf_config(dflash_flag, top_level_flag, block_size):
