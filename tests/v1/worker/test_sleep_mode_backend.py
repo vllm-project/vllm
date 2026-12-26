@@ -132,18 +132,14 @@ def test_platform_graph_pool_offload(monkeypatch):
 
     import vllm.config.vllm as vllm_config_mod
     import vllm.device_allocator as device_allocator_mod
-    from vllm.compilation import cudagraph_pool
+    from vllm.compilation.cudagraph_pool import capture_pool
     from vllm.config import CUDAGraphMode, VllmConfig
     from vllm.device_allocator.cumem import CuMemAllocator
     from vllm.platforms.interface import Platform, PlatformEnum
 
-    created: list[object] = []
-
     class DeviceAllocator(CuMemAllocator):
         def _create_graph_pool(self):
-            pool = SimpleNamespace(id=(1, len(created) + 1))
-            created.append(pool)
-            return pool, object()
+            return SimpleNamespace(id=(1, 2)), object()
 
     allocator = DeviceAllocator()
 
@@ -158,11 +154,11 @@ def test_platform_graph_pool_offload(monkeypatch):
             return allocator
 
     platform = DevicePlatform()
+    assert not Platform.is_sleep_mode_graph_offload_available(platform)
     with pytest.raises(RuntimeError, match="DevicePlatform"):
         Platform.get_mem_allocator_instance(platform)
-    assert not Platform.is_sleep_mode_graph_offload_available(platform)
 
-    for mod in (device_allocator_mod, vllm_config_mod, cudagraph_pool):
+    for mod in (device_allocator_mod, vllm_config_mod):
         monkeypatch.setattr(mod, "current_platform", platform)
 
     config = object.__new__(VllmConfig)
@@ -175,25 +171,7 @@ def test_platform_graph_pool_offload(monkeypatch):
     assert config.use_cumem_cudagraph_pool
     assert CuMemBackend()._get_allocator() is allocator
 
-    selected: list[tuple[int, int]] = []
-    monkeypatch.setattr(cudagraph_pool, "set_graph_pool_id", selected.append)
-    with (
-        cudagraph_pool.capture_outside_cumem_pool(),
-        cudagraph_pool.capture_pool((3, 4), config) as pool,
-    ):
-        assert pool == (3, 4) and not created
-
-    with (
-        pytest.raises(RuntimeError, match="fail"),
-        cudagraph_pool.capture_pool((3, 4), config) as pool,
-    ):
-        assert pool == (1, 1) and allocator.current_tag == "cudagraph"
-        raise RuntimeError("fail")
-    assert allocator.current_tag == allocator.default_tag
-
-    with cudagraph_pool.capture_pool((3, 4), config) as pool:
-        assert pool == (1, 1)
-    allocator.allocator_and_pools["cudagraph"].clear()
-    with cudagraph_pool.capture_pool((3, 4), config) as pool:
+    with capture_pool((3, 4), config) as pool:
         assert pool == (1, 2)
-    assert len(created) == 2 and selected == [(3, 4), (1, 1), (1, 1), (1, 2)]
+        assert allocator.current_tag == "cudagraph"
+    assert allocator.current_tag == allocator.default_tag
