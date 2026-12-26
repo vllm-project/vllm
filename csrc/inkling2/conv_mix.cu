@@ -156,7 +156,7 @@ __device__ __forceinline__ uint32_t loadAcquireGpu(uint32_t const* ptr) {
 }
 
 __device__ __forceinline__ bool readLater(ConvMixParams const& p, int t) {
-  if (p.slots[t] < 0) return false;
+  if (p.slots[t] < (int64_t(1) << p.blockShift)) return false;
   int const next = t + p.tailRows;
   if (next >= p.batchTokens || p.slots[next] < 0 ||
       p.queryStart[next] != p.queryStart[t])
@@ -642,7 +642,7 @@ __global__ void __launch_bounds__(Config<Q, RowVecs>::kThreads + 32, 1)
 #pragma unroll
       for (int k = 0; k < kTaps - 2; ++k) window[k][v] = window[k + 1][v];
       window[kTaps - 2][v] = curRaw;
-      if (valid) {
+      if (slot >= (1 << blockShift)) {
         *reinterpret_cast<uint4*>(
             p.cache + (slot >> blockShift) * p.cacheBlockStride +
             (slot & blockMask) * p.cacheSlotStride + cacheCols[v]) = curRaw;

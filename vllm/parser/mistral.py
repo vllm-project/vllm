@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from enum import Enum, auto
 from random import choices
 from string import ascii_letters, digits
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import ijson
 import regex as re
@@ -440,9 +440,16 @@ class MistralParser(ParserEngine):
         template = grammar_factory.select_jinja_template()
 
         try:
+            # Pass `request.messages` directly (matching
+            # MistralTokenizer.apply_chat_template) instead of round-tripping
+            # through `model_dump()`, which triggers
+            # PydanticSerializationUnexpectedValue warnings on materialized
+            # `tool_calls` lists / post-processed dict arguments and
+            # re-serializes long histories.
             mistral_request = MistralChatCompletionRequest.from_openai(
+                messages=cast(Any, request.messages),
                 **request.model_dump(
-                    include={"messages", "tools", "tool_choice", "parallel_tool_calls"},
+                    include={"tools", "tool_choice", "parallel_tool_calls"},
                     exclude_none=True,
                 ),
                 response_format=response_format,

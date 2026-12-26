@@ -25,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     RSWAManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -133,7 +134,7 @@ def test_mamba_retirement_crosses_null_gaps():
         assert committed.ref_cnt == in_flight.ref_cnt == 1
         assert pool.get_num_free_blocks() == 5
 
-    manager.free("r")
+    pool.free_blocks(manager.pop_blocks_for_free("r"))
     manager.req_to_blocks["r"] = pool.get_new_blocks(2)
     manager.remove_skipped_blocks("r", processed_computed_tokens=5)
     assert manager.req_to_blocks["r"][0].is_null
@@ -172,7 +173,7 @@ def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
 
     # Five speculative blocks, current/previous states, and bounded in-flight states.
     assert peak_held == 7 + in_flight_chunks
-    manager.free("r")
+    pool.free_blocks(manager.pop_blocks_for_free("r"))
     assert pool.get_num_free_blocks() == initial_free
 
 
@@ -222,13 +223,19 @@ def test_mamba_checkpoint_admission_matches_allocation(
 
     admission_estimate = estimate(prompt_tokens, computed_tokens, True)
     allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
-    assert request_id in manager._checkpoints
 
     free_before = pool.get_num_free_blocks()
     manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
+        None,
+        computed_tokens,
+        prompt_tokens,
+    )
     allocated = free_before - pool.get_num_free_blocks()
 
     assert admission_estimate == allocation_estimate == allocated
+    assert ckpt is not None
+    pool.free_blocks([ckpt[1]])
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2, 3])
@@ -269,27 +276,32 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
         free_before = pool.get_num_free_blocks()
         manager.allocate_new_blocks("r", end, end)
-        assert free_before - pool.get_num_free_blocks() == estimate
+        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
         manager.cache_blocks(
             request,
             end,
             retention_interval=retention_interval,
             replay_boundaries=(5 * block_size,),
         )
+        assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
+        return ckpt
 
-    step(0, first_chunk_blocks * block_size)
+    first_ckpt = step(0, first_chunk_blocks * block_size)
+    if first_ckpt is not None:
+        pool.free_blocks([first_ckpt[1]])
     speculative_blocks = manager.req_to_blocks["r"][-num_speculative_blocks:]
     manager.new_step_starts()
-    step(first_chunk_blocks * block_size, prompt_tokens)
+    ckpt = step(first_chunk_blocks * block_size, prompt_tokens)
 
-    checkpoint_position, checkpoint_idx = manager._checkpoints["r"]
-    checkpoint_block = manager.req_to_blocks["r"][checkpoint_idx]
-    assert all(
-        b.block_hash is None or b is checkpoint_block for b in speculative_blocks
-    )
+    assert ckpt is not None
+    offset, checkpoint_block = ckpt
+    checkpoint_position = first_chunk_blocks * block_size + offset
+    assert checkpoint_block not in manager.req_to_blocks["r"]
+    assert all(b.block_hash is None for b in speculative_blocks)
     block_hash = request.block_hashes[checkpoint_position // block_size - 1]
     assert pool.get_cached_block(block_hash, [0]) == [checkpoint_block]
+    pool.free_blocks([checkpoint_block])
 
 
 def get_sliding_window_manager(
@@ -423,6 +435,66 @@ def test_dflash_window_admission_reserves_at_most_the_request_span(
         new_dflash_window_layer(), num_gpu_blocks=64, max_admission_blocks=12
     )
     assert manager.get_num_blocks_to_reserve("r", num_tokens) == num_reserved_blocks
+
+
+def test_sparse_swa_capped_admission_defers_same_step_hit():
+    """Capped admission defers hits cached in the same step when
+    `same_step_hits=False`, then admits them once the next step starts."""
+    layer = SparseSlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+        same_step_hits=False,
+        max_in_flight_steps=2,
+    )
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    manager = SparseSlidingWindowManager(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=16,
+        max_admission_blocks_per_request=9,
+        retention_interval=0,
+    )
+    init_none_hash(sha256)
+    producer = Request(
+        request_id="producer",
+        prompt_token_ids=list(range(100)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    manager.allocate_new_blocks("producer", 100, 100, reachable_boundaries=(99, 100, 0))
+    manager.cache_blocks(
+        producer, 100, retention_interval=0, replay_boundaries=(99, 100)
+    )
+
+    (hit_blocks,), hit_tokens = SparseSlidingWindowManager.find_longest_cache_hit(
+        producer.block_hashes,
+        max_length=96,
+        kv_cache_group_ids=[0],
+        block_pool=pool,
+        block_size=4,
+        manager_config=manager.manager_config,
+        alignment_tokens=16,
+    )
+    assert hit_tokens == 96
+
+    def capped_needed() -> int:
+        return manager.get_num_blocks_to_allocate(
+            "follower",
+            100,
+            hit_blocks,
+            hit_tokens,
+            hit_tokens,
+            100,
+            apply_admission_cap=True,
+            reachable_boundaries=(99, 100, 0),
+        )
+
+    assert capped_needed() > pool.get_num_free_blocks()
+    manager.new_step_starts()
+    assert capped_needed() <= pool.get_num_free_blocks()
 
 
 @pytest.mark.parametrize(
@@ -1279,31 +1351,9 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
         total_computed = num_tokens
 
 
-def test_pop_blocks_for_free_trims_null_head():
-    block_size = 2
-    spec = AttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-    )
-    block_pool = BlockPool(
-        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
-    )
-    manager = get_sliding_window_manager(
-        SlidingWindowManager.layer_config(spec, sliding_window=4), block_pool
-    )
+def test_null_block_is_never_pooled():
+    block_pool = BlockPool(num_gpu_blocks=10, enable_caching=True, hash_block_size=2)
     null = block_pool.null_block
-    real = block_pool.get_new_blocks(2)
-    manager.req_to_blocks["swa"] = [null] * 3 + real
-    manager.req_to_blocks["dense"] = dense = block_pool.get_new_blocks(2)
-
-    assert manager.pop_blocks_for_free("swa") == real
-    assert manager.pop_blocks_for_free("dense") is dense  # no null head, no copy
-    assert "swa" not in manager.req_to_blocks
-    assert all(b.ref_cnt == 1 for b in real + dense)
-
-    # The null block is never pooled, so touch / free_blocks leave it alone.
     null_ref_cnt = null.ref_cnt
     num_free_blocks = block_pool.get_num_free_blocks()
     block_pool.touch([null])

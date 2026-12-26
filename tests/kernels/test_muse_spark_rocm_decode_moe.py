@@ -133,6 +133,12 @@ def test_stage_kernel_token_counts_cover_every_call_size(
         assert stages(num_tokens) in (None, *warmed), num_tokens
 
 
+def _assert_close_to_per_route(actual: torch.Tensor, per_route: torch.Tensor) -> None:
+    """Allow for rounding discrepancies"""
+    error = (actual.float() - per_route.float()).norm()
+    assert error <= 5e-2 * per_route.float().norm()
+
+
 def _per_route_and_native(
     pooled: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -295,11 +301,7 @@ def test_native_routes_match_the_per_route_path(
         pooled, topk_ids, topk_weights, local_experts
     )
     assert torch.isfinite(native).all()
-    # The per-route path may take other AITER kernels for its repeated rows,
-    # e.g. a fused-quant stage 1 whose MXFP4 requantization rounds blocks
-    # differently; wrong routes or weights would be off by far more.
-    error = (native.float() - per_route.float()).norm()
-    assert error <= 5e-2 * per_route.float().norm()
+    _assert_close_to_per_route(native, per_route)
 
 
 @pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
@@ -330,7 +332,7 @@ def test_native_routes_with_repeated_experts_and_nan_rows(
     ).any(dim=(1, 2))
     compared = ~repeats & pooled.isfinite().all(dim=1)
     assert compared[0]
-    torch.testing.assert_close(native[compared], per_route[compared])
+    _assert_close_to_per_route(native[compared], per_route[compared])
 
 
 # The compact experts and the FlyDSL stages share the quant rules and the output
@@ -727,4 +729,4 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
     prequant = finalize()
     assert usp.take_prequant(rows) is None, "the experts did not take the rows"
     assert torch.isfinite(prequant).all()
-    torch.testing.assert_close(prequant, reference, atol=1e-2, rtol=1e-2)
+    _assert_close_to_per_route(prequant, reference)

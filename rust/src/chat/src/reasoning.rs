@@ -118,7 +118,7 @@ impl ReasoningControl {
     }
 
     /// Select controls within one source, then derive its mode and optional effort.
-    fn from_kwargs(
+    pub(crate) fn from_kwargs(
         kwargs: &HashMap<String, Value>,
         typed_effort: Option<&EffortValue>,
     ) -> Result<Self> {

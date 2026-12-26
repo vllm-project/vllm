@@ -66,8 +66,7 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     VllmCuTeDSLJitKernel,
 )
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
-    index_planes,
-    local_index_bits,
+    LOCAL_INDEX_BITS,
     packed_row_words,
     rescue_slots,
 )
@@ -114,14 +113,11 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
     class CompileKey:
         local_topk: int
         has_row_ends: bool = False
-        planes: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         local_topk = compile_key.local_topk
         has_row_ends = compile_key.has_row_ends
-        planes = compile_key.planes
-        index_bits = local_index_bits(planes)
         assert local_topk % _WARP == 0
         tb_size = min(local_topk, DCPTopkPackKernel.max_tb_size)
         num_chunks = -(-local_topk // tb_size)
@@ -137,8 +133,8 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             tid, _, _ = cute.arch.thread_idx()
             # Ids past the row (DeepSelect's output for a NaN row) are dropped.
             end = Int32(logits.shape[1])
-            if end > Int32(1 << index_bits):
-                end = Int32(1 << index_bits)
+            if end > Int32(1 << LOCAL_INDEX_BITS):
+                end = Int32(1 << LOCAL_INDEX_BITS)
             if cutlass.const_expr(has_row_ends):
                 row_end = row_ends[row]
                 if row_end < end:
@@ -149,7 +145,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
                 if j < Int32(local_topk):
                     local = local_idx[row, j]
                     word = Uint32(0)
-                    local_u = Uint32(0)
+                    high = False
                     if local >= Int32(0) and local < end:
                         bits = Uint32(recast_val(logits[row, local], Uint16))
                         # NaN scores are dropped (no order).
@@ -163,15 +159,11 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
                             word = (ordered << Uint32(16)) | (
                                 Uint32(0xFFFF) - (local_u & Uint32(0xFFFF))
                             )
-                    if word == Uint32(0):
-                        local_u = Uint32(0)
+                            high = (local_u >> Uint32(16)) != Uint32(0)
                     packed[row, j] = recast_val(word, Int32)
-                    for p in cutlass.range_constexpr(planes):
-                        high = ((local_u >> Uint32(16 + p)) & Uint32(1)) != Uint32(0)
-                        high_bits = cute.arch.vote_ballot_sync(high)
-                        if j % Int32(_WARP) == Int32(0):
-                            plane = Int32(local_topk + p * (local_topk // _WARP))
-                            packed[row, plane + j // Int32(_WARP)] = high_bits
+                    high_bits = cute.arch.vote_ballot_sync(high)
+                    if j % Int32(_WARP) == Int32(0):
+                        packed[row, Int32(local_topk) + j // Int32(_WARP)] = high_bits
 
         @cute.jit
         def host_entrypoint(
@@ -191,9 +183,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
         return host_entrypoint
 
     def dispatch(self, *, local_topk: int, has_row_ends: bool = False) -> CompileKey:
-        return self.CompileKey(
-            local_topk=local_topk, has_row_ends=has_row_ends, planes=index_planes()
-        )
+        return self.CompileKey(local_topk=local_topk, has_row_ends=has_row_ends)
 
     def get_warmup_keys(
         self, *, local_topk: int, has_row_ends: bool = False
@@ -212,10 +202,7 @@ class DCPTopkPackKernel(VllmCuTeDSLJitKernel["DCPTopkPackKernel.CompileKey"]):
             local_idx,
             make_fake_tensor(
                 Int32,
-                (
-                    num_rows,
-                    packed_row_words(compile_key.local_topk, compile_key.planes),
-                ),
+                (num_rows, packed_row_words(compile_key.local_topk)),
                 divisibility=1,
             ),
             make_fake_tensor(Int32, (cute.sym_int(),))
@@ -344,8 +331,8 @@ _NUM_BINS = 1 << _RADIX_BITS
 _SPIN_TIMEOUT_NS = 600 * 10**9
 
 
-def _gid_bits(world_size: int, planes: int = 1) -> int:
-    return (world_size * (1 << local_index_bits(planes)) - 1).bit_length()
+def _gid_bits(world_size: int) -> int:
+    return (world_size * (1 << LOCAL_INDEX_BITS) - 1).bit_length()
 
 
 @cute.jit
@@ -374,7 +361,6 @@ def _make_radix_select(
     keys_per_thread: int,
     emit_ids: bool,
     block_size: int,
-    planes: int = 1,
 ) -> Any:
     """Top-`topk` of the CTA's register keys `(ord16 << gid_bits) | ~gid`
     (0 = empty) under (score desc, global id asc): writes the ids and/or this
@@ -388,7 +374,7 @@ def _make_radix_select(
     radix_bits = _RADIX_BITS
     num_bins = _NUM_BINS
     num_warps = tb_size // _WARP
-    gid_bits = _gid_bits(world_size, planes)
+    gid_bits = _gid_bits(world_size)
     gid_mask = (1 << gid_bits) - 1
     num_passes = -(-(16 + gid_bits) // radix_bits)
 
@@ -550,19 +536,14 @@ def _make_radix_select(
 
 @cute.jit
 def _decode_key(
-    word: Uint32, high, j: Int32, owner: Uint32, world_size: int, gid_bits: int
+    word: Uint32, high: Uint32, j: Int32, owner: Uint32, world_size: int, gid_bits: int
 ) -> Uint64:
-    """B' word (+ its bit-plane words: one Uint32, or a list of P, plane p first
-    for bit 16 + p) of candidate slot `j` -> select key."""
-    highs = high if isinstance(high, (list, tuple)) else [high]
+    """B' word (+ its bit-plane word) of candidate slot `j` -> select key."""
     key = Uint64(0)
     if word != Uint32(0):
-        local = Uint32(0xFFFF) - (word & Uint32(0xFFFF))
-        for p in cutlass.range_constexpr(len(highs)):
-            local = local | (
-                ((highs[p] >> recast_val(j & Int32(31), Uint32)) & Uint32(1))
-                << Uint32(16 + p)
-            )
+        local = (Uint32(0xFFFF) - (word & Uint32(0xFFFF))) | (
+            ((high >> recast_val(j & Int32(31), Uint32)) & Uint32(1)) << Uint32(16)
+        )
         gid = local * Uint32(world_size) + owner
         key = (Uint64(word >> Uint32(16)) << Uint64(gid_bits)) | Uint64(
             Uint32((1 << gid_bits) - 1) - gid
@@ -596,8 +577,6 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
     - 1))` and release `flags[rank][t] = seq2[t] + 1`. Never waits.
     """
 
-    tb_size = _TB_SIZE
-    radix_bits = _RADIX_BITS
     num_bins = _NUM_BINS
 
     @dataclass(frozen=True)
@@ -609,7 +588,6 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         # Physical-row output; block_size 0 disables it.
         block_size: int = 0
         exact: bool = False
-        planes: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -623,21 +601,18 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         topk = compile_key.topk
         local_topk = compile_key.local_topk
         world_size = compile_key.world_size
-        planes = compile_key.planes
-        index_bits = local_index_bits(planes)
         assert world_size <= 16
         num_keys = world_size * local_topk
         keys_per_thread = -(-num_keys // tb_size)
-        gid_bits = _gid_bits(world_size, planes)
+        gid_bits = _gid_bits(world_size)
         num_slots = rescue_slots(topk, local_topk)
-        recv_words = packed_row_words(topk, planes)
+        recv_words = packed_row_words(topk)
         radix_select = _make_radix_select(
             topk=topk,
             world_size=world_size,
             keys_per_thread=keys_per_thread,
             emit_ids=emit_ids,
             block_size=block_size,
-            planes=planes,
         )
 
         @cute.struct
@@ -673,8 +648,8 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             """This rank's local top-min(K, valid) of `logits[row]` in the B'
             layout -> every rank's `recv[row, slot]`; then the flag."""
             end = Int32(logits.shape[1])
-            if end > Int32(1 << index_bits):
-                end = Int32(1 << index_bits)
+            if end > Int32(1 << LOCAL_INDEX_BITS):
+                end = Int32(1 << LOCAL_INDEX_BITS)
             if row_ends[row] < end:
                 end = row_ends[row]
             # scalars[4..7]: threshold bin, count above it, take-all, eq total
@@ -771,15 +746,13 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                         (o << Uint32(16)) | (Uint32(0xFFFF) - (l_u & Uint32(0xFFFF))),
                         Int32,
                     )
-                    for p in cutlass.range_constexpr(planes):
-                        if ((l_u >> Uint32(16 + p)) & Uint32(1)) != Uint32(0):
-                            plane = Int32(topk + p * (topk // _WARP))
-                            cute.arch.atomic_or(
-                                buf.iterator + (plane + (pos >> Int32(5))),
-                                Int32(1) << (pos & Int32(31)),
-                                sem="relaxed",
-                                scope="cta",
-                            )
+                    if (l_u >> Uint32(16)) != Uint32(0):
+                        cute.arch.atomic_or(
+                            buf.iterator + (Int32(topk) + (pos >> Int32(5))),
+                            Int32(1) << (pos & Int32(31)),
+                            sem="relaxed",
+                            scope="cta",
+                        )
                 eq_run += scalars[6] & Int32(0xFFFF)
                 gt_run += scalars[6] >> Int32(16)
                 cute.arch.sync_threads()
@@ -848,18 +821,10 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
                     j = flat - rank * Int32(local_topk)
                     key = _decode_key(
                         recast_val(gathered[rank, row, j], Uint32),
-                        [
-                            recast_val(
-                                gathered[
-                                    rank,
-                                    row,
-                                    Int32(local_topk + p * (local_topk // _WARP))
-                                    + (j >> Int32(5)),
-                                ],
-                                Uint32,
-                            )
-                            for p in range(planes)
-                        ],
+                        recast_val(
+                            gathered[rank, row, Int32(local_topk) + (j >> Int32(5))],
+                            Uint32,
+                        ),
                         j,
                         recast_val(rank, Uint32),
                         world_size,
@@ -1019,7 +984,6 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             emit_ids=emit_ids,
             block_size=block_size,
             exact=exact,
-            planes=index_planes(),
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -1031,7 +995,6 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             compile_key.local_topk,
             compile_key.topk,
             compile_key.block_size,
-            compile_key.planes,
         )
 
     @kernel_launcher
@@ -1060,10 +1023,10 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
 
 
 def _select_fake_inputs(
-    world_size: int, local_topk: int, topk: int, block_size: int, planes: int = 1
+    world_size: int, local_topk: int, topk: int, block_size: int
 ) -> tuple[Any, ...]:
     num_rows = cute.sym_int()
-    row_words = packed_row_words(local_topk, planes)
+    row_words = packed_row_words(local_topk)
     gathered = cute.runtime.make_fake_tensor(
         Int32,
         (world_size, num_rows, row_words),
@@ -1206,8 +1169,6 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
     outputs and bumps `seq2[row]`.
     """
 
-    tb_size = _TB_SIZE
-
     @dataclass(frozen=True, slots=True)
     class CompileKey:
         topk: int
@@ -1215,7 +1176,6 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         world_size: int
         emit_ids: bool = True
         block_size: int = 0
-        planes: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -1227,20 +1187,18 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         topk = compile_key.topk
         local_topk = compile_key.local_topk
         world_size = compile_key.world_size
-        planes = compile_key.planes
         num_slots = rescue_slots(topk, local_topk)
-        recv_words = packed_row_words(topk, planes)
+        recv_words = packed_row_words(topk)
         num_r1 = world_size * local_topk
         num_keys = num_r1 + num_slots * topk
         keys_per_thread = -(-num_keys // tb_size)
-        gid_bits = _gid_bits(world_size, planes)
+        gid_bits = _gid_bits(world_size)
         radix_select = _make_radix_select(
             topk=topk,
             world_size=world_size,
             keys_per_thread=keys_per_thread,
             emit_ids=emit_ids,
             block_size=block_size,
-            planes=planes,
         )
 
         @cute.struct
@@ -1330,21 +1288,14 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
                                 j = flat - rank * Int32(local_topk)
                                 key = _decode_key(
                                     recast_val(gathered[rank, row, j], Uint32),
-                                    [
-                                        recast_val(
-                                            gathered[
-                                                rank,
-                                                row,
-                                                Int32(
-                                                    local_topk
-                                                    + p * (local_topk // _WARP)
-                                                )
-                                                + (j >> Int32(5)),
-                                            ],
-                                            Uint32,
-                                        )
-                                        for p in range(planes)
-                                    ],
+                                    recast_val(
+                                        gathered[
+                                            rank,
+                                            row,
+                                            Int32(local_topk) + (j >> Int32(5)),
+                                        ],
+                                        Uint32,
+                                    ),
                                     j,
                                     recast_val(rank, Uint32),
                                     world_size,
@@ -1359,17 +1310,11 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
                                 base = row_base + Int64(s) * Int64(recv_words * 4)
                                 key = _decode_key(
                                     _ld_u32(base + Int64(j) * Int64(4)),
-                                    [
-                                        _ld_u32(
-                                            base
-                                            + Int64(
-                                                Int32(topk + p * (topk // _WARP))
-                                                + (j >> Int32(5))
-                                            )
-                                            * Int64(4)
-                                        )
-                                        for p in range(planes)
-                                    ],
+                                    _ld_u32(
+                                        base
+                                        + Int64(Int32(topk) + (j >> Int32(5)))
+                                        * Int64(4)
+                                    ),
                                     j,
                                     recast_val(owner[s], Uint32),
                                     world_size,
@@ -1454,7 +1399,6 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             world_size=world_size,
             emit_ids=emit_ids,
             block_size=block_size,
-            planes=index_planes(),
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -1466,7 +1410,6 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             compile_key.local_topk,
             compile_key.topk,
             compile_key.block_size,
-            compile_key.planes,
         )
         return (*fake[:10], Int64(0), Int64(0), Int32(1), Int32(1))
 
@@ -1723,13 +1666,11 @@ def assert_packed_merge_contract(
     assert packed.dtype == torch.int32
     assert packed.shape[1] == packed_row_words(local_topk), packed.shape
     words = packed[:, :local_topk].long() & 0xFFFFFFFF
+    plane = packed[:, local_topk:].long() & 0xFFFFFFFF
     j = torch.arange(local_topk, device=packed.device)
-    local = 0xFFFF - (words & 0xFFFF)
-    per = local_topk // _WARP
-    for p in range(index_planes()):
-        plane = packed[:, local_topk + p * per : local_topk + (p + 1) * per].long()
-        plane = plane & 0xFFFFFFFF
-        local = local | (((plane[:, j // _WARP] >> (j % _WARP)) & 1) << (16 + p))
+    local = (0xFFFF - (words & 0xFFFF)) | (
+        ((plane[:, j // _WARP] >> (j % _WARP)) & 1) << 16
+    )
     bits = logits[:num_rows].contiguous().view(torch.int16).long() & 0xFFFF
     ordered = torch.where(bits >= 0x8000, ~bits & 0xFFFF, bits | 0x8000)
     is_nan = (bits & 0x7FFF) > 0x7F80

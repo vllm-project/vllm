@@ -17,8 +17,4 @@ pub enum ToolParserError {
     /// string: the call's markup is truncated rather than malformed.
     #[error("incomplete {parser} tool call")]
     IncompleteToolCall { parser: &'static str },
-    #[error(
-        "`{name}` only provides a unified parser; the same reasoning parser and tool parser should be specified together"
-    )]
-    DummyUnifiedParser { name: String },
 }

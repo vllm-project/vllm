@@ -10,7 +10,7 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.models.interfaces import SupportsMRoPE
+from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsMRoPE
 from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers
 from vllm.models.hy_v4.common.mrope import set_token_rope
 from vllm.models.hy_v4.nvidia.hc import HYV4HCLayer
@@ -142,12 +142,15 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             ),
             dtype=torch.int32,
         )
+
         self.engram_hash.prepare_hashes_with_output(
             input_ids,
             lookback_token_ids,
             self.engram_metadata_layer,
             hashes,
         )
+        if self.engram_prefetch_stream is not None:
+            self.prepare_engram_lookups(hashes, hidden.dtype)
         hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)
@@ -180,7 +183,10 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
         return self.norm(self.hc_head(hidden))
 
 
-class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsMRoPE):
+class HYV4FlashForCausalLM(
+    HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsMRoPE, MixtureOfExperts
+):
+    model: HYV4FlashModel
     model_cls = HYV4FlashModel
     supports_lora = False  # type: ignore[assignment]
     requires_raw_input_tokens = True
@@ -208,5 +214,18 @@ class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsM
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_platform()
+        parallel = vllm_config.parallel_config
+        if parallel.enable_eplb:
+            vllm_config.model_config.hf_text_config.verify_parallel_config(parallel)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)
+        self.expert_weights = []
+        self.moe_layers = self.model.moe_layers
+        self.num_moe_layers = self.model.num_moe_layers
+        self.num_expert_groups = self.model.num_expert_groups
+        self.num_logical_experts = self.model.num_logical_experts
+        self.num_routed_experts = self.model.num_routed_experts
+        self.num_shared_experts = self.config.n_shared_experts
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_redundant_experts = self.model.num_redundant_experts

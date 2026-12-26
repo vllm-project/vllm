@@ -45,7 +45,12 @@ class DefaultModelState(ModelState):
         self.prompt_embeds_state: PromptEmbedsState | None = None
         if self.model_config.enable_prompt_embeds:
             self.prompt_embeds_state = PromptEmbedsState(
-                self.max_num_reqs, self.inputs_embeds_size, self.dtype, self.device
+                self.max_num_reqs,
+                self.inputs_embeds_size,
+                self.dtype,
+                self.device,
+                free_after_prefill=vllm_config.kv_transfer_config is None
+                or vllm_config.kv_transfer_config.kv_load_failure_policy == "fail",
             )
             if not self.supports_mm_inputs:
                 # Persistent buffer analogous to encoder_runner.inputs_embeds.
@@ -287,6 +292,7 @@ class DefaultModelState(ModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
+            pcp_partitioned=input_batch.pcp is not None,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,

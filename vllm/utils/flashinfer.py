@@ -129,17 +129,18 @@ def has_flashinfer_jit_cache_wheels() -> bool:
 
 
 def warn_if_flashinfer_kernels_missing() -> None:
-    """Warn on Hopper and newer GPUs when FlashInfer's precompiled kernels are
+    """Warn on Ampere and newer GPUs when FlashInfer's precompiled kernels are
     missing or were installed for another FlashInfer version."""
     if not (
         current_platform.is_cuda()
-        and current_platform.has_device_capability(90)
+        and current_platform.has_device_capability(80)
         and has_flashinfer()
     ):
         return
     flashinfer_version = _installed_version("flashinfer-python")
     packages = []
-    if not envs.VLLM_HAS_FLASHINFER_CUBIN:
+    cubin_supports_gpu = current_platform.has_device_capability(90)
+    if cubin_supports_gpu and not envs.VLLM_HAS_FLASHINFER_CUBIN:
         packages.append("flashinfer-cubin")
     if has_flashinfer_jit_cache_wheels():
         packages.append("flashinfer-jit-cache")
@@ -399,6 +400,26 @@ def has_flashinfer_autotune_v2() -> bool:
 def has_flashinfer_comm() -> bool:
     """Return `True` if FlashInfer comm module is available."""
     return has_flashinfer() and importlib.util.find_spec("flashinfer.comm") is not None
+
+
+@functools.cache
+def has_flashinfer_dcp_a2a_lse_reduce() -> bool:
+    """Return whether FlashInfer has the fused DCP A2A + LSE reduce with the
+    token mask and the `layout` argument (FlashInfer >= 0.7.6).
+
+    FlashInfer 0.7.1-0.7.5 export `decode_cp_a2a_lse_reduce` with a head-major
+    layout and no mask. Probe the signature rather than the version so dev
+    builds carry the gate.
+    """
+    if not has_flashinfer_comm():
+        return False
+    mod = _get_submodule("flashinfer.comm.dcp_lse_reduce")
+    reduce = getattr(mod, "decode_cp_a2a_lse_reduce", None)
+    return (
+        callable(reduce)
+        and callable(getattr(mod, "decode_cp_a2a_lse_reduce_create_workspace", None))
+        and {"mask", "layout"} <= inspect.signature(reduce).parameters.keys()
+    )
 
 
 @functools.cache
@@ -1278,13 +1299,6 @@ if has_flashinfer():
         "flashinfer_mxfp8_quantize_8x4", _flashinfer_mxfp8_quantize_8x4
     )
 
-    # K31_CPU1=1 (opt-in): once a problem shape has gone through the decorated
-    # mm_mxfp8 API, later calls with that shape use the undecorated function
-    # (same kernels, without the per-call backend checks and API wrappers).
-    _mm_mxfp8_fast = os.environ.get("K31_CPU1") == "1"
-    _mm_mxfp8_seen: set[tuple] = set()
-    _mm_mxfp8_inner: list = []
-
     def _mm_mxfp8(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -1295,39 +1309,6 @@ if has_flashinfer():
         use_8x4_sf_layout: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
-
-        if _mm_mxfp8_fast:
-            key = (
-                A.shape[0],
-                A.shape[1],
-                B.shape[1],
-                B.stride(0),
-                B.stride(1),
-                A.dtype,
-                out_dtype,
-                backend,
-                use_8x4_sf_layout,
-                A.device.index,
-                A_scale.shape,
-                B_scale.shape,
-            )
-            kwargs = dict(
-                out=None,
-                out_dtype=out_dtype,
-                backend=backend,
-                use_8x4_sf_layout=use_8x4_sf_layout,
-            )
-            if key in _mm_mxfp8_seen:
-                if not _mm_mxfp8_inner:
-                    import inspect
-
-                    _mm_mxfp8_inner.append(inspect.unwrap(mm_mxfp8_))
-                return _mm_mxfp8_inner[0](A, B, A_scale, B_scale, **kwargs)
-            out = mm_mxfp8_(A, B, A_scale, B_scale, **kwargs)
-            if len(_mm_mxfp8_seen) > 65536:
-                _mm_mxfp8_seen.clear()
-            _mm_mxfp8_seen.add(key)
-            return out
 
         return mm_mxfp8_(
             A,
@@ -1450,6 +1431,11 @@ def has_flashinfer_fp8_blockscale_gemm() -> bool:
         and current_platform.is_device_capability(90)
         and hasattr(_get_submodule("flashinfer.gemm"), "fp8_blockscale_gemm_sm90")
     )
+
+
+flashinfer_gemm_fp8_nt_groupwise = _lazy_import_wrapper(
+    "flashinfer.gemm", "gemm_fp8_nt_groupwise"
+)
 
 
 @functools.cache
@@ -1588,6 +1574,7 @@ __all__ = [
     "flashinfer_scaled_fp8_mm",
     "flashinfer_quant_nvfp4_8x4_sf_layout",
     "flashinfer_fp8_blockscale_gemm",
+    "flashinfer_gemm_fp8_nt_groupwise",
     "should_use_flashinfer_for_blockscale_fp8_gemm",
     "is_flashinfer_fp8_blockscale_gemm_supported",
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",

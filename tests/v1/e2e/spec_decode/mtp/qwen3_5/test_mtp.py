@@ -22,6 +22,7 @@ from vllm.v1.metrics.reader import Vector
 from ...utils import (
     assert_request_outputs_match,
     compute_acceptance_len,
+    compute_acceptance_rate,
     get_spec_decode_metric_value,
     get_test_prompts,
 )
@@ -211,6 +212,54 @@ def test_mtp_correctness(
         expected_accuracy_threshold,
         vllm_runner,
     )
+
+
+@single_gpu_only
+def test_mtp_draft_temperature_scale_preserves_greedy_target(vllm_runner):
+    """Scaling draft temperatures preserves greedy target tokens and logprobs."""
+    model = "Qwen/Qwen3.5-0.8B-Base"
+    prompts = [
+        "The capital of France is",
+        "Write a short story about a robot:",
+        "Explain why the sky is blue:",
+        "The first ten prime numbers are",
+    ]
+    params = SamplingParams(
+        temperature=0, seed=42, max_tokens=32, ignore_eos=True, logprobs=5
+    )
+    results = {}
+    for scale in (None, 0.0, 0.5):
+        spec_config = {
+            "method": "mtp",
+            "model": model,
+            "num_speculative_tokens": 3,
+            "draft_sample_method": "greedy" if scale is None else "probabilistic",
+        }
+        if scale is not None:
+            spec_config["draft_temperature_scale"] = scale
+        with vllm_runner(
+            model,
+            block_size=None,
+            enable_chunked_prefill=None,
+            max_model_len=256,
+            max_num_seqs=len(prompts),
+            speculative_config=spec_config,
+            disable_log_stats=False,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+        ) as runner:
+            outputs = runner.llm.generate(prompts, params)
+            assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
+        results[scale] = [
+            (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+            for o in outputs
+        ]
+    for scale in (0.0, 0.5):
+        check_logprobs_close(
+            outputs_0_lst=results[None],
+            outputs_1_lst=results[scale],
+            name_0="greedy_draft",
+            name_1=f"draft_temperature_scale={scale}",
+        )
 
 
 @pytest.mark.parametrize(
@@ -409,8 +458,9 @@ def test_mtp_draft_lm_head_quantization(
     greedy outputs match stock MTP and acceptance stays within 10%."""
     prompts = get_test_prompts(mm_enabled=False)
     results = {}
-    # NVFP4 needs a CUDA W4A16 kernel.
-    quants = (None, "fp8", "nvfp4") if current_platform.is_cuda() else (None, "fp8")
+    quants = [None, "fp8_per_channel"]
+    if current_platform.is_cuda():  # NVFP4 needs a CUDA W4A16 kernel.
+        quants.append("nvfp4_weight_only")
     for quant in quants:
         with vllm_runner(
             "Qwen/Qwen3.5-0.8B-Base",
@@ -418,11 +468,8 @@ def test_mtp_draft_lm_head_quantization(
             enable_chunked_prefill=None,
             max_model_len=2048,
             limit_mm_per_prompt={"image": 0, "video": 0},
-            speculative_config={
-                "method": "mtp",
-                "num_speculative_tokens": 3,
-                "draft_lm_head_quantization": quant,
-            },
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+            quantization_config={"draft_lm_head": quant} if quant else None,
             disable_log_stats=False,
         ) as runner:
             outputs = runner.llm.chat(prompts, sampling_config)
@@ -436,7 +483,7 @@ def test_mtp_draft_lm_head_quantization(
             # Not bit-exact: a different acceptance length changes the target's
             # verify batch shapes, which can flip a near-tied greedy token.
             required_matches=int(0.8 * len(ref_outputs)) + 1,
-            context=f"draft_lm_head_quantization={quant}",
+            context=f"draft_lm_head={quant}",
         )
         assert al >= 0.9 * ref_al, (
             f"{quant}: acceptance length {al:.3f} vs {ref_al:.3f}"

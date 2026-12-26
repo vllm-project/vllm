@@ -137,6 +137,34 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
             False,
             "group-wise scales",
         ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=False,
+                dynamic=False,
+                group_size=128,
+            ),
+            True,
+            False,
+            "asymmetric",
+        ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=True,
+                dynamic=False,
+                group_size=32,
+            ),
+            False,
+            False,
+            "group size",
+        ),
     ],
 )
 def test_wna16_oracle_rejects_incompatible_quant_structures(
@@ -255,10 +283,13 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
     assert processed_layers == [layer]
 
 
-def test_moe_wna16_humming_adapter_repacks_uint8_tensors():
+@pytest.mark.parametrize("num_groups", [1, 2])
+def test_moe_wna16_humming_adapter_repacks_uint8_tensors(num_groups):
+    """Four zero-point bytes along the packed-N axis become one little-endian
+    int32 word, including for a shard with a single scale group."""
     qweight = torch.arange(32, dtype=torch.uint8).reshape(1, 4, 8)
     scales = torch.arange(16, dtype=torch.float16).reshape(1, 4, 4)
-    qzeros = torch.arange(16, dtype=torch.uint8).reshape(1, 8, 2)
+    qzeros = torch.arange(8 * num_groups, dtype=torch.uint8).reshape(1, 8, num_groups)
 
     converted = _convert_moe_wna16_humming_tensors(
         {"qweight": qweight, "scales": scales, "qzeros": qzeros},
@@ -268,15 +299,15 @@ def test_moe_wna16_humming_adapter_repacks_uint8_tensors():
     assert torch.equal(converted["weight"], qweight.view(torch.int32))
     assert converted["weight"].shape == (1, 4, 2)
     assert torch.equal(converted["weight_scale"], scales)
+    bytes_ = qzeros.to(torch.int64).reshape(1, 2, 4, num_groups)
     expected_qzeros = (
-        qzeros.transpose(-1, -2)
-        .contiguous()
-        .view(torch.int32)
-        .transpose(-1, -2)
-        .contiguous()
-    )
+        bytes_[..., 0, :]
+        | bytes_[..., 1, :] << 8
+        | bytes_[..., 2, :] << 16
+        | bytes_[..., 3, :] << 24
+    ).to(torch.int32)
     assert torch.equal(converted["zero_point"], expected_qzeros)
-    assert converted["zero_point"].shape == (1, 2, 2)
+    assert converted["zero_point"].shape == (1, 2, num_groups)
 
 
 def test_moe_wna16_uses_humming_quant_config(monkeypatch):
