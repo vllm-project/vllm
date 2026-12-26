@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import types
 from datetime import timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from tests.config_utils import create_test_model_config
 from tests.utils import create_new_process_for_each_test
 from vllm import SamplingParams
 from vllm.config.load import LoadConfig
@@ -84,6 +86,48 @@ def test_runai_model_loader_download_files(vllm_runner):
     with vllm_runner(test_model, load_format=load_format) as llm:
         deserialized_outputs = llm.generate(prompts, sampling_params)
         assert deserialized_outputs
+
+
+# The failed load must not leave a half-built engine in the pytest worker.
+@create_new_process_for_each_test("spawn")
+def test_runai_rejects_checkpoint_missing_a_weight(vllm_runner, tmp_path, monkeypatch):
+    """A weight absent from the checkpoint must fail the load, not stay random."""
+    from vllm.transformers_utils.repo_utils import hf_api
+
+    source = Path(hf_api().snapshot_download(repo_id="Qwen/Qwen3-0.6B"))
+    checkpoint = tmp_path / "checkpoint"
+    shutil.copytree(source, checkpoint, ignore=shutil.ignore_patterns("*.safetensors"))
+    tensors = load_file(source / "model.safetensors")
+    del tensors["model.norm.weight"]
+    save_file(tensors, checkpoint / "model.safetensors", metadata={"format": "pt"})
+
+    # Keep the engine in this process so the loader's own error reaches the test.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with (
+        pytest.raises(ValueError, match=r"not initialized .*'model\.norm\.weight'"),
+        vllm_runner(str(checkpoint), load_format=load_format, enforce_eager=True),
+    ):
+        pass
+
+
+def test_runai_rejects_checkpoint_missing_an_indexed_shard(tmp_path):
+    """The index names every shard, so an absent one must not be skipped."""
+    save_file({"model.norm.weight": torch.ones(1)}, tmp_path / "part-1.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.norm.weight": "part-1.safetensors",
+                    "lm_head.weight": "part-2.safetensors",
+                }
+            }
+        )
+    )
+    config = create_test_model_config()
+    config.model = str(tmp_path)
+
+    with pytest.raises(FileNotFoundError, match="part-2.safetensors"):
+        list(get_runai_model_loader().get_all_weights(config, torch.nn.Module()))
 
 
 # In-process MTP compilation must not retain GPU resources in the pytest worker.
