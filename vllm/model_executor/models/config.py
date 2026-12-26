@@ -1128,6 +1128,29 @@ class Inkling2Config(VerifyAndUpdateConfig):
 
         load_inkling2_quant_config(model_config)
 
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.models.inkling2.speculator_config import (
+            Inkling2DSparkSpeculatorConfig,
+        )
+
+        spec = vllm_config.speculative_config
+        if spec is None or not isinstance(
+            spec.speculator_config, Inkling2DSparkSpeculatorConfig
+        ):
+            return
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError(
+                "Inkling2 DSpark requires a BF16 KV cache, but the target's "
+                f"kv cache dtype is {cache_dtype!r}. DSpark verify compares "
+                "unnormalized logits, which the clipped, unit-scale FP8 cache "
+                "does not describe; only a BF16 target cache is supported. Set "
+                "--kv-cache-dtype bfloat16 (the dtype may also come from the "
+                "checkpoint's quantization config), or disable speculative "
+                "decoding."
+            )
+
 
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
