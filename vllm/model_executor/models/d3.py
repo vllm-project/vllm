@@ -7,6 +7,10 @@ answer code, and `decision_config.json`. The readout scores the codes at the
 last prompt token and is served as the `score` head of a classification model.
 `D3ForSequenceClassificationConfig` applies the checkpoint's attention mode and
 label space.
+
+Under the `prefix_bidir` attention mode, the System One strategy sends each
+prompt's state length as `prefix_lm_len`, and the full attention layers read the
+state and the question as PrefixLM blocks.
 """
 
 from typing import TYPE_CHECKING
@@ -20,6 +24,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from .adapters import as_seq_cls_model
 from .interfaces_base import default_pooling_type
 from .qwen3_5 import Qwen3_5ForConditionalGeneration, Qwen3_5ProcessingInfo
+from .qwen3_5_slot import Qwen3_5SlotDecisionModelState
 from .qwen3_vl import Qwen3VLDummyInputsBuilder, Qwen3VLMultiModalProcessor
 from .utils import WeightsMapper
 
@@ -81,6 +86,9 @@ class D3ForSequenceClassification(_D3ForSequenceClassificationBase):
                 allow_patterns_overrides=[READOUT_WEIGHTS],
             )
         ]
+        decision = model_config.hf_config.decision_config
+        if decision.get("attention_mode") == "prefix_bidir":
+            self.get_model_state_cls = lambda: Qwen3_5SlotDecisionModelState
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         # The readout's only tensor, loaded through `secondary_weights`. A
