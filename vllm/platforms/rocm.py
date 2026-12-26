@@ -506,6 +506,54 @@ def use_rocm_custom_paged_attention(
         )
 
 
+def rocm_custom_paged_attention_skip_reasons(
+    qtype: torch.dtype,
+    head_size: int,
+    block_size: int,
+    gqa_ratio: int,
+    max_seq_len: int,
+    sliding_window: int,
+    kv_cache_dtype: str,
+    alibi_slopes: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+) -> list[str]:
+    """Why use_rocm_custom_paged_attention() rejects these inputs.
+
+    Returns an empty list exactly when use_rocm_custom_paged_attention()
+    returns True. Only used to explain the Triton fallback in the log.
+    """
+    reasons = []
+    if not (sliding_window == 0 or sliding_window == (-1, -1)):
+        reasons.append("sliding window")
+    if qtype not in (torch.half, torch.bfloat16):
+        reasons.append(f"query dtype {qtype}")
+    if max_seq_len > 128 * 1024:
+        reasons.append(f"max_seq_len {max_seq_len} > 131072")
+    if sinks is not None:
+        reasons.append("attention sinks")
+    if on_cdna():
+        if head_size not in (64, 128):
+            reasons.append(f"head size {head_size} (supported: 64, 128)")
+        if block_size not in (16, 32):
+            reasons.append(f"block size {block_size} (supported: 16, 32)")
+        if not 1 <= gqa_ratio <= 16:
+            reasons.append(f"GQA ratio {gqa_ratio} (supported: 1-16)")
+        return reasons
+    if not _ON_GFX1X:
+        reasons.append("unsupported GPU architecture")
+    if head_size != 128:
+        reasons.append(f"head size {head_size} (supported: 128)")
+    if block_size != 16:
+        reasons.append(f"block size {block_size} (supported: 16)")
+    if not 3 <= gqa_ratio <= 16:
+        reasons.append(f"GQA ratio {gqa_ratio} (supported: 3-16)")
+    if alibi_slopes is not None:
+        reasons.append("ALiBi")
+    if kv_cache_dtype != "auto":
+        reasons.append(f"KV cache dtype {kv_cache_dtype}")
+    return reasons
+
+
 def _get_backend_priorities(
     use_mla: bool,
     use_sparse: bool,
