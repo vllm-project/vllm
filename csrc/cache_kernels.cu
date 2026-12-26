@@ -1029,6 +1029,10 @@ void concat_and_cache_mla(
     STD_TORCH_CHECK(kv_cache.size(2) == kv_lora_rank + pe_dim);
   }
 
+  if (num_tokens == 0) {
+    return;
+  }
+
   int kv_c_stride = kv_c.stride(0);
   int k_pe_stride = k_pe.stride(0);
   int block_stride = kv_cache.stride(0);
@@ -1217,8 +1221,15 @@ void convert_fp8(torch::stable::Tensor& dst_cache,
                   "src and dst must be on the same GPU");
   torch::stable::accelerator::DeviceGuard device_guard(src_device.index());
 
+  STD_TORCH_CHECK(kv_cache_dtype == "auto" || kv_cache_dtype == "fp8" ||
+                      kv_cache_dtype == "fp8_e4m3",
+                  "Unsupported data type: ", kv_cache_dtype);
+
   int64_t num_blocks = src_cache.size(0);
   int64_t block_stride = src_cache.stride(0);
+  if (src_cache.numel() == 0 || block_stride == 0) {
+    return;
+  }
 
   dim3 grid(num_blocks);
   dim3 block(std::min(block_stride, int64_t(512)));
