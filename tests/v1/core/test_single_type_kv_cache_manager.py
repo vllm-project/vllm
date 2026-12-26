@@ -979,6 +979,48 @@ def test_sliding_window_possible_cached_prefix():
     )
 
 
+@pytest.mark.parametrize("external_tokens", [4, 8])
+def test_external_hit_refreshes_skipped_sliding_window_blocks(external_tokens):
+    layer = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=8,
+    )
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=4)
+    manager = get_sliding_window_manager(layer, pool)
+    init_none_hash(sha256)
+    producer = Request(
+        request_id="producer",
+        prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    manager.allocate_new_blocks("producer", 16, 16)
+    manager.cache_blocks(producer, 16, replay_boundaries=[])
+    pool.free_blocks(reversed(manager.pop_blocks_for_free("producer")))
+
+    # The two local window hits are first in line for eviction.
+    (hits,), local_tokens = manager.find_longest_cache_hit(
+        producer.block_hashes,
+        max_length=16,
+        kv_cache_group_ids=[0],
+        block_pool=pool,
+        block_size=4,
+        manager_config=manager.manager_config,
+        alignment_tokens=4,
+    )
+    assert local_tokens == 16
+    manager.add_local_computed_blocks("next", hits, local_tokens, external_tokens)
+    manager.allocate_external_computed_blocks("next", local_tokens, external_tokens)
+
+    # Sliding past one or both hits should leave them cached and reusable.
+    assert pool.get_num_free_blocks() == 2
+    assert hits[2].ref_cnt == 0
+    assert hits[3].ref_cnt == (1 if external_tokens == 4 else 0)
+    for i in (2, 3):
+        assert pool.get_cached_block(producer.block_hashes[i], [0]) == [hits[i]]
+
+
 def test_sliding_window_cache_hit_with_finer_hash_alignment():
     """Sliding-window lookup uses full blocks with finer hybrid-cache hashes."""
     hash_block_size = 2
