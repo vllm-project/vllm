@@ -320,17 +320,23 @@ def run_combs(
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
         try:
+            # Pairs excluded by --link-vars never produce a summary.
+            matching_params = ParameterSweep(
+                bench_comb
+                for bench_comb in bench_params
+                if _comb_is_valid(serve_comb, bench_comb, link_vars)
+            )
             with server_ctx(
                 serve_cmd,
                 after_bench_cmd,
                 show_stdout=show_stdout,
                 serve_comb=serve_comb,
-                bench_params=bench_params,
+                bench_params=matching_params,
                 experiment_dir=experiment_dir,
                 dry_run=dry_run,
                 server_ready_timeout=server_ready_timeout,
             ) as server:
-                for bench_comb in bench_params:
+                for bench_comb in matching_params:
                     base_path = _get_comb_base_path(
                         experiment_dir, serve_comb, bench_comb
                     )
@@ -381,6 +387,7 @@ def run_combs(
         return None
 
     combined_df = pd.DataFrame.from_records(all_data)
+    experiment_dir.mkdir(parents=True, exist_ok=True)
     combined_df.to_csv(experiment_dir / "summary.csv")
 
     return combined_df
