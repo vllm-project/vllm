@@ -51,6 +51,8 @@ def manager_lock() -> threading.Lock:
 def make_gqa_offloading_spec(
     tp_size: int,
     *,
+    dcp_size: int = 1,
+    blocks_per_chunk: int = 1,
     canonical: bool = True,
     layout: str = "LBNHC",
     total_kv_heads: int = 1,
@@ -59,10 +61,18 @@ def make_gqa_offloading_spec(
 ) -> TieringOffloadingSpec:
     """Build a TieringOffloadingSpec for a GQA attention layer via
     build_offloading_config."""
+    extra_config: dict[str, int | bool] = {
+        "canonical_layout": canonical,
+        "cpu_bytes_to_use": 1 << 20,
+    }
+    if blocks_per_chunk != 1:
+        extra_config["blocks_per_chunk"] = blocks_per_chunk
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
-        extra_config={"canonical_layout": canonical, "cpu_bytes_to_use": 1 << 20},
+        decode_context_parallel_size=dcp_size,
+        extra_config=extra_config,
     )
+    config.cache_config.block_size = block_size
     get_kv_heads = config.model_config.get_total_num_kv_heads
     assert isinstance(get_kv_heads, MagicMock)
     get_kv_heads.return_value = total_kv_heads

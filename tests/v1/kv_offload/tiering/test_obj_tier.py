@@ -1684,3 +1684,70 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
             shared_objects[tiers[0]._file_mapper.get_file_name(k)]
             == row.numpy().tobytes()
         )
+
+
+def test_obj_tier_cross_dcp_restart_promotion_and_chunk_isolation(
+    make_tier, manager_lock
+):
+    """Canonical object-store blocks written at TP=4, DCP=2 (block_size=8)
+    promote cleanly after restart at TP=2, DCP=1 (block_size=16), while a
+    DCP=1 engine with block_size=8, blocks_per_chunk=2 misses."""
+    dcp2_spec = make_gqa_offloading_spec(
+        4, dcp_size=2, canonical=True, total_kv_heads=2, block_size=8, head_size=64
+    )
+    dcp1_spec = make_gqa_offloading_spec(
+        2, dcp_size=1, canonical=True, total_kv_heads=2, block_size=16, head_size=64
+    )
+    chunk2_spec = make_gqa_offloading_spec(
+        2,
+        dcp_size=1,
+        blocks_per_chunk=2,
+        canonical=True,
+        total_kv_heads=2,
+        block_size=8,
+        head_size=64,
+    )
+    chunk_bytes = dcp2_spec.kv_bytes_per_chunk
+    assert chunk2_spec.kv_bytes_per_chunk == chunk_bytes
+    shared_objects: dict[str, bytes] = {}
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 227) + 13).to(torch.uint8)
+    target_keys = [key(80), key(81)]
+    tiers: list[ObjectStoreSecondaryTierManager] = []
+
+    def make_obj_tier(spec, view, lock):
+        tier, _ = _make_tier(
+            offloading_spec=spec,
+            primary_kv_view=view,
+            lock=lock,
+            shared_objects=shared_objects,
+        )
+        tiers.append(tier)
+        return tier
+
+    run_eviction_and_cross_tp_restart_promotion(
+        make_tier_fn=make_obj_tier,
+        alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
+        tp1_spec=dcp2_spec,
+        tp2_spec=dcp1_spec,
+        manager_lock=manager_lock,
+        target_keys=target_keys,
+        evict_keys=[key(82), key(83)],
+        expected=expected,
+    )
+    assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path
+    for k, row in zip(target_keys, expected, strict=True):
+        assert (
+            shared_objects[tiers[0]._file_mapper.get_file_name(k)]
+            == row.numpy().tobytes()
+        )
+
+    chunk2_reader, _ = make_tier(
+        offloading_spec=chunk2_spec,
+        primary_kv_view=memoryview(
+            torch.zeros((2, chunk_bytes), dtype=torch.uint8).numpy()
+        ),
+        shared_objects=shared_objects,
+    )
+    assert chunk2_reader._file_mapper.base_path != tiers[0]._file_mapper.base_path
+    assert lookup_and_wait(chunk2_reader, target_keys) == [LookupResult.MISS] * 2

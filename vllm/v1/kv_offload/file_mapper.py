@@ -120,7 +120,13 @@ class FileMapper:
                 parallel_agnostic
                 and (parallel.is_parallelism_agnostic or config.replicated_layout)
             ),
-            replicated_layout=(parallel_agnostic and config.replicated_layout),
+            # In canonical mode replicated_layout only deduplicates intra-host
+            # shared memory; the persisted canonical row is identical either way.
+            replicated_layout=(
+                parallel_agnostic
+                and config.replicated_layout
+                and not config.canonical_layout
+            ),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
         )

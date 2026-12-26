@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
@@ -1329,11 +1330,25 @@ def test_canonical_layout_certifies_v2_model_runner():
     assert _parallelism_agnostic(groups, canonical=True)
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
+@pytest.mark.parametrize(
+    "tp_size,dcp_size,backend",
+    [
+        (1, 1, "mp"),
+        (2, 1, "mp"),
+        (4, 1, "mp"),
+        (4, 1, "ray"),
+        (2, 2, "mp"),
+        (4, 2, "mp"),
+    ],
+)
+def test_canonical_mla_rows_are_tp_and_dcp_independent(tp_size, dcp_size, backend):
+    block_size = 64 // dcp_size
     specs = {
-        f"l{i}": _mla_spec(block_size=64, head_size=size, dtype=torch.uint8)
-        for i, size in enumerate([656] * 4 + [132] * 3)
+        f"l{i}": replace(
+            _mla_spec(block_size=block_size, head_size=656, dtype=torch.uint8),
+            cache_role=SparseCacheRole.SPARSE,
+        )
+        for i in range(4)
     }
     uniform = make_kv_cache_group_from_specs(specs)
     kv_cache_config = KVCacheConfig(
@@ -1348,41 +1363,149 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
         ],
         kv_cache_groups=[uniform],
     )
+    expected_row = round_up(167936, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
-        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 196608 * 8},
+        decode_context_parallel_size=dcp_size,
+        extra_config={"canonical_layout": True, "cpu_bytes_to_use": expected_row * 8},
     )
+    config.cache_config.block_size = block_size
     config.cache_config.kv_cache_layout = "LBHNC"
-    config.parallel_config.distributed_executor_backend = "mp"
+    config.parallel_config.distributed_executor_backend = backend
     offloading_config = build_offloading_config(
         config, as_single_stage(kv_cache_config)
     )
+    expect_replicated = dcp_size == 1 and (tp_size == 1 or backend == "mp")
+    assert offloading_config.parallel.is_parallelism_agnostic
+    assert offloading_config.replicated_layout is expect_replicated
+    assert offloading_config.canonical_kv_replicas == (
+        1 if expect_replicated else tp_size // dcp_size
+    )
     spec = TieringOffloadingSpec(offloading_config)
-    assert spec.kv_bytes_per_chunk == 196608
+    assert spec.kv_bytes_per_chunk == expected_row
     assert spec.num_chunks == 8
     mapper = FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=True)
-    assert mapper.get_run_config()["tp_size"] == 1
-    assert mapper.get_run_config()["replicated_layout"] is True
+    run_cfg = mapper.get_run_config()
+    assert run_cfg["tp_size"] == 1
+    assert run_cfg["dcp_size"] == 1
+    assert "replicated_layout" not in run_cfg
+    assert run_cfg["kv_cache_groups"] == [
+        {"tokens_per_block": 64, "layer_names": list(specs)}
+    ]
+
+
+def test_canonical_dsa_indexer_portable_across_tp_at_dcp1_and_isolated_at_dcp2():
+    """DSA indexer (`[K_0..K_{bs-1}][S_0..S_{bs-1}]`) shares one canonical
+    namespace across TP sizes at DCP=1, and fails closed into an isolated
+    namespace at DCP>1."""
+
+    def build_dsa_spec(tp_size: int, dcp_size: int, backend: str = "mp"):
+        block_size = 128 // dcp_size
+        specs = {
+            f"mla_{i}": replace(
+                _mla_spec(block_size=block_size, head_size=656, dtype=torch.uint8),
+                cache_role=SparseCacheRole.SPARSE,
+            )
+            for i in range(4)
+        } | {
+            f"idx_{i}": replace(
+                _mla_spec(block_size=block_size, head_size=132, dtype=torch.uint8),
+                cache_role=SparseCacheRole.INDEXER,
+            )
+            for i in range(3)
+        }
+        uniform = make_kv_cache_group_from_specs(specs)
+        kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=4 * uniform.page_size_bytes,
+                    layers=list(specs),
+                    layer_stride=0,
+                    block_stride=uniform.page_size_bytes,
+                )
+            ],
+            kv_cache_groups=[uniform],
+        )
+        expected_row = round_up(386560, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+        config = _make_vllm_config(
+            tensor_parallel_size=tp_size,
+            decode_context_parallel_size=dcp_size,
+            extra_config={
+                "canonical_layout": True,
+                "cpu_bytes_to_use": expected_row * 8,
+            },
+        )
+        config.cache_config.block_size = block_size
+        config.cache_config.kv_cache_layout = "LBHNC"
+        config.parallel_config.distributed_executor_backend = backend
+        off_cfg = build_offloading_config(config, as_single_stage(kv_cache_config))
+        spec = TieringOffloadingSpec(off_cfg)
+        mapper = FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=True)
+        return off_cfg, spec, mapper
+
+    tp1_cfg, tp1_spec, tp1_mapper = build_dsa_spec(1, 1, "mp")
+    tp4_mp_cfg, tp4_mp_spec, tp4_mp_mapper = build_dsa_spec(4, 1, "mp")
+    tp4_ray_cfg, tp4_ray_spec, tp4_ray_mapper = build_dsa_spec(4, 1, "ray")
+    assert tp1_cfg.parallel.is_parallelism_agnostic
+    assert tp4_mp_cfg.parallel.is_parallelism_agnostic
+    assert tp4_ray_cfg.parallel.is_parallelism_agnostic
+    assert (
+        tp1_spec.kv_bytes_per_chunk
+        == tp4_mp_spec.kv_bytes_per_chunk
+        == tp4_ray_spec.kv_bytes_per_chunk
+        == round_up(386560, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+    )
+    assert tp1_mapper.base_path == tp4_mp_mapper.base_path == tp4_ray_mapper.base_path
+
+    dcp2_cfg, _, dcp2_mapper = build_dsa_spec(2, 2, "mp")
+    assert not dcp2_cfg.parallel.is_parallelism_agnostic
+    assert dcp2_cfg.canonical_kv_replicas == 1
+    assert dcp2_mapper.base_path != tp1_mapper.base_path
+    assert dcp2_mapper.fields["tp_size"] == 2
+    assert dcp2_mapper.fields["dcp_size"] == 2
+    assert dcp2_mapper.fields["parallel_agnostic"] is False
 
 
 @pytest.mark.parametrize(
-    "total_kv_heads,tp_size,canonical",
-    [(4, 2, True), (1, 4, True), (2, 4, True), (1, 4, False)],
-    ids=["sharded", "fully-replicated", "partially-replicated", "noncanonical"],
+    "total_kv_heads,tp_size,dcp_size,canonical",
+    [
+        (4, 2, 1, True),
+        (1, 4, 1, True),
+        (2, 4, 1, True),
+        (1, 2, 2, True),
+        (1, 4, 2, True),
+        (2, 4, 2, True),
+        (1, 4, 1, False),
+    ],
+    ids=[
+        "sharded",
+        "fully-replicated",
+        "partially-replicated",
+        "dcp-no-residual-1h",
+        "dcp-residual-1h",
+        "dcp-sharded-2h",
+        "noncanonical",
+    ],
 )
-def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, canonical):
-    """A shared file namespace must not grow when TP replicates KV heads."""
+def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
+    total_kv_heads, tp_size, dcp_size, canonical
+):
+    """A shared file namespace must not grow across TP or DCP configurations."""
+    block_size = 16 // dcp_size
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
+        decode_context_parallel_size=dcp_size,
         extra_config={"canonical_layout": canonical, "cpu_bytes_to_use": 1 << 20},
     )
+    config.cache_config.block_size = block_size
     get_kv_heads = config.model_config.get_total_num_kv_heads
     assert isinstance(get_kv_heads, MagicMock)
     get_kv_heads.return_value = total_kv_heads
     config.cache_config.kv_cache_layout = "LBNHC"
     config.parallel_config.distributed_executor_backend = "mp"
     cache_spec = AttentionSpec(
-        block_size=16,
+        block_size=block_size,
         num_kv_heads=max(1, total_kv_heads // tp_size),
         head_size=128,
         dtype=torch.float16,
@@ -1394,15 +1517,129 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
     )
     off_config = build_offloading_config(config, as_single_stage(kv_config))
     off = TieringOffloadingSpec(off_config)
-    replicas = max(1, tp_size // total_kv_heads) if canonical else 1
+    replicas = max(1, tp_size // total_kv_heads) // dcp_size if canonical else 1
     assert off_config.canonical_kv_replicas == replicas
+    assert off_config.parallel.is_parallelism_agnostic is canonical
     expected_bytes = 8192 * (
-        total_kv_heads if canonical else max(total_kv_heads, tp_size)
+        total_kv_heads if canonical else max(total_kv_heads, tp_size) // dcp_size
     )
     expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
     assert off.kv_bytes_per_chunk == expected_bytes
     assert off.num_chunks == (1 << 20) // expected_bytes
     assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
+    if canonical and total_kv_heads == 1:
+        ref_config = _make_vllm_config(
+            tensor_parallel_size=1,
+            extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
+        )
+        ref_get_kv_heads = ref_config.model_config.get_total_num_kv_heads
+        assert isinstance(ref_get_kv_heads, MagicMock)
+        ref_get_kv_heads.return_value = 1
+        ref_config.cache_config.kv_cache_layout = "LBNHC"
+        ref_spec = TieringOffloadingSpec(
+            build_offloading_config(
+                ref_config,
+                as_single_stage(
+                    KVCacheConfig(
+                        num_blocks=16,
+                        kv_cache_tensors=[],
+                        kv_cache_groups=[
+                            make_kv_cache_group(
+                                ["layer"],
+                                AttentionSpec(
+                                    block_size=16,
+                                    num_kv_heads=1,
+                                    head_size=128,
+                                    dtype=torch.float16,
+                                ),
+                            )
+                        ],
+                    )
+                ),
+            )
+        )
+        assert (
+            FileMapper.from_offloading_spec(
+                "/cache", off, parallel_agnostic=True
+            ).base_path
+            == FileMapper.from_offloading_spec(
+                "/cache", ref_spec, parallel_agnostic=True
+            ).base_path
+        )
+
+
+def test_canonical_dcp_certification_gates():
+    """Static certification fails closed on unsharded DCP layers, bad interleave,
+    PCP, mixed layer replica counts, or per-worker padded pages."""
+
+    def _certifies(
+        specs: list[KVCacheSpec],
+        *,
+        tp: int = 2,
+        dcp: int = 1,
+        pcp: int = 1,
+        interleave: int = 1,
+        total_kv_heads: int = 1,
+    ) -> bool:
+        cfg = _make_vllm_config(
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=dcp,
+            prefill_context_parallel_size=pcp,
+            extra_config={"canonical_layout": True},
+        )
+        get_kv_heads = cfg.model_config.get_total_num_kv_heads
+        assert isinstance(get_kv_heads, MagicMock)
+        get_kv_heads.return_value = total_kv_heads
+        cfg.cache_config.block_size = specs[0].block_size
+        cfg.parallel_config.cp_kv_cache_interleave_size = interleave
+        groups = [make_kv_cache_group([f"l{i}"], s) for i, s in enumerate(specs)]
+        kv_cfg = KVCacheConfig(
+            num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+        )
+        return build_offloading_config(
+            cfg, as_single_stage(kv_cfg)
+        ).parallel.is_parallelism_agnostic
+
+    attn_1h = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=128, dtype=torch.float16
+    )
+    assert _certifies([attn_1h], tp=2, dcp=2, interleave=2)
+    assert not _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=2)
+    assert _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=1)
+    assert not _certifies([attn_1h], tp=2, dcp=2, interleave=3)
+    assert not _certifies([attn_1h], tp=2, dcp=1, pcp=2)
+    # Mixed MLA (num_writers=2) + head-sharded GQA (num_writers=1) at TP=2, DCP=1
+    attn_2h = AttentionSpec(
+        block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16
+    )
+    assert not _certifies(
+        [_mla_spec(block_size=8), attn_2h], tp=2, dcp=1, total_kv_heads=4
+    )
+    # Padded MLA page whose worker page_size_bytes != real_page_size_bytes
+    padded_mla = MLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=576,
+        dtype=torch.uint8,
+        alignment=1024,
+    )
+    assert padded_mla.page_size_bytes != padded_mla.real_page_size_bytes
+    assert not _certifies([padded_mla], tp=2, dcp=2)
+    # Unpadded aligned MLA (e.g. DSv4 indexer when bs*head_dim % 512 == 0)
+    aligned_unpadded_mla = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=132,
+        dtype=torch.uint8,
+        alignment=512,
+    )
+    assert (
+        aligned_unpadded_mla.page_size_bytes
+        == aligned_unpadded_mla.real_page_size_bytes
+    )
+    assert not _certifies([aligned_unpadded_mla], tp=2, dcp=2)
 
 
 def test_parallelism_agnostic_disabled_on_v2_model_runner():
