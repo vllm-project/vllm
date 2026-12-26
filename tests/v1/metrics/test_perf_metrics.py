@@ -1724,27 +1724,34 @@ def test_attention_metrics_minority_swa_survives_pipeline_parallelism():
     assert pp_flops["attn_qk"] < all_full
 
 
-def test_attention_metrics_per_gpu_layers_sum_to_whole_model():
+@pytest.mark.parametrize(
+    "metrics_cls, hf_config",
+    [
+        (AttentionMetrics, Qwen3Config(num_hidden_layers=7)),
+        (MLAAttentionMetrics, DeepseekV3Config(num_hidden_layers=7)),
+        # One dense layer, fewer than there are stages.
+        (FfnMetrics, DeepseekV3Config(num_hidden_layers=7, first_k_dense_replace=1)),
+        (UnembedMetrics, Qwen3Config(num_hidden_layers=7)),
+    ],
+)
+def test_per_gpu_layers_sum_to_whole_model(metrics_cls, hf_config):
     """Per-GPU counts times pp_size must account for every layer.
 
     Flooring the layer count per stage silently drops the remainder, so a model
     whose layers do not divide evenly across stages under-reports its FLOPs.
     """
-    hf_config = Qwen3Config(
-        hidden_size=2048,
-        num_attention_heads=16,
-        num_key_value_heads=16,
-        num_hidden_layers=7,
-    )
     pp_size = 2
     vllm_config = create_mock_vllm_config(hf_config, pipeline_parallel_size=pp_size)
-    metrics = AttentionMetrics.from_vllm_config(vllm_config)
+    metrics = metrics_cls.from_vllm_config(vllm_config)
 
     ctx = ExecutionContext.from_single_request(
         num_tokens=8, context_len=1024, is_prefill=True
     )
-    per_gpu = metrics.get_num_flops_breakdown(ctx, per_gpu=True)
-    whole = metrics.get_num_flops_breakdown(ctx, per_gpu=False)
-
-    for key, value in whole.items():
-        assert per_gpu[key] * pp_size == pytest.approx(value, rel=1e-9)
+    for get_breakdown in (
+        metrics.get_num_flops_breakdown,
+        metrics.get_read_bytes_breakdown,
+        metrics.get_write_bytes_breakdown,
+    ):
+        per_gpu = get_breakdown(ctx, per_gpu=True)
+        whole = get_breakdown(ctx, per_gpu=False)
+        assert {key: value * pp_size for key, value in per_gpu.items()} == whole
