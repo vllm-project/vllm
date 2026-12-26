@@ -1252,15 +1252,23 @@ class AiterFlashAttentionImpl(AttentionImpl):
         self.akr_decode: Callable[..., bool] | None = None
         self.akr_prefill: Callable[..., bool] | None = None
 
-        self._fast_verify = _uses_fast_verify(
+        uses_fast_verify = _uses_fast_verify(
             get_current_vllm_config_or_none(), kv_cache_dtype
-        ) and rocm_gqa_verify.supports_layer(
-            num_heads,
-            num_kv_heads,
-            head_size,
-            self.alibi_slopes,
-            sinks,
-            self.logits_soft_cap,
+        )
+        # For causal batches, and for non-causal ones (a draft's query blocks).
+        self._fast_verify, self._fast_draft = (
+            uses_fast_verify
+            and rocm_gqa_verify.supports_layer(
+                num_heads,
+                num_kv_heads,
+                head_size,
+                self.alibi_slopes,
+                sinks,
+                self.logits_soft_cap,
+                self.sliding_window[0] + 1,
+                causal,
+            )
+            for causal in (True, False)
         )
         from vllm.platforms.rocm import get_cdna_version
 
@@ -1783,9 +1791,10 @@ class AiterFlashAttentionImpl(AttentionImpl):
             assert attn_metadata.decode_metadata is not None
             decode_max_query_len = attn_metadata.decode_metadata.max_query_len
 
+            # `causal` may be a tensor on models that never set these flags.
             if (
-                self._fast_verify
-                and attn_metadata.causal
+                (self._fast_verify or self._fast_draft)
+                and (self._fast_verify if attn_metadata.causal else self._fast_draft)
                 and rocm_gqa_verify.fast_verify(
                     query,
                     key_cache,
