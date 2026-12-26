@@ -458,6 +458,50 @@ def test_deepseek_v4_encode_messages_rejects_invalid_arguments(kwargs):
         encode_messages([{"role": "user", "content": "Hello"}], **kwargs)
 
 
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "vllm.tokenizers.deepseek_v4_encoding",
+        "vllm.tokenizers.deepseek_v32_encoding",
+    ],
+)
+def test_message_level_tools_must_be_function_dicts(encoder):
+    import importlib
+
+    mod = importlib.import_module(encoder)
+    valid = {"function": {"name": "get_weather"}}
+    assert mod.tools_from_openai_format([valid]) == [valid["function"]]
+
+    for bad_tools in ([{"x": 1}], ["bad"], [{"function": "not-a-dict"}]):
+        with pytest.raises(ValueError):
+            mod.tools_from_openai_format(bad_tools)
+    with pytest.raises(ValueError):
+        mod.tools_from_openai_format("not-a-list")
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "vllm.tokenizers.deepseek_v4_encoding",
+        "vllm.tokenizers.deepseek_v32_encoding",
+    ],
+)
+def test_malformed_message_level_tools_are_request_errors(encoder):
+    import importlib
+
+    mod = importlib.import_module(encoder)
+    messages = [
+        {
+            "role": "developer",
+            "content": "You are helpful.",
+            "tools": [{"x": 1}],
+        },
+        {"role": "user", "content": "hi"},
+    ]
+    with pytest.raises(ValueError):
+        mod.encode_messages(messages, thinking_mode="chat")
+
+
 def test_deepseek_v4_image_blocks_become_placeholders():
     prompt = _tokenizer().apply_chat_template(
         [
