@@ -11,6 +11,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import LoadPhase
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -178,6 +179,13 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
         },
         store_jobs={},
     )
+
+
+def _mixed_load_metadata() -> OffloadingConnectorMetadata:
+    """One job whose request runs this step, and one that runs a later step."""
+    metadata = _load_metadata(11, sync=True)
+    metadata.load_jobs[12] = _load_metadata(12).load_jobs[12]
+    return metadata
 
 
 def _empty_metadata() -> OffloadingConnectorMetadata:
@@ -410,6 +418,79 @@ def test_failed_sync_load_raises():
 
     with pytest.raises(RuntimeError, match="sync load job 13 failed"):
         worker.get_finished(set())
+
+
+def test_phased_submission_starts_mixed_loads_before_forward():
+    """A mixed step submits both loads before the forward. The later phase
+    submits nothing new, and only the in-step load is waited on."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _mixed_load_metadata()
+
+    worker.start_kv_transfers(metadata, LoadPhase.BEFORE_FORWARD)
+
+    assert worker.worker is not None
+    submitted = worker.worker.submit_load.call_args_list
+    assert [c.args[0] for c in submitted] == [11, 12]
+    assert submitted[0].kwargs["expedited"]
+    assert not submitted[1].kwargs.get("expedited", False)
+    worker.worker.wait.assert_called_once_with({11})
+
+    worker.start_kv_transfers(metadata, LoadPhase.AFTER_FORWARD)
+
+    assert worker.worker.submit_load.call_count == 2
+    worker.worker.wait.assert_called_once_with({11})
+
+
+def test_phased_submission_submits_each_job_once():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _mixed_load_metadata()
+
+    worker.start_kv_transfers(metadata, LoadPhase.BEFORE_FORWARD)
+    worker.start_kv_transfers(metadata, LoadPhase.BEFORE_FORWARD)
+    worker.start_kv_transfers(metadata, LoadPhase.AFTER_FORWARD)
+    worker.start_kv_transfers(metadata, LoadPhase.AFTER_FORWARD)
+
+    assert worker.worker is not None
+    submitted = [c.args[0] for c in worker.worker.submit_load.call_args_list]
+    assert submitted == [11, 12]
+
+
+def test_phased_submission_restarts_for_a_new_step():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    first = _load_metadata(11, sync=True)
+    second = _load_metadata(11, sync=True)
+
+    worker.start_kv_transfers(first, LoadPhase.BEFORE_FORWARD)
+    worker.start_kv_transfers(second, LoadPhase.BEFORE_FORWARD)
+
+    # The job id repeats, but it is a different step's job.
+    assert worker.worker is not None
+    assert worker.worker.submit_load.call_count == 2
+
+
+def test_default_submission_covers_the_whole_step():
+    """A caller that does not pass a phase submits the step in one call."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+
+    worker.start_kv_transfers(_mixed_load_metadata())
+
+    assert worker.worker is not None
+    submitted = [c.args[0] for c in worker.worker.submit_load.call_args_list]
+    assert submitted == [11, 12]
+    worker.worker.wait.assert_called_once_with({11})
+
+
+def test_after_forward_submits_async_only_loads():
+    """A step with no sync load still submits its loads after the forward."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+
+    worker.start_kv_transfers(_load_metadata(12), LoadPhase.AFTER_FORWARD)
+
+    assert worker.worker is not None
+    worker.worker.submit_load.assert_called_once()
+    assert worker.worker.submit_load.call_args.args[0] == 12
+    assert not worker.worker.submit_load.call_args.kwargs.get("expedited", False)
+    worker.worker.wait.assert_not_called()
 
 
 def test_store_submit_rejected_marks_it_failed():

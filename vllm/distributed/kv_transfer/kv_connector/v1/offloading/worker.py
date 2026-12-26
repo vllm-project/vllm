@@ -6,6 +6,7 @@ from typing import NamedTuple
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.base import LoadPhase
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     derive_canonical_mappings,
 )
@@ -94,6 +95,10 @@ class OffloadingConnectorWorker:
         # Invalid-block recovery needs a single full-attention group.
         self._block_error_recovery = _supports_block_error_recovery(kv_cache_config)
         self._failed_recving: set[ReqId] = set()
+        # The step whose metadata the two fields below describe, and the load
+        # jobs of it that were already submitted (at most one submit per job).
+        self._loads_metadata: OffloadingConnectorMetadata | None = None
+        self._submitted_load_jobs: set[int] = set()
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: set[ReqId] = set()
         self._unsubmitted_store_jobs: list[_StoreJob] = []
@@ -264,20 +269,32 @@ class OffloadingConnectorWorker:
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def start_kv_transfers(
+        self,
+        metadata: OffloadingConnectorMetadata,
+        phase: LoadPhase = LoadPhase.AFTER_FORWARD,
+    ):
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
+        if metadata is not self._loads_metadata:
+            # A new step. Loads the previous step never reached are dropped
+            # with its metadata, and the scheduler re-schedules their requests.
+            self._loads_metadata = metadata
+            self._submitted_load_jobs.clear()
         for job in self._unsubmitted_store_jobs:
             self._submit_store(job)
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
+            if job_id in self._submitted_load_jobs:
+                continue
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             load = _LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
             self._load_jobs[job_id] = load
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
+            self._submitted_load_jobs.add(job_id)
             if entry.sync:
                 sync_job_ids.add(job_id)
                 success = self.worker.submit_load(
@@ -392,6 +409,8 @@ class OffloadingConnectorWorker:
         return meta
 
     def shutdown(self) -> None:
+        self._submitted_load_jobs.clear()
+        self._loads_metadata = None
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
         self._load_error_block_ids.clear()
