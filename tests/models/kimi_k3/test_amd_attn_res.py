@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm import envs
 from vllm.models.kimi_k3.amd import linear
 from vllm.models.kimi_k3.amd.linear import KimiLinearModel
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
@@ -114,6 +115,25 @@ def test_amd_attn_res_matches_reference(
     assert actual.is_contiguous()
 
 
+@pytest.mark.parametrize("num_blocks", [1, 4])
+def test_amd_attn_res_batch_invariant(monkeypatch, num_blocks: int) -> None:
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    hidden_size = 7168
+    prefix = _randn_with_row_padding(256, hidden_size)
+    blocks = _randn_with_row_padding(256, num_blocks, hidden_size)
+    norm_weight = 1 + 0.1 * torch.randn(
+        hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    qk_weight = torch.randn_like(norm_weight) / hidden_size**0.5
+    args = (norm_weight, qk_weight, None, num_blocks, -1, 1e-5, 0.0)
+
+    prefill = attn_res(prefix, None, blocks, *args)
+    decode = attn_res(prefix[:255], None, blocks[:255], *args)
+
+    assert isinstance(prefill, torch.Tensor) and isinstance(decode, torch.Tensor)
+    torch.testing.assert_close(decode, prefill[:255], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     (
         "num_tokens",
@@ -129,6 +149,8 @@ def test_amd_attn_res_matches_reference(
         pytest.param(17, 5, 7168, True, True, True, id="padded-write-add"),
         pytest.param(3, 8, 7168, True, False, True, id="full-add-norm"),
         pytest.param(320, 4, 7168, True, False, False, id="prefill-add"),
+        pytest.param(255, 8, 7168, True, False, False, id="decode-limit"),
+        pytest.param(256, 2, 7168, True, True, True, id="prefill-limit-write"),
     ],
 )
 def test_amd_attn_res_fused_contract(
