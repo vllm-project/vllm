@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
+use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::{Prompt, TruncationSide};
@@ -218,6 +219,9 @@ pub struct CompletionRequest {
 
     /// Stable session identity shared by related requests.
     pub session_id: Option<String>,
+
+    /// Optional KV cache hints forwarded to the engine.
+    pub kv_hints: Option<KvHintsEnvelope>,
 
     /// Tokens represented as strings of the form 'token_id:{token_id}' in
     /// logprobs

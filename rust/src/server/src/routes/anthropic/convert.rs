@@ -149,6 +149,7 @@ pub(super) fn prepare_chat_request(
         add_special_tokens: false,
         data_parallel_rank: request_context.data_parallel_rank,
         session_id: request_context.session_id,
+        kv_hints: None,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,

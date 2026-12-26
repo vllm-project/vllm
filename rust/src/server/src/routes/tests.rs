@@ -6176,6 +6176,63 @@ async fn chat_return_prompt_text_reports_the_rendered_prompt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn openai_kv_hints_reach_engine_core() {
+    let hints = json!({
+        "protocol_version": "0.1",
+        "message_id": "message-1",
+        "actions": [{
+            "action_id": "action-1", "action_type": "kv.fetch", "action_version": "1.0",
+            "payload": {"block_hashes": [9007199254740993_u64]},
+        }],
+    });
+    for (route, mut body) in [
+        ("/v1/completions", json!({"prompt": "hello"})),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [
+                {"role": "user", "content": "Check the payment"},
+                {"role": "assistant", "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "inspect", "arguments": "{\"event\":12345}"}
+                }]},
+                {"role": "tool", "tool_call_id": "c1", "content": "confirmed"}
+            ]}),
+        ),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (mut app, engine) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| tx.send(json!(request.kv_hints)).unwrap(),
+        )
+        .await;
+        body["kv_hints"] = hints.clone();
+        let (status, response) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {response}");
+        engine.finish().await;
+        assert_eq!(rx.await.unwrap(), hints, "{route}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_rejects_incomplete_kv_hints() {
+    for (route, mut body) in [
+        ("/v1/completions", json!({"prompt": "hello"})),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let (mut app, _engine) = test_app().await;
+        body["kv_hints"] = json!({"protocol_version": "0.1", "actions": []});
+        let (status, response) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {response}");
+        assert_eq!(response["error"]["param"], "body.kv_hints");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn openai_watermarking_defaults_and_opt_out_reach_engine_core() {
     for endpoint in ["/v1/chat/completions", "/v1/completions"] {
         for stream in [false, true] {
