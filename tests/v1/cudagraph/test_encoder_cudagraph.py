@@ -1254,8 +1254,10 @@ class TestQwen2VLEncoderCudaGraphMixin:
         ("token_budget", "max_batch_size", "max_frames_per_batch", "widths"),
         [
             (10, 2, 6, [10, 10]),
-            # 324 / 8 does not divide, so the remainder is spread over the items.
+            # 324 / 8 does not divide, so the remainder is spread over the rows.
             (324, 8, 0, [82] * 4 + [80] * 4),
+            # One row of 10240 patches would exceed the towers' rotary tables.
+            (5120, 1, 600, [2048] * 5),
         ],
     )
     def test_capture_buffers_match_budget(

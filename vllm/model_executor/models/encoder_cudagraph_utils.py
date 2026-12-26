@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
+from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphReplayBuffers,
@@ -23,8 +24,9 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     `image_grid_thw` or `video_grid_thw`. `self.visual` must provide
     `spatial_merge_size`, `prepare_encoder_metadata()` and accept
     `encoder_metadata` in its forward; the capture inputs also read
-    `patch_embed` and `input_norm`. Hosts still implement
-    `get_encoder_cudagraph_config()`.
+    `patch_embed` and `input_norm`, and rely on the metadata padding
+    `cu_seqlens` to `max_frames_per_batch` for video replays. Hosts still
+    implement `get_encoder_cudagraph_config()`.
 
     This class holds only the glue to the encoder CUDA graph manager;
     model-specific metadata belongs in the vision tower. Do not add
@@ -104,11 +106,11 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         m = self.visual.spatial_merge_size
-        # A replay runs every captured patch, so split the budget exactly.
-        tokens, extra = divmod(token_budget, max_batch_size)
-        grid_config = [
-            [1, m, (tokens + (i < extra)) * m] for i in range(max_batch_size)
-        ]
+        # A replay runs every captured patch, so split the budget exactly. Rows of
+        # at most 1024 tokens stay well within the towers' 8192-row rotary tables.
+        num_rows = max(max_batch_size, cdiv(token_budget, 1024))
+        tokens, extra = divmod(token_budget, num_rows)
+        grid_config = [[1, m, (tokens + (i < extra)) * m] for i in range(num_rows)]
 
         # Overwritten on replay; uint8 when normalization is fused on-device.
         patch_embed = self.visual.patch_embed
