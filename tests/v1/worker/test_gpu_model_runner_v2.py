@@ -544,6 +544,7 @@ def _make_capture_runner(
     """Minimal V2 runner for capture_model: fakes everything except the
     cudagraph_manager's needs_capture decision."""
     runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.compilation_config = SimpleNamespace(autotune_cudagraph_capture_sizes=False)
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=False, capture_inner_cudagraphs=Mock()
     )
@@ -598,6 +599,7 @@ def test_capture_model_locks_workspace_after_capture(monkeypatch):
         runner.attn_groups,
         runner.kv_cache_config,
         runner.cudagraph_manager.capture_stream,
+        for_tuning=False,
     )
 
 

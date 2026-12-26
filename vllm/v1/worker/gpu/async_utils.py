@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -29,8 +30,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class StepTimingSample:
-    forward_ms: float
-    drafter_ms: float
+    host_forward_ms: float
+    device_forward_ms: float
+    host_drafter_ms: float
+    device_drafter_ms: float
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
@@ -48,13 +51,15 @@ class StepTimingEvents:
     forward_end: torch.Event = field(default_factory=_timing_event)
     drafter_start: torch.Event = field(default_factory=_timing_event)
     drafter_end: torch.Event = field(default_factory=_timing_event)
+    host_forward_ms: float = 0.0
+    host_drafter_ms: float | None = None
 
 
 class StepTimingCollector:
-    """Times the steps run inside `collect`; record calls no-op outside it.
+    """Time whole steps or just the model forward during warmup.
 
-    Every step gets its own events, so the steps queue back-to-back and the
-    block resolves them all behind one sync on the way out.
+    In `collect`, each step gets its own events so the block can resolve
+    them all behind one sync on the way out.
     """
 
     def __init__(self):
@@ -62,6 +67,7 @@ class StepTimingCollector:
         self._step: StepTimingEvents | None = None
         self._batch = (False, 0, 0, 0)
         self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int, int]]] = []
+        self._host_start = 0.0
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -80,11 +86,17 @@ class StepTimingCollector:
         if not timed:
             return
         # Same stream, issue order: once the last step is done, so are the rest.
-        timed[-1][0].drafter_end.synchronize()
+        last = timed[-1][0]
+        end = last.forward_end if last.host_drafter_ms is None else last.drafter_end
+        end.synchronize()
         samples.extend(
             StepTimingSample(
+                events.host_forward_ms,
                 events.forward_start.elapsed_time(events.forward_end),
-                events.drafter_start.elapsed_time(events.drafter_end),
+                events.host_drafter_ms or 0.0,
+                events.drafter_start.elapsed_time(events.drafter_end)
+                if events.host_drafter_ms is not None
+                else 0.0,
                 num_target_tokens,
                 num_reqs,
                 full_cudagraph,
@@ -115,20 +127,24 @@ class StepTimingCollector:
         if self._collecting:
             self._step = StepTimingEvents()
             self._step.forward_start.record()
+            self._host_start = time.perf_counter()
 
     def forward_end(self) -> None:
         if self._step is not None:
+            self._step.host_forward_ms = (time.perf_counter() - self._host_start) * 1000
             self._step.forward_end.record()
+            self._timed.append((self._step, self._batch))
 
     def drafter_start(self) -> None:
         if self._step is not None:
             self._step.drafter_start.record()
+            self._host_start = time.perf_counter()
 
     def drafter_end(self) -> None:
         """Ends the step: only steps that reach here have a draft cost."""
         if self._step is not None:
+            self._step.host_drafter_ms = (time.perf_counter() - self._host_start) * 1000
             self._step.drafter_end.record()
-            self._timed.append((self._step, self._batch))
             self._step = None
 
 

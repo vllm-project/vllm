@@ -135,6 +135,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         """Whether each draft step writes a new KV position."""
         return True
 
+    def release_graphs(self) -> None:
+        if self.prefill_cudagraph_manager is not None:
+            self.prefill_cudagraph_manager.release_graphs()
+        if self.decode_cudagraph_manager is not None:
+            self.decode_cudagraph_manager.release_graphs()
+
     def capture(self) -> None:
         logger.info("Capturing autoregressive speculator...")
         self.last_token_indices.zero_()

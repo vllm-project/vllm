@@ -34,13 +34,9 @@ class ZayaModelState(MambaHybridModelState):
             prefetch(self._num_verify_reqs)
         return logits
 
-    def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
-    ) -> None:
-        super().initialize_kv_cache(kv_cache_config, block_tables)
+    def release_inner_cudagraphs(self) -> None:
         mixed_graphs = cast(Any, self.model).mixed_graphs
         if mixed_graphs is not None:
-            # Captured against the previous KV cache (e.g. memory profiling's)
             mixed_graphs.release()
 
     def capture_inner_cudagraphs(
@@ -50,7 +46,11 @@ class ZayaModelState(MambaHybridModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         stream: torch.cuda.Stream | None = None,
+        *,
+        for_tuning: bool = False,
     ) -> None:
+        if for_tuning:
+            return
         super().capture_inner_cudagraphs(
             input_buffers, block_tables, attn_groups, kv_cache_config, stream
         )
