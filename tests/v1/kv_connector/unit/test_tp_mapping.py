@@ -272,7 +272,7 @@ def test_push_to_another_dcp_size_is_refused():
 
 # Every (TP size, DCP size); a DCP group may be smaller than the TP size.
 _TP_AND_DCP_SIZES = [
-    (tp, dcp) for tp in (1, 2, 4, 8) for dcp in (1, 2, 4, 8) if tp % dcp == 0
+    (tp, dcp) for tp in (1, 2, 4, 8, 16) for dcp in (1, 2, 4, 8, 16) if tp % dcp == 0
 ]
 
 

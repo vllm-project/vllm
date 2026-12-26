@@ -1056,6 +1056,21 @@ def test_nixl_dcp_check_skipped_for_submodel_config():
     assert submodel_config.model_config.use_mla is False
 
 
+def test_nixl_accepts_dcp_smaller_than_tp(nixl_kv_transfer_config):
+    """A NIXL side may shard KV over DCP groups smaller than its TP size,
+    replicating it across the groups."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=nixl_kv_transfer_config,
+    )
+    assert config.parallel_config.decode_context_parallel_size == 2
+
+
 @pytest.mark.parametrize("connector", ["NixlConnector", "NixlPullConnector"])
 def test_nixl_dcp_check_rejects_non_mla_model_with_dcp(connector):
     """Reject unsupported NIXL DCP settings before loading model weights."""
