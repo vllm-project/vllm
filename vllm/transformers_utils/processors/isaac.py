@@ -90,8 +90,8 @@ def get_image_size_for_max_num_patches(
 
     Returns:
         `tuple[int, int]`: Height and width (in pixels) that are multiples of
-        `patch_size * pixel_shuffle_scale` and respect both the maximum and
-        optional minimum patch-count constraints.
+        `patch_size * pixel_shuffle_scale`. If grid alignment prevents meeting
+        both patch limits, the maximum takes precedence.
 
     """
 
@@ -127,13 +127,17 @@ def get_image_size_for_max_num_patches(
                 scale_max = scale
             else:
                 scale_min = scale
-        scale = scale_max
-        target_height = get_scaled_image_size(
-            scale, image_height, patch_size, pixel_shuffle_scale
-        )
-        target_width = get_scaled_image_size(
-            scale, image_width, patch_size, pixel_shuffle_scale
-        )
+        # Rounding up to the first grid at the minimum can overshoot the maximum.
+        for scale in (scale_max, scale_min):
+            target_height = get_scaled_image_size(
+                scale, image_height, patch_size, pixel_shuffle_scale
+            )
+            target_width = get_scaled_image_size(
+                scale, image_width, patch_size, pixel_shuffle_scale
+            )
+            num_patches = (target_height / patch_size) * (target_width / patch_size)
+            if num_patches <= max_num_patches:
+                break
         return target_height, target_width
     elif num_patches <= max_num_patches:
         return adjusted_height, adjusted_width
@@ -259,8 +263,8 @@ def process_vision_for_patches(
         max_num_patches (`int`):
             Maximum number of patches allowed after resizing.
         min_num_patches (`int`, *optional*):
-            Minimum number of patches. If provided, the routine upsamples images
-            as needed to satisfy the lower bound.
+            Target minimum number of patches when upsampling, subject to
+            `max_num_patches`.
         pixel_shuffle_scale (`int`, *optional*, defaults to 1):
             Pixel shuffle scale factor; influences the target grid that the
             function produces.
