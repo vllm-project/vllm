@@ -31,9 +31,11 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
-# Tensor parallel sizes the executor runs at. TP8 and TP16 change the per-rank head
-# counts (and the MoE intermediate size) every stage is written for.
-SUPPORTED_TP_SIZES = (4,)
+# Tensor parallel sizes the executor runs at. Against TP4, TP8 halves the per-rank query
+# heads, the o_proj input and the MoE intermediate, and TP2 doubles them and the KV and
+# index heads (`kernels.geometry.RankGeometry`); a kernel stage runs at a TP size once
+# its registry entry lists it, stock otherwise. TP16 is not covered.
+SUPPORTED_TP_SIZES = (2, 4, 8)
 # Most DSpark draft tokens per request: a verify step has K + 1 rows a request.
 MAX_SPECULATIVE_TOKENS = 7
 # Most requests of an executor step.
@@ -154,11 +156,12 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     capture_sizes = compilation.cudagraph_capture_sizes or []
     query_len = 1 + _num_speculative_tokens(vllm_config)
     requirements = {
-        "a B200/GB200 (SM100) or B300/GB300 (SM103) GPU": (
+        "a B200/GB200 (SM100), B300/GB300 (SM103) or VR200 (SM107) GPU": (
             current_platform.is_cuda()
             and (
                 current_platform.is_device_capability(100)
                 or current_platform.is_device_capability(103)
+                or current_platform.is_device_capability(107)
             )
         ),
         "async scheduling": bool(vllm_config.scheduler_config.async_scheduling),

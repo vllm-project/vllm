@@ -4,7 +4,8 @@
 """MXFP8 decode GEMV on tcgen05: `y[M, N] = x[M, K] @ W[N, K]^T` for M <= 8, block-scaled E4M3 x E4M3.
 
 The weight is the MMA's A operand (128 output features per CTA), the activation is B (8 token columns),
-fp32 accumulation in TMEM. Both operands come in their MXFP8 storage: E4M3 values (K contiguous) and UE8M0
+fp32 accumulation in TMEM; per 128-K tile four K = 32 block-scaled MMAs, two K = 64 ones on SM107
+(`_arch.block_scaled_mma`). Both operands come in their MXFP8 storage: E4M3 values (K contiguous) and UE8M0
 scales in the 128x4-swizzled layout, whose 512-byte atom per (128 rows, 128 K) is exactly the source of a
 `tcgen05.cp` 32x128b.warpx4 scale copy, so both scale tensors are bulk-copied unchanged. For an activation of at
 most 32 rows the atom of k-tile `k` sits at byte `512 k`.
@@ -28,6 +29,8 @@ import cutlass.cute as cute
 import cutlass.experimental.cuda as cuda
 from cutlass import dsl_user_op
 from cutlass.experimental import primitives as prims
+
+from .. import _arch
 
 CTA_M = 128  # weight rows per CTA = the MMA's M
 MMA_N = 8  # token columns
@@ -578,6 +581,19 @@ RA_R_BYTES = RA_E * RA_HKP * 4  # padded W' slice (64 KB)
 RA_NPART = 1  # rx parts per source rank: part 0 = a + r
 
 
+def _ra_geom(k_in: int, world: int) -> tuple:
+    """(a-part columns, residual columns per rank, padded r-part columns, a-part 1024-column chunks, W'' bytes,
+    W' bytes) of one router CTA. TP4 (and the TP2 probe): the RA_* constants above. TP8: K = 1024 (4 E4M3 per
+    thread, one chunk), 768 residual columns per rank padded to 1024 (64 KB of router weights per CTA). TP2:
+    K = 4096 (16 E4M3 per thread, four chunks), 3072 residual columns (three chunks, none padded): 128 KB of W''
+    and 96 KB of W' per CTA."""
+    if k_in == RA_KO:
+        return RA_KO, RA_HK, RA_HKP, RA_KM, RA_A_BYTES, RA_R_BYTES
+    hk = RA_H // world
+    hkp = (hk + 1023) // 1024 * 1024
+    return k_in, hk, hkp, k_in // 1024, RA_E * k_in * 4, RA_E * hkp * 4
+
+
 def _f4(out, loc=None, ip=None):
     from cutlass._mlir.dialects import llvm as _llvm
     from cutlass._mlir.extras import types as _T
@@ -759,23 +775,47 @@ RC_A0 = 8  # TP4: all 8 W'' experts loaded in the entry burst (beside W' in the 
 RC_E = RA_A_BYTES // RA_E  # 8 KB per expert (TP4)
 
 
-def _rc_a_base(e: int) -> int:
-    # smem offset of W'' expert e: experts < RC_A0 after W', the others over the consumed W'
-    return RA_R_BYTES + e * RC_E if e < RC_A0 else (e - RC_A0) * RC_E
+def _rc_a0(ring_bytes: int, r_bytes: int, rc_e: int) -> int:
+    """W'' experts of the entry burst: as many as fit in the ring beside W' (TP4 / TP8: all 8 = RC_A0; TP2: 2 of
+    16 KB beside 96 KB of W' in 128 KB); the others go over W' once the r-part has consumed it."""
+    a0 = min(RA_E, (ring_bytes - r_bytes) // rc_e)
+    assert a0 >= 1 and (RA_E - a0) * rc_e <= r_bytes, (ring_bytes, r_bytes, rc_e)
+    return a0
+
+
+def _rc_a_base(
+    e: int, r_bytes: int = RA_R_BYTES, rc_e: int = RC_E, a0: int = RC_A0
+) -> int:
+    # smem offset of W'' expert e: experts < a0 after W', the others over the consumed W'
+    return r_bytes + e * rc_e if e < a0 else (e - a0) * rc_e
 
 
 @dsl_user_op
-def _rc_entry(tid, dst, mb0, mb1, mb2, src_r, src_a, *, loc=None, ip=None):
-    """Thread 0: init 3 barriers; W' (96 KB, mb0) at 0 and W'' experts 0..RC_A0-1 (mb1) after it, one burst"""
+def _rc_entry(
+    tid,
+    dst,
+    mb0,
+    mb1,
+    mb2,
+    src_r,
+    src_a,
+    r_bytes=RA_R_BYTES,
+    a0_bytes=RC_A0 * RC_E,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Thread 0: init 3 barriers; W' (r_bytes, mb0) at 0 and W'' experts 0..a0-1 (a0_bytes, mb1) after it, one
+    burst (TP4 64 + 64 KB, TP8 32 + 32 KB, TP2 96 + 32 KB)"""
     cpr = "".join(
         f"\t@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$1+{16384 * i}], "
         f"[$5+{16384 * i}], 16384, [$2];\n"
-        for i in range(RA_R_BYTES // 16384)
+        for i in range(r_bytes // 16384)
     )
     cpa = "".join(
-        f"\t@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$1+{RA_R_BYTES + 16384 * i}], "
+        f"\t@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$1+{r_bytes + 16384 * i}], "
         f"[$6+{16384 * i}], 16384, [$3];\n"
-        for i in range(RC_A0 * RC_E // 16384)
+        for i in range(a0_bytes // 16384)
     )
     _asm(
         None,
@@ -791,9 +831,9 @@ def _rc_entry(tid, dst, mb0, mb1, mb2, src_r, src_a, *, loc=None, ip=None):
         "{\n\t.reg .pred p;\n\tsetp.eq.u32 p, $0, 0;\n\t@p mbarrier.init.shared::cta.b64 [$2], 1;\n\t"
         "@p mbarrier.init.shared::cta.b64 [$3], 1;\n\t@p mbarrier.init.shared::cta.b64 [$4], 1;\n\t"
         "@p fence.mbarrier_init.release.cluster;\n\t@p fence.proxy.async.shared::cta;\n\t"
-        f"@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$2], {RA_R_BYTES};\n"
+        f"@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$2], {r_bytes};\n"
         + cpr
-        + f"\t@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$3], {RC_A0 * RC_E};\n"
+        + f"\t@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$3], {a0_bytes};\n"
         + cpa
         + "\t}",
         "r,r,r,r,r,l,l,~{memory}",
@@ -803,12 +843,12 @@ def _rc_entry(tid, dst, mb0, mb1, mb2, src_r, src_a, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _rc_load_a(tid, dst, mb2, src_a, *, loc=None, ip=None):
-    """Thread 0, after the CTA barrier that ends the generic reads of W': W'' experts RC_A0..7 over it (mb2)"""
-    n = (RA_E - RC_A0) * RC_E
+def _rc_load_a(tid, dst, mb2, src_a, a0=RC_A0, rc_e=RC_E, *, loc=None, ip=None):
+    """Thread 0, after the CTA barrier that ends the generic reads of W': W'' experts a0..7 over it (mb2)"""
+    n = (RA_E - a0) * rc_e
     cp = "".join(
         f"\t@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$1+{16384 * i}], "
-        f"[$3+{RC_A0 * RC_E + 16384 * i}], 16384, [$2];\n"
+        f"[$3+{a0 * rc_e + 16384 * i}], 16384, [$2];\n"
         for i in range(n // 16384)
     )
     _asm(
@@ -861,6 +901,45 @@ def _ra3_ld2_cg(addr, *, loc=None, ip=None):
     return [
         cutlass.Int32(_llvm.extractvalue(_T.i32(), out, [i], loc=loc, ip=ip))
         for i in range(2)
+    ]
+
+
+@dsl_user_op
+def _ra3_ld1_cg(addr, *, loc=None, ip=None):
+    """4 E4M3 (4 B) at L2 (TP8 a-part: 4 columns per thread)"""
+    from cutlass._mlir.extras import types as _T
+
+    return [
+        cutlass.Int32(
+            _asm(
+                _T.i32(),
+                [cutlass.Int64(addr)],
+                "ld.global.cg.b32 $0, [$1];",
+                "=r,l",
+                loc=loc,
+                ip=ip,
+            )
+        )
+    ]
+
+
+@dsl_user_op
+def _ra3_ld4_cg(addr, *, loc=None, ip=None):
+    """16 E4M3 (16 B) at L2 (TP2 a-part: 16 columns per thread)"""
+    from cutlass._mlir.dialects import llvm as _llvm
+    from cutlass._mlir.extras import types as _T
+
+    out = _asm(
+        _llvm.StructType.get_literal([_T.i32()] * 4),
+        [cutlass.Int64(addr)],
+        "ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        loc=loc,
+        ip=ip,
+    )
+    return [
+        cutlass.Int32(_llvm.extractvalue(_T.i32(), out, [i], loc=loc, ip=ip))
+        for i in range(4)
     ]
 
 
@@ -1090,24 +1169,30 @@ def m3_mx_gemv_kernel(
         )
 
     if cutlass.const_expr(ra):
+        # TP4 (and the TP2 probe): K 2048; TP8: K 1024, 768 residual columns per rank; TP2: K 4096, 3072
+        # residual columns per rank (_ra_geom)
         assert (
-            ra % split == 0
-            and ra * RA_E == 128
-            and ring * W_TILE_BYTES >= RA_A_BYTES + RA_R_BYTES
+            (k_in == RA_KO and ar_world in (2, 4))
+            or (k_in == 1024 and ar_world == 8)
+            or (k_in == 4096 and ar_world == 2)
         )
-        assert (
-            k_in == RA_KO
-            and n_out == RA_H
-            and not x_bf16
-            and not din
-            and not rope
-            and ar_world in (2, 4)
-        )
+        ra_ko, ra_hk, ra_hkp, ra_km, ra_ab, ra_rb = _ra_geom(k_in, ar_world)
+        # W'' experts of the entry burst (TP4 / TP8: all 8; TP2: 2, the other 6 over W' after the r-part)
+        ra_a0 = _rc_a0(ring * W_TILE_BYTES, ra_rb, ra_ab // RA_E)
+        # padded r-part columns (zero weights) load a finite in-row residual: 4 tx at TP4, 4 tx - 256 at TP8 (rank 7's
+        # 4 tx would pass the row end); TP2 pads none (ra_hkp == ra_hk)
+        ra_cl = 0 if ra_km == 2 else ra_hkp - ra_hk
+        # a partials in the GEMV x stage, after the r partials (<= 2 KB at TP8 and TP2)
+        ra_aoff = 4096 if ra_km == 2 else 2048
+        assert ra % split == 0 and ra * RA_E == 128
+        assert my_tiles * x_tile_bytes >= ra_aoff + 8 * 8 * ra_tok * 4
+        assert n_out == RA_H and not x_bf16 and not din and not rope
         assert 1 <= ra_tok <= 8 and ra_tok & (ra_tok - 1) == 0
         if bx_raw < cutlass.Int32(ra):
             # router CTA r = bx_raw: experts 8r .. 8r + 7 of this rank's a = W''_k
-            # deq(a_k) and r = W'[:, H_k] r[H_k]. ring (128 KB): W' at 0 + W'' experts
-            # 0-1 at 96 KB (entry burst); W'' experts 2-7 over W' after the r-part.
+            # deq(a_k) and r = W'[:, H_k] r[H_k]. ring: W' at 0 + W'' experts 0 ..
+            # ra_a0 - 1 after it (entry burst); W'' experts ra_a0 .. 7 over W' after the
+            # r-part (TP2, 128 KB: W' 96 KB, experts 0-1 at 96 KB, experts 2-7 at 0).
             ra_r = bx_raw
             ra_sb = smem_a.data_ptr().toint()
             ra_mb = (
@@ -1116,11 +1201,9 @@ def m3_mx_gemv_kernel(
             ra_sx = (
                 smem_b.data_ptr().toint()
             )  # warp partials (r at 0, a at 4 KB) in the GEMV x stage
-            ra_ba = _ld_global_s64(ra_tab) + cutlass.Int64(RA_A_BYTES) * cutlass.Int64(
-                ra_r
-            )
+            ra_ba = _ld_global_s64(ra_tab) + cutlass.Int64(ra_ab) * cutlass.Int64(ra_r)
             ra_br = _ld_global_s64(ra_tab + cutlass.Int64(8)) + cutlass.Int64(
-                RA_R_BYTES
+                ra_rb
             ) * cutlass.Int64(ra_r)
             _rc_entry(
                 tx,
@@ -1130,6 +1213,8 @@ def m3_mx_gemv_kernel(
                 ra_mb + cutlass.Int32(16),
                 ra_br,
                 ra_ba,
+                ra_rb,
+                ra_a0 * (ra_ab // RA_E),
             )
             # residual_mid (final at launch): 4 bf16 per (token, m), all loads in one round
             ra_res = _ld_global_s64(ra_tab + cutlass.Int64(16))
@@ -1146,19 +1231,19 @@ def m3_mx_gemv_kernel(
                             * (
                                 cutlass.Int64(ra_tt) * cutlass.Int64(RA_H)
                                 + cutlass.Int64(
-                                    ar_rank * cutlass.Int32(RA_HK)
+                                    ar_rank * cutlass.Int32(ra_hk)
                                     + cutlass.select_(
                                         cutlass.Int32(ra_m * 1024)
                                         + cutlass.Int32(4) * tx
-                                        < cutlass.Int32(RA_HK),
+                                        < cutlass.Int32(ra_hk),
                                         cutlass.Int32(ra_m * 1024)
                                         + cutlass.Int32(4) * tx,
-                                        cutlass.Int32(4) * tx,
+                                        cutlass.Int32(4) * tx - cutlass.Int32(ra_cl),
                                     )
                                 )
                             )
                         )
-                        for ra_m in range(RA_HKP // 1024)
+                        for ra_m in range(ra_hkp // 1024)
                     ]
                 )
             ra_oep = _ld_global_s64(ra_tab + cutlass.Int64(48)) + cutlass.Int64(
@@ -1185,7 +1270,7 @@ def m3_mx_gemv_kernel(
                 ra_hv = []
                 for ra_p in cutlass.range_constexpr(4 // ra_g):
                     ra_acc = [[cutlass.Float32(0.0)] * ra_tok for _ in range(ra_g)]
-                    for ra_m in cutlass.range_constexpr(RA_HKP // 1024):
+                    for ra_m in cutlass.range_constexpr(ra_hkp // 1024):
                         ra_w = [
                             _ra_lds4(
                                 ra_sb
@@ -1194,7 +1279,7 @@ def m3_mx_gemv_kernel(
                                     cutlass.Int32(
                                         (
                                             (ra_h * 4 + ra_p * ra_g + e)
-                                            * (RA_HKP // 1024)
+                                            * (ra_hkp // 1024)
                                             + ra_m
                                         )
                                         * THREADS
@@ -1213,9 +1298,11 @@ def m3_mx_gemv_kernel(
                                     )
                     ra_hv += [ra_acc[e][t] for e in range(ra_g) for t in range(ra_tok)]
                 ra_z.append(_ra3_wred(ra_hv, ra_lane))
-            _ra_bar()  # W' consumed: W'' experts RC_A0.. go over it
-            if cutlass.const_expr(RC_A0 < RA_E):
-                _rc_load_a(tx, ra_sb, ra_mb + cutlass.Int32(16), ra_ba)
+            _ra_bar()  # W' consumed: W'' experts ra_a0.. go over it
+            if cutlass.const_expr(ra_a0 < RA_E):
+                _rc_load_a(
+                    tx, ra_sb, ra_mb + cutlass.Int32(16), ra_ba, ra_a0, ra_ab // RA_E
+                )
             ra_s = ra_sx
             if ra_rep:
                 for ra_h in cutlass.range_constexpr(2):
@@ -1247,7 +1334,8 @@ def m3_mx_gemv_kernel(
                     ra_rxc = _ra_ld_relaxed(_ld_global_s64(ra_tab + cutlass.Int64(56)))
                     if ra_rxc != ra_tag - cutlass.Int32(1):
                         _ra_trap()
-            # a_k (the decode's MXFP8 output, final at the wait): 16 E4M3 per token, one UE8M0 per token (block tid / 2)
+            # a_k (the decode's MXFP8 output, final at the wait): per token and thread 8 E4M3 and the UE8M0 of block
+            # tid / 4 at TP4, 16 and block tid / 2 at TP2, 4 and block tid / 8 at TP8
             ra_xq = _ld_global_s64(ra_tab + cutlass.Int64(24))
             ra_xsf = _ld_global_s64(ra_tab + cutlass.Int64(32))
             ra_xw = []
@@ -1256,27 +1344,68 @@ def m3_mx_gemv_kernel(
                 ra_tt = cutlass.select_(
                     cutlass.Int32(t) < num_tokens, cutlass.Int32(t), cutlass.Int32(0)
                 )
-                ra_xw.append(
-                    _ra3_ld2_cg(
-                        ra_xq
-                        + cutlass.Int64(
-                            ra_tt * cutlass.Int32(RA_KO) + cutlass.Int32(8) * tx
+                if cutlass.const_expr(ra_km == 2):
+                    ra_xw.append(
+                        _ra3_ld2_cg(
+                            ra_xq
+                            + cutlass.Int64(
+                                ra_tt * cutlass.Int32(RA_KO) + cutlass.Int32(8) * tx
+                            )
                         )
                     )
-                )
-                ra_sc.append(
-                    _ra_scale_cg(
-                        ra_xsf
-                        + cutlass.Int64(
-                            (tx // cutlass.Int32(16)) * cutlass.Int32(SF_ATOM_BYTES)
-                            + cutlass.Int32(16) * ra_tt
-                            + (tx // cutlass.Int32(4)) % cutlass.Int32(4)
+                    ra_sc.append(
+                        _ra_scale_cg(
+                            ra_xsf
+                            + cutlass.Int64(
+                                (tx // cutlass.Int32(16)) * cutlass.Int32(SF_ATOM_BYTES)
+                                + cutlass.Int32(16) * ra_tt
+                                + (tx // cutlass.Int32(4)) % cutlass.Int32(4)
+                            )
                         )
                     )
-                )
+                elif cutlass.const_expr(ra_km == 4):
+                    # TP2: columns 16 tx .. 16 tx + 15 (scale block tx / 2)
+                    ra_xw.append(
+                        _ra3_ld4_cg(
+                            ra_xq
+                            + cutlass.Int64(
+                                ra_tt * cutlass.Int32(ra_ko) + cutlass.Int32(16) * tx
+                            )
+                        )
+                    )
+                    ra_sc.append(
+                        _ra_scale_cg(
+                            ra_xsf
+                            + cutlass.Int64(
+                                (tx // cutlass.Int32(8)) * cutlass.Int32(SF_ATOM_BYTES)
+                                + cutlass.Int32(16) * ra_tt
+                                + (tx // cutlass.Int32(2)) % cutlass.Int32(4)
+                            )
+                        )
+                    )
+                else:
+                    # TP8: columns 4 tx .. 4 tx + 3 (scale block tx / 8)
+                    ra_xw.append(
+                        _ra3_ld1_cg(
+                            ra_xq
+                            + cutlass.Int64(
+                                ra_tt * cutlass.Int32(ra_ko) + cutlass.Int32(4) * tx
+                            )
+                        )
+                    )
+                    ra_sc.append(
+                        _ra_scale_cg(
+                            ra_xsf
+                            + cutlass.Int64(
+                                (tx // cutlass.Int32(32)) * cutlass.Int32(SF_ATOM_BYTES)
+                                + cutlass.Int32(16) * ra_tt
+                                + (tx // cutlass.Int32(8)) % cutlass.Int32(4)
+                            )
+                        )
+                    )
             while _ra3_try(ra_mb + cutlass.Int32(8)) == cutlass.Int32(0):
                 pass
-            if cutlass.const_expr(RC_A0 < RA_E):
+            if cutlass.const_expr(ra_a0 < RA_E):
                 while _ra3_try(ra_mb + cutlass.Int32(16)) == cutlass.Int32(0):
                     pass
             # token passes of <= 4 (8 rows: two passes, W'' read twice from smem; keeps the <= 4-row register shape, no spill)
@@ -1286,16 +1415,20 @@ def m3_mx_gemv_kernel(
                 ra_lane & cutlass.Int32((1 << (5 - ((4 * ra_tp).bit_length() - 1))) - 1)
             ) == cutlass.Int32(0)
             ra_s = ra_sx + cutlass.Int32(
-                4096
+                ra_aoff
             )  # past the r partials (their readers may still be on them)
             for ra_pp in cutlass.range_constexpr(ra_tok // ra_tp):
                 for ra_h in cutlass.range_constexpr(2):
                     ra_acc = [[cutlass.Float32(0.0)] * ra_tp for _ in range(4)]
-                    for ra_m in cutlass.range_constexpr(RA_KM):
+                    for ra_m in cutlass.range_constexpr(ra_km):
                         ra_w = [
                             _ra_lds4(
                                 ra_sb
-                                + cutlass.Int32(_rc_a_base(ra_h * 4 + e))
+                                + cutlass.Int32(
+                                    _rc_a_base(
+                                        ra_h * 4 + e, ra_rb, ra_ab // RA_E, ra_a0
+                                    )
+                                )
                                 + cutlass.Int32(16)
                                 * (cutlass.Int32(ra_m * THREADS) + tx)
                             )
@@ -1558,8 +1691,17 @@ def m3_mx_gemv_kernel(
         base_row = tmem_raw >> 16
         sfa_col0 = base_col + acc_cols(nacc, mma_n)
         sfb_col0 = sfa_col0 + ring * SF_COLS
+        # Per k-tile the target's mxf8f6f4 form (`_arch.block_scaled_mma`): K_BLOCKS K = 32
+        # MMAs, or two K = 64 ones on SM107 (the same operand bytes, scale atoms and A
+        # granules in TMEM).
+        form = _arch.block_scaled_mma("mxf8f6f4")
         idesc = prims.Tcgen05MxInstrDesc.build(
-            a_dtype=a_dtype, b_dtype=b_dtype, scale_format=1, n_dim=mma_n, m_dim=CTA_M
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            scale_format=1,
+            n_dim=mma_n,
+            m_dim=CTA_M,
+            k_dim=form.k_dim,
         )
         s2t_shape, s2t_multicast = prims.S2TCopyMode.S2T_32x128b_WARPX4
         if cutlass.const_expr(a_tmem):
@@ -1635,14 +1777,16 @@ def m3_mx_gemv_kernel(
                     prims.tcgen05_cp(
                         s2t_shape, sfb_tmem, desc_sfb, multicast=s2t_multicast
                     )
-                    for kb in cutlass.range_constexpr(K_BLOCKS):
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        sf = form.sf_ids[kb]
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4, prims.CTAGroup.CTA_1,
                             cutlass.inttoptr(tmem_raw, 6, cutlass.Float32),
                             cutlass.inttoptr(
-                                a_base + cutlass.Int32((i * K_BLOCKS + kb) * A_COLS_PER_MMA), 6, cutlass.Int32
+                                a_base + cutlass.Int32(i * K_BLOCKS * A_COLS_PER_MMA + kb * form.a_cols), 6,
+                                cutlass.Int32,
                             ),
-                            desc_b + ((MMA_INST_K >> 4) * kb), idesc.set_sf_ids(a_sf_id=kb, b_sf_id=kb),
+                            desc_b + (form.desc_step * kb), idesc.set_sf_ids(a_sf_id=sf, b_sf_id=sf),
                             i > 0 or kb > 0,
                             sfa_tmem, sfb_tmem,
                         )  # fmt: skip
@@ -1686,13 +1830,14 @@ def m3_mx_gemv_kernel(
                                      multicast=s2t_multicast)  # fmt: skip
                     prims.tcgen05_cp(s2t_shape, cutlass.inttoptr(sfb_tmem, 6, cutlass.Int32), desc_sfb,
                                      multicast=s2t_multicast)  # fmt: skip
-                    for kb in cutlass.range_constexpr(K_BLOCKS):
-                        inc = ((MMA_INST_K * 8 // 8) >> 4) * kb
-                        j = i * K_BLOCKS + kb
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        inc = form.desc_step * kb
+                        j = i * form.per_tile + kb
+                        sf = form.sf_ids[kb]
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4, prims.CTAGroup.CTA_1,
                             cutlass.inttoptr(tmem_raw + cutlass.Int32((j % nacc) * mma_n), 6, cutlass.Float32),
-                            desc_a + inc, desc_b + inc, idesc.set_sf_ids(a_sf_id=kb, b_sf_id=kb), j >= nacc,
+                            desc_a + inc, desc_b + inc, idesc.set_sf_ids(a_sf_id=sf, b_sf_id=sf), j >= nacc,
                             cutlass.inttoptr(sfa_tmem, 6, cutlass.Int32), cutlass.inttoptr(sfb_tmem, 6, cutlass.Int32),
                         )  # fmt: skip
                     prims.tcgen05_commit(mma_done.subview(stage))

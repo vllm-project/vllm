@@ -46,7 +46,8 @@ H = HIDDEN
 E = 128
 TOP_K = 4
 WORLD = 4  # the TP4 default
-WORLDS = (4, 8)  # the post kernel's worlds (a compile-time parameter of post/kernel.py)
+# The post kernel's worlds (a compile-time parameter of post/kernel.py).
+WORLDS = (2, 4, 8)
 NPART = 1  # rx parts per source rank: the o_proj router CTAs push a + r as one part
 REPL = 16  # route-line replicas: engine CTA bx polls replica bx % REPL
 ROUTE_LINE_U64 = 16  # one 128-byte line per (replica, row); words 0..3 = top-4
@@ -226,10 +227,10 @@ def unpack_route(words: torch.Tensor):
 
 
 class PostRouteStage:
-    """allreduce_norm stage (TP4 or TP8, mode Q). Build once per (layer, rows).
+    """allreduce_norm stage (TP2, TP4 or TP8, mode Q). Build once per (layer, rows).
 
     Args:
-        transport: the TP group's peer transport (world 4 or 8).
+        transport: the TP group's peer transport (world 2, 4 or 8).
         rx: the layer's `RouterExchangeSlot` (shared with `OProjRouterStage`).
         post_norm_weight: bf16 [6144], Gemma weight (`1 + w` applied in-kernel).
         router_bias: fp32 [128] e_score_correction_bias.

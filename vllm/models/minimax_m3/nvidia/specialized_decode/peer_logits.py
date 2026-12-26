@@ -17,12 +17,17 @@ their reads (the draft step's, the target forward's).
 
 The buffers, their peer handshake and the kernels' compiles happen in
 `warm_up`, which the model state runs on every rank at start-up, before
-memory profiling, so serving allocates and compiles nothing here.
+memory profiling, so serving allocates and compiles nothing here. `warm_up`
+fails closed: if the peer memory or a kernel compile fails on any rank, every
+rank keeps the stock NCCL gather (the same agreement as the kernel stages'
+build), e.g. when the peers span two trays and their fabric handles cannot be
+mapped.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from vllm.logger import init_logger
@@ -117,6 +122,22 @@ class PeerShards:
             self.epoch, self.flag_table, self.rank, WORLD=self.world, num_warps=1
         )
 
+    def compile_barrier(self) -> None:
+        """Compile the barrier with one launch on local scratch flags that
+        every peer slot already holds (it waits on nobody)."""
+        dev = self.epoch.device
+        flags = torch.ones(self.world, dtype=torch.int64, device=dev)
+        table = torch.full(
+            (self.world,), flags.data_ptr(), dtype=torch.int64, device=dev
+        )
+        epoch = torch.zeros(1, dtype=torch.int64, device=dev)
+        _peer_barrier_kernel[(1,)](
+            epoch, table, self.rank, WORLD=self.world, num_warps=1
+        )
+
+    def close(self) -> None:
+        self._transport.close()
+
 
 _HEAD_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -166,28 +187,78 @@ class PeerPushedLogits:
         self._full: torch.Tensor | None = None
         self._table: torch.Tensor | None = None
         self._fence: torch.Tensor | None = None
+        # Set on every rank when the setup failed on any (the NCCL gather).
+        self.disabled = False
 
-    def warm_up(self) -> None:
+    def warm_up(self) -> bool:
         """Collective (every rank, same order, outside graph capture):
-        allocate the buffers, exchange their peer addresses and compile both
-        kernels with one push of a zero row and one barrier."""
-        weight = self._lm_head.weight
-        nbytes = self.max_rows * self.vocab_size * weight.element_size()
-        self._shards = PeerShards(weight, self.max_rows, self._name, nbytes + 256)
-        tr = self._shards._transport
-        full = tr.alloc(self._name + "_full", nbytes)
-        self._full = full.local.view(weight.dtype).view(self.max_rows, self.vocab_size)
-        self._table = torch.tensor(
-            full.peer_ptrs, dtype=torch.int64, device=weight.device
-        )
-        self._fence = torch.zeros(1, dtype=torch.int32, device=weight.device)
-        self._shards.local[:1].zero_()
+        allocate the buffers, exchange their peer addresses, compile both
+        kernels on local buffers, agree over the TP group, then one push of a
+        zero row and one barrier across the ranks. Returns False, on every
+        rank, if any rank failed before that cross-rank launch: the logits
+        then stay gathered (`__call__` returns None)."""
+        from vllm.distributed import get_tp_group
+
+        ok = True
+        try:
+            weight = self._lm_head.weight
+            nbytes = self.max_rows * self.vocab_size * weight.element_size()
+            self._shards = PeerShards(weight, self.max_rows, self._name, nbytes + 256)
+            tr = self._shards._transport
+            full = tr.alloc(self._name + "_full", nbytes)
+            self._full = full.local.view(weight.dtype).view(
+                self.max_rows, self.vocab_size
+            )
+            self._table = torch.tensor(
+                full.peer_ptrs, dtype=torch.int64, device=weight.device
+            )
+            self._fence = torch.zeros(1, dtype=torch.int32, device=weight.device)
+            self._shards.local[:1].zero_()
+            # Both kernels compile on this rank's buffers only (no peer waits on a
+            # rank that failed).
+            self._push(1, table=self._local_table())
+            self._shards.compile_barrier()
+            torch.accelerator.synchronize()
+        except Exception:
+            logger.exception("%s: peer logits setup failed on this rank", self._name)
+            ok = False
+        flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
+        if not flag.item():
+            logger.warning(
+                "%s: peer logits setup failed on some rank; every rank keeps the "
+                "NCCL gather.",
+                self._name,
+            )
+            self._disable()
+            return False
         self._push(1)
         torch.accelerator.synchronize()
+        return True
+
+    def _local_table(self) -> torch.Tensor:
+        """A push table whose every entry is this rank's own full buffer."""
+        assert self._table is not None and self._full is not None
+        return torch.full_like(self._table, self._full.data_ptr())
+
+    def _disable(self) -> None:
+        self.disabled = True
+        shards, self._shards = self._shards, None
+        self._full = self._table = self._fence = None
+        if shards is not None:
+            try:
+                shards.close()
+            except Exception:
+                logger.exception("%s: closing the peer buffers failed", self._name)
 
     def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         rows = hidden_states.shape[0]
-        if hidden_states.dim() != 2 or rows == 0 or rows > self.max_rows:
+        if (
+            self.disabled
+            or hidden_states.dim() != 2
+            or rows == 0
+            or rows > self.max_rows
+        ):
             return None
         if self._shards is None:
             raise RuntimeError(f"{self._name}: peer logits used before warm_up")
@@ -195,13 +266,16 @@ class PeerPushedLogits:
         self._push(rows)
         return self._full[:rows]  # type: ignore[index]
 
-    def _push(self, rows: int) -> None:
+    def _push(self, rows: int, table: torch.Tensor | None = None) -> None:
+        """Push `rows` shard rows into every rank's full logits (`table`: the
+        push targets, every rank's full buffer by default), then the barrier;
+        with a local `table` only the push runs (the compile at warm-up)."""
         shards: PeerShards = self._shards  # type: ignore[assignment]
         weight = self._lm_head.weight
         local = shards.local[:rows]
         _push_shard_kernel[(rows, triton.cdiv(shards.shard, self.BLOCK))](
             local,
-            self._table,
+            self._table if table is None else table,
             self._fence,
             shards.rank,
             shards.shard,
@@ -211,7 +285,8 @@ class PeerPushedLogits:
             BLOCK=self.BLOCK,
             num_warps=8,
         )
-        shards.barrier()
+        if table is None:
+            shards.barrier()
 
 
 def peer_logits(lm_head, logits_processor, max_rows: int, name: str = "target_logits"):

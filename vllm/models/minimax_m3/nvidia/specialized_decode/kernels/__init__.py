@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kernel registry of the MiniMax-M3 specialized decode (NVIDIA, SM100 family).
+"""Kernel registry of the MiniMax-M3 specialized decode (NVIDIA, SM100 family:
+SM100, SM103 and SM107).
 
 Maps each decode stage of `specialized_decode/stages.py` to the
 implementation that serves it and the envelope it is valid for: target arch,
@@ -25,9 +26,14 @@ front                 AR land + residual + RMSNorm + MXFP8 + QKV/index GEMV
 index_score           upstream `minimax_m3_index_decode_score_cutedsl`
 page_topk             top-16 pages per (row, index head)
 sparse_decode         16-CTA cluster FP8 sparse decode with MXFP8 output
-o_proj                MXFP8 o_proj GEMV + router CTAs, Lamport push
+                      (TP8: 8 query heads per KV head, the MMA tile's other 8
+                      rows zero; TP2: two KV heads, twice the clusters)
+o_proj                MXFP8 o_proj GEMV + router CTAs, Lamport push (TP8:
+                      K 1024, 768 residual columns per rank, 8-way pushes;
+                      TP2: K 4096, 3072 residual columns, 2-way pushes)
 allreduce_norm        AR land + residual + norm + NVFP4/MXFP8 quant + top-4
-moe                   fused NVFP4 routed + MXFP8 shared experts, push
+moe                   fused NVFP4 routed + MXFP8 shared experts, push (TP8:
+                      I = 384 per rank; TP2: I = 1536)
 dense_mlp             stock (no entry)
 ====================  =======================================================
 
@@ -40,7 +46,10 @@ front                 16    the "wide" variant to 64 (the kernel's activation
                             tile and its 20 boundary clusters are sized for 16
                             rows): stock AR + norm, MXFP8 quantize, the GEMV
                             QKV / index projection (rows = MMA N), the stock
-                            q/k norm + RoPE + cache insert op
+                            q/k norm + RoPE + cache insert op. TP8: 8 rows
+                            (12 boundary clusters: bucket 8 only), stock above.
+                            TP2: 39 head clusters, 156 CTAs at one per SM;
+                            stock on GPUs with fewer SMs
 index_score           64    (grid = requests; only heads x qlen <= 32 binds)
 page_topk             64    (grid = rows x heads)
 sparse_decode         64    (grid = rows x heads clusters; beyond one wave of
@@ -60,6 +69,14 @@ dense_mlp             -     stock at every row count
 
 A stage's implementations are tried in order; the "wide" ones (`variant`)
 serve only the rows above the fused pair's (`min_rows`).
+
+TP sizes (`tps`): every stage was written for TP4. At TP8 (two trays; per rank
+8 query heads per KV head, o_proj K 1024, MoE intermediate 384) and at TP2 (per
+rank two KV and two index heads of 16 query heads each, o_proj K 4096, MoE
+intermediate 1536) a stage runs its kernel once its port to that TP size is
+validated, stock until then; at TP8 the kernel front holds 8 rows (its 12 head
+clusters cannot hold bucket 16), at TP2 it runs where its 156 CTAs are resident
+(VR200, not GB300), and the wide variants stay TP4-only.
 """
 
 from __future__ import annotations
@@ -78,7 +95,8 @@ STAGES = (
     "dense_mlp",
 )
 
-BLACKWELL = ("sm_100a", "sm_103a")
+# The SM100-family targets every kernel stage builds for (the name predates SM107).
+BLACKWELL = ("sm_100a", "sm_103a", "sm_107a")
 # Largest executor step (specialized_decode.MAX_ROWS): 8 requests x (7 + 1).
 MAX_ROWS = 64
 # Rows of the o_proj router CTAs, the post and the MoE engine (one build per power of
@@ -124,7 +142,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "qkv-front-mxfp8-smem-a",
             "front:QkvFrontStage",
             BLACKWELL,
-            (4,),
+            (2, 4, 8),
             FRONT_MAX_ROWS,
             "CuTe DSL",
             ("fp8_e4m3",),
@@ -148,7 +166,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "stock-cutedsl",
             "index_score:StockIndexScoreStage",
             BLACKWELL,
-            (4,),
+            (2, 4, 8),
             MAX_ROWS,
             "upstream (vLLM minimax_m3_index_decode_score_cutedsl)",
             ("fp8_e4m3",),
@@ -160,7 +178,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "page-top16",
             "page_topk:PageTopkStage",
             BLACKWELL,
-            (4,),
+            (2, 4, 8),
             MAX_ROWS,
             "CuTe DSL",
         ),
@@ -171,7 +189,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "cluster16-mxfp8-out",
             "sparse_decode:ClusterSparseDecodeStage",
             BLACKWELL,
-            (4,),
+            (2, 4, 8),
             MAX_ROWS,
             "CuTe DSL, fp16-P online softmax",
             ("fp8_e4m3",),
@@ -180,10 +198,10 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
     "o_proj": (
         KernelImpl(
             "o_proj",
-            "mxfp8-gemv-router-tp4",
+            "mxfp8-gemv-router",
             "o_proj:OProjRouterStage",
             BLACKWELL,
-            (4,),
+            (2, 4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
             pow2_rows=True,
@@ -205,10 +223,10 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
     "allreduce_norm": (
         KernelImpl(
             "allreduce_norm",
-            "route-warp-tp4-fc1-per-token",
+            "route-warp-fc1-per-token",
             "allreduce_norm:PostRouteStage",
             BLACKWELL,
-            (4, 8),
+            (2, 4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
         ),
@@ -219,7 +237,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "fused-nvfp4-shared-mxfp8",
             "moe:FusedMoeStage",
             BLACKWELL,
-            (4,),
+            (2, 4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
         ),
