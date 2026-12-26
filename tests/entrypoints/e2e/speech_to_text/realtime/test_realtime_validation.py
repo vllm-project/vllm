@@ -9,6 +9,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 import websockets
+from websockets.exceptions import InvalidStatus
 
 from tests.entrypoints.unit_tests.speech_to_text.realtime.test_realtime_validation import (  # noqa: E501
     MODEL_NAME,
@@ -38,6 +39,21 @@ def _get_websocket_url(server: RemoteOpenAIServer) -> str:
     http_url = server.url_root
     ws_url = http_url.replace("http://", "ws://")
     return f"{ws_url}/v1/realtime"
+
+
+@pytest.mark.asyncio
+async def test_realtime_rejects_unlisted_origin():
+    server_args = ["--enforce-eager", "--max-model-len", "2048"] + MISTRAL_FORMAT_ARGS
+    with (
+        RemoteOpenAIServer(MODEL_NAME, server_args) as server,
+        pytest.raises(InvalidStatus) as error,
+    ):
+        async with websockets.connect(
+            _get_websocket_url(server), origin="https://unlisted.example"
+        ):
+            pytest.fail("Expected the server to reject the WebSocket handshake")
+
+    assert error.value.response.status_code == 403
 
 
 @pytest.fixture

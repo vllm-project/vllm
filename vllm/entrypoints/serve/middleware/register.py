@@ -5,12 +5,12 @@ import inspect
 from argparse import Namespace
 
 from fastapi import FastAPI
-from starlette.middleware.cors import CORSMiddleware
 
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.tasks import SupportedTask
 
+from .cors import BrowserOriginMiddleware
 from .log_response import log_response
 
 logger = init_logger(__name__)
@@ -22,7 +22,7 @@ def init_entrypoints_middleware(
     supported_tasks: tuple["SupportedTask", ...],
 ):
     app.add_middleware(
-        CORSMiddleware,
+        BrowserOriginMiddleware,
         allow_origins=args.allowed_origins,
         allow_credentials=args.allow_credentials,
         allow_methods=args.allowed_methods,
