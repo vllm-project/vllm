@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.registry import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 
@@ -106,6 +107,20 @@ def get_attn_spec_kind(
     if has_sliding_window:
         return KVCacheSpecKind.SLIDING_WINDOW
     return KVCacheSpecKind.FULL_ATTENTION
+
+
+def get_num_queries_per_kv(vllm_config: "VllmConfig | None") -> int | None:
+    """Query heads per KV head on each rank, from the model config. None
+    without a ModelConfig."""
+    from vllm.config import ModelConfig
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if vllm_config is None or not isinstance(model_config, ModelConfig):
+        return None
+    parallel_config = vllm_config.parallel_config
+    return model_config.get_num_attention_heads(
+        parallel_config
+    ) // model_config.get_num_kv_heads(parallel_config)
 
 
 def get_attn_backend(
@@ -211,6 +226,20 @@ def get_attn_backend(
         _run_kv_cache_dtype=(
             cache_config.cache_dtype if cache_config is not None else None
         ),
+        _use_spec_decode=speculative_config is not None,
+        _run_is_hybrid=bool(getattr(vllm_config.model_config, "is_hybrid", False)),
+        _run_has_sliding_window=getattr(
+            getattr(vllm_config.model_config, "hf_text_config", None),
+            "sliding_window",
+            None,
+        )
+        is not None,
+        _run_kv_cache_dtype_skip_layers=(
+            tuple(cache_config.kv_cache_dtype_skip_layers)
+            if cache_config is not None
+            else ()
+        ),
+        _run_num_queries_per_kv=get_num_queries_per_kv(vllm_config),
     )
 
 
@@ -221,9 +250,15 @@ def _cached_get_attn_backend(
     num_heads: int | None = None,
     *,
     _run_kv_cache_dtype: CacheDType | None = None,
+    _use_spec_decode: bool = False,
+    _run_is_hybrid: bool = False,
+    _run_has_sliding_window: bool = False,
+    _run_kv_cache_dtype_skip_layers: tuple[str, ...] = (),
+    _run_num_queries_per_kv: int | None = None,
 ) -> type[AttentionBackend]:
-    # Some platform selectors inspect the run-wide cache dtype. Keep it in the
-    # cache key even though they read the value from the current config.
+    # Some platform selectors inspect run-wide config (e.g. cache dtype or
+    # speculative decoding). Keep it in the cache key even though they read the
+    # values from the current config.
     from vllm.platforms import current_platform
 
     attention_cls = current_platform.get_attn_backend_cls(
