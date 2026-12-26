@@ -806,6 +806,28 @@ def test_speculative_config_cascade_validation():
             num_speculative_tokens=8,
             suffix_cascade_min_match=4,
         )
+    # Passing a draft checkpoint with method="suffix" should fail loudly rather
+    # than silently dropping `model` and running suffix-only.
+    with pytest.raises(ValueError, match="suffix_cascade_min_match"):
+        SpeculativeConfig(
+            method="suffix",
+            model="some/dflash-drafter",
+            num_speculative_tokens=32,
+        )
+    with pytest.raises(ValueError, match="does not load a draft model"):
+        SpeculativeConfig(
+            method="suffix",
+            model="some/dflash-drafter",
+        )
+    # Plain suffix configs (unset model or defaulted/round-tripped "suffix")
+    # must continue to work.
+    assert SpeculativeConfig(method="suffix").num_speculative_tokens == 8
+    cfg_default = SpeculativeConfig(method="suffix", num_speculative_tokens=8)
+    assert cfg_default.model == "suffix"
+    cfg_roundtrip = SpeculativeConfig(
+        method="suffix", model="suffix", num_speculative_tokens=8
+    )
+    assert cfg_roundtrip.num_speculative_tokens == 8
 
 
 def test_cascade_delegated_signatures_match_draft_model_speculator():

@@ -22,6 +22,17 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
 
     @classmethod
     def configure(cls, spec: "SpeculativeConfig") -> None:
+        if spec.model is not None and spec.model != cls.base_method:
+            method = spec.custom_method or spec.method or cls.base_method
+            raise ValueError(
+                f"speculative_config.model={spec.model!r} is not supported "
+                f"with method={method!r}, which does not load a draft model. "
+                "To cascade suffix decoding ahead of a draft model, set "
+                "`method` to the draft method (e.g. 'dflash', 'eagle3', "
+                "'mtp', or 'draft_model', or omit `method` for "
+                "auto-detection) together with `model` and "
+                "`suffix_cascade_min_match > 0`."
+            )
         if spec.num_speculative_tokens is None:
             # Every slot is verified (unless adaptive verification trims it),
             # so a deep default costs throughput at high concurrency.
