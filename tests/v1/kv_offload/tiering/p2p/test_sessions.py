@@ -74,6 +74,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.session import (
 # Shared PYTHONHASHSEED used by the session under test and the fake peer's
 # ConnectMsg so the handshake succeeds unless a test overrides one side.
 _DEFAULT_HASH_SEED = "0"
+_DEFAULT_HASH_ALGO = "sha256"
 
 
 class FakeDataTransport:
@@ -381,6 +382,7 @@ def _make_session(
     peer_id: str = "peer:8000",
     local_id: str = "local:9000",
     local_hash_seed: str = _DEFAULT_HASH_SEED,
+    local_hash_algo: str = _DEFAULT_HASH_ALGO,
 ) -> tuple[P2PSession, FakeConnection, FakeDataTransport]:
     if conn is None:
         conn = FakeConnection(peer_id=peer_id)
@@ -392,6 +394,7 @@ def _make_session(
         transport=transport,
         local_block_len=transport.block_len,
         local_hash_seed=local_hash_seed,
+        local_hash_algo=local_hash_algo,
         conn=conn,
     )
     return session, conn, transport
@@ -647,6 +650,22 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_hash_algo_mismatch_marks_dead(self):
+        """Peers with one seed and two algorithms never compute the same hash."""
+        _, peer_conn, _ = _make_session(local_hash_algo="sha256_cbor")
+        session, conn, transport = _make_session(local_hash_algo="sha256")
+        conn.enqueue(peer_conn._sent[0])
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert "sha256_cbor" in (session.death_reason or "")
+
+    def test_missing_hash_algo_allowed(self):
+        """A peer that predates the field still connects."""
+        session, conn, transport = _make_session(local_hash_algo="sha256_cbor")
+        conn.enqueue(_peer_connect_msg())  # no algorithm
+        session.poll()
+        assert "peer:8000" in transport._remote_peers
 
     def test_ucx_mode_advertised_in_connect_msg(self):
         """Session advertises the transport's UCX error handling mode."""
@@ -3506,6 +3525,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3526,6 +3546,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=None,
         )
         conn = FakeConnection(peer_id="peer:8000")
@@ -3548,6 +3569,7 @@ class TestPendingSession:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=None,
         )
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -4302,6 +4324,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=conn,
         )
 
@@ -4329,6 +4352,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=conn,
         )
 
@@ -4369,6 +4393,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=conn,
         )
         session._connected_at = time.monotonic() - 5
@@ -4398,6 +4423,7 @@ class TestHandshakeDeadline:
             transport=transport,
             local_block_len=4096,
             local_hash_seed=_DEFAULT_HASH_SEED,
+            local_hash_algo=_DEFAULT_HASH_ALGO,
             conn=conn,
         )
         before = session._last_activity_at

@@ -131,6 +131,7 @@ class P2PSession:
         transport: DataTransport,
         local_block_len: int,
         local_hash_seed: str,
+        local_hash_algo: str,
         conn: ControlConnection | None = None,
     ) -> None:
         self.peer_id = peer_id
@@ -138,6 +139,7 @@ class P2PSession:
         self._transport = transport
         self._local_block_len = local_block_len
         self._local_hash_seed = local_hash_seed
+        self._local_hash_algo = local_hash_algo
         self._conn: ControlConnection | None = None
 
         self._send_ready = False  # True after the peer acked our ConnectMsg
@@ -683,6 +685,14 @@ class P2PSession:
                     f"config fingerprint mismatch from {self.peer_id}: "
                     f"remote={remote_fp!r}, local={local_fp!r}"
                 )
+            # Before the seed: the default seed depends on the algorithm.
+            remote_algo = msg.get(ConnectMsg.HASH_ALGO, self._local_hash_algo)
+            if remote_algo != self._local_hash_algo:
+                raise ValueError(
+                    f"hash algorithm mismatch from {self.peer_id}: "
+                    f"remote={remote_algo!r}, local={self._local_hash_algo!r}. "
+                    "Set the same --prefix-caching-hash-algo on all P2P peers."
+                )
             if msg[ConnectMsg.HASH_SEED] != self._local_hash_seed:
                 raise ValueError(
                     f"hash seed mismatch from {self.peer_id}: "
@@ -782,6 +792,7 @@ class P2PSession:
             ConnectMsg.BLOCK_LEN: self._transport.block_len,
             ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
             ConnectMsg.HASH_SEED: self._local_hash_seed,
+            ConnectMsg.HASH_ALGO: self._local_hash_algo,
         }
         compat = {
             key: field.value

@@ -364,14 +364,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._unbound_store_timeout_s = timeout_s
 
         # Block hashes chain from NONE_HASH (see v1/core/kv_cache_utils.py).
-        # Peers whose seeds differ compute different hashes for identical
-        # content, so lookups silently miss and no KV crosses the wire. The
-        # seed is advertised and verified against each peer during the
+        # Peers whose algorithms or seeds differ compute different hashes for
+        # identical content, so lookups silently miss and no KV crosses the
+        # wire. Both are advertised and verified against each peer during the
         # handshake, so a mismatch is rejected loudly instead of degrading
-        # silently. Resolved lazily in _get_hash_seed: this tier is built
+        # silently. The seed is resolved in _get_hash_seed: this tier is built
         # before init_none_hash runs, and a non-cryptographic hash algorithm
         # seeds NONE_HASH randomly, so the value is only known afterwards.
         self._hash_seed: str | None = None
+        self._hash_algo = offloading_spec.config.cache.hash_algo
         if host is None:
             host = envs.VLLM_P2P_SIDE_CHANNEL_HOST
         if port is None:
@@ -961,6 +962,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 transport=self._data,
                 local_block_len=self._data.block_len,
                 local_hash_seed=self._get_hash_seed(),
+                local_hash_algo=self._hash_algo,
                 conn=conn,
             )
         except Exception:
@@ -1031,6 +1033,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     transport=self._data,
                     local_block_len=self._data.block_len,
                     local_hash_seed=self._get_hash_seed(),
+                    local_hash_algo=self._hash_algo,
                     conn=conn,
                 )
                 logger.info(

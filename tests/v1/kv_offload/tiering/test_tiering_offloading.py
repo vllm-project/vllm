@@ -5168,7 +5168,9 @@ class TestTieringOffloadingManagerWithFsTier:
             extra_config={},
             engine_id="test-engine",
             model=OffloadingModelConfig(name="test-model", dtype="float32"),
-            cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+            cache=OffloadingCacheConfig(
+                tokens_per_hash=16, blocks_per_chunk=1, hash_algo="sha256"
+            ),
             parallel=OffloadingParallelConfig(
                 rank=0,
                 world_size=1,
