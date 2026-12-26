@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsSink,
 )
+from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
@@ -92,6 +93,44 @@ def get_expert_substitution_spec(model_config: Any) -> ExpertSubstitutionSpec | 
     if raw is not None:
         return _parse_moe_sparsity_config(raw)
     return None
+
+
+@triton.jit
+def _add_selected_novices_kernel(
+    out_ptr,
+    out_stride,
+    logits_ptr,
+    logits_stride,
+    ids_ptr,
+    ids_stride,
+    novices_ptr,
+    novices_stride,
+    num_compute_experts,
+    value_size,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0)
+    k = tl.arange(0, BLOCK_K)
+    ids = tl.load(ids_ptr + token * ids_stride + k, mask=k < TOP_K, other=0)
+    logits = tl.load(
+        logits_ptr + token * logits_stride + ids, mask=k < TOP_K, other=float("-inf")
+    ).to(tl.float32)
+    probs = tl.exp(logits - tl.max(logits, 0))
+    weights = probs / tl.sum(probs, 0)
+
+    h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h < value_size
+    out_ptrs = out_ptr + token * out_stride + h
+    acc = tl.load(out_ptrs, mask=h_mask).to(tl.float32)
+    for i in tl.static_range(TOP_K):
+        novice = tl.sum(tl.where(k == i, ids, 0)) - num_compute_experts
+        if novice >= 0:
+            weight = tl.sum(tl.where(k == i, weights, 0.0))
+            value = tl.load(novices_ptr + novice * novices_stride + h, mask=h_mask)
+            acc += weight * value.to(tl.float32)
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=h_mask)
 
 
 class ConstantExpertSubstitution(nn.Module):
@@ -191,6 +230,36 @@ class ConstantExpertSubstitution(nn.Module):
         output = torch.zeros_like(hidden_states)
         output[..., :value_size] = scales[:, :num_values] @ self.novices
         return output
+
+    def add_selected_output(
+        self,
+        output: torch.Tensor,
+        router_logits: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> None:
+        """Add novice output for renormalized softmax routing to `output`.
+
+        `topk_ids` must be valid, distinct logical IDs selected from
+        `router_logits`; their weights are the softmax over selected logits.
+        """
+        num_tokens, top_k = topk_ids.shape
+        value_size = min(self.novices.shape[1], output.shape[-1])
+        block_h = 1024
+        _add_selected_novices_kernel[(num_tokens, triton.cdiv(value_size, block_h))](
+            output,
+            output.stride(0),
+            router_logits,
+            router_logits.stride(0),
+            topk_ids,
+            topk_ids.stride(0),
+            self.novices,
+            self.novices.stride(0),
+            self.num_compute_experts,
+            value_size,
+            TOP_K=top_k,
+            BLOCK_K=triton.next_power_of_2(top_k),
+            BLOCK_H=block_h,
+        )
 
 
 def make_expert_substitution(
@@ -346,12 +415,9 @@ class SubstitutedRoutedExperts(RoutedExperts):
         if self.moe_config.tp_rank == 0:
             # Export capture may replace the sink; use its current GPU buffer.
             assert self.routing_sink is not None
-            selected_ids = self.routing_sink.buffer[: x.shape[0]]
             # For selected-softmax renormalization, the full-router denominator
             # cancels. Use the backend's IDs to preserve its top-k tie choices.
-            weights = router_logits.gather(1, selected_ids.long()).float().softmax(-1)
-            constant_output = self.expert_substitution.compute_output(
-                x, weights, selected_ids
+            self.expert_substitution.add_selected_output(
+                output, router_logits, self.routing_sink.buffer[: x.shape[0]]
             )
-            output.add_(constant_output[..., : output.shape[-1]])
         return output
