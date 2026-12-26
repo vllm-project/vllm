@@ -368,6 +368,42 @@ def test_top_k_per_row_prefill_nan_rows(nan_count: int) -> None:
         assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("op", ["prefill", "decode"])
+@pytest.mark.parametrize("num_nan", [512, 1000, 2000])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@torch.inference_mode()
+def test_top_k_per_row_insertion_sort_nan(op: str, num_nan: int) -> None:
+    """Prefill and decode on NaN-heavy rows: in-range, distinct indices that
+    all point at NaNs (contributed by @caic99, fails on main for both ops)."""
+    top_k, num_rows, seq_len = 512, 4, 2048
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn((num_rows, seq_len), generator=gen, device="cuda")
+    nan_pos = torch.rand((num_rows, seq_len), generator=gen, device="cuda")
+    logits.scatter_(1, nan_pos.topk(num_nan, dim=1).indices, float("nan"))
+    lengths = torch.full((num_rows,), seq_len, dtype=torch.int32, device="cuda")
+    indices = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+    if op == "prefill":
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            torch.zeros_like(lengths),
+            lengths,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+    else:
+        _run_topk_backend(
+            "top_k_per_row_decode", logits, lengths, indices, top_k, seq_len
+        )
+    torch.accelerator.synchronize()
+    assert torch.all((indices >= 0) & (indices < seq_len))
+    sorted_indices = indices.sort(dim=1).values
+    assert torch.all(sorted_indices[:, 1:] != sorted_indices[:, :-1])
+    assert torch.isnan(logits.gather(1, indices.long())).all()
+
+
 def _run_top_k_per_row_decode_test(
     top_k: int,
     batch_size: int,
