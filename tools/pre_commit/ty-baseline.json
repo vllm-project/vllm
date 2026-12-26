@@ -13393,50 +13393,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/utils/func_utils.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 11,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 13,
-        "endColumn": 25,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 19,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 16,
-        "endColumn": 31,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 19,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 16,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 19,
-        "endColumn": 36,
-        "lineCount": 1
-      }
-    ],
     "vllm/utils/gpu_sync_debug.py": [
       {
         "rule": "invalid-assignment",
