@@ -181,6 +181,8 @@ def test_set_eplb_state_registers_byte_dtypes_as_uint8_views(dtype):
 
 
 def _skip_unless_symm_mem(world_size: int) -> None:
+    if current_platform.is_xpu():
+        return
     if not current_platform.is_cuda() or not current_platform.is_fully_connected(
         [
             current_platform.visible_device_id_to_physical_device_id(i)

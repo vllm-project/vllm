@@ -819,22 +819,27 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         ep_group = group_coordinator.device_group
         cpu_group = group_coordinator.cpu_group
         device = layer[0].device
-        if not current_platform.is_cuda():
-            raise ValueError("symm_mem EPLB requires CUDA")
-        if all(in_the_same_node_as(cpu_group, source_rank=0)):
+        single_node = all(in_the_same_node_as(cpu_group, source_rank=0))
+        if current_platform.is_xpu():
+            # Rendezvous fails if the GPUs cannot map each other's memory.
+            connected = single_node
+        elif not current_platform.is_cuda():
+            raise ValueError("symm_mem EPLB requires CUDA or XPU")
+        elif single_node:
             physical_ids = [0] * cpu_group.size()
             torch.distributed.all_gather_object(
                 physical_ids,
                 current_platform.visible_device_id_to_physical_device_id(device.index),
                 group=cpu_group,
             )
-            in_nvlink_domain = current_platform.is_fully_connected(physical_ids)
+            connected = current_platform.is_fully_connected(physical_ids)
         else:
-            in_nvlink_domain = _group_can_attempt_mnnvl(cpu_group, device)
-        if not in_nvlink_domain:
+            connected = _group_can_attempt_mnnvl(cpu_group, device)
+        if not connected:
             raise ValueError(
                 "symm_mem EPLB requires all EP ranks in one NVLink domain "
-                "(MNNVL across nodes); use nixl or torch_gloo instead."
+                "(MNNVL across nodes) on CUDA, or on one node on XPU; use "
+                "another communicator instead."
             )
 
         # One buffer and one rendezvous cover all of the layer's tensors.
