@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker-owned FlashInfer ReplaySSM state and request lifecycle."""
+"""Worker-owned ReplaySSM state and request lifecycle."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -9,7 +9,6 @@ from typing import Any
 import torch
 
 from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import FlashInferReplayLayerAux
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -20,13 +19,8 @@ def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
     forward_context: Mapping[str, Any],
 ) -> None:
-    """Pick, per cache group, the layer that plans each Triton decode step, and
-    bind the stochastic-rounding seed slots of the FlashInfer ReplaySSM layers.
-
-    The ring trackers live in each layer's Mamba page (the last state), so block copies,
-    the align pre-copy and KV cache accounting handle them like the rings.
-    """
-    seeded: list[str] = []
+    """Select a planner per cache group and bind layer data across groups."""
+    active: set[str] = set()
     for group in kv_cache_config.kv_cache_groups:
         names = [
             name
@@ -36,26 +30,21 @@ def assign_replayssm_decode_planners(
         ]
         if not names:
             continue
-        layers = [forward_context[name] for name in names]
-        for layer in layers:
-            layer._plans_replayssm_decode = False
-        # Triton plans each decode step in the group's first executed layer.
+        active.update(names)
         planner = min(names, key=extract_layer_index)
-        forward_context[planner]._plans_replayssm_decode = True
-        seeded.extend(
-            name
-            for name, layer in zip(names, layers)
-            if layer.use_flashinfer_replayssm
-            and layer.mamba_config.enable_stochastic_rounding
-        )
-    if seeded:
-        seeded.sort(key=extract_layer_index)
-        first = forward_context[seeded[0]]
-        slots = FlashInferReplayLayerAux.bind(
-            len(seeded), first.kv_cache[1].device, first._replayssm_aux
-        )
-        for name, aux in zip(seeded, slots):
-            forward_context[name]._replayssm_aux = aux
+        for name in names:
+            forward_context[name]._plans_replayssm_decode = name == planner
+
+    # Include layers that left the cache so they can release stale bindings.
+    bindings: dict[Callable[[Sequence[MambaBase]], None], list[str]] = {}
+    for name, layer in forward_context.items():
+        if isinstance(layer, MambaBase):
+            bind = layer.get_replayssm_aux_binder(active=name in active)
+            if bind is not None:
+                bindings.setdefault(bind, []).append(name)
+    for bind, names in bindings.items():
+        names.sort(key=extract_layer_index)
+        bind([forward_context[name] for name in names])
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:

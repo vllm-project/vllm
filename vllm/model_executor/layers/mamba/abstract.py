@@ -9,6 +9,10 @@ import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.mamba.ops.replayssm import (
+    CursorReplayState,
+    TrackerReplayState,
+)
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
@@ -64,6 +68,22 @@ class MambaBase(AttentionLayerBase):
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
         return self.kv_cache[-1][:, 1]
+
+    @property
+    def _replayssm_cursor(self) -> CursorReplayState:
+        return CursorReplayState(self._replayssm_ring_start)
+
+    @property
+    def _replayssm_tracker(self) -> TrackerReplayState:
+        return TrackerReplayState(
+            self._replayssm_ring_start, self._replayssm_prev_num_accepted
+        )
+
+    def get_replayssm_aux_binder(
+        self, *, active: bool
+    ) -> Callable[[Sequence[Self]], None] | None:
+        """Return a shared binding callback for layers in execution order."""
+        return None
 
     # Layers that support ReplaySSM trackers implement the two hooks below;
     # the runner's tracker code stays independent of the layer type.

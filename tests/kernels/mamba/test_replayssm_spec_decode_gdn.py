@@ -90,12 +90,12 @@ def _rel(x, ref):
     return ((x.double() - ref).norm() / ref.norm()).item()
 
 
-def _run_spec_decode(state_dtype, T, v_scale):
+def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
     """Worst relative errors of the outputs, the ring states and the
     materialized states over a run."""
     set_random_seed(0)
     device = current_platform.device_type
-    ring_len = WINDOW + T
+    ring_len = WINDOW + T + extra_capacity
     batch, num_slots, num_steps = 4, 10, 24
     scale = K**-0.5
 
@@ -112,6 +112,10 @@ def _run_spec_decode(state_dtype, T, v_scale):
     ring_start, num_committed = trackers[:, 0], trackers[:, 1]
     # Rows 1, 3, 4 and 6 hold requests; the last row is CUDA-graph padding.
     slots = torch.tensor([3, 1, 6, 4, NULL_BLOCK_ID], device=device, dtype=torch.int32)
+    if extra_capacity:
+        # The live slot can be a strided first column of the state table.
+        slots = torch.stack((slots, torch.zeros_like(slots)), dim=1)[:, 0]
+        assert slots.stride(0) == 2
     true_state = {s: state[s].double() for s in slots[:batch].tolist()}
     out_err = state_err = 0.0
 
@@ -222,15 +226,17 @@ def _run_spec_decode(state_dtype, T, v_scale):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
-@pytest.mark.parametrize("T", [2, 4, 8])
+@pytest.mark.parametrize("T,extra_capacity", [(2, 0), (4, 0), (8, 0), (4, 4)])
 @pytest.mark.parametrize(("state_dtype", "variant", "v_scale"), CASES)
 def test_gdn_replayssm_spec_decode_matches_recurrence(
-    monkeypatch, state_dtype, variant, v_scale, T
+    monkeypatch, state_dtype, variant, v_scale, T, extra_capacity
 ):
     monkeypatch.setattr(
         gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
     )
-    out_err, state_err, materialize_err = _run_spec_decode(state_dtype, T, v_scale)
+    out_err, state_err, materialize_err = _run_spec_decode(
+        state_dtype, T, v_scale, extra_capacity=extra_capacity
+    )
     state_tol, out_tol = TOL[state_dtype]
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
