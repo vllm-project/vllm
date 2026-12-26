@@ -290,6 +290,10 @@ class MixtralModel(nn.Module):
             ".v_proj": (".qkv_proj", "v"),
         },
         orig_to_new_substr={
+            # Transformers 5 uses a fused in-memory MoE layout.
+            ".mlp.": ".block_sparse_moe.",
+            "experts.gate_up_proj": "experts.w13",
+            "experts.down_proj": "experts.w2",
             # W8A8 compressed-tensors checkpoints name experts gate/up/down;
             # map to the w1/w3/w2 the FusedMoE loader expects (no-op if native).
             ".gate_proj.": ".w1.",
