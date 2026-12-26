@@ -11,6 +11,7 @@ import torch
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import LogprobTokenIdsState
 from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
@@ -73,6 +74,24 @@ def test_iter_request_chunks_preserves_request_boundaries():
         (2, 3),
         (3, 4),
     ]
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU",
+)
+def test_num_nans_are_counted_per_request():
+    """Verification batches have several logits rows per request; NaNs are
+    reported per request because the scheduler pairs them with req_ids."""
+    device = torch.device(current_platform.device_type)
+    vocab_size = 17
+    cu_num_logits = torch.tensor([0, 4, 5, 9], dtype=torch.int32, device=device)
+    logits = torch.randn(9, vocab_size, device=device)
+    logits[0, 5] = float("nan")
+    # The third verification row of the last request is all-NaN.
+    logits[7] = float("nan")
+
+    assert get_num_nans(logits, cu_num_logits).tolist() == [1, 0, vocab_size]
 
 
 @pytest.mark.skipif(
