@@ -12512,12 +12512,12 @@ async fn non_stream_completions_still_succeed() {
     engine_task.await.expect("mock engine task");
 }
 
-/// A non-streaming chat or completions response carries an ORCA
+/// A chat or completions response, streamed or not, carries an ORCA
 /// `endpoint-load-metrics` header in the format the request names, built from
 /// the engine's latest scheduler stats; it is left out when there are none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn openai_non_stream_responses_report_orca_load_metrics() {
+async fn openai_responses_report_orca_load_metrics() {
     struct Case {
         format: Option<&'static str>,
         stream: bool,
@@ -12553,7 +12553,19 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
         ),
         Case {
             stream: true,
-            ..ok(Some("TEXT"), None)
+            ..ok(
+                Some("TEXT"),
+                Some(
+                    "TEXT named_metrics.num_requests_running=4, \
+                     named_metrics.num_requests_waiting=3, \
+                     named_metrics.kv_cache_usage_perc=0.25, named_metrics.step_latency_ms=12.5, \
+                     named_metrics.prefill_tokens_queued=300",
+                ),
+            )
+        },
+        Case {
+            stream: true,
+            ..ok(None, None)
         },
         Case {
             send_stats: false,
@@ -12575,6 +12587,9 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
             let handshake_address = ipc.handshake_endpoint();
             let submits = case.status == StatusCode::OK;
             let send_stats = case.send_stats;
+            // A stream's header goes out before its own output, so it shows the
+            // stats that came with the request before it.
+            let num_requests = if case.stream { 2 } else { 1 };
             let engine_task = MockEngineTask::new(spawn_mock_engine_task(
                 handshake_address.clone(),
                 // Engine index 0, so the client records this engine's stats.
@@ -12584,37 +12599,39 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
                         if !submits {
                             return;
                         }
-                        let add = recv_engine_message(dealer).await;
-                        let request = decode_add_request(&add);
-                        if send_stats {
-                            let stats = SchedulerStats {
-                                num_running_reqs: 4,
-                                num_waiting_reqs: 2,
-                                num_skipped_waiting_reqs: 1,
-                                kv_cache_usage: 0.25,
-                                iteration_records: vec![SchedulerIterationDetails {
-                                    elapsed_ms: Some(12.5),
+                        for _ in 0..num_requests {
+                            let add = recv_engine_message(dealer).await;
+                            let request = decode_add_request(&add);
+                            if send_stats {
+                                let stats = SchedulerStats {
+                                    num_running_reqs: 4,
+                                    num_waiting_reqs: 2,
+                                    num_skipped_waiting_reqs: 1,
+                                    kv_cache_usage: 0.25,
+                                    iteration_records: vec![SchedulerIterationDetails {
+                                        elapsed_ms: Some(12.5),
+                                        ..Default::default()
+                                    }],
+                                    queued_workload: Some(QueuedWorkload {
+                                        sum_prefill_tokens: 300,
+                                    }),
                                     ..Default::default()
-                                }],
-                                queued_workload: Some(QueuedWorkload {
-                                    sum_prefill_tokens: 300,
-                                }),
-                                ..Default::default()
-                            };
-                            let outputs = RequestBatchOutputs {
-                                scheduler_stats: Some(Box::new(stats)),
-                                ..Default::default()
-                            };
-                            send_outputs(push, outputs.into()).await;
+                                };
+                                let outputs = RequestBatchOutputs {
+                                    scheduler_stats: Some(Box::new(stats)),
+                                    ..Default::default()
+                                };
+                                send_outputs(push, outputs.into()).await;
+                            }
+                            send_outputs(
+                                push,
+                                engine_outputs_for_request(
+                                    &request.request_id,
+                                    default_stream_output_specs(),
+                                ),
+                            )
+                            .await;
                         }
-                        send_outputs(
-                            push,
-                            engine_outputs_for_request(
-                                &request.request_id,
-                                default_stream_output_specs(),
-                            ),
-                        )
-                        .await;
                     })
                 },
             ));
@@ -12642,29 +12659,33 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
             } else {
                 body["prompt"] = json!("hi");
             }
-            let mut request = Request::builder()
-                .method("POST")
-                .uri(endpoint)
-                .header("content-type", "application/json");
-            if let Some(format) = case.format {
-                request = request.header("endpoint-load-metrics-format", format);
+            let mut status = None;
+            let mut header = None;
+            for _ in 0..num_requests {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri(endpoint)
+                    .header("content-type", "application/json");
+                if let Some(format) = case.format {
+                    request = request.header("endpoint-load-metrics-format", format);
+                }
+                let response = app
+                    .call(request.body(Body::from(body.to_string())).expect("build request"))
+                    .await
+                    .expect("call app");
+                status = Some(response.status());
+                header = response
+                    .headers()
+                    .get("endpoint-load-metrics")
+                    .map(|value| value.to_str().expect("ascii header").to_string());
+                to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
             }
-            let response = app
-                .call(request.body(Body::from(body.to_string())).expect("build request"))
-                .await
-                .expect("call app");
-            let status = response.status();
-            let header = response
-                .headers()
-                .get("endpoint-load-metrics")
-                .map(|value| value.to_str().expect("ascii header").to_string());
-            to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
             engine_task.await.expect("mock engine task");
             let context = format!(
                 "{endpoint} format={:?} stream={} stats={} engine_core_client={}",
                 case.format, case.stream, case.send_stats, case.engine_core_client
             );
-            assert_eq!(status, case.status, "{context}");
+            assert_eq!(status, Some(case.status), "{context}");
             assert_eq!(header.as_deref(), case.header, "{context}");
         }
     }

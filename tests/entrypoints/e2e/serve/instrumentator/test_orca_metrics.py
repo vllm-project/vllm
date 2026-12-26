@@ -40,8 +40,11 @@ async def client(server):
         yield async_client
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio
-async def test_chat_completion_with_orca_header(server: RemoteOpenAIServer):
+async def test_chat_completion_with_orca_header(
+    server: RemoteOpenAIServer, stream: bool
+):
     messages = [
         {"role": "system", "content": "you are a helpful assistant"},
         {"role": "user", "content": "what is 1+1?"},
@@ -60,6 +63,7 @@ async def test_chat_completion_with_orca_header(server: RemoteOpenAIServer):
     response_with_raw = raw_client.chat.completions.create(
         model=MODEL_NAME,
         messages=messages,
+        stream=stream,
         extra_headers={"endpoint-load-metrics-format": "TEXT"},
     )
 
@@ -72,8 +76,9 @@ async def test_chat_completion_with_orca_header(server: RemoteOpenAIServer):
     assert "endpoint-load-metrics" in response_headers
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio
-async def test_completion_with_orca_header(client: openai.AsyncOpenAI):
+async def test_completion_with_orca_header(client: openai.AsyncOpenAI, stream: bool):
     # 1. Use raw client to get response headers.
     raw_client = client.with_raw_response
 
@@ -82,6 +87,7 @@ async def test_completion_with_orca_header(client: openai.AsyncOpenAI):
         model=MODEL_NAME,
         prompt="Hello, my name is",
         max_tokens=5,
+        stream=stream,
         extra_headers={"endpoint-load-metrics-format": "JSON"},
     )
 

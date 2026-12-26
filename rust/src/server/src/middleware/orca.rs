@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! ORCA endpoint load reports on non-streaming OpenAI responses, like Python's
-//! `vllm/entrypoints/serve/utils/orca_metrics.py`. Streaming responses carry
-//! none, as in Python.
+//! ORCA endpoint load reports on OpenAI responses, like Python's
+//! `vllm/entrypoints/serve/utils/orca_metrics.py`.
 //!
 //! ORCA proto: <https://github.com/cncf/xds/blob/main/xds/data/orca/v3/orca_load_report.proto>
 
@@ -11,7 +10,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -49,9 +47,10 @@ impl FromStr for OrcaFormat {
     }
 }
 
-/// Attach the `endpoint-load-metrics` header to a successful non-streaming
-/// response when the request names a format, built from the engines' latest
-/// load reports. It is left out when no engine has reported load, so a router
+/// Attach the `endpoint-load-metrics` header to a successful response when the
+/// request names a format, built from the engines' latest load reports. A
+/// stream carries the load from when it starts, right after its request was
+/// queued. The header is left out when no engine has reported load, so a router
 /// never reads an idle replica from missing data.
 pub async fn report_orca_load(
     State(state): State<Arc<AppState>>,
@@ -64,12 +63,7 @@ pub async fn report_orca_load(
     let Some(format) = format.filter(|_| state.has_engine_core_client()) else {
         return Ok(response);
     };
-    // A stream is `text/event-stream`, and errors are not successes.
-    let is_json = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .is_some_and(|value| value == "application/json");
-    if !(response.status().is_success() && is_json) {
+    if !response.status().is_success() {
         return Ok(response);
     }
     if let Some(report) = state.engine_core_client().load_report() {

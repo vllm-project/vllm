@@ -70,6 +70,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     keep_alive_interval = getattr(args, "sse_keep_alive_interval", 0)
     return StreamingResponse(
         content=with_sse_keep_alive(generator, float(keep_alive_interval)),
+        headers=metrics_header(metrics_header_format),
         media_type="text/event-stream",
     )
 
