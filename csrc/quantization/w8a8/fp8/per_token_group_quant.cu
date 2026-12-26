@@ -3,13 +3,17 @@
 #include <torch/headeronly/util/Exception.h>
 #include <torch/headeronly/core/ScalarType.h>
 
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #ifdef USE_ROCM
   #include <hip/hip_fp8.h>
 #else
   #include <cuda_bf16.h>
+  #include <cuda_fp16.h>
   #include <cuda_fp8.h>
 #endif
 
@@ -18,6 +22,289 @@
 #include "quantization/vectorization_utils.cuh"
 #include "dispatch_utils.h"
 #include "torch_utils.h"
+
+namespace ptg_fast {
+
+// Exact unsigned 32-bit divmod for all n in [0, 2^32 - 1] and d >= 1
+// (Hacker's Delight Ch. 10), eliminating 64-bit device division / CALL.REL.
+struct FastDivmodU32 {
+  uint32_t divisor;
+  uint32_t multiplier;
+  uint32_t shift;
+
+  __host__ FastDivmodU32() : divisor(1), multiplier(0), shift(0) {}
+
+  __host__ explicit FastDivmodU32(uint32_t d) : divisor(d) {
+    if (d <= 1) {
+      multiplier = 0;
+      shift = 0;
+      return;
+    }
+    uint32_t l = 0;
+    while ((1ULL << l) < d) {
+      ++l;
+    }
+    if ((d & (d - 1)) == 0) {
+      multiplier = 0;
+      shift = l;
+    } else {
+      uint64_t const m = ((1ULL << (32 + l)) / d) + 1;
+      multiplier = static_cast<uint32_t>(m - (1ULL << 32));
+      shift = l - 1;
+    }
+  }
+
+  __device__ __forceinline__ void divmod(uint32_t n, uint32_t& q,
+                                         uint32_t& r) const {
+    if (multiplier == 0) {
+      q = n >> shift;
+      r = n & (divisor - 1);
+    } else {
+      uint32_t const t = __umulhi(n, multiplier);
+      q = (t + ((n - t) >> 1)) >> shift;
+      r = n - q * divisor;
+    }
+  }
+};
+
+// Markstein FMA exact IEEE-754 division v / s given inv_s = 1 / s.
+__device__ __forceinline__ float exact_div_via_rcp(float v, float s,
+                                                   float inv_s) {
+  float const q = v * inv_s;
+  return fmaf(fmaf(-q, s, v), inv_s, q);
+}
+
+// Full-accuracy IEEE-754 reciprocal for positive normal floats:
+// 1 MUFU.RCP + 2 NR FMAs, zero CALL.REL, 0-ULP exact vs 1.0f / s.
+__device__ __forceinline__ float fast_rcp_ieee(float s) {
+#ifndef USE_ROCM
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(s));
+  r = fmaf(r, fmaf(-s, r, 1.0f), r);
+  r = fmaf(r, fmaf(-s, r, 1.0f), r);
+  return r;
+#else
+  return 1.0f / s;
+#endif
+}
+
+// Exact UE8M0 ceiling power-of-2 exponent byte (bit-exact with
+// exp2f(ceilf(log2f(fmaxf(fabsf(y_s), 1e-10f))))).
+__device__ __forceinline__ uint32_t ue8m0_ceil_exp(float y_s) {
+  float const clamped = fmaxf(fabsf(y_s), 1e-10f);
+  uint32_t const bits = __float_as_uint(clamped);
+  uint32_t const exp_bits = (bits >> 23) & 0xffu;
+  uint32_t const mant_bits = bits & 0x7fffffu;
+  return exp_bits + (mant_bits != 0u ? 1u : 0u);
+}
+
+// Exact reciprocal of a power-of-2 float 2^(exp_bits - 127) in 1 integer op.
+__device__ __forceinline__ float ue8m0_rcp_from_exp(uint32_t exp_bits) {
+  uint32_t const inv_exp = (exp_bits < 254u) ? (254u - exp_bits) : 0u;
+  return __uint_as_float(inv_exp << 23);
+}
+
+// Packed hardware absmax over 16 x 16-bit elements (two uint4 loads).
+template <typename T>
+__device__ __forceinline__ float absmax_vec16(uint4 r0, uint4 r1, float eps) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  if constexpr (std::is_same_v<T, c10::BFloat16>) {
+    __nv_bfloat162 const* p0 = reinterpret_cast<__nv_bfloat162 const*>(&r0);
+    __nv_bfloat162 const* p1 = reinterpret_cast<__nv_bfloat162 const*>(&r1);
+    __nv_bfloat162 max2 = __habs2(p0[0]);
+  #pragma unroll
+    for (int i = 1; i < 4; ++i) {
+      max2 = __hmax2(max2, __habs2(p0[i]));
+    }
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      max2 = __hmax2(max2, __habs2(p1[i]));
+    }
+    float2 const f = __bfloat1622float2(max2);
+    return fmaxf(eps, fmaxf(f.x, f.y));
+  } else if constexpr (std::is_same_v<T, c10::Half>) {
+    __half2 const* p0 = reinterpret_cast<__half2 const*>(&r0);
+    __half2 const* p1 = reinterpret_cast<__half2 const*>(&r1);
+    __half2 max2 = __habs2(p0[0]);
+  #pragma unroll
+    for (int i = 1; i < 4; ++i) {
+      max2 = __hmax2(max2, __habs2(p0[i]));
+    }
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      max2 = __hmax2(max2, __habs2(p1[i]));
+    }
+    float2 const f = __half22float2(max2);
+    return fmaxf(eps, fmaxf(f.x, f.y));
+  }
+#endif
+  T const* p0 = reinterpret_cast<T const*>(&r0);
+  T const* p1 = reinterpret_cast<T const*>(&r1);
+  float acc = eps;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    acc = fmaxf(acc, fabsf(static_cast<float>(p0[i])));
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    acc = fmaxf(acc, fabsf(static_cast<float>(p1[i])));
+  }
+  return acc;
+}
+
+template <typename DST_DTYPE>
+__device__ __forceinline__ DST_DTYPE quant_scalar(float scaled, float min_8bit,
+                                                  float max_8bit) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  if constexpr (std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn>) {
+    float q = scaled;
+    if (min_8bit > -448.0f || max_8bit < 448.0f) {
+      q = fminf(fmaxf(q, min_8bit), max_8bit);
+    }
+    uint16_t q2;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+        : "=h"(q2)
+        : "f"(q), "f"(q));
+    return DST_DTYPE(static_cast<uint8_t>(q2), DST_DTYPE::from_bits());
+  }
+#endif
+  float const q = fminf(fmaxf(scaled, min_8bit), max_8bit);
+  return DST_DTYPE(q);
+}
+
+// Quantize 8 x 16-bit elements (one uint4) to 8 x 8-bit elements (one uint2).
+template <typename T, typename DST_DTYPE>
+__device__ __forceinline__ uint2 quant_vec8(uint4 raw, float inv_y,
+                                            float min_8bit, float max_8bit) {
+  float vals[8];
+#ifndef USE_ROCM
+  if constexpr (std::is_same_v<T, c10::BFloat16>) {
+  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat162 const* p = reinterpret_cast<__nv_bfloat162 const*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 const f = __bfloat1622float2(p[i]);
+      vals[2 * i] = f.x * inv_y;
+      vals[2 * i + 1] = f.y * inv_y;
+    }
+  #else
+    T const* p = reinterpret_cast<T const*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vals[i] = static_cast<float>(p[i]) * inv_y;
+    }
+  #endif
+  } else if constexpr (std::is_same_v<T, c10::Half>) {
+    __half2 const* p = reinterpret_cast<__half2 const*>(&raw);
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 const f = __half22float2(p[i]);
+      vals[2 * i] = f.x * inv_y;
+      vals[2 * i + 1] = f.y * inv_y;
+    }
+  } else
+#endif
+  {
+    T const* p = reinterpret_cast<T const*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vals[i] = static_cast<float>(p[i]) * inv_y;
+    }
+  }
+
+  uint2 out;
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  if constexpr (std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn>) {
+    bool const custom_clamp = (min_8bit > -448.0f || max_8bit < 448.0f);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(&out);
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float a = vals[2 * i];
+      float b = vals[2 * i + 1];
+      if (custom_clamp) {
+        a = fminf(fmaxf(a, min_8bit), max_8bit);
+        b = fminf(fmaxf(b, min_8bit), max_8bit);
+      }
+      uint16_t q2;
+      asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+          : "=h"(q2)
+          : "f"(b), "f"(a));
+      dst[i] = q2;
+    }
+    return out;
+  }
+#endif
+  DST_DTYPE* dst = reinterpret_cast<DST_DTYPE*>(&out);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float const q = fminf(fmaxf(vals[i], min_8bit), max_8bit);
+    dst[i] = DST_DTYPE(q);
+  }
+  return out;
+}
+
+template <typename T, typename DST_DTYPE>
+__device__ __forceinline__ uint4 quant_vec16(uint4 r0, uint4 r1, float inv_y,
+                                             float min_8bit, float max_8bit) {
+  uint2 const lo = quant_vec8<T, DST_DTYPE>(r0, inv_y, min_8bit, max_8bit);
+  uint2 const hi = quant_vec8<T, DST_DTYPE>(r1, inv_y, min_8bit, max_8bit);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+#ifndef USE_ROCM
+inline bool device_supports_pdl(int device_idx) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+  static constexpr int kMaxCachedDevices = 64;
+  static std::atomic<int8_t> cached[kMaxCachedDevices]{};
+  if (device_idx >= 0 && device_idx < kMaxCachedDevices) {
+    int8_t v = cached[device_idx].load(std::memory_order_relaxed);
+    if (v != 0) {
+      return v > 0;
+    }
+    int major = 0;
+    cudaError_t err = cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor, device_idx);
+    int8_t res = (err == cudaSuccess && major >= 9) ? 1 : -1;
+    cached[device_idx].store(res, std::memory_order_relaxed);
+    return res > 0;
+  }
+  int major = 0;
+  cudaError_t err = cudaDeviceGetAttribute(
+      &major, cudaDevAttrComputeCapabilityMajor, device_idx);
+  return err == cudaSuccess && major >= 9;
+#else
+  (void)device_idx;
+  return false;
+#endif
+}
+
+template <typename KernelT, typename... Args>
+inline void launch_with_pdl(KernelT kernel, dim3 grid, dim3 block,
+                            size_t smem_bytes, cudaStream_t stream,
+                            bool use_pdl, Args... args) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+  if (use_pdl) {
+    cudaLaunchConfig_t config = {};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = smem_bytes;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    config.numAttrs = 1;
+    config.attrs = attrs;
+    cudaLaunchKernelEx(&config, kernel, args...);
+    return;
+  }
+#else
+  (void)use_pdl;
+#endif
+  kernel<<<grid, block, smem_bytes, stream>>>(args...);
+}
+#endif
+
+}  // namespace ptg_fast
 
 __device__ __forceinline__ float GroupReduceMax(float val) {
 #ifdef USE_ROCM
@@ -44,7 +331,7 @@ template <typename T, bool SCALE_UE8M0>
 __device__ __forceinline__ float ComputeGroupScale(
     const T* __restrict__ group_input, T* __restrict__ smem_group,
     const int group_size, const int lane_id, const int threads_per_group,
-    const float eps, const float max_8bit) {
+    const float eps, const float max_8bit, const float inv_max_8bit) {
   float local_absmax = eps;
 
   constexpr int vec_size = 16 / sizeof(T);
@@ -66,29 +353,34 @@ __device__ __forceinline__ float ComputeGroupScale(
 
   local_absmax = GroupReduceMax(local_absmax);
 
-  float y_s = local_absmax / max_8bit;
+  float y_s = ptg_fast::exact_div_via_rcp(local_absmax, max_8bit, inv_max_8bit);
   if constexpr (SCALE_UE8M0) {
-    y_s = exp2f(ceilf(log2f(fmaxf(fabsf(y_s), 1e-10f))));
+    uint32_t const exp_bits = ptg_fast::ue8m0_ceil_exp(y_s);
+    y_s = __uint_as_float(exp_bits << 23);
   }
 
   return y_s;
 }
 
-template <typename T, typename DST_DTYPE>
+template <typename T, typename DST_DTYPE, bool SCALE_UE8M0>
 __device__ __forceinline__ void QuantizeGroup(
     const T* __restrict__ smem_group, DST_DTYPE* __restrict__ group_output,
     const int group_size, const int lane_id, const int threads_per_group,
     const float y_s, const float min_8bit, const float max_8bit) {
   constexpr int vec_size = 16 / sizeof(T);
 
-  // One div.rn per group instead of per element; the register-resident
-  // kernel does the same, keeping both schedules bit-identical.
-  const float inv_y = 1.0f / y_s;
+  float inv_y;
+  if constexpr (SCALE_UE8M0) {
+    uint32_t const exp_bits = (__float_as_uint(y_s) >> 23) & 0xffu;
+    inv_y = ptg_fast::ue8m0_rcp_from_exp(exp_bits);
+  } else {
+    inv_y = ptg_fast::fast_rcp_ieee(y_s);
+  }
 
   // quantize shared -> global 8-bit
   auto scalar_op_quant = [&] __device__(DST_DTYPE& dst, const T& src) {
-    float q = fminf(fmaxf(static_cast<float>(src) * inv_y, min_8bit), max_8bit);
-    dst = DST_DTYPE(q);
+    dst = ptg_fast::quant_scalar<DST_DTYPE>(static_cast<float>(src) * inv_y,
+                                            min_8bit, max_8bit);
   };
 
   vllm::vectorize_with_alignment<vec_size>(
@@ -106,14 +398,15 @@ template <typename T, typename DST_DTYPE, bool IS_COLUMN_MAJOR = false,
 __global__ void per_token_group_quant_8bit_kernel(
     const T* __restrict__ input, void* __restrict__ output_q,
     scale_packed_t* __restrict__ output_s, const int group_size,
-    const int num_groups, const int groups_per_block, const float eps,
-    const float min_8bit, const float max_8bit, const int scale_num_rows = 0,
-    const int scale_stride = 0) {
+    const int64_t num_groups, const int groups_per_block, const float eps,
+    const float min_8bit, const float max_8bit, const float inv_max_8bit,
+    const int scale_num_rows = 0, const int scale_stride = 0) {
   const int threads_per_group = 16;
   const int64_t local_group_id = threadIdx.x / threads_per_group;
   const int lane_id = threadIdx.x % threads_per_group;
 
-  const int64_t block_group_id = blockIdx.x * groups_per_block;
+  const int64_t block_group_id =
+      static_cast<int64_t>(blockIdx.x) * groups_per_block;
   const int64_t global_group_id = block_group_id + local_group_id;
   const int64_t block_group_offset = global_group_id * group_size;
 
@@ -138,10 +431,10 @@ __global__ void per_token_group_quant_8bit_kernel(
       const int num_elems_per_pack =
           static_cast<int>(sizeof(scale_packed_t) / sizeof(scale_element_t));
       const int scale_num_rows_element = scale_num_rows * num_elems_per_pack;
-      const int row_idx = global_group_id / scale_num_rows_element;
-      const int col_idx_raw = global_group_id % scale_num_rows_element;
-      const int col_idx = col_idx_raw / num_elems_per_pack;
-      const int pack_idx = col_idx_raw % num_elems_per_pack;
+      const int64_t row_idx = global_group_id / scale_num_rows_element;
+      const int64_t col_idx_raw = global_group_id % scale_num_rows_element;
+      const int64_t col_idx = col_idx_raw / num_elems_per_pack;
+      const int64_t pack_idx = col_idx_raw % num_elems_per_pack;
       scale_output = reinterpret_cast<scale_element_t*>(output_s) +
                      (col_idx * scale_stride * num_elems_per_pack +
                       row_idx * num_elems_per_pack + pack_idx);
@@ -151,7 +444,7 @@ __global__ void per_token_group_quant_8bit_kernel(
 
     y_s = ComputeGroupScale<T, SCALE_UE8M0>(group_input, smem_group, group_size,
                                             lane_id, threads_per_group, eps,
-                                            max_8bit);
+                                            max_8bit, inv_max_8bit);
 
     scale_element_t y_s_quant = y_s;
 
@@ -165,8 +458,10 @@ __global__ void per_token_group_quant_8bit_kernel(
   if (valid_group) {
     DST_DTYPE* group_output =
         static_cast<DST_DTYPE*>(output_q) + block_group_offset;
-    QuantizeGroup<T, DST_DTYPE>(smem_group, group_output, group_size, lane_id,
-                                threads_per_group, y_s, min_8bit, max_8bit);
+    QuantizeGroup<T, DST_DTYPE, SCALE_UE8M0>(smem_group, group_output,
+                                             group_size, lane_id,
+                                             threads_per_group, y_s, min_8bit,
+                                             max_8bit);
   }
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -174,144 +469,116 @@ __global__ void per_token_group_quant_8bit_kernel(
 #endif
 }
 
-// Register-resident variant for the unpacked float32 scale layout, mirroring
-// per_token_group_quant_8bit_packed_register_kernel below, which float32-scale
-// callers cannot reach because it is hardwired to UE8M0 exponents packed
-// 4-per-int32 with TMA-aligned strides.
-//
-// A group_size-128 group of 16-bit input is 256 B, so it fits in registers and
-// the smem staging plus the __syncthreads() that the kernel above needs between
-// its absmax and quantize passes are both avoidable.
-//
-// Requires GROUP_SIZE == THREADS_PER_GROUP * VEC_SIZE, i.e. group_size 128 with
-// 16-bit input; CanUseRegisterPath enforces that.
-template <typename T, typename DST_DTYPE, bool IS_COLUMN_MAJOR = false,
-          bool SCALE_UE8M0 = false, int GROUP_SIZE = 128>
-__global__ void per_token_group_quant_8bit_register_kernel(
+// Register-resident zero-SMEM, zero-barrier fast path for 16-bit inputs with
+// group_size in {32, 64, 128} (unpacked float32 or UE8M0 scale layout).
+// Each thread holds 16 source elements (32 B = 2 x uint4) in registers across
+// packed __habs2/__hmax2 absmax -> sub-warp shuffle -> zero-CALL.REL scale ->
+// SM89+ cvt.rn.satfinite.e4m3x2.f32 quant -> 16 B uint4 store.
+template <typename T, typename DST_DTYPE, bool IS_COLUMN_MAJOR,
+          bool SCALE_UE8M0, int GROUP_SIZE>
+__global__ void __launch_bounds__(256)
+per_token_group_quant_8bit_register_kernel(
     const T* __restrict__ input, void* __restrict__ output_q,
-    float* __restrict__ output_s, const int64_t num_groups, const float eps,
-    const float min_8bit, const float max_8bit, const int scale_num_rows,
-    const int scale_stride) {
-  constexpr int THREADS_PER_GROUP = 8;
-  constexpr int VEC_SIZE = 32 / sizeof(T);
-  static_assert(32 % THREADS_PER_GROUP == 0,
-                "THREADS_PER_GROUP must divide the warp size so the shuffle "
-                "mask stays inside one group");
+    float* __restrict__ output_s, const uint32_t num_groups, const float eps,
+    const float min_8bit, const float max_8bit, const float inv_max_8bit,
+    const ptg_fast::FastDivmodU32 scale_rows_divmod, const int scale_stride) {
+  static_assert(GROUP_SIZE == 32 || GROUP_SIZE == 64 || GROUP_SIZE == 128);
+  static_assert(sizeof(T) == 2, "register path expects 16-bit input");
   static_assert(sizeof(DST_DTYPE) == 1,
                 "the uint4 store packs one byte per element");
-
-  // CanUseRegisterPath only routes 16-bit inputs here, but
-  // VLLM_STABLE_DISPATCH_FLOATING_TYPES instantiates every floating type, so
-  // gate the body on the shape this schedule can actually serve instead of a
-  // static_assert.
-  if constexpr (GROUP_SIZE != THREADS_PER_GROUP * VEC_SIZE) {
-    return;
-  } else {
-    const int64_t group_id =
-        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) /
-        THREADS_PER_GROUP;
+  constexpr int VEC_SIZE = 16;
+  constexpr int THREADS_PER_GROUP = GROUP_SIZE / VEC_SIZE;
+  static_assert(32 % THREADS_PER_GROUP == 0,
+                "THREADS_PER_GROUP must divide warp size");
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    cudaGridDependencySynchronize();
+  cudaGridDependencySynchronize();
 #endif
 
-    if (group_id >= num_groups) {
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-      cudaTriggerProgrammaticLaunchCompletion();
-#endif
-      return;
-    }
-
-    const int lane_id = threadIdx.x % THREADS_PER_GROUP;
-
-    // alignas(16) is required for the uint4 reinterpret_cast: the default
-    // alignof for 16-bit T is 2.
-    alignas(16) T regs[VEC_SIZE];
-    {
-      const T* group_input = input + group_id * GROUP_SIZE + lane_id * VEC_SIZE;
-      uint4* dst = reinterpret_cast<uint4*>(&regs[0]);
-      const uint4* src = reinterpret_cast<const uint4*>(group_input);
-      dst[0] = src[0];
-      dst[1] = src[1];
-    }
-
-    float local_absmax = eps;
-#pragma unroll
-    for (int i = 0; i < VEC_SIZE; ++i) {
-      local_absmax = fmaxf(local_absmax, fabsf(static_cast<float>(regs[i])));
-    }
-
-    // Reduce within the 8-lane subgroup that shares this group.
-#ifdef USE_ROCM
-    const int lane_in_wave = threadIdx.x % warpSize;
-    const unsigned long long mask = 0xFFull << (lane_in_wave & ~7);
-    local_absmax =
-        fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, 4, 8));
-    local_absmax =
-        fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, 2, 8));
-    local_absmax =
-        fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, 1, 8));
-#else
-    const unsigned mask = 0xffu << (threadIdx.x & 24u);
-    local_absmax = fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, 4));
-    local_absmax = fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, 2));
-    local_absmax = fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, 1));
-#endif
-
-    float y_s = local_absmax / max_8bit;
-    if constexpr (SCALE_UE8M0) {
-      // Bit-exact with exp2f(ceilf(log2f(fmaxf(fabsf(y_s), 1e-10f)))): bump the
-      // exponent whenever the mantissa is non-zero, then clear the mantissa.
-      y_s = fmaxf(fabsf(y_s), 1e-10f);
-      const uint32_t bits = __float_as_uint(y_s);
-      const uint32_t exp_bits = (bits >> 23) & 0xffu;
-      const uint32_t mant_bits = bits & 0x7fffffu;
-      y_s = __uint_as_float((exp_bits + (mant_bits != 0u ? 1u : 0u)) << 23);
-    }
-
-    if (lane_id == 0) {
-      if constexpr (IS_COLUMN_MAJOR) {
-        const int64_t row_idx = group_id / scale_num_rows;
-        const int64_t col_idx = group_id % scale_num_rows;
-        output_s[col_idx * scale_stride + row_idx] = y_s;
-      } else {
-        output_s[group_id] = y_s;
-      }
-    }
-
-    // One div.rn per group; the smem path (QuantizeGroup) does the same,
-    // keeping both schedules bit-identical.
-    const float inv_y = 1.0f / y_s;
-    uint32_t packed[VEC_SIZE / 4] = {};
-#pragma unroll
-    for (int i = 0; i < VEC_SIZE; ++i) {
-      const float v = static_cast<float>(regs[i]);
-      const float scaled = v * inv_y;
-      const float q = fminf(fmaxf(scaled, min_8bit), max_8bit);
-      DST_DTYPE qb = DST_DTYPE(q);
-      const uint8_t byte = *reinterpret_cast<uint8_t*>(&qb);
-      packed[i >> 2] |= static_cast<uint32_t>(byte) << ((i & 3) * 8);
-    }
-
-    DST_DTYPE* group_output = static_cast<DST_DTYPE*>(output_q) +
-                              group_id * GROUP_SIZE + lane_id * VEC_SIZE;
-    *reinterpret_cast<uint4*>(group_output) =
-        make_uint4(packed[0], packed[1], packed[2], packed[3]);
-
+  const uint64_t tid_g =
+      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uint64_t group_id64 = tid_g / THREADS_PER_GROUP;
+  if (group_id64 >= num_groups) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+    return;
   }
+
+  const uint32_t group_id32 = static_cast<uint32_t>(group_id64);
+  const int64_t group_id = static_cast<int64_t>(group_id32);
+  const int lane_id = static_cast<int>(threadIdx.x) & (THREADS_PER_GROUP - 1);
+
+  const T* group_input = input + group_id * GROUP_SIZE + lane_id * VEC_SIZE;
+  const uint4* src = reinterpret_cast<const uint4*>(group_input);
+  const uint4 r0 = src[0];
+  const uint4 r1 = src[1];
+
+  float local_absmax = ptg_fast::absmax_vec16<T>(r0, r1, eps);
+
+#ifdef USE_ROCM
+  const int lane_in_wave = threadIdx.x % warpSize;
+  const unsigned long long mask = ((1ull << THREADS_PER_GROUP) - 1ull)
+                                  << (lane_in_wave & ~(THREADS_PER_GROUP - 1));
+  #pragma unroll
+  for (int offset = THREADS_PER_GROUP / 2; offset > 0; offset >>= 1) {
+    local_absmax =
+        fmaxf(local_absmax,
+              __shfl_xor_sync(mask, local_absmax, offset, THREADS_PER_GROUP));
+  }
+#else
+  const unsigned mask =
+      ((1u << THREADS_PER_GROUP) - 1u)
+      << ((static_cast<unsigned>(threadIdx.x) & 31u) &
+          ~static_cast<unsigned>(THREADS_PER_GROUP - 1));
+  #pragma unroll
+  for (int offset = THREADS_PER_GROUP / 2; offset > 0; offset >>= 1) {
+    local_absmax =
+        fmaxf(local_absmax, __shfl_xor_sync(mask, local_absmax, offset));
+  }
+#endif
+
+  float y_s = ptg_fast::exact_div_via_rcp(local_absmax, max_8bit, inv_max_8bit);
+  float inv_y;
+  if constexpr (SCALE_UE8M0) {
+    uint32_t const exp_bits = ptg_fast::ue8m0_ceil_exp(y_s);
+    y_s = __uint_as_float(exp_bits << 23);
+    inv_y = ptg_fast::ue8m0_rcp_from_exp(exp_bits);
+  } else {
+    inv_y = ptg_fast::fast_rcp_ieee(y_s);
+  }
+
+  if (lane_id == 0) {
+    if constexpr (IS_COLUMN_MAJOR) {
+      uint32_t row_idx = 0;
+      uint32_t col_idx = 0;
+      scale_rows_divmod.divmod(group_id32, row_idx, col_idx);
+      output_s[static_cast<int64_t>(col_idx) * scale_stride + row_idx] = y_s;
+    } else {
+      output_s[group_id] = y_s;
+    }
+  }
+
+  DST_DTYPE* group_output = static_cast<DST_DTYPE*>(output_q) +
+                            group_id * GROUP_SIZE + lane_id * VEC_SIZE;
+  *reinterpret_cast<uint4*>(group_output) =
+      ptg_fast::quant_vec16<T, DST_DTYPE>(r0, r1, inv_y, min_8bit, max_8bit);
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
-// The register path needs group_size 128 with 16-bit input so that one group is
-// exactly THREADS_PER_GROUP(8) x VEC_SIZE(16) elements, and it loads/stores
-// through uint4, so both buffers must be 16 B aligned.
+// The register path handles group_size in {32, 64, 128} with 16-bit input,
+// loading/storing through uint4 so both buffers must be 16 B aligned.
 inline bool CanUseRegisterPath(const torch::stable::Tensor& input,
                                const torch::stable::Tensor& output_q,
-                               int64_t group_size) {
+                               int64_t group_size, int64_t num_groups) {
+  if (group_size != 128 && group_size != 64 && group_size != 32) return false;
+  if (num_groups > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    return false;
+  }
   const auto dtype = input.scalar_type();
-  if (group_size != 128) return false;
   if (dtype != torch::headeronly::ScalarType::Half &&
       dtype != torch::headeronly::ScalarType::BFloat16) {
     return false;
@@ -359,21 +626,113 @@ static void per_token_group_quant_8bit(const torch::stable::Tensor& input,
   STD_TORCH_CHECK(input.is_contiguous());
   STD_TORCH_CHECK(output_q.is_contiguous());
 
-  const int num_groups = input.numel() / group_size;
+  const int64_t num_groups = input.numel() / group_size;
 
   STD_TORCH_CHECK(input.numel() % group_size == 0);
   STD_TORCH_CHECK(output_s.dim() == 2);
 
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      input.get_device_index());
+  const int device_idx = input.get_device_index();
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);
   cudaStream_t stream = get_current_cuda_stream();
-
-  constexpr int THREADS_PER_GROUP = 16;
+#ifndef USE_ROCM
+  const bool use_pdl = ptg_fast::device_supports_pdl(device_idx);
+#endif
 
   if (num_groups == 0) {
     return;
   }
   STD_TORCH_CHECK(input.size(-1) % group_size == 0);
+
+  auto dst_type = output_q.scalar_type();
+  const bool is_column_major = output_s.stride(0) < output_s.stride(1);
+  const int scale_num_rows = static_cast<int>(output_s.size(1));
+  const int scale_stride = static_cast<int>(output_s.stride(1));
+  const float eps_f = static_cast<float>(eps);
+  const float min_f = static_cast<float>(min_8bit);
+  const float max_f = static_cast<float>(max_8bit);
+  const float inv_max_f = 1.0f / max_f;
+
+  if (CanUseRegisterPath(input, output_q, group_size, num_groups)) {
+    const int threads_per_group = static_cast<int>(group_size / 16);
+    const int64_t total_threads = num_groups * threads_per_group;
+    // Adaptive block size keeps small decode batches well distributed across
+    // SMs while using 256-thread CTAs for large prefill grids.
+    const int reg_block_threads =
+        total_threads <= 4096
+            ? 32
+            : (total_threads <= 16384 ? 64
+                                      : (total_threads <= 32768 ? 128 : 256));
+    const unsigned int reg_num_blocks = static_cast<unsigned int>(
+        (total_threads + reg_block_threads - 1) / reg_block_threads);
+    const ptg_fast::FastDivmodU32 scale_rows_dm(
+        is_column_major ? static_cast<uint32_t>(scale_num_rows) : 1u);
+    const uint32_t num_groups_u32 = static_cast<uint32_t>(num_groups);
+
+#ifndef USE_ROCM
+  #define LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0, GS)          \
+    ptg_fast::launch_with_pdl(                                              \
+        per_token_group_quant_8bit_register_kernel<T, DST_DTYPE, COL_MAJOR, \
+                                                   UE8M0, GS>,              \
+        dim3(reg_num_blocks), dim3(reg_block_threads), 0, stream, use_pdl,  \
+        static_cast<const T*>(input.data_ptr()), output_q.data_ptr(),       \
+        static_cast<float*>(output_s.data_ptr()), num_groups_u32, eps_f,    \
+        min_f, max_f, inv_max_f, scale_rows_dm, scale_stride)
+#else
+  #define LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0, GS)          \
+    per_token_group_quant_8bit_register_kernel<T, DST_DTYPE, COL_MAJOR,     \
+                                               UE8M0, GS>                   \
+        <<<dim3(reg_num_blocks), dim3(reg_block_threads), 0, stream>>>(     \
+            static_cast<const T*>(input.data_ptr()), output_q.data_ptr(),   \
+            static_cast<float*>(output_s.data_ptr()), num_groups_u32,       \
+            eps_f, min_f, max_f, inv_max_f, scale_rows_dm, scale_stride)
+#endif
+
+#define LAUNCH_REGISTER_GS(T, DST_DTYPE, COL_MAJOR, UE8M0)     \
+  do {                                                         \
+    if (group_size == 128) {                                   \
+      LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0, 128); \
+    } else if (group_size == 64) {                             \
+      LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0, 64);  \
+    } else {                                                   \
+      LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0, 32);  \
+    }                                                          \
+  } while (0)
+
+#define LAUNCH_REGISTER(T, DST_DTYPE)                 \
+  do {                                                \
+    if (is_column_major) {                            \
+      if (scale_ue8m0) {                              \
+        LAUNCH_REGISTER_GS(T, DST_DTYPE, true, true); \
+      } else {                                        \
+        LAUNCH_REGISTER_GS(T, DST_DTYPE, true, false); \
+      }                                               \
+    } else {                                          \
+      if (scale_ue8m0) {                              \
+        LAUNCH_REGISTER_GS(T, DST_DTYPE, false, true); \
+      } else {                                        \
+        LAUNCH_REGISTER_GS(T, DST_DTYPE, false, false); \
+      }                                               \
+    }                                                 \
+  } while (0)
+
+    VLLM_STABLE_DISPATCH_HALF_TYPES(
+        input.scalar_type(), "per_token_group_quant_8bit_register", ([&] {
+          if (dst_type == torch::headeronly::ScalarType::Char) {
+            LAUNCH_REGISTER(scalar_t, int8_t);
+          } else {
+            VLLM_STABLE_DISPATCH_FP8_TYPES(
+                dst_type, "per_token_group_quant_8bit_register_fp8",
+                ([&] { LAUNCH_REGISTER(scalar_t, fp8_t); }));
+          }
+        }));
+
+#undef LAUNCH_REGISTER
+#undef LAUNCH_REGISTER_GS
+#undef LAUNCH_REGISTER_INST
+    return;
+  }
+
+  constexpr int THREADS_PER_GROUP = 16;
   const int64_t groups_per_row = input.size(-1) / group_size;
   const int64_t num_rows = num_groups / groups_per_row;
   // Odd row counts inherit the next even row count's launch geometry.
@@ -381,59 +740,31 @@ static void per_token_group_quant_8bit(const torch::stable::Tensor& input,
       (num_rows + (num_rows & 1)) * groups_per_row;
   const int groups_per_block = GetGroupsPerBlock(policy_num_groups);
   const bool needs_bounds_check = num_groups % groups_per_block != 0;
-
-  auto dst_type = output_q.scalar_type();
-  const int num_blocks = (num_groups + groups_per_block - 1) / groups_per_block;
+  const unsigned int num_blocks = static_cast<unsigned int>(
+      (num_groups + groups_per_block - 1) / groups_per_block);
   const int num_threads = groups_per_block * THREADS_PER_GROUP;
 
-  const bool is_column_major = output_s.stride(0) < output_s.stride(1);
-  const int scale_num_rows = output_s.size(1);
-  const int scale_stride = output_s.stride(1);
-
-  const bool use_register_path =
-      CanUseRegisterPath(input, output_q, group_size);
-  constexpr int REG_THREADS_PER_GROUP = 8;
-  constexpr int REG_BLOCK_THREADS = 256;
-  const int64_t reg_groups_per_block =
-      REG_BLOCK_THREADS / REG_THREADS_PER_GROUP;
-  const int reg_num_blocks = static_cast<int>(
-      (num_groups + reg_groups_per_block - 1) / reg_groups_per_block);
-
 #ifndef USE_ROCM
-  #define LAUNCH_KERNEL_IMPL(T, DST_DTYPE, COL_MAJOR, UE8M0, CHECK_BOUNDS,  \
-                             SMEM_BYTES)                                    \
-    do {                                                                    \
-      cudaLaunchConfig_t config = {};                                       \
-      config.gridDim = dim3(num_blocks);                                    \
-      config.blockDim = dim3(num_threads);                                  \
-      config.dynamicSmemBytes = (SMEM_BYTES);                               \
-      config.stream = stream;                                               \
-      cudaLaunchAttribute attrs[1];                                         \
-      attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;     \
-      attrs[0].val.programmaticStreamSerializationAllowed = 1;              \
-      config.numAttrs = 1;                                                  \
-      config.attrs = attrs;                                                 \
-      cudaLaunchKernelEx(                                                   \
-          &config,                                                          \
-          per_token_group_quant_8bit_kernel<T, DST_DTYPE, COL_MAJOR, UE8M0, \
-                                            float, CHECK_BOUNDS>,           \
-          static_cast<T*>(input.data_ptr()), output_q.data_ptr(),           \
-          static_cast<float*>(output_s.data_ptr()), group_size, num_groups, \
-          groups_per_block, (float)eps, (float)min_8bit, (float)max_8bit,   \
-          scale_num_rows, scale_stride);                                    \
-    } while (0)
+  #define LAUNCH_KERNEL_IMPL(T, DST_DTYPE, COL_MAJOR, UE8M0, CHECK_BOUNDS,   \
+                             SMEM_BYTES)                                     \
+    ptg_fast::launch_with_pdl(                                               \
+        per_token_group_quant_8bit_kernel<T, DST_DTYPE, COL_MAJOR, UE8M0,    \
+                                          float, CHECK_BOUNDS>,              \
+        dim3(num_blocks), dim3(num_threads), (SMEM_BYTES), stream, use_pdl,  \
+        static_cast<const T*>(input.data_ptr()), output_q.data_ptr(),        \
+        static_cast<float*>(output_s.data_ptr()), static_cast<int>(group_size),\
+        num_groups, groups_per_block, eps_f, min_f, max_f, inv_max_f,        \
+        scale_num_rows, scale_stride)
 #else
   #define LAUNCH_KERNEL_IMPL(T, DST_DTYPE, COL_MAJOR, UE8M0, CHECK_BOUNDS,     \
                              SMEM_BYTES)                                       \
-    do {                                                                       \
-      per_token_group_quant_8bit_kernel<T, DST_DTYPE, COL_MAJOR, UE8M0, float, \
-                                        CHECK_BOUNDS>                          \
-          <<<dim3(num_blocks), dim3(num_threads), (SMEM_BYTES), stream>>>(     \
-              static_cast<T*>(input.data_ptr()), output_q.data_ptr(),          \
-              static_cast<float*>(output_s.data_ptr()), group_size,            \
-              num_groups, groups_per_block, (float)eps, (float)min_8bit,       \
-              (float)max_8bit, scale_num_rows, scale_stride);                  \
-    } while (0)
+    per_token_group_quant_8bit_kernel<T, DST_DTYPE, COL_MAJOR, UE8M0, float,   \
+                                      CHECK_BOUNDS>                            \
+        <<<dim3(num_blocks), dim3(num_threads), (SMEM_BYTES), stream>>>(       \
+            static_cast<const T*>(input.data_ptr()), output_q.data_ptr(),      \
+            static_cast<float*>(output_s.data_ptr()),                          \
+            static_cast<int>(group_size), num_groups, groups_per_block, eps_f, \
+            min_f, max_f, inv_max_f, scale_num_rows, scale_stride)
 #endif
 
 #define LAUNCH_KERNEL_INST(T, DST_DTYPE, COL_MAJOR, UE8M0, SMEM_BYTES)       \
@@ -445,72 +776,21 @@ static void per_token_group_quant_8bit(const torch::stable::Tensor& input,
     }                                                                        \
   } while (0)
 
-#ifndef USE_ROCM
-  #define LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0)                \
-    do {                                                                      \
-      cudaLaunchConfig_t config = {};                                         \
-      config.gridDim = dim3(reg_num_blocks);                                  \
-      config.blockDim = dim3(REG_BLOCK_THREADS);                              \
-      config.dynamicSmemBytes = 0;                                            \
-      config.stream = stream;                                                 \
-      cudaLaunchAttribute attrs[1];                                           \
-      attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;       \
-      attrs[0].val.programmaticStreamSerializationAllowed = 1;                \
-      config.numAttrs = 1;                                                    \
-      config.attrs = attrs;                                                   \
-      cudaLaunchKernelEx(                                                     \
-          &config,                                                            \
-          per_token_group_quant_8bit_register_kernel<T, DST_DTYPE, COL_MAJOR, \
-                                                     UE8M0>,                  \
-          static_cast<T*>(input.data_ptr()), output_q.data_ptr(),             \
-          static_cast<float*>(output_s.data_ptr()),                           \
-          static_cast<int64_t>(num_groups), (float)eps, (float)min_8bit,      \
-          (float)max_8bit, scale_num_rows, scale_stride);                     \
-    } while (0)
-#else
-  #define LAUNCH_REGISTER_INST(T, DST_DTYPE, COL_MAJOR, UE8M0)               \
-    do {                                                                     \
-      per_token_group_quant_8bit_register_kernel<T, DST_DTYPE, COL_MAJOR,    \
-                                                 UE8M0>                      \
-          <<<dim3(reg_num_blocks), dim3(REG_BLOCK_THREADS), 0, stream>>>(    \
-              static_cast<T*>(input.data_ptr()), output_q.data_ptr(),        \
-              static_cast<float*>(output_s.data_ptr()),                      \
-              static_cast<int64_t>(num_groups), (float)eps, (float)min_8bit, \
-              (float)max_8bit, scale_num_rows, scale_stride);                \
-    } while (0)
-#endif
-
 #define LAUNCH_KERNEL(T, DST_DTYPE)                                     \
   do {                                                                  \
     size_t smem_bytes =                                                 \
         static_cast<size_t>(groups_per_block) * group_size * sizeof(T); \
     if (is_column_major) {                                              \
       if (scale_ue8m0) {                                                \
-        if (use_register_path) {                                        \
-          LAUNCH_REGISTER_INST(T, DST_DTYPE, true, true);               \
-        } else {                                                        \
-          LAUNCH_KERNEL_INST(T, DST_DTYPE, true, true, smem_bytes);     \
-        }                                                               \
+        LAUNCH_KERNEL_INST(T, DST_DTYPE, true, true, smem_bytes);       \
       } else {                                                          \
-        if (use_register_path) {                                        \
-          LAUNCH_REGISTER_INST(T, DST_DTYPE, true, false);              \
-        } else {                                                        \
-          LAUNCH_KERNEL_INST(T, DST_DTYPE, true, false, smem_bytes);    \
-        }                                                               \
+        LAUNCH_KERNEL_INST(T, DST_DTYPE, true, false, smem_bytes);      \
       }                                                                 \
     } else {                                                            \
       if (scale_ue8m0) {                                                \
-        if (use_register_path) {                                        \
-          LAUNCH_REGISTER_INST(T, DST_DTYPE, false, true);              \
-        } else {                                                        \
-          LAUNCH_KERNEL_INST(T, DST_DTYPE, false, true, smem_bytes);    \
-        }                                                               \
+        LAUNCH_KERNEL_INST(T, DST_DTYPE, false, true, smem_bytes);      \
       } else {                                                          \
-        if (use_register_path) {                                        \
-          LAUNCH_REGISTER_INST(T, DST_DTYPE, false, false);             \
-        } else {                                                        \
-          LAUNCH_KERNEL_INST(T, DST_DTYPE, false, false, smem_bytes);   \
-        }                                                               \
+        LAUNCH_KERNEL_INST(T, DST_DTYPE, false, false, smem_bytes);     \
       }                                                                 \
     }                                                                   \
   } while (0)
@@ -529,19 +809,13 @@ static void per_token_group_quant_8bit(const torch::stable::Tensor& input,
 #undef LAUNCH_KERNEL
 #undef LAUNCH_KERNEL_INST
 #undef LAUNCH_KERNEL_IMPL
-#undef LAUNCH_REGISTER_INST
 }
 
-// Register-resident fast path for group_size==128.
-//
-// Each thread holds 16 source elements (32 B = uint4 x 2) in registers across
-// the absmax reduce -> scale compute -> quantize pipeline. No shared memory.
-// UE8M0 scale extracted via bit math (bit-exact with exp2f(ceilf(log2f))).
-//
-// Loads two contiguous uint4s (16 B + 16 B = 32 B) per thread; on Blackwell
-// nvcc fuses these into a single 256-bit LDG.E.256.
-//
-// Each thread quantizes 16 bf16/fp16 values, using 2 or 8 threads per group.
+// Register-resident fast path for packed UE8M0 scales (group_size in {32,128}).
+// Each thread holds 16 source elements (32 B = 2 x uint4) in registers across
+// packed __habs2/__hmax2 absmax -> sub-warp shuffle -> UE8M0 bit-math scale &
+// exact integer-subtract reciprocal -> SM89+ cvt.rn.satfinite.e4m3x2.f32 ->
+// 16 B uint4 store.
 template <typename T, typename DST_DTYPE, int GROUP_SIZE, int kGroupsPerBlockX,
           int kRowsPerBlock>
 __global__ void per_token_group_quant_8bit_packed_register_kernel(
@@ -549,7 +823,7 @@ __global__ void per_token_group_quant_8bit_packed_register_kernel(
     unsigned int* __restrict__ output_s_packed, const int padded_groups_per_row,
     const int groups_per_row, const int mn, const int output_q_mn_extent,
     const int tma_aligned_mn, const int64_t num_scale_elems, const float eps,
-    const float min_8bit, const float max_8bit) {
+    const float min_8bit, const float max_8bit, const float inv_max_8bit) {
   static_assert(GROUP_SIZE == 32 || GROUP_SIZE == 128);
   constexpr int VEC_SIZE = 32 / sizeof(T);  // 16 for bf16/fp16
   constexpr int THREADS_PER_GROUP = GROUP_SIZE / VEC_SIZE;
@@ -585,27 +859,17 @@ __global__ void per_token_group_quant_8bit_packed_register_kernel(
 
   const bool is_valid_group = (mn_idx < mn) && (sf_k_idx < groups_per_row);
 
-  // Load 16 input elements (32 B) into registers as two adjacent uint4
-  // loads. nvcc keeps these as 2x LDG.E.128 on sm_100; the per-thread cost
-  // is dominated by HBM bandwidth at large MN, so a fused 256-bit load via
-  // inline PTX gave no measurable speedup.
-  // alignas(16) is required so the uint4* reinterpret_cast below is
-  // well-defined for T == bf16/fp16 (default alignof is 2).
-  alignas(16) T regs[VEC_SIZE];
+  uint4 r0 = make_uint4(0, 0, 0, 0);
+  uint4 r1 = make_uint4(0, 0, 0, 0);
   float local_absmax = eps;
   if (is_valid_group) {
     const T* group_input =
         input + static_cast<int64_t>(mn_idx) * groups_per_row * GROUP_SIZE +
         sf_k_idx * GROUP_SIZE + lane_id * VEC_SIZE;
-    uint4* dst = reinterpret_cast<uint4*>(&regs[0]);
     const uint4* src = reinterpret_cast<const uint4*>(group_input);
-    dst[0] = src[0];
-    dst[1] = src[1];
-#pragma unroll
-    for (int i = 0; i < VEC_SIZE; ++i) {
-      float v = fabsf(static_cast<float>(regs[i]));
-      local_absmax = fmaxf(local_absmax, v);
-    }
+    r0 = src[0];
+    r1 = src[1];
+    local_absmax = ptg_fast::absmax_vec16<T>(r0, r1, eps);
   }
 
 #ifdef USE_ROCM
@@ -623,13 +887,10 @@ __global__ void per_token_group_quant_8bit_packed_register_kernel(
               __shfl_xor_sync(mask, local_absmax, offset, THREADS_PER_GROUP));
   }
 
-  float y_s = local_absmax / max_8bit;
-  y_s = fmaxf(y_s, 1e-10f);
-  uint32_t bits = __float_as_uint(y_s);
-  uint32_t exp_bits = (bits >> 23) & 0xffu;
-  uint32_t mant_bits = bits & 0x7fffffu;
-  uint8_t exp_byte =
-      static_cast<uint8_t>(exp_bits + (mant_bits != 0u ? 1u : 0u));
+  float const y_s =
+      ptg_fast::exact_div_via_rcp(local_absmax, max_8bit, inv_max_8bit);
+  uint32_t const exp_u32 = ptg_fast::ue8m0_ceil_exp(y_s);
+  uint8_t const exp_byte = static_cast<uint8_t>(exp_u32);
 
   // Lane 0 writes the packed scale byte.
   if (lane_id == 0) {
@@ -655,78 +916,31 @@ __global__ void per_token_group_quant_8bit_packed_register_kernel(
           sf_k_idx * GROUP_SIZE + lane_id * VEC_SIZE;
       *reinterpret_cast<uint4*>(group_output) = make_uint4(0, 0, 0, 0);
     }
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     return;
   }
 
-  // Reconstruct y_s as a power-of-2 float and use its reciprocal.
-  float y_s_q = __uint_as_float(static_cast<uint32_t>(exp_byte) << 23);
-  float inv_y = 1.0f / y_s_q;
+  // Exact reciprocal of 2^(exp_byte - 127) via single integer subtraction.
+  float const inv_y =
+      ptg_fast::ue8m0_rcp_from_exp(static_cast<uint32_t>(exp_byte));
 
   DST_DTYPE* group_output =
       static_cast<DST_DTYPE*>(output_q) +
       static_cast<int64_t>(mn_idx) * groups_per_row * GROUP_SIZE +
       sf_k_idx * GROUP_SIZE + lane_id * VEC_SIZE;
 
-  uint4 packed_out;
-#if VLLM_FP8_CVT_X2
-  if constexpr (std::is_same_v<T, c10::BFloat16> &&
-                std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn> &&
-                GROUP_SIZE == 128) {
-    const auto* in2 = reinterpret_cast<const __nv_bfloat162*>(regs);
-    const auto scale2 = __float2bfloat162_rn(inv_y);
-    const auto min2 = __float2bfloat162_rn(min_8bit);
-    const auto max2 = __float2bfloat162_rn(max_8bit);
-    uint32_t words[4];
-  #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const auto q0 = __nv_cvt_bfloat16raw2_to_fp8x2(
-          static_cast<__nv_bfloat162_raw>(
-              __hmin2(__hmax2(__hmul2(in2[2 * i], scale2), min2), max2)),
-          __NV_SATFINITE, __NV_E4M3);
-      const auto q1 = __nv_cvt_bfloat16raw2_to_fp8x2(
-          static_cast<__nv_bfloat162_raw>(
-              __hmin2(__hmax2(__hmul2(in2[2 * i + 1], scale2), min2), max2)),
-          __NV_SATFINITE, __NV_E4M3);
-      words[i] = static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
-    }
-    packed_out = make_uint4(words[0], words[1], words[2], words[3]);
-  } else
-#endif
-  {
-    // Quantize and pack into 16 fp8/int8 bytes (= uint4). VEC_SIZE==16 so we
-    // fill four 32-bit words, four bytes each.
-    uint32_t packed_lo = 0;
-    uint32_t packed_lo_hi = 0;
-    uint32_t packed_hi_lo = 0;
-    uint32_t packed_hi = 0;
-#pragma unroll
-    for (int i = 0; i < VEC_SIZE; ++i) {
-      float q =
-          fminf(fmaxf(static_cast<float>(regs[i]) * inv_y, min_8bit), max_8bit);
-      DST_DTYPE qb = DST_DTYPE(q);
-      uint8_t byte = *reinterpret_cast<uint8_t*>(&qb);
-      const int shift = (i & 3) * 8;
-      if (i < 4) {
-        packed_lo |= static_cast<uint32_t>(byte) << shift;
-      } else if (i < 8) {
-        packed_lo_hi |= static_cast<uint32_t>(byte) << shift;
-      } else if (i < 12) {
-        packed_hi_lo |= static_cast<uint32_t>(byte) << shift;
-      } else {
-        packed_hi |= static_cast<uint32_t>(byte) << shift;
-      }
-    }
-
-    packed_out = make_uint4(packed_lo, packed_lo_hi, packed_hi_lo, packed_hi);
-  }
-  *reinterpret_cast<uint4*>(group_output) = packed_out;
+  *reinterpret_cast<uint4*>(group_output) =
+      ptg_fast::quant_vec16<T, DST_DTYPE>(r0, r1, inv_y, min_8bit, max_8bit);
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
-// Public entry point: register-resident packed quant kernel.
+// Per-token-group quantization with UE8M0 scales packed 4-per-int32 in
+// TMA-aligned column-major layout (as consumed by DeepGEMM).
 // Constraints: group_size in {32, 128} and bf16/fp16 input.
 void per_token_group_quant_8bit_packed(const torch::stable::Tensor& input,
                                        torch::stable::Tensor& output_q,
@@ -780,11 +994,18 @@ void per_token_group_quant_8bit_packed(const torch::stable::Tensor& input,
                   "]; got [", output_s_packed.stride(0), ", ",
                   output_s_packed.stride(1), "].");
 
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      input.get_device_index());
-  cudaStream_t stream = get_current_cuda_stream();
+  if (mn == 0) {
+    return;
+  }
 
-  const int threads_per_group = group_size / 16;
+  const int device_idx = input.get_device_index();
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);
+  cudaStream_t stream = get_current_cuda_stream();
+#ifndef USE_ROCM
+  const bool use_pdl = ptg_fast::device_supports_pdl(device_idx);
+#endif
+
+  const int threads_per_group = static_cast<int>(group_size / 16);
   const int64_t padded_groups_per_row = k_num_packed_sfk * 4;
   const int64_t num_scale_elems = mn + (k_num_packed_sfk - 1) * tma_aligned_mn;
 
@@ -804,36 +1025,26 @@ void per_token_group_quant_8bit_packed(const torch::stable::Tensor& input,
                   row_blocks, ", ", sf_k_blocks, ").");
 
   auto dst_type = output_q.scalar_type();
+  const float eps_f = static_cast<float>(eps);
+  const float min_f = static_cast<float>(min_8bit);
+  const float max_f = static_cast<float>(max_8bit);
+  const float inv_max_f = 1.0f / max_f;
 
-// PDL (Programmatic Dependent Launch) is NVIDIA-only; ROCm/HIP has no
-// equivalent launch attribute, so fall back to a classic launch there.
 #ifndef USE_ROCM
-  #define LAUNCH_REG_KERNEL_INST(T, DST_DTYPE, GROUP_SIZE, KX, RY)      \
-    do {                                                                \
-      cudaLaunchConfig_t config = {};                                   \
-      config.gridDim = dim3(static_cast<unsigned int>(row_blocks),      \
-                            static_cast<unsigned int>(sf_k_blocks));    \
-      config.blockDim = dim3(num_threads);                              \
-      config.dynamicSmemBytes = 0;                                      \
-      config.stream = stream;                                           \
-      cudaLaunchAttribute attrs[1];                                     \
-      attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; \
-      attrs[0].val.programmaticStreamSerializationAllowed = 1;          \
-      config.numAttrs = 1;                                              \
-      config.attrs = attrs;                                             \
-      cudaLaunchKernelEx(                                               \
-          &config,                                                      \
-          per_token_group_quant_8bit_packed_register_kernel<            \
-              T, DST_DTYPE, GROUP_SIZE, KX, RY>,                        \
-          static_cast<const T*>(input.data_ptr()), output_q.data_ptr(), \
-          reinterpret_cast<unsigned int*>(output_s_packed.data_ptr()),  \
-          static_cast<int>(padded_groups_per_row),                      \
-          static_cast<int>(groups_per_row), static_cast<int>(mn),       \
-          static_cast<int>(output_q_mn_extent),                         \
-          static_cast<int>(tma_aligned_mn), num_scale_elems,            \
-          static_cast<float>(eps), static_cast<float>(min_8bit),        \
-          static_cast<float>(max_8bit));                                \
-    } while (0)
+  #define LAUNCH_REG_KERNEL_INST(T, DST_DTYPE, GROUP_SIZE, KX, RY)            \
+    ptg_fast::launch_with_pdl(                                                \
+        per_token_group_quant_8bit_packed_register_kernel<                    \
+            T, DST_DTYPE, GROUP_SIZE, KX, RY>,                                \
+        dim3(static_cast<unsigned int>(row_blocks),                           \
+             static_cast<unsigned int>(sf_k_blocks)),                         \
+        dim3(num_threads), 0, stream, use_pdl,                                \
+        static_cast<const T*>(input.data_ptr()), output_q.data_ptr(),         \
+        reinterpret_cast<unsigned int*>(output_s_packed.data_ptr()),          \
+        static_cast<int>(padded_groups_per_row),                              \
+        static_cast<int>(groups_per_row), static_cast<int>(mn),               \
+        static_cast<int>(output_q_mn_extent),                                 \
+        static_cast<int>(tma_aligned_mn), num_scale_elems, eps_f, min_f,      \
+        max_f, inv_max_f)
 #else
   #define LAUNCH_REG_KERNEL_INST(T, DST_DTYPE, GROUP_SIZE, KX, RY)          \
     do {                                                                    \
@@ -848,9 +1059,8 @@ void per_token_group_quant_8bit_packed(const torch::stable::Tensor& input,
               static_cast<int>(padded_groups_per_row),                      \
               static_cast<int>(groups_per_row), static_cast<int>(mn),       \
               static_cast<int>(output_q_mn_extent),                         \
-              static_cast<int>(tma_aligned_mn), num_scale_elems,            \
-              static_cast<float>(eps), static_cast<float>(min_8bit),        \
-              static_cast<float>(max_8bit));                                \
+              static_cast<int>(tma_aligned_mn), num_scale_elems, eps_f,     \
+              min_f, max_f, inv_max_f);                                     \
     } while (0)
 #endif
 

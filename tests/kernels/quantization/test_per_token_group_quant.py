@@ -91,6 +91,7 @@ def _misaligned_clone(x: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("shape", [(1, 128), (333, 128), (1024, 6144)])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("column_major", [False, True])
 @pytest.mark.parametrize("scale_ue8m0", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -99,11 +100,15 @@ def _misaligned_clone(x: torch.Tensor) -> torch.Tensor:
     reason="register-resident schedule is CUDA/ROCm only",
 )
 def test_per_token_group_quant_fp8_register_matches_smem(
-    shape, column_major: bool, scale_ue8m0: bool, dtype: torch.dtype
+    shape,
+    group_size: int,
+    column_major: bool,
+    scale_ue8m0: bool,
+    dtype: torch.dtype,
 ):
-    """group_size=128 with 16-bit input takes a register-resident schedule that
-    needs 16B-aligned buffers; a misaligned input falls back to the
-    shared-memory schedule. The two must agree bit-for-bit, which the
+    """group_size in {32, 64, 128} with 16-bit input takes a register-resident
+    schedule that needs 16B-aligned buffers; a misaligned input falls back to
+    the shared-memory schedule. The two must agree bit-for-bit, which the
     tolerance-based comparison against Triton above cannot establish.
     """
     device = current_platform.device_type
@@ -111,11 +116,11 @@ def test_per_token_group_quant_fp8_register_matches_smem(
     x = torch.randn(shape, device=device, dtype=dtype) * 8
 
     reg_q, reg_s = fp8_utils.per_token_group_quant_fp8(
-        x, 128, column_major_scales=column_major, use_ue8m0=scale_ue8m0
+        x, group_size, column_major_scales=column_major, use_ue8m0=scale_ue8m0
     )
     smem_q, smem_s = fp8_utils.per_token_group_quant_fp8(
         _misaligned_clone(x),
-        128,
+        group_size,
         column_major_scales=column_major,
         use_ue8m0=scale_ue8m0,
     )
@@ -521,12 +526,15 @@ def test_per_token_group_quant_int8(shape, dtype, group_size: int):
 
 
 @pytest.mark.parametrize("shape", [(1, 128), (333, 128), (1024, 6144)])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="register-resident schedule is CUDA/ROCm only",
 )
-def test_per_token_group_quant_int8_register_matches_smem(shape, dtype: torch.dtype):
+def test_per_token_group_quant_int8_register_matches_smem(
+    shape, group_size: int, dtype: torch.dtype
+):
     """int8 output shares the register-resident schedule with fp8, so it needs
     the same bit-exactness guard against the shared-memory schedule.
     """
@@ -534,8 +542,71 @@ def test_per_token_group_quant_int8_register_matches_smem(shape, dtype: torch.dt
     torch.manual_seed(42)
     x = torch.randn(shape, device=device, dtype=dtype) * 8
 
-    reg_q, reg_s = int8_utils.per_token_group_quant_int8(x, 128)
-    smem_q, smem_s = int8_utils.per_token_group_quant_int8(_misaligned_clone(x), 128)
+    reg_q, reg_s = int8_utils.per_token_group_quant_int8(x, group_size)
+    smem_q, smem_s = int8_utils.per_token_group_quant_int8(
+        _misaligned_clone(x), group_size
+    )
 
     assert torch.equal(reg_q, smem_q)
     assert torch.equal(reg_s, smem_s)
+
+
+@pytest.mark.parametrize("group_size", [64, 128])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="CUDA Graph test requires CUDA/ROCm",
+)
+@torch.inference_mode()
+def test_per_token_group_quant_fp8_cudagraph_and_batch_invariance(
+    group_size: int,
+):
+    """Verify CUDA Graph replay determinism and batch-size invariance across
+    adaptive register block sizes."""
+    torch.manual_seed(42)
+    hidden_dim = 7168
+    x = torch.randn((512, hidden_dim), device="cuda", dtype=torch.bfloat16) * 8
+    ref_q, ref_s = fp8_utils.per_token_group_quant_fp8(
+        x, group_size, column_major_scales=True, use_ue8m0=False
+    )
+
+    for m in (1, 16, 64):
+        sub_q, sub_s = fp8_utils.per_token_group_quant_fp8(
+            x[:m].contiguous(),
+            group_size,
+            column_major_scales=True,
+            use_ue8m0=False,
+        )
+        assert torch.equal(sub_q.view(torch.uint8), ref_q[:m].view(torch.uint8))
+        assert torch.equal(sub_s, ref_s[:m])
+
+    fp8_min, fp8_max = get_fp8_min_max()
+    out_q = torch.empty_like(ref_q)
+    out_s = torch.empty(
+        (hidden_dim // group_size, 512), device="cuda", dtype=torch.float32
+    ).t()
+    torch.ops._C.per_token_group_fp8_quant(
+        x, out_q, out_s, group_size, 1e-10, fp8_min, fp8_max, False, True, False
+    )
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._C.per_token_group_fp8_quant(
+            x,
+            out_q,
+            out_s,
+            group_size,
+            1e-10,
+            fp8_min,
+            fp8_max,
+            False,
+            True,
+            False,
+        )
+    for _ in range(10):
+        out_q.zero_()
+        out_s.zero_()
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(out_q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(out_s, ref_s)
