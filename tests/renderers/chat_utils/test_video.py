@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from http import HTTPStatus
 from io import BytesIO
+from typing import Any
 
 import pytest
 import requests
@@ -10,7 +11,7 @@ import torch
 import vllm.envs as envs
 from tests.multimodal.utils import create_long_gop_video
 from vllm.config import ModelConfig
-from vllm.connections import MediaFetchDeadlineExceededError
+from vllm.connections import HTTPConnection, MediaFetchDeadlineExceededError
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
 )
@@ -20,6 +21,7 @@ from vllm.renderers.chat_utils.types import (
     ChatCompletionContentPartAudioParam,
     ChatCompletionContentPartVideoParam,
 )
+from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
 
 from .utils import (
@@ -144,6 +146,58 @@ def test_parse_chat_messages_media_deadline_reports_url_field(
     assert error.code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert error.param == parameter
     assert "Media fetch exceeded its time limit" in error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_parse_chat_messages_soundtrack_fetch_error_reports_video_url(
+    qwen25omni_model_config_mm_interleaved: ModelConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+) -> None:
+    """A failed soundtrack fetch names `video_url`, the field the request sent."""
+    model_config = qwen25omni_model_config_mm_interleaved
+    # Both fetches use the same URL; the audio size limit tells them apart.
+    audio_max_mb = 1
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "video_url",
+                    "video_url": {"url": "https://media.invalid/video"},
+                }
+            ],
+        }
+    ]
+    parse_kwargs = {
+        "content_format": "string",
+        "mm_processor_kwargs": {"load_audio_from_video": True},
+        "media_io_kwargs": {"audio": {"max_filesize_mb": audio_max_mb}},
+    }
+    video = create_long_gop_video(num_frames=2)
+
+    def get_bytes(*args: object, max_bytes: int | None, **kwargs: object) -> bytes:
+        if max_bytes != audio_max_mb * MiB_bytes:
+            return video
+        response = requests.Response()
+        response.status_code = HTTPStatus.NOT_FOUND
+        raise requests.exceptions.HTTPError(response=response)
+
+    async def async_get_bytes(*args: object, **kwargs: Any) -> bytes:
+        return get_bytes(**kwargs)
+
+    monkeypatch.setattr(envs, "VLLM_MEDIA_CACHE", "")
+    monkeypatch.setattr(HTTPConnection, "get_bytes", get_bytes)
+    monkeypatch.setattr(HTTPConnection, "async_get_bytes", async_get_bytes)
+
+    with pytest.raises(VLLMUnprocessableEntityError) as exc_info:
+        if is_async:
+            await parse_chat_messages_async(messages, model_config, **parse_kwargs)
+        else:
+            parse_chat_messages(messages, model_config, **parse_kwargs)
+
+    assert exc_info.value.parameter == "video_url"
 
 
 def test_parse_chat_messages_empty_video_embeds_with_uuid(
