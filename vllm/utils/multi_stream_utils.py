@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
+from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import Any
 
@@ -11,6 +12,33 @@ import torch
 class EventType(Enum):
     Main = 0
     Attention = 1
+
+
+def _record_stream_on_tensors(obj: Any, stream: torch.cuda.Stream) -> None:
+    """Register ``stream`` on all CUDA tensors contained in ``obj``."""
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            if item is not None:
+                _record_stream_on_tensors(item, stream)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            if item is not None:
+                _record_stream_on_tensors(item, stream)
+    elif is_dataclass(obj) and not isinstance(obj, type):
+        for field in fields(obj):
+            item = getattr(obj, field.name)
+            if item is not None:
+                _record_stream_on_tensors(item, stream)
+
+
+def _should_record_caller_stream() -> bool:
+    return (
+        not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    )
 
 
 def maybe_execute_in_parallel(
@@ -40,7 +68,12 @@ def maybe_execute_in_parallel(
             CUDA graph capture is active.
 
     Returns:
-        Tuple of (fn0_result, fn1_result).
+        Tuple of (fn0_result, fn1_result). In eager multi-stream execution,
+        any CUDA tensors returned in ``fn1_result`` (including nested
+        ``tuple``, ``list``, ``dict``, and dataclass containers) are
+        registered with ``record_stream`` on the calling stream so the
+        allocator will not reuse their storage before queued calling-stream
+        consumers complete.
 
     """
     if aux_stream is not None:
@@ -50,6 +83,7 @@ def maybe_execute_in_parallel(
             aux_stream = None
 
     if aux_stream is not None:
+        calling_stream = torch.cuda.current_stream()
         event0.record()
         result0 = fn0()
         with torch.cuda.stream(aux_stream):
@@ -57,6 +91,8 @@ def maybe_execute_in_parallel(
             result1 = fn1()
             event1.record()
         event1.wait()
+        if result1 is not None and _should_record_caller_stream():
+            _record_stream_on_tensors(result1, calling_stream)
     else:
         result0 = fn0()
         result1 = fn1()
@@ -105,7 +141,10 @@ def execute_in_parallel(
 
     Returns:
         Tuple of (default_result, aux_results) where aux_results[i] is the
-        result of aux_fns[i] (or None when skipped).
+        result of aux_fns[i] (or None when skipped). In eager multi-stream
+        execution, CUDA tensors returned in ``aux_results`` (including nested
+        ``tuple``, ``list``, ``dict``, and dataclass containers) are
+        registered with ``record_stream`` on the calling stream.
 
     """
     aux_results: list[Any]
@@ -118,6 +157,7 @@ def execute_in_parallel(
         "aux_fns, aux_streams, and done_events must be the same length"
     )
 
+    calling_stream = torch.cuda.current_stream()
     aux_results = [None] * len(aux_fns)
     pending: list[torch.cuda.Event] = []
 
@@ -137,5 +177,8 @@ def execute_in_parallel(
 
     for ev in pending:
         ev.wait()
+
+    if _should_record_caller_stream():
+        _record_stream_on_tensors(aux_results, calling_stream)
 
     return default_result, aux_results
