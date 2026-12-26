@@ -20,9 +20,11 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(scope="session")
-def config_list_file(pytestconfig, config_dir):
+def config_list_file(pytestconfig):
     rel_path = pytestconfig.getoption("--config-list-file")
-    return config_dir / rel_path
+    if not rel_path:
+        return None
+    return Path(rel_path).resolve()
 
 
 @pytest.fixture(scope="session")
@@ -33,6 +35,11 @@ def tp_size(pytestconfig):
 def pytest_generate_tests(metafunc):
     if "config_filename" in metafunc.fixturenames:
         rel_path = metafunc.config.getoption("--config-list-file")
+        if not rel_path:
+            raise pytest.UsageError(
+                "--config-list-file is required when running tests that use "
+                "'config_filename'"
+            )
         config_list_file = Path(rel_path).resolve()
         config_dir = config_list_file.parent
         with open(config_list_file, encoding="utf-8") as f:
