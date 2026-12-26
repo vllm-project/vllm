@@ -1441,9 +1441,10 @@ def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
 ):
     """swa_decode_meta builds a decode batch's SWA metadata on CDNA4 (gfx950),
     and on CDNA3 (gfx942) with --monokernel. Otherwise the builder keeps
-    vLLM's build."""
+    vLLM's build. The step glue is on with --monokernel on both."""
     import vllm.platforms.rocm as rocm_platform
     from vllm.models.deepseek_v41.amd import ops, rocm
+    from vllm.models.deepseek_v41.amd.mono import glue
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
     monkeypatch.setattr(swa_decode_meta, "_ON_GFX950", cdna == 4)
@@ -1493,8 +1494,10 @@ def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
     # Already written by the step glue: the metadata, without the launch.
     builder.decode_meta_prelaunched = True
     prelaunched = build()
+    glue_on = glue.step_glue_on()
     # No later test may see this test's cached gate.
     ops.record_monokernel(_config(monokernel=False))
+    assert glue_on is (monokernel and cdna in (3, 4))
     assert launches == ([False] if taken else [])
     assert (out is not None) is taken
     assert (prelaunched is not None) is taken
@@ -1779,18 +1782,23 @@ _TRACE = "trace replay, sampling masks or fp64 Gumbel noise"
         ({"compute_nans": True}, "NaN counting in logits"),
         ({"fly_window_size": 4}, "adaptive verification or fly rejection"),
         ({"rejection_sample_method": "fly"}, "adaptive verification or fly rejection"),
+        ({"cdna": 3}, "the fused LM head runs on CDNA4 only"),
     ],
 )
 def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
     monkeypatch, change, reason
 ):
     """The gfx950 fused LM head serves no step of an engine whose sampler does
-    work the head does not, nor of one with batch-sharded sampling."""
+    work the head does not, nor of one with batch-sharded sampling, nor on
+    gfx942, where the step glue is on without it."""
     import vllm.envs as envs
     import vllm.platforms as platforms
+    import vllm.platforms.rocm as rocm_platform
     from vllm.models.deepseek_v41.amd import model_state as ms
 
     monkeypatch.setattr(ms, "step_glue_on", lambda: True)
+    cdna = change.get("cdna", 4)
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna)
     monkeypatch.setattr(
         platforms,
         "current_platform",
@@ -1836,29 +1844,6 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
         assert got is None, got
     else:
         assert got is not None and got.startswith(reason), got
-
-
-@needs_gpu
-def test_deferred_aux_means_keep_the_means_an_akr_seam_emitted():
-    """`glue.mean_hc` averages [T, hc, dim] streams and returns the [T, dim]
-    means an amd_kernels mHC seam already emitted as they are, in place."""
-    from vllm.models.deepseek_v41.amd.mono import glue
-
-    g = torch.Generator().manual_seed(0)
-
-    def rand(*shape):
-        return torch.randn(*shape, generator=g).to(torch.bfloat16).cuda()
-
-    streams = [rand(6, 4, 640), rand(6, 640), rand(6, 4, 640), rand(6, 4, 640)]
-    streams += [rand(6, 640), rand(6, 4, 640), rand(6, 4, 640)]
-    got = glue.mean_hc(streams)
-    assert len(got) == len(streams)
-    for s, o in zip(streams, got):
-        if s.dim() == 2:
-            assert o is s
-        else:
-            assert torch.equal(o, s.mean(dim=1))
-    assert glue.mean_hc([streams[1]])[0] is streams[1]
 
 
 @pytest.mark.parametrize("gate, lora", [(False, False), (True, False), (True, True)])

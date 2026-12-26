@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DeepSeek-V4.1 mono step-glue launches on CDNA4 against the launches they
-replace, bit for bit over every tensor they write:
+"""The DeepSeek-V4.1 mono step-glue launches on CDNA3 and CDNA4 against the
+launches they replace, bit for bit over every tensor they write:
 
+- `swa_group_meta`: the target's causal SWA metadata of all groups in one
+  launch, against `swa_decode_meta.launch` per group.
+- `glue.engram_masks`, `glue.embed_ids` and `glue.mean_hc` against the torch
+  ops they replace.
 - `draft_swa_meta`: the DSpark draft's non-causal SWA metadata of all groups in
   one launch, against `compute_token_to_req_indices` and
   `swa_decode_meta.launch` per group.
@@ -20,6 +24,7 @@ from dataclasses import dataclass, field
 import pytest
 import torch
 
+from tests.utils import create_new_process_for_each_test
 from vllm.platforms import current_platform
 
 DEVICE = "cuda"
@@ -27,12 +32,17 @@ NUM_GROUPS = 3
 SENTINEL = -7
 
 
-def _on_cdna4() -> bool:
+def _on_cdna3_or_4() -> bool:
     if not current_platform.is_rocm():
         return False
     from vllm.platforms.rocm import get_cdna_version
 
-    return get_cdna_version() == 4
+    return get_cdna_version() in (3, 4)
+
+
+needs_cdna3_or_4 = pytest.mark.skipif(
+    not _on_cdna3_or_4(), reason="the mono kernels target CDNA3 and CDNA4"
+)
 
 
 def _full(shape, dtype, value) -> torch.Tensor:
@@ -102,7 +112,7 @@ def _written(builder, metadata, num_tokens) -> dict[str, torch.Tensor]:
     }
 
 
-@pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
+@needs_cdna3_or_4
 @pytest.mark.parametrize(
     "num_tokens,num_reqs,width,padding",
     [(6, 1, 160, 0), (12, 2, 160, 3), (8, 2, 192, 0), (30, 5, 160, 6)],
@@ -244,7 +254,7 @@ def _flat(outputs: dict) -> dict[str, torch.Tensor]:
     return flat
 
 
-@pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
+@needs_cdna3_or_4
 @pytest.mark.parametrize(
     "num_query,num_samples,anchor",
     [(5, 5, True), (6, 5, False)],
@@ -322,6 +332,11 @@ def test_draft_prepare_groups_match_per_group_launches(
         assert (want["input_ids"] != SENTINEL).any()  # the stock wrote
         for name in want:
             assert torch.equal(want[name], got[name]), (case, name)
+        # the rows that `draft_head.sampled_rows` takes as a slice
+        if anchor or num_reqs == 1:
+            n, first = num_reqs * num_samples, int(not anchor)
+            rows = torch.arange(first, first + n, device=DEVICE)
+            assert torch.equal(want["sample_indices"][:n], rows), case
 
     # one group is left to the per-group launches
     assert not draft_prepare.prepare_groups(
@@ -343,3 +358,186 @@ def test_stop_ids_without_stop_ids_share_one_zero_tensor():
     # with stop ids the tensors are the batch's own
     own = StopIds(torch.ones(2, 4, dtype=torch.int32), torch.ones(2), torch.ones(2), 4)
     assert own.args(cpu)[0] is own.ids
+
+
+# ---------------------------------------------------------------- target swa
+
+
+@needs_cdna3_or_4
+def test_target_swa_groups_match_per_group_launches():
+    """The decode batches of `swa_decode_meta`'s own test (short sequences and
+    ones at 128k, padded tokens, replay starts, null blocks) of up to the rows
+    that the launch takes. Each of the 8 groups has its own block table and
+    padded tokens and, where the table holds the blocks for it, block size."""
+    from tests.kernels.models.amd.test_dsv41_gfx942_decode_meta import (
+        WINDOW,
+        _swa_buffers,
+        _swa_case,
+    )
+    from vllm.models.deepseek_v41.amd.mono import swa_group_meta
+    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+    outputs = ("is_valid", "indices", "lens", "ragged", "indptr")
+    g = torch.Generator().manual_seed(1000)
+    row_tiles = set()
+    for _ in range(80):
+        c = _swa_case(g, swa_group_meta.GROUPS_MAX_ROWS)
+        if c is None:
+            continue
+        n = c["n"]
+        row_tiles.add(1 << (n - 1).bit_length())
+        groups = [
+            dict(
+                slot_mapping=c["slot_mapping"].roll(i),
+                block_table=c["block_table"].roll(i, 1),
+                block_size=(c["block_size"], 128)[i % 2],
+            )
+            for i in range(8)
+        ]
+        stock = [_swa_buffers(WINDOW, False) for _ in groups]
+        for group, b in zip(groups, stock):
+            swa_decode_meta.launch(
+                group["slot_mapping"], b["is_valid"][:n], b["indices"], b["lens"],
+                b["ragged"], b["indptr"], b["counts"], c["query_start_loc"],
+                c["seq_lens"], c["token_to_req"], group["block_table"],
+                c["replay_start"], n, WINDOW, group["block_size"],
+            )  # fmt: skip
+        fused = [_swa_buffers(WINDOW, False) for _ in groups]
+        for b, ref in zip(fused, stock):
+            b["is_valid"][:n].copy_(~ref["is_valid"][:n])  # must be overwritten
+            for name in outputs[1:]:
+                b[name].fill_(SENTINEL)
+        swa_group_meta.launch_groups(
+            [
+                swa_group_meta.SwaGroup(
+                    **group,
+                    **{name: b[name] for name in outputs},
+                    replay_start=c["replay_start"],
+                    window_size=WINDOW,
+                )
+                for group, b in zip(groups, fused)
+            ],
+            c["query_start_loc"],
+            c["seq_lens"],
+            n,
+        )
+        for i, (ref, got) in enumerate(zip(stock, fused)):
+            ends = (n, n, None, int(ref["indptr"][n]), n + 1)
+            for name, end in zip(outputs, ends):
+                assert torch.equal(ref[name][:end], got[name][:end]), (n, i, name)
+    # the launch's row tiles of 1, 2 and more requests of 6 rows
+    assert {8, 16, 32} <= row_tiles, row_tiles
+
+
+@create_new_process_for_each_test("spawn")
+def _run_target_swa_groups_after_warmup() -> None:
+    from tests.kernels.models.amd.test_dsv41_gfx942_decode_meta import WINDOW
+    from vllm.models.deepseek_v41.amd.mono import swa_group_meta
+    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+    from vllm.utils import jit_monitor
+
+    compiled: list[str] = []
+    jit_monitor._handle_jit_event = lambda *, fn_name, **_: compiled.append(fn_name)
+    jit_monitor.activate()
+    kernels = {"_decode_swa_meta_groups_kernel", "_decode_swa_meta_kernel"}
+    for warmup, inputs in (
+        (swa_group_meta.launch_groups_warmup, dict(width=WINDOW)),
+        (swa_decode_meta.launch_warmup, dict(width=WINDOW, block_size=64)),
+    ):
+        for key in warmup.get_warmup_keys(**inputs):
+            warmup.compile(key)
+    assert kernels <= set(compiled), "the JIT monitor saw no compile during warmup"
+    compiled.clear()
+    test_target_swa_groups_match_per_group_launches()
+    assert not kernels & set(compiled), compiled
+
+
+@needs_cdna3_or_4
+def test_target_swa_groups_warmup_covers_every_step():
+    """After the warmups that startup runs, no decode batch compiles the fused
+    launch's kernel or the per-group launch's: the graph capture does not make
+    the first, and with it no startup step makes the second for a row or two,
+    which the decoder replay batch of a prefill step still launches."""
+    _run_target_swa_groups_after_warmup()
+
+
+# ---------------------------------------------------------------- forward glue
+
+
+@needs_cdna3_or_4
+@pytest.mark.parametrize("num_ids,depth", [(700, 4), (1, 1)])
+def test_engram_masks_match_torch(num_ids: int, depth: int):
+    from vllm.models.deepseek_v41.amd.mono import glue
+
+    g = torch.Generator().manual_seed(num_ids)
+    sentinel = 3
+    ids = torch.randint(0, 6, (num_ids,), generator=g, dtype=torch.int32).to(DEVICE)
+    lookback = torch.randint(-1, 6, (num_ids // 6 + 2, depth), generator=g)
+    lookback = lookback.to(torch.int32).to(DEVICE)
+    image, keep, dead = glue.engram_masks(ids, lookback, sentinel)
+    assert torch.equal(image, ids == sentinel)
+    assert torch.equal(keep, ids != sentinel)
+    assert torch.equal(dead, lookback == sentinel)
+
+
+@needs_cdna3_or_4
+@pytest.mark.parametrize("num_ids", [1, 37])
+def test_embed_ids_match_vocab_parallel_embedding(num_ids: int):
+    """`VocabParallelEmbedding.forward` of a rank's shard without added vocab,
+    before its all-reduce."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        get_masked_input_and_mask,
+    )
+    from vllm.models.deepseek_v41.amd.mono import glue
+
+    g = torch.Generator().manual_seed(40 + num_ids)
+    vocab_start, vocab_end, dim = 1000, 1300, 5120
+    weight = torch.randn(vocab_end - vocab_start, dim, generator=g)
+    weight = weight.to(torch.bfloat16).to(DEVICE)
+    ids = torch.randint(900, 1400, (num_ids,), generator=g, dtype=torch.int32)
+    ids = ids.to(DEVICE)
+    out = glue.embed_ids(ids, weight, vocab_start, vocab_end)
+    rows, unowned = get_masked_input_and_mask(
+        ids, vocab_start, vocab_end, 0, vocab_end, vocab_end
+    )
+    want = torch.nn.functional.embedding(rows.long(), weight)
+    want.masked_fill_(unowned.unsqueeze(-1), 0)
+    assert out.dtype == want.dtype and out.shape == want.shape
+    assert torch.equal(out.view(torch.int16), want.view(torch.int16))
+
+
+@needs_cdna3_or_4
+@pytest.mark.parametrize("num_tokens", [6, 700])
+def test_mean_hc_matches_torch_mean_bit_for_bit(num_tokens: int):
+    """Streams whose mean depends on the order of the fp32 adds (magnitudes
+    far apart, a pair that cancels) and subnormal ones, more of them than one
+    launch takes. A 2-D entry is a mean already and is returned as it is."""
+    from vllm.models.deepseek_v41.amd.mono import glue
+
+    g = torch.Generator().manual_seed(num_tokens)
+    shape = (num_tokens, 4, 5120)
+    cancel = torch.randn(shape, generator=g)
+    cancel[:, 0] *= 2.0**30
+    cancel[:, 2] = -cancel[:, 0]
+    # every bf16 subnormal but the zeros, of either sign
+    subnormal = torch.randint(1, 0x80, shape, generator=g, dtype=torch.int16)
+    subnormal |= torch.randint(0, 2, shape, generator=g, dtype=torch.int16) * -0x8000
+    exponents = torch.randint(-20, 21, shape, generator=g)
+    streams = {
+        "normal": torch.randn(shape, generator=g),
+        "a mean": torch.randn(num_tokens, 5120, generator=g),
+        "spread": torch.ldexp(torch.randn(shape, generator=g), exponents),
+        "cancel": cancel,
+        "subnormal": subnormal.view(torch.bfloat16),
+        "fifth": torch.randn(shape, generator=g),
+    }
+    inputs = [s.to(torch.bfloat16).to(DEVICE) for s in streams.values()]
+    got = glue.mean_hc(inputs)
+    assert got[1] is inputs[1]
+    differ = [
+        name
+        for name, s, o in zip(streams, inputs, got)
+        if s.dim() == 3
+        and not torch.equal(o.view(torch.int16), s.mean(dim=1).view(torch.int16))
+    ]
+    assert not differ, differ

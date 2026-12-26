@@ -34,6 +34,8 @@ from vllm.models.deepseek_v4.amd.rocm import (
     _register_plain_fp8_kv_scales,
 )
 from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
+from vllm.models.deepseek_v41.amd.mono.swa_group_meta import launch_groups_warmup
+from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
 from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
@@ -498,10 +500,6 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             return AttentionCGSupport.ALWAYS
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
-    # swa_decode_meta.update refreshes the ragged SWA indices and indptrs too
-    # (gfx950 only).
-    supports_draft_decode_metadata_update = _ON_GFX950
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
@@ -528,6 +526,18 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         )
         # Set while this step's causal decode SWA metadata is already written.
         self.decode_meta_prelaunched = False
+        # swa_decode_meta.update refreshes the ragged SWA indices and indptrs
+        # too: on gfx950, and on gfx942 with --monokernel.
+        self.supports_draft_decode_metadata_update = (
+            _ON_GFX950 or monokernel_cdna3_or_4()
+        )
+        if monokernel_cdna3_or_4():
+            from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+            launch_groups_warmup.register_warmup(width=self.window_size)
+            swa_decode_meta.launch_warmup.register_warmup(
+                width=self.window_size, block_size=self.block_size
+            )
 
     def build(
         self,

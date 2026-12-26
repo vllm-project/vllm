@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""`prepare_dflash_inputs` for all draft KV cache groups in one launch (gfx950).
+"""`prepare_dflash_inputs` for all draft KV cache groups in one launch (gfx942,
+gfx950).
 
 The DSpark draft has three KV cache groups, and `DFlashSpeculator.propose`
 launches `_prepare_dflash_inputs_kernel` once for each. The launches write the

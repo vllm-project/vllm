@@ -26,12 +26,23 @@ rows, in one program. Other batches take the rest of
 DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build.
 tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the
 vLLM ops that it replaces.
+
+`update` is the refresh that a draft records in its FULL graph. There it takes
+a decode batch of any size on both: on gfx942 one program up to
+GFX942_MAX_ROWS rows, and the two launches past them.
 """
 
 import sys
+from typing import Any
 
 import torch
 
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
 from vllm.platforms.rocm import _ON_GFX950
 from vllm.triton_utils import tl, triton
@@ -220,10 +231,7 @@ def launch(
     count in counts between the two. noncausal builds the DSpark draft
     block's rows, whose width is the index tensor's."""
     width = indices.shape[-1]
-    block = triton.next_power_of_2(width)
-    one_program = num_tokens <= (ONE_PROGRAM_ROWS if _ON_GFX950 else GFX942_MAX_ROWS)
-    rows = triton.next_power_of_2(num_tokens) if one_program else TILE_ROWS
-    grid = (triton.cdiv(num_tokens, rows),)
+    grid, spec = _meta_spec(width, num_tokens, noncausal)
     _decode_swa_meta_kernel[grid](
         slot_mapping,
         is_valid,
@@ -243,15 +251,9 @@ def launch(
         num_tokens,
         window_size,
         block_size,
-        WIDTH=width,
-        BLOCK=block,
-        ROWS=rows,
-        TAIL=TAIL_BLOCK,
-        NONCAUSAL=noncausal,
-        ONE_PROGRAM=one_program,
-        num_warps=4 if one_program else NUM_WARPS,
+        **spec,
     )
-    if one_program:
+    if spec["ONE_PROGRAM"]:
         return
     _decode_swa_ragged_kernel[grid](
         indices,
@@ -262,11 +264,80 @@ def launch(
         indptr,
         num_tokens,
         WIDTH=width,
-        BLOCK=block,
+        BLOCK=spec["BLOCK"],
         ROWS=TILE_ROWS,
         SCAN=SCAN_BLOCK,
         num_warps=NUM_WARPS,
     )
+
+
+def _meta_spec(
+    width: int, num_tokens: int, noncausal: bool
+) -> tuple[tuple[int], dict[str, Any]]:
+    """The grid of `_decode_swa_meta_kernel` for a batch and the kernel that
+    the batch compiles."""
+    one_program = num_tokens <= (ONE_PROGRAM_ROWS if _ON_GFX950 else GFX942_MAX_ROWS)
+    rows = triton.next_power_of_2(num_tokens) if one_program else TILE_ROWS
+    return (triton.cdiv(num_tokens, rows),), dict(
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        ROWS=rows,
+        TAIL=TAIL_BLOCK,
+        NONCAUSAL=noncausal,
+        ONE_PROGRAM=one_program,
+        num_warps=4 if one_program else NUM_WARPS,
+    )
+
+
+def _warmup_inputs(*, width: int, block_size: int) -> dict[str, Any]:
+    num_tokens: Any = WarmupChoices(1, 2, 4, 8, 16, GFX942_MAX_ROWS)
+    # a block table with rows a multiple of 16 blocks long compiles apart
+    block_table_cols: Any = WarmupChoices(16, 17)
+    int32 = TritonWarmupTensor(torch.int32)
+    return dict(
+        slot_mapping=TritonWarmupTensor(torch.int64),
+        is_valid=TritonWarmupTensor(torch.bool),
+        indices=TritonWarmupTensor(torch.int32, shape=(1, 1, width)),
+        lens=int32,
+        counts=int32,
+        ragged=int32,
+        indptr=int32,
+        query_start_loc=int32,
+        seq_lens=int32,
+        token_to_req=int32,
+        block_table=TritonWarmupTensor(torch.int32, shape=(1, block_table_cols)),
+        replay_start=int32,
+        num_tokens=num_tokens,
+        window_size=width,
+        block_size=block_size,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_decode_swa_meta_kernel, warmup_inputs=_warmup_inputs
+)
+def launch_warmup(
+    slot_mapping: Any,
+    is_valid: Any,
+    indices: Any,
+    lens: Any,
+    counts: Any,
+    ragged: Any,
+    indptr: Any,
+    query_start_loc: Any,
+    seq_lens: Any,
+    token_to_req: Any,
+    block_table: Any,
+    replay_start: Any,
+    num_tokens: int,
+    window_size: int,
+    block_size: int,
+) -> DispatchSpec:
+    """The causal kernels of `launch`, for startup to compile: with the mono
+    step glue no startup step makes `launch` for every row count, and the
+    decoder replay batch of a prefill step still does."""
+    grid, spec = _meta_spec(indices.shape[-1], num_tokens, False)
+    return grid, dict(lens_size=lens.shape[0], **spec)
 
 
 def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cls):
@@ -392,7 +463,7 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
 
 
 def update(builder, metadata) -> None:
-    """Refresh in place, on gfx950, the decode metadata that build made, as
+    """Refresh in place the decode metadata that build made, as
     DeepseekSparseSWAMetadataBuilder.update_draft_decode_metadata does, and
     its ragged form."""
     num_tokens = metadata.num_decode_tokens

@@ -22,8 +22,9 @@ interleave freely.
 On CDNA3 (gfx942) the kernels compute the same layer on their own copies of
 the weights (`mono/weights942.py`), at TP 4 and on steps of up to
 `MAX_ROWS_GFX942` rows. An index source's keys are written by
-`mono/keylist.py` between vLLM's indexer and K2 there, and the DSpark draft
-layers also take the FFN launch, built for the draft's routing.
+`mono/keylist.py` between vLLM's indexer and K2 there (the fast build's K2
+lists them itself), and the DSpark draft layers also take the FFN launch,
+built for the draft's routing.
 
 Every TP rank must take the same path at every layer (the kernels wait on each
 other's pushes): the conditions read only metadata every rank holds alike.

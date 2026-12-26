@@ -46,6 +46,8 @@ steps:
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/bounds.py
   - tests/models/deepseek_v41/amd/mono/test_primitives.py
+  # the step-glue test takes its decode batches from this file
+  - tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
@@ -156,7 +158,10 @@ steps:
   source_file_dependencies:
   - vllm/models/deepseek_v41/amd/
   - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/v1/attention/ops/metadata.py
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/worker/gpu/input_batch.py
+  - vllm/v1/worker/gpu/spec_decode/dflash/
   - vllm/v1/worker/gpu/spec_decode/dspark/
   - tests/kernels/models/amd/test_dsv41_gfx942_topk.py
   - tests/kernels/models/amd/test_dsv41_gfx942_cand_logits.py
@@ -165,6 +170,7 @@ steps:
   - tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
   - tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
   - tests/kernels/models/amd/test_dsv41_mono_gfx942.py
+  - tests/models/test_dsv41_mono_step_glue.py
   - tests/models/deepseek_v41/amd/mono/test_primitives.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
@@ -185,6 +191,7 @@ steps:
     tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
     tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
     tests/kernels/models/amd/test_dsv41_mono_gfx942.py
+    tests/models/test_dsv41_mono_step_glue.py
     tests/models/deepseek_v41/amd/mono/test_primitives.py
     tests/kernels/models/amd/test_dsv41_largestep_moe.py
   # The float64 layer definitions the numerics contract measures against.

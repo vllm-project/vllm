@@ -49,8 +49,20 @@ new, reading vLLM's KV records and weights as loaded.
   layers take paths built for that grid: the attention all-reduce as a
   reduce-scatter and an all-gather on the CTAs past 256, a split K1 seam and
   front, the MoE's up / gate GEMVs on a fold-encoded copy of w13
-  (`weights942.fold_copy`). They give the other paths' values bit for bit.
-  The FFN launch, with a plain copy of w13, is unchanged. Under
+  (`weights942.fold_copy`), at steps of up to 18 rows as tasks of one FP4
+  group whose waves run one w13 tile each (`runner.ug_groups_at`,
+  `RouteShape.ug_wave_tiles`). At a step of exactly 6 rows (one request's),
+  where K1 is on its split plan, a layer's K2 and the next layer's K1 run as
+  one launch on K2's grid (`DSV41MonoLayer.merges`). At every step width an
+  index source's K2 lists the layer's keys in its split units
+  (`back.kt_word`); the other gfx942 builds take them from a launch of
+  `keylist.py` between vLLM's indexer and K2. They give the other paths'
+  values bit for bit.
+  The FFN launch beside it (`MonoBuild.k2`) keeps its 256 CTAs and a plain
+  copy of w13: a target layer's is unchanged, a DSpark draft layer's takes
+  the tuned seam (`MonoBuild.tuned_seam`) and, at every step width, ug tasks
+  of one group at a tile a wave; at one token tile also K2's sq seam and
+  route (`layer._ffn_sq`). Under
   `VLLM_BATCH_INVARIANT`, on another GPU (an MI325X among them), in a TP
   group that mixes MI300X with another GPU, and at TP4, gfx942 compiles its
   256-CTA kernels unchanged.
@@ -87,7 +99,7 @@ new, reading vLLM's KV records and weights as loaded.
 A layer's K2 and the next layer's K1 run as one launch (`layer.build_mono_k2k1`)
 at every step width of 1..8 requests (6 rows a request, 5 for the draft's
 layers; `mono_decode.MERGE_WIDTHS`, TP4 and TP8; at TP2 the target's layers at
-1..4 requests): the K2 body without its
+1..4 requests; gfx942's fast build at one request): the K2 body without its
 reduce stage, then the K1 body, whose seam slice takes the MoE's partials
 straight from the peers. The FP4 groups an ug task takes are per TP size and
 step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
@@ -121,9 +133,10 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   with its own peer buffer) asserts its word is 0 once a step, at the first
   layer it launches.
   gfx942's fast build keeps its reduce-scatter and all-gather regions there
-  (`layer.rsag_shift`) and no tag-free words.
+  (`layer.rsag_shift`) and no tag-free words, in K2 or in the FFN launch
+  beside it (`MonoBuild.dense_seam`).
 
-## DSpark draft head and glue (outside the layer launches)
+## DSpark draft head and glue (gfx950; outside the layer launches)
 
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
   in one Triton launch (each rank's lm_head shard, the bias of the previous
@@ -209,11 +222,12 @@ of fewer GPUs skips these eleven as "needs 8 GPUs":
 - `test_largestep_in_padded_cuda_graphs[TP8-45req-padded-to-48]`: the
   large-step block in padded CUDA graphs against eager steps.
 
-## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
+## Step glue (gfx942, gfx950) and fused LM head (gfx950) (`amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
-these to the model state's methods. Off gfx950, or without `--monokernel`,
-every override defers to the parent.
+these to the model state's methods. Without `--monokernel`, or on another
+GPU, every override defers to the parent; the fused LM head runs on gfx950
+only.
 
 - `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
   one launch (`swa_group_meta.py`) in place of the builders' own launches.
@@ -236,3 +250,12 @@ every override defers to the parent.
 - `glue.py`: the Engram masks, the aux-layer hidden-state means and the
   embedding gather as fewer launches (`amd/model.py`); an aux state that an
   amd_kernels mHC seam already emitted as a mean is kept as it is.
+- `update_draft_decode_metadata` / `prepare_draft_inputs`: the DSpark draft's
+  SWA metadata refresh of all its SWA groups (`draft_swa_meta.py`; the draft
+  records it in its FULL graph instead of rebuilding the metadata before every
+  replay) and its `prepare_dflash_inputs` of all its KV cache groups
+  (`draft_prepare.py`), one launch each.
+- `_upload_replay_start` skips the upload while no request replays,
+  `full_graph_returns_outputs` keeps a FULL graph's own output tensors, and
+  the draft's Markov sampling takes its rows as a slice where they are
+  consecutive (`draft_head.sampled_rows`).
