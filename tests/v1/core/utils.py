@@ -108,6 +108,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    kv_cache_metrics: bool = False,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -249,6 +250,7 @@ def create_scheduler(
         observability_config=ObservabilityConfig(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
             enable_logging_iteration_details=enable_logging_iteration_details,
+            kv_cache_metrics=kv_cache_metrics,
         ),
     )
     if kv_cache_layer_config is None:
