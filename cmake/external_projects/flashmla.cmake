@@ -51,6 +51,7 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
 # CUDA 12.9 introduced the SM100 family target.
 cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
     12.9: 9.0a 10.0f
+    13.0: 11.0a
     13.4: 10.7f
 )
 if(FLASH_MLA_ARCHS)

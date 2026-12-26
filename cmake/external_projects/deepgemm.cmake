@@ -89,7 +89,7 @@ endif()
 
 cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
   12.9: 9.0a 10.0f 12.0a 12.1a
-  13.0: 12.0f # overrides 12.0a 12.1a
+  13.0: 11.0f 12.0f # overrides 12.0a 12.1a
   13.4: 10.7f
 )
 

@@ -687,7 +687,10 @@ def sparse_attn_indexer(
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
         decode_budget > 0
-        and current_platform.is_device_capability_family(100)
+        and (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(110)
+        )
         and not use_pcp
         and dcp_world_size == 1
         and topk_backend in ("auto", "persistent")
@@ -737,7 +740,12 @@ def sparse_attn_indexer(
         # splitter caps prefill logits at the budget in FP32. DeepSelect ranks
         # BF16 logits without the copy, but the bound keeps it for chunks that
         # DeepSelect does not take (e.g. under DCP).
-        split_kv = 384 if current_platform.is_device_capability_family(100) else 256
+        split_kv = (
+            384
+            if current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(110)
+            else 256
+        )
         row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
         copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
         decode_copy_bytes = copy_bytes if fp32_decode_logits else 0
