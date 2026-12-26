@@ -44,6 +44,7 @@ if current_platform.is_rocm():
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
+        on_mi300x,
     )
 else:
     _ON_GFX942 = False
@@ -53,6 +54,9 @@ else:
 
     def get_cdna_version() -> int:
         return 0
+
+    def on_mi300x() -> bool:
+        return False
 
 
 logger = init_logger(__name__)
@@ -2252,7 +2256,7 @@ def _batched_gemm_small_m_op() -> ModuleType | None:
     from vllm._aiter_ops import rocm_aiter_ops
 
     if envs.VLLM_BATCH_INVARIANT or not (
-        _ON_GFX942 and rocm_aiter_ops.is_linear_enabled()
+        rocm_aiter_ops.is_linear_enabled() and on_mi300x()
     ):
         return None
     try:

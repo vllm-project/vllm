@@ -25,10 +25,14 @@ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 @functools.cache
 def _gemm_small_m_op() -> ModuleType | None:
-    """AITER's BF16 GEMM of up to 16 rows on gfx942, None if absent or off."""
+    """AITER's BF16 GEMM of up to 16 rows on MI300X, None if absent or off."""
     from vllm._aiter_ops import rocm_aiter_ops
 
     if envs.VLLM_BATCH_INVARIANT or not rocm_aiter_ops.is_linear_enabled():
+        return None
+    from vllm.platforms.rocm import on_mi300x
+
+    if not on_mi300x():
         return None
     try:
         from aiter.ops.asm import gemm_bf16_small_m

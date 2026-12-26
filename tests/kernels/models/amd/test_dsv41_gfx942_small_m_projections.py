@@ -172,9 +172,14 @@ def test_other_calls_keep_the_current_path(aiter_gemm):
     assert not aiter_gemm.mock_calls
 
 
+@pytest.mark.parametrize("why", ["batch invariant", "MI325X"])
 @torch.inference_mode()
-def test_batch_invariant_mode_keeps_the_current_path(aiter_gemm, monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+def test_keeps_the_current_path(aiter_gemm, monkeypatch, why):
+    if why == "batch invariant":
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    else:
+        device = staticmethod(lambda device_id=0: "AMD_Instinct_MI325X")
+        monkeypatch.setattr(type(current_platform), "get_device_name", device)
     aiter_gemm.clear()
     layer, linear = _mxfp8_layer(*WQ_B)
     _, project = _wo_a_layer()
