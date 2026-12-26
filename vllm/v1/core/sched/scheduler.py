@@ -561,6 +561,9 @@ class Scheduler(SchedulerInterface):
         self._lifecycle_pool_reservations: dict[Request, int] = {}
         self._lifecycle_pool_blocks = 0
         self._lifecycle_pool_ready = False
+        # block_id -> requests holding it, built on the first recyclable hit
+        # in a waiting loop so later hits do not rescan `self.running`.
+        self._lifecycle_block_owners: dict[int, list[Request]] | None = None
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -825,6 +828,12 @@ class Scheduler(SchedulerInterface):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         self._lifecycle_pool_ready = False
+        if self.scheduler_reserve_full_lifecycle:
+            # Finished requests can linger here when the last step admitted
+            # nothing. Drop them before the next lookup rebuilds the cache.
+            self._lifecycle_pool_reservations.clear()
+            self._lifecycle_pool_blocks = 0
+            self._lifecycle_block_owners = None
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1674,9 +1683,10 @@ class Scheduler(SchedulerInterface):
 
                 # Sharing blocks another request would recycle raises its
                 # remaining blocks.
-                num_recyclable_hit_blocks = (
-                    self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
+                recyclable_hit_blocks = self.kv_cache_manager.recyclable_hit_blocks(
+                    new_computed_blocks
                 )
+                num_recyclable_hit_blocks = len(recyclable_hit_blocks)
                 reserved_blocks = 0
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
@@ -1701,6 +1711,14 @@ class Scheduler(SchedulerInterface):
                     lifecycle_reserved_blocks = self._lifecycle_reserved_blocks(
                         excluding=request
                     )
+                    if recyclable_hit_blocks:
+                        # Adopting the hit raises the holders' remaining blocks
+                        # before this request is allocated.
+                        lifecycle_reserved_blocks += (
+                            self._lifecycle_recyclable_share_blocks(
+                                recyclable_hit_blocks, excluding=request
+                            )
+                        )
                     lifecycle_encoder_tokens = self._lifecycle_encoder_tokens(request)
 
                 # Replayed tokens are already counted in the adopted hit; a
@@ -1747,8 +1765,17 @@ class Scheduler(SchedulerInterface):
                     for parked in self._parked_reservations:
                         self._reserve_parked(parked)
                     # Sharing a recyclable hit can raise another request's
-                    # capped remaining-block estimate.
-                    self._lifecycle_pool_ready = False
+                    # capped remaining-block estimate. Refresh only those
+                    # holders so the cached sum stays exact.
+                    if self.scheduler_reserve_full_lifecycle:
+                        self._refresh_lifecycle_share_owners(
+                            recyclable_hit_blocks, excluding=request
+                        )
+                if (
+                    self.scheduler_reserve_full_lifecycle
+                    and self._lifecycle_block_owners is not None
+                ):
+                    self._index_lifecycle_request_blocks(request)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -4247,6 +4274,89 @@ class Scheduler(SchedulerInterface):
         blocks = self._lifecycle_request_blocks(request)
         self._lifecycle_pool_reservations[request] = blocks
         self._lifecycle_pool_blocks += blocks
+
+    def _index_lifecycle_request_blocks(self, request: Request) -> None:
+        index = self._lifecycle_block_owners
+        if index is None:
+            return
+        for group in self.kv_cache_manager.coordinator.get_blocks(request.request_id):
+            for block in group:
+                if block.is_null:
+                    continue
+                owners = index.setdefault(block.block_id, [])
+                if request not in owners:
+                    owners.append(request)
+
+    def _rebuild_lifecycle_block_owners(self) -> None:
+        self._lifecycle_block_owners = {}
+        seen: set[str] = set()
+        for request in (
+            *self.running,
+            *self._inflight_prefills,
+            *self._parked_reservations,
+        ):
+            if request.request_id in seen:
+                continue
+            seen.add(request.request_id)
+            self._index_lifecycle_request_blocks(request)
+
+    def _lifecycle_share_owners(
+        self, hit_blocks: Sequence[KVCacheBlock]
+    ) -> list[Request]:
+        """Requests that currently hold any of `hit_blocks`."""
+        if self._lifecycle_block_owners is None:
+            self._rebuild_lifecycle_block_owners()
+        owners: list[Request] = []
+        seen: set[str] = set()
+        index = self._lifecycle_block_owners
+        assert index is not None
+        for block in hit_blocks:
+            for request in index.get(block.block_id, ()):
+                if request.request_id in seen:
+                    continue
+                seen.add(request.request_id)
+                owners.append(request)
+        return owners
+
+    def _lifecycle_recyclable_share_blocks(
+        self,
+        hit_blocks: Sequence[KVCacheBlock],
+        excluding: Request,
+    ) -> int:
+        """Extra blocks holders will need after `excluding` adopts `hit_blocks`.
+
+        Sharing a block the holder would recycle raises that holder's remaining
+        blocks, but not always by one: the uncapped peak can already bind.
+        """
+        owners = [
+            owner
+            for owner in self._lifecycle_share_owners(hit_blocks)
+            if owner is not excluding
+        ]
+        if not owners:
+            return 0
+        before = {owner: self._lifecycle_request_blocks(owner) for owner in owners}
+        for block in hit_blocks:
+            block.ref_cnt += 1
+        try:
+            return sum(
+                self._lifecycle_request_blocks(owner) - before[owner]
+                for owner in owners
+            )
+        finally:
+            for block in hit_blocks:
+                block.ref_cnt -= 1
+
+    def _refresh_lifecycle_share_owners(
+        self,
+        hit_blocks: Sequence[KVCacheBlock],
+        excluding: Request,
+    ) -> None:
+        if not self._lifecycle_pool_ready:
+            return
+        for owner in self._lifecycle_share_owners(hit_blocks):
+            if owner is not excluding:
+                self._sync_lifecycle_pool_request(owner)
 
     def _lifecycle_reserved_blocks(self, excluding: Request | None = None) -> int:
         """Blocks still required for other requests already in the pool to reach

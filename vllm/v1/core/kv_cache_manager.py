@@ -326,10 +326,16 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
+    def recyclable_hit_blocks(
+        self, new_computed_blocks: KVCacheBlocks
+    ) -> list[KVCacheBlock]:
+        """Hit blocks other requests hold alone and will recycle."""
+        return self.coordinator.recyclable_hit_blocks(new_computed_blocks.blocks)
+
     def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
         """Hit blocks other requests will recycle; adopting the hit raises
         their remaining blocks by as many."""
-        return self.coordinator.num_recyclable_hit_blocks(new_computed_blocks.blocks)
+        return len(self.recyclable_hit_blocks(new_computed_blocks))
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
