@@ -6,6 +6,8 @@ from typing import Any
 
 import transformers
 
+from vllm.transformers_utils.repo_utils import is_remote_model_id
+
 
 class UltravoxConfig(transformers.PreTrainedConfig):
     r"""This is the configuration class to store the configuration of a
@@ -63,6 +65,18 @@ class UltravoxConfig(transformers.PreTrainedConfig):
         num_projector_layers: int = 0,
         **kwargs,
     ):
+        # Assigning either ID loads its config. Operator overrides come later.
+        for field, model_id in (
+            ("text_model_id", text_model_id),
+            ("audio_model_id", audio_model_id),
+        ):
+            if model_id is not None and not is_remote_model_id(model_id):
+                raise ValueError(
+                    f"Ultravox {field} must name a remote model repository. "
+                    f"To use a local model, remove {field} from config.json "
+                    f"and pass its path with --hf-overrides.{field}."
+                )
+
         self.ignore_index = ignore_index
         self.audio_token_index = audio_token_index
 

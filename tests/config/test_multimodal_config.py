@@ -2,19 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import PreTrainedConfig
+from transformers import LlamaConfig, PreTrainedConfig, WhisperConfig
 
 from tests.models.utils import build_model_context
+from vllm import LLM
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.utils import hash_config
 from vllm.config.vllm import VllmConfig
+from vllm.transformers_utils.config import get_config
+from vllm.transformers_utils.configs.ultravox import UltravoxConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -63,6 +67,43 @@ def test_mm_encoder_attn_backend_hash_updates():
         MultiModalConfig(mm_encoder_attn_backend=AttentionBackendEnum.FLASH_ATTN)
     )
     assert base_hash != overridden_hash
+
+
+@pytest.mark.parametrize("field", ["text_model_id", "audio_model_id"])
+def test_ultravox_rejects_local_backbone_before_loading(tmp_path, field):
+    (tmp_path / "backbone").mkdir()
+    config = {"model_type": "ultravox", field: str(tmp_path / "backbone")}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    with pytest.raises(ValueError, match=f"Ultravox {field} must"):
+        LLM(model=str(tmp_path), language_model_only=True)
+
+
+@pytest.mark.parametrize("model_id", ["org/model", "link", "../model", "", []])
+def test_ultravox_rejects_invalid_repo_ids(tmp_path, monkeypatch, model_id):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "org/model").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "missing")
+
+    with pytest.raises(ValueError, match="Ultravox text_model_id must"):
+        UltravoxConfig(text_model_id=model_id)
+
+
+def test_ultravox_allows_local_backbone_overrides(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "ultravox"}')
+    LlamaConfig(hidden_size=128).save_pretrained(tmp_path / "text")
+    WhisperConfig(d_model=64).save_pretrained(tmp_path / "audio")
+
+    config = get_config(
+        tmp_path,
+        trust_remote_code=False,
+        hf_overrides_kw={
+            "text_model_id": str(tmp_path / "text"),
+            "audio_model_id": str(tmp_path / "audio"),
+        },
+    )
+    assert config.text_config.hidden_size == 128
+    assert config.audio_config.d_model == 64
 
 
 def test_language_model_only_does_not_affect_mm_hash():

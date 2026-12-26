@@ -1231,6 +1231,11 @@ First, launch the OpenAI-compatible server:
 vllm serve fixie-ai/ultravox-v0_5-llama-3_2-1b
 ```
 
+Ultravox `text_model_id` and `audio_model_id` in `config.json` must name Hub
+repositories when set. To use a local backbone, omit its ID from `config.json`
+and pass the path with `--hf-overrides.text_model_id` or
+`--hf-overrides.audio_model_id` when starting the server.
+
 Then, you can use the OpenAI client as follows:
 
 ??? code
