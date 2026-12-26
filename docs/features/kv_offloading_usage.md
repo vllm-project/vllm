@@ -68,6 +68,15 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
+## DSv4.1 AMD mono decode
+
+During its whole-layer decode steps, DeepSeek V4.1 on AMD with `--monokernel`
+skips the attention layers that call `wait_for_layer_load` and `save_kv_layer`.
+`OffloadingConnector` and `SimpleCPUOffloadConnector` load and store KV around
+the forward pass instead, so this path accepts them, including when
+`--kv-offloading-size` selects them. The path's other deployment requirements
+still apply.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash

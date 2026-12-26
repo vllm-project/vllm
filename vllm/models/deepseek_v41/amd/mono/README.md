@@ -31,6 +31,10 @@ new, reading vLLM's KV records and weights as loaded.
   DSpark tokens), TP2 / TP4 / TP8 (gfx950), `fp8_ds_mla` KV records (ROCm) or,
   on gfx950, plain fp8 rows (`--kv-cache-dtype fp8_e4m3`, `MonoBuild.plain_fp8_kv`),
   text tokens (the routing bias is `e_score_correction_bias`).
+- KV connectors: the whole layer never calls `wait_for_layer_load` or
+  `save_kv_layer`, so `--monokernel` refuses a connector unless it declares
+  `requires_layerwise_kv_hooks() == False` (NIXL, `OffloadingConnector`,
+  `SimpleCPUOffloadConnector`).
 - Tuned builds (`MonoBuild.tuned`): on gfx950, the target's whole layers at
   TP2 and the target's and DSpark draft's whole layers at TP4 and TP8, of every
   compress ratio, compile paths tuned for those step widths, bit-exact against
