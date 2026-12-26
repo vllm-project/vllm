@@ -176,6 +176,14 @@ Behavior:
 - Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
 - Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
+### FlashInfer NVLinkOneSided MegaMoE (MXFP4 on SM100/SM103/SM107)
+
+When a FlashInfer build exposing the NVLinkOneSided MegaMoE API is installed, `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` selects FlashInfer's NVLinkOneSided MXFP8 x MXFP4 megakernel for MXFP4 checkpoints on SM100, SM103, and SM107 GPUs whose geometry satisfies `hidden_size % 512 == 0`, `intermediate_size % 128 == 0`, and `top_k <= 32` (non-512-aligned MXFP4 models such as GPT-OSS fall back to the legacy path). It is never selected automatically without explicitly passing `--moe-backend flashinfer_moe_ep_cutedsl`.
+
+- Uses PyTorch symmetric memory over NVLink instead of NVSHMEM and consumes packed MXFP4 weights and E8M0 scales directly without BF16/NVFP4 requantization.
+- Supports SwiGLU and SiTU activations, PD disaggregation (`--kv-transfer-config`), synchronized wave chunking beyond 8,192 tokens per rank, and automatic in-kernel fusion of a single unsharded MXFP8 SwiGLU shared expert (set `VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION=1` to keep shared experts separate).
+- Not supported on this path: EPLB and reloading weights (`reload_weights`).
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).
