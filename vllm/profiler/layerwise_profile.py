@@ -161,8 +161,6 @@ class LayerwiseProfileResults(profile):
     ):
         indented_rows: list[StatsEntryT] = []
         for depth, row in depths_rows:
-            if row.cuda_time_us == 0:
-                continue
             indented_row: StatsEntryT = copy.deepcopy(row)
             indented_row.name = indent_string(indented_row.name, depth, indent_style)
             indented_rows.append(indented_row)
@@ -245,6 +243,8 @@ class LayerwiseProfileResults(profile):
         total_cuda_time = self._total_cuda_time()
 
         def pct_cuda_time(cuda_time_us):
+            if total_cuda_time == 0:
+                return 0.0
             return (cuda_time_us / total_cuda_time) * 100
 
         def build_summary_stats_tree_df(

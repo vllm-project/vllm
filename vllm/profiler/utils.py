@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 import dataclasses
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from _typeshed import DataclassInstance
 from torch._C._profiler import _EventType, _ProfilerEvent, _TensorMetadata
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 #
 # String / Print Manipulation
