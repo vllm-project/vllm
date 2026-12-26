@@ -483,6 +483,7 @@ def _test_backend_correctness(
     layer_q_scale: float = 1.0,
     attention_config: AttentionConfig | None = None,
     head_layout: tuple[int, int, int] | None = None,
+    sliding_window: int | None = None,
 ):
     """Test that all backends produce similar outputs to a reference implementation
     using FlexAttention or an explicit attention-sink reference.
@@ -574,7 +575,8 @@ def _test_backend_correctness(
     head_size = vllm_config.model_config.get_head_size()
     if head_layout is not None:
         assert (num_q_heads, num_kv_heads, head_size) == head_layout
-    sliding_window = vllm_config.model_config.get_sliding_window()
+    if sliding_window is None:
+        sliding_window = vllm_config.model_config.get_sliding_window()
     dtype = _convert_dtype_to_torch(vllm_config.model_config.dtype)
     block_size = vllm_config.cache_config.block_size
     scale = 1.0 / (head_size**0.5)
@@ -2513,6 +2515,46 @@ def test_rocm_aiter_unified_decode_correctness(
         head_layout=(24, 4, 256),
         kv_cache_dtype=kv_cache_dtype,
         use_sinks=use_sinks,
+        use_cuda_graph=use_cuda_graph,
+        num_speculative_tokens=q_len - 1,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm decode backends.")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        AttentionBackendEnum.TRITON_ATTN,
+        AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+    ],
+    ids=lambda backend: backend.name,
+)
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("q_len", [1, 4])
+def test_rocm_gpt_oss_decode_correctness(
+    default_vllm_config, q_len, use_cuda_graph, backend
+):
+    """Single-token and spec-decode queries at the GPT-OSS attention layout
+    (GQA 8 at head_dim 64, sliding window 128, attention sinks) decode through
+    TRITON_ATTN and aiter's unified attention, the backends GPT-OSS selects on
+    Radeon, eager and replayed, and match an explicit reference."""
+    if backend not in BACKENDS_TO_TEST:
+        pytest.skip(f"{backend.name} is not available.")
+    sliding_window = 128
+
+    def sliding_window_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        distance = q_idx + context_len - kv_idx
+        return (distance >= 0) & (distance < sliding_window)
+
+    _test_backend_correctness(
+        # One request inside the window and two well past it.
+        BatchSpec(seq_lens=[40, 300, 1027], query_lens=[q_len] * 3),
+        "Qwen/Qwen3-0.6B",
+        [backend],
+        sliding_window_mask_mod,
+        head_layout=(64, 8, 64),
+        sliding_window=sliding_window,
+        use_sinks=True,
         use_cuda_graph=use_cuda_graph,
         num_speculative_tokens=q_len - 1,
     )
