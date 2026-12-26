@@ -321,6 +321,8 @@ mod tests {
             num_kv_expired_reqs: vec![1],
             num_notifications_after_expiry: vec![2],
             num_declined_expired_reads: vec![1, 1],
+            d2h_duration: vec![0.25],
+            h2d_duration: vec![0.125],
         }
     }
 
@@ -365,6 +367,10 @@ mod tests {
         expect![[r#"
             vllm:nixl_bytes_transferred_count{model_name="model",engine="0"} 2
             vllm:nixl_bytes_transferred_sum{model_name="model",engine="0"} 12288.0
+            vllm:nixl_d2h_time_seconds_count{model_name="model",engine="0"} 1
+            vllm:nixl_d2h_time_seconds_sum{model_name="model",engine="0"} 0.25
+            vllm:nixl_h2d_time_seconds_count{model_name="model",engine="0"} 1
+            vllm:nixl_h2d_time_seconds_sum{model_name="model",engine="0"} 0.125
             vllm:nixl_num_declined_expired_reads_total{model_name="model",engine="0"} 2
             vllm:nixl_num_descriptors_count{model_name="model",engine="0"} 2
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 6.0
@@ -434,6 +440,10 @@ mod tests {
             vllm:mooncake_xfer_time_seconds_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_bytes_transferred_count{model_name="model",engine="0"} 0
             vllm:nixl_bytes_transferred_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_d2h_time_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_d2h_time_seconds_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_h2d_time_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_h2d_time_seconds_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_num_declined_expired_reads_total{model_name="model",engine="0"} 0
             vllm:nixl_num_descriptors_count{model_name="model",engine="0"} 0
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 0.0
