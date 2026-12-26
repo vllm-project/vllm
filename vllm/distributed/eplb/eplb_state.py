@@ -49,7 +49,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
@@ -58,6 +58,7 @@ from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStat
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
+    PackedTransfer,
     copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
@@ -293,79 +294,79 @@ class EplbModelState:
     indexes this list with `dbo_current_ubatch_id()`.
     """
 
+    history_layers: tuple[int, ...] = ()
+    """Layers whose live samples must follow a single-replica permutation."""
+
+    def _commit_eplb_maps_for_layers(
+        self,
+        layers: slice,
+        physical: torch.Tensor,
+        inverse: torch.Tensor | None = None,
+    ) -> None:
+        """Publish the forward map, remap live samples, then replace the inverse."""
+        dst = self.physical_to_logical_map[layers]
+        assert physical.shape == dst.shape
+        if inverse is None and PIN_MEMORY and physical.is_cpu:
+            physical = physical.new_empty(physical.shape, pin_memory=True).copy_(
+                physical
+            )
+        dst.copy_(physical, non_blocking=True)
+
+        # The old inverse still identifies each expert's samples, including
+        # those recorded while the worker was transferring weights.
+        changed = [i for i in self.history_layers if layers.start <= i < layers.stop]
+        if changed:
+            selected: slice | torch.Tensor
+            if changed[-1] - changed[0] + 1 == len(changed):
+                selected = slice(changed[0], changed[-1] + 1)
+            else:
+                selected = async_tensor_h2d(
+                    changed, device=dst.device, dtype=torch.long
+                )
+            source = self.logical_to_physical_map[selected, :, 0].gather(
+                1, self.physical_to_logical_map[selected]
+            )
+            window = self.expert_load_window[:, selected]
+            self.expert_load_window[:, selected] = window.gather(
+                2, source.expand_as(window)
+            )
+
+        if inverse is not None:
+            # Packed permutations already have a pinned inverse and one replica.
+            self.logical_to_physical_map[layers, :, 0].copy_(inverse, non_blocking=True)
+            return
+
+        logical, replicas = compute_logical_maps(
+            physical, self.logical_to_physical_map.shape[1]
+        )
+        _pad_out_tensor(src=logical, dst=self.logical_to_physical_map[layers])
+        if PIN_MEMORY:
+            replicas = replicas.pin_memory()
+        self.logical_replica_count[layers].copy_(replicas, non_blocking=True)
+
     def _commit_eplb_maps_for_layer(
         self,
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
     ) -> None:
-        """Per-layer version of _commit_eplb_maps used by the sync portion of
-        async EPLB. Copies all of the new_* maps into this model state. After
-        this function completes, the new mappings will become the current
-        mappings and will be visible to the model.
-        """
-        # Commit physical_to_logical_map
-        src = new_physical_to_logical_map
-        dst = self.physical_to_logical_map[layer]
-        assert src.shape == dst.shape, (
-            "The number of physical experts must stay the same while running "
-            "Async EPLB. "
-            f"Current number of physical experts: {dst.shape[0]}. New number of "
-            "physical "
-            f"experts {src.shape[0]}."
+        """Per-layer commit hook for async EPLB."""
+        self._commit_eplb_maps_for_layers(
+            slice(layer, layer + 1), new_physical_to_logical_map.unsqueeze(0)
         )
-        if PIN_MEMORY and src.is_cpu:
-            src = src.new_empty(src.shape, pin_memory=True).copy_(src)
-        dst.copy_(src, non_blocking=True)
-
-        num_logical_experts = self.logical_to_physical_map.shape[1]
-        new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
-        # Commit logical_to_physical_map
-        _pad_out_tensor(src=new_logical, dst=self.logical_to_physical_map[layer])
-
-        # Commit logical_replica_count
-        src = new_replica_count
-        dst = self.logical_replica_count[layer]
-        assert src.shape == dst.shape
-        if PIN_MEMORY:
-            src = src.pin_memory()
-        dst.copy_(src, non_blocking=True)
 
     def _commit_eplb_maps(
         self,
         new_physical_to_logical_map: torch.Tensor,
     ) -> None:
-        """Copies all of the new_* maps into self. After this function completes,
-        the new mappings will become the current mappings and will be visible to the
-        model.
-        """
-        # Commit physical_to_logical_map
-        src = new_physical_to_logical_map
-        dst = self.physical_to_logical_map
-
-        if PIN_MEMORY and src.is_cpu:
-            src = src.new_empty(src.shape, pin_memory=True).copy_(src)
-        # When the number of physical experts changes, refresh the active map view to
-        # cover the new size before copying it.
-        if src.shape[1] != dst.shape[1]:
-            dst = self.physical_to_logical_map_buffer[:, : src.shape[1]]
-            assert dst.shape == src.shape
+        """Commit all layers, resizing the active view after a synchronous reshard."""
+        physical = new_physical_to_logical_map
+        if physical.shape[1] != self.physical_to_logical_map.shape[1]:
+            dst = self.physical_to_logical_map_buffer[:, : physical.shape[1]]
+            assert dst.shape == physical.shape
             self.physical_to_logical_map = dst
-        dst.copy_(src, non_blocking=True)
-
-        num_logical_experts = self.logical_to_physical_map.shape[1]
-        new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
-        # Commit logical_to_physical_map
-        _pad_out_tensor(
-            src=new_logical,
-            dst=self.logical_to_physical_map,
+        self._commit_eplb_maps_for_layers(
+            slice(0, len(self.physical_to_logical_map)), physical
         )
-
-        # Commit logical_replica_count
-        src = new_replica_count
-        dst = self.logical_replica_count
-        if PIN_MEMORY:
-            src = src.pin_memory()
-        dst.copy_(src, non_blocking=True)
 
     def _move_to_workspace(
         self,
@@ -373,18 +374,28 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        metadata = result.transfer_metadata
+        if isinstance(metadata, PackedTransfer):
+            if metadata.packed_layers:
+                metadata.commit(self.model.expert_weights, self.expert_buffer)
+                self._commit_eplb_maps_for_layers(
+                    slice(self.num_committed_layers, result.layer_idx + 1),
+                    metadata.physical_to_logical,
+                    metadata.logical_to_physical,
+                )
+        else:
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
 
-        self._commit_eplb_maps_for_layer(
-            result.new_physical_to_logical_map,
-            result.layer_idx,
-        )
+            self._commit_eplb_maps_for_layer(
+                result.new_physical_to_logical_map,
+                result.layer_idx,
+            )
         self.num_committed_layers = result.layer_idx + 1
 
         if result.layer_idx == self.model.num_moe_layers - 1:
@@ -450,6 +461,8 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
+        self._packed_restart_step = 0
+        """Earliest step to restart the interval after packing, or zero."""
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -753,6 +766,19 @@ class EplbState:
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
+        if (
+            self.is_async
+            and communicator is not None
+            and model.num_physical_experts == model.num_logical_experts
+            # Subclasses may require per-layer commit hooks.
+            and type(model_state) is EplbModelState
+            and not self.parallel_config.enable_fault_tolerance
+            and not self.parallel_config.enable_elastic_ep
+            and not eplb_config.migration_batching_enabled
+        ):
+            communicator.prepare_packed(
+                model.expert_weights, num_nodes=get_node_count()
+            )
         self.model_states[hash_config_cached(model_config)] = model_state
 
     def prepare_forward(
@@ -918,22 +944,34 @@ class EplbState:
         self.expert_rearrangement_step += 1
 
         if self.is_async:
-            # Run _move_to_workspace if all ranks have finished transferring the
-            # new weights to the intermediate buffer
-            for eplb_model_state in self.model_states.values():
-                # rebalanced must remain consistent amongst all ranks otherwise the
-                # all_reduce in _all_ranks_result_ready will hang
-                if eplb_model_state.rebalanced and self._all_ranks_result_ready(
-                    eplb_model_state
+            committed = False
+            for ms in self.model_states.values():
+                # All ranks must enter the readiness collective together.
+                if not ms.rebalanced or not self._all_ranks_result_ready(ms):
+                    continue
+                pending = ms.pending_result
+                assert pending is not None
+                if ms.num_committed_layers == 0 and (
+                    self._packed_restart_step
+                    or isinstance(pending.transfer_metadata, PackedTransfer)
                 ):
-                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
-                    if not self._async_rearrangement_in_progress():
-                        # Start the next interval after the final commit, allowing
-                        # the load window to fill under the new placement.
-                        self.expert_rearrangement_step = 0
+                    # Preserve one step per layer, serving models in series.
+                    first = max(
+                        self.expert_rearrangement_step, self._packed_restart_step + 1
+                    )
+                    self._packed_restart_step = first + ms.model.num_moe_layers - 1
+                ms._move_to_workspace(ep_rank=ep_group.rank())
+                committed = True
+            if (
+                (committed or self._packed_restart_step)
+                and self.expert_rearrangement_step >= self._packed_restart_step
+                and not self._async_rearrangement_in_progress()
+            ):
+                self.expert_rearrangement_step = self._packed_restart_step = 0
 
         if (
             rebalance
+            and not self._packed_restart_step
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
@@ -1076,6 +1114,32 @@ class EplbState:
             if ls is not None:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+
+    def _prepare_map_commit(
+        self,
+        ms: EplbModelState,
+        old: torch.Tensor,
+        new: torch.Tensor,
+        *,
+        pack: bool = False,
+    ) -> bool:
+        """Identify sliding history to remap and check if this plan can pack."""
+        ms.history_layers = ()
+        sliding = self.expert_rearrangement_step_interval < self.expert_load_window_size
+        if (
+            not (sliding or pack)
+            or self.parallel_config.enable_elastic_ep
+            or self.parallel_config.enable_fault_tolerance
+            or old.size(1) != ms.model.num_logical_experts
+        ):
+            return False
+        # Check both CPU snapshots once, independent of the placement policy.
+        expected = torch.arange(old.size(1), device="cpu").expand_as(old)
+        if not all(torch.equal(m.sort(1).values, expected) for m in (old, new)):
+            return False
+        if sliding:
+            ms.history_layers = tuple((old != new).any(1).nonzero().flatten().tolist())
+        return pack
 
     def rearrange(
         self,
@@ -1256,6 +1320,11 @@ class EplbState:
                     )
 
                     if not is_profile:
+                        self._prepare_map_commit(
+                            eplb_model_state,
+                            old_physical_to_logical_map,
+                            new_physical_to_logical_map,
+                        )
                         eplb_model_state._commit_eplb_maps(
                             new_physical_to_logical_map=new_physical_to_logical_map,
                         )
@@ -1317,6 +1386,7 @@ class EplbState:
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
+        self._packed_restart_step = 0
         worker = self.async_worker
         self.async_worker_stop.set()
         if self.policy_process is not None:
@@ -1352,6 +1422,7 @@ class EplbState:
         """
         if not self.is_async:
             return
+        self._packed_restart_step = 0
         for model_key, ms in self.model_states.items():
             needs_drain = ms.rebalanced
             if needs_drain:

@@ -16,7 +16,11 @@ from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import (
+    AsyncEplbLayerResult,
+    plan_packed_transfer,
+    transfer_layer,
+)
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -189,12 +193,18 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
-        # model_state.expert_buffer, which will be consumed by the main thread in
-        # move_to_workspace.
-        # We sync the rebalanced flag across ranks before each iteration so
-        # all ranks make a coordinated decision to continue or stop.
+        pack_layers = False
+        if new_physical_to_logical_map is not None and not is_profile:
+            assert physical_to_logical_map_cpu is not None
+            pack_layers = state._prepare_map_commit(
+                model_state,
+                physical_to_logical_map_cpu,
+                new_physical_to_logical_map,
+                pack=communicator.supports_packed
+                and migration_batches_by_layer is None,
+            )
+
+        # Coordinate one buffer transfer per forward pass across all ranks.
         while layer_idx < num_layers:
             # Preserve the rearrangement epoch and group so stale work joins
             # cancellation on its old group only while that group is current.
@@ -243,27 +253,36 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            transfer_metadata = transfer_layer(
-                old_layer_indices=physical_to_logical_map_cpu[layer_idx],
-                new_layer_indices=new_physical_to_logical_map[layer_idx],
-                expert_weights=model_state.model.expert_weights[layer_idx],
-                expert_weights_buffer=model_state.expert_buffer,
-                communicator=communicator,
-                ep_group=eplb_group,
-                is_profile=is_profile,
-                stream=stream,
-                layer_idx=layer_idx,
-                enable_migration_batching=(
-                    state.parallel_config.eplb_config.migration_batching_enabled
-                ),
-                migration_batches=(
-                    # This is only the current layer's schedule; it does not
-                    # combine transfers from different layers.
-                    migration_batches_by_layer[layer_idx]
-                    if migration_batches_by_layer is not None
-                    else None
-                ),
-            )
+            if pack_layers:
+                transfer_metadata = plan_packed_transfer(
+                    physical_to_logical_map_cpu,
+                    new_physical_to_logical_map,
+                    layer_idx,
+                    ep_rank,
+                    model_state.expert_buffer[0].shape[0],
+                )
+                communicator.execute_packed(
+                    transfer_metadata, model_state.model.expert_weights
+                )
+                layer_idx += len(transfer_metadata.physical_to_logical) - 1
+            else:
+                transfer_metadata = transfer_layer(
+                    old_layer_indices=physical_to_logical_map_cpu[layer_idx],
+                    new_layer_indices=new_physical_to_logical_map[layer_idx],
+                    expert_weights=model_state.model.expert_weights[layer_idx],
+                    expert_weights_buffer=model_state.expert_buffer,
+                    communicator=communicator,
+                    ep_group=eplb_group,
+                    is_profile=is_profile,
+                    stream=stream,
+                    layer_idx=layer_idx,
+                    enable_migration_batching=migration_batches_by_layer is not None,
+                    migration_batches=(
+                        migration_batches_by_layer[layer_idx]
+                        if migration_batches_by_layer is not None
+                        else None
+                    ),
+                )
 
             # Wait until all writes to expert_buffer have finished before making the
             # AsyncEplbLayerResult visible to the main thread.

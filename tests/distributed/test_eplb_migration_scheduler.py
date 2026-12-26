@@ -8,13 +8,22 @@ import pytest
 import torch
 
 from vllm.config.parallel import EPLBConfig
-from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
+from vllm.distributed.eplb.eplb_communicator import (
+    EplbCommunicator,
+    SymmMemEplbCommunicator,
+)
 from vllm.distributed.eplb.migration_scheduler import (
     MigrationFlow,
     schedule_migration_batches,
     schedule_migration_batches_for_layers,
 )
-from vllm.distributed.eplb.rebalance_execute import move_from_buffer, move_to_buffer
+from vllm.distributed.eplb.rebalance_execute import (
+    move_from_buffer,
+    move_to_buffer,
+    plan_packed_transfer,
+)
+from vllm.distributed.parallel_state import get_world_group
+from vllm.platforms import current_platform
 
 
 class _MockEplbCommunicator(EplbCommunicator):
@@ -407,3 +416,50 @@ def test_move_from_buffer_cuda_matches_per_row_copies(seed: int) -> None:
         )
     for w, cw in zip(weights, cuda_weights):
         assert torch.equal(w, cw.cpu())
+
+
+def test_packed_transfer_reuses_rows_across_layers_and_ranks():
+    old = torch.tensor([2, 0, 1, 4, 5, 3]).expand(7, -1)
+    new = old.clone()
+    # Rank 0 alone would overflow at layer 4. Each batch includes a local
+    # cycle, a peer exchange and at least one unchanged layer.
+    for layer, i, j in [(1, 0, 2), (2, 0, 4), (4, 1, 5), (5, 3, 4)]:
+        new[layer, [i, j]] = old[layer, [j, i]]
+
+    tag = torch.arange(len(old))[:, None] * 10
+    weights = (old + tag).view(7, 2, 3, 1).transpose(0, 1)
+    buffer = torch.empty(2, 3, 1, dtype=weights.dtype)
+    for start, end in [(0, 4), (4, 7)]:
+        plans = [plan_packed_transfer(old, new, start, rank, 3) for rank in range(2)]
+        for rank, plan in enumerate(plans):
+            for layer, src, peer, row in plan.sends:
+                buffer[peer, row] = weights[rank, layer, src]
+        for rank, plan in enumerate(plans):
+            plan.commit([[layer] for layer in weights[rank]], [buffer[rank]])
+            assert torch.equal(plan.physical_to_logical, new[start:end])
+            assert torch.equal(plan.logical_to_physical, new[start:end].argsort())
+        expected = old.clone()
+        expected[:end] = new[:end]
+        assert torch.equal(weights.transpose(0, 1).reshape_as(old), expected + tag)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+def test_packed_commit_cuda_matches_permutation(dist_init):
+    old = torch.arange(24).repeat(3, 1)
+    new = old.clone()
+    # Contiguous CE, small scattered rows, then a large Triton scatter.
+    for i, rows in enumerate(([2, 3], [1, 7], list(range(0, 20, 2)))):
+        new[i, rows] = old[i, rows].roll(1)
+    data = torch.randint(256, (3, 24, 64, 64), dtype=torch.uint8, device="cuda")
+    expected = data[torch.arange(3)[:, None], new]
+    weights = [[layer] for layer in data]
+    comm = SymmMemEplbCommunicator(get_world_group(), weights[0])
+    # A shared NVLink domain can span nodes. Only single-node transfers pack.
+    comm.prepare_packed(weights, num_nodes=2)
+    assert not comm.supports_packed
+    comm.prepare_packed(weights, num_nodes=1)
+    assert comm.supports_packed
+    plan = plan_packed_transfer(old, new, 0, 0, 24)
+    comm.execute_packed(plan, weights)
+    plan.commit(weights, comm.owned_expert_buffer)
+    assert torch.equal(data, expected)
