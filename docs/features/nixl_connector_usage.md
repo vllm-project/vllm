@@ -375,6 +375,7 @@ python benchmarks/multi_turn/benchmark_serving_multi_turn.py \
 
 - Requires a stateful proxy (or equivalent router) to track and forward `kv_transfer_params` between turns.
 - Currently supported on CUDA with device-buffer KV cache. Host-buffer support (e.g., for Intel XPU) is planned for future work.
+- P pulls D's blocks at most once per request. If that pull fails under `kv_load_failure_policy="recompute"`, or the request is preempted after a successful pull and the pulled blocks are evicted, P prefills the prompt locally instead of pulling again.
 
 !!! warning "Reasoning models with stripped thinking traces"
     When using reasoning models (e.g. DeepSeek-R1) that produce thinking traces
