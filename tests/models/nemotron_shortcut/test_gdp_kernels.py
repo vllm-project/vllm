@@ -10,6 +10,7 @@ import threading
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.profiler import ProfilerActivity, profile
 
 from tests.utils import multi_gpu_only
 from vllm.config import get_current_vllm_config
@@ -21,13 +22,16 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gdp_series
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    GdpCheckpointSplit,
     NemotronShortcutGDPMixer,
     gdp_prefill,
+    gdp_state_dtype,
     missing_gdp_kernels,
     plan_gdp_checkpoint_split,
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
 from .utils import build, make_config
 
@@ -36,6 +40,10 @@ pytestmark = pytest.mark.skipif(
     or not any(current_platform.is_device_capability(cap) for cap in (90, 100, 103))
     or bool(missing_gdp_kernels()),
     reason="needs FlashInfer's GDP kernels on SM90 or SM10x",
+)
+requires_cudnn_prefill = pytest.mark.skipif(
+    current_platform.is_device_capability(90),
+    reason="requires the Blackwell cuDNN GDP prefill path",
 )
 KEY, VALUE = 128, 64  # the head widths the decode kernel serves
 
@@ -226,10 +234,18 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
     a = torch.randn(tokens, heads, device=device, dtype=torch.bfloat16)
     b = torch.randn(tokens, n, heads, device=device, dtype=torch.bfloat16)
     initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
-    starts = torch.tensor([0, *lengths], device=device).cumsum(0).to(torch.int32)
+    starts_cpu = torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+    starts = starts_cpu.to(device)
     decay = -mixer.A_log.float().exp() * F.softplus(a.float() + mixer.dt_bias)
     out, last = gdp_prefill(
-        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts
+        q,
+        k,
+        v,
+        decay,
+        b.float().sigmoid(),
+        initial.clone(),
+        starts,
+        cu_seqlens_cpu=starts_cpu,
     )
     expected = torch.empty(tokens, heads, VALUE, device=device)
     for request, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):
@@ -246,6 +262,7 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
 
 
 @multi_gpu_only(num_gpus=2)
+@requires_cudnn_prefill
 def test_prefill_replay_keeps_devices_apart():
     """Two GPUs in one process run a prefill of the same layout, each on its
     default stream, whose handle is 0 on every device. Each device records
@@ -299,6 +316,7 @@ def test_prefill_replay_keeps_devices_apart():
             assert gdp_prefill_fast.STATS["fast"] > before["fast"]
 
 
+@requires_cudnn_prefill
 def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
     """The prefill replay records a layout by wrapping cuDNN's shared plan
     functions for one FlashInfer call. Another thread's call of the same layout
@@ -388,6 +406,7 @@ def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
         assert "_record" not in getattr(function, "__qualname__", "")
 
 
+@requires_cudnn_prefill
 def test_prefill_replay_raises_on_a_call_it_cannot_map(monkeypatch):
     """A recorded call whose cuDNN launch reads an operand the replay does not
     pass raises; the layout does not stay on FlashInfer's call. Here the
@@ -559,6 +578,7 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
         ((2100, 2304, 2048), (1024, 0, 1984), False),
     ],
 )
+@requires_cudnn_prefill
 def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
     """Match both scheduler passes, including final states and checkpoints.
     The two calls must match exactly. The whole-row path uses a different
@@ -640,7 +660,8 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
 
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
     on_cadence = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
-    assert split is not None and (split.series_rows is not None) == on_cadence
+    assert isinstance(split, GdpCheckpointSplit)
+    assert (split.series_rows is not None) == on_cadence
     # The whole-row series call takes the split only where cuDNN chains it.
     series = on_cadence and gdp_series.chains(rows, tokens, heads, n, device)
     if phase_ordered:
@@ -687,3 +708,231 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
         assert torch.equal(actual_ssm, expected_ssm)
     # The conv windows are copies of the input on either path.
     assert torch.equal(actual_conv, expected_conv)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="Hopper CAKE FP16 route"
+)
+def test_hopper_fp16_cake_state(monkeypatch):
+    """Compare cache initialization, continuation and rollback with FP32 state."""
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg.cache_config, "enable_prefix_caching", True)
+    monkeypatch.setattr(cfg.cache_config, "mamba_ssm_cache_dtype", "float16")
+    monkeypatch.setattr(cfg.mamba_config, "enable_stochastic_rounding", True)
+    monkeypatch.setattr(cfg.mamba_config, "stochastic_rounding_philox_rounds", 5)
+    mixer = _mixer(10, num_householder=3).to(torch.bfloat16)
+    assert mixer.get_cache_checkpoint_alignment() == 1
+    device = mixer.A_log.device
+    conv_dtype, state_dtype = gdp_state_dtype(torch.bfloat16, "bfloat16", "float16")
+    assert (conv_dtype, state_dtype) == (torch.bfloat16, torch.float16)
+
+    torch.manual_seed(1234)
+    slots = torch.arange(1, 9, device=device, dtype=torch.int32).view(2, 4)
+    # Dirty slots make it observable if a fresh row reads old cache data.
+    initial = torch.randn(9, 10, VALUE, KEY, device=device).mul_(0.1)
+    state16 = initial.to(state_dtype)
+    state32 = state16.float()
+    conv16 = torch.randn(9, 6, mixer.conv_dim, device=device, dtype=conv_dtype)
+    conv32 = conv16.clone()
+    weights = mixer.conv1d.weight.view(mixer.conv_dim, -1)
+
+    def inputs(tokens):
+        return tuple(
+            torch.randn(tokens, width, device=device, dtype=torch.bfloat16)
+            for width in (mixer.conv_dim, 30, 10)
+        )
+
+    def compare(label, meta, data, spec=False):
+        branch = mixer._spec_branch if spec else mixer._non_spec_branch
+        ref = branch(
+            meta, *(x.clone() for x in data), weights, conv32.transpose(1, 2), state32
+        )
+        with profile(activities=[ProfilerActivity.CUDA]) as trace:
+            actual = branch(
+                meta,
+                *(x.clone() for x in data),
+                weights,
+                conv16.transpose(1, 2),
+                state16,
+            )
+        kernels = sorted(
+            {event.name for event in trace.events() if "cake" in event.name}
+        )
+        max_out = (actual.float() - ref.float()).abs().max().item()
+        max_state = (state16.float() - state32).abs().max().item()
+        print(
+            f"{label}: dtype={state16.dtype}, conv={conv16.dtype}, "
+            f"output_max_abs={max_out:.8g}, state_max_abs={max_state:.8g}, "
+            f"Philox rounds={mixer.philox_rounds}, kernels={kernels}"
+        )
+        torch.testing.assert_close(actual.float(), ref.float(), atol=2e-3, rtol=2e-2)
+        torch.testing.assert_close(state16.float(), state32, atol=2e-3, rtol=2e-2)
+        torch.testing.assert_close(conv16, conv32, atol=0, rtol=0)
+        torch.testing.assert_close(state16[0], initial[0].half(), atol=0, rtol=0)
+
+    starts_cpu = torch.tensor([0, 1, 18], dtype=torch.int32)
+    nums, batch_ptr, offsets = compute_causal_conv1d_metadata(starts_cpu, device=device)
+    prefill = GDNAttentionMetadata(
+        1,
+        17,
+        1,
+        1,
+        0,
+        0,
+        18,
+        non_spec_query_start_loc=starts_cpu.to(device),
+        non_spec_query_start_loc_cpu=starts_cpu,
+        non_spec_state_indices_tensor=slots[:, 0],
+        has_initial_state=torch.tensor([True, False], device=device),
+        nums_dict=nums,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=offsets,
+    )
+    compare("cold and cached prefill", prefill, inputs(18))
+
+    decode = GDNAttentionMetadata(
+        0,
+        0,
+        2,
+        2,
+        0,
+        0,
+        2,
+        non_spec_query_start_loc=torch.arange(3, device=device, dtype=torch.int32),
+        non_spec_state_indices_tensor=slots[:, 0],
+    )
+    compare("cached decode", decode, inputs(2))
+
+    spec = GDNAttentionMetadata(
+        0,
+        0,
+        0,
+        0,
+        2,
+        8,
+        8,
+        spec_query_start_loc=torch.tensor([0, 4, 8], device=device, dtype=torch.int32),
+        spec_state_indices_tensor=slots,
+        num_accepted_tokens=torch.ones(2, device=device, dtype=torch.int32),
+    )
+    compare("verify and snapshot", spec, inputs(8), spec=True)
+    unallocated = state16[7:].clone()
+    spec.num_spec_decode_tokens = spec.num_actual_tokens = 6
+    spec.spec_query_start_loc = torch.tensor(
+        [0, 4, 6], device=device, dtype=torch.int32
+    )
+    spec.num_accepted_tokens = torch.tensor([4, 1], device=device, dtype=torch.int32)
+    compare("verify after full acceptance and rejection", spec, inputs(6), spec=True)
+    torch.testing.assert_close(state16[7:], unallocated, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="requires Hopper CAKE"
+)
+@pytest.mark.parametrize("offsets", [(64, 0, 80), (0, 0, 80)])
+@pytest.mark.parametrize("stochastic_rounding", [False, True])
+def test_hopper_pooled_checkpoints_match_two_steps(
+    offsets, stochastic_rounding, monkeypatch
+):
+    """Match scheduler-split prefill outputs, conv windows and FP16 states."""
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg.cache_config, "enable_prefix_caching", True)
+    monkeypatch.setattr(cfg.cache_config, "mamba_ssm_cache_dtype", "float16")
+    monkeypatch.setattr(
+        cfg.mamba_config, "enable_stochastic_rounding", stochastic_rounding
+    )
+    monkeypatch.setattr(cfg.mamba_config, "stochastic_rounding_philox_rounds", 5)
+    mixer = _mixer(10, num_householder=3).to(torch.bfloat16)
+    device = mixer.A_log.device
+    lengths = [96, 33, 112]
+    slots = torch.tensor([1, 2, 3], dtype=torch.int32, device=device)
+    checkpoints = torch.tensor(
+        [i + 4 if offset else 0 for i, offset in enumerate(offsets)],
+        dtype=torch.int32,
+        device=device,
+    )
+    # A cold head keys stochastic rounding by its checkpoint write slot.
+    warm = torch.tensor([False, True, False], device=device)
+    pool = torch.randn(8, 10, VALUE, KEY, device=device).mul_(0.1).half()
+    conv = torch.randn(
+        8, 3, mixer.conv_dim, dtype=torch.bfloat16, device=device
+    ).transpose(1, 2)
+    weights = mixer.conv1d.weight.view(mixer.conv_dim, -1)
+    x = [
+        torch.randn(sum(lengths), width, dtype=torch.bfloat16, device=device)
+        for width in (mixer.conv_dim, 30, 10)
+    ]
+
+    def run(parts, lens, state_slots, initialized, conv_state, ssm_state, ckpt=None):
+        starts = torch.tensor([0, *lens], dtype=torch.int32).cumsum(0).int()
+        nums, batch_ptr, offsets_ptr = compute_causal_conv1d_metadata(
+            starts, device=device
+        )
+        meta = GDNAttentionMetadata(
+            len(lens),
+            sum(lens),
+            0,
+            0,
+            0,
+            0,
+            sum(lens),
+            checkpoint=ckpt,
+            non_spec_query_start_loc=starts.to(device),
+            non_spec_query_start_loc_cpu=starts,
+            non_spec_state_indices_tensor=state_slots,
+            has_initial_state=initialized,
+            nums_dict=nums,
+            batch_ptr=batch_ptr,
+            token_chunk_offset_ptr=offsets_ptr,
+        )
+        return mixer._non_spec_branch(meta, *parts, weights, conv_state, ssm_state)
+
+    # Reference: stop the first step at each checkpoint and resume in the next.
+    heads, tails = [], []
+    head_lens, tail_lens, tail_rows = [], [], []
+    start = 0
+    for row, (length, offset) in enumerate(zip(lengths, offsets)):
+        head = offset or length
+        head_lens.append(head)
+        heads.extend(range(start, start + head))
+        if offset:
+            tail_rows.append(row)
+            tail_lens.append(length - head)
+            tails.extend(range(start + head, start + length))
+        start += length
+    ref_pool, ref_conv = pool.clone(), conv.clone()
+    first_slots = torch.where(checkpoints != 0, checkpoints, slots)
+    ref_pool[first_slots.long()] = pool[slots.long()]
+    ref_conv[first_slots.long()] = conv[slots.long()]
+    ref_out = torch.empty(sum(lengths), 10, VALUE, dtype=torch.bfloat16, device=device)
+    torch.manual_seed(1234)
+    ref_out[heads] = run(
+        [t[heads] for t in x], head_lens, first_slots, warm, ref_conv, ref_pool
+    )
+    # Resume from the same read slots so the Philox counters match the split.
+    resume_slots = checkpoints[tail_rows]
+    saved_pool, saved_conv = ref_pool[resume_slots], ref_conv[resume_slots]
+    ref_out[tails] = run(
+        [t[tails] for t in x],
+        tail_lens,
+        resume_slots,
+        torch.ones(len(tail_rows), dtype=torch.bool, device=device),
+        ref_conv,
+        ref_pool,
+    )
+    ref_pool[slots[tail_rows]] = ref_pool[resume_slots]
+    ref_conv[slots[tail_rows]] = ref_conv[resume_slots]
+    ref_pool[resume_slots] = saved_pool
+    ref_conv[resume_slots] = saved_conv
+
+    ckpt = MambaPrefillCheckpointMetadata(
+        torch.tensor(offsets, dtype=torch.int32, device=device),
+        checkpoints,
+        offsets=list(offsets),
+        query_lens=lengths,
+    )
+    torch.manual_seed(1234)
+    actual = run(x, lengths, slots, warm, conv, pool, ckpt)
+    assert torch.equal(actual, ref_out)
+    assert torch.equal(pool, ref_pool)
+    assert torch.equal(conv, ref_conv)

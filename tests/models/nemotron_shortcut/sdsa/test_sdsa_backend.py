@@ -23,6 +23,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.distributed import parallel_state
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.models.nemotron_shortcut.nvidia import sdsa
 from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
@@ -36,10 +37,12 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
 
+SM90 = current_platform.is_device_capability(90)
+requires_fa4 = pytest.mark.skipif(SM90, reason="requires the FA4 or union core")
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100)
+    not (SM90 or current_platform.is_device_capability_family(100))
     or bool(sdsa.flashinfer_ops.missing_requirements()),
-    reason="SDSA needs SM10x and its FlashInfer and FlashAttention 4 kernels",
+    reason="SDSA needs its FlashInfer kernels on SM90 or SM10x",
 )
 HEAD = backend.SDSA_CORE_HEAD_SIZE  # the core's head size, 256
 E4M3 = torch.float8_e4m3fn
@@ -150,13 +153,23 @@ class SdsaFixture:
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
     def __init__(
-        self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True, prefix="test.sdsa"
+        self,
+        config,
+        sdsa_config=NVFP4_KEYS,
+        slack=0,
+        lock=True,
+        prefix="test.sdsa",
+        packed_core=False,
     ) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
         self.length = length = config.model_config.max_model_len
         pages = 3 * (length // PAGE + 8)
+        kv_cache_dtype = config.cache_config.cache_dtype
+        if SM90 and (heads > 32 or not prefill.reads_positions(kv_cache_dtype)):
+            pytest.skip("SM90 SDSA needs FP8 or NVFP4 K/V and at most 32 query heads")
+        self.nvfp4_kv = kv_cache_dtype == "nvfp4"
         torch.manual_seed(0)
         with torch.device("cuda"), set_current_vllm_config(config):
             self.layer = sdsa.SdsaAttention(
@@ -175,12 +188,9 @@ class SdsaFixture:
             # core that reads the indexer's table attends to other positions'
             # K/V.
             self.core_table = (self.table + pages // 2) % pages
-            self.core_slot = (
-                self.core_table[:, position // PAGE].long() * PAGE + position % PAGE
-            )
-            self.core_position_of_slot = torch.zeros(pages * PAGE, dtype=torch.long)
-            self.core_position_of_slot[self.core_slot] = position
             values = torch.randn(3, length, 2 * HEAD)  # the core's keys and values
+            if SM90 and self.nvfp4_kv:
+                values = grid_keys(3, length, 2 * HEAD) * 0.25
             self.history = torch.cat((grid_keys(3, length, 128), values), -1).bfloat16()
             # Buffers that a CUDA graph reads: they keep their addresses.
             self.inputs = torch.zeros(tokens, heads + 3, HEAD, dtype=torch.bfloat16)
@@ -188,26 +198,54 @@ class SdsaFixture:
             self.core_slots = torch.zeros(tokens, dtype=torch.long)
             self.lengths = torch.zeros(2, 4, dtype=torch.int32)  # query starts, lengths
             key_bytes = sum(sdsa.INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
-            k_cache = torch.zeros(pages, PAGE, key_bytes, dtype=torch.uint8)
-            self.layer.indexer_cache.kv_cache = k_cache
             core = self.layer.core
             if core.impl.fp8_kv:  # type: ignore[attr-defined]
-                for name, scale in (("_q", Q_SCALE), ("_k", K_SCALE), ("_v", V_SCALE)):
+                k_scale, v_scale = (
+                    (0.5, 0.25) if SM90 and self.nvfp4_kv else (K_SCALE, V_SCALE)
+                )
+                for name, scale in (("_q", Q_SCALE), ("_k", k_scale), ("_v", v_scale)):
                     getattr(core, f"{name}_scale").fill_(scale)
                     setattr(core, f"{name}_scale_float", scale)
-            if core.impl.nvfp4_kv:  # type: ignore[attr-defined]
-                # K and V head slots: packed values, then block scales.
-                slot_bytes = nvfp4_kv_cache_full_dim(HEAD)
-                self.kv_cache = torch.zeros(
-                    pages, 2, PAGE, slot_bytes, dtype=torch.uint8
+            kv_dtype = core.kv_cache_torch_dtype
+            width = 2 * (nvfp4_kv_cache_full_dim(HEAD) if self.nvfp4_kv else HEAD)
+            if packed_core:
+                cache_config = core.get_kv_cache_config(config)
+                assert cache_config is not None
+                spec = backend.SdsaAttentionBackend.customize_spec(cache_config.spec)
+                group = AttentionGroup(
+                    core.get_attn_backend(),
+                    [core.layer_name],
+                    spec,
+                    0,
+                    kernel_block_size=PAGE,
                 )
-                # What the cache holds for `history`'s K/V, written by the layer.
-                kv_values = nvfp4_kv_values(self.history[..., 128:], (K_SCALE, V_SCALE))
+                page_bytes = PAGE * width
+                storage = torch.zeros(pages, 3 * page_bytes, dtype=torch.uint8)
+                core_page = storage[:, page_bytes : 2 * page_bytes]
+                core_cache = core_page.view(kv_dtype).view(pages, 1, PAGE, width)
+                self.kv_cache = group.map_kv_cache_to_kernel_blocks(core_cache)
+                assert self.kv_cache.is_contiguous() and group.kernel_block_stride == 3
+                self.core_table = self.core_table * group.kernel_block_stride
+                indexer_page = storage[
+                    :, 2 * page_bytes : 2 * page_bytes + PAGE * key_bytes
+                ]
+                k_cache = indexer_page.view(pages, PAGE, key_bytes)
             else:
-                kv_dtype = core.kv_cache_torch_dtype
-                self.kv_cache = torch.zeros(pages, 1, PAGE, 2 * HEAD, dtype=kv_dtype)
-                kv_values = None
-            self.kv_values = kv_values
+                self.kv_cache = torch.zeros(pages, 1, PAGE, width, dtype=kv_dtype)
+                k_cache = torch.zeros(pages, PAGE, key_bytes, dtype=torch.uint8)
+            self.layer.indexer_cache.kv_cache = k_cache
+            self.core_slot = (
+                self.core_table[:, position // PAGE].long() * PAGE + position % PAGE
+            )
+            self.core_position_of_slot = torch.zeros(
+                len(self.kv_cache) * PAGE, dtype=torch.long
+            )
+            self.core_position_of_slot[self.core_slot] = position
+            self.kv_values = (
+                nvfp4_kv_values(self.history[..., 128:], (K_SCALE, V_SCALE))
+                if self.nvfp4_kv and not SM90
+                else None
+            )
             core.bind_kv_cache(self.kv_cache)
         self.names = (self.layer.indexer_cache.prefix, core.layer_name)
         self.builders = []
@@ -239,8 +277,9 @@ class SdsaFixture:
         index_key, kv = self.history[: len(cached)][cached].split((128, 2 * HEAD), -1)
         core, k_cache = self.layer.core, self.layer.indexer_cache.kv_cache
         writer_args = (core.kv_cache_dtype, core._k_scale, core._v_scale)
-        if self.kv_values is not None:  # NVFP4: the K and V head slots
-            cache_k, cache_v = self.kv_cache.transpose(1, 2).chunk(2, dim=-2)
+        if self.nvfp4_kv:
+            packed = self.kv_cache.view(len(self.kv_cache), 2, PAGE, -1)
+            cache_k, cache_v = packed.transpose(1, 2).chunk(2, dim=2)
         else:
             cache_k, cache_v = self.kv_cache.transpose(1, 2).split(HEAD, -1)
         key, value = kv[:, None].split(HEAD, -1)
@@ -253,12 +292,20 @@ class SdsaFixture:
             key_bytes = index_key.to(keys.dtype).view(torch.uint8)
             keys.view(torch.uint8)[page, offset] = key_bytes
             return
-        one = torch.ones(1, device="cuda")  # NVFP4 keys, through vLLM's quantizer
-        values, block_scales = ops.scaled_fp4_quant(
-            index_key.contiguous(), one, is_sf_swizzled_layout=False
-        )
-        keys[page, offset] = values
-        scales[page, offset] = block_scales.view(E4M3)
+        if not SM90:
+            one = torch.ones(1, device="cuda")
+            values, block_scales = ops.scaled_fp4_quant(
+                index_key.contiguous(), one, is_sf_swizzled_layout=False
+            )
+            keys[page, offset] = values
+            scales[page, offset] = block_scales.view(E4M3)
+            return
+        # The fixture's E2M1 grid keys have block scale 1 exactly.
+        grid = torch.tensor(E2M1[:8], device="cuda")
+        codes = (index_key.abs()[..., None] == grid).int().argmax(-1)
+        codes = (codes | (index_key < 0).int() << 3).to(torch.uint8)
+        keys[page, offset] = codes[:, ::2] | codes[:, 1::2] << 4
+        scales.view(torch.uint8)[page, offset] = 0x38  # E4M3 1.0
 
     def step(self, spec: BatchSpec) -> list[torch.Tensor]:
         """Write the keys cached before the step, build the step's metadata, and
@@ -354,7 +401,7 @@ class SdsaFixture:
         # holds, decoded to E4M3).
         if self.kv_values is not None:
             keys_values = self.kv_values.flatten(0, 1)
-        elif core.impl.fp8_kv:  # type: ignore[attr-defined]
+        elif core.impl.fp8_kv and not self.nvfp4_kv:  # type: ignore[attr-defined]
             kv_scale = torch.tensor([K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda")
             keys_values = (keys_values / kv_scale).to(E4M3).float() * kv_scale
         if core.impl.fp8_kv:  # type: ignore[attr-defined]
@@ -399,15 +446,61 @@ class SdsaFixture:
             if plan.core == "union":
                 bits = plan.mask[query][:, columns // 32] >> columns % 32
                 chosen &= (bits & 1) > 0
-            positions = plan.unions[batch].long().clamp(min=0)
-            if layer.core.kv_cache_dtype != "nvfp4":  # core cache slots
-                positions = self.core_position_of_slot[positions]
+            positions = plan.unions[batch].long()
+            if not prefill.reads_positions(layer.core.kv_cache_dtype):
+                positions = self.core_position_of_slot[positions.clamp(min=0)]
             positions = positions.masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
         for buffer in (layer.topk_indices, layer.valid_counts, self.builders[0].mask):
             buffer.fill_(-0x5A5A5A5B)
         return selected
+
+
+@pytest.mark.skipif(not SM90, reason="Hopper SDSA with a block-outer cache")
+@pytest.mark.parametrize("indexer_dtype", ["nvfp4", "bf16"])
+@pytest.mark.parametrize("kv_dtype", ["nvfp4", "fp8"])
+@pytest.mark.parametrize("drafts", [0, 3])
+@torch.inference_mode()
+def test_sm90_quantized_kv_matches_reference(
+    indexer_dtype, kv_dtype, drafts, workspace_init
+) -> None:
+    spec = BatchSpec([2048, 2049, 2179], [1 + drafts, 1 + drafts, 129])
+    config = SdsaConfig(indexer_dtype=indexer_dtype, decode_fused=True)
+    worker = worker_config(16, 4096, spec.compute_num_tokens(), kv_dtype, drafts)
+    SdsaFixture(worker, config, slack=drafts, packed_core=True).run([spec])
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "nvfp4"])
+def test_sm90_rejects_dcp(kv_cache_dtype, monkeypatch) -> None:
+    config = worker_config(16, 4096, 1, kv_cache_dtype)
+    config.parallel_config.decode_context_parallel_size = 2
+    # The constructor must reject the configuration before it needs an SM90 kernel.
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda capability: capability == 90
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_dcp_world_size_and_rank",
+        lambda enabled=True: (2, 0) if enabled else (1, 0),
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(NotImplementedError, match="SM90.*decode context parallelism"),
+    ):
+        backend.SdsaAttentionImpl(
+            num_heads=16,
+            head_size=HEAD,
+            scale=HEAD**-0.5,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=kv_cache_dtype,
+            topk_indices_buffer=torch.empty(1, 2048, dtype=torch.int32),
+            valid_counts_buffer=torch.empty(1, dtype=torch.int32),
+            indexer_name="test.sdsa.indexer",
+            sdsa_config=NVFP4_KEYS,
+        )
 
 
 @pytest.mark.parametrize(
@@ -450,6 +543,7 @@ def test_sdsa_matches_reference(
     fixture.run([spec])
 
 
+@requires_fa4
 @torch.inference_mode()
 def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
     """An MTP head takes the main model's prefill plan. With the union core,
@@ -477,7 +571,17 @@ def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
 @pytest.mark.parametrize("route", ["dense", "fused", "split"])
 @pytest.mark.parametrize(
     ("drafts", "decode_core", "prefill_core"),
-    [(0, "token", "union"), (1, "fa4", "token"), (7, "token", "fa4")],
+    [
+        pytest.param(0, "token", "union", marks=requires_fa4),
+        pytest.param(1, "fa4", "token", marks=requires_fa4),
+        pytest.param(7, "token", "fa4", marks=requires_fa4),
+        pytest.param(
+            3,
+            "token",
+            "token",
+            marks=pytest.mark.skipif(not SM90, reason="exercises Hopper token cores"),
+        ),
+    ],
 )
 @torch.inference_mode()
 def test_each_selector_and_core(
@@ -507,6 +611,7 @@ def test_each_selector_and_core(
     SdsaFixture(worker, config, slack=drafts).run(steps)
 
 
+@pytest.mark.skipif(SM90, reason="tests both Blackwell NVFP4 decode paths")
 @pytest.mark.parametrize("native", [True, False], ids=["from_cache", "converted"])
 @pytest.mark.parametrize("drafts", [0, 3])
 @torch.inference_mode()
@@ -529,6 +634,7 @@ def test_nvfp4_kv_matches_reference(drafts, native, workspace_init) -> None:
     fixture.run(steps)
 
 
+@pytest.mark.skipif(SM90, reason="tests the Blackwell native decode path")
 def test_nvfp4_native_refuses_a_top_k_it_cannot_cover() -> None:
     """Decode from the NVFP4 cache covers a row's Top-K in power-of-two chunks,
     so a Top-K of 1000 must fail when the layer is built, not leave slots
@@ -687,6 +793,21 @@ def test_dense_decode_chunks_of_at_most_chunk_requests(
         (512, 112, 3, "split", "bf16", "auto"),
         (2048, 112, 3, "split", "fp8", "fp8"),
         (512, 20, 0, "dense", "fp8", "fp8"),
+        *[
+            pytest.param(
+                top_k,
+                20,
+                3,
+                "split",
+                "nvfp4",
+                kv_dtype,
+                marks=pytest.mark.skipif(
+                    not SM90, reason="exercises Hopper MTP replay"
+                ),
+            )
+            for top_k in (2048, 512)
+            for kv_dtype in ("fp8", "nvfp4")
+        ],
     ],
 )
 @torch.inference_mode()
@@ -730,6 +851,7 @@ def test_decode_cudagraph_replays_changed_metadata(
     graph.clear_graphs()
 
 
+@requires_fa4
 @torch.inference_mode()
 def test_union_warm_up(monkeypatch, workspace_init) -> None:
     """The warm-up builds a union kernel per FlashInfer key bitmap size: powers
@@ -812,18 +934,26 @@ def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor
     return pages, table.flatten()[:num_pages].int()
 
 
-@pytest.mark.skipif(
-    not sdsa.flashinfer_ops.has_nvfp4_kv_conversion(),
-    reason="needs FlashInfer's NVFP4 K/V conversion by key position (#9527)",
+@pytest.mark.parametrize(
+    "verify_conversion",
+    [
+        pytest.param(False, id="writer"),
+        pytest.param(
+            True,
+            id="conversion",
+            marks=pytest.mark.skipif(
+                SM90 or not sdsa.flashinfer_ops.has_nvfp4_kv_conversion(),
+                reason="FlashInfer NVFP4-to-FP8 conversion requires Blackwell",
+            ),
+        ),
+    ],
 )
 @torch.inference_mode()
-def test_nvfp4_writer_and_conversion_roundtrip() -> None:
+def test_nvfp4_writer_and_conversion_roundtrip(verify_conversion: bool) -> None:
     """VLLM's NVFP4 cache writer and FlashInfer's conversion by key position
     give back the BF16 inputs: a K/V scale layout both get wrong fails. The
     kernel pages of packed block rows (4 per block, other layers' pages between
     blocks) hold the same bytes as a cache allocated in kernel pages."""
-    from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
-
     torch.manual_seed(123)
     tokens = 448
     x = torch.randn(tokens, 1, HEAD, device="cuda")
@@ -849,6 +979,11 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
     slots = block_table.long().repeat_interleave(PAGE) * PAGE + slots % PAGE
     write(cache, slots)
     assert torch.equal(cache[block_table], compact)
+    if not verify_conversion:
+        return
+
+    from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
+
     k, v = cache.chunk(2, dim=1)
     kd, ks = nvfp4_split_data_scale(k)
     vd, vs = nvfp4_split_data_scale(v)
@@ -980,7 +1115,9 @@ def test_sdsa_retains_logical_selections_before_prefill_union(top_k):
 
 
 @pytest.mark.parametrize("prefill_fused", [False, True])
-@pytest.mark.parametrize("prefill_core", ["union", "token"])
+@pytest.mark.parametrize(
+    "prefill_core", [pytest.param("union", marks=requires_fa4), "token"]
+)
 @pytest.mark.parametrize("query_lens", [(3, 3), (1, 5), (129, 5)])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @torch.inference_mode()
@@ -1159,6 +1296,7 @@ def test_sdsa_shared_mtp_keeps_new_keys(route, rows_per_request, top_k) -> None:
 @pytest.mark.parametrize("rows", [3, 300], ids=["split_rows", "whole_rows"])
 @pytest.mark.parametrize("with_lengths", [False, True], ids=["minus_one", "lengths"])
 @torch.inference_mode()
+@pytest.mark.skipif(SM90, reason="tests the Blackwell native decode path")
 def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
     """Decode straight from the NVFP4 cache (nvfp4_native.decode) reads each
     selected key as FlashInfer's conversion writes it. Its outputs are about as

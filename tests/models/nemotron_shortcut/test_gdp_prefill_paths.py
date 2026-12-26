@@ -16,7 +16,10 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_splitgather,
     mixfork,
 )
-from vllm.models.nemotron_shortcut.nvidia.gdp import plan_gdp_checkpoint_split
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    GdpCheckpointSplit,
+    plan_gdp_checkpoint_split,
+)
 from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import gdp_gates
 from vllm.platforms import current_platform
@@ -106,7 +109,7 @@ def test_front_matches_the_three_kernels(
     valid_rows = [slice(None)]
     if offsets is not None:
         split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
-        assert split is not None and split.tokens is not None
+        assert isinstance(split, GdpCheckpointSplit) and split.tokens is not None
         phase_rows = split.phase_rows
         num_phase_rows = split.num_phase_rows
         n1 = split.num_tokens_1
@@ -305,6 +308,10 @@ def test_checkpoint_split_shared_by_interleaved_groups():
     assert gdp._gdp_checkpoint_split(checkpoint(64), device) is first
     other = gdp._gdp_checkpoint_split(checkpoint(128), device)
     assert other is not None and other is not first
+    pooled = gdp._gdp_checkpoint_split(group, device, pooled=True)
+    assert isinstance(pooled, gdp.GdpPooledCheckpointSplit)
+    assert pooled.cu_seqlens_1_cpu.tolist() == [0, 100, 164, 300, 330]
+    assert gdp._gdp_checkpoint_split(checkpoint(64), device, pooled=True) is pooled
     assert gdp._gdp_checkpoint_split(group, device) is first
     assert other.cu_seqlens_1.tolist() == [0, 100, 228, 258]
     assert first.cu_seqlens_1.tolist() == [0, 100, 164, 194]
