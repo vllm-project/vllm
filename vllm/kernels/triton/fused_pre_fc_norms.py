@@ -56,6 +56,10 @@ def fused_pre_fc_norms(
     Both norms are Gemma-style RMSNorm (scale by `1 + weight`, fp32
     accumulation, multiply in fp32 before the cast back to the input dtype).
     """
+    inputs_embeds = inputs_embeds.contiguous()
+    hidden_states = hidden_states.contiguous()
+    emb_weight = emb_weight.contiguous()
+    hid_weight = hid_weight.contiguous()
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
     _fused_pre_fc_norms_kernel[(n,)](
