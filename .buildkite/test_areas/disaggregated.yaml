@@ -222,11 +222,11 @@ steps:
         - HYBRID_SSM=1 ATTENTION_BACKEND=TRITON_ATTN pytest -v -s tests/v1/kv_connector/nixl_integration/test_accuracy_sweep.py
 
 # Per-PR core of the nightly-only 4-GPU sweeps above: hetero-TP (both
-# directions), MoE DP-EP decode, push-mode PP prefill, sleep/wake, MLA,
-# hybrid SSM (Mamba2, GDN), and sliding-window attention with cross-layer
-# KV sharing on a 2-GPU pod. TP>1 configs share GPUs between prefill and
-# decode (gpu-memory-utilization 0.35 per engine); TP1/TP1 architecture
-# configs keep one dedicated GPU per side.
+# directions), MoE DP-EP decode, push-mode PP prefill, pull-mode PP decode,
+# sleep/wake, MLA, hybrid SSM (Mamba2, GDN), and sliding-window attention with
+# cross-layer KV sharing on a 2-GPU pod. TP>1 and PP decode configs share GPUs
+# between prefill and decode (gpu-memory-utilization 0.35 per engine); TP1/TP1
+# architecture configs keep one dedicated GPU per side.
 - label: ":nvidia: (L4) NixlConnector PD accuracy core"
   key: nixlconnector-pd-accuracy-core-2-gpus
   automatic_shard: true
