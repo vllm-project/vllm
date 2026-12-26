@@ -729,7 +729,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     retry = make_request("retry", tokens, HISPARSE_BLOCK_SIZE, sha256)
     connector.on_new_request(retry)
     if available_tokens:
-        assert store.lookup(keys[0], ReqContext(retry.request_id)) is LookupResult.HIT
+        assert (
+            store.lookup([keys[0]], ReqContext(retry.request_id))[0] is LookupResult.HIT
+        )
     _, local, _, _ = Scheduler._get_local_prefix_cache_hit(scheduler, retry)
     assert local == 0
     assert connector.get_num_new_matched_tokens(retry, local) == (0, False)
@@ -2469,7 +2471,10 @@ def make_kv_cache_config_three_types(
 
 
 @pytest.mark.parametrize("draft_sharded", [True, False])
-def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
+@pytest.mark.parametrize(
+    "evicted_group", [None, 1, 2], ids=["intact", "draft", "mamba"]
+)
+def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded, evicted_group):
     """Prefix lookup must use each group's DCP size, not the process-wide one.
 
     Target MLA is sharded; draft MLA can opt out and Mamba stays replicated.
@@ -2551,6 +2556,21 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
     ]
 
     manager.free(req0)
+    if evicted_group is not None:
+        manager.block_pool.evict_blocks(
+            {computed_blocks.blocks[evicted_group][-1].block_id}
+        )
+    connector_blocks, local_hit, _, hit_diverged = (
+        manager.get_computed_blocks_for_connector(req1)
+    )
+    if evicted_group == 1:
+        # Draft KV cannot be restored by the Mamba-only transfer fast path.
+        assert local_hit == manager.get_computed_blocks(req1)[1] == 0
+        assert not hit_diverged
+    else:
+        assert local_hit == len(common_token_ids)
+        assert hit_diverged == (evicted_group == 2)
+    manager.truncate_computed_blocks(connector_blocks, local_hit)
     manager.free(req1)
 
 
@@ -8199,9 +8219,36 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() < initial_free
 
     fa_bid = manager.get_block_ids(req.request_id)[0][0]
+    expected_fa_hash = make_block_hash_with_group_id(req.block_hashes[1], 0)
     assert manager.has_cached_block(req.block_hashes[1], 0) is True
     assert manager.has_cached_block(BlockHash(b"missing"), 0) is False
+    assert manager.get_cached_block_id(req.block_hashes[1], 0) == fa_bid
+    assert manager.get_cached_block_id(BlockHash(b"missing"), 0) is None
+    assert manager.is_block_unmaterialized(fa_bid) is True
+    assert manager.is_block_unmaterialized(0) is False
+    manager.new_step_starts()
+    assert manager.is_block_unmaterialized(fa_bid) is False
     assert manager.get_num_cached_tokens_per_group(req) == (32, 32)
+
+    # Hash metadata inspection (primary, partial secondary alias, and null block).
+    fa_info = manager.get_block_hash_info(fa_bid)
+    assert fa_info.block_id == fa_bid
+    assert fa_info.block_hash == expected_fa_hash
+    assert fa_info.secondary_hashes == ()
+    assert fa_info.num_tokens == 32
+
+    partial_alias = make_block_hash_with_group_id(req.block_hashes[0], 0)
+    manager.block_pool._insert_block_hash(
+        partial_alias, manager.block_pool.blocks[fa_bid], num_tokens=None
+    )
+    fa_info_with_alias = manager.get_block_hash_info(fa_bid)
+    assert fa_info_with_alias.secondary_hashes == (partial_alias,)
+
+    null_info = manager.get_block_hash_info(0)
+    assert null_info.block_id == 0
+    assert null_info.block_hash is None
+    assert null_info.secondary_hashes == ()
+    assert null_info.num_tokens is None
 
     # Deferred block return round-trip.
     popped = manager.pop_blocks_for_free(req)
@@ -8209,8 +8256,42 @@ def test_kv_cache_manager_encapsulation_helpers():
     manager.free_blocks(popped)
     assert manager.get_num_free_blocks() == initial_free
 
-    # Block-ID refcount pinning round-trip.
-    manager.touch_block_ids([fa_bid])
-    assert manager.get_num_free_blocks() == initial_free - 1
+    # Bounded eviction-order scan of free blocks.
+    assert list(manager.iter_free_block_hashes(0)) == []
+    assert list(manager.iter_free_block_hashes(-1)) == []
+    first_three = list(manager.iter_free_block_hashes(3))
+    assert len(first_three) == 3
+    all_free = list(manager.iter_free_block_hashes(initial_free + 5))
+    assert len(all_free) == initial_free
+    assert [info.block_id for info in all_free[:3]] == [
+        info.block_id for info in first_three
+    ]
+    assert all_free[0].block_hash is None
+    fa_scan_entry = next(info for info in all_free if info.block_id == fa_bid)
+    assert fa_scan_entry == fa_info_with_alias
+
+    # Block-ID refcount pinning and deprioritization round-trip.
+    mamba_bid = next(
+        info.block_id
+        for info in all_free
+        if info.block_hash is not None and info.block_id != fa_bid
+    )
+    uncached_bid = all_free[0].block_id
+    manager.touch_block_ids([fa_bid, mamba_bid])
+    assert manager.get_num_free_blocks() == initial_free - 2
     manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free - 1
+    # Deprioritizing skips still-referenced and uncached blocks, moving only
+    # free cached blocks ahead of normal LRU entries.
+    manager.deprioritize_block_ids([fa_bid, uncached_bid, mamba_bid, 0])
+    free_after_deprio = [
+        info.block_id for info in manager.iter_free_block_hashes(initial_free)
+    ]
+    assert free_after_deprio[0] == uncached_bid
+    assert mamba_bid not in free_after_deprio
+    manager.free_block_ids([mamba_bid])
+    free_final = [
+        info.block_id for info in manager.iter_free_block_hashes(initial_free)
+    ]
+    assert free_final.index(fa_bid) < free_final.index(mamba_bid)
     assert manager.get_num_free_blocks() == initial_free
