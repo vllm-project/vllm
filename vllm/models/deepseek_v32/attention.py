@@ -45,6 +45,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.indexer import dsa_indexer_uses_int8
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
@@ -265,6 +266,13 @@ class DeepseekV32Attention(MLAAttention):
         )
 
         self._index_rope_interleave = getattr(config, "indexer_rope_interleave", False)
+        # indexer_kv_dtype="int8": int8 index queries and K cache (fused writes).
+        self._indexer_int8 = dsa_indexer_uses_int8(vllm_config)
+        if self._indexer_int8 and self.use_pcp:
+            raise ValueError(
+                "indexer_kv_dtype='int8' does not support prefill context "
+                "parallelism yet (its unfused K-cache insert is fp8-only)."
+            )
 
         # Remaining MLA projections (registered on this module).
         self.fused_qkv_a_proj = DeepSeekV2FusedQkvAProjLinear(
@@ -483,6 +491,7 @@ class DeepseekV32Attention(MLAAttention):
             kv_c_out=kv_c_out,
             k_pe_out=k_pe_out,
             index_k_out=index_k_out,
+            indexer_int8=self._indexer_int8,
         )
 
         if hisparse_cache is not None and mla_slot is not None:
@@ -535,6 +544,7 @@ class DeepseekV32Attention(MLAAttention):
             has_indexer=has_indexer,
             index_rope_interleave=self._index_rope_interleave,
             quantize_mqa=self._fp8_query and prepare_mqa_query,
+            indexer_int8=self._indexer_int8,
         )
 
         self._sparse_indexer_and_attn(

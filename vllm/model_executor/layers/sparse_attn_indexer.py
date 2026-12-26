@@ -85,7 +85,15 @@ from vllm.v1.attention.backends.mla.indexer import (
     dense_logits_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
-from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.attention.ops.common import (
+    f32_to_e4m3_uint8,
+    pack_seq_triton,
+    unpack_seq_triton,
+)
+from vllm.v1.attention.ops.mqa_logits_triton import (
+    fp8_mqa_logits_triton,
+    fp8_paged_mqa_logits_triton,
+)
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -281,6 +289,7 @@ def _fused_indexer_q_rope_quant_kernel(
     fp8_min: tl.constexpr,
     fp8_max: tl.constexpr,
     is_neox: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -312,28 +321,25 @@ def _fused_indexer_q_rope_quant_kernel(
     # e8m0 format
     q_scale = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
 
-    if is_neox:
-        tl.store(
-            out_base + offs32,
-            tl.clamp(r0 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
-        )
-        tl.store(
-            out_base + 32 + offs32,
-            tl.clamp(r1 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
-        )
+    r0_scaled = tl.clamp(r0 / q_scale, fp8_min, fp8_max)
+    r1_scaled = tl.clamp(r1 / q_scale, fp8_min, fp8_max)
+    q_nope_scaled = tl.clamp(q_nope / q_scale, fp8_min, fp8_max)
+    if EMULATE_FP8:
+        r0_out = f32_to_e4m3_uint8(r0_scaled)
+        r1_out = f32_to_e4m3_uint8(r1_scaled)
+        q_nope_out = f32_to_e4m3_uint8(q_nope_scaled)
     else:
-        tl.store(
-            out_base + offs32 * 2,
-            tl.clamp(r0 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
-        )
-        tl.store(
-            out_base + offs32 * 2 + 1,
-            tl.clamp(r1 / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
-        )
-    tl.store(
-        out_base + 64 + offs64,
-        tl.clamp(q_nope / q_scale, fp8_min, fp8_max).to(q_fp8.dtype.element_ty),
-    )
+        r0_out = r0_scaled.to(q_fp8.dtype.element_ty)
+        r1_out = r1_scaled.to(q_fp8.dtype.element_ty)
+        q_nope_out = q_nope_scaled.to(q_fp8.dtype.element_ty)
+
+    if is_neox:
+        tl.store(out_base + offs32, r0_out)
+        tl.store(out_base + 32 + offs32, r1_out)
+    else:
+        tl.store(out_base + offs32 * 2, r0_out)
+        tl.store(out_base + offs32 * 2 + 1, r1_out)
+    tl.store(out_base + 64 + offs64, q_nope_out)
 
     weight = tl.load(weights + token * weights_s0 + head * weights_s1).to(tl.float32)
     tl.store(
@@ -360,6 +366,10 @@ def fused_indexer_q_rope_quant(
     q_fp8 = torch.empty_like(q, dtype=current_platform.fp8_dtype())
     weights_out = torch.empty_like(weights, dtype=torch.float32)
     fp8_min, fp8_max = get_fp8_min_max()
+    emulate_fp8 = (
+        current_platform.is_cuda() and not current_platform.has_device_capability(89)
+    )
+    q_fp8_arg = q_fp8.view(torch.uint8) if emulate_fp8 else q_fp8
     _fused_indexer_q_rope_quant_kernel[(q.shape[0], q.shape[1])](
         positions,
         q,
@@ -367,9 +377,9 @@ def fused_indexer_q_rope_quant(
         q.stride(1),
         cos_sin_cache,
         cos_sin_cache.stride(0),
-        q_fp8,
-        q_fp8.stride(0),
-        q_fp8.stride(1),
+        q_fp8_arg,
+        q_fp8_arg.stride(0),
+        q_fp8_arg.stride(1),
         weights,
         weights.stride(0),
         weights.stride(1),
@@ -381,6 +391,7 @@ def fused_indexer_q_rope_quant(
         fp8_min=fp8_min,
         fp8_max=fp8_max,
         is_neox=is_neox,
+        EMULATE_FP8=emulate_fp8,
         num_warps=1,
     )
     return q_fp8, weights_out
@@ -598,6 +609,16 @@ def dcp_shardq_context(
     return mla_layer_name, gathered_context
 
 
+def _use_triton_mqa_logits() -> bool:
+    """True where DeepGEMM cannot run the MQA logits: no DeepGEMM arch (e.g.
+    SM80/SM86/SM89) or no `deep_gemm` package. Like main, this ignores
+    `VLLM_USE_DEEP_GEMM` and the nvcc check, so DeepGEMM GPUs keep DeepGEMM.
+    """
+    return current_platform.is_cuda() and not (
+        current_platform.support_deep_gemm() and has_deep_gemm()
+    )
+
+
 def should_skip_indexer_scoring(
     mla_metadata: object, cudagraph_runtime_mode: CUDAGraphMode
 ) -> bool:
@@ -655,6 +676,9 @@ def sparse_attn_indexer(
     fp8_dtype = current_platform.fp8_dtype()
     fp4_dtype = torch.uint8 if current_platform.is_xpu() else torch.int8
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
+    # indexer_kv_dtype="int8": int8 queries select the int8 K cache, which is
+    # scored only by the Triton MQA-logits kernels (no DeepGEMM int8 path).
+    use_int8_cache = q_quant.dtype == torch.int8 and not use_fp4_cache
 
     if candidate_blocks is not None:
         # Candidate blocks are request-local; the DCP-sharded logits layout
@@ -672,7 +696,7 @@ def sparse_attn_indexer(
         and xpu_ops.has_deepklox_sparse_mqa_logits()
     )
 
-    fused_mqa_topk = use_fused_mqa_topk(
+    fused_mqa_topk = not use_int8_cache and use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
         topk=topk_tokens,
         fp4_cache=use_fp4_cache,
@@ -686,7 +710,8 @@ def sparse_attn_indexer(
 
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
-        decode_budget > 0
+        not use_int8_cache
+        and decode_budget > 0
         and current_platform.is_device_capability_family(100)
         and not use_pcp
         and dcp_world_size == 1
@@ -1077,6 +1102,26 @@ def sparse_attn_indexer(
                             )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
+                    elif use_int8_cache or _use_triton_mqa_logits():
+                        if (
+                            use_fp4_cache
+                            or q_scale_slice is not None
+                            or (mqa_logits_use_mx_scales() and not use_int8_cache)
+                        ):
+                            raise RuntimeError(
+                                "Triton fp8_mqa_logits fallback does not support "
+                                "FP4 or MX-scaled indexer caches; DeepGEMM is "
+                                "required."
+                            )
+                        row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        logits = fp8_mqa_logits_triton(
+                            q_slice_cast[rows],
+                            (k_quant_cast, k_scale_cast),
+                            prefill_weights[tokens],
+                            cu_seqlen_ks[rows],
+                            cu_seqlen_ke[rows],
+                            chunk.max_seqlen_k,
+                        )
                     else:
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
                             q_slice_cast[rows],
@@ -1203,6 +1248,19 @@ def sparse_attn_indexer(
                 padded_q_scale = pack_seq_triton(
                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
                 )
+            elif use_int8_cache or (
+                current_platform.is_cuda()
+                and not current_platform.has_device_capability(89)
+            ):
+                # SM < 8.9 cannot compile Triton float8e4nv stores; pack raw
+                # uint8 bytes with 0x00 (+0.0 in E4M3FN, 0 in int8; an int8 Q
+                # has no -inf to pad with).
+                padded_q_quant_decode_tokens = pack_seq_triton(
+                    q_quant[:num_decode_tokens].view(torch.uint8),
+                    decode_lens,
+                    pad_value=0,
+                ).view(q_quant.dtype)
+                padded_q_scale = None
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens
@@ -1334,6 +1392,25 @@ def sparse_attn_indexer(
                     decode_metadata.schedule_metadata,
                     decode_width,
                 )
+        elif use_int8_cache or _use_triton_mqa_logits():
+            if (
+                use_fp4_cache
+                or padded_q_scale is not None
+                or (mqa_logits_use_mx_scales() and not use_int8_cache)
+            ):
+                raise RuntimeError(
+                    "Triton fp8_paged_mqa_logits fallback does not support "
+                    "FP4 or MX-scaled indexer caches; DeepGEMM is required."
+                )
+            logits = fp8_paged_mqa_logits_triton(
+                padded_q_quant_cast,
+                kv_cache,
+                weights[:num_padded_tokens],
+                seq_lens,
+                decode_metadata.block_table,
+                max_model_len=decode_width,
+                indices=decode_metadata.indices,
+            )
         else:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
                 padded_q_quant_cast,
@@ -1566,10 +1643,17 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        # The Triton fallback reads only FP8 caches with fp32 scales; FP4 and
+        # SM100 MX-scaled caches need DeepGEMM. Gate on the package, not the
+        # arch: the DeepSeek-V4.1 Ampere subclass runs FP4 on SM80 itself.
+        if (
+            current_platform.is_cuda()
+            and not has_deep_gemm()
+            and (use_fp4_cache or mqa_logits_use_mx_scales())
+        ):
             raise RuntimeError(
-                "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
-                "the current vLLM environment."
+                "Sparse Attention Indexer with FP4 or MX-scaled (SM100) cache "
+                "requires DeepGEMM support in the current vLLM environment."
             )
 
         if vllm_config.kernel_config.enable_jit_warmup:
@@ -1578,10 +1662,14 @@ class SparseAttnIndexer(CustomOp):
                 _UNPACK_SEQ_TRITON_KERNEL,
             )
 
-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
+            pack_as_uint8 = use_fp4_cache or (
+                current_platform.is_cuda()
+                and not current_platform.has_device_capability(89)
+            )
+            pack_dtype = torch.uint8 if pack_as_uint8 else current_platform.fp8_dtype()
             _PACK_SEQ_TRITON_KERNEL.register_warmup(
                 dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
+                pad_value=0 if pack_as_uint8 else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
