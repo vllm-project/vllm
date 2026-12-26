@@ -354,3 +354,170 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+@pytest.mark.parametrize(
+    ("tool_format", "call_builder"),
+    [
+        ("xml", lambda value: _xml_call("lookup", [("query", value)])),
+        (
+            "xml_typed",
+            lambda value: _xml_call("lookup", [("query", value)], typed=True),
+        ),
+        ("json", lambda value: _json_call("lookup", {"query": value})),
+    ],
+)
+@pytest.mark.parametrize(
+    "query_value",
+    [
+        "ends with </ifm|tool_call> tag",
+        "ends with </ifm|tool_calls> and </ifm|tool_call>",
+        '{"nested": "</ifm|tool_call> </ifm|tool_calls> \\"quoted\\" }"}',
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_embedded_closing_tags_in_argument_values(
+    tokenizer, tool_format, call_builder, query_value, streaming
+):
+    request = _request(tool_format)
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    follow_up = (
+        _json_call("ping", {}) if tool_format == "json" else _xml_call("ping", [])
+    )
+    output = _group(
+        call_builder(query_value),
+        follow_up,
+        prefix="Before ",
+        suffix=" after.",
+    )
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == "Before  after."
+        assert calls == [("lookup", {"query": query_value}), ("ping", {})]
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert result.tools_called
+        assert result.content == "Before  after."
+        assert [c.function.name for c in result.tool_calls] == ["lookup", "ping"]
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "query": query_value
+        }
+        assert json.loads(result.tool_calls[1].function.arguments) == {}
+
+
+@pytest.mark.parametrize(
+    ("tool_format", "output"),
+    [
+        (
+            "xml",
+            (
+                "Before<ifm|tool_calls><ifm|tool_call>lookup"
+                "<ifm|arg_key>query</ifm|arg_key>"
+                "<ifm|arg_value>mentions </ifm|tool_calls> unclosed"
+            ),
+        ),
+        (
+            "json",
+            (
+                'Before<ifm|tool_calls><ifm|tool_call>{"name": "lookup", '
+                '"arguments": {"query": "mentions </ifm|tool_calls> unclosed'
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_unclosed_value_with_embedded_group_end_fails_closed(
+    tokenizer, tool_format, output, streaming
+):
+    request = _request(tool_format)
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == output
+        assert calls == []
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert not result.tools_called
+        assert result.content == output
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_missing_arg_value_end_followed_by_call_fails_closed(tokenizer, streaming):
+    request = _request("xml")
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = (
+        "<ifm|tool_calls>\n"
+        "<ifm|tool_call>lookup\n"
+        "<ifm|arg_key>limit</ifm|arg_key>\n"
+        "<ifm|arg_value>2</ifm|arg_value>\n"
+        "<ifm|arg_key>query</ifm|arg_key>\n"
+        "<ifm|arg_value>one\n"
+        "</ifm|tool_call>\n"
+        "<ifm|tool_call>lookup\n"
+        "<ifm|arg_key>query</ifm|arg_key>\n"
+        "<ifm|arg_value>two</ifm|arg_value>\n"
+        "</ifm|tool_call>\n"
+        "</ifm|tool_calls>"
+    )
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == output
+        assert calls == []
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert not result.tools_called
+        assert result.content == output
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_nested_xml_tool_call_example_in_arg_value(tokenizer, streaming):
+    request = _request("xml")
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    nested_example = (
+        "<ifm|tool_calls>\n"
+        "<ifm|tool_call>ping\n"
+        "<ifm|arg_key>query</ifm|arg_key>\n"
+        "<ifm|arg_value>nested</ifm|arg_value>\n"
+        "</ifm|tool_call>\n"
+        "</ifm|tool_calls>"
+    )
+    output = _group(_xml_call("lookup", [("query", nested_example)]))
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == ""
+        assert calls == [("lookup", {"query": nested_example})]
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert result.tools_called
+        assert result.content is None
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "query": nested_example
+        }
+
+
+def test_streaming_json_with_early_embedded_group_end_splits_closing_tag(tokenizer):
+    request = _request("json")
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    long_text = "prefix </ifm|tool_calls> " + ("x" * 2048)
+    output = _group(_json_call("lookup", {"query": long_text}), suffix=" done.")
+
+    messages = [
+        parser.extract_tool_calls_streaming(
+            "", "", output[i : i + 4], [], [], [], request
+        )
+        for i in range(0, len(output), 4)
+    ] + [parser.finish_streaming()]
+
+    content = "".join(m.content for m in messages if m and m.content is not None)
+    calls = [
+        (tc.function.name, json.loads(tc.function.arguments))
+        for m in messages
+        if m
+        for tc in m.tool_calls
+    ]
+    assert content == " done."
+    assert calls == [("lookup", {"query": long_text})]
