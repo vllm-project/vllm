@@ -285,11 +285,6 @@ class AuxOutputSchedulerConnector(ABC):
     @abstractmethod
     def request_loading(self, request: Request, num_tokens: int) -> None: ...
 
-    def request_scheduled(  # noqa: B027
-        self, request: Request, num_computed_tokens: int, num_tokens: int
-    ) -> None:
-        """Record admitted rows before another request can hit their KV."""
-
     @abstractmethod
     def take_output(
         self,
@@ -698,14 +693,21 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return 0
         return state.prompt_start - state.prompt_start % self._object_size
 
-    def request_scheduled(
-        self, request: Request, num_computed_tokens: int, num_tokens: int
-    ) -> None:
-        self._start_run(request, num_computed_tokens)
-        state = self._requests[request.request_id]
-        if not state.windowed and self._capture_start(state) > 0:
-            self._skipping_requests[request.request_id] = state
-        self._record_unwritten(state, num_computed_tokens + num_tokens)
+    def _get_or_create_state(self, request: Request) -> _ObjectRequest:
+        state = self._requests.get(request.request_id)
+        if state is None:
+            salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
+            assert request.sampling_params is not None
+            window = aux_output_window(request.sampling_params)
+            windowed = window is not None and window[1] is not None
+            start, end = (
+                window if window is not None else (self._emit_start(request), None)
+            )
+            state = _ObjectRequest(
+                request, salt_dir, start, windowed=windowed, emit_end=end
+            )
+            self._requests[request.request_id] = state
+        return state
 
     def _record_unwritten(self, state: _ObjectRequest, limit: int) -> None:
         if state.windowed:
@@ -724,7 +726,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 self._record_coverage(block_hash, False)
             state.unwritten = start + size
 
-    def _start_run(self, request: Request, computed: int | None = None) -> None:
+    def _start_run(self, request: Request) -> None:
         """Start a run of a scheduled request, in which the worker keeps the
         rows it computes. A preempted request runs again from its
         prefix-cache hit, a span boundary: the positions after it are
@@ -732,27 +734,17 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         rows. The blocks before it were written at the preemption. A hit of
         the whole prompt computes its last position again; the run starts at
         the end of the hit, so that row is neither written nor listed."""
-        state = self._requests.get(request.request_id)
-        if state is None:
-            salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
-            assert request.sampling_params is not None
-            window = aux_output_window(request.sampling_params)
-            windowed = window is not None and window[1] is not None
-            start, end = (
-                window if window is not None else (self._emit_start(request), None)
-            )
-            state = _ObjectRequest(
-                request, salt_dir, start, windowed=windowed, emit_end=end
-            )
-            self._requests[request.request_id] = state
+        state = self._get_or_create_state(request)
         if state.running:
             return
-        computed = request.num_computed_tokens if computed is None else computed
+        computed = request.num_computed_tokens
         state.running = state.in_worker = True
         state.start = state.written = max(
             round_up(computed, self._object_size), self._capture_start(state)
         )
         state.unwritten = computed - computed % self._object_size
+        if not state.windowed and self._capture_start(state) > 0:
+            self._skipping_requests[request.request_id] = state
         if state.windowed:
             state.start = state.written = max(state.prompt_start, computed)
             state.listing.clear()
@@ -856,6 +848,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         # Hashes of generated tokens may only become available after admission.
         for state in self._skipping_requests.values():
             self._record_unwritten(state, state.request.num_computed_tokens)
+        if window is not None and window[0] >= self._object_size:
+            state = self._get_or_create_state(request)
+            self._skipping_requests[request.request_id] = state
         return min(self._before_missing(request), request.num_tokens - 1)
 
     def cap_external_hit(

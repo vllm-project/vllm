@@ -1104,10 +1104,6 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
-            if self.aux_output_connector is not None:
-                self.aux_output_connector.request_scheduled(
-                    request, request.num_computed_tokens, num_new_tokens
-                )
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
@@ -1817,10 +1813,6 @@ class Scheduler(SchedulerInterface):
                     request_id
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
-                if self.aux_output_connector is not None:
-                    self.aux_output_connector.request_scheduled(
-                        request, num_computed_tokens, num_new_tokens
-                    )
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
