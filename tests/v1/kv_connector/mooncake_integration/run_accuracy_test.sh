@@ -35,9 +35,20 @@ fi
 # CI also gives NCCL and UCX. Set to a different NIC on other hardware, or to
 # the empty string to discover every device.
 MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_0}
+MOONCAKE_MODE=${MOONCAKE_MODE:-request}
+case "$MOONCAKE_MODE" in
+  request|layerwise) CONNECTOR=MooncakeConnector ;;
+  pull) CONNECTOR=MooncakePullConnector ;;
+  *) echo "Unknown MOONCAKE_MODE: $MOONCAKE_MODE" >&2; exit 1 ;;
+esac
+
 kv_config() {
-  printf '{"kv_connector":"MooncakeConnector","kv_role":"%s",' "$1"
-  printf '"kv_connector_extra_config":{"device_name":"%s"}}' "${MOONCAKE_DEVICE_NAME}"
+  printf '{"kv_connector":"%s","kv_role":"%s","kv_load_failure_policy":"fail",' "$CONNECTOR" "$1"
+  printf '"kv_connector_extra_config":{"device_name":"%s"' "$MOONCAKE_DEVICE_NAME"
+  if [[ "$MOONCAKE_MODE" == "layerwise" ]]; then
+    printf ',"transfer_mode":"layerwise"'
+  fi
+  printf '}}'
 }
 KV_CONFIG_P=$(kv_config kv_producer)
 KV_CONFIG_D=$(kv_config kv_consumer)
@@ -59,6 +70,11 @@ GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.2}
 BLOCK_SIZE=${BLOCK_SIZE:-128}
 # Comma-separated extra args for vllm serve (e.g. --max-model-len,2048)
 VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
+TRANSFER_ONLY=${TRANSFER_ONLY:-0}
+if [[ "$TRANSFER_ONLY" == "1" ]]; then
+  export VLLM_BATCH_INVARIANT=1
+  VLLM_SERVE_EXTRA_ARGS="${VLLM_SERVE_EXTRA_ARGS:+${VLLM_SERVE_EXTRA_ARGS},}--no-enable-prefix-caching"
+fi
 # Set to 1 to put every instance to sleep and wake it up before the eval.
 SLEEP_WAKE=${SLEEP_WAKE:-0}
 if [[ "$SLEEP_WAKE" == "1" ]]; then
@@ -236,6 +252,15 @@ run_tests_for_model() {
     for PORT in "${PREFILL_PORTS[@]}" "${DECODE_PORTS[@]}"; do
       SLEEP_WAKE_URLS="${SLEEP_WAKE_URLS:+${SLEEP_WAKE_URLS},}http://localhost:${PORT}"
     done
+  fi
+
+  if [[ "$TRANSFER_ONLY" == "1" ]]; then
+    # The proxy sends the first request to the first P/D pair.
+    TEST_MODEL=$model_name PROXY_PORT=$PROXY_PORT MOONCAKE_MODE=$MOONCAKE_MODE \
+      PREFILL_PORT=${PREFILL_PORTS[0]} DECODE_PORT=${DECODE_PORTS[0]} \
+      python3 -m pytest -s -x \
+      "${GIT_ROOT}/tests/v1/kv_connector/mooncake_integration/test_transfer.py"
+    return
   fi
 
   # Run lm eval for this model
