@@ -253,10 +253,31 @@ fn tool_call_name(
     input: &mut JsonToolInput<'_>,
     config: JsonToolCallConfig,
 ) -> ModalResult<String> {
-    let (function_name,) = seq!(
+    tool_call_object_start(input, config)?;
+    tool_call_name_field(input, config)
+}
+
+/// Parse the opening brace of a JSON tool-call object.
+fn tool_call_object_start(
+    input: &mut JsonToolInput<'_>,
+    config: JsonToolCallConfig,
+) -> ModalResult<()> {
+    seq!(
         _: ws0,
         _: literal("{"),
         _: ws0,
+    )
+    .void()
+    .context(StrContext::Label(config.parser_name))
+    .parse_next(input)
+}
+
+/// Parse the name key and its string value.
+fn tool_call_name_field(
+    input: &mut JsonToolInput<'_>,
+    config: JsonToolCallConfig,
+) -> ModalResult<String> {
+    let (function_name,) = seq!(
         _: |input: &mut JsonToolInput<'_>| json_key(input, config.name_key),
         _: ws0,
         _: literal(":"),

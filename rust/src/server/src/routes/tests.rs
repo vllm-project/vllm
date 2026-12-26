@@ -14382,6 +14382,90 @@ async fn tool_calls_are_mapped_to_tool_call_sse_chunks() {
     assert!(text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
 }
 
+/// Llama 3.3 often writes `"type": "function"` before `name`; the call must still
+/// reach the client as `tool_calls`, not as content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn llama3_json_type_first_call_is_returned_as_tool_calls() {
+    for stream in [false, true] {
+        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::new().with_parser_selections(
+                ParserSelection::Explicit("llama3_json".to_string()),
+                ParserSelection::None,
+            )),
+            vec![
+                (bytes_to_token_ids(b"{\"type\": \"func"), None),
+                (
+                    bytes_to_token_ids(b"tion\", \"name\": \"define_word\", "),
+                    None,
+                ),
+                (
+                    bytes_to_token_ids(b"\"parameters\": {\"word\": \"ephemeral\"}}"),
+                    None,
+                ),
+                // Stands in for EOS, which is not part of the text.
+                (vec![b'.' as u32], Some(EngineCoreFinishReason::Stop)),
+            ],
+        )
+        .await;
+
+        let (status, json) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "define_word",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"word": {"type": "string"}}
+                        }
+                    }
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        engine_task.await.expect("mock engine task");
+
+        let (payloads, message_key) = if stream {
+            let text = json["raw"].as_str().expect("SSE body");
+            (sse_json_payloads(text), "delta")
+        } else {
+            (vec![json], "message")
+        };
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        let mut arguments = String::new();
+        let mut finish_reason = None;
+        for choice in payloads.iter().map(|payload| &payload["choices"][0]) {
+            let message = &choice[message_key];
+            content.push_str(message["content"].as_str().unwrap_or_default());
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                calls.extend(call["function"]["name"].as_str());
+                arguments.push_str(call["function"]["arguments"].as_str().unwrap_or_default());
+            }
+            finish_reason = choice["finish_reason"].as_str().or(finish_reason);
+        }
+
+        assert_eq!(content, "", "stream={stream}: {payloads:?}");
+        assert_eq!(calls, ["define_word"], "stream={stream}: {payloads:?}");
+        assert_eq!(
+            arguments, r#"{"word": "ephemeral"}"#,
+            "stream={stream}: {payloads:?}"
+        );
+        assert_eq!(
+            finish_reason,
+            Some("tool_calls"),
+            "stream={stream}: {payloads:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn named_tool_choice_uses_stop_finish_reason() {
