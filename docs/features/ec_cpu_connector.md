@@ -41,6 +41,7 @@ vllm serve <model> --ec-transfer-config '{
 Producer — offloads to its CPU tier and serves reads from consumers:
 
 ```bash
+VLLM_EC_SIDE_CHANNEL_HOST=encoder.internal VLLM_EC_SIDE_CHANNEL_PORT=5601 \
 vllm serve <model> --ec-transfer-config '{
   "ec_connector": "ECCPUConnector",
   "ec_role": "ec_producer",
@@ -56,9 +57,21 @@ Consumer — pulls encodings named in a request's `ec_transfer_params` before fa
 vllm serve <model> --ec-transfer-config '{
   "ec_connector": "ECCPUConnector",
   "ec_role": "ec_consumer",
-  "ec_connector_extra_config": {"ec_enable_p2p": true, "ec_cpu_bytes": 1073741824}
+  "ec_connector_extra_config": {
+    "ec_enable_p2p": true,
+    "ec_cpu_bytes": 1073741824,
+    "ec_allowed_peers": ["encoder.internal:5601"]
+  }
 }'
 ```
+
+For both NIXL and MoRI-IO, each consumer must list trusted producer endpoints in
+`ec_allowed_peers`. Match the host and port the producer advertises, including
+the port offset for each data-parallel rank. An empty list disables remote
+reads. Local encoding remains available when the request includes the input.
+Keep the producer hosts, DNS and inter-node network trusted and isolated.
+The list restricts destinations and does not authenticate peers or verify
+embedding contents.
 
 ### Usage With P2P MoRI-IO
 
@@ -68,7 +81,12 @@ On AMD GPUs the data plane can run over MoRI-IO instead of NIXL. Add `"ec_transp
 vllm serve <model> --ec-transfer-config '{
   "ec_connector": "ECCPUConnector",
   "ec_role": "ec_consumer",
-  "ec_connector_extra_config": {"ec_enable_p2p": true, "ec_transport": "moriio", "ec_cpu_bytes": 1073741824}
+  "ec_connector_extra_config": {
+    "ec_enable_p2p": true,
+    "ec_transport": "moriio",
+    "ec_cpu_bytes": 1073741824,
+    "ec_allowed_peers": ["encoder.internal:5601"]
+  }
 }'
 ```
 
@@ -149,6 +167,7 @@ EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_c
 | Key | Type | Required | Description |
 | --- | --- | --- | --- |
 | `ec_enable_p2p` | `bool` | No (default `false`) | Enables P2P transfer in addition to local CPU offload, whichever `ec_transport` is used. `ec_enable_nixl` is accepted as its former name and used when `ec_enable_p2p` is absent. Omitted or `false` imports no NIXL/MoRI-IO/ZMQ. Extra config is not type coerced, so a string value is parsed: `"true"`, `"1"`, `"yes"` enable it, anything else does not. |
+| `ec_allowed_peers` | `list[str]` | No (default `[]`) | Exact trusted producer `host:port` strings for P2P reads. An empty list denies all remote reads. |
 | `ec_transport` | `"nixl" \| "moriio"` | No (default `"nixl"`) | P2P data plane, used only when `ec_enable_p2p` is true. `"nixl"` needs the `nixl` package; `"moriio"` needs the `mori` package (AMD MoRI-IO) and RDMA devices in the container, and does not use NIXL. Any other value raises `ValueError`. Use the same value on producer and consumer. |
 | `consumer_ack_timeout_s` | `float` | No (default `30.0`, the producer's pin lease) | How long a consumer waits for an `XferAck` before giving up on a read. The producer answers `XferReq`s from its own scheduler step, so its reply latency scales with the encoder's `--max-num-batched-tokens`: a loaded encoder whose steps run longer than this makes consumers abandon reads the producer is about to grant. Raise it for large encoder batches. |
 | `ec_cpu_bytes` | `int` | Yes | Total size, in bytes, of the shared CPU mmap region. `ECCPUConnector` raises `ValueError` if unset. Block count = `ec_cpu_bytes // block_size_bytes`, where each block holds one LLM input-embedding vector. Entries allocate enough blocks for their modality-specific output shape, including visual DeepStack features. |
@@ -160,7 +179,7 @@ The control address uses vLLM's standard IP discovery. Set `VLLM_HOST_IP` to sel
 | `VLLM_EC_SIDE_CHANNEL_HOST` | Unset | Override the EC control host instead of using `get_ip()`. Must be reachable by consumers; wildcard addresses are rejected. |
 | `VLLM_EC_SIDE_CHANNEL_PORT` | `0` | `0` selects an OS-assigned port per producer. A nonzero value binds `base_port + data_parallel_index`; an occupied port fails startup. |
 
-For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Consumers use the advertised address and do not need matching port configuration.
+For fixed ports, assign non-overlapping ranges to independent instances sharing a host. Include each advertised address and port in the consumer's `ec_allowed_peers`.
 
 ## Monitoring
 
