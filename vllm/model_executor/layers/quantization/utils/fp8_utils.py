@@ -262,11 +262,14 @@ def _silu_mul_quant_fp8_packed_kernel(
 
                 absmax = tl.max(tl.abs(y), axis=2)
                 scale_raw = tl.maximum(absmax / fp8_max, 1e-10)
-                exponent = tl.ceil(tl.log2(scale_raw))
-                scale = tl.math.exp2(exponent)
-
-                y_q = tl.clamp(y / scale[:, :, None], fp8_min, fp8_max)
-                scale_byte = tl.clamp(exponent + 127.0, 0.0, 255.0).to(tl.int32)
+                bits = scale_raw.to(tl.int32, bitcast=True)
+                scale_byte = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(
+                    tl.int32
+                )
+                inv_scale = (tl.maximum(254 - scale_byte, 0) << 23).to(
+                    tl.float32, bitcast=True
+                )
+                y_q = tl.clamp(y * inv_scale[:, :, None], fp8_min, fp8_max)
 
             y_q_flat = tl.reshape(y_q, (BLOCK_M, elems_per_cta))
             tl.store(

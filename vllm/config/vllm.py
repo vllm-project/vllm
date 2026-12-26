@@ -119,6 +119,9 @@ _QWEN4_EXP_ARCHITECTURES = frozenset(
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3MTPModel",
+        "BailingMoeV3VLForConditionalGeneration",
         "BeamForCausalLM",
         "DeepseekV32MTPModel",
         "DeepseekV32ForCausalLM",
@@ -153,6 +156,8 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Mistral5ForCausalLM",
         "Mistral5ForConditionalGeneration",
         "Mistral5MTP",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Step5ForCausalLM",
@@ -183,12 +188,17 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return (
             frozenset(
                 {
+                    "BailingMoeV3ForCausalLM",
+                    "BailingMoeV3MTPModel",
+                    "BailingMoeV3VLForConditionalGeneration",
                     "DeepseekV41ForCausalLM",
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
+                    "MuseGlimmerForCausalLM",
+                    "MuseGlimmerForConditionalGeneration",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -635,7 +645,6 @@ class VllmConfig:
                 if self.kernel_config is not None
                 and self.compilation_config is not None
                 and self.compilation_config.mode == CompilationMode.NONE
-                and not self.compilation_config.compile_mm_encoder
                 else get_factors(self.kernel_config)
             ),
             "kv_transfer": get_factors(self.kv_transfer_config),
@@ -646,16 +655,6 @@ class VllmConfig:
             from vllm import __version__
 
             factors["version"] = __version__
-        # MM encoder compilation also depends on the MM encoder factors.
-        if (
-            self.model_config is not None
-            and self.model_config.multimodal_config is not None
-            and self.compilation_config is not None
-            and self.compilation_config.compile_mm_encoder
-        ):
-            factors["multimodal"] = (
-                self.model_config.multimodal_config.compile_factors()
-            )
         if isinstance(self.additional_config, SupportsCompileFactors):
             factors["additional"] = self.additional_config.compile_factors()
         elif self.additional_config:
@@ -1491,8 +1490,6 @@ class VllmConfig:
         )
 
         reason = direct_reload_refusal(self)
-        if reason is None and mode == "auto" and self.lora_config is not None:
-            reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
                 f"The {backend} weight-transfer backend requires direct "
@@ -2108,22 +2105,11 @@ class VllmConfig:
         if self.model_config is not None and self.model_config.enforce_eager:
             self.compilation_config.mode = CompilationMode.NONE
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            if self.parallel_config.enable_fault_tolerance:
-                # Keep JIT warmup: in-inference Triton compilation latency
-                # spikes can delay peer-fault detection past its deadline.
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile and CUDAGraphs. "
-                    "This is equivalent to setting -cc.mode=none "
-                    "-cc.cudagraph_mode=none"
-                )
-            else:
-                logger.warning_once(
-                    "Enforce eager set, disabling torch.compile, CUDAGraphs, and "
-                    "JIT kernel warmup. This is equivalent to setting "
-                    "-cc.mode=none -cc.cudagraph_mode=none and "
-                    "--kernel_config.enable_jit_warmup=False"
-                )
-                self.kernel_config.enable_jit_warmup = False
+            logger.warning_once(
+                "Enforce eager set, disabling torch.compile and CUDAGraphs. "
+                "This is equivalent to setting -cc.mode=none "
+                "-cc.cudagraph_mode=none"
+            )
 
         if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
             logger.warning_once(
