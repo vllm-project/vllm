@@ -128,6 +128,13 @@ def unsupported(vllm_config) -> str | None:
     dsa = getattr(text, "dsa_config", None) is not None
     tp1 = parallel.tensor_parallel_size == 1
     ep = parallel.enable_expert_parallel
+    # EP (DEP, hybrid) skips build_providers(), so a weight reload would raise.
+    sleep_ok = (
+        dsa
+        and not ep
+        and parallel.tensor_parallel_size == parallel.decode_context_parallel_size == 8
+        and vllm_config.cache_config.cache_dtype in MLA_CACHE_DTYPES
+    )
     checks = (
         (not current_platform.is_device_capability_family(100), "this GPU (SM100/103)"),
         (
@@ -169,7 +176,13 @@ def unsupported(vllm_config) -> str | None:
             "decode context parallel other than 1 or TP",
         ),
         (envs.VLLM_BATCH_INVARIANT, "batch invariance"),
-        (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
+        (
+            vllm_config.model_config.enable_sleep_mode and not sleep_ok,
+            (
+                "sleep mode outside K3.1 at TP8 + DCP8 on a per-tensor fp8 KV cache "
+                "without expert parallelism"
+            ),
+        ),
         (vllm_config.lora_config is not None, "LoRA"),
         # The decode loop runs in forward; a compiled forward would trace it.
         (compilation.mode == CompilationMode.STOCK_TORCH_COMPILE, "torch.compile"),
