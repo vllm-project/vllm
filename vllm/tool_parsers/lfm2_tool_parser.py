@@ -123,16 +123,28 @@ class Lfm2ToolParser(ToolParser):
             return raw_after[last_orphan + len(TOOL_CALL_END) :]
         return raw_after
 
+    @staticmethod
+    def _has_possible_echo_arguments(after_open: str) -> bool:
+        """Whether text after "(" could be the beginning of a call's arguments."""
+        args = after_open.lstrip()
+        if not args:
+            return True
+        if re.fullmatch(r"[A-Za-z_]\w*\s*", args):
+            # Still arriving before "="; could become a keyword argument.
+            return True
+        return re.match(r"[A-Za-z_]\w*\s*=", args) is not None
+
     def _starts_like_tool_call_echo(self, text: str) -> bool:
         """Whether text may be the beginning of a repeated parsed call.
 
         LFM2 sometimes repeats a call after <|tool_call_end|> without the
         leading "[" (for example ``write_file(path=..., text=...)]``).
         Hold text that is still a prefix of a parsed function name, or
-        that starts with such a name followed by "(" (maybe after
-        whitespace). The latter is the shape of the repeated call body.
-        Ordinary prose that merely starts with the same letters stops
-        matching as soon as it diverges from the name and is then released.
+        that starts with such a name followed by "(" and a possible
+        argument name/`=` assignment. Requiring that argument shape avoids
+        holding ordinary prose such as ``write_file (1 call) finished``.
+        A bare function name remains ambiguous and is held to avoid leaking
+        the first token of an echo.
         """
         if not text:
             return False
@@ -140,8 +152,12 @@ class Lfm2ToolParser(ToolParser):
             if name.startswith(text):
                 return True
             if text.startswith(name):
-                rest = text[len(name) :]
-                if rest.lstrip().startswith("(") or not rest.strip():
+                rest = text[len(name) :].lstrip()
+                if not rest:
+                    return True
+                if rest.startswith("(") and self._has_possible_echo_arguments(
+                    rest[1:]
+                ):
                     return True
         return False
 

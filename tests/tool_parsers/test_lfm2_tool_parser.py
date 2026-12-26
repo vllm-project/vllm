@@ -803,3 +803,28 @@ def test_regex_timeout_handling(streaming: bool, lfm2_tokenizer: TokenizerLike):
         assert content == fake_input
         assert len(tool_calls) == 0
         mock_regex.match.assert_called_once()
+
+
+def test_streaming_post_call_content_with_tool_name_and_parenthesis(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Prose like "write_file (1 call) finished" is not an echoed call.
+
+    A name and "(" alone is not enough; the held text must also begin an
+    argument-name/`=` shape. This is the false positive reported after the
+    first echo fix.
+    """
+    body = '[write_file(path="docs/tool_calling.md", text="hello")]'
+    suffix = "write_file (1 call) finished. Next I will read it."
+
+    reconstructor = run_tool_extraction_streaming(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        [
+            f"{TOOL_CALL_START}{body}{TOOL_CALL_END}",
+            "write_file ",
+            "(1 call) finished. Next I will read it.",
+        ],
+    )
+    assert reconstructor.other_content == suffix
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function.name == "write_file"
