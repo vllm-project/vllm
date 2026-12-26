@@ -108,6 +108,14 @@ class AttentionConfig:
     """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
     prefill calls. Set to "cake" by `--attention-backend CAKE`."""
 
+    trtllm_varlen_decode: bool = False
+    """Keep speculative decode requests with different query lengths together on
+    the FLASHINFER backend's trtllm-gen decode kernel (SM100). By default the
+    batch is cut at the first request whose query length differs from the first
+    request's, and the rest run on the slower prefill kernel. Has no effect
+    without speculative decoding, with decode context parallelism, or on GPUs
+    where FlashInfer uses another decode kernel."""
+
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
     CuTe DSL requires FP8 queries for head dimension 192 and does not support
