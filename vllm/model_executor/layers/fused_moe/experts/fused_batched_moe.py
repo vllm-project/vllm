@@ -973,6 +973,10 @@ class BatchedTritonExperts(mk.FusedMoEExpertsModular):
         assert not self.quant_config.use_int8_w8a16, "NYI"
         assert not self.quant_config.use_int4_w4a16, "NYI"
         assert self.quant_config.ocp_mx_scheme is None, "NYI"
+        assert self.w2_block_shape == self.block_shape, (
+            "BatchedTritonExperts does not support asymmetric block shapes "
+            f"(got {self.block_shape} and {self.w2_block_shape})"
+        )
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:

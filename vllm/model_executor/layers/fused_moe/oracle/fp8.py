@@ -314,36 +314,73 @@ def _resolve_fp8_backend(
     )
 
 
+def _maybe_batched_fp8_backend(
+    backend: Fp8MoeBackend, is_batched: bool
+) -> Fp8MoeBackend:
+    """Map standard FP8 backends to their batched variants when required."""
+    if not is_batched:
+        return backend
+    return {
+        Fp8MoeBackend.DEEPGEMM: Fp8MoeBackend.BATCHED_DEEPGEMM,
+        Fp8MoeBackend.TRITON: Fp8MoeBackend.BATCHED_TRITON,
+        Fp8MoeBackend.VLLM_CUTLASS: Fp8MoeBackend.BATCHED_VLLM_CUTLASS,
+    }.get(backend, backend)
+
+
+def _kernel_supports_refined_blocks(
+    k_cls: type[mk.FusedMoEExperts],
+    activation_format: mk.FusedMoEActivationFormat,
+    shapes: tuple[list[int], list[int]],
+    activation_key: QuantKey,
+) -> bool:
+    w13_shape, w2_shape = shapes
+    if w13_shape != w2_shape and not k_cls._supports_asymmetric_block_shape():
+        return False
+    if not k_cls.activation_format().is_superset(activation_format):
+        return False
+    return all(
+        k_cls._supports_quant_scheme(
+            key, k_cls.executed_activation_key(key, activation_key)
+        )
+        for key in (
+            create_fp8_quant_key(static=True, group_shape=GroupShape(*w13_shape)),
+            create_fp8_quant_key(static=True, group_shape=GroupShape(*w2_shape)),
+        )
+    )
+
+
 def refine_fp8_moe_block_shape(
     config: FusedMoEConfig,
     weight_block_size: list[int],
-) -> list[int] | None:
-    """Compute a refined block shape for block-quantized FP8 MoE weights whose
-    checkpoint blocks cannot be sharded exactly across TP ranks.
+) -> tuple[list[int], list[int]] | None:
+    """Compute refined (w13, w2) block shapes for block-quantized FP8 MoE
+    weights whose checkpoint blocks cannot be sharded exactly across TP ranks.
 
-    TP shards the intermediate dim of the expert weights, so a per-shard size
-    that is not a multiple of the checkpoint's block size makes the
-    checkpoint's block scales impossible to shard exactly. When a finer block
-    size (>= 32) divides both the checkpoint blocks and all involved dims,
-    the weight scales can be refined to that granularity at load time (a
-    lossless upsampling, since the refined block divides the checkpoint
-    block). Only Triton-based kernels can consume the refined block shape:
-    they take it as a runtime argument, while the other backends require the
-    native 128x128 blocks. The refined shape is encoded in the QuantKey used
-    for backend selection, so backends that only support 128x128 blocks are
-    rejected by the oracle automatically.
+    TP shards w13 along N and w2 along K, so only the sharded axis of each
+    matrix needs refinement: w13 keeps block_k (e.g. [32, 128]) and w2 keeps
+    block_n (e.g. [128, 32]). Each refined block divides the checkpoint block,
+    so upsampling scales onto the finer grid is lossless while preserving
+    block_k=128 for w13 and block_n=128 for w2.
 
-    Returns the refined [block_n, block_k] shape, or None if no refinement
-    is needed or possible.
+    Returns ([w13_block_n, block_k], [block_n, w2_block_k]), or None if no
+    refinement is needed or possible.
     """
     block_n, block_k = weight_block_size
     ispp = config.intermediate_size_per_partition
     if ispp % block_n == 0 and (config.tp_size == 1 or ispp % block_k == 0):
         return None
-    refine = math.gcd(block_n, block_k, ispp, config.hidden_dim)
-    if refine < 32:
+    if (
+        config.hidden_dim % block_n != 0
+        or config.hidden_dim % block_k != 0
+        or config.intermediate_size % block_n != 0
+        or config.intermediate_size % block_k != 0
+    ):
         return None
-    return [refine, refine]
+    w13_block_n = math.gcd(block_n, ispp)
+    w2_block_k = math.gcd(block_k, ispp)
+    if w13_block_n < 32 or w2_block_k < 32:
+        return None
+    return [w13_block_n, block_k], [block_n, w2_block_k]
 
 
 def pad_tp_shard_to_weight_blocks(
@@ -382,54 +419,73 @@ def resolve_fp8_moe_weight_block_shape(
     weight_block_size: list[int],
     activation_key: QuantKey,
     is_checkpoint_fp8_serialized: bool,
-) -> tuple[list[int], tuple[int, int] | None]:
-    """Return the TP-adapted block shape and refine factor:
+) -> tuple[
+    list[int],
+    list[int],
+    tuple[int, int] | None,
+    tuple[int, int] | None,
+]:
+    """Return the TP-adapted (w13, w2) block shapes and refine factors:
     refine if kernels allow, else pad to the TP shard."""
-    refined_shape = refine_fp8_moe_block_shape(config, weight_block_size)
+    refined = refine_fp8_moe_block_shape(config, weight_block_size)
     # A requantization source never runs FP8 kernels: a pinned backend, which may
     # not even be an FP8 one (the target's), must not choose its layout.
     if (
         is_checkpoint_fp8_serialized
-        and config.moe_backend != "auto"
         and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
+        and (config.moe_backend != "auto" or config.activation_format.is_batched)
     ):
-        backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
-        kernel_classes = (
-            [experts_cls] if experts_cls is not None else backend_to_kernel_cls(backend)
-        )
-        refined_key = (
-            None
-            if refined_shape is None
-            else create_fp8_quant_key(
-                static=True, group_shape=GroupShape(*refined_shape)
+        if config.moe_backend != "auto":
+            backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
+            if experts_cls is None:
+                backend = _maybe_batched_fp8_backend(
+                    backend, config.activation_format.is_batched
+                )
+            kernel_classes = (
+                [experts_cls]
+                if experts_cls is not None
+                else backend_to_kernel_cls(backend)
             )
-        )
-        can_refine = refined_key is not None and any(
-            k_cls._supports_quant_scheme(
-                refined_key, k_cls.executed_activation_key(refined_key, activation_key)
+        else:
+            kernel_classes = [
+                *Fp8MoEKernelOracle.get_oot_backends().values(),
+                *(
+                    k_cls
+                    for b in _get_priority_backends(config, None, activation_key)
+                    for k_cls in backend_to_kernel_cls(b)
+                ),
+            ]
+        can_refine = refined is not None and any(
+            _kernel_supports_refined_blocks(
+                k_cls, config.activation_format, refined, activation_key
             )
             for k_cls in kernel_classes
         )
-        if not can_refine and pad_tp_shard_to_weight_blocks(config, weight_block_size):
-            logger.info_once(
-                "FP8 %s TP loading uses complete checkpoint blocks: "
-                "local allocation %d, without weight requantization.",
-                config.moe_backend,
-                config.intermediate_size_per_partition,
-            )
-            return weight_block_size, None
-    if refined_shape is None:
-        return weight_block_size, None
+        if not can_refine:
+            if pad_tp_shard_to_weight_blocks(config, weight_block_size):
+                logger.info_once(
+                    "FP8 %s TP loading uses complete checkpoint blocks: "
+                    "local allocation %d, without weight requantization.",
+                    config.moe_backend,
+                    config.intermediate_size_per_partition,
+                )
+            return weight_block_size, weight_block_size, None, None
+    if refined is None:
+        return weight_block_size, weight_block_size, None, None
+    w13_shape, w2_shape = refined
     logger.info_once(
-        "FP8 MoE block scales refined from %s to %s to fit "
+        "FP8 MoE block scales refined from %s to %s (w13) and %s (w2) to fit "
         "the TP-sharded intermediate size %d.",
         str(weight_block_size),
-        str(refined_shape),
+        str(w13_shape),
+        str(w2_shape),
         config.intermediate_size_per_partition,
     )
-    return refined_shape, (
-        weight_block_size[0] // refined_shape[0],
-        weight_block_size[1] // refined_shape[1],
+    return (
+        w13_shape,
+        w2_shape,
+        (weight_block_size[0] // w13_shape[0], weight_block_size[1] // w13_shape[1]),
+        (weight_block_size[0] // w2_shape[0], weight_block_size[1] // w2_shape[1]),
     )
 
 
@@ -440,10 +496,41 @@ class Fp8MoEKernelOracle(MoEKernelOracle[Fp8MoeBackend]):
     placeholder_backend = Fp8MoeBackend.NONE
     oot_backend = Fp8MoeBackend.OOT
 
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None = None,
+        activation_key: QuantKey | None = None,
+        w2_weight_key: QuantKey | None = None,
+    ) -> None:
+        super().__init__(moe_config, weight_key, activation_key)
+        self.w2_weight_key = w2_weight_key if w2_weight_key != weight_key else None
+
     def backend_to_kernel_cls(
         self, backend: Fp8MoeBackend
     ) -> list[type[mk.FusedMoEExperts]]:
         return backend_to_kernel_cls(backend)
+
+    def _is_kernel_supported(
+        self,
+        kernel_cls: type[mk.FusedMoEExperts],
+        act_quant_key: QuantKey | None,
+    ) -> tuple[bool, str | None]:
+        if (
+            self.w2_weight_key is not None
+            and not kernel_cls._supports_asymmetric_block_shape()
+        ):
+            return False, "kernel does not support asymmetric block shapes"
+        supported, reason = super()._is_kernel_supported(kernel_cls, act_quant_key)
+        if not supported or self.w2_weight_key is None:
+            return supported, reason
+        return kernel_cls.is_supported_config(
+            kernel_cls,
+            self.moe_config,
+            self.w2_weight_key,
+            act_quant_key,
+            self.moe_config.activation_format,
+        )
 
 
 def select_fp8_moe_backend(
@@ -451,6 +538,7 @@ def select_fp8_moe_backend(
     weight_key: QuantKey | None,
     activation_key: QuantKey | None,
     allow_vllm_cutlass: bool = False,
+    w2_weight_key: QuantKey | None = None,
 ) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the primary FP8 MoE backend
     Note: Shape-specific fallbacks may still occur at runtime.
@@ -468,7 +556,9 @@ def select_fp8_moe_backend(
     # if we are using the batched or standard expert format, which
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
     activation_format = config.activation_format
-    oracle = Fp8MoEKernelOracle(config, weight_key, activation_key)
+    oracle = Fp8MoEKernelOracle(
+        config, weight_key, activation_key, w2_weight_key=w2_weight_key
+    )
 
     oot_selection = oracle.select_oot_backend()
     if oot_selection is not None:
@@ -477,15 +567,9 @@ def select_fp8_moe_backend(
     # Handle explicit in-tree moe_backend from user.
     runner_backend = config.moe_backend
     if runner_backend != "auto":
-        requested_backend = map_fp8_backend(runner_backend)
-        # For batched activation format, use batched variants if available.
-        if activation_format.is_batched:
-            if requested_backend == Fp8MoeBackend.DEEPGEMM:
-                requested_backend = Fp8MoeBackend.BATCHED_DEEPGEMM
-            elif requested_backend == Fp8MoeBackend.TRITON:
-                requested_backend = Fp8MoeBackend.BATCHED_TRITON
-            elif requested_backend == Fp8MoeBackend.VLLM_CUTLASS:
-                requested_backend = Fp8MoeBackend.BATCHED_VLLM_CUTLASS
+        requested_backend = _maybe_batched_fp8_backend(
+            map_fp8_backend(runner_backend), activation_format.is_batched
+        )
 
         if (
             requested_backend
@@ -584,6 +668,7 @@ def make_fp8_moe_quant_config(
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     block_shape: list[int] | None = None,
+    w2_block_shape: list[int] | None = None,
     per_act_token_quant: bool = False,
     per_out_ch_quant: bool = False,
     swiglu_limit: float | None = None,
@@ -695,6 +780,7 @@ def make_fp8_moe_quant_config(
         a1_scale=a1_scale,
         a2_scale=a2_scale,
         block_shape=block_shape,
+        w2_block_shape=w2_block_shape,
         per_act_token_quant=per_act_token_quant,
         per_out_ch_quant=per_out_ch_quant,
         # TRTLLM fp8-block consumes activation scales as [K/128, M]; emit them
