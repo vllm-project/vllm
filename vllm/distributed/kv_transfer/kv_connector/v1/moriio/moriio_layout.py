@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVHeadSlotLayout,
     MambaSpec,
     MLAAttentionSpec,
     group_kernel_blocks,
@@ -894,7 +895,7 @@ def get_nvfp4_page_split(spec: KVCacheSpec | None) -> Nvfp4PageSplit | None:
         return None
     split = Nvfp4PageSplit(spec.head_size // 2, spec.head_size // 16)
     if (
-        spec.kv_head_major_slots
+        spec.head_slot_layout != KVHeadSlotLayout.OPAQUE
         or spec.head_size_v != spec.head_size
         or spec.num_heads != 2 * spec.num_kv_heads
         or spec.state_content_bytes != sum(split)
@@ -903,7 +904,7 @@ def get_nvfp4_page_split(spec: KVCacheSpec | None) -> Nvfp4PageSplit | None:
             "MoRIIO cannot slice KV heads of this packed NVFP4 page: "
             f"num_head_slots={spec.num_head_slots}, "
             f"state_content_bytes={spec.state_content_bytes}, "
-            f"kv_head_major_slots={spec.kv_head_major_slots}"
+            f"head_slot_layout={spec.head_slot_layout}"
         )
     return split
 

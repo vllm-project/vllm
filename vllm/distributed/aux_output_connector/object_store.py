@@ -1371,6 +1371,8 @@ class AuxObjectWriter:
         self._pending: deque[_Batch] = deque()
         self._in_flight: deque[_Batch] = deque()
         self._active: _Batch | None = None
+        self._flush_waiters: list[threading.Event] = []
+        self._stopped = False
         self._closing = False
         self._failing = False
         self._markers: dict[str, bytes] = {}
@@ -1383,7 +1385,10 @@ class AuxObjectWriter:
         self._use_mr_pipeline = bool(getattr(store, "_supports_mr_put", False))
         self._free_mr_slots: queue.Queue[int] | None = None
         self._send_queue: (
-            queue.Queue[_PreparedBatch | dict[str, bytes] | None] | None
+            queue.Queue[
+                _PreparedBatch | dict[str, bytes] | list[threading.Event] | None
+            ]
+            | None
         ) = None
         self._sender_thread: threading.Thread | None = None
         if self._use_mr_pipeline:
@@ -1446,6 +1451,17 @@ class AuxObjectWriter:
                     self._markers.pop(_drop_marker(key), None)
                 self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
             self._cond.notify_all()
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait until all previously queued writes and drop markers settle."""
+        event = threading.Event()
+        with self._cond:
+            if self._stopped:
+                return
+            self._flush_waiters.append(event)
+            self._cond.notify_all()
+        if not event.wait(timeout=timeout_s):
+            raise TimeoutError(f"AuxObjectWriter.flush timed out after {timeout_s:g}s")
 
     def _num_queued(self) -> int:
         return len(self._pending) + len(self._in_flight)
@@ -1577,6 +1593,9 @@ class AuxObjectWriter:
                 return
             if isinstance(item, dict):
                 self._write_markers(item)
+            elif isinstance(item, list):
+                for ev in item:
+                    ev.set()
             else:
                 self._finish_send(item)
 
@@ -1622,10 +1641,16 @@ class AuxObjectWriter:
             while True:
                 batch: _Batch | None = None
                 markers: dict[str, bytes] = {}
+                waiters: list[threading.Event] = []
                 closing = False
                 with self._cond:
                     self._expire(time.monotonic())
-                    while not self._pending and not self._markers and not self._closing:
+                    while (
+                        not self._pending
+                        and not self._markers
+                        and not self._flush_waiters
+                        and not self._closing
+                    ):
                         self._cond.wait()
                         self._expire(time.monotonic())
                     if self._pending:
@@ -1636,17 +1661,22 @@ class AuxObjectWriter:
                             self._markers.pop(_drop_marker(key), None)
                     else:
                         markers, self._markers = self._markers, {}
+                        waiters, self._flush_waiters = self._flush_waiters, []
                         closing = self._closing
                 if batch is None:
                     if self._send_queue is not None:
                         if markers:
                             self._send_queue.put(markers)
+                        if waiters:
+                            self._send_queue.put(waiters)
                     else:
                         if closing:
                             markers = self._unwritten_markers | markers
                             self._unwritten_markers = {}
                         if markers:
                             self._write_markers(markers)
+                        for ev in waiters:
+                            ev.set()
                     if closing:
                         break
                     continue
@@ -1675,10 +1705,17 @@ class AuxObjectWriter:
                 else:
                     self._finish_send(prepared)
         finally:
-            if self._send_queue is not None and self._sender_thread is not None:
-                self._send_queue.put(None)
-                self._sender_thread.join()
-            self._store.close()
+            try:
+                if self._send_queue is not None and self._sender_thread is not None:
+                    self._send_queue.put(None)
+                    self._sender_thread.join()
+                self._store.close()
+            finally:
+                with self._cond:
+                    self._stopped = True
+                    remaining, self._flush_waiters = self._flush_waiters, []
+                for ev in remaining:
+                    ev.set()
 
     def _settle_batch(
         self, batch: _Batch, error: str | None, *, from_prepare: bool = False

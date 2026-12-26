@@ -8,11 +8,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 # ROCm-specific attention backend selection tests
 pytestmark = pytest.mark.skipif(
@@ -103,6 +106,36 @@ def test_aiter_unified_attention_uses_dedicated_metadata_builder():
         RocmAiterUnifiedAttentionBackend.get_builder_cls()
         is RocmAiterUnifiedAttentionMetadataBuilder
     )
+
+
+def test_rocm_attn_graph_capture_keeps_batch_shape():
+    """FULL graphs read every row of the live input buffers, so building capture
+    metadata must keep the active rows' lengths and leave unused rows empty."""
+    from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadataBuilder
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+
+    device = torch.device("cpu")
+    buffers = InputBuffers(max_num_reqs=16, max_num_tokens=32, device=device)
+    batch = InputBatch.make_dummy(num_reqs=2, num_tokens=32, input_buffers=buffers)
+    spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=64, dtype=torch.half)
+    builder = RocmAttentionMetadataBuilder(spec, [], create_test_vllm_config(), device)
+    builder.build_for_cudagraph_capture(
+        CommonAttentionMetadata(
+            query_start_loc=batch.query_start_loc,
+            query_start_loc_cpu=batch.query_start_loc.clone(),
+            seq_lens=batch.seq_lens,
+            num_reqs=2,
+            num_actual_tokens=32,
+            max_query_len=16,
+            max_seq_len=16,
+            block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+            slot_mapping=torch.zeros(32, dtype=torch.int64),
+        )
+    )
+
+    expected = [16, 16] + [0] * 14
+    assert buffers.query_start_loc.diff().tolist() == expected
+    assert buffers.seq_lens.tolist() == expected
 
 
 def test_rocm_backends_do_not_support_mm_prefix():
