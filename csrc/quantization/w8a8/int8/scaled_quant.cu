@@ -211,7 +211,8 @@ __host__ __device__ inline MinMax operator&(MinMax a, const MinMax& b) {
 template <typename scalar_t, typename scale_t, typename azp_t>
 __global__ void dynamic_scaled_int8_azp_quant_kernel(
     const scalar_t* __restrict__ input, int8_t* __restrict__ output,
-    scale_t* scale_out, azp_t* azp_out, const int hidden_size) {
+    scale_t* scale_out, azp_t* azp_out, const int hidden_size,
+    const float max_abs_azp) {
   const int tid = threadIdx.x;
   const int stride = blockDim.x;
   const int64_t token_idx = blockIdx.x;
@@ -241,7 +242,19 @@ __global__ void dynamic_scaled_int8_azp_quant_kernel(
   __shared__ azp_t azp_sh;
   if (tid == 0) {
     float s = (mm.max - mm.min) / 255.f;
-    float zp = nearbyintf(-128.f - mm.min / s);  // round-to-even
+    float zp = 0.f;
+    if (s >= std::numeric_limits<float>::min() && isfinite(s)) {
+      zp = nearbyintf(-128.f - mm.min / s);
+      if (fabsf(zp) > max_abs_azp) {
+        s = zp < 0.f ? mm.max / (127.f + max_abs_azp)
+                     : -mm.min / (128.f + max_abs_azp);
+        zp = copysignf(max_abs_azp, zp);
+      }
+    } else if (s >= 0.f) {
+      const float absmax = fmaxf(fabsf(mm.min), fabsf(mm.max));
+      s = mm.min == mm.max ? absmax : absmax / 127.f;
+      s = absmax == 0.f ? 1.f : fmaxf(s, std::numeric_limits<float>::min());
+    }
     scale_sh = s;
     azp_sh = azp_t(zp);
     scale_out[blockIdx.x] = s;
@@ -323,12 +336,14 @@ void dynamic_scaled_int8_quant(
                                            scales.mutable_data_ptr<float>(),
                                            hidden_size);
         } else {
+          const int max_centered = INT32_MAX / 128 / hidden_size;
+          const int max_abs_azp = std::max(0, max_centered - 128);
           vllm::dynamic_scaled_int8_azp_quant_kernel<scalar_t, float, int32_t>
               <<<grid, block, 0, stream>>>(input.const_data_ptr<scalar_t>(),
                                            out.mutable_data_ptr<int8_t>(),
                                            scales.mutable_data_ptr<float>(),
                                            azp->mutable_data_ptr<int32_t>(),
-                                           hidden_size);
+                                           hidden_size, max_abs_azp);
         }
       });
 }
