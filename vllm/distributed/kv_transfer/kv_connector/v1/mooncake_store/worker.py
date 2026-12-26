@@ -1664,22 +1664,6 @@ class _StoreLookupMetadata(KVConnectorHandshakeMetadata):
     partial_hash_hits: bool
     layout: dict[str, Any]
 
-    def matches(self, rank: dict[str, Any]) -> bool:
-        groups = self.layout["groups"]
-        return (
-            self.hash_block_size == rank["hash_block_size"]
-            and self.partial_hash_hits == rank["partial_hash_hits"]
-            and len(groups) == len(rank["groups"])
-            and all(
-                group["group_idx"] == local["group_idx"]
-                and group["object_prefixes"]
-                and group["chunk_tokens"] > 0
-                and group["chunk_tokens"] % self.hash_block_size == 0
-                and local["block_size"] % group["chunk_tokens"] == 0
-                for group, local in zip(groups, rank["groups"], strict=True)
-            )
-        )
-
 
 def _is_static_master(address: str) -> bool:
     """Only disclose a bare host and port, never a URL or credentials."""
@@ -2456,7 +2440,6 @@ class MooncakeStoreWorker:
             self.coord.enable_partial_hash_hits,
             {
                 "data_master": config.master_server_address,
-                "backend_id": config.master_server_address,
                 "tenant_id": config.tenant_id,
                 "allow_mixed_media": callable(
                     getattr(self.store, "batch_get_into_multi_buffers", None)

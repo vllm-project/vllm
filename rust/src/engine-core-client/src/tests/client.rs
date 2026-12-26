@@ -4595,7 +4595,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let ready_response: EngineCoreReadyResponse =
         rmp_serde::from_slice(&hex::decode(ready_response_hex).unwrap()).unwrap();
     let mut legacy_ready = serde_json::to_value(&ready_response).unwrap();
-    legacy_ready.as_object_mut().unwrap().remove("kv_routing_capabilities");
+    legacy_ready.as_object_mut().unwrap().remove("kv_cache_groups");
+    legacy_ready.as_object_mut().unwrap().remove("kv_cache_lookup");
     legacy_ready.as_object_mut().unwrap().remove("effective_attention_block_size");
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
@@ -4610,7 +4611,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
-    assert!(legacy_ready.kv_routing_capabilities.is_none());
+    assert!(legacy_ready.kv_cache_groups.is_empty());
+    assert!(legacy_ready.kv_cache_lookup.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(!legacy_ready.is_kv_consumer);
@@ -4683,10 +4685,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             num_lookahead_tokens: 1,
         })
     );
-    assert_eq!(
-        ready_response.kv_routing_capabilities,
-        Some(serde_json::json!({"rank": 0, "publisher_topic": "kv"}))
-    );
+    assert_eq!(ready_response.kv_cache_groups[0].kind, "full_attention");
+    assert!(ready_response.kv_cache_lookup.unwrap().partial_hash_hits);
     let kv_events_config = ready_response.kv_events_config.expect("KV events config should decode");
     assert!(kv_events_config.enable_kv_cache_events);
     assert_eq!(kv_events_config.publisher, "zmq");

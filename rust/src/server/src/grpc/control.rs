@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
@@ -589,53 +589,83 @@ impl pb::control_server::Control for ControlServiceImpl {
     }
 }
 
-/// Keep discovery usable with older engines. Never pair a partial layout
-/// with the frontend's full set of publishers, even during rolling upgrades.
 pub(super) fn kv_event_discovery(
     ready: &[&EngineCoreReadyResponse],
 ) -> pb::GetKvEventSourcesResponse {
     use prost::Message as _;
 
+    const MAX_SIZE: usize = 4 * 1024 * 1024;
     let mut response = pb::GetKvEventSourcesResponse {
         sources: ready.iter().flat_map(|response| kv_event_sources(response)).collect(),
-        kv_routing_capabilities_json: kv_routing_capabilities(ready),
+        cache_metadata: Some(kv_cache_metadata(ready, true).unwrap_or_default()),
     };
-    // Store prefixes grow with the number of shards. Preserve discovery
-    // for clients using the default gRPC receive limit, including old clients.
-    if response.encoded_len() > 4 * 1024 * 1024 {
-        response.kv_routing_capabilities_json = None;
+    // Stay within the default gRPC receive limit. Store prefixes are optional,
+    // but dropping prefill backoff would change the meaning of the remaining data.
+    if response.encoded_len() > MAX_SIZE {
+        response.cache_metadata = Some(kv_cache_metadata(ready, false).unwrap_or_default());
+        if response.encoded_len() > MAX_SIZE {
+            response.cache_metadata = Some(pb::KvCacheMetadata::default());
+        }
     }
     response
 }
 
-fn kv_routing_capabilities(ready: &[&EngineCoreReadyResponse]) -> Option<String> {
-    #[derive(serde::Serialize)]
-    struct Layout<'a> {
-        schema_version: u32,
-        ranks: Vec<&'a JsonValue>,
-    }
-
-    let mut ranks = BTreeMap::new();
+// Never pair incomplete metadata with the frontend's full set of publishers.
+fn kv_cache_metadata(
+    ready: &[&EngineCoreReadyResponse],
+    include_store: bool,
+) -> Option<pb::KvCacheMetadata> {
+    let mut seen = HashSet::new();
+    let mut ranks = Vec::with_capacity(ready.len());
     for engine in ready {
         let rank = engine.data_parallel_rank;
         let publisher = kv_publisher(engine)?;
-        let report = engine.kv_routing_capabilities.as_ref()?;
-        if publisher.topic.is_empty()
-            || report.get("rank")?.as_u64()? != u64::from(rank)
-            || report.get("publisher_topic")?.as_str()? != publisher.topic
-            || ranks.insert(rank, report).is_some()
+        let prefix = engine.prefix_hash_config.as_ref()?;
+        let lookup = engine.kv_cache_lookup.as_ref()?;
+        let groups = &engine.kv_cache_groups;
+        if !seen.insert(rank)
+            || publisher.topic.is_empty()
+            // Do not disclose the private root used by non-cryptographic hashes.
+            || !matches!(prefix.hash_algo.as_str(), "sha256" | "sha256_cbor")
+            || prefix.none_hash.0.len() != 32
+            || groups.is_empty()
+            || groups.len() != lookup.window_reaches.len()
+            || lookup.draft_window_groups.iter().any(|&id| id as usize >= groups.len())
         {
             return None;
         }
+        let mut metadata = Vec::with_capacity(groups.len());
+        for (index, group) in groups.iter().enumerate() {
+            if group.group_idx as usize != index {
+                return None;
+            }
+            metadata.push(pb::KvCacheGroup {
+                group_idx: group.group_idx,
+                kind: group.kind.clone(),
+                block_size: group.block_size,
+                sliding_window: group.sliding_window,
+                window_reach: lookup.window_reaches[index],
+                draft_window: lookup.draft_window_groups.contains(&group.group_idx),
+            });
+        }
+        ranks.push(pb::KvCacheRank {
+            rank,
+            publisher_topic: publisher.topic.clone(),
+            hash_algorithm: prefix.hash_algo.clone(),
+            root_hash: prefix.none_hash.0.clone(),
+            hash_block_size: prefix.hash_block_size.try_into().ok()?,
+            hash_lookahead_tokens: prefix.num_lookahead_tokens.try_into().ok()?,
+            scheduled_spec_tokens: lookup.scheduled_spec_tokens,
+            partial_hash_hits: lookup.partial_hash_hits,
+            groups: metadata,
+            connector_metadata_json: lookup
+                .connector_metadata
+                .as_ref()
+                .filter(|data| include_store || data.get("mooncake_store").is_none())
+                .map(ToString::to_string),
+        });
     }
-    if ranks.is_empty() {
-        return None;
-    }
-    serde_json::to_string(&Layout {
-        schema_version: 1,
-        ranks: ranks.into_values().collect(),
-    })
-    .ok()
+    Some(pb::KvCacheMetadata { ranks })
 }
 
 fn kv_publisher(response: &EngineCoreReadyResponse) -> Option<&KvEventsConfig> {

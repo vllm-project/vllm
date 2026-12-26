@@ -3116,13 +3116,9 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     groups = lookup.layout["groups"]
     # The non-cacheable ring between full attention and Mamba has no keys.
     assert [(g["group_idx"], g["chunk_tokens"]) for g in groups] == [(0, 800), (2, 800)]
-    rank = dict(
-        hash_block_size=400,
-        partial_hash_hits=True,
-        groups=[dict(group_idx=i, block_size=800) for i in (0, 2)],
-    )
-    assert lookup.matches(rank)
-    assert not lookup.matches({**rank, "hash_block_size": 16})
+    assert lookup.hash_block_size == 400
+    assert lookup.partial_hash_hits
+    assert "backend_id" not in lookup.layout
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     hashes = _hashes(b"x" * 32, b"y" * 32)
     assert owner.connector_worker is not None

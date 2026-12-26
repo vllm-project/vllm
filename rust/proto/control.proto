@@ -234,9 +234,37 @@ message StopProfileResponse {}
 message GetKvEventSourcesRequest {}
 message GetKvEventSourcesResponse {
   repeated KvEventSource sources = 1;
-  // Versioned KV lookup policies for all advertised DP ranks, keyed by
-  // rank and publisher topic. Absent if any engine lacks a compatible report.
-  optional string kv_routing_capabilities_json = 2;
+  reserved 2;
+  // Absent on older servers. An empty list of ranks means metadata is unavailable.
+  KvCacheMetadata cache_metadata = 3;
+}
+
+message KvCacheMetadata {
+  repeated KvCacheRank ranks = 1;
+}
+
+message KvCacheRank {
+  uint32 rank = 1;
+  string publisher_topic = 2;
+  string hash_algorithm = 3;
+  bytes root_hash = 4;
+  uint32 hash_block_size = 5;
+  uint32 hash_lookahead_tokens = 6;
+  uint32 scheduled_spec_tokens = 7;
+  bool partial_hash_hits = 8;
+  repeated KvCacheGroup groups = 9;
+  optional string connector_metadata_json = 10;
+}
+
+message KvCacheGroup {
+  uint32 group_idx = 1;
+  string kind = 2;
+  uint32 block_size = 3;
+  optional uint32 sliding_window = 4;
+  // Past tokens retained by the engine, including additional speculative reach.
+  optional uint32 window_reach = 5;
+  // A draft window is anchored at the end of the request.
+  bool draft_window = 6;
 }
 
 message KvEventSource {

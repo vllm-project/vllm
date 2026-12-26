@@ -581,7 +581,8 @@ class EngineCoreReadyResponse:
     kv_cache_size_tokens: int | None = None
     kv_cache_max_concurrency: float | None = None
     kv_events_config: KVEventsConfig | None = None
-    kv_routing_capabilities: dict | None = None
+    kv_cache_groups: list[dict] = field(default_factory=list)
+    kv_cache_lookup: dict | None = None
     weight_transfer_backend: str | None = None
     enable_sleep_mode: bool = False
     supports_draft_weight_updates: bool = False
@@ -643,7 +644,14 @@ ready_response = EngineCoreReadyResponse(
         max_queue_size=100_000,
         topic="kv",
     ),
-    kv_routing_capabilities={"rank": 0, "publisher_topic": "kv"},
+    kv_cache_groups=[{"group_idx": 0, "kind": "full_attention", "block_size": 16}],
+    kv_cache_lookup={
+        "scheduled_spec_tokens": 0,
+        "partial_hash_hits": True,
+        "window_reaches": [None],
+        "draft_window_groups": [],
+        "connector_metadata": None,
+    },
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},
         "cache_config": {"num_gpu_blocks": 1000, "gpu_memory_utilization": 0.9},

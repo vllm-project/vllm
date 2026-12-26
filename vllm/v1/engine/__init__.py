@@ -214,8 +214,8 @@ class EngineCoreReadyResponse:
     # Pooling task the frontend serves by default (`get_pooling_task`), which
     # selects the `/v1/embeddings` handler, for the same frontends.
     pooling_task: PoolingTask | None = None
-    # The local DP rank's KV event routing contract, when available.
-    kv_routing_capabilities: dict[str, Any] | None = None
+    # Effective lookup parameters not carried by the group and hash metadata.
+    kv_cache_lookup: dict[str, Any] | None = None
 
 
 class EngineCoreRequest(

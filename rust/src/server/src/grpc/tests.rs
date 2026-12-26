@@ -40,7 +40,7 @@ use vllm_engine_core_client::mock_engine::{
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{
-    EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
+    EngineCoreReadyResponse, KvCacheGroupMetadata, KvCacheLookup, KvEventsConfig, PrefixHashConfig,
 };
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
@@ -4028,44 +4028,70 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
             topic: format!("worker-{rank}"),
             frontend_endpoint: Some(format!("ipc:///tmp/kv-{rank}")),
         });
-        ready.kv_routing_capabilities = Some(serde_json::json!({
-            "rank": rank, "publisher_topic": format!("worker-{rank}"),
-            "groups": [{"kind": "full_attention", "block_size": 16}],
-        }));
+        ready.prefix_hash_config = Some(PrefixHashConfig {
+            hash_algo: "sha256_cbor".into(),
+            hash_block_size: 16,
+            none_hash: BlockHash(vec![7; 32]),
+            num_lookahead_tokens: 1,
+        });
+        ready.kv_cache_groups.push(KvCacheGroupMetadata {
+            group_idx: 0,
+            kind: "sliding_window".into(),
+            block_size: 16,
+            sliding_window: Some(32),
+        });
+        ready.kv_cache_lookup = Some(KvCacheLookup {
+            scheduled_spec_tokens: 2,
+            partial_hash_hits: false,
+            window_reaches: vec![Some(33)],
+            draft_window_groups: vec![0],
+            connector_metadata: None,
+        });
         ready
     };
-    let first = ready_for_rank(4);
+    let mut first = ready_for_rank(4);
     let mut second = ready_for_rank(5);
     let response = kv_event_discovery(&[&second, &first]);
     assert_eq!(response.sources.len(), 4);
-    let layout = response.kv_routing_capabilities_json.unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&layout).unwrap(),
-        serde_json::json!({
-            "schema_version": 1,
-            "ranks": [first.kv_routing_capabilities, second.kv_routing_capabilities],
-        }),
-    );
-    assert!(kv_event_discovery(&[&first, &first]).kv_routing_capabilities_json.is_none());
-    let mut disabled = first.clone();
-    disabled.kv_events_config.as_mut().unwrap().enable_kv_cache_events = false;
-    let partial = kv_event_discovery(&[&disabled, &second]);
-    assert!(partial.kv_routing_capabilities_json.is_none());
-    assert_eq!(partial.sources, kv_event_sources(&second));
-    for invalid in [
-        Some(serde_json::json!({
-            "rank": 5, "publisher_topic": "worker-5",
-            "mooncake_store": {"groups": [{"object_prefixes": ["a".repeat(4 * 1024 * 1024)]}]},
-        })),
-        None,
-        Some(serde_json::json!({"rank": 5, "publisher_topic": "stale"})),
-        Some(serde_json::json!({"rank": 1, "publisher_topic": "worker-5"})),
-    ] {
-        second.kv_routing_capabilities = invalid;
-        let fallback = kv_event_discovery(&[&second, &first]);
-        assert_eq!(fallback.sources, response.sources);
-        assert!(fallback.kv_routing_capabilities_json.is_none());
-    }
+    let ranks = response.cache_metadata.unwrap().ranks;
+    assert_eq!(ranks.len(), 2);
+    assert_eq!(ranks[0].rank, 5);
+    assert_eq!(ranks[0].publisher_topic, "worker-5");
+    assert_eq!(ranks[0].hash_lookahead_tokens, 1);
+    assert_eq!(ranks[0].scheduled_spec_tokens, 2);
+    assert_eq!(ranks[0].groups[0].window_reach, Some(33));
+    assert!(ranks[0].groups[0].draft_window);
+
+    let oversized = "a".repeat(4 * 1024 * 1024);
+    first.kv_cache_lookup.as_mut().unwrap().connector_metadata =
+        Some(serde_json::json!({"mooncake_store": {"prefix": oversized}}));
+    second.kv_cache_lookup.as_mut().unwrap().connector_metadata =
+        Some(serde_json::json!({"prefill_backoff": {"tokens": 1}}));
+    let reduced = kv_event_discovery(&[&second, &first]).cache_metadata.unwrap().ranks;
+    assert!(reduced[0].connector_metadata_json.is_some());
+    assert!(reduced[1].connector_metadata_json.is_none());
+
+    let unavailable = |engine: &EngineCoreReadyResponse| {
+        let result = kv_event_discovery(&[engine, &second]);
+        assert_eq!(result.sources.len(), 4);
+        assert!(result.cache_metadata.unwrap().ranks.is_empty());
+    };
+    unavailable(&second);
+    first.kv_cache_lookup.as_mut().unwrap().connector_metadata =
+        Some(serde_json::json!({"prefill_backoff": oversized}));
+    unavailable(&first);
+    first = ready_for_rank(4);
+    first.prefix_hash_config.as_mut().unwrap().hash_algo = "sha256".into();
+    let ranks = kv_event_discovery(&[&first]).cache_metadata.unwrap().ranks;
+    assert_eq!(ranks[0].hash_algorithm, "sha256");
+    first.prefix_hash_config.as_mut().unwrap().hash_algo = "xxhash_cbor".into();
+    unavailable(&first);
+    first = ready_for_rank(4);
+    first.kv_cache_groups.clear();
+    unavailable(&first);
+    first = ready_for_rank(4);
+    first.kv_cache_lookup = None;
+    unavailable(&first);
 }
 
 #[test]
