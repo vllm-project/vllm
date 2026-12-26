@@ -444,7 +444,9 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
         if isinstance(image, PILImage.Image):
             return ImageSize(*image.size)
         if isinstance(image, (np.ndarray, torch.Tensor)):
-            if image.ndim == 3 and image.shape[-1] in (1, 3, 4):
+            if isinstance(image, torch.Tensor) and _is_chw_image_tensor(image):
+                _, h, w = image.shape
+            elif image.ndim == 3 and image.shape[-1] in (1, 3, 4):
                 # HWC format (e.g. from np.array(PIL.Image) via
                 # _get_video_with_metadata).  PIL images are always
                 # channels-last.

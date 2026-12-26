@@ -356,6 +356,20 @@ def test_frame_size_hwc_chw(frame):
     assert items.get_frame_size(0) == (W, H)
 
 
+@pytest.mark.parametrize("with_metadata", [False, True])
+@pytest.mark.parametrize("shape", [(3, 16, 4), (3, 2, 1), (4, 16, 3), (1, 2, 1)])
+@pytest.mark.skip_global_cleanup
+def test_frame_size_narrow_chw_tensor(shape, with_metadata):
+    """Narrow PyTorch frames remain CHW when their width looks like channels."""
+    video = torch.zeros((2, *shape), dtype=torch.uint8)
+    data = (list(video), {}) if with_metadata else video
+    items = MultiModalDataParser().parse_mm_data({"video": data})["video"]
+
+    assert isinstance(items, VideoProcessorItems)
+    assert items.get_num_frames(0) == 2
+    assert items.get_frame_size(0) == (shape[2], shape[1])
+
+
 def test_video_with_metadata_tensor_passthrough():
     """Tensor frames pass through unchanged regardless of device: HF video
     processors accept tensors, and device-resident frames (e.g. NVDEC-decoded)
