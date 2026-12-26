@@ -18,6 +18,7 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmSlice, SliceSpec,
 };
 
+use super::models::rgb_image;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
@@ -171,8 +172,8 @@ impl MultimodalModelInfo {
 
             let frames = clip.materialized_frames().map_err(|error| multimodal!("{error}"))?;
             if needs_frame_indices {
-                let frames = frames.iter().map(|frame| frame.to_rgb8()).collect::<Vec<_>>();
-                let frame_refs = frames
+                let rgb_frames: Vec<_> = frames.iter().map(rgb_image).collect();
+                let frame_refs = rgb_frames
                     .iter()
                     .map(|frame| RgbFrameRef {
                         width: frame.width(),

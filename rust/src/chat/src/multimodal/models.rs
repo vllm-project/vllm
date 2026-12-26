@@ -11,6 +11,9 @@
 //! The default item limits hold vLLM's own per-model serving defaults, which
 //! stay here whichever crate provides the spec.
 
+use std::borrow::Cow;
+
+use image::{DynamicImage, RgbImage};
 use llm_multimodal::PreProcessorConfig;
 
 use super::{MmModality, MultimodalRegistry};
@@ -66,6 +69,14 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     registry
         .preprocess_images_separately("mistral3")
         .preprocess_images_separately("llava");
+}
+
+/// Borrow RGB8 frames; convert other image variants.
+pub(super) fn rgb_image(image: &DynamicImage) -> Cow<'_, RgbImage> {
+    match image {
+        DynamicImage::ImageRgb8(rgb) => Cow::Borrowed(rgb),
+        _ => Cow::Owned(image.to_rgb8()),
+    }
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.
