@@ -854,7 +854,7 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 class AiterMxfp4Experts(AiterExperts):
     """MXFP4 weights with AITER's default activation policy, or separated
-    MXFP4 activations. gfx950-only (not gfx1250)."""
+    MXFP4 activations. gfx950 (not gfx1250), and gfx942 for SiTU a16w4/a8w4."""
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -900,6 +900,21 @@ class AiterMxfp4Experts(AiterExperts):
                 guinterleave,
             )
             w2_scale = e8m0_shuffle(w2_scale_raw.view(-1, w2_scale_raw.shape[-1]))
+            from vllm.platforms.rocm import get_cdna_version
+
+            if (
+                get_cdna_version() == 3
+                and rocm_aiter_ops.get_fused_moe_situv2_activation() == "a8w4"
+            ):
+                # The relaid W1 and its scale are tagged a8w4_gfx942_layout,
+                # which AITER checks; replace_parameter keeps the tag.
+                from aiter.ops.shuffle import (
+                    shuffle_scale_a8w4_gfx942,
+                    shuffle_weight_a8w4_gfx942,
+                )
+
+                w13 = shuffle_weight_a8w4_gfx942(w13)
+                w13_scale = shuffle_scale_a8w4_gfx942(w13_scale)
             w13.is_shuffled = True
             w2.is_shuffled = True
             return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
@@ -990,7 +1005,7 @@ class AiterMxfp4Experts(AiterExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        from vllm.platforms.rocm import on_gfx950, on_gfx1250
+        from vllm.platforms.rocm import get_cdna_version
 
         SUPPORTED_W_A = [
             (kMxfp4Static, None),
@@ -998,7 +1013,8 @@ class AiterMxfp4Experts(AiterExperts):
         ]
         if (weight_key, activation_key) not in SUPPORTED_W_A:
             return False
-        return on_gfx950() and not on_gfx1250()
+        cdna = get_cdna_version()
+        return cdna == 4 or (cdna == 3 and activation_key is None)
 
     @staticmethod
     def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
@@ -1033,6 +1049,13 @@ class AiterMxfp4Experts(AiterExperts):
         )
         if not supported:
             return supported, reason
+        from vllm.platforms.rocm import get_cdna_version
+
+        if get_cdna_version() == 3:
+            if moe_config.activation != MoEActivation.SITU:
+                return False, "gfx942 AITER MXFP4 MoE supports only SiTU"
+            if rocm_aiter_ops.get_fused_moe_situv2_activation() == "a4w4":
+                return False, "gfx942 has no AITER a4w4 SiTUv2 kernels"
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
