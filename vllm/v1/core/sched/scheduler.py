@@ -492,6 +492,7 @@ class Scheduler(SchedulerInterface):
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
         self.adaptive_prefill: AdaptivePrefillController | None = None
+        self._adaptive_prefill_step_seq = 0
         if self.scheduler_config.adaptive_prefill:
             if (
                 not self.scheduler_config.enable_chunked_prefill
@@ -1930,8 +1931,19 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             if adaptive_budget is not None and total_num_scheduled_tokens > 0:
                 assert self.adaptive_prefill is not None
+                # id(scheduler_output) is not a safe step key here: this
+                # dict key outlives the object (it isn't held via the dict),
+                # so once a SchedulerOutput is freed, CPython can hand its
+                # address to an unrelated later one, colliding with a
+                # pending entry that was never completed (e.g. an aborted
+                # step). A monotonic counter, correlated by tagging this
+                # exact instance, can't collide regardless of GC timing.
+                self._adaptive_prefill_step_seq += 1
+                scheduler_output.adaptive_prefill_step_id = (
+                    self._adaptive_prefill_step_seq
+                )
                 self.adaptive_prefill.commit(
-                    id(scheduler_output),
+                    self._adaptive_prefill_step_seq,
                     adaptive_budget,
                     num_scheduled_tokens,
                     adaptive_contexts,
@@ -2397,10 +2409,12 @@ class Scheduler(SchedulerInterface):
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
         if self.adaptive_prefill is not None:
-            self.adaptive_prefill.complete(
-                id(scheduler_output),
-                model_runner_output.adaptive_prefill_device_ms,
-            )
+            step_id = getattr(scheduler_output, "adaptive_prefill_step_id", None)
+            if step_id is not None:
+                self.adaptive_prefill.complete(
+                    step_id,
+                    model_runner_output.adaptive_prefill_device_ms,
+                )
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
