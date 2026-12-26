@@ -28,7 +28,7 @@ pub async fn authenticate_api_key(
         return next.run(req).await;
     }
 
-    if verify_token(req.headers().get(AUTHORIZATION), state.api_key_hashes()) {
+    if verify_token(req.headers().get_all(AUTHORIZATION), state.api_key_hashes()) {
         return next.run(req).await;
     }
 
@@ -43,10 +43,16 @@ fn requires_auth(path: &str) -> bool {
     GUARDED_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
 }
 
-fn verify_token(authorization: Option<&HeaderValue>, api_key_hashes: &[ApiKeyHash]) -> bool {
-    let Some(authorization) = authorization else {
-        return false;
-    };
+fn verify_token<'a>(
+    authorizations: impl IntoIterator<Item = &'a HeaderValue>,
+    api_key_hashes: &[ApiKeyHash],
+) -> bool {
+    authorizations
+        .into_iter()
+        .any(|authorization| header_token_matches(authorization, api_key_hashes))
+}
+
+fn header_token_matches(authorization: &HeaderValue, api_key_hashes: &[ApiKeyHash]) -> bool {
     let Ok(authorization) = authorization.to_str() else {
         return false;
     };
@@ -79,8 +85,35 @@ fn constant_time_eq(left: &ApiKeyHash, right: &ApiKeyHash) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use axum::http::HeaderMap;
+    use axum::http::header::AUTHORIZATION;
+
+    use super::{constant_time_eq, verify_token};
     use crate::state::hash_api_key;
+
+    fn headers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(AUTHORIZATION, value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn verify_token_accepts_valid_key_in_any_header() {
+        let hashes = [hash_api_key("secret")];
+
+        let request = headers(&["Bearer other-service", "Bearer secret"]);
+        assert!(verify_token(request.get_all(AUTHORIZATION), &hashes));
+
+        let request = headers(&["Bearer other-service", "Bearer nope"]);
+        assert!(!verify_token(request.get_all(AUTHORIZATION), &hashes));
+
+        assert!(!verify_token(
+            HeaderMap::new().get_all(AUTHORIZATION),
+            &hashes
+        ));
+    }
 
     #[test]
     fn constant_time_eq_checks_sha256_digests() {
