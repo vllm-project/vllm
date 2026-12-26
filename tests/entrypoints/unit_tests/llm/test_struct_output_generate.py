@@ -780,6 +780,19 @@ def test_structured_output_with_reasoning_matrices(
             output_json = json.loads(content)
             jsonschema.validate(instance=output_json, schema=reasoning_schema)
 
+        if "Qwen3" in model_name:
+            # A model that always prefers to stop still has to answer.
+            sampling_params = SamplingParams(
+                temperature=0,
+                max_tokens=8192,
+                logit_bias={tokenizer.eos_token_id: 100},
+                structured_outputs=StructuredOutputsParams(json=reasoning_schema),
+            )
+            (output,) = runner.llm.generate([reasoning_prompt], sampling_params)
+            _, content = run_reasoning_extraction(reasoner, [output.outputs[0].text])
+            assert content is not None
+            jsonschema.validate(instance=json.loads(content), schema=reasoning_schema)
+
 
 @pytest.mark.parametrize("model_name, tokenizer_mode", PARAMS_MODELS_TOKENIZER_MODE)
 def test_structured_output_auto_mode(

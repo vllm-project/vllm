@@ -106,6 +106,9 @@ def test_xgrammar_validate_tokens_stops_at_termination(capfd):
 class _EngineReasonerStub(ParserEngineReasoningAdapter):
     """Adapter-typed reasoner with a fixed end-token set and no real engine."""
 
+    reasoning_start_str = None
+    reasoning_end_str = None
+
     def __init__(self, end_token_ids):
         self._end_token_ids = frozenset(end_token_ids)
         self.windows: list[list[int]] = []
