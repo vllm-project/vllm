@@ -28,6 +28,7 @@ from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.cudagraph_warmup import should_warmup_once_per_regime
 
 logger = init_logger(__name__)
 
@@ -223,7 +224,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         # The eager run before each capture compiles the stock stages' kernels.
         "an eager warm-up before every CUDA graph capture "
         "(VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME unset)": (
-            not envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME
+            not should_warmup_once_per_regime(vllm_config)
         ),
         "no LoRA or batch invariance, and no KV transfer other than "
         + " or ".join(STEP_LEVEL_KV_CONNECTORS)

@@ -9,24 +9,45 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import Gemma3Config
+from transformers import (
+    Gemma3Config,
+    LlamaConfig,
+    MiniMaxM3VLTextConfig,
+    Qwen3_5TextConfig,
+)
 
 from vllm.config import (
     CompilationConfig,
     CompilationMode,
     CUDAGraphMode,
+    DeviceConfig,
+    KVTransferConfig,
+    LoRAConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
 from vllm.distributed.device_communicators import pynccl_allocator
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
+from vllm.v1.worker.gpu.cudagraph_warmup import (
+    _FLASHINFER_BACKEND,
+    _GDN_ATTENTION_BACKEND,
+    _MINIMAX_M3_INDEXER_MSA_BACKEND,
+    _MINIMAX_M3_MSA_BACKENDS,
+    _MINIMAX_M3_NVFP4_BACKENDS,
+    _uses_flashinfer_cublaslt,
+    descs_to_warm,
+    should_warmup_once_per_regime,
+)
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -166,6 +187,265 @@ def test_descs_to_warm_preserves_each_regime(monkeypatch, once):
 
     selected = descs_to_warm(descs, config, max_num_reqs=8)
     assert selected == set(largest if once else descs)
+
+
+def _auto_once_config(tmp_path, architecture: str = "Qwen3_5ForCausalLM") -> VllmConfig:
+    config_cls = {
+        "Qwen3_5ForCausalLM": Qwen3_5TextConfig,
+        "Qwen3_5MoeForConditionalGeneration": Qwen3_5TextConfig,
+        "MiniMaxM3SparseForCausalLM": MiniMaxM3VLTextConfig,
+        "MiniMaxM3SparseForConditionalGeneration": MiniMaxM3VLTextConfig,
+        "LlamaForCausalLM": LlamaConfig,
+    }[architecture]
+    config_cls(architectures=[architecture]).save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path), tokenizer_mode="skip", max_model_len=128, seed=0
+    )
+    config = VllmConfig(
+        model_config=model_config,
+        device_config=DeviceConfig(device="cuda"),
+        parallel_config=ParallelConfig(),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE,
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        ),
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    config.kernel_config.enable_flashinfer_autotune = True
+    return config
+
+
+def _mock_sm100(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "vllm._custom_ops.cutlass_scaled_mm_supports_fp8", lambda capability: False
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda family: family == 100
+    )
+    for name in (
+        "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",
+        "VLLM_USE_DEEP_GEMM",
+        "VLLM_MOE_USE_DEEP_GEMM",
+        "VLLM_BATCH_INVARIANT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "relax")
+
+
+@pytest.mark.parametrize(
+    ("architecture", "backends"),
+    [
+        (
+            "Qwen3_5MoeForConditionalGeneration",
+            {_FLASHINFER_BACKEND, _GDN_ATTENTION_BACKEND},
+        ),
+        ("MiniMaxM3SparseForConditionalGeneration", _MINIMAX_M3_NVFP4_BACKENDS),
+        ("MiniMaxM3SparseForConditionalGeneration", _MINIMAX_M3_MSA_BACKENDS),
+    ],
+)
+def test_auto_once_dedups_warmup_for_validated_configs(
+    tmp_path, monkeypatch, architecture, backends
+):
+    _mock_sm100(monkeypatch)
+    config = _auto_once_config(tmp_path, architecture)
+    assert should_warmup_once_per_regime(config, backends)
+
+    widest = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 8, uniform_token_count=1)
+    descs = [widest, replace(widest, num_tokens=4, num_reqs=4)]
+    assert descs_to_warm(
+        descs,
+        config.compilation_config,
+        8,
+        config,
+        backends,
+    ) == {widest}
+
+
+@pytest.mark.parametrize(
+    ("disqualifier", "backends"),
+    [
+        ("expert_parallel", {_FLASHINFER_BACKEND}),
+        ("data_parallel", {_FLASHINFER_BACKEND}),
+        ("pipeline_parallel", {_FLASHINFER_BACKEND}),
+        ("decode_context_parallel", {_FLASHINFER_BACKEND}),
+        ("prefill_context_parallel", {_FLASHINFER_BACKEND}),
+        ("ubatching", {_FLASHINFER_BACKEND}),
+        ("speculative", {_FLASHINFER_BACKEND}),
+        ("lora", {_FLASHINFER_BACKEND}),
+        ("specialized_decode", {_FLASHINFER_BACKEND}),
+        ("non_sm100", {_FLASHINFER_BACKEND}),
+        ("non_cuda", {_FLASHINFER_BACKEND}),
+        ("compile", {_FLASHINFER_BACKEND}),
+        ("no_cudagraph", {_FLASHINFER_BACKEND}),
+        ("kv_transfer", {_FLASHINFER_BACKEND}),
+        ("batch_invariant", {_FLASHINFER_BACKEND}),
+        ("jit_warmup", {_FLASHINFER_BACKEND}),
+        ("cutedsl_warmup", {_FLASHINFER_BACKEND}),
+        ("autotune", {_FLASHINFER_BACKEND}),
+        ("deep_gemm_relax", {_FLASHINFER_BACKEND}),
+        ("flashinfer_cublaslt", {_FLASHINFER_BACKEND}),
+        ("unsupported_arch", {_FLASHINFER_BACKEND}),
+        ("other_attention", {("other", "Backend")}),
+        ("mixed_attention", {("other", "Backend"), _FLASHINFER_BACKEND}),
+        ("qwen_missing_flashinfer", {_GDN_ATTENTION_BACKEND}),
+        ("qwen_with_minimax_backends", _MINIMAX_M3_MSA_BACKENDS),
+        ("minimax_with_qwen_backends", {_FLASHINFER_BACKEND, _GDN_ATTENTION_BACKEND}),
+        (
+            "minimax_triton",
+            {
+                (
+                    "vllm.models.minimax_m3.common.sparse_attention",
+                    "MiniMaxM3SparseBackend",
+                ),
+                _MINIMAX_M3_INDEXER_MSA_BACKEND,
+            },
+        ),
+        (
+            "minimax_cutlass",
+            {
+                (
+                    "vllm.models.minimax_m3.nvidia.sparse_attention_msa",
+                    "MiniMaxM3SparseCutlassBackend",
+                ),
+                _MINIMAX_M3_INDEXER_MSA_BACKEND,
+            },
+        ),
+        (
+            "minimax_flashinfer_sm90",
+            {
+                (
+                    "vllm.models.minimax_m3.nvidia.sparse_attention_flashinfer",
+                    "MiniMaxM3SparseFlashInferBackend",
+                ),
+                (
+                    "vllm.models.minimax_m3.nvidia.indexer_flashinfer",
+                    "MiniMaxM3IndexerFlashInferBackend",
+                ),
+            },
+        ),
+        ("minimax_mixed_backends", {_FLASHINFER_BACKEND, *_MINIMAX_M3_MSA_BACKENDS}),
+        (
+            "minimax_missing_indexer",
+            {
+                (
+                    "vllm.models.minimax_m3.nvidia.sparse_attention_msa",
+                    "MiniMaxM3SparseMSABackend",
+                )
+            },
+        ),
+        ("unknown_attention", None),
+    ],
+)
+def test_auto_once_rejects_unvalidated_configs(
+    tmp_path, monkeypatch, disqualifier, backends
+):
+    _mock_sm100(monkeypatch)
+    if disqualifier == "unsupported_arch":
+        architecture = "LlamaForCausalLM"
+    elif disqualifier.startswith("minimax_"):
+        architecture = "MiniMaxM3SparseForConditionalGeneration"
+    else:
+        architecture = "Qwen3_5ForCausalLM"
+    config = _auto_once_config(tmp_path, architecture)
+    parallel = config.parallel_config
+    kernel = config.kernel_config
+    if disqualifier == "expert_parallel":
+        parallel.enable_expert_parallel = True
+    elif disqualifier == "data_parallel":
+        parallel.data_parallel_size = 2
+    elif disqualifier == "pipeline_parallel":
+        parallel.pipeline_parallel_size = 2
+    elif disqualifier == "decode_context_parallel":
+        parallel.decode_context_parallel_size = 2
+    elif disqualifier == "prefill_context_parallel":
+        parallel.prefill_context_parallel_size = 2
+    elif disqualifier == "ubatching":
+        parallel.enable_dbo = True
+    elif disqualifier == "speculative":
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=1
+        )
+    elif disqualifier == "lora":
+        config.lora_config = LoRAConfig()
+    elif disqualifier == "specialized_decode":
+        config.additional_config = {"decode_backend": "latency_specialized"}
+    elif disqualifier == "non_sm100":
+        monkeypatch.setattr(
+            current_platform, "is_device_capability_family", lambda family: False
+        )
+    elif disqualifier == "non_cuda":
+        monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    elif disqualifier == "compile":
+        config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    elif disqualifier == "no_cudagraph":
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    elif disqualifier == "kv_transfer":
+        config.kv_transfer_config = KVTransferConfig()
+    elif disqualifier == "batch_invariant":
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    elif disqualifier == "jit_warmup":
+        kernel.enable_jit_warmup = False
+    elif disqualifier == "cutedsl_warmup":
+        kernel.enable_cutedsl_warmup = False
+    elif disqualifier == "autotune":
+        kernel.enable_flashinfer_autotune = False
+    elif disqualifier == "deep_gemm_relax":
+        kernel.moe_backend = "deep_gemm"
+    elif disqualifier == "flashinfer_cublaslt":
+        config.model_config.quantization = "fp8"
+        config.quant_config = Fp8Config()
+
+    assert not should_warmup_once_per_regime(config, backends)
+
+
+@pytest.mark.parametrize(
+    ("value", "eligible", "expected"), [("0", True, False), ("1", False, True)]
+)
+def test_capture_warmup_explicit_override(
+    tmp_path, monkeypatch, value, eligible, expected
+):
+    _mock_sm100(monkeypatch)
+    architecture = "Qwen3_5ForCausalLM" if eligible else "LlamaForCausalLM"
+    config = _auto_once_config(tmp_path, architecture)
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", value)
+    backends = {_FLASHINFER_BACKEND} if eligible else None
+    assert should_warmup_once_per_regime(config, backends) is expected
+
+
+def test_auto_once_allows_deep_gemm_with_full_warmup(tmp_path, monkeypatch):
+    _mock_sm100(monkeypatch)
+    config = _auto_once_config(tmp_path)
+    config.kernel_config.moe_backend = "deep_gemm"
+    monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "full")
+    assert should_warmup_once_per_regime(config, {_FLASHINFER_BACKEND})
+
+
+@pytest.mark.parametrize(
+    ("quantization", "weight_block_size", "expected"),
+    [
+        ("compressed-tensors", None, True),
+        ("mxfp8", None, False),
+        ("fp8", [128, 128], False),
+    ],
+)
+def test_flashinfer_cublaslt_quantization_gate(
+    tmp_path, monkeypatch, quantization, weight_block_size, expected
+):
+    _mock_sm100(monkeypatch)
+    config = _auto_once_config(tmp_path)
+    config.model_config.quantization = quantization
+    if quantization == "mxfp8":
+        config.quant_config = ModelOptMxFp8Config(
+            is_checkpoint_mxfp8_serialized=True,
+            kv_cache_quant_algo="FP8",
+            exclude_modules=[],
+            moe_quant_algo="NVFP4",
+        )
+    else:
+        config.quant_config = Fp8Config(weight_block_size=weight_block_size)
+
+    assert _uses_flashinfer_cublaslt(config) is expected
 
 
 def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(

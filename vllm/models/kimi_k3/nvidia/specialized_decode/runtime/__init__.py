@@ -105,6 +105,7 @@ def unsupported(vllm_config) -> str | None:
     from vllm import envs
     from vllm.config import CompilationMode, CUDAGraphMode
     from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu.cudagraph_warmup import should_warmup_once_per_regime
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
     text = vllm_config.model_config.hf_text_config
@@ -187,7 +188,7 @@ def unsupported(vllm_config) -> str | None:
             spec is not None
             and spec.method == "dspark"
             and parallel.decode_context_parallel_size > 1
-            and envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME,
+            and should_warmup_once_per_regime(vllm_config),
             (
                 "DSpark with decode context parallelism without an eager warm-up "
                 "before every CUDA graph capture "

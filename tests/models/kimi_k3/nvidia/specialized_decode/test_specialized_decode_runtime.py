@@ -8,12 +8,16 @@ from vllm.config import (
     CacheConfig,
     CompilationConfig,
     CUDAGraphMode,
+    DeviceConfig,
     ModelConfig,
     ParallelConfig,
     SpeculativeConfig,
     VllmConfig,
 )
-from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import unsupported
+from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
+    specialized_decode_config,
+    unsupported,
+)
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.k3_dspark import K3DSparkConfig
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
@@ -24,6 +28,13 @@ WARMUP_ONCE_DCP_REASON = (
     "DSpark with decode context parallelism without an eager warm-up before every "
     "CUDA graph capture (VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME unset)"
 )
+
+
+@pytest.fixture(autouse=True)
+def _disable_cuda_only_fp8_probe(monkeypatch):
+    monkeypatch.setattr(
+        "vllm._custom_ops.cutlass_scaled_mm_supports_fp8", lambda capability: False
+    )
 
 
 def _dspark_config(tmp_path, dcp: int) -> VllmConfig:
@@ -80,6 +91,7 @@ def _dspark_config(tmp_path, dcp: int) -> VllmConfig:
         model_config=model_config,
         parallel_config=parallel_config,
         speculative_config=speculative_config,
+        device_config=DeviceConfig(device="cuda"),
         cache_config=CacheConfig(cache_dtype="fp8", enable_prefix_caching=False),
         compilation_config=CompilationConfig(
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
@@ -108,3 +120,22 @@ def test_dspark_dcp_requires_eager_warmup_before_every_capture(
     )
 
     assert unsupported(_dspark_config(tmp_path, dcp)) == expected
+
+
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_dspark_dcp_warmup_once_tri_state(tmp_path, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", value)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda family: family == 100
+    )
+    config = _dspark_config(tmp_path, dcp=8)
+    config.additional_config = {"decode_backend": "latency_specialized"}
+
+    if value == "1":
+        with pytest.raises(ValueError, match="VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME"):
+            specialized_decode_config(config)
+    else:
+        assert specialized_decode_config(config).dcp == 8
