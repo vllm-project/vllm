@@ -62,7 +62,7 @@ Set `--decode-context-parallel-size 1` on both sides.
 
 If D needs projected draft context KV (e.g. DSpark), configure the same drafter on P. Mooncake checks that P can project the required KV but does not check the drafter's identity.
 
-On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolution state shape. If D reserves one Mamba scratch block per draft token, leave `prefill_skip_draft_verification` disabled on P. Enabling it removes P's scratch blocks even at the same draft depth.
+On Qwen3.5, match `num_speculative_tokens` because it changes the GDN convolution state shape. In request and pull modes, leave `prefill_skip_draft_verification` disabled on P if D reserves Mamba scratch blocks.
 
 ### Recurrent state
 
@@ -70,4 +70,4 @@ For Qwen3.5 GDN, leave ReplaySSM disabled on both sides. vLLM rejects `--use-rep
 
 Request and pull shard the GDN convolution's Q, K and V channels independently and the recurrent state by value head. Layerwise transfer requires equal TP sizes for all recurrent and ring states.
 
-Match the global shape and dtype of each state component. Allocate the same number of Mamba scratch blocks on both sides. Request and pull do not check the scratch block count.
+Match the global shape and dtype of each state component. Request and pull require the same number of Mamba scratch blocks on both sides but do not check the count. Layerwise mode transfers only the running state, so the counts can differ.
