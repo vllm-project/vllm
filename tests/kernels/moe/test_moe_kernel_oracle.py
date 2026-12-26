@@ -1060,20 +1060,25 @@ def _convert_nvfp4_activation_scales(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The activation scales `backend` gets, converted with zero weights."""
     fp8 = torch.float8_e4m3fn
-    out = convert_to_nvfp4_moe_kernel_format(
-        nvfp4_backend=backend,
-        layer=_nvfp4_routed_experts(),
-        w13=torch.zeros(4, 128, 64, dtype=torch.uint8),
-        w13_scale=torch.ones(4, 128, 8).to(fp8),
-        w13_scale_2=torch.ones(4),
-        a13_scale=torch.tensor(a13_scale),
-        w2=torch.zeros(4, 128, 32, dtype=torch.uint8),
-        w2_scale=torch.ones(4, 128, 4).to(fp8),
-        w2_scale_2=torch.ones(4),
-        a2_scale=torch.tensor(a2_scale),
-        is_act_and_mul=True,
-    )
-    return out[3], out[7]
+    layer = _nvfp4_routed_experts()
+    # The TRT-LLM layout conversion only takes GPU tensors.
+    with torch.device(
+        "cuda" if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM else "cpu"
+    ):
+        out = convert_to_nvfp4_moe_kernel_format(
+            nvfp4_backend=backend,
+            layer=layer,
+            w13=torch.zeros(4, 128, 64, dtype=torch.uint8),
+            w13_scale=torch.ones(4, 128, 8).to(fp8),
+            w13_scale_2=torch.ones(4),
+            a13_scale=torch.tensor(a13_scale),
+            w2=torch.zeros(4, 128, 32, dtype=torch.uint8),
+            w2_scale=torch.ones(4, 128, 4).to(fp8),
+            w2_scale_2=torch.ones(4),
+            a2_scale=torch.tensor(a2_scale),
+            is_act_and_mul=True,
+        )
+    return out[3].cpu(), out[7].cpu()
 
 
 @pytest.mark.parametrize("uncalibrated", [nan, 0.0, inf])
@@ -1082,6 +1087,7 @@ def _convert_nvfp4_activation_scales(
     [
         (NvFp4MoeBackend.VLLM_CUTLASS, [2.0, 6.0, 6.0, 5.0], [1.0, 2.0, 3.0, 3.0]),
         (NvFp4MoeBackend.B12X, [2.0, 6.0, 6.0, 5.0], [1.0, 2.0, 3.0, 3.0]),
+        (NvFp4MoeBackend.FLASHINFER_TRTLLM, [6.0] * 4, [3.0] * 4),
         (NvFp4MoeBackend.FLASHINFER_CUTLASS, [6.0] * 4, [3.0] * 4),
         (NvFp4MoeBackend.FLASHINFER_CUTEDSL, [6.0] * 4, [3.0] * 4),
         (NvFp4MoeBackend.EMULATION, 1 / 6, 1 / 3),
@@ -1092,8 +1098,8 @@ def test_nvfp4_uncalibrated_activation_scales_are_filled(
 ):
     """Expert 2 has no activation scale and takes the largest of each tensor;
     expert 3 lacks only its up scale and takes its own gate scale."""
-    if backend != NvFp4MoeBackend.EMULATION and not torch.cuda.is_available():
-        pytest.skip("the block-scale swizzle needs a GPU")
+    if backend != NvFp4MoeBackend.EMULATION and not current_platform.is_cuda():
+        pytest.skip("the block-scale swizzle needs CUDA")
     u = uncalibrated
     a13, a2 = _convert_nvfp4_activation_scales(
         backend, [[1.0, 2.0], [6.0, 4.0], [u, u], [5.0, u]], [1.0, 2.0, u, 3.0]
@@ -1113,6 +1119,21 @@ def test_nvfp4_uncalibrated_activation_scales_are_refused(
         _convert_nvfp4_activation_scales(
             NvFp4MoeBackend.EMULATION, [[1.0, 2.0]] * 4, a2_scale
         )
+
+
+@pytest.mark.parametrize("is_sm107", [False, True])
+def test_nvfp4_moe_ep_fills_activation_scales_only_on_sm107(
+    default_vllm_config, monkeypatch, is_sm107
+):
+    """The other chips do not read them, so strict mode must not refuse there."""
+    monkeypatch.setattr(nvfp4_oracle, "is_sm107_device", lambda: is_sm107)
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0" if is_sm107 else "1")
+    a13, a2 = _convert_nvfp4_activation_scales(
+        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        [[1.0, 2.0], [nan, nan], [1.0, 2.0], [1.0, 2.0]],
+        [1.0, nan, 1.0, 1.0],
+    )
+    assert bool(a13.isfinite().all() and a2.isfinite().all()) is is_sm107
 
 
 def test_compressed_tensors_nvfp4_zero_input_global_scale_is_filled(

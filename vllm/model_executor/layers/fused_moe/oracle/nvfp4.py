@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     nvfp4_moe_quant_config,
     nvfp4_w4a16_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import is_sm107_device
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
@@ -352,8 +353,10 @@ def _fill_uncalibrated_scale(
         f"NVFP4 MoE layer '{layer.layer_name}' has uncalibrated {name} activation "
         f"scales in expert rows {(~valid).any(dim=1).nonzero().flatten().tolist()}"
     )
-    if envs.VLLM_STRICT_QUANT_SCHEME or not bool(valid.any()):
-        raise ValueError(message)
+    if not bool(valid.any()):
+        raise ValueError(f"{message} and none to fill them from")
+    if envs.VLLM_STRICT_QUANT_SCHEME:
+        raise ValueError(f"{message}; VLLM_STRICT_QUANT_SCHEME forbids filling them")
     logger.warning_once(
         "%s; using the largest calibrated scale. Set VLLM_STRICT_QUANT_SCHEME=1 "
         "to refuse such checkpoints.",
@@ -391,14 +394,16 @@ def convert_to_nvfp4_moe_kernel_format(
     torch.Tensor,
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
-    # These backends do not read the checkpoint's activation scales, or (MoE-EP)
-    # check them themselves.
-    if not use_a16 and nvfp4_backend not in (
+    # These backends do not read the checkpoint's activation scales.
+    ignores_scales = nvfp4_backend in (
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.HUMMING,
         NvFp4MoeBackend.FLASHINFER_B12X,
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
-    ):
+    ) or (
+        nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
+        and not is_sm107_device()
+    )
+    if not use_a16 and not ignores_scales:
         if a13_scale is not None:
             a13_scale = _fill_uncalibrated_scale(layer, "w13", a13_scale)
         if a2_scale is not None:

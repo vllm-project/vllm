@@ -1721,7 +1721,7 @@ def test_modelopt_nvfp4_moe_dispatches_to_marlin_when_w4a16(
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
 def test_modelopt_nvfp4_moe_fills_missing_input_scales(
-    tmp_path, dist_init, workspace_init
+    tmp_path, dist_init, workspace_init, monkeypatch
 ):
     """ModelOpt leaves out the input_scale of an expert it did not calibrate."""
     from safetensors.torch import save_file
@@ -1748,6 +1748,9 @@ def test_modelopt_nvfp4_moe_fills_missing_input_scales(
     }
     config.save_pretrained(tmp_path)
     save_file(weights, tmp_path / "model.safetensors", {"format": "pt"})
+    # Uninitialized memory must not be taken for a calibrated scale.
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: empty(*a, **kw).fill_(8))
 
     model, _ = load_model_without_vllm_runner(
         str(tmp_path),
