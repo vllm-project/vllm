@@ -26,12 +26,10 @@ def _topk_log_softmax_kernel(
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     TOPK_BLOCK_SIZE: tl.constexpr,
-    SKIP_MISSING_SAMPLE: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0).to(tl.int64)
-    if SKIP_MISSING_SAMPLE:  # noqa: SIM102 (elide the load at compile time)
+    if TOPK_BLOCK_SIZE == 1:  # noqa: SIM102 (skip the load for wider rows)
         if tl.load(topk_ids_ptr + req_idx * topk_ids_stride) < 0:
-            # Only used when the sampled token is the sole output column.
             tl.store(output_ptr + req_idx, 0.0)
             return
     row_ptr = logits_ptr + req_idx * logits_stride
@@ -74,16 +72,14 @@ def _ranks_kernel(
     token_ids_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
-    SKIP_MISSING_SAMPLE: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + req_idx * logits_stride
 
     token_id = tl.load(token_ids_ptr + req_idx)
-    if SKIP_MISSING_SAMPLE:  # noqa: SIM102 (elide the branch at compile time)
-        if token_id < 0:
-            tl.store(output_ptr + req_idx, 0)
-            return
+    if token_id < 0:
+        tl.store(output_ptr + req_idx, 0)
+        return
     x = tl.load(row_ptr + token_id)
 
     n = 0
@@ -95,7 +91,7 @@ def _ranks_kernel(
 
 
 def compute_token_logprobs(
-    logits: torch.Tensor, token_ids: torch.Tensor, *, skip_missing_sample: bool = False
+    logits: torch.Tensor, token_ids: torch.Tensor
 ) -> torch.Tensor:
     # NOTE(woosuk): To save GPU memory, we do not materialize the full
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
@@ -111,7 +107,6 @@ def compute_token_logprobs(
         ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
-    assert not skip_missing_sample or num_logprobs == 1
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
     # Cap the kernel's per-iteration width so very large num_logprobs requests
     # stream the gather in bounded-size chunks, avoiding excessive mem use.
@@ -126,7 +121,6 @@ def compute_token_logprobs(
         vocab_size,
         BLOCK_SIZE=1024,
         TOPK_BLOCK_SIZE=topk_block_size,
-        SKIP_MISSING_SAMPLE=skip_missing_sample,
     )
     return logprobs
 
@@ -140,13 +134,8 @@ def compute_topk_scores(
     expanded_idx_mapping: torch.Tensor | None = None,
     max_per_req_token_ids: int = 0,
     logits_mode: bool = False,
-    *,
-    skip_missing_sample: bool = False,
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
-    assert not skip_missing_sample or (
-        num_logprobs == 0 and max_per_req_token_ids == 0 and not logits_mode
-    )
     batch_size, vocab_size = logits.shape
 
     if max_per_req_token_ids == 0:
@@ -158,9 +147,7 @@ def compute_topk_scores(
         if logits_mode:
             scores = logits.gather(-1, logprob_token_ids).to(torch.float32)
         else:
-            scores = compute_token_logprobs(
-                logits, logprob_token_ids, skip_missing_sample=skip_missing_sample
-            )
+            scores = compute_token_logprobs(logits, logprob_token_ids)
     else:
         # Some requests specified logprob_token_ids. Build the [batch_size,
         # 1 + max_cols] token_ids matrix and validity mask on the GPU via a
@@ -208,7 +195,6 @@ def compute_topk_scores(
         sampled_token_ids,
         vocab_size,
         BLOCK_SIZE=8192,
-        SKIP_MISSING_SAMPLE=skip_missing_sample,
     )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(
