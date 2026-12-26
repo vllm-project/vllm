@@ -1,115 +1,63 @@
 # Disaggregated Encoder
 
-These example scripts that demonstrate the disaggregated encoder (EPD) features of vLLM.
+Use [disagg_epd_proxy.py](disagg_epd_proxy.py) to route requests between
+encoder (E), prefill (P) and decode (D) workers. See the
+[deployment guide](../../../docs/features/disagg_encoder.md#run-e-pd-with-nixl) for a two-GPU
+NIXL walkthrough and the differences between chat and token-level requests.
 
-For a detailed explanation of the EPD features, please refer to the [Disaggregated Encoder Feature Documentation](../../../docs/features/disagg_encoder.md).
+## Run the examples
 
-## Files
+Run either script from this directory. Both scripts start the workers and
+proxy, run the VisionArena benchmark and send a local image request.
+They use `ECExampleConnector` to share embeddings through a directory.
 
-- `disagg_epd_proxy.py` - Proxy script that demonstrates the XeYpZd setup (X encode instances, Y prefill instances, Z decode instances). Currently stable for the 1e1p1d configuration.
+**Use a fresh directory for each run.** Both scripts delete the contents of
+`EC_SHARED_STORAGE_PATH` at startup. Never point it at a shared data directory.
 
-- `disagg_1e1p1d_example.sh` - Sets up the 1e1p1d configuration, runs the VisionArena benchmark, and processes a single request with a local image.
-
-- `disagg_1e1pd_example.sh` - Sets up the 1e1pd configuration, runs the VisionArena benchmark, and processes a single request with a local image.
-
-### Custom Configuration
-
-```bash
-# Use specific GPUs
-GPU_E=0 GPU_PD=1 GPU_P=1 GPU_D=2 bash disagg_1e1p1d_example.sh
-
-# Use specific ports
-ENDPOINT_PORT=10001 bash disagg_1e1p1d_example.sh
-
-# Use specific model
-MODEL="Qwen/Qwen2.5-VL-3B-Instruct" bash disagg_1e1p1d_example.sh
-
-# Use specific storage path
-EC_SHARED_STORAGE_PATH="/tmp/my_ec_cache" bash disagg_1e1p1d_example.sh
-
-# Run on XPU; scripts switch from CUDA_VISIBLE_DEVICES to ZE_AFFINITY_MASK
-DEVICE_PLATFORM=xpu GPU_E=0 GPU_PD=1 bash disagg_1e1pd_example.sh
-```
-
-`DEVICE_PLATFORM` defaults to `cuda`. Set `DEVICE_PLATFORM=xpu` when running these examples on Intel GPUs so the scripts use `ZE_AFFINITY_MASK` instead of `CUDA_VISIBLE_DEVICES` for device selection.
-
-## Encoder Instances
-
-Encoder engines should be launched with the following flags:
-
-- `--enforce-eager` **(required)** – The current EPD implementation is only compatible with encoder instances running in this mode.
-
-- `--disable-prefix-caching` **(required)** – Encoder instances do not consume KV cache; prefix caching is disabled to avoid conflicts with other features.
-
-- `--max-num-batched-tokens=<large value>` **(default: 2048)** – This flag controls the token scheduling budget per decoding step and is irrelevant to encoder-only instances. **Set it to a very high value (effectively unlimited) to bypass scheduler limitations.** The actual token budget is managed by the encoder cache manager.
-
-- `--mm-encoder-only` **(Optional)** - If possible, skips the language model during initialization to reduce device memory usage.
-
-## Local media inputs
-
-To support local image inputs (from your ```MEDIA_PATH``` directory), add the following flag to the encoder instance:
+For one encoder and one combined prefill/decode worker, run:
 
 ```bash
---allowed-local-media-path $MEDIA_PATH
+cache=$(mktemp -d) && GPU_E=0 GPU_PD=1 EC_SHARED_STORAGE_PATH="$cache" \
+    bash disagg_1e1pd_example.sh
 ```
 
-The vllm instances and `disagg_encoder_proxy` supports local URIs with ```{"url": "file://'"$MEDIA_PATH_FILENAME"'}``` as multimodal inputs. Each URI is passed unchanged from the `disagg_encoder_proxy` to the encoder instance so that the encoder can load the media locally.
-
-## EC connector and KV transfer
-
-`ECExampleConnector` stores encoder cache on local disk. For RDMA/TCP transfer
-without a shared filesystem, use `ECMooncakeConnector` (1E + 1PD only through
-this proxy). See
-[ECMooncakeConnector Usage Guide](../../../docs/features/mooncake_ec_connector_usage.md).
-
-To enable filesystem encoder disaggregation, add:
+For separate prefill and decode workers, the script also configures
+`NixlConnector` to transfer KV from P to D. Assign each stage its own GPU:
 
 ```bash
-# Add to encoder instance: 
---ec-transfer-config '{
-    "ec_connector": "ECExampleConnector",
-    "ec_role": "ec_producer",
-    "ec_connector_extra_config": {
-        "shared_storage_path": "'"$EC_SHARED_STORAGE_PATH"'"
-    }
-}' 
-
-# Add to prefill/prefill+decode instance: 
---ec-transfer-config '{
-    "ec_connector": "ECExampleConnector",
-    "ec_role": "ec_consumer",
-    "ec_connector_extra_config": {
-        "shared_storage_path": "'"$EC_SHARED_STORAGE_PATH"'"
-    }
-}' 
+cache=$(mktemp -d) && GPU_E=0 GPU_P=1 GPU_D=2 EC_SHARED_STORAGE_PATH="$cache" \
+    bash disagg_1e1p1d_example.sh
 ```
 
-`$EC_SHARED_STORAGE_PATH` is the path where the EC connector temporarily stores the cache.
+Set `PROXY_PORT` to change the proxy port or `MODEL` to select a different
+model. On Intel GPUs, set `DEVICE_PLATFORM=xpu` to select devices with
+`ZE_AFFINITY_MASK` instead of `CUDA_VISIBLE_DEVICES`.
 
-If you enable prefill instance (`--prefill-servers-urls` not disabled), you will need --kv-transfer-config to facilitate the PD disaggregation. Currently, we use the `NixlConnector` for this purpose. Refer to `tests/v1/kv_connector/nixl_integration` for more example codes on PD disaggregation with Nixl.
+## Configure workers manually
 
-```bash
-# Add to prefill instance:    
---kv-transfer-config '{
-    "kv_connector": "NixlConnector",
-    "kv_role": "kv_producer"
-}' 
+- Set `ec_role` to `ec_producer` on E. vLLM enables encoder-only mode and
+  disables prefix caching for this role. The example launchers use
+  `--enforce-eager`. Size `--max-num-batched-tokens` for the encoder workload.
+- Set `ec_role` to `ec_consumer` on P or PD. With `ECExampleConnector`,
+  point `ec_connector_extra_config.shared_storage_path` at the same directory
+  on both sides. For network transfers, see [ECCPUConnector](../../../docs/features/disagg_encoder.md#eccpuconnector)
+  and [ECMooncakeConnector](../../../docs/features/disagg_encoder.md#ecmooncakeconnector).
+- With separate P and D, configure `--kv-transfer-config` on both workers.
+  See [disagg_1e1p1d_example.sh](disagg_1e1p1d_example.sh) for the producer
+  and consumer settings.
 
-# Add to decode instance:
---kv-transfer-config '{
-    "kv_connector": "NixlConnector",
-    "kv_role": "kv_consumer"
-}' 
-```
+For trusted local media, pass `--allowed-local-media-path "$MEDIA_PATH"`
+to each worker that receives raw media. The proxy forwards `file://` URLs
+unchanged, so the file must be accessible at that path on those workers.
 
 ## Proxy Instance Flags (`disagg_epd_proxy.py`)
 
 | Flag | Description |
 | ---- | ----------- |
-| `--encode-servers-urls` | Comma-separated list of encoder endpoints. Every multimodal item extracted from the request is fanned out to one of these URLs in a round-robin fashion. |
+| `--encode-servers-urls` | Comma-separated list of encoder endpoints. Chat assigns items round-robin. Token-level fan-out requires the corresponding `--image-fanout-token-id`, `--audio-fanout-token-id` or `--video-fanout-token-id`. |
 | `--prefill-servers-urls` | Comma-separated list of prefill endpoints. Set to `disable`, `none`, or `""` to skip the dedicated prefill phase and run E+PD (encoder + combined prefill/decode). |
-| `--decode-servers-urls` | Comma-separated list of decode endpoints. Non-stream and stream paths both round-robin over this list. |
-| `--ec-consumer-zmq-addrs` | Mooncake EC consumer control addresses, aligned with `--decode-servers-urls`. Required for `ECMooncakeConnector`. Supported only in E+PD mode (`--prefill-servers-urls disable`). |
+| `--decode-servers-urls` | Comma-separated list of decode endpoints. Static routing selects a random endpoint per request. |
+| `--ec-consumer-zmq-addrs` | Mooncake EC consumer control addresses, aligned with `--decode-servers-urls`. Used for static Mooncake routing. Supported only in E+PD mode (`--prefill-servers-urls disable`). |
 | `--ec-consumer-dp-size` | Data-parallel replicas per EC consumer (default 1). |
 | `--enable-per-video-kwargs-slicing` | Enable processor-side partitioning of request-level per-video kwargs. Requires compatible encoder processors and EC consumer cache hashing. Defaults to off. |
 | `--host`, `--port` | Bind address for the proxy itself (defaults: `0.0.0.0:8000`). |
@@ -156,7 +104,7 @@ curl --fail-with-body http://proxy-host:8000/instances \
 ```
 
 For E+P+D, register P with `role: "prefill"` and D with `role: "decode"`.
-Example and NIXL EC connectors need no additional registration fields.
+`ECExampleConnector` and `ECCPUConnector` need no additional registration fields.
 For Mooncake, register `ec_zmq_addrs` on the **EC consumer** (`prefill_decode`
 or `prefill`), using its configured `ec_ip` and `ec_port`. Keep the fixed-port
 layout. Supply the PCP-rank-0, TP-rank-0 address for each DP replica in DP-rank
@@ -216,23 +164,4 @@ ENCODER_MAX_BATCH_SIZE=2 python disagg_epd_proxy.py \
     --encode-servers-urls "http://e1:8001,http://e2:8002" \
     --prefill-servers-urls disable \
     --decode-servers-urls "http://pd1:8003"
-```
-
-Example usage:
-For E + PD setup:
-
-```bash
-$ python disagg_encoder_proxy.py \
-      --encode-servers-urls "http://e1:8001,http://e2:8002" \
-      --prefill-servers-urls "disable" \
-      --decode-servers-urls "http://pd1:8003,http://pd2:8004"
-```
-
-For E + P + D setup:
-
-```bash
-$ python disagg_encoder_proxy.py \
-      --encode-servers-urls "http://e1:8001,http://e2:8001" \
-      --prefill-servers-urls "http://p1:8003,http://p2:8004" \
-      --decode-servers-urls "http://d1:8005,http://d2:8006"
 ```
