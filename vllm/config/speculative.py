@@ -6,7 +6,7 @@ import functools
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
-from typing import TYPE_CHECKING, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
 
@@ -586,7 +586,10 @@ class SpeculativeConfig:
     """Batch-size schedule used to dynamically choose speculative-token count.
 
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
-    inclusive batch-size range.
+    inclusive batch-size range. The first range must start at 1 and ranges
+    must not overlap; batch sizes in a gap or past the last range use the
+    preceding range's value, capped at `num_speculative_tokens`. An empty
+    list falls back to the static `num_speculative_tokens`.
     """
 
     # params generated in the post-init stage
@@ -2262,11 +2265,11 @@ class SpeculativeConfig:
         return f"SpeculativeConfig({method=}, {model=}, {num_spec_tokens=})"
 
 
-DynamicSDSchedule = list[tuple[int, int, int]]
+DynamicSDSchedule: TypeAlias = list[tuple[int, int, int]]
 
 
 def validate_and_normalize_dynamic_sd_schedule(
-    num_speculative_tokens_per_batch_size: object,
+    num_speculative_tokens_per_batch_size: DynamicSDSchedule | None,
 ) -> DynamicSDSchedule:
     """Validate and normalize a Dynamic SD batch-size schedule.
 
@@ -2336,7 +2339,7 @@ def validate_and_normalize_dynamic_sd_schedule(
 
 
 def build_dynamic_sd_schedule_lookup(
-    num_speculative_tokens_per_batch_size: object,
+    num_speculative_tokens_per_batch_size: DynamicSDSchedule | None,
     vllm_max_batch_size: int,
     vllm_num_speculative_tokens: int,
 ) -> list[int]:
