@@ -19,6 +19,7 @@ from vllm.model_executor.model_loader.base_loader import (
     bind_model_loader,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -610,6 +611,34 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
     assert (cfg.model, cfg.model_weights, cfg.revision) == ("org/new-model", "", None)
 
 
+def test_reload_weights_keeps_configured_source_when_the_load_raises(monkeypatch):
+    # A reload without weights_path loads from model_config, as the wake-up
+    # after sleep does, so a path that did not load must not become it.
+    loader = Mock()
+    loader.reload_model.side_effect = OSError("no weights under org/missing")
+    monkeypatch.setattr(reload_inplace_module, "_get_reload_loader", lambda *_: loader)
+    source = dict(
+        model="/tmp/pulled-config-files",
+        model_weights="s3://bucket/original",
+        revision="abc123",
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(**source), load_config=None
+    )
+
+    with pytest.raises(OSError, match="org/missing"):
+        reload_inplace_module.reload_weights(
+            vllm_config,
+            nn.Module(),
+            weights_iterator=None,
+            weights_path="org/missing",
+            is_checkpoint_format=True,
+        )
+
+    loader.reload_model.assert_called_once()
+    assert vars(vllm_config.model_config) == source
+
+
 def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
     """Disk reload reloads an in-checkpoint draft (e.g. MTP) before the target,
     inside draft_context() with draft overrides active, passing draft
@@ -622,7 +651,9 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
     target_model = nn.Module()
     draft_model = nn.Module()
     draft_load_cfg = SimpleNamespace(tag="draft_load")
-    draft_model_cfg = SimpleNamespace(model="org/model")
+    draft_model_cfg = SimpleNamespace(
+        model="org/model", model_weights="", revision=None
+    )
     override_cfg = SimpleNamespace(overridden=True)
     target_cfg = SimpleNamespace(
         model_config=SimpleNamespace(model="org/model"),
@@ -701,6 +732,136 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
         ("reload", target_model, target_cfg, None, None, "/new/ckpt", True),
         ("on_replaced",),
     ]
+
+
+def test_reload_weights_retries_in_checkpoint_draft_after_failed_reload(monkeypatch):
+    """A disk reload that fails on the draft leaves the draft described by the
+    target's checkpoint, so the retry reloads both."""
+    from contextlib import nullcontext
+
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    source = dict(model="org/model", model_weights="s3://bucket/model", revision="rev")
+    target_model = nn.Module()
+    draft_model = nn.Module()
+    draft_model_cfg = SimpleNamespace(**source)
+    loaded: list[tuple[nn.Module, str]] = []
+
+    class Loader:
+        def reload_model(self, vllm_config, model_config, model, is_checkpoint_format):
+            if model_config.model == "org/missing":
+                raise OSError(f"no weights under {model_config.model}")
+            loaded.append((model, model_config.model))
+
+    monkeypatch.setattr(
+        reload_inplace_module, "_get_reload_loader", lambda *_: Loader()
+    )
+    monkeypatch.setattr(mrv2, "get_draft_load_config", lambda cfg: None)
+    monkeypatch.setattr(mrv2, "set_current_vllm_config", nullcontext)
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(**source),
+        load_config=None,
+        speculative_config=SimpleNamespace(
+            draft_model_config=draft_model_cfg,
+            prefill_context_kv_only=False,
+            apply_draft_overrides=lambda cfg: cfg,
+        ),
+    )
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.draft_context = nullcontext
+    runner.on_target_weights_replaced = lambda: None
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    with pytest.raises(OSError, match="org/missing"):
+        mrv2.GPUModelRunner.reload_weights(runner, weights_path="org/missing")
+    assert vars(draft_model_cfg) == source
+
+    mrv2.GPUModelRunner.reload_weights(runner, weights_path="org/new")
+    assert loaded == [(draft_model, "org/new"), (target_model, "org/new")]
+
+
+@pytest.mark.parametrize(
+    "target_fails_in, error", [("validator", RuntimeError), ("loader", OSError)]
+)
+def test_reload_weights_retries_in_checkpoint_draft_after_failed_target(
+    monkeypatch, target_fails_in, error
+):
+    """A disk reload that fails on the target after the draft was reloaded
+    leaves both described by the configured checkpoint again, whether the
+    target raised before or after its config was pointed at the new path: the
+    next reload takes the draft along, and one without a path goes back to the
+    configured model."""
+    from contextlib import nullcontext
+
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    source = dict(model="org/model", model_weights="s3://bucket/model", revision="rev")
+    draft_model_cfg = SimpleNamespace(**source)
+    loaded: list[tuple[nn.Module, str]] = []
+    target_model = nn.Module()
+    draft_model = nn.Module()
+
+    class Loader:
+        def reload_model(self, vllm_config, model_config, model, is_checkpoint_format):
+            if (
+                target_fails_in == "loader"
+                and model is target_model
+                and model_config.model == "org/bad"
+            ):
+                raise OSError(f"no target weights under {model_config.model}")
+            loaded.append((model, model_config.model))
+
+    class RejectFirstReload(nn.Module, WeightReloadValidator):
+        # Runs before the config is pointed at the new path.
+        armed = True
+
+        def validate_weight_reload(self) -> None:
+            if self.armed:
+                self.armed = False
+                raise RuntimeError("cannot reload now")
+
+    if target_fails_in == "validator":
+        target_model.add_module("rejects_first_reload", RejectFirstReload())
+
+    monkeypatch.setattr(
+        reload_inplace_module, "_get_reload_loader", lambda *_: Loader()
+    )
+    monkeypatch.setattr(mrv2, "get_draft_load_config", lambda cfg: None)
+    monkeypatch.setattr(mrv2, "set_current_vllm_config", nullcontext)
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(**source),
+        load_config=None,
+        speculative_config=SimpleNamespace(
+            draft_model_config=draft_model_cfg,
+            prefill_context_kv_only=False,
+            apply_draft_overrides=lambda cfg: cfg,
+        ),
+    )
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.draft_context = nullcontext
+    runner.on_target_weights_replaced = lambda: None
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    with pytest.raises(error):
+        mrv2.GPUModelRunner.reload_weights(runner, weights_path="org/bad")
+    assert loaded == [(draft_model, "org/bad")]
+    assert vars(draft_model_cfg) == source
+    assert vars(runner.vllm_config.model_config) == source
+
+    # Without a path: the configured model again.
+    mrv2.GPUModelRunner.reload_weights(runner)
+    assert loaded[1:] == [(draft_model, "org/model"), (target_model, "org/model")]
+
+    mrv2.GPUModelRunner.reload_weights(runner, weights_path="org/new")
+    assert loaded[3:] == [(draft_model, "org/new"), (target_model, "org/new")]
 
 
 def test_reload_weights_explicit_configs_do_not_touch_vllm_config(monkeypatch):
