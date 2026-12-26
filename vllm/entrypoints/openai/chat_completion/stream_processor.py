@@ -5,6 +5,7 @@ from typing import NamedTuple
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     keeps_tool_calls,
+    maybe_strip_stop_token_id,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.serve.utils.tool_calls_utils import (
@@ -55,6 +56,8 @@ class ChatStreamProcessor:
         delta_token_ids: list[int],
         finish_reason: str | None,
         prompt_token_ids: list[int] | None,
+        *,
+        stop_reason: int | str | None = None,
     ) -> ChatStreamStep:
         """Parse one chunk and resolve its chat `finish_reason`.
 
@@ -63,6 +66,7 @@ class ChatStreamProcessor:
             delta_token_ids: This chunk's token IDs.
             finish_reason: The engine finish reason. None if not finished.
             prompt_token_ids: Prompt token IDs if known.
+            stop_reason: The token ID or string that stopped generation.
 
         Returns:
             The delta to stream, filtered for `tool_choice` and
@@ -76,7 +80,9 @@ class ChatStreamProcessor:
         elif self.parser is not None:
             delta = self.parser.parse_delta(
                 delta_text=delta_text,
-                delta_token_ids=delta_token_ids,
+                delta_token_ids=maybe_strip_stop_token_id(
+                    self.request, delta_token_ids, stop_reason
+                ),
                 request=self.request,
                 prompt_token_ids=prompt_token_ids,
                 finished=finish_reason is not None,

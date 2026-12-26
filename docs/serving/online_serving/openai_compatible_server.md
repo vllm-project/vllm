@@ -242,6 +242,10 @@ With `--reasoning-parser`, `/v1/chat/completions/batch` sums `reasoning_tokens` 
 
 #### Extra parameters
 
+When a token in `stop_token_ids` ends generation, the Python frontend excludes it
+from chat text by default. Set `include_stop_str_in_output=true` to include it in
+decoding. Both settings count the token in `usage.completion_tokens`.
+
 The following [sampling parameters](../../api/README.md#inference-parameters) are supported.
 
 ??? code

@@ -27,6 +27,21 @@ class ChatMessageFields(NamedTuple):
     tool_calls: list[ToolCall]
 
 
+def maybe_strip_stop_token_id(
+    request: ChatCompletionRequest,
+    token_ids: list[int],
+    stop_reason: int | str | None,
+) -> list[int]:
+    if (
+        isinstance(stop_reason, int)
+        and not request.include_stop_str_in_output
+        and token_ids
+        and token_ids[-1] == stop_reason
+    ):
+        return token_ids[:-1]
+    return token_ids
+
+
 def assemble_chat_message_fields(
     request: ChatCompletionRequest,
     reasoning: str | None,

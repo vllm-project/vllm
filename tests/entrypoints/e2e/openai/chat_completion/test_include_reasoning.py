@@ -17,13 +17,14 @@ import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
+from vllm.tokenizers import get_tokenizer
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 MESSAGES = [{"role": "user", "content": "What is 1+1? Be concise."}]
 
 
 @pytest.fixture(scope="module")
-def server():
+def server(request):
     args = [
         "--reasoning-parser",
         "qwen3",
@@ -32,6 +33,7 @@ def server():
         "--enforce-eager",
         "--gpu-memory-utilization",
         "0.4",
+        *getattr(request, "param", []),
     ]
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
@@ -41,6 +43,50 @@ def server():
 async def client(server):
     async with server.get_async_client() as async_client:
         yield async_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"]],
+    indirect=True,
+    ids=["qwen3_coder"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_stop", [False, True])
+async def test_include_stop_token_in_chat_content(
+    client: openai.AsyncOpenAI, stream: bool, include_stop: bool
+):
+    stop_id = get_tokenizer(MODEL_NAME).convert_tokens_to_ids("<think>")
+    response = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=MESSAGES,
+        temperature=0,
+        max_tokens=2,
+        stream=stream,
+        stream_options={"include_usage": True} if stream else None,
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": False},
+            "allowed_token_ids": [stop_id],
+            "stop_token_ids": [stop_id],
+            "include_stop_str_in_output": include_stop,
+        },
+    )
+
+    if stream:
+        chunks = [chunk async for chunk in response]
+        choices = [choice for chunk in chunks for choice in chunk.choices]
+        content = "".join(choice.delta.content or "" for choice in choices)
+        last = choices[-1]
+        usage = chunks[-1].usage
+    else:
+        last = response.choices[0]
+        content = last.message.content or ""
+        usage = response.usage
+
+    assert last.stop_reason == stop_id
+    assert usage.completion_tokens == 1
+    assert content == ("<think>" if include_stop else "")
 
 
 @pytest.mark.asyncio
