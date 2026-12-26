@@ -71,6 +71,7 @@ def create_scheduler(
     max_num_seqs: int = 16,
     max_num_active_seqs: int | None = None,
     max_num_batched_tokens: int = 8192,
+    max_num_scheduled_tokens: int | None = None,
     enable_chunked_prefill: bool = True,
     enable_prefix_caching: bool = False,
     long_prefill_token_threshold: int = 0,
@@ -108,6 +109,8 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    watermark: float = 0.0,
+    prefill_schedule_interval: int = 1,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -115,6 +118,8 @@ def create_scheduler(
       model: model under test
       max_num_seqs: max sequences to schedule
       max_num_batch_tokens: max num tokens to batch
+      max_num_scheduled_tokens: token budget of one step; defaults to
+                             `max_num_batched_tokens`
       enable_prefix_caching: optionally force APC config
                              (True/False) or use default
                              (False)
@@ -153,6 +158,7 @@ def create_scheduler(
         max_num_seqs=max_num_seqs,
         max_num_active_seqs=max_num_active_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
+        max_num_scheduled_tokens=max_num_scheduled_tokens,
         max_model_len=max_model_len,
         long_prefill_token_threshold=long_prefill_token_threshold,
         long_prefill_token_threshold_adaptive=(long_prefill_token_threshold_adaptive),
@@ -167,7 +173,8 @@ def create_scheduler(
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
         # Ensure admission/preemption mechanics are deterministic
-        watermark=0.0,
+        watermark=watermark,
+        prefill_schedule_interval=prefill_schedule_interval,
         policy=scheduling_policy,
     )
     # Cache config, optionally force APC
@@ -297,7 +304,10 @@ def create_requests(
     block_size: int = 16,
     req_ids: list[str] | None = None,
     sampling_params: SamplingParams | None = None,
+    prompt_token_ids_list: list[list[int]] | None = None,
 ) -> list[Request]:
+    """Create requests; `prompt_token_ids_list`, one list per request,
+    replaces the `num_tokens` prompts."""
     global _none_hash_initialized
     if not _none_hash_initialized:
         init_none_hash(sha256)
@@ -327,6 +337,8 @@ def create_requests(
         # Verify mm items with identical identifier are having mm_position.length
         seen_hashes: dict[str, int] = {}
 
+    if prompt_token_ids_list is not None:
+        assert len(prompt_token_ids_list) == num_requests
     if req_ids:
         assert len(req_ids) == num_requests
     else:
@@ -362,7 +374,10 @@ def create_requests(
             )
             mm_features.append(mm_feature)
 
-        prompt_token_ids = [0] * num_tokens if same_prompt else [i] * num_tokens
+        if prompt_token_ids_list is not None:
+            prompt_token_ids = list(prompt_token_ids_list[i])
+        else:
+            prompt_token_ids = [0] * num_tokens if same_prompt else [i] * num_tokens
         request = Request(
             request_id=req_ids[i],
             prompt_token_ids=prompt_token_ids,

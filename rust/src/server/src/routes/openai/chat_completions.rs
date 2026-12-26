@@ -964,8 +964,10 @@ fn chat_finish_reason_to_openai(
     use_tool_calls_finish_reason: bool,
 ) -> Result<&'static str, ApiError> {
     match finish_reason {
-        FinishReason::Stop(_) if use_tool_calls_finish_reason => Ok("tool_calls"),
-        FinishReason::Stop(_) => Ok("stop"),
+        FinishReason::Stop(_) | FinishReason::InputComplete if use_tool_calls_finish_reason => {
+            Ok("tool_calls")
+        }
+        FinishReason::Stop(_) | FinishReason::InputComplete => Ok("stop"),
         FinishReason::Length => Ok("length"),
         FinishReason::Abort => Ok("abort"),
         FinishReason::Repetition(_) => Ok("repetition"),

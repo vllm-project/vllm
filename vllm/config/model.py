@@ -2363,6 +2363,34 @@ class ModelConfig:
         return self._model_info.has_inner_state
 
     @property
+    def has_persistent_state(self) -> bool:
+        return self._model_info.has_persistent_state
+
+    @property
+    def persistent_state_reads_positions(self) -> bool:
+        return self._model_info.persistent_state_reads_positions
+
+    @property
+    def persistent_state_accepts_synthetic_warmup(self) -> bool:
+        return self._model_info.persistent_state_accepts_synthetic_warmup
+
+    @property
+    def persistent_state_resumable_stops(self) -> frozenset[str]:
+        return frozenset(self._model_info.persistent_state_resumable_stops)
+
+    @property
+    def persistent_state_chunked_prefill(self) -> bool:
+        return self._model_info.persistent_state_chunked_prefill
+
+    @property
+    def persistent_state_stream_mode(self) -> Literal["turn", "input_driven"]:
+        return self._model_info.persistent_state_stream_mode
+
+    @property
+    def persistent_state_max_row_output_tokens(self) -> int | None:
+        return self._model_info.persistent_state_max_row_output_tokens
+
+    @property
     def speculator_config_class(self) -> str | None:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
@@ -2504,6 +2532,13 @@ class ModelConfig:
     def is_chunked_prefill_supported(self) -> bool:
         attn_type = self.attn_type
 
+        if self.has_persistent_state and not self.persistent_state_chunked_prefill:
+            logger.debug(
+                "Persistent state without persistent_state_chunked_prefill "
+                "does not support chunked prefill."
+            )
+            return False
+
         if pooler_config := self.pooler_config:
             # for pooling models
             if attn_type == "encoder_only":
@@ -2549,6 +2584,10 @@ class ModelConfig:
     @property
     def is_prefix_caching_supported(self) -> bool:
         attn_type = self.attn_type
+
+        if self.has_persistent_state:
+            logger.debug("Persistent state does not support prefix caching.")
+            return False
 
         if pooler_config := self.pooler_config:
             # for pooling models

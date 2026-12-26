@@ -121,6 +121,10 @@ pub enum FinishReason {
     Error(Option<Box<RequestError>>),
     /// A repetitive token pattern was detected.
     Repetition(Option<StopReason>),
+    /// A plain request of an input-driven model finished with its input
+    /// applied. Not a stop: it carries no stop reason, and the last token is
+    /// an ordinary one that decoding keeps. Public outputs show it as `"stop"`.
+    InputComplete,
 }
 
 impl FinishReason {
@@ -134,7 +138,7 @@ impl FinishReason {
     /// and reporting.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Stop(_) => "stop",
+            Self::Stop(_) | Self::InputComplete => "stop",
             Self::Length => "length",
             Self::Abort => "abort",
             Self::Error(_) => "error",
@@ -174,6 +178,7 @@ pub(crate) fn finish_reason_from_engine(
         EngineCoreFinishReason::Abort => FinishReason::Abort,
         EngineCoreFinishReason::Error => FinishReason::Error(error),
         EngineCoreFinishReason::Repetition => FinishReason::Repetition(stop_reason),
+        EngineCoreFinishReason::InputComplete => FinishReason::InputComplete,
     })
 }
 

@@ -318,6 +318,10 @@ class EngineCoreClient(ABC):
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
 
+    async def admit_stream_async(self, request: EngineCoreRequest) -> str | None:
+        """Admit a persistent-state stream; None or the refusal reason."""
+        raise NotImplementedError
+
     async def profile_async(
         self,
         is_start: bool = True,
@@ -451,6 +455,13 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.get_supported_tasks()
 
     def add_request(self, request: EngineCoreRequest) -> None:
+        if request.resumable and self.engine_core.scheduler.has_unrecomputable_state:
+            # The guards and terminal outputs of persistent-state streams live
+            # in the engine-core process.
+            raise ValueError(
+                "Streaming input is not supported for this model without the "
+                "engine-core process; set VLLM_ENABLE_V1_MULTIPROCESSING=1"
+            )
         req, request_wave = self.engine_core.preprocess_add_request(request)
         self.engine_core.add_request(req, request_wave)
 
@@ -1410,6 +1421,13 @@ class AsyncMPClient(MPClient):
         request.client_index = self.client_index
         await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
+
+    async def admit_stream_async(self, request: EngineCoreRequest) -> str | None:
+        request.client_index = self.client_index
+        # A utility argument is decoded generically, where the empty prompt
+        # would not convert to the ndarray field; the engine restores it.
+        admission = msgspec.structs.replace(request, prompt_token_ids=None)
+        return await self.call_utility_async("admit_stream", admission)
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:

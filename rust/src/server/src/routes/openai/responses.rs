@@ -221,7 +221,9 @@ fn response_status(finish_reason: &FinishReason) -> ResponseItemStatus {
         FinishReason::Length => ResponseItemStatus::Incomplete,
         FinishReason::Abort => ResponseItemStatus::Cancelled,
         FinishReason::Error(_) => ResponseItemStatus::Failed,
-        FinishReason::Stop(_) | FinishReason::Repetition(_) => ResponseItemStatus::Completed,
+        FinishReason::Stop(_) | FinishReason::InputComplete | FinishReason::Repetition(_) => {
+            ResponseItemStatus::Completed
+        }
     }
 }
 

@@ -381,6 +381,7 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
         model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
         init_snapshot=SimpleNamespace(free_memory=2),
+        _prepare_execution_memory=lambda: None,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
     )
     monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
@@ -455,6 +456,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
             free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
         ),
         requested_memory=72 * GiB_bytes,
+        _prepare_execution_memory=lambda: None,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
     )
@@ -767,7 +769,9 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         cache_config=SimpleNamespace(
             enable_extensible_kv_cache=False, kv_cache_memory_bytes=None
         ),
-        model_config=SimpleNamespace(enforce_eager=True, seed=0),
+        model_config=SimpleNamespace(
+            enforce_eager=True, seed=0, has_persistent_state=False
+        ),
         parallel_config=SimpleNamespace(data_parallel_index=0),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         compilation_config=compilation_config,
@@ -778,6 +782,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             lora_config=None,
             _dummy_run=dummy_run,
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
+            model_state=SimpleNamespace(post_warmup=lambda: None),
         ),
         model_share_engine=None,
         _maybe_activate_jit_monitor=lambda: None,

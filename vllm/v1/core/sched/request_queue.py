@@ -197,6 +197,10 @@ class PriorityRequestQueue(RequestQueue):
         while heap_copy:
             yield heapq.heappop(heap_copy)
 
+    def iter_unordered(self) -> Iterator[Request]:
+        """Iterate over the queue in heap order, without sorting a copy."""
+        return iter(self._heap)
+
 
 class TalliedRequestQueue(RequestQueue):
     """A queue that reports the requests entering and leaving it to a tally."""

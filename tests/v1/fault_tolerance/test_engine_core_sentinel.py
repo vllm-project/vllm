@@ -7,10 +7,15 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from tests.v1.core.test_persistent_state_scheduler import make_scheduler
+from tests.v1.core.utils import create_requests
+from vllm.config import ParallelConfig
+from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
 
 
 def _model_output(kv_connector_output: KVConnectorOutput | None) -> ModelRunnerOutput:
@@ -99,3 +104,48 @@ def test_clear_contaminated_blocks_evicts_in_flight_range():
 
     kv_cache_manager.get_block_ids.assert_called_once_with("req1")
     kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})
+
+
+def _recovering_sentinel(
+    scheduler, policy: str, batch_queue: deque
+) -> EngineCoreSentinel:
+    """A sentinel over a mock engine of `scheduler` whose recovery runs under
+    `request_failure_policy=policy`."""
+    engine = MagicMock(
+        engine_index=0,
+        scheduler=scheduler,
+        batch_queue=batch_queue,
+        deferred_step=None,
+    )
+    engine.model_executor.is_failed = False
+    engine.model_executor.collective_rpc.return_value = []
+    parallel_config = ParallelConfig()
+    parallel_config.fault_tolerance_config = FaultToleranceConfig(
+        request_failure_policy=policy
+    )
+    return EngineCoreSentinel(engine, parallel_config)
+
+
+def test_recovery_discards_the_rows_in_flight_of_a_freed_state_request(
+    monkeypatch,
+):
+    """Under async scheduling, a state request aborted with a row in flight
+    leaves that row to be skipped. Recovery discards the row, so a later
+    request with the same id receives the tokens of its own first row."""
+    scheduler = make_scheduler(monkeypatch, async_scheduling=True)
+    (old,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(old)
+    scheduler.schedule()
+    scheduler.finish_requests("r", RequestStatus.FINISHED_ABORTED)
+    sentinel = _recovering_sentinel(scheduler, "fail", deque())
+
+    sentinel.on_fault(RuntimeError("step failed"))
+
+    (new,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(new)
+    step = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        step, ModelRunnerOutput(req_ids=["r"], sampled_token_ids=[[7]])
+    )
+    [output] = outputs[0].outputs
+    assert (output.request_id, output.new_token_ids) == ("r", [7])
