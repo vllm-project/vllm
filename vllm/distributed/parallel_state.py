@@ -64,7 +64,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config.parallel import ParallelConfig, ParallelGroup
+    from vllm.config.parallel import ParallelGroup
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -1682,9 +1682,7 @@ def get_tp_group_override(
     return group
 
 
-def check_parallel_groups_used(
-    model: torch.nn.Module, parallel_config: "ParallelConfig"
-) -> None:
+def check_parallel_groups_used(model: torch.nn.Module) -> None:
     """Raise if no layer of `model` uses a group with a size of its own."""
     # KV caches name their DCP group when built and only ask for it later.
     cache_groups = {getattr(m, "parallel_group", None) for m in model.modules()}
@@ -1697,7 +1695,7 @@ def check_parallel_groups_used(
             short_name = str(name).rpartition(".")[2]
             message = f"No layer uses -{axis}.{short_name} {group.world_size}."
             # Another pipeline stage may have the layers that use it.
-            if parallel_config.pipeline_parallel_size == 1:
+            if get_pp_group().world_size == 1:
                 raise ValueError(message)
             logger.warning(message)
 
