@@ -4,6 +4,7 @@
 """Tests that FusedRMSNormGated decomposes correctly under torch.compile,
 matching the eager triton kernel output."""
 
+import importlib
 import subprocess
 import sys
 
@@ -170,3 +171,70 @@ def test_enforce_enable_with_custom_ops_off(enforce_enable: bool, num_tokens: in
     ref = module.forward_native(x, g)
     out = module(x.clone(), g)
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+OPS_MODULES = ["kda", "fused_norm_gate"]
+
+
+def _ops(module_name: str):
+    return importlib.import_module(
+        f"vllm.third_party.flash_linear_attention.ops.{module_name}"
+    )
+
+
+@pytest.mark.parametrize("module_name", OPS_MODULES)
+@torch.inference_mode()
+def test_prenorm_returns_input_as_residual(module_name: str) -> None:
+    """prenorm=True returns the untouched input, not the normalized output."""
+    ops = _ops(module_name)
+    device = torch.device(DEVICE)
+    x = torch.randn(4, 4, 64, dtype=torch.bfloat16, device=device)
+    x_orig = x.clone()
+    g = torch.randn(4, 4, 64, dtype=torch.bfloat16, device=device)
+    w = torch.randn(64, dtype=torch.bfloat16, device=device)
+
+    y, residual_out = ops.rms_norm_gated(x, g, w, None, activation="silu", prenorm=True)
+
+    torch.testing.assert_close(residual_out, x_orig, atol=0, rtol=0)
+    assert not torch.equal(residual_out, y)
+    torch.testing.assert_close(x, x_orig, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("module_name", OPS_MODULES)
+@torch.inference_mode()
+def test_non_contiguous_gate_matches_contiguous(module_name: str) -> None:
+    """A non-contiguous (N, H, D) gate is read with its real head stride."""
+    ops = _ops(module_name)
+    device = torch.device(DEVICE)
+    n, h, d = 4, 8, 64
+    x = torch.randn(n, h, d, dtype=torch.float32, device=device)
+    packed = torch.randn(n, h, 2 * d, dtype=torch.float32, device=device)
+    w = torch.randn(d, dtype=torch.float32, device=device)
+
+    for g in (
+        packed[:, :, :d],
+        torch.randn(h, n, d, dtype=torch.float32, device=device).transpose(0, 1),
+    ):
+        assert g.stride(1) != d
+        got = ops.rms_norm_gated(x.clone(), g, w, None, activation="silu")
+        ref = ops.rms_norm_gated(x.clone(), g.contiguous(), w, None, activation="silu")
+        torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("module_name", OPS_MODULES)
+@torch.inference_mode()
+def test_layer_norm_gated_default_g_stride_n(module_name: str) -> None:
+    """Omitting g_stride_n with H > 1 uses H * D, not D."""
+    ops = _ops(module_name)
+    device = torch.device(DEVICE)
+    h, d = 4, 32
+    x = torch.randn(h * h, d, dtype=torch.float32, device=device)
+    g = torch.randn(h * h, d, dtype=torch.float32, device=device)
+    w = torch.randn(d, dtype=torch.float32, device=device)
+
+    default, *_ = ops.layer_norm_gated_fwd(x.clone(), g, w, None, H=h, is_rms_norm=True)
+    explicit, *_ = ops.layer_norm_gated_fwd(
+        x.clone(), g, w, None, H=h, g_stride_n=h * d, is_rms_norm=True
+    )
+
+    torch.testing.assert_close(default, explicit, atol=0, rtol=0)
