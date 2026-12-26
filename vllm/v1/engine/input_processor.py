@@ -175,6 +175,16 @@ class InputProcessor:
             if not supported_generation_tasks:
                 raise VLLMValidationError("This model does not support generation")
 
+            for name in ("prompt_logprobs", "prompt_logprob_token_ids"):
+                if (
+                    getattr(params, name) is not None
+                    and not current_platform.supports_prompt_logprobs()
+                ):
+                    raise VLLMValidationError(
+                        f"{name} is not supported on this platform.",
+                        parameter=name,
+                    )
+
             params.verify(
                 self.model_config,
                 self.speculative_config,
