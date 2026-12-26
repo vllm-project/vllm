@@ -20,12 +20,10 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import
     _generate_logprobs,
     _make_stream_chunk,
 )
-from tests.utils import RemoteLaunchRenderServer
+from tests.utils import RemoteLaunchRenderServer, RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
-pytestmark = pytest.mark.skip_rust_frontend(
-    "`vllm launch render` does not start the Rust frontend yet"
-)
+pytestmark = pytest.mark.skip_rust_frontend("Rust does not implement derender yet")
 
 
 @pytest.fixture(scope="module")
@@ -499,6 +497,40 @@ async def test_stream_parsed_matches_batch_tool_call(parser_client, parser_token
                 f"tool-call arguments regressed: {prev!r} -> {curr!r}"
             )
         assert arg_snapshots[-1] == streamed["tool_calls"][0]["arguments"]
+
+
+@pytest.mark.asyncio
+async def test_pythonic_valid_call_before_malformed_call(tokenizer):
+    prefix = '[get_weather(city="Paris'
+    output = prefix + '"), f(x=),]'
+    ids = tokenizer.encode(output, add_special_tokens=False)
+    split = len(tokenizer.encode(prefix, add_special_tokens=False))
+    assert tokenizer.decode(ids[:split]) == prefix
+    assert tokenizer.decode(ids) == output
+    sizes = [split, len(ids) - split]
+    request = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": _PARSER_TOOLS,
+        "tool_choice": "auto",
+    }
+    args = [
+        "--enforce-eager",
+        "--enable-scale-out",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "pythonic",
+    ]
+    with RemoteOpenAIServer(MODEL_NAME, args) as server:
+        async with httpx.AsyncClient(base_url=server.url_for(""), timeout=30) as client:
+            result = await stream_chat_derender(
+                client, ids, sizes, request, prompt_tokens=0, prompt_token_ids=[]
+            )
+    assert result["finish_reason"] == "tool_calls"
+    assert result["content"] is None
+    (call,) = result["tool_calls"]
+    assert call["name"] == "get_weather"
+    assert json.loads(call["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.asyncio
