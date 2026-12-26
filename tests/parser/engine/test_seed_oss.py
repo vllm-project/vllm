@@ -157,6 +157,31 @@ def test_basic_streaming(tool_parser, mock_request):
     assert json.loads(collect_tool_arguments(results)) == {"city": "Tokyo"}
 
 
+@pytest.mark.parametrize("value", ["print(1)\n", "\nindented\n\n", "\n", "a\nb"])
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_parameter_values_are_verbatim(mock_tokenizer, mock_request, value, chunk_size):
+    """The Seed-OSS chat template adds no newlines around parameter values, so
+    every newline in a value belongs to the argument."""
+    text = (
+        f"{TOOL_CALL_START}\n<function=write_file>\n"
+        "<parameter=path>a.py</parameter>\n"
+        f"<parameter=content>{value}</parameter>\n"
+        f"</function>\n{TOOL_CALL_END}"
+    )
+    expected = {"path": "a.py", "content": value}
+
+    parser = SeedOssParserToolAdapter(mock_tokenizer)
+    result = parser.extract_tool_calls(text, mock_request)
+    assert json.loads(result.tool_calls[0].function.arguments) == expected
+
+    results = simulate_tool_streaming(
+        SeedOssParserToolAdapter(mock_tokenizer),
+        mock_request,
+        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
+    )
+    assert json.loads(collect_tool_arguments(results)) == expected
+
+
 def test_reasoning_then_tool_call(parser):
     text = (
         f"{THINK_START}I need to read the file.{THINK_END}"

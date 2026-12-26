@@ -12,7 +12,7 @@ const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
     first_tool_call_framing: "\n\n",
     next_tool_call_framing: "\n",
     tool_call_end: "</seed:tool_call>",
-    trim_parameter_newlines: true,
+    trim_parameter_newlines: false,
     structural_tag_builder: None,
 };
 
@@ -28,10 +28,11 @@ const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
 /// </seed:tool_call>
 /// ```
 ///
-/// Seed-OSS shares the Qwen3 Coder grammar exactly; only the two tool-call
-/// wrapper tokens differ (`<seed:tool_call>` / `</seed:tool_call>`). The inner
-/// `<function=...>` / `<parameter=...>` grammar and schema-driven argument
-/// conversion are byte-identical, so this delegates to a
+/// Seed-OSS shares the Qwen3 Coder grammar; only the two tool-call wrapper
+/// tokens differ (`<seed:tool_call>` / `</seed:tool_call>`), and parameter
+/// values are verbatim, without wrapping newlines. The inner `<function=...>` /
+/// `<parameter=...>` grammar and schema-driven argument conversion are
+/// byte-identical, so this delegates to a
 /// [`Qwen3CoderToolParser`] configured with the Seed-OSS markers. This mirrors
 /// Python `SeedOssParser(Qwen3Parser)` in `vllm/parser/seed_oss.py`.
 ///
@@ -205,6 +206,21 @@ mod tests {
             serde_json::from_str::<Value>(&output.calls()[1].arguments).unwrap(),
             json!({ "location": "NYC" })
         );
+    }
+
+    #[test]
+    fn seed_oss_keeps_parameter_values_verbatim() {
+        let value = "\nprint(1)\n";
+        let input = build_tool_call("get_weather", &[("location", value)]);
+        for chunk_chars in [1, 7, input.len()] {
+            let mut parser = SeedOssToolParser::new(&test_tools(), test_tokenizer().as_ref());
+            let output = collect_stream(&mut parser, &split_by_chars(&input, chunk_chars));
+
+            assert_eq!(
+                serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+                json!({ "location": value })
+            );
+        }
     }
 
     #[test]
