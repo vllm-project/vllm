@@ -75,6 +75,17 @@ def _route_header(header: str) -> tuple[str, str | None]:
     return "TOOL_HEADER", recipient
 
 
+def unescape_parameter_name(name: str) -> str:
+    """Reverse the Muse template's esc_attr once, leaving literal entities intact."""
+    return (
+        name.replace("&quot;", '"')
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+    )
+
+
 def _decode_value(raw: str) -> object:
     try:
         return json.loads(raw)
@@ -346,8 +357,10 @@ class MuseParser(ParserEngine):
         properties, extra = self._parameter_types.for_tools(self._tools).get(
             self._registered_name(match.group(1)), ({}, None)
         )
-        arguments = {
-            key: convert_value(raw, properties.get(key, extra), _decode_value)
-            for key, raw in _PARAMETER_RE.findall(match.group(2))
-        }
+        arguments = {}
+        for name, raw in _PARAMETER_RE.findall(match.group(2)):
+            key = unescape_parameter_name(name)
+            arguments[key] = convert_value(
+                raw, properties.get(key, extra), _decode_value
+            )
         return json.dumps(arguments, ensure_ascii=False)
