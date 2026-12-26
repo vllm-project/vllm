@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,6 +24,7 @@ from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
@@ -925,3 +927,27 @@ def test_pcp_draft_steps_do_not_read_an_older_batch(monkeypatch, dummy_run):
     tables = speculator.block_tables
     assert tables.get_dummy_block_tables.called is dummy_run
     assert tables.gather_block_tables.called is not dummy_run
+
+
+def test_pcp_draft_prefill_reuses_the_dp_sync(monkeypatch):
+    """The target's sync has the uniform query length of the whole batch, not
+    that of this rank's partition."""
+    buffers = InputBuffers(4, 8, torch.device("cpu"))
+    batch = replace(InputBatch.make_dummy(2, 8, buffers), decode_graph_eligible=True)
+    partition = InputBatch.make_dummy(1, 4, buffers)
+    speculator = _make_pcp_proposer(monkeypatch, partition)
+    speculator.dp_size = 2
+    speculator.prefill_cudagraph_manager = Mock()
+    sync = DPSyncState(
+        num_tokens_across_dp=torch.tensor([4, 4]),
+        uniform_token_count=4,
+        max_query_len=4,
+        eager=True,
+        num_reqs=2,
+    )
+
+    speculator.propose(
+        batch, {}, {}, torch.zeros(4, 3), *([None] * 7), dp_sync_state=sync
+    )
+
+    assert speculator._run_multi_step_decode.call_args.args[4] is sync
