@@ -290,6 +290,42 @@ def test_reload_metrics_from_prometheus_text():
     assert derived["avg_load_time_s"] == 0.5
 
 
+def test_token_itl_from_prometheus_histogram():
+    before = utils.parse_metric_samples(
+        "\n".join(
+            [
+                "# TYPE vllm:inter_token_latency_seconds histogram",
+                'vllm:inter_token_latency_seconds_bucket{le="0.025"} 0',
+                'vllm:inter_token_latency_seconds_bucket{le="0.05"} 0',
+                'vllm:inter_token_latency_seconds_bucket{le="0.1"} 0',
+                'vllm:inter_token_latency_seconds_bucket{le="+Inf"} 0',
+                "vllm:inter_token_latency_seconds_count 0",
+                "vllm:inter_token_latency_seconds_sum 0",
+            ]
+        )
+    )
+    after = utils.parse_metric_samples(
+        "\n".join(
+            [
+                "# TYPE vllm:inter_token_latency_seconds histogram",
+                'vllm:inter_token_latency_seconds_bucket{le="0.025"} 0',
+                'vllm:inter_token_latency_seconds_bucket{le="0.05"} 90',
+                'vllm:inter_token_latency_seconds_bucket{le="0.1"} 99',
+                'vllm:inter_token_latency_seconds_bucket{le="+Inf"} 100',
+                "vllm:inter_token_latency_seconds_count 100",
+                "vllm:inter_token_latency_seconds_sum 3.2",
+            ]
+        )
+    )
+    derived = utils.derive_token_itl_metrics(before, after)
+    assert derived["token_itl_count"] == 100
+    assert derived["token_itl_mean"] == 32.0
+    assert derived["token_itl_p50"] == pytest.approx(1000.0 * (0.025 + 0.025 * 50 / 90))
+    assert derived["token_itl_p95"] == pytest.approx(1000.0 * (0.05 + 0.05 * 5 / 9))
+    assert derived["token_itl_gt_50ms"] == 10
+    assert derived["token_itl_max_ms"] is None
+
+
 def test_compare_prints_reload_and_itl(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):

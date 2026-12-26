@@ -381,6 +381,13 @@ class BenchmarkRun:
                         "load_bytes",
                         "load_count",
                         "load_time_s",
+                        "token_itl_mean",
+                        "token_itl_p50",
+                        "token_itl_p95",
+                        "token_itl_p99",
+                        "token_itl_max_ms",
+                        "token_itl_gt_50ms",
+                        "token_itl_count",
                     )
                 },
             }

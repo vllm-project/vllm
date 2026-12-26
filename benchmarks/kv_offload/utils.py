@@ -146,6 +146,10 @@ METRICS = [
     "request_throughput",
     "output_token_throughput",
     "itl_p95",
+    "token_itl_p95",
+    "token_itl_p99",
+    "token_itl_max_ms",
+    "token_itl_gt_50ms",
     "avg_load_time_s",
     "load_bytes",
     "request_latency_mean",
@@ -158,13 +162,31 @@ METRICS = [
     "itl_mean",
     "itl_p50",
     "itl_p99",
+    "token_itl_mean",
+    "token_itl_p50",
+    "token_itl_count",
     "load_count",
     "load_time_s",
 ]
+VLLM_METRICS = {
+    "avg_load_time_s",
+    "load_bytes",
+    "load_count",
+    "load_time_s",
+    "token_itl_mean",
+    "token_itl_p50",
+    "token_itl_p95",
+    "token_itl_p99",
+    "token_itl_max_ms",
+    "token_itl_gt_50ms",
+    "token_itl_count",
+}
 
 LOAD_TIME_COUNTER = "vllm:kv_offload_load_time_total"
 LOAD_BYTES_COUNTER = "vllm:kv_offload_load_bytes_total"
 LOAD_SIZE_COUNT = "vllm:kv_offload_load_size_count"
+TOKEN_ITL_HISTOGRAM = "vllm:inter_token_latency_seconds"
+TOKEN_ITL_STALL_S = 0.05
 
 
 class _SignalHandlers:
@@ -593,7 +615,7 @@ def parse_metric_samples(body: str) -> dict:
     for family in text_string_to_metric_families(body):
         for sample in family.samples:
             if sample.name.endswith("_total") or sample.name.endswith(
-                ("_count", "_sum")
+                ("_count", "_sum", "_bucket")
             ):
                 samples[(sample.name, tuple(sorted(sample.labels.items())))] = (
                     sample.value
@@ -605,6 +627,90 @@ def _sum_metric(samples: dict, name: str) -> float:
     return sum(
         value for (sample_name, _), value in samples.items() if sample_name == name
     )
+
+
+def _histogram_buckets(samples: dict, name: str) -> list[tuple[float, float]]:
+    buckets: dict[float, float] = {}
+    bucket_name = f"{name}_bucket"
+    for (sample_name, labels), value in samples.items():
+        if sample_name != bucket_name:
+            continue
+        le = dict(labels).get("le")
+        if le is None:
+            continue
+        buckets[float(le)] = buckets.get(float(le), 0.0) + value
+    return sorted(buckets.items())
+
+
+def _histogram_delta(before: dict, after: dict, name: str) -> list[tuple[float, float]]:
+    before_buckets = dict(_histogram_buckets(before, name))
+    delta = []
+    for le, count in _histogram_buckets(after, name):
+        delta.append((le, count - before_buckets.get(le, 0.0)))
+    return delta
+
+
+def _histogram_percentile(
+    buckets: list[tuple[float, float]], quantile: float
+) -> float | None:
+    if not buckets or buckets[-1][1] <= 0:
+        return None
+    rank = quantile * buckets[-1][1]
+    prev_le = 0.0
+    prev_count = 0.0
+    for le, count in buckets:
+        if count >= rank:
+            if le == float("inf"):
+                return prev_le
+            width = count - prev_count
+            if width <= 0:
+                return le
+            return prev_le + (rank - prev_count) / width * (le - prev_le)
+        if le != float("inf"):
+            prev_le = le
+        prev_count = count
+    return prev_le
+
+
+def _histogram_max_bound(buckets: list[tuple[float, float]]) -> float | None:
+    prev_count = 0.0
+    max_le = None
+    for le, count in buckets:
+        if count > prev_count:
+            max_le = None if le == float("inf") else le
+        prev_count = count
+    return max_le
+
+
+def derive_token_itl_metrics(before: dict, after: dict) -> dict[str, float | None]:
+    """Per-token ITL from the vLLM inter-token latency histogram."""
+    count = _sum_metric(after, f"{TOKEN_ITL_HISTOGRAM}_count") - _sum_metric(
+        before, f"{TOKEN_ITL_HISTOGRAM}_count"
+    )
+    total = _sum_metric(after, f"{TOKEN_ITL_HISTOGRAM}_sum") - _sum_metric(
+        before, f"{TOKEN_ITL_HISTOGRAM}_sum"
+    )
+    buckets = _histogram_delta(before, after, TOKEN_ITL_HISTOGRAM)
+    stall_count = None
+    if buckets:
+        below = 0.0
+        for le, bucket_count in buckets:
+            if le <= TOKEN_ITL_STALL_S:
+                below = bucket_count
+        stall_count = max(count - below, 0.0)
+    p50 = _histogram_percentile(buckets, 0.50)
+    p95 = _histogram_percentile(buckets, 0.95)
+    p99 = _histogram_percentile(buckets, 0.99)
+    max_bound = _histogram_max_bound(buckets)
+    return {
+        "token_itl_count": count or None,
+        "token_itl_mean": (1000.0 * total / count) if count else None,
+        "token_itl_p50": None if p50 is None else 1000.0 * p50,
+        "token_itl_p95": None if p95 is None else 1000.0 * p95,
+        "token_itl_p99": None if p99 is None else 1000.0 * p99,
+        "token_itl_max_ms": None if max_bound is None else 1000.0 * max_bound,
+        "token_itl_gt_50ms": stall_count,
+    }
 
 
 def derive_offload_metrics(before: dict, after: dict) -> dict[str, float | None]:
@@ -619,12 +725,14 @@ def derive_offload_metrics(before: dict, after: dict) -> dict[str, float | None]
         before, LOAD_SIZE_COUNT
     )
     avg_load_time = load_time / load_count if load_count else None
-    return {
+    metrics = {
         "load_time_s": load_time,
         "load_bytes": load_bytes,
         "load_count": load_count,
         "avg_load_time_s": avg_load_time,
     }
+    metrics.update(derive_token_itl_metrics(before, after))
+    return metrics
 
 
 def parse_guidellm_report(json_path: Path) -> dict:
@@ -733,12 +841,7 @@ def compare(
                 change = f"{delta:+.2f}%"
             display_a = "None" if baseline is None else f"{baseline:.2f}"
             display_b = "None" if candidate is None else f"{candidate:.2f}"
-            source = (
-                "vLLM"
-                if metric
-                in {"avg_load_time_s", "load_bytes", "load_count", "load_time_s"}
-                else "GuideLLM"
-            )
+            source = "vLLM" if metric in VLLM_METRICS else "GuideLLM"
             print(
                 f"{source:<8}  {display_a:>14}  {display_b:>14}  {change:>9}  {metric}"
             )
