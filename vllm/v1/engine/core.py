@@ -135,6 +135,12 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
+ENGINE_SHUTTING_DOWN_ERROR = RequestError(
+    code="engine_shutting_down",
+    message="Server is shutting down. Please retry on another instance.",
+    retryable=True,
+)
+
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -2034,7 +2040,13 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: aborting in-flight requests count=%d",
                     len(aborted_reqs),
                 )
-                self._send_abort_outputs(aborted_reqs)
+                for request in aborted_reqs:
+                    self._send_finish_outputs_to_client(
+                        [request.request_id],
+                        request.client_index,
+                        FinishReason.ERROR,
+                        ENGINE_SHUTTING_DOWN_ERROR,
+                    )
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2127,11 +2139,7 @@ class EngineCoreProc(EngineCore):
         """Reject new requests with a retryable error while the engine is
         shutting down or paused."""
         if self.shutdown_state != EngineShutdownState.RUNNING:
-            error = RequestError(
-                code="engine_shutting_down",
-                message="Server is shutting down. Please retry on another instance.",
-                retryable=True,
-            )
+            error = ENGINE_SHUTTING_DOWN_ERROR
         elif self.reject_new_requests:
             error = RequestError(
                 code="engine_paused",
