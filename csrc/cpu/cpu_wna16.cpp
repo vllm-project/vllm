@@ -292,6 +292,10 @@ void cpu_gemm_wna16(
   TORCH_CHECK_EQ(a_k_size % 32, 0);
   TORCH_CHECK_EQ(b_n_size % 32, 0);
   const int32_t group_num = scales.size(0);
+  TORCH_CHECK(
+      group_num > 0, "scales must not be empty (group_num == 0)");
+  TORCH_CHECK(
+      a_k_size % group_num == 0, "a_k_size must be divisible by group_num");
   const int32_t group_size = a_k_size / group_num;
   TORCH_CHECK_EQ(group_size % 2, 0);
   const int64_t scales_group_stride = scales.stride(0);
