@@ -284,3 +284,37 @@ def test_byte_fallback_context_spans_rows_and_batches(prompt, flat_logprobs, spl
         ["é", "u"],
         ["n", "u", ""],
     ]
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_pop_prompt_logprobs_preserves_container_type(flat_logprobs):
+    """Popping prompt logprobs must preserve FlatLogprobs vs list for subsequent
+    DELTA steps and later prefill updates."""
+    expected_type = FlatLogprobs if flat_logprobs else list
+    processor = LogprobsProcessor(
+        tokenizer=None,
+        logprobs=None,
+        prompt_logprobs=create_prompt_logprobs(flat_logprobs),
+        cumulative_logprob=None,
+        num_logprobs=None,
+        num_prompt_logprobs=0,
+    )
+    batch = LogprobsTensors(
+        logprob_token_ids=torch.tensor([[7], [8]]),
+        logprobs=torch.tensor([[-0.5], [-1.5]]),
+        selected_token_ranks=torch.tensor([1, 1]),
+    )
+
+    processor._update_prompt_logprobs(batch)
+    first_pop = processor.pop_prompt_logprobs()
+    assert isinstance(first_pop, expected_type)
+    assert len(first_pop) == 3
+
+    second_pop = processor.pop_prompt_logprobs()
+    assert isinstance(second_pop, expected_type)
+    assert len(second_pop) == 0
+
+    processor._update_prompt_logprobs(batch)
+    third_pop = processor.pop_prompt_logprobs()
+    assert isinstance(third_pop, expected_type)
+    assert len(third_pop) == 2

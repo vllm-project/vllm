@@ -201,7 +201,9 @@ class LogprobsProcessor:
         """
         plp = self.prompt_logprobs
         if plp:
-            self.prompt_logprobs = []
+            self.prompt_logprobs = (
+                FlatLogprobs() if isinstance(plp, FlatLogprobs) else []
+            )
         return plp
 
     def pop_prompt_token_id_logprobs(self) -> np.ndarray | None:
