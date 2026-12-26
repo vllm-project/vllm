@@ -627,6 +627,23 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
             allow_vllm_cutlass=allow_vllm_cutlass,
         )
 
+    def _pow2_scale_experts(self, layer: Module) -> list[bool]:
+        """Which local experts are stored with power-of-two (E8M0) scales, and so
+        stay exact with power-of-two FP8 scales. Fused shared experts come last
+        and may be stored in another format than the routed experts."""
+        shared_loader = getattr(layer, "shared_expert_online_loader", None)
+        pow2_routed = (
+            getattr(self.requantization_source, "weight_quant_key", None)
+            in _POW2_SCALE_KEYS
+        )
+        pow2_shared = (
+            shared_loader is not None and shared_loader.stored_key in _POW2_SCALE_KEYS
+        )
+        # Requantized layers with fused shared experts always have the loader.
+        num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
+        num_routed = layer.local_num_experts - num_shared
+        return [pow2_routed] * num_routed + [pow2_shared] * num_shared
+
     def _setup_kernel(
         self,
         layer: RoutedExperts,
@@ -843,31 +860,17 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
-        # Weights stored with power-of-two (E8M0) scales stay exact with
-        # power-of-two block scales. Fused shared experts come last and may be
-        # stored in another format than the routed experts.
-        shared_loader = getattr(layer, "shared_expert_online_loader", None)
-        pow2_routed = (
-            getattr(self.requantization_source, "weight_quant_key", None)
-            in _POW2_SCALE_KEYS
-        )
-        pow2_shared = (
-            shared_loader is not None and shared_loader.stored_key in _POW2_SCALE_KEYS
-        )
-        # Requantized layers with fused shared experts always have the loader.
-        num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
-        num_routed = num_experts - num_shared
+        pow2 = self._pow2_scale_experts(layer)
         for expert in range(num_experts):
-            use_ue8m0 = pow2_routed if expert < num_routed else pow2_shared
             w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
                 w13_weight[expert],
                 block_size=block_size,
-                use_ue8m0=use_ue8m0,
+                use_ue8m0=pow2[expert],
             )
             w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
                 w2_weight[expert],
                 block_size=block_size,
-                use_ue8m0=use_ue8m0,
+                use_ue8m0=pow2[expert],
             )
 
         layer.weight_block_size = block_size
@@ -952,8 +955,10 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
 
             use_torch_w13_quant = on_gfx942()
 
-        if use_torch_w13_quant:
-            # dynamic_per_token_scaled_fp8_quant can hard-crash on gfx942.
+        pow2 = self._pow2_scale_experts(layer)
+        if use_torch_w13_quant or any(pow2):
+            # dynamic_per_token_scaled_fp8_quant can hard-crash on gfx942, and
+            # power-of-two scales have to be rounded before quantizing.
             w13_amax = weight_amax(w13_weight, dim=-1, keepdim=True)
             w13_scale = _fp8_channel_scale(w13_amax)
         else:
@@ -970,7 +975,12 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
         w2_scale = _fp8_channel_scale(w2_amax)
 
         for expert in range(layer.local_num_experts):
-            if use_torch_w13_quant:
+            if pow2[expert]:
+                # Weights stored with power-of-two scales stay exact with
+                # power-of-two channel scales, rounded up so nothing saturates.
+                for scale in (w13_scale, w2_scale):
+                    scale[expert] = torch.exp2(torch.ceil(torch.log2(scale[expert])))
+            if use_torch_w13_quant or pow2[expert]:
                 w13[expert] = _fp8_quant_per_channel(
                     w13_weight[expert], w13_scale[expert]
                 )

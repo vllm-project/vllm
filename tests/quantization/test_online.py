@@ -4473,22 +4473,26 @@ def test_block_fp8_ue8m0_cast_keeps_mxfp4_exact(
     assert torch.equal(restored.view(384, 256), values.float())
 
 
-# 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
+# 192 is not a multiple of the 128 block: `fp8_per_block` zero-pads the shard
+# to 256.
 @pytest.mark.parametrize("intermediate_size", [256, 192])
 @pytest.mark.parametrize("source_key", [kMxfp4Static, None], ids=["mxfp4", "unknown"])
+@pytest.mark.parametrize("moe", ["fp8_per_block", "fp8_per_channel"])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
-def test_online_block_fp8_moe_keeps_mxfp4_values(
-    source_key, intermediate_size, default_vllm_config
+def test_online_fp8_moe_keeps_mxfp4_values(
+    moe, source_key, intermediate_size, default_vllm_config
 ) -> None:
-    """MXFP4 experts targeted by `fp8_per_block` keep every value when the E8M0
-    scales of a 128x128 block span at most 2**14 (113 to 127). A source without
-    a power-of-two weight key takes the regular block cast."""
+    """MXFP4 experts targeted by `fp8_per_block` or `fp8_per_channel` keep every
+    value when the E8M0 scales of a 128x128 block or an output channel span at
+    most 2**14 (113 to 127). A source without a power-of-two weight key takes
+    the regular cast."""
+    block = moe == "fp8_per_block"
     # Triton keeps the natural weight layout, so values compare directly.
     default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
     quant_config = Mxfp4Config()
     quant_config.online_quantization_config = OnlineQuantizationConfig(
-        quant_config_args(moe="fp8_per_block")
+        quant_config_args(moe=moe)
     )
     num_experts, hidden_size = 3, 256
     torch.manual_seed(0)
@@ -4503,7 +4507,9 @@ def test_online_block_fp8_moe_keeps_mxfp4_values(
             prefix="model.layers.0.mlp.experts",
         ).routed_experts
         method = layer.quant_method
-        assert isinstance(method, Fp8PerBlockOnlineMoEMethod)
+        assert isinstance(
+            method, Fp8PerBlockOnlineMoEMethod if block else Fp8PtpcOnlineMoEMethod
+        )
         assert isinstance(method.requantization_source, Mxfp4MoEMethod)
         assert method.requantization_source.weight_quant_key == kMxfp4Static
         method.requantization_source.weight_quant_key = source_key
@@ -4518,19 +4524,22 @@ def test_online_block_fp8_moe_keeps_mxfp4_values(
             source[name] = (weight.data.cpu(), scale.data.cpu())
         method.process_weights_after_loading(layer)
 
-    # The source parameters are released once requantized.
-    assert not hasattr(layer, "w13_weight_scale")
-    assert not hasattr(layer, "w2_weight_scale")
     for name in ("w13", "w2"):
+        # The source parameters are released once requantized; `fp8_per_channel`
+        # stores its own scales under the source's scale name.
+        scale = getattr(layer, f"{name}_weight_scale", None)
+        assert scale is None if block else scale.dtype == torch.float32
         weight = getattr(layer, f"{name}_weight")
         assert weight.dtype == current_platform.fp8_dtype()
-        scale = getattr(layer, f"{name}_weight_scale_inv").double().cpu()
+        scale_name = "weight_scale_inv" if block else "weight_scale"
+        scale = getattr(layer, f"{name}_{scale_name}").double().cpu()
         pow2 = torch.all(torch.frexp(scale).mantissa == 0.5)
         if source_key is None:
             assert not pow2
             continue
         assert pow2
-        scale = scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+        if block:
+            scale = scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
         restored = weight.double().cpu() * scale
         if name == "w13":
             restored = restored.unflatten(1, (2, -1))
