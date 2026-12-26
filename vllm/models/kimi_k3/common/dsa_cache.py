@@ -95,6 +95,7 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
+        self.manager_slots = common_attn_metadata.slot_mapping
         slot_mapping = get_compressed_slot_mapping(
             common_attn_metadata.num_actual_tokens,
             common_attn_metadata.slot_mapping,
@@ -124,6 +125,28 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 self.cp_kv_cache_interleave_size,
             )
         return metadata
+
+    def update_draft_decode_metadata(
+        self, metadata: DeepseekV32IndexerMetadata
+    ) -> None:
+        num_tokens = metadata.num_decode_tokens
+        if num_tokens == 0:
+            return
+        assert metadata.block_table is not None
+        manager_slots = self.manager_slots[:num_tokens]
+        # Draft steps advance padding rows too. They own no slot: keep them empty.
+        seq_lens = metadata.seq_lens * (manager_slots >= 0)
+        super().update_draft_decode_metadata(replace(metadata, seq_lens=seq_lens))
+        get_compressed_slot_mapping(
+            num_tokens,
+            manager_slots,
+            self.arange_buffer[: num_tokens + 1],
+            seq_lens,
+            metadata.block_table,
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=metadata.slot_mapping,
+        )
 
 
 class KimiK3IndexerBackend(DeepseekV32IndexerBackend):

@@ -134,6 +134,7 @@ Some layers refuse weight updates themselves.
 | Qwen3.5 specialized decode | XPU | Error at startup with `--weight-transfer-config` |
 | MiniMax-M3 `--kernel-config.monokernel` (mono and specialized decode) | AMD | Error at startup with `--weight-transfer-config`. The DSpark drafter kernels alone are not checked and start |
 | DeepSeek-V4.1 specialized decode (`decode_backend=latency_specialized`) | NVIDIA | Error at startup with `--weight-transfer-config` |
+| Mistral 5 specialized decode | NVIDIA | `reload_weights` works. Off with `--weight-transfer-config` or `--enable-sleep-mode`; an error at startup when requested |
 | Muse Spark and its DSpark draft, specialized decode | NVIDIA | Starts; every reload raises in post-load processing |
 | FlashInfer MoE-EP backends (`flashinfer_moe_ep_cutedsl`, `flashinfer_moe_ep_mega_deep_gemm`) | NVIDIA | Unsupported with `--weight-transfer-config` (an error at startup when requested); on SM107 a reload also raises |
 | b12x NVFP4 MoE with CSF-compressed scales | NVIDIA | Reload raises |

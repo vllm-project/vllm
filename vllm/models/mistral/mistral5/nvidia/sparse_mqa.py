@@ -6,14 +6,15 @@ The layer's DSA indexer writes, for every query token, the request-relative
 token positions to attend to into `layer.topk_indices_buffer`
 (`[tokens, topk]` int32, -1 padded). This backend stores
 each token's K and V as one `[K | V]` row of an ordinary paged cache and
-runs Triton sparse-MQA kernels (`sparse_mqa_triton`) on both SM90 and SM100:
+runs FlashMLA's sparse-MQA kernels on SM100 and Triton ones
+(`sparse_mqa_triton`) on SM90:
 scores use the K half of each selected row, and the output is the
 softmax-weighted sum of the V halves.
 
 With `kv_cache_dtype="fp8_ds_mla"` (for checkpoints trained with an FP8 KV
 cache, `dsa.fp8_kv_cache`), a row is 528 bytes of FP8 K and V with their
 per-128 power-of-two scales (see `sparse_mqa_fp8_cache`). Decodes run the
-Triton FP8 sparse MQA kernel, whose power-of-two scales keep its bf16
+FP8 sparse MQA kernel, whose power-of-two scales keep its bf16
 matmuls exact. Prefills with enough queries for their context dequantize it
 once into a bf16 workspace and run the bf16 kernel on it: their queries share
 most rows, so dequantizing per query would redo the same work many times.
@@ -52,6 +53,9 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
+)
+from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
+    specialized_decode_config,
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
@@ -282,6 +286,12 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             dtype=torch.int32,
             device=device,
         )
+        # Its wider draft graph can take 2 GiB more: only for the specialized decode.
+        # TODO: enable with tensor parallelism once measured there.
+        self.supports_draft_decode_metadata_update = (
+            vllm_config.parallel_config.tensor_parallel_size == 1
+            and specialized_decode_config(vllm_config) is not None
+        )
         self.is_fp8 = kv_cache_spec.dtype == torch.uint8
         if self.is_fp8:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
@@ -398,6 +408,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             workspace_starts=workspace_starts,
             chunks=chunks,
         )
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # One token per request. The block table and slots are the runner's buffers.
+        torch.arange(metadata.num_actual_tokens, out=metadata.token_to_req)
 
     def update_block_table(
         self,

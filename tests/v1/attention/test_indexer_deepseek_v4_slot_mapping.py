@@ -16,6 +16,7 @@ from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLABackend as DeepseekV41SparseMLABackend,
 )
+from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -301,6 +302,48 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
     assert torch.all(decode.decode_lens == 1)
     expected_seq_lens = torch.div(seq_lens, compress_ratio, rounding_mode="floor")
     torch.testing.assert_close(decode.seq_lens.flatten(), expected_seq_lens)
+
+
+@requires_accelerator
+def test_packed_indexer_draft_decode_refresh_recomputes_slots(monkeypatch):
+    """The Kimi-K3 builder derives its slots from the block table, so the refresh must
+    follow the sequence lengths. Padding requests, without a manager slot, stay PAD
+    and empty, although the draft step advances their sequence length."""
+    monkeypatch.setattr(indexer_module, "has_deep_gemm", lambda: False)
+    device = torch.device(DEVICE_TYPE)
+    num_reqs, block_size = 3, 64
+    builder = object.__new__(KimiK3IndexerMetadataBuilder)
+    builder.dcp_world_size = 1
+    builder.compress_ratio = 1
+    builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    builder.kv_cache_spec = SimpleNamespace(block_size=block_size, num_states=64)
+    builder.manager_slots = torch.tensor([0, 0, -1], dtype=torch.int64, device=device)
+    block_table = torch.tensor(
+        [[5, 7], [2, 9], [4, 6]], dtype=torch.int32, device=device
+    )
+    metadata = DeepseekV32IndexerMetadata(
+        seq_lens=torch.tensor([64, 65, 1], dtype=torch.int32, device=device),
+        max_seq_len=128,
+        slot_mapping=torch.full((num_reqs,), 123, dtype=torch.int64, device=device),
+        num_decodes=num_reqs,
+        num_decode_tokens=num_reqs,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        decode=DeepSeekV32IndexerDecodeMetadata(
+            block_table=torch.zeros_like(block_table),
+            seq_lens=torch.zeros((num_reqs, 1), dtype=torch.int32, device=device),
+            decode_lens=torch.zeros(num_reqs, dtype=torch.int32, device=device),
+            requires_padding=False,
+            schedule_metadata=torch.zeros(1, dtype=torch.int32, device=device),
+        ),
+        block_table=block_table,
+    )
+
+    builder.update_draft_decode_metadata(metadata)
+
+    assert metadata.slot_mapping.tolist() == [5 * 64 + 63, 9 * 64, -1]
+    assert metadata.decode is not None
+    assert metadata.decode.seq_lens.flatten().tolist() == [64, 65, 0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
