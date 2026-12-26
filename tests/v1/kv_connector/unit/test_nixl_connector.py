@@ -5238,6 +5238,69 @@ def test_compatibility_hash_validation(
 
 
 @pytest.mark.parametrize(
+    ("remote_tp_size", "remote_dcp_size", "remote_pp_size", "error"),
+    [
+        (0, 1, 1, "TP size must be a positive integer"),
+        (1, True, 1, "DCP size must be a positive integer"),
+        (1, 1, -1, "PP size must be a positive integer"),
+        (4, 3, 1, "DCP size must divide the TP size"),
+        (4, 2, 1, None),
+        (1025, 1, 1, "maximum of 1024 handshake ranks"),
+        (1, 1, 1025, "maximum of 1024 handshake ranks"),
+        (33, 1, 32, "maximum of 1024 handshake ranks"),
+        (32, 1, 32, None),
+    ],
+)
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_handshake_bounds_remote_topology_before_opening_socket(
+    default_vllm_config,
+    dist_init,
+    remote_tp_size,
+    remote_dcp_size,
+    remote_pp_size,
+    error,
+):
+    block_size = maybe_update_block_size(16)
+    config = create_vllm_config(block_size=block_size)
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        config,
+        make_kv_cache_config(block_size=block_size).kv_cache_groups,
+        num_blocks=2,
+        device="cpu",
+    )
+    connector = NixlConnector(
+        config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+    )
+    worker = connector.connector_worker
+    assert worker is not None
+    connector.register_kv_caches(kv_caches)
+
+    with patch.object(
+        nixl.base_worker,
+        "zmq_ctx",
+        side_effect=ConnectionError("test peer unavailable"),
+    ) as open_socket:
+        expected = (
+            pytest.raises(ValueError, match=error)
+            if error is not None
+            else pytest.raises(ConnectionError, match="test peer unavailable")
+        )
+        with expected:
+            worker._nixl_handshake(
+                host="localhost",
+                port=1234,
+                remote_tp_size=remote_tp_size,
+                expected_engine_id="remote",
+                remote_dcp_size=remote_dcp_size,
+                remote_pp_size=remote_pp_size,
+            )
+        assert open_socket.call_count == (error is None)
+
+
+@pytest.mark.parametrize(
     "error_scenario",
     [
         "handshake_decode_error",
