@@ -50,6 +50,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.mamba_dynamic_spec import MambaDynamicSpecController
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -104,6 +105,8 @@ logger = init_logger(__name__)
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    _mamba_dynamic_spec: MambaDynamicSpecController | None = None
+    _defer_mamba_reclaim: bool = False
 
     def __init__(
         self,
@@ -552,6 +555,20 @@ class Scheduler(SchedulerInterface):
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
 
+        self._mamba_dynamic_spec = (
+            MambaDynamicSpecController.maybe_create(
+                vllm_config=self.vllm_config,
+                kv_cache_manager=self.kv_cache_manager,
+                dynamic_sd_lookup=self.dynamic_sd_lookup,
+                has_connector=self.connector is not None,
+            )
+            if self.has_mamba_layers
+            else None
+        )
+        self._defer_mamba_reclaim = bool(
+            self._mamba_dynamic_spec and self._mamba_dynamic_spec.defer_reclaim
+        )
+
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> bool:
@@ -871,6 +888,19 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        dynamic_mamba_k_target: int | None = None
+        if self._mamba_dynamic_spec is not None:
+            assert self.dynamic_sd_lookup is not None
+            active_waiting = max(0, num_waiting - len(self.deferred_waiting))
+            dynamic_mamba_k_target = self._mamba_dynamic_spec.prepare_step(
+                running=self.running,
+                num_running=num_running,
+                active_waiting=active_waiting,
+                max_num_active_reqs=self.max_num_active_reqs,
+                dynamic_sd_lookup=self.dynamic_sd_lookup,
+                free_blocks=self.kv_cache_manager.block_pool.get_num_free_blocks(),
+            )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -902,6 +932,13 @@ class Scheduler(SchedulerInterface):
             ):
                 req_index += 1
                 continue
+
+            if (
+                dynamic_mamba_k_target is not None
+                and request.spec_token_ids
+                and len(request.spec_token_ids) > dynamic_mamba_k_target
+            ):
+                request.spec_token_ids = request.spec_token_ids[:dynamic_mamba_k_target]
 
             num_new_tokens = (
                 request.num_tokens_with_spec
@@ -1985,12 +2022,26 @@ class Scheduler(SchedulerInterface):
         pending_kv_cache_block_copies = kv_cache_block_copies or None
         pending_mamba_prefill_checkpoints = mamba_prefill_checkpoints or None
 
+        if self._mamba_dynamic_spec is not None:
+            for req in scheduled_new_reqs:
+                self._mamba_dynamic_spec.on_request_removed(req.request_id)
+            shrinks = self._mamba_dynamic_spec.build_shrink_map(
+                scheduled_running_reqs, req_to_new_blocks
+            )
+            if shrinks:
+                cached_reqs_data.mamba_num_blocks_shrink = shrinks
+
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+            if self._mamba_dynamic_spec is not None:
+                min_cap = self._mamba_dynamic_spec.min_batch_spec_capacity(
+                    num_scheduled_tokens
+                )
+                num_spec_tokens_to_schedule = min(num_spec_tokens_to_schedule, min_cap)
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2058,7 +2109,9 @@ class Scheduler(SchedulerInterface):
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
-        if self.defer_block_free and total_num_scheduled_tokens > 0:
+        if (
+            self.defer_block_free or self._defer_mamba_reclaim
+        ) and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
         if hold is not None:
@@ -2713,10 +2766,13 @@ class Scheduler(SchedulerInterface):
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
-        if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
+        if (
+            self.defer_block_free or self._defer_mamba_reclaim
+        ) and scheduler_output.total_num_scheduled_tokens > 0:
             self.processed_step_seq += 1
             self._drain_deferred_frees()
-            self._drain_deferred_loads()
+            if self.defer_block_free:
+                self._drain_deferred_loads()
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -2729,6 +2785,9 @@ class Scheduler(SchedulerInterface):
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
+        mamba_verified_k: dict[str, int] | None = (
+            {} if self._mamba_dynamic_spec is not None else None
+        )
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and self.kv_checksum is not None:
@@ -2835,6 +2894,8 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if mamba_verified_k is not None:
+                        mamba_verified_k[req_id] = int(num_verified)
 
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
@@ -2867,6 +2928,13 @@ class Scheduler(SchedulerInterface):
 
             # Check for stop and update request status.
             if new_token_ids:
+                if (
+                    mamba_verified_k is not None
+                    and not output_is_stale
+                    and not scheduled_spec_token_ids
+                    and not request.is_prefill_chunk
+                ):
+                    mamba_verified_k[req_id] = 0
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -3154,6 +3222,13 @@ class Scheduler(SchedulerInterface):
             else None
         )
         self._publish_ec_events(ec_events or [])
+
+        if mamba_verified_k and self._mamba_dynamic_spec is not None:
+            self._mamba_dynamic_spec.reclaim_after_step(
+                requests=self.requests,
+                mamba_verified_k=mamba_verified_k,
+                free_fn=self._free_reclaimed_mamba_blocks,
+            )
 
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.
@@ -3713,6 +3788,8 @@ class Scheduler(SchedulerInterface):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
         """
+        if self._mamba_dynamic_spec is not None:
+            self._mamba_dynamic_spec.on_request_removed(request.request_id)
         if self._request_blocks_can_be_freed(request):
             self.kv_cache_manager.free(request)
             return
@@ -3731,6 +3808,12 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.free_blocks(blocks)
             return
         self.deferred_frees.append((fence_seq, blocks))
+
+    def _free_reclaimed_mamba_blocks(self, blocks: list[KVCacheBlock]) -> None:
+        if self._defer_mamba_reclaim and self.sched_step_seq > self.processed_step_seq:
+            self.deferred_frees.append((self.sched_step_seq, blocks))
+        else:
+            self.kv_cache_manager.free_blocks(blocks)
 
     def _drain_deferred_frees(self):
         """Return deferred blocks whose fence step has completed.

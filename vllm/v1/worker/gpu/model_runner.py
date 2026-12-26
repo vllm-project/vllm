@@ -841,6 +841,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+            trailing_null_blocks=[
+                getattr(g.manager_config.params, "num_speculative_blocks", 0)
+                for g in kv_cache_groups
+            ],
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
@@ -1463,11 +1467,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
+        mamba_shrinks = reqs.mamba_num_blocks_shrink
         for req_id, num_computed_tokens, req_new_block_ids in zip(
             reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            if mamba_shrinks and (shrinks := mamba_shrinks.get(req_id)):
+                for gid, new_num in shrinks.items():
+                    self.block_tables.shrink_group_block_ids(req_index, gid, new_num)
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False

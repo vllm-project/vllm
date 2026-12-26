@@ -2182,6 +2182,7 @@ class MambaManager(SingleTypeKVCacheManager):
             "Mamba prefix caching requires a group built with prefix caching"
         )
         self.prefix_caching = params.enable_prefix_caching
+        self.max_speculative_blocks: int = params.num_speculative_blocks
         self.num_speculative_blocks: int = params.num_speculative_blocks
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
@@ -2699,6 +2700,32 @@ class MambaManager(SingleTypeKVCacheManager):
             self._partial_hit_reqs.pop(request_id, None)
             returned_blocks.extend(new_blocks)
             return returned_blocks
+
+    def set_active_speculative_blocks(self, num_spec_blocks: int) -> None:
+        self.num_speculative_blocks = max(
+            0, min(int(num_spec_blocks), self.max_speculative_blocks)
+        )
+
+    def reclaim_speculative_blocks(
+        self, request_id: str, keep_spec_blocks: int
+    ) -> list[KVCacheBlock]:
+        """Pop exclusively-owned speculative tail blocks beyond `1 + keep`."""
+        if self.prefix_caching:
+            return []
+        req_blocks = self.req_to_blocks.get(request_id)
+        if not req_blocks:
+            return []
+        keep = max(0, min(int(keep_spec_blocks), self.max_speculative_blocks))
+        target_len = 1 + keep
+        if len(req_blocks) <= target_len:
+            return []
+        surplus = req_blocks[target_len:]
+        for blk in surplus:
+            assert not blk.is_null and self.block_pool.is_block_writable(blk), (
+                "Speculative Mamba tail block must be non-null and writable"
+            )
+        del req_blocks[target_len:]
+        return surplus
 
     def prepare_prefill_checkpoint(
         self,

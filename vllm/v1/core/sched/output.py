@@ -180,6 +180,9 @@ class CachedRequestData:
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
+    # Per-request Mamba block-table row shrink targets applied before
+    # `append_block_ids`. Maps req_id -> {group_id: new_num_blocks}.
+    mamba_num_blocks_shrink: dict[str, dict[int, int]] | None = None
 
     # Version of dataclass repr with token IDs obfuscated.
     def anon_repr(self) -> str:
