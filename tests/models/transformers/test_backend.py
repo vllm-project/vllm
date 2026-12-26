@@ -46,8 +46,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
-from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.inc import INCConfig
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -1592,50 +1590,35 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
 
 
 @requires_split
-@pytest.mark.parametrize(
-    ("make_config", "modules"),
-    [
-        pytest.param(
-            lambda names: Fp8Config(ignored_layers=names),
-            lambda config: config.ignored_layers,
-            id="fp8",
-        ),
-        pytest.param(
-            lambda names: INCConfig(4, 128, extra_config=dict.fromkeys(names, {})),
-            lambda config: list(config.extra_config),
-            id="inc",
-        ),
-        pytest.param(
-            lambda names: CompressedTensorsConfig({}, names, "pack-quantized"),
-            lambda config: config.ignore,
-            id="compressed-tensors-ignore",
-        ),
-        pytest.param(
-            lambda names: CompressedTensorsConfig(dict.fromkeys(names), [], ""),
-            lambda config: list(config.target_scheme_map),
-            id="compressed-tensors-targets",
-        ),
-    ],
-)
-def test_quant_config_modules_are_mapped_like_their_weights(make_config, modules):
+def test_quant_config_modules_are_mapped_like_their_weights():
     """Quantization configs name modules as the checkpoint does, so they are renamed
-    and converted like their weights (Sarvam-MoE's `attention.dense` and
-    `attention.query_key_value`)."""
-    split = WeightConverter(
-        source_patterns="query_key_value",
-        target_patterns=["q_proj", "k_proj", "v_proj"],
-        operations=[core_model_loading.Split(dim=0)],
+    and converted like their weights (Sarvam-MoE's `attention`, GraniteMoE's
+    `input_linear`)."""
+    stub = _stub_for(
+        nn.Module(),
+        WeightRenaming(r"\.attention\.", ".self_attn."),
+        WeightConverter(
+            source_patterns="query_key_value",
+            target_patterns=["q_proj", "k_proj", "v_proj"],
+            operations=[core_model_loading.Split(dim=0)],
+        ),
+        WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
+        WeightRenaming(r"moe\.input_linear\.weight", "moe.experts.gate_up_proj"),
     )
-    attention = WeightRenaming(r"\.attention\.", ".self_attn.")
-    dense = WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj.")
-    stub = _stub_for(nn.Module(), attention, split, dense)
-    names = [f"model.layers.0.attention.{n}" for n in ("query_key_value", "dense")]
-    stub.quant_config = make_config(names)
+    names = ["attention.query_key_value", "attention.dense", "moe.input_linear"]
+    names = [f"model.layers.0.{name}" for name in names]
+    mapped = [f"model.layers.0.self_attn.{p}_proj" for p in "qkvo"]
+    mapped += ["model.layers.0.moe.experts"]
+    config = CompressedTensorsConfig(dict.fromkeys(names), names, "pack-quantized")
+    stub.quant_config = config
 
     SupportsQuant._maybe_apply_model_mapping(stub)
 
-    pieces = [f"model.layers.0.self_attn.{p}_proj" for p in "qkvo"]
-    assert modules(stub.quant_config) == pieces
+    assert config.ignore == list(config.target_scheme_map) == mapped
+    # The other configs' lists and dicts
+    mapper = stub.hf_to_vllm_mapper
+    assert mapper.apply_list(names) == mapped
+    assert list(mapper.apply_dict(dict.fromkeys(names))) == mapped
 
 
 def test_joining_into_a_quantized_module_is_rejected():
@@ -1700,20 +1683,20 @@ def _quantized_split_stub() -> _LoadPathStub:
     }
     stacked |= {"mlp.gate_proj": ("mlp.gate_up_proj", 0)}
     stacked |= {"mlp.up_proj": ("mlp.gate_up_proj", 1)}
+    converters = [
+        WeightConverter(
+            source_patterns="att_proj",
+            target_patterns=["q_proj", "k_proj", "v_proj"],
+            operations=[core_model_loading.Split(dim=0)],
+        ),
+        WeightConverter(
+            source_patterns="ff_proj.weight",
+            target_patterns=["up_proj.weight", "gate_proj.weight"],
+            operations=[core_model_loading.Chunk(dim=0)],
+        ),
+    ]
     model.hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_converters=[
-            WeightConverter(
-                source_patterns="att_proj",
-                target_patterns=["q_proj", "k_proj", "v_proj"],
-                operations=[core_model_loading.Split(dim=0)],
-            ),
-            WeightConverter(
-                source_patterns="ff_proj.weight",
-                target_patterns=["up_proj.weight", "gate_proj.weight"],
-                operations=[core_model_loading.Chunk(dim=0)],
-            ),
-        ],
-        orig_to_new_stacked=stacked,
+        orig_to_new_converters=converters, orig_to_new_stacked=stacked
     )
     return model
 
