@@ -72,6 +72,18 @@ def check_sinks(
     )
 
 
+def check_mask(module: "torch.nn.Module", mask: "torch.Tensor | None"):
+    """Fail loudly if the model passes a mask per head, which vLLM ignores.
+
+    A mask with one head can be the plain causal mask, which `Attention` applies itself.
+    """
+    if mask is not None and mask.ndim == 4 and mask.shape[1] > 1:
+        raise ValueError(
+            f"{type(module).__name__} passes an attention mask per head, which the "
+            "Transformers modeling backend does not support."
+        )
+
+
 def vllm_attention_forward(
     # Transformers args
     module: "torch.nn.Module",
@@ -83,6 +95,7 @@ def vllm_attention_forward(
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
     check_sinks(module, self_attn, kwargs.get("s_aux"))
+    check_mask(module, attention_mask)
     hidden = query.shape[-2]
     head_dim_qk = query.shape[-1]
     head_dim_v = value.shape[-1]
@@ -113,6 +126,7 @@ def vllm_mla_attention_forward(
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
     check_sinks(module, self_attn, kwargs.get("s_aux"))
+    check_mask(module, attention_mask)
     # [batch=1, heads, num_tokens, qk_head_dim] -> [num_tokens, heads, qk_head_dim]
     query = query.transpose(1, 2).flatten(0, 1)
     num_tokens, num_heads = query.shape[:2]
