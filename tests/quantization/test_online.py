@@ -2381,6 +2381,23 @@ def test_online_quantization_unmatched_lm_head() -> None:
     assert config.unmatched_selections == []
 
 
+def test_online_quantization_fused_layer_records_all_matched_shard_patterns() -> None:
+    """All shard patterns matching a fused layer are marked matched."""
+    config = OnlineQuantizationConfig(
+        quant_config_args(
+            targets={
+                "*.q_proj": "fp8_per_tensor",
+                "*.k_proj": "fp8_per_tensor",
+                "*.v_proj": "fp8_per_tensor",
+                "*.typo_proj": "fp8_per_tensor",
+            }
+        )
+    )
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.qkv_proj")
+    assert config.unmatched_selections == ["*.typo_proj"]
+
+
 @pytest.mark.parametrize(
     ("pipeline_parallel_size", "speculative", "warns"),
     [(1, False, True), (2, False, False), (1, True, False)],

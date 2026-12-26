@@ -192,6 +192,7 @@ def _find_matching_targets(
     prefix: str,
     targets: Mapping[str, str | QuantSpec],
     fused_mapping: Mapping[str, list[str]] = MappingProxyType({}),
+    matched_out: set[str] | None = None,
 ) -> list[str]:
     per_shard_matches = find_matching_patterns(
         prefix, targets, fused_mapping, use_fnmatch=True
@@ -218,6 +219,8 @@ def _find_matching_targets(
             f"shards of {prefix}: {matched_patterns}. vLLM requires all "
             "shards of a fused layer to use the same target."
         )
+    if matched_out is not None:
+        matched_out.update(matched_patterns)
     return [matched_patterns[0]]
 
 
@@ -473,8 +476,12 @@ class OnlineQuantizationConfig(QuantizationConfig):
             fused_mapping=self.packed_modules_mapping,
             use_fnmatch=True,
         )
+        shard_matches: set[str] = set()
         matches = _find_matching_targets(
-            prefix, self.args.targets, fused_mapping=self.packed_modules_mapping
+            prefix,
+            self.args.targets,
+            fused_mapping=self.packed_modules_mapping,
+            matched_out=shard_matches,
         )
         if issubclass(layer_cls, ParallelLMHead):
             # Broad patterns keep meaning linear and MoE layers: a target
@@ -496,7 +503,10 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 f"one target."
             )
         target_pattern = matches[0]
-        self.matched_target_patterns.add(target_pattern)
+        if issubclass(layer_cls, ParallelLMHead):
+            self.matched_target_patterns.add(target_pattern)
+        else:
+            self.matched_target_patterns.update(shard_matches)
         target = self.args.targets[target_pattern]
         if isinstance(target, str):
             shorthand = _ONLINE_SHORTHANDS[target]
