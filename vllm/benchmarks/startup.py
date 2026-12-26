@@ -120,26 +120,29 @@ def _metric_to_json(m: MetricStats) -> dict[str, Any]:
 @contextmanager
 def cold_startup():
     """Context manager to measure cold startup time:
-    1. Uses a temporary directory for vLLM cache to avoid any pollution
-       between cold startup iterations.
+    1. Uses a temporary directory for the vLLM and FlashInfer (JIT builds,
+       autotune results) caches to avoid any pollution between cold startup
+       iterations.
     2. Uses inductor's fresh_cache to clear torch.compile caches.
     """
     from torch._inductor.utils import fresh_cache
 
     # Use temporary directory for caching to avoid any pollution between cold startups
-    original_cache_root = os.environ.get("VLLM_CACHE_ROOT")
+    names = ("VLLM_CACHE_ROOT", "FLASHINFER_WORKSPACE_BASE")
+    originals = {name: os.environ.get(name) for name in names}
     temp_cache_dir = tempfile.mkdtemp(prefix="vllm_startup_bench_cold_")
     try:
-        os.environ["VLLM_CACHE_ROOT"] = temp_cache_dir
+        os.environ.update(dict.fromkeys(names, temp_cache_dir))
         with fresh_cache():
             yield
     finally:
         # Clean up temporary cache directory
         shutil.rmtree(temp_cache_dir, ignore_errors=True)
-        if original_cache_root:
-            os.environ["VLLM_CACHE_ROOT"] = original_cache_root
-        else:
-            os.environ.pop("VLLM_CACHE_ROOT", None)
+        for name, value in originals.items():
+            if value:
+                os.environ[name] = value
+            else:
+                os.environ.pop(name, None)
 
 
 @contextmanager
