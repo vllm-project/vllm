@@ -20,8 +20,15 @@ class _ParseAuxMTPInner(nn.Module):
         self.extra_proj = nn.Linear(hidden_size, hidden_size)
         self.extra_head = nn.Linear(hidden_size, hidden_size)
 
-    def forward(self, input_ids: torch.Tensor, hidden_states: torch.Tensor):
-        token_embeds = self.embed_tokens(input_ids)
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ):
+        token_embeds = (
+            inputs_embeds if inputs_embeds is not None else self.embed_tokens(input_ids)
+        )
         return self.extra_head(hidden_states + self.extra_proj(token_embeds))
 
 
@@ -60,8 +67,8 @@ class ParseAuxMTPModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        del positions, inputs_embeds, kwargs
-        return self.model(input_ids, hidden_states)
+        del positions, kwargs
+        return self.model(input_ids, hidden_states, inputs_embeds=inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states)

@@ -30,6 +30,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.interface import PromptEmbedsOverlay
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.single_forward.config import (
@@ -620,6 +621,7 @@ class SingleForwardSpeculator(DraftModelSpeculator):
         mm_inputs=None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
         drafts = self.draft_tokens[:num_reqs]
