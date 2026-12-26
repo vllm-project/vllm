@@ -487,6 +487,9 @@ reset waits at most 60 seconds.
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
 - `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including executor queue time. Default: `1.0` seconds.
 - `lookup_rpc_port` (int): Custom port for the ZMQ lookup RPC socket. Default: `0`.
+- `advertise_store_lookup_layout` (bool) defaults to `false`. Enable only with a static
+  Master (`host:port`) on a trusted network. Compatible gRPC frontends can expose
+  the Master address, tenant ID and object key prefixes to clients.
 - `custom_mem_pool` (str): Optional Mooncake allocator for the GPU KV cache.
   `"NVLINK"` is used in the [EGM deployment example](#standalone-egm-over-nvlink);
   `"BAREX"` selects the BAR-exposed allocator. Unset by default. Both are
@@ -715,12 +718,6 @@ prefill. This example does not implement eviction-safe provider removal,
 restart recovery or forced teardown during transfers.
 
 ## Notes
-
-### Matching Mooncake Events to KV Cache Groups
-
-In a worker plugin, call `MooncakeStoreConnector.get_store_lookup_layout()`
-to match Mooncake object events to KV cache groups. The method returns `None`
-unless the worker handles lookups.
 
 ### Reproducible Block Hashes Across Processes
 

@@ -23,8 +23,10 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from ipaddress import IPv4Address, IPv6Address
 from typing import Any, Literal, TypeVar, cast
 
+import regex as re
 import torch
 import zmq
 
@@ -44,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     draft_layer_names,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_registry import (  # noqa: E501
@@ -60,8 +63,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ChunkedTokenDatabase,
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
-    MooncakeStoreGroupLayout,
-    MooncakeStoreLookupLayout,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     TailKeyBoundary,
@@ -1657,6 +1658,35 @@ def _component_views(
     return views
 
 
+@dataclass(repr=False)
+class _StoreLookupMetadata(KVConnectorHandshakeMetadata):
+    hash_block_size: int
+    partial_hash_hits: bool
+    layout: dict[str, Any]
+
+
+def _is_static_master(address: str) -> bool:
+    """Only disclose a bare host and port, never a URL or credentials."""
+    if not isinstance(address, str) or len(address) > 259:
+        return False
+    host, _, port = address.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) <= 65535:
+        return False
+    try:
+        if host.startswith("[") and host.endswith("]") and "%" not in host:
+            IPv6Address(host[1:-1])
+        elif re.fullmatch(r"[0-9.]+", host):
+            IPv4Address(host)
+        else:
+            return len(host) <= 253 and all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in host.split(".")
+            )
+    except ValueError:
+        return False
+    return True
+
+
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
@@ -1836,12 +1866,6 @@ class MooncakeStoreWorker:
         self.lookup_server: LookupKeyServer | None = None
         if vllm_config.parallel_config.rank == 0:
             self.lookup_server = LookupKeyServer(self, vllm_config)
-        self._lookup_identity = (
-            (store_config.master_server_address, store_config.tenant_id)
-            if self.lookup_server is not None
-            and extra_config.get("enable_lookup", True)
-            else None
-        )
 
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = False
@@ -1862,6 +1886,7 @@ class MooncakeStoreWorker:
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
+        self.lookup_metadata: _StoreLookupMetadata | None = None
         self._selective_lease: SelectiveLookupLease | None = None
 
         # a capacity-only instance does not need below utils
@@ -1924,6 +1949,14 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
+        if (
+            self.lookup_server is not None
+            and extra_config.get("advertise_store_lookup_layout") is True
+            and extra_config.get("enable_lookup", True)
+            and os.getenv("MC_MS_AUTO_DISC", "0") == "0"
+            and _is_static_master(store_config.master_server_address)
+        ):
+            self.lookup_metadata = self._lookup_metadata(store_config)
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -2387,35 +2420,32 @@ class MooncakeStoreWorker:
             indices.append(writer_index)
         return tuple(indices)
 
-    def get_store_lookup_layout(self) -> MooncakeStoreLookupLayout | None:
-        if self._lookup_identity is None or self.store is None:
-            return None
-
-        master, tenant = self._lookup_identity
-        groups = tuple(
-            MooncakeStoreGroupLayout(
-                group_idx=group_id,
-                chunk_tokens=db.chunk_size,
-                object_prefixes=tuple(
-                    PoolKey.build_key_string(p, "") for p in prefixes
-                ),
-            )
-            for group_id, db, prefixes in zip(
+    def _lookup_metadata(self, config: MooncakeStoreConfig) -> _StoreLookupMetadata:
+        # The lookup owner has the prefixes from all pipeline stages.
+        groups = [
+            {
+                "group_idx": idx,
+                "chunk_tokens": db.chunk_size,
+                "object_prefixes": [PoolKey.build_key_string(p, "") for p in prefixes],
+            }
+            for idx, db, prefixes in zip(
                 self._kv_cache_config.prefix_cacheable_group_ids,
                 self.token_dbs,
                 self._lookup_key_prefixes,
                 strict=True,
             )
-        )
-        return MooncakeStoreLookupLayout(
-            master_server_address=master,
-            tenant_id=tenant,
-            hash_block_size=self.hash_block_size,
-            partial_hash_hits=self.coord.enable_partial_hash_hits,
-            allow_mixed_media=callable(
-                getattr(self.store, "batch_get_into_multi_buffers", None)
-            ),
-            groups=groups,
+        ]
+        return _StoreLookupMetadata(
+            self.hash_block_size,
+            self.coord.enable_partial_hash_hits,
+            {
+                "data_master": config.master_server_address,
+                "tenant_id": config.tenant_id,
+                "allow_mixed_media": callable(
+                    getattr(self.store, "batch_get_into_multi_buffers", None)
+                ),
+                "groups": groups,
+            },
         )
 
     def _init_lookup_key_prefixes(self) -> None:
