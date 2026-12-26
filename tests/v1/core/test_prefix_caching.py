@@ -18,7 +18,8 @@ import torch
 
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from vllm.config import KVTransferConfig, VllmConfig
+from tests.config_utils import create_test_model_config
+from vllm.config import KVTransferConfig, PoolerConfig, VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -42,6 +43,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.utils.math_utils import cdiv
@@ -3941,6 +3943,27 @@ def test_prefix_cache_hit_limit(kwargs, expected_limit):
     request = make_request(
         "req", list(range(16)), 4, sha256, sampling_params=SamplingParams(**kwargs)
     )
+    assert request.prefix_cache_hit_limit == expected_limit
+    assert request.skip_reading_external_kv == (expected_limit is not None)
+
+
+@pytest.mark.parametrize(
+    "task,pooling_type,skip_reads,expected_limit",
+    [
+        ("embed", "MEAN", None, 0),
+        ("classify", "CLS", False, 0),
+        ("embed", "LAST", None, None),
+        ("classify", "LAST", True, 0),
+        ("token_embed", "MEAN", False, None),
+    ],
+)
+def test_pooling_prefix_cache_reads(task, pooling_type, skip_reads, expected_limit):
+    config = create_test_model_config(
+        runner="pooling", pooler_config=PoolerConfig(seq_pooling_type=pooling_type)
+    )
+    params = PoolingParams(task=task, skip_reading_prefix_cache=skip_reads)
+    params.verify(config)
+    request = Request("req", [1, 2], sampling_params=None, pooling_params=params)
     assert request.prefix_cache_hit_limit == expected_limit
     assert request.skip_reading_external_kv == (expected_limit is not None)
 
