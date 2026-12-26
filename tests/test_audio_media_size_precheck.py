@@ -27,6 +27,7 @@ class _SyncResponse:
         )
         self._chunks = chunks
         self.iterated = 0
+        self.status_code = 200
 
     def __enter__(self):
         return self
@@ -60,6 +61,7 @@ class _AsyncResponse:
     def __init__(self, chunks: list[bytes], content_length: int | None = None):
         self.content_length = content_length
         self.content = _AsyncContent(chunks)
+        self.status = 200
 
     async def __aenter__(self):
         return self
