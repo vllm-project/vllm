@@ -17,6 +17,7 @@ import torch
 from vllm.distributed import (
     broadcast_tensor_dict,
     get_pp_group,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
@@ -175,6 +176,16 @@ def all_gather_test_worker(
         t = all_tensors[rank % tp_size]
         t = tensor_model_parallel_all_gather(t, all_gather_dimension)
         torch.testing.assert_close(t, expected)
+
+    tp = get_tp_group()
+    for sizes in ([2] * tp_size, list(range(1, tp_size + 1))):
+        rows = torch.arange(sum(sizes) * 8, device=device).view(-1, 8)
+        local = rows.split(sizes)[tp.rank_in_group]
+        gathered = tp.all_gatherv(local[:, ::2], sizes=sizes)
+        torch.testing.assert_close(gathered, rows[:, ::2])
+        even, odd = tp.all_gatherv([local[:, ::2], local[:, 1::2]], sizes=sizes)
+        torch.testing.assert_close(even, rows[:, ::2])
+        torch.testing.assert_close(odd, rows[:, 1::2])
 
 
 @ray.remote(num_gpus=1, max_calls=1)

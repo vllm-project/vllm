@@ -1044,6 +1044,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         pynccl_comm = self.pynccl_comm
         assert pynccl_comm is not None and not pynccl_comm.disabled
 
+        # NCCL reads flat buffers. Keep packed inputs alive through group_end().
+        if isinstance(input_, torch.Tensor):
+            input_ = input_.contiguous()
+        else:
+            input_ = [t.contiguous() for t in input_]
+
         # Symmetric memory is only used when all ranks have uniform sizes.
         # ncclCommWindowRegister is collective: asymmetric pool allocations
         # from variable per-rank sizes cause deadlocks.
