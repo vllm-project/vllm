@@ -153,12 +153,14 @@ def build_shardq_split(
     common_attn_metadata: "CommonAttentionMetadata",
     vllm_config: "VllmConfig",
     sequence_parallel: bool = False,
+    min_avg_context: int = 0,
 ) -> ShardQSplit | None:
     """This step's `zigzag_split` over the TP group of the tokens after the
     decodes (requests of at most `max_decode_query_len` tokens). None when
     too few tokens follow the decodes, none of their requests is longer than
     the top-k, their mean context is too short, a rank would own no tokens, or
     the decode boundary does not match the sparse-MLA metadata's.
+    `min_avg_context` can only raise `sparse_mla_shard_q_min_avg_context`.
     """
     decode_threshold = max_decode_query_len(vllm_config)
     num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -190,8 +192,11 @@ def build_shardq_split(
     prefill_lens = query_lens[num_decodes:num_reqs].numpy()
     if prefill_lens.sum() != num_prefill_tokens:
         return None
-    min_avg_context = vllm_config.attention_config.sparse_mla_shard_q_min_avg_context
-    if min_avg_context is not None:
+    min_avg_context = max(
+        min_avg_context,
+        vllm_config.attention_config.sparse_mla_shard_q_min_avg_context or 0,
+    )
+    if min_avg_context:
         # avoid running shardq on a batch of many small prefills
         prefill_seq_lens = seq_lens[num_decodes:num_reqs].numpy().astype(np.int64)
         context = int((prefill_lens.astype(np.int64) * prefill_seq_lens).sum())
