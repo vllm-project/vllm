@@ -62,7 +62,6 @@ from vllm.sampling_params import BeamSearchParams
 from vllm.transformers_utils.config import (
     _PATCH_HF_NESTED_ROPE_VALIDATION,
     InvalidSentenceTransformersModulePath,
-    _install_hf_config_validator,
     _patch_hf_transformers_nested_rope_validation,
     get_pooling_config,
     try_get_dense_modules,
@@ -160,45 +159,71 @@ def test_nested_rope_validation_patch_scoped_to_allowlisted_model_types(monkeypa
         assert "rope_theta" in cfg.rope_parameters
 
 
-def test_nested_rope_validation_patch_does_not_mutate_unrelated_hf_config():
-    from transformers import Gemma3TextConfig, Gemma4TextConfig, PreTrainedConfig
-
-    had_own_attr = "validate_rope" in PreTrainedConfig.__dict__
-    original_validate_rope = PreTrainedConfig.validate_rope
-    _patch_hf_transformers_nested_rope_validation()
-    patched_validate_rope = PreTrainedConfig.validate_rope
-    try:
-        rope = {
-            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
-            "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
-            "rope_theta": 1000000.0,
-        }
-        gemma4 = Gemma4TextConfig(
-            num_hidden_layers=2,
-            layer_types=["sliding_attention", "full_attention"],
-            rope_parameters=dict(rope),
+def test_nested_rope_validation_patch_does_not_mutate_unrelated_hf_config(tmp_path):
+    rope = {
+        "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
+        "rope_theta": 1000000.0,
+    }
+    for model_type, architecture in (
+        ("gemma3_text", "Gemma3ForCausalLM"),
+        ("gemma4_text", "Gemma4DSparkModel"),
+    ):
+        model_dir = tmp_path / model_type
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": model_type,
+                    "architectures": [architecture],
+                    "num_hidden_layers": 2,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                    "rope_parameters": rope,
+                }
+            )
         )
-        assert "rope_theta" not in gemma4.rope_parameters
 
-        gemma3_rope = dict(rope)
-        # transformers <5.25 raises AttributeError on shared keys; >=5.25 keeps them.
-        try:
-            gemma3 = Gemma3TextConfig(
-                num_hidden_layers=2,
-                layer_types=["sliding_attention", "full_attention"],
-                rope_parameters=gemma3_rope,
-            )
-        except AttributeError:
-            assert "rope_theta" in gemma3_rope
-        else:
-            assert "rope_theta" in gemma3.rope_parameters
-    finally:
-        if patched_validate_rope is not original_validate_rope:
-            _install_hf_config_validator(
-                "validate_rope", original_validate_rope, patched_validate_rope
-            )
-            if not had_own_attr and "validate_rope" in PreTrainedConfig.__dict__:
-                delattr(PreTrainedConfig, "validate_rope")
+    # Use a fresh process because loading an allowlisted model installs a
+    # Transformers validator for the lifetime of that process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""
+                import sys
+                from pathlib import Path
+
+                from transformers import Gemma4TextConfig
+
+                from vllm.transformers_utils.config import get_config
+
+                root = Path(sys.argv[1])
+
+                def load_gemma3():
+                    try:
+                        config = get_config(
+                            root / "gemma3_text", trust_remote_code=False
+                        )
+                    except AttributeError as exc:
+                        # Older Transformers rejects shared scalar entries.
+                        assert "has no attribute 'get'" in str(exc)
+                        return None
+                    assert config.rope_parameters["rope_theta"] == 1000000.0
+                    return config.rope_parameters
+
+                before = load_gemma3()
+                gemma4 = get_config(root / "gemma4_text", trust_remote_code=False)
+                assert "rope_theta" not in gemma4.rope_parameters
+                # The loader also strips shared entries before construction.
+                # A subsequent direct load checks that it installed the validator.
+                direct = Gemma4TextConfig.from_pretrained(root / "gemma4_text")
+                assert "rope_theta" not in direct.rope_parameters
+                assert load_gemma3() == before
+            """),
+            str(tmp_path),
+        ],
+        check=True,
+    )
 
 
 def test_dspark_adaptive_verification_separates_graph_cache():
