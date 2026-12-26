@@ -478,6 +478,14 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
+def test_checkpoint_requires_all_secondary_tiers_to_be_p2p():
+    tiers = [{"type": "p2p"}]
+    config = {"secondary_tiers": tiers}
+    assert TieringOffloadingSpec.supports_checkpoint(config)
+    tiers.append({"type": "fs"})
+    assert not TieringOffloadingSpec.supports_checkpoint(config)
+
+
 def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
     from vllm.platforms import current_platform
 
@@ -4713,7 +4721,8 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
     worker.base_tensor[-1] = 37
     worker_populated = len(populated)
 
-    manager = TieringOffloadingSpec(config).get_manager(None)
+    spec = TieringOffloadingSpec(config)
+    manager = spec.get_manager(None)
     request.addfinalizer(manager.shutdown)
     assert isinstance(manager, TieringOffloadingManager)
     assert worker_populated > 0 and len(populated) == worker_populated
@@ -4722,8 +4731,14 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
     if secondary_tiers:
         assert scheduler is not None and not scheduler.is_pinned
         assert scheduler.base_tensor[-1].item() == 37
+        with manager.primary_tier.get_kv_memoryview()[:]:
+            manager.shutdown()
+            with pytest.raises(RuntimeError, match="still mapped"):
+                spec.verify_shutdown()
     else:
         assert scheduler is None
+    manager.shutdown()
+    spec.verify_shutdown()
 
 
 def test_cascade_store_feeds_backpressure_only_written_bytes(

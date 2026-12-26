@@ -979,6 +979,15 @@ class OffloadingSpec(ABC):
         """How this spec's worker accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
 
+    @classmethod
+    def supports_checkpoint(cls, extra_config: Mapping[str, Any]) -> bool:
+        """Whether the configured offload tiers support process checkpoints."""
+        return False
+
+    def verify_shutdown(self) -> None:
+        """Raise if resources still prevent a process checkpoint after shutdown."""
+        return
+
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:
             raise ValueError(

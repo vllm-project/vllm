@@ -10197,6 +10197,36 @@ def test_stale_sliding_window_block_after_cache_reset(
         assert runner.offloaded[(key, 0)] == GPUBlock(0, i)
 
 
+def test_checkpoint_defers_polling_and_restores_sliding_window_binding(request_runner):
+    runner = request_runner(
+        block_size=16,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        kv_cache_groups=make_kv_cache_config(16, swa_enabled=True).kv_cache_groups,
+    )
+    config = runner.scheduler.vllm_config
+    config.model_config.checkpoint_prepare_on_startup = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1024**2},
+    )
+    connector = OffloadingConnector(
+        config, KVConnectorRole.SCHEDULER, runner.scheduler.kv_cache_config
+    )
+    connector.bind_kv_cache_manager(runner.scheduler.kv_cache_manager)
+    try:
+        for _ in range(2):
+            assert not connector.has_pending_push_work()
+            connector.checkpoint_restore()
+            assert connector.has_pending_push_work()
+            # Sliding-window reset needs the core block IDs on every restore.
+            assert connector.reset_cache()
+            connector.checkpoint_prepare()
+    finally:
+        connector.shutdown()
+
+
 @pytest.mark.parametrize("sliding_window", [False, True])
 def test_reset_cache_before_binding_the_kv_cache_manager(
     request_runner, sliding_window: bool

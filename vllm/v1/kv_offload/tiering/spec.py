@@ -449,6 +449,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # region.
         self._engine_id = config.engine_id
 
+    @classmethod
+    @override
+    def supports_checkpoint(cls, extra_config: Mapping[str, Any]) -> bool:
+        return cls is TieringOffloadingSpec and all(
+            tier.get("type") == "p2p"
+            for tier in extra_config.get("secondary_tiers", [])
+        )
+
     @override
     def get_manager(
         self, offloading_parent: OffloadingParent | None
@@ -521,6 +529,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     offloading_parent=offloading_parent,
                 )
                 self._manager = tiering_manager
+                self._scheduler_mmap = scheduler_mmap
             except Exception:
                 for tier in reversed(secondary_tiers):
                     try:
@@ -654,6 +663,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             populate=not self.async_init,
             registrar=runtime,
         )
+        self._worker_mmap = worker_mmap
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
