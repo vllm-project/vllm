@@ -1257,12 +1257,22 @@ class Base(
 
     def _record_layer_input(self, module, args, kwargs) -> None:
         hidden_states = args[0] if args else kwargs["hidden_states"]
-        self._aux_hidden_states.append(hidden_states)
+        self._record_aux_hidden_state(hidden_states, is_output=False)
 
     def _record_layer_output(self, module, args, output) -> None:
         hidden_states = output[0] if isinstance(output, tuple) else output
-        # Later fused layers can update the same storage in place.
-        self._aux_hidden_states.append(hidden_states.clone())
+        self._record_aux_hidden_state(hidden_states, is_output=True)
+
+    def _record_aux_hidden_state(
+        self, hidden_states: torch.Tensor, *, is_output: bool
+    ) -> None:
+        if hidden_states.ndim == 4:
+            # Average mHC streams before storing [B, T, H] for the draft model.
+            hidden_states = hidden_states.mean(dim=2)
+        elif is_output:
+            # Later fused layers can update the same storage in place.
+            hidden_states = hidden_states.clone()
+        self._aux_hidden_states.append(hidden_states)
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = self.text_config.num_hidden_layers
