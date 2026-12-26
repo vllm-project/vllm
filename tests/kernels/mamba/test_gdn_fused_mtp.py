@@ -459,29 +459,33 @@ def test_fused_model_path_matches_reference(
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA packed norm path")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 @pytest.mark.parametrize(
-    "query_lens",
+    "use_replayssm,query_lens",
     [
-        pytest.param([SPEC_TOKENS] * 17, id="mtp"),
-        pytest.param([SPEC_TOKENS] * 2, id="mtp-narrow"),
-        pytest.param([SPEC_TOKENS] * 17 + [64], id="spec-prefix"),
-        pytest.param([SPEC_TOKENS, 64] + [SPEC_TOKENS] * 16, id="interleaved"),
-        pytest.param([64], id="prefill"),
-        pytest.param([33], id="padded-prefill"),
-        pytest.param([1], id="non-spec-decode"),
+        pytest.param(True, [SPEC_TOKENS] * 17, id="replayssm-mtp"),
+        pytest.param(
+            True, [SPEC_TOKENS, 64] + [SPEC_TOKENS] * 16, id="replayssm-mixed"
+        ),
+        pytest.param(True, [33], id="replayssm-padded-prefill"),
+        pytest.param(True, [1], id="replayssm-single-token"),
+        pytest.param(False, [1], id="single-token"),
+        pytest.param(False, [1] * 4, id="decode"),
+        pytest.param(False, [33], id="padded-prefill"),
     ],
 )
 @torch.inference_mode()
-def test_replayssm_packed_norm_matches_separate_norm(
-    dist_init, monkeypatch, query_lens: list[int]
+def test_forward_norms_strided_gate_like_per_head_rows(
+    dist_init, monkeypatch, use_replayssm: bool, query_lens: list[int], activation: str
 ) -> None:
-    """ReplaySSM must dispatch the packed op and normalize each row once."""
-    from torch.utils._python_dispatch import TorchDispatchMode
+    """The layer's norm reads the gate in place from the QKVZ projection and
+    matches the norm over `[T * H, V]` rows with a copied gate bitwise."""
     from transformers import Qwen3_5TextConfig
 
     from tests.config_utils import create_test_vllm_config
     from vllm.config import CacheConfig
+    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
     from vllm.triton_utils import triton
     from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -496,19 +500,18 @@ def test_replayssm_packed_norm_matches_separate_norm(
         linear_key_head_dim=K,
         linear_value_head_dim=V,
         linear_conv_kernel_dim=CONV_KERNEL,
-        output_gate_type="sigmoid",
+        output_gate_type=activation,
     )
+    spec_config = SpeculativeConfig(method="ngram", num_speculative_tokens=NUM_SPEC)
     vllm_config = create_test_vllm_config(
         config,
         model_config_kwargs={"dtype": "bfloat16", "max_model_len": 1024},
         cache_config=CacheConfig(
             enable_prefix_caching=False,
-            use_replayssm=True,
+            use_replayssm=use_replayssm,
             mamba_ssm_cache_dtype="bfloat16",
         ),
-        speculative_config=SpeculativeConfig(
-            method="ngram", num_speculative_tokens=NUM_SPEC
-        ),
+        speculative_config=spec_config if use_replayssm else None,
         additional_config={"gdn_prefill_backend": "triton"},
     )
     with (
@@ -520,7 +523,6 @@ def test_replayssm_packed_norm_matches_separate_norm(
     for param in layer.parameters():
         param.normal_(std=0.1)
     layer.norm.weight.add_(1)
-    assert not layer.enable_fused_gdn_spec_decode
 
     spec = layer.get_kv_cache_spec(vllm_config)
     batch = BatchSpec(seq_lens=[n + 32 for n in query_lens], query_lens=query_lens)
@@ -528,16 +530,19 @@ def test_replayssm_packed_norm_matches_separate_norm(
         batch, spec.block_size, device, arange_block_indices=True
     )
     common.block_table_tensor.add_(1)
-    drafts = [NUM_SPEC if n == SPEC_TOKENS else -1 for n in query_lens]
+    spec_kwargs = {}
+    if use_replayssm:
+        drafts = [NUM_SPEC if n == SPEC_TOKENS else -1 for n in query_lens]
+        spec_kwargs = {
+            "num_accepted_tokens": torch.ones(
+                batch.batch_size, dtype=torch.int32, device=device
+            ),
+            "num_decode_draft_tokens_cpu": torch.tensor(drafts, dtype=torch.int32),
+        }
     with set_current_vllm_config(vllm_config):
         builder = GDNAttentionMetadataBuilder(spec, [PREFIX], vllm_config, device)
         metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common,
-            num_accepted_tokens=torch.ones(
-                batch.batch_size, dtype=torch.int32, device=device
-            ),
-            num_decode_draft_tokens_cpu=torch.tensor(drafts, dtype=torch.int32),
+            common_prefix_len=0, common_attn_metadata=common, **spec_kwargs
         )
 
     num_slots = common.block_table_tensor.numel() + 1
@@ -553,13 +558,14 @@ def test_replayssm_packed_norm_matches_separate_norm(
     hidden = torch.randn(
         num_tokens, config.hidden_size, dtype=torch.bfloat16, device=device
     )
-    packed_outputs = []
 
-    class CapturePackedOutput(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
-            if func == torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed.default:
-                packed_outputs.append(args[2].fill_(torch.nan))
-            return func(*args, **(kwargs or {}))
+    projections, norm_calls = [], []
+    layer_norm_fwd = layernorm_guard.layer_norm_fwd
+
+    def record_norm(x, *args, z, **kwargs):
+        outputs = layer_norm_fwd(x, *args, z=z, **kwargs)
+        norm_calls.append((x, z, outputs[0]))
+        return outputs
 
     with (
         set_current_vllm_config(vllm_config),
@@ -569,27 +575,53 @@ def test_replayssm_packed_norm_matches_separate_norm(
         ba, _ = layer.in_proj_ba(hidden)
         qkv, gate = qkvz.split([CONV_DIM, HV * V], dim=-1)
         b, a = ba.chunk(2, dim=-1)
-        ref = hidden.new_full((num_tokens, HV, V), torch.nan)
+        ref = hidden.new_zeros((num_tokens, HV, V))
         layer._forward_core(mixed_qkv=qkv, b=b, a=a, core_attn_out=ref)
-        ref = layer.norm(ref, gate.view_as(ref))
+        rows = ref.view(-1, V)
+        ref = rmsnorm_fn(
+            rows,
+            layer.norm.weight,
+            None,
+            z=gate.reshape(rows.shape).contiguous(),
+            eps=layer.norm.eps,
+            norm_before_gate=layer.norm.norm_before_gate,
+            activation=layer.norm.activation,
+        ).view_as(ref)
 
         layer.kv_cache = initial
-        launched = []
-        monkeypatch.setattr(
-            triton.knobs.runtime,
-            "launch_enter_hook",
-            lambda metadata: launched.append(metadata.get()["name"]),
+        layer.in_proj_qkvz.register_forward_hook(
+            lambda module, args, output: projections.append(output[0])
         )
-        with CapturePackedOutput():
-            layer.forward_cuda(hidden)
+        monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
+        layer.forward_cuda(hidden)
 
-    assert len(packed_outputs) == 1
-    assert launched.count("_gdn_replayssm_verify_kernel") == (NUM_SPEC in drafts)
-    if query_lens == [1]:
-        assert launched.count("fused_recurrent_gated_delta_rule_replayssm_kernel") == 1
-    assert launched.count("layer_norm_fwd_kernel") == 1
+    (qkvz,), ((x, z, out),) = projections, norm_calls
+    assert z.data_ptr() == qkvz[:, CONV_DIM:].data_ptr()
+    assert x.shape[0] == num_tokens
+    if num_tokens > 1:
+        assert z.stride(0) > HV * V
     n = metadata.num_actual_tokens
-    torch.testing.assert_close(packed_outputs[0][:n], ref[:n], atol=0, rtol=0)
+    torch.testing.assert_close(out.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
+@pytest.mark.parametrize("enabled", [True, False])
+@torch.inference_mode()
+def test_custom_ops_select_gated_norm_kernel(monkeypatch, enabled: bool) -> None:
+    """`-rms_norm_gated` keeps the gated norm off the Triton kernel."""
+    from vllm.config import CompilationConfig, VllmConfig
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
+
+    launches = MagicMock(wraps=layernorm_guard._LAYER_NORM_FWD_KERNEL)
+    monkeypatch.setattr(layernorm_guard, "_LAYER_NORM_FWD_KERNEL", launches)
+    custom_ops = ["all"] if enabled else ["all", "-rms_norm_gated"]
+    config = VllmConfig(compilation_config=CompilationConfig(custom_ops=custom_ops))
+    with set_current_vllm_config(config):
+        norm = RMSNormGated(V, norm_before_gate=True, device="cuda")
+    x = torch.randn(4, HV, V, dtype=torch.bfloat16, device="cuda")
+    norm(x, x)
+    assert launches.call_count == enabled
 
 
 @pytest.mark.skipif(

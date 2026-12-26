@@ -49,7 +49,6 @@ class _QwenGDNWarmupConfig:
     state_stride_token: int
     state_dtype: torch.dtype
     fused_spec_decode: bool = False
-    replayssm_packed_norm: bool = False
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
     # (ssm_state, d, k, g) of a ReplaySSM layer; the strides are constexpr.
@@ -158,7 +157,6 @@ def _qwen_gdn_warmup_config(
             fused_spec_decode=bool(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
-            replayssm_packed_norm=bool(getattr(layer, "replayssm_packed_norm", False)),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
             replayssm_cache=replayssm_cache,
             replayssm_verify=(
@@ -195,12 +193,12 @@ def _warm_gated_rms_norm_kernel(
         warmup_layer_norm_fwd,
     )
 
-    # _rms_norm_gated_cuda: a row per token; RMSNormGated: a row per head.
-    packed = config.fused_spec_decode or config.replayssm_packed_norm
+    # CUDA and the packed path: a row per token; otherwise: a row per head.
+    fused = current_platform.is_cuda() or config.fused_spec_decode
     warmup_layer_norm_fwd(
         max_num_tokens=max_num_tokens,
-        rows_per_token=1 if packed else config.hv,
-        groups_per_row=config.hv if packed else 1,
+        rows_per_token=1 if fused else config.hv,
+        groups_per_row=config.hv if fused else 1,
         group_size=config.v,
         x_dtype=x_dtype,
         weight_dtype=config.norm_weight_dtype,

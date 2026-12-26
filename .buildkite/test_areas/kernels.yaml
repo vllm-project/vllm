@@ -347,13 +347,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
-  - tests/model_executor/test_qwen_triton_warmup.py
   working_dir: "/vllm-workspace/"
   commands:
-    - >-
-      pytest -v -s
-      tests/kernels/fla
-      tests/model_executor/test_qwen_triton_warmup.py::test_replayssm_packed_norm_warmup_covers_strided_gate
+    - pytest -v -s tests/kernels/fla
   mirror:
     amd:
       automatic_shard: true
@@ -835,14 +831,17 @@ steps:
   - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
+  - tests/model_executor/test_qwen_triton_warmup.py
   - tests/models/bailing_v3/
   - vllm/models/bailing_v3/common/kda.py
   - vllm/models/bailing_v3/common/ops/
   - vllm/models/bailing_v3/nvidia/ops/
+  - vllm/model_executor/layers/layernorm.py
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
+  - vllm/model_executor/warmup/qwen_triton_warmup.py
   - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
   - vllm/third_party/flash_linear_attention/ops/kda.py
   - vllm/triton_utils/allocation.py
@@ -854,6 +853,7 @@ steps:
       pytest -v -s
       tests/kernels/mamba
       tests/models/bailing_v3
+      tests/model_executor/test_qwen_triton_warmup.py::test_gated_rms_norm_warmup_covers_strided_gate
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"

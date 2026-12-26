@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom normalization layers."""
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -16,6 +18,7 @@ from vllm.kernels.triton.fused_add_layer_norm import (
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -496,8 +499,38 @@ def _fla_rms_norm_gated(
     activation: str,
 ) -> torch.Tensor:
     from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+        layer_norm_fwd,
         rmsnorm_fn,
     )
+
+    if (
+        current_platform.is_cuda()
+        and group_size is None
+        and z is not None
+        and x.ndim == 3
+        and z.shape == x.shape
+        and x.is_contiguous()
+        and z.stride(-1) == 1
+        and z.stride(-2) == x.shape[-1]
+        and weight.shape == (x.shape[-1],)
+        and weight.stride(-1) == 1
+    ):
+        # A row per token, a group per head: reads a strided gate in place.
+        num_tokens, num_heads, head_dim = x.shape
+        index = x.device.index
+        with nullcontext() if index is None else torch.accelerator.device_index(index):
+            y, _, _ = layer_norm_fwd(
+                x.view(num_tokens, num_heads * head_dim),
+                weight.expand(num_heads, head_dim),
+                None,
+                eps,
+                z=z.flatten(-2),
+                group_size=head_dim,
+                norm_before_gate=norm_before_gate,
+                is_rms_norm=True,
+                activation=activation,
+            )
+        return y.view_as(x)
 
     return rmsnorm_fn(
         x,

@@ -1199,14 +1199,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
-        # Reuse the packed op's strided norm without enabling CUDA MTP.
-        self.replayssm_packed_norm = (
-            self.use_replayssm
-            and self.speculative_config is not None
-            and current_platform.is_cuda()
-            and not self.gqa_interleaved_layout
-            and self._fused_gdn_gated_rms_norm is None
-        )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
 
@@ -1785,12 +1777,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and torch.cuda.is_current_stream_capturing(),
             )
 
-        use_packed_norm = (
+        use_fused_gdn_spec_decode = (
             self.enable_fused_gdn_spec_decode
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
-        ) or self.replayssm_packed_norm
-        if use_packed_norm:
+        )
+        if use_fused_gdn_spec_decode:
             # Uninitialized like the non-fused path below.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -3690,13 +3682,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             a=a,
             core_attn_out=core_attn_out,
         )
-        # ReplaySSM must match the standalone norm's padded row count:
-        # it selects the reduction tile and affects rounding on real rows.
-        if not self.use_replayssm:
-            n = attn_metadata.num_actual_tokens
-            core_attn_out = core_attn_out[:n]
-            output_gate = output_gate[:n]
-        self._rms_norm_gated_cuda(core_attn_out, output_gate, core_attn_out)
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        self._rms_norm_gated_cuda(
+            core_attn_out[:num_actual_tokens],
+            output_gate[:num_actual_tokens],
+            core_attn_out[:num_actual_tokens],
+        )
 
 
 @eager_break_during_capture

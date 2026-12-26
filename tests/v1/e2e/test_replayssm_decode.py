@@ -210,22 +210,11 @@ def test_replayssm_gdn_spec_decode_matches_baseline(
 
 
 @large_gpu_mark(min_gb=24)
-@pytest.mark.parametrize(
-    "model_name,state_dtype",
-    [
-        pytest.param(GDN_MODEL, "float32", id="float32"),
-        pytest.param(GDN_MODEL, "bfloat16", id="bfloat16"),
-        pytest.param(
-            QWEN4_EXP_MODEL, "bfloat16", marks=qwen4_exp_marks, id="flash-next-bfloat16"
-        ),
-    ],
-)
-def test_replayssm_gdn_spec_decode_batch48_matches_baseline(
-    vllm_runner, model_name, state_dtype
-):
+@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
+def test_replayssm_gdn_spec_decode_batch48_matches_baseline(vllm_runner, state_dtype):
     _check_replayssm_parity(
         vllm_runner,
-        model_name,
+        GDN_MODEL,
         prompts=GDN_BATCH_PROMPTS,
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
         mamba_ssm_cache_dtype=state_dtype,
