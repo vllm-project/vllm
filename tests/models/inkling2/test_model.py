@@ -495,6 +495,74 @@ def test_tiny_model_generates(
         assert 0 <= accepted <= drafted
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="Inkling2 expert weight offloading requires SM100-family kernels",
+)
+def test_tiny_model_offloads_experts(tmp_path, enable_pickle):
+    """Check expert placement and output parity with GPU-resident weights."""
+    # The dummy loader seeds each tensor deterministically in both engines.
+    engine_args = dict(
+        model=_write_model(tmp_path, TINY_CONFIG),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        enforce_eager=True,
+        gpu_memory_utilization=0.035,
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 0},
+    )
+    prompts = [{"prompt_token_ids": [2, 3, 4]}]
+    sampling_params = SamplingParams(
+        max_tokens=2,
+        temperature=0,
+        ignore_eos=True,
+        detokenize=False,
+        logprobs=5,
+    )
+
+    def offloaded_params(model: torch.nn.Module) -> list[str]:
+        return [
+            name
+            for name, param in model.named_parameters()
+            if getattr(param, "_vllm_is_uva_offloaded", False)
+        ]
+
+    llm = LLM(
+        **engine_args,
+        cpu_offload_gb=1,
+        # "model" must not match the layer-relative parameter names.
+        cpu_offload_params={"experts", "model"},
+    )
+    (offloaded,) = llm.apply_model(offloaded_params)
+    # The embedding offloader can match "model" in a fully qualified name.
+    decoder_offloaded = [name for name in offloaded if name.startswith("model.layers.")]
+    assert any(name.endswith(".experts.w13_weight") for name in decoder_offloaded)
+    assert any(name.endswith(".experts.w2_weight") for name in decoder_offloaded)
+    assert all(".experts." in name for name in decoder_offloaded), decoder_offloaded
+    actual = llm.generate(prompts, sampling_params)[0].outputs[0]
+    del llm
+    cleanup_dist_env_and_memory()
+
+    llm = LLM(**engine_args)
+    (offloaded,) = llm.apply_model(offloaded_params)
+    assert not offloaded
+    expected = llm.generate(prompts, sampling_params)[0].outputs[0]
+
+    assert len(actual.token_ids) == len(expected.token_ids) == 2
+    assert actual.token_ids == expected.token_ids
+    assert actual.logprobs is not None and expected.logprobs is not None
+    assert len(actual.logprobs) == len(expected.logprobs) == 2
+    for observed_step, expected_step in zip(actual.logprobs, expected.logprobs):
+        assert observed_step.keys() == expected_step.keys()
+        for token_id in expected_step:
+            assert observed_step[token_id].logprob == pytest.approx(
+                expected_step[token_id].logprob, abs=1e-5
+            )
+
+
 def _record_moe_routing(model: torch.nn.Module) -> None:
     """Redraw the routers (dummy weights route every token alike) and the
     loop message controllers (dummy ones leave every pass alike), then
