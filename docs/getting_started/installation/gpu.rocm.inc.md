@@ -19,6 +19,7 @@ vLLM supports AMD GPUs with ROCm 6.3 or above. Pre-built wheels are available fo
 - ROCm 6.3 or above
     - MI350 requires ROCm 7.0 or above
     - Ryzen AI MAX / AI 300 Series requires ROCm 7.0.2 or above
+    - On gfx1150 (Radeon 890M), generate W8A8 block-FP8 kernel configs on the device with `python benchmarks/gfx1150_rocm_attention_fp8.py --mode fp8`. Until that sweep writes `AMD_Radeon_890M` JSON, the kernel uses its default config.
 
 --8<-- [end:requirements]
 --8<-- [start:set-up-using-python]

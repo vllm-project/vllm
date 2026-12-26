@@ -132,11 +132,12 @@ naming what is missing. The kernels in this tree are HIP; a FlyDSL kernel
 the same tests, and report a clear error when `flydsl` is not installed.
 
 `ROCM_OCTAVE` selects the native implementation for RDNA3, CDNA3, or RDNA4.
+CMake builds the RDNA3/CDNA3 sources and registers their ops when the target
+list includes `gfx1100`, `gfx1150`, `gfx1151`, or `gfx942`. For other targets
+in the same build, those architecture-specific kernels compile as empty stubs.
 Runtime testing covers `gfx1100`, `gfx942` (MI300), `gfx1201` (ROCm 10), and
-`gfx1200`. CMake builds the RDNA3/CDNA3 sources and registers
-their ops when the target list includes `gfx1100` or `gfx942`. For other
-targets in the same build, those architecture-specific kernels compile as
-empty stubs. Kernel dispatch identifies other RDNA3 targets as unvalidated.
+`gfx1200`. `gfx1150` and `gfx1151` compile the WMMA tier; treat speed numbers
+on those parts as unmeasured until they are collected on that silicon.
 
 | Piece | gfx1100 (RDNA3) | gfx942 (CDNA3 / MI300) | gfx1201/gfx1200 (RDNA4) |
 | --- | --- | --- | --- |
@@ -226,3 +227,17 @@ python benchmarks/attention_benchmarks/benchmark.py \
     --model Qwen/Qwen3.8-27B --head-dim 256 --num-q-heads 6 --num-kv-heads 1 \
     --batch-specs q1s100k q4s100k q2ks100k
 ```
+
+On gfx1150 (Radeon 890M), compare `ROCM_ATTN`, `ROCM_RDNA_ATTN`, and
+`ROCM_OCTAVE`, and generate W8A8 block-FP8 configs on that GPU:
+
+```bash
+.venv/bin/python benchmarks/gfx1150_rocm_attention_fp8.py --dry-run
+.venv/bin/python benchmarks/gfx1150_rocm_attention_fp8.py --mode attn
+.venv/bin/python benchmarks/gfx1150_rocm_attention_fp8.py --mode fp8 --install-configs
+```
+
+The FP8 step writes `device_name=AMD_Radeon_890M` JSON from measurements on
+the local GPU. Until that sweep runs, W8A8 block FP8 uses the default kernel
+config and logs that the tuned file is missing. Do not copy gfx1151 configs
+onto gfx1150.

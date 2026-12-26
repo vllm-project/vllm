@@ -205,6 +205,8 @@ class MockLayer(AttentionLayerBase):
         # KV cache spec for get_kv_cache_config
         self._kv_cache_spec = kv_cache_spec
         self._attn_backend = attn_backend
+        # Required by ROCM_RDNA_ATTN and flex_attention backends
+        self.use_mm_prefix = False
 
     def get_attn_backend(self):
         """Get the attention backend class (required by AttentionLayerBase)."""
