@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     ScheduleEndContext,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -956,5 +957,132 @@ def test_poll_tiers_flushes_refresh_batch_immediately():
 
         assert parent.requests == ["req-1"]
         assert len(tier.submitted) == 1
+    finally:
+        manager.shutdown()
+
+
+class _LoadTier(_SubmitTier):
+    """Polled tier that holds every key and completes loads on request."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail_submit = False
+        self.results: list[JobResult] = []
+        self.finished: list[str] = []
+
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.HIT] * len(keys)
+
+    def submit_load(self, job_metadata) -> None:
+        if self.fail_submit:
+            raise RuntimeError("submit failed")
+        super().submit_load(job_metadata)
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        results, self.results = self.results, []
+        return results
+
+    def on_request_finished(self, req_context: ReqContext) -> None:
+        self.finished.append(req_context.req_id)
+
+
+class _WriteOnlyQuietTier(_LoadTier):
+    """Unpolled tier that serves no loads, so refreshes still run off-thread."""
+
+    tolerates_off_thread_polling: ClassVar[bool] = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, access_mode=OffloadAccessMode.WRITE, **kwargs)
+
+
+class _PlanDroppingParent(OffloadingParent):
+    """Parent whose refresh releases the request's plan, on the poll thread."""
+
+    manager: TieringOffloadingManager
+
+    def refresh_request(self, req_id: str) -> None:
+        if req_id == "waiter":
+            self.manager.commit_hits((), (), ReqContext(req_id=req_id))
+
+
+@pytest.mark.parametrize("route", ["completed", "failed_submit", "dropped_plan"])
+def test_poll_round_leaves_finalization_to_the_next_step(route):
+    """A finished request whose shared promotion ends in a tier-poll round is
+    finalized by the next step: a tier that did not opt in to off-thread calls
+    must not see on_request_finished() from the poll thread."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=8, mmap_region=_mock_mmap_region(8)
+    )
+    parent = _PlanDroppingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _LoadTier,
+        _WriteOnlyQuietTier,
+        threading.Lock(),
+        offloading_parent=parent,
+        tier_poll_interval_s=0,
+    )
+    parent.manager = manager
+    tier, quiet_tier = manager.secondary_tiers
+    key = OffloadKey(b"k")
+    source, waiter = ReqContext(req_id="source"), ReqContext(req_id="waiter")
+    try:
+        for ctx in (source, waiter):
+            manager.on_new_request(ctx)
+            assert manager.commit_hits([key], [16], ctx) is not None
+        if route != "failed_submit":
+            manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+            [job] = tier.submitted
+        manager.on_request_finished(source)
+
+        if route == "completed":
+            assert job.materialize()
+            tier.results.append(JobResult(job.job_id, success=True))
+        elif route == "failed_submit":
+            tier.fail_submit = True
+            manager._tier_parents[tier].refresh_request("source")
+        else:
+            manager._tier_parents[tier].refresh_request("waiter")
+        with (
+            pytest.raises(RuntimeError, match="submit failed")
+            if route == "failed_submit"
+            else nullcontext()
+        ):
+            manager.poll_tiers()
+        assert quiet_tier.finished == []
+
+        manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+        assert quiet_tier.finished == ["source"]
+    finally:
+        manager.shutdown()
+
+
+def test_unfinalized_request_keeps_the_engine_stepping(manager_lock):
+    """An idle engine with a live poll thread takes the step that finalizes a
+    finished request whose shared promotion the thread completed."""
+    manager, tier = _make_manager(manager_lock, tier_cls=_LoadTier)
+    key = OffloadKey(b"k")
+    source, waiter = ReqContext(req_id="source"), ReqContext(req_id="waiter")
+    try:
+        with manager.lock:
+            for ctx in (source, waiter):
+                manager.on_new_request(ctx)
+                assert manager.commit_hits([key], [16], ctx) is not None
+            manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+            manager.on_request_finished(source)
+            [job] = tier.submitted
+            assert job.materialize()
+            tier.results.append(JobResult(job.job_id, success=True))
+            manager.poll_tiers()
+
+            assert manager.primary_tier.lookup([key], waiter)[0] is LookupResult.HIT
+            assert manager.has_pending_work() is True
+            manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+            assert tier.finished == ["source"]
+            assert manager.has_pending_work() is False
     finally:
         manager.shutdown()
