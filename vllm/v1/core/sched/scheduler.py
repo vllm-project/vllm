@@ -120,6 +120,14 @@ class Scheduler(SchedulerInterface):
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
+        self.concept_stride = vllm_config.model_config.concept_stride
+        if (
+            self.concept_stride is not None
+            and vllm_config.parallel_config.data_parallel_size > 1
+        ):
+            raise ValueError(
+                "Models with concept_stride do not support data_parallel_size > 1"
+            )
         self.model_uses_mrope = vllm_config.model_config.uses_mrope
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
@@ -642,6 +650,58 @@ class Scheduler(SchedulerInterface):
                     f"prefill chunk alignment ({alignment})."
                 )
 
+    def _concept_aligned_split(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_computed_tokens: int | None = None,
+    ) -> int:
+        """Clip a prefill chunk so it ends on a concept-clock boundary.
+
+        Models with `concept_stride` run their concept-clock layers only on the
+        step that closes a chunk of `concept_stride` positions, so every chunk
+        scheduled for a request must start on a multiple of the stride. A chunk
+        ending off the stride leaves the next one starting mid-chunk, where the
+        clock layout no longer matches the positions in the batch. The final
+        chunk of a prompt is exempt: nothing follows it to misalign, and decode
+        carries its own phase.
+
+        No-op for models without a concept clock (`concept_stride is None`).
+        """
+        if self.concept_stride is None or num_new_tokens <= 0:
+            return num_new_tokens
+        computed = num_computed_tokens
+        if computed is None:
+            computed = request.num_computed_tokens
+        total_tokens = request.num_tokens + request.num_output_placeholders
+        if computed >= request.num_prompt_tokens and total_tokens - computed <= 1:
+            return num_new_tokens
+        target = max(request.num_prompt_tokens, request.num_tokens)
+        whole = (target // self.concept_stride) * self.concept_stride
+        if computed < whole:
+            if computed % self.concept_stride:
+                raise ValueError(
+                    f"request {request.request_id} has {computed} computed "
+                    f"positions, which is not a multiple of concept_stride "
+                    f"{self.concept_stride}"
+                )
+            if computed + num_new_tokens >= target:
+                return whole - computed
+            aligned = (
+                (computed + num_new_tokens) // self.concept_stride
+            ) * self.concept_stride - computed
+            if aligned > 0 or self.concept_stride <= self.max_num_scheduled_tokens:
+                return aligned
+            return num_new_tokens
+        remaining = target - computed
+        if (
+            remaining > 0
+            and num_new_tokens < remaining
+            and remaining <= self.max_num_scheduled_tokens
+        ):
+            return 0
+        return num_new_tokens
+
     def _mamba_block_aligned_split(
         self,
         request: Request,
@@ -885,6 +945,18 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if self.concept_stride is not None and (
+                request.num_computed_tokens >= request.num_prompt_tokens
+                or request.num_prompt_tokens - request.num_computed_tokens == 1
+            ):
+                # Delay single-token steps so all active requests share one phase.
+                own = request.num_computed_tokens % self.concept_stride
+                phase = self.current_step % self.concept_stride
+                if own != phase:
+                    request.next_decode_eligible_step = max(
+                        request.next_decode_eligible_step,
+                        self.current_step + (own - phase) % self.concept_stride,
+                    )
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
@@ -928,7 +1000,7 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
-
+            num_new_tokens = self._concept_aligned_split(request, num_new_tokens)
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
@@ -964,6 +1036,7 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = self._clip_prefill_chunk_end(
                 request, request.num_computed_tokens, num_new_tokens
             )
+            num_new_tokens = self._concept_aligned_split(request, num_new_tokens)
 
             if num_new_tokens == 0:
                 for input_id in new_cache_hits or ():
@@ -984,6 +1057,15 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
+                req_index += 1
+                continue
+
+            if (
+                self.concept_stride is not None
+                and num_new_tokens == 1
+                and (request.num_computed_tokens % self.concept_stride)
+                != (self.current_step % self.concept_stride)
+            ):
                 req_index += 1
                 continue
 
@@ -1579,6 +1661,10 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = 1
                             pad_spec_decode = False
 
+                    num_new_tokens = self._concept_aligned_split(
+                        request, num_new_tokens, num_computed_tokens
+                    )
+
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
                         (
@@ -1599,6 +1685,9 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = self._clip_prefill_chunk_end(
                         request, num_computed_tokens, num_new_tokens
+                    )
+                    num_new_tokens = self._concept_aligned_split(
+                        request, num_new_tokens, num_computed_tokens
                     )
 
                     if (
@@ -1625,6 +1714,15 @@ class Scheduler(SchedulerInterface):
                         ):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
+                        skip_request(request_queue)
+                        continue
+
+                    if (
+                        self.concept_stride is not None
+                        and num_new_tokens == 1
+                        and (num_computed_tokens % self.concept_stride)
+                        != (self.current_step % self.concept_stride)
+                    ):
                         skip_request(request_queue)
                         continue
 
