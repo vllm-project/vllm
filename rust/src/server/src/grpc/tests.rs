@@ -4053,6 +4053,10 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
     assert!(partial.kv_routing_capabilities_json.is_none());
     assert_eq!(partial.sources, kv_event_sources(&second));
     for invalid in [
+        Some(serde_json::json!({
+            "rank": 5, "publisher_topic": "worker-5",
+            "mooncake_store": {"groups": [{"object_prefixes": ["a".repeat(4 * 1024 * 1024)]}]},
+        })),
         None,
         Some(serde_json::json!({"rank": 5, "publisher_topic": "stale"})),
         Some(serde_json::json!({"rank": 1, "publisher_topic": "worker-5"})),

@@ -594,10 +594,18 @@ impl pb::control_server::Control for ControlServiceImpl {
 pub(super) fn kv_event_discovery(
     ready: &[&EngineCoreReadyResponse],
 ) -> pb::GetKvEventSourcesResponse {
-    pb::GetKvEventSourcesResponse {
+    use prost::Message as _;
+
+    let mut response = pb::GetKvEventSourcesResponse {
         sources: ready.iter().flat_map(|response| kv_event_sources(response)).collect(),
         kv_routing_capabilities_json: kv_routing_capabilities(ready),
+    };
+    // Store prefixes grow with the number of shards. Preserve discovery
+    // for clients using the default gRPC receive limit, including old clients.
+    if response.encoded_len() > 4 * 1024 * 1024 {
+        response.kv_routing_capabilities_json = None;
     }
+    response
 }
 
 fn kv_routing_capabilities(ready: &[&EngineCoreReadyResponse]) -> Option<String> {

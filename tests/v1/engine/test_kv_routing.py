@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -20,26 +21,14 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import (
-    EngineCoreReadyResponse,
-    KVCacheGroupMetadata,
-    PrefixHashConfig,
-)
+from vllm.v1.engine import KVCacheGroupMetadata, PrefixHashConfig
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.kv_routing import _group_capability, get_kv_routing_capabilities
+from vllm.v1.engine.utils import EngineZmqAddresses
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
 pytestmark = pytest.mark.cpu_test
-
-
-def test_sliding_layout_requires_the_reported_window_to_cover_retained_tokens():
-    group = new_kv_cache_group(["attn"], new_kv_cache_layer(sliding_window=17))
-    metadata = KVCacheGroupMetadata(0, "sliding_window", 16, 17)
-    entry = _group_capability(metadata, group)
-    assert entry is not None and entry["sliding_window"] == 17
-    config = group.manager_config
-    extended = replace(config, params=replace(config.params, extra_retained_tokens=16))
-    assert _group_capability(metadata, replace(group, manager_config=extended)) is None
 
 
 @pytest.fixture(params=["full", "hybrid"])
@@ -84,11 +73,9 @@ def routing_engine(request, monkeypatch):
             config.speculative_config.prefill_skip_draft_verification = True
     config.cache_config.num_gpu_blocks = 128
     groups = [new_kv_cache_group(["attn"], new_kv_cache_layer())]
-    metadata = [KVCacheGroupMetadata(0, "full_attention", 16)]
     if request.param in ("hybrid", "skip"):
         mamba = new_mamba_layer(enable_prefix_caching=True, num_speculative_blocks=0)
         groups.append(new_kv_cache_group(["state"], mamba))
-        metadata.append(KVCacheGroupMetadata(1, "mamba", 16))
     scheduler_cls = PrefixLMScheduler if request.param == "prefix_lm" else Scheduler
     scheduler = scheduler_cls(
         vllm_config=config,
@@ -101,41 +88,25 @@ def routing_engine(request, monkeypatch):
         structured_output_manager=StructuredOutputManager(config),
         block_size=16,
     )
-    ready = EngineCoreReadyResponse(
-        max_model_len=2048,
-        num_gpu_blocks=128,
-        block_size=16,
-        dp_stats_address=None,
-        dtype="float16",
-        vllm_version="test",
-        world_size=1,
-        data_parallel_size=2,
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1,
-        decode_context_parallel_size=1,
-        data_parallel_rank=1,
-        max_num_seqs=16,
-        max_num_batched_tokens=2048,
-        instance_id="worker",
-        supports_lora=False,
-        max_loras=0,
-        kv_events_config=scheduler.get_kv_event_publisher_config(),
-        kv_connectors=transfer.connector_names() if transfer else [],
-        prefix_hash_config=PrefixHashConfig(
-            "sha256_cbor", 16, bytes(range(32)), config.num_hash_lookahead_tokens
-        ),
-        kv_cache_groups=metadata,
-        vllm_config={"secret": "private"},
+    core = object.__new__(EngineCoreProc)
+    core.scheduler = scheduler
+    core.vllm_config = config
+    core.engine_index = 1
+    core._pooler_config_logged = False
+    core.frontend_stats_publish_address = None
+    core.addresses = EngineZmqAddresses(inputs=[], outputs=[])
+    core.model_executor = SimpleNamespace(supported_tasks=("generate",))
+    core.prefix_hash_config = PrefixHashConfig(
+        "sha256_cbor", 16, bytes(range(32)), config.num_hash_lookahead_tokens
     )
     try:
-        yield ready, scheduler
+        yield core._make_ready_response(), scheduler
     finally:
         scheduler.shutdown()
 
 
 def test_kv_routing_ready_wire_format(routing_engine):
     ready, scheduler = routing_engine
-    ready.kv_routing_capabilities = get_kv_routing_capabilities(ready, scheduler)
     wire = msgspec.msgpack.decode(msgspec.msgpack.encode(ready))
     report = wire["kv_routing_capabilities"]
     assert report["rank"] == 1
@@ -150,44 +121,36 @@ def test_kv_routing_ready_wire_format(routing_engine):
     assert report["groups"][0]["spec_type"] == "FullAttentionSpec"
     if len(ready.kv_cache_groups) == 2:
         assert report["groups"][1]["mamba_cache_mode"] == "align"
-    assert b"private" not in msgspec.msgpack.encode(report)
+    assert "vllm_config" not in report
     assert "endpoint" not in report
 
 
 @pytest.mark.parametrize(
-    "routing_engine,lookahead,scheduled",
+    "routing_engine,lookahead,scheduled,backoff",
     [
-        ("ngram", 0, 3),
-        ("mtp", 3, 3),
-        ("skip", 1, 0),
-        ("skip_ngram", 0, 0),
-        ("multi_module", 3, 3),
+        ("ngram", 0, 3, None),
+        ("mtp", 3, 3, None),
+        ("skip", 1, 0, (1, 16)),
+        ("skip_ngram", 0, 0, (0, None)),
+        ("multi_module", 3, 3, (2, None)),
     ],
     indirect=["routing_engine"],
 )
-def test_kv_routing_speculative_policy(routing_engine, lookahead, scheduled):
+def test_kv_routing_speculative_policy(routing_engine, lookahead, scheduled, backoff):
     ready, scheduler = routing_engine
-    report = get_kv_routing_capabilities(ready, scheduler)
-    assert report is not None
+    report = ready.kv_routing_capabilities
     assert report["tail_drop_groups"] == []
     assert report["speculative_tokens"] == (3 if lookahead else scheduled)
     assert report["hash_lookahead_tokens"] == lookahead
     assert scheduler.num_spec_tokens == scheduled
-    if scheduled == 0:
-        assert report["prefill_skip_draft_verification"] is True
+    assert report.get("prefill_skip_draft_verification", False) == (scheduled == 0)
+    if backoff is not None:
         assert report["prefill_backoff"] == {
-            "min_tokens": 1 if lookahead else 0,
-            "checkpoint_alignment_tokens": 16 if lookahead else None,
-        }
-    elif ready.kv_connectors:
-        assert "prefill_skip_draft_verification" not in report
-        assert report["prefill_backoff"] == {
-            "min_tokens": 2,
-            "checkpoint_alignment_tokens": None,
+            "min_tokens": backoff[0],
+            "checkpoint_alignment_tokens": backoff[1],
         }
     else:
         assert "prefill_backoff" not in report
-        assert "prefill_skip_draft_verification" not in report
     mismatched = replace(ready.prefix_hash_config, num_lookahead_tokens=7)
     mismatch = replace(ready, prefix_hash_config=mismatched)
     assert get_kv_routing_capabilities(mismatch, scheduler) is None
@@ -203,36 +166,38 @@ def test_kv_routing_requires_a_reproducible_hit_limit(routing_engine, monkeypatc
 
 
 @pytest.mark.parametrize(
-    "manager,extra,expected",
+    "manager,window,extra,expected",
     [
-        (SlidingWindowManager, 1, "SlidingWindowSpec"),
-        (SlidingWindowManager, 2, None),
-        (DFlashSlidingWindowManager, 0, "DFlashSlidingWindowSpec"),
-        (DFlashSlidingWindowManager, 1, None),
+        (SlidingWindowManager, 17, 0, "SlidingWindowSpec"),
+        (SlidingWindowManager, 17, 1, None),
+        (SlidingWindowManager, 32, 1, "SlidingWindowSpec"),
+        (SlidingWindowManager, 32, 2, None),
+        (DFlashSlidingWindowManager, 32, 0, "DFlashSlidingWindowSpec"),
+        (DFlashSlidingWindowManager, 32, 1, None),
     ],
 )
-def test_kv_routing_window_policy(manager, extra, expected):
+def test_kv_routing_window_policy(manager, window, extra, expected):
     group = new_kv_cache_group(
         ["layer"],
         new_kv_cache_spec(),
-        manager.config(sliding_window=32, extra_retained_tokens=extra),
+        manager.config(sliding_window=window, extra_retained_tokens=extra),
     )
-    metadata = KVCacheGroupMetadata(1, "sliding_window", 16, 32)
+    metadata = KVCacheGroupMetadata(1, "sliding_window", 16, window)
     entry = _group_capability(metadata, group)
     if expected is None:
         assert entry is None
     else:
         assert entry is not None
         assert entry["spec_type"] == expected
-        assert entry["sliding_window"] == 32
+        assert entry["sliding_window"] == window
         expected_role = "dflash" if manager is DFlashSlidingWindowManager else None
         assert entry.get("cache_role") == expected_role
 
 
 @pytest.mark.parametrize("routing_engine", ["prefix_lm"], indirect=True)
 def test_kv_routing_omits_scheduler_with_custom_cache_salt(routing_engine):
-    ready, scheduler = routing_engine
-    assert get_kv_routing_capabilities(ready, scheduler) is None
+    ready, _ = routing_engine
+    assert ready.kv_routing_capabilities is None
 
 
 def test_kv_routing_omits_incomplete_rank(routing_engine, monkeypatch):

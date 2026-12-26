@@ -121,28 +121,18 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ## Discovering the prefix layout over gRPC
 
-With the [native gRPC service](../usage/security.md#grpc-interface) enabled,
-call `vllm.Control/GetKvEventSources` to discover the event publishers and
-their optional prefix layout. To request full-width hashes, set
-`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` and use
-`--enable-prefix-caching --prefix-caching-hash-algo sha256_cbor`.
-Configure a ZMQ publisher with a replay endpoint and a unique topic for each
-worker start in `--kv-events-config`.
+To let a KV-aware router discover the layout, start the [Rust frontend](../usage/security.md#grpc-interface)
+on a trusted network with a fresh event topic for each worker start.
 
-When `kv_routing_capabilities_json` is present, check `schema_version` and match
-each entry in `ranks` to its source by global DP rank and topic. Version 1
-includes the hash root, tokens per hash, and ordered cache groups with their
-block sizes in tokens. For example, a hybrid worker can report Mamba
-checkpoint groups alongside full attention. Refresh the layout when a worker
-restarts. If any engine lacks a supported layout, the RPC still returns
-event sources. Use an explicit layout in that case.
+```bash
+VLLM_USE_RUST_FRONTEND=1 VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0 \
+vllm serve "$MODEL" --grpc-port 50051 --enable-prefix-caching \
+  --prefix-caching-hash-algo sha256_cbor \
+  --kv-events-config "{\"enable_kv_cache_events\":true,\"topic\":\"$(uuidgen)\",\"replay_endpoint\":\"tcp://*:5558\"}"
+```
 
-For speculative decoding the layout distinguishes draft tokens from hash
-lookahead. A prefill worker can skip draft verification and still use the
-decoder's hash lookahead. With Mooncake P/D, use the advertised prefill
-backoff and checkpoint alignment to compute the effective prompt length.
-Consumers that cannot interpret a reported policy should skip automatic
-matching for that worker.
+Point the router at `grpc://<worker-host>:50051`. If `Control.GetKvEventSources`
+returns no layout, configure it manually.
 
 ## Example workloads
 

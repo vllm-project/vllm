@@ -731,7 +731,7 @@ async fn wait_for_input_registrations(
         let ready_response: EngineCoreReadyResponse = decode_msgpack(&frames[1])?;
         debug!(
             ?actual_id,
-            ?ready_response,
+            data_parallel_rank = ready_response.data_parallel_rank,
             "received input registration from engine"
         );
         ready_responses.insert(actual_id, ready_response);

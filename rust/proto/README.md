@@ -19,38 +19,6 @@ are to be deprecated: on requests each one shares a oneof with its `*_json`
 form, and responses set both. Options with a fixed set of keys get a typed
 message instead.
 
-## KV event discovery
-
-`Control.GetKvEventSources` returns event sources even when the engine cannot
-describe its prefix lookup policy. The optional `kv_routing_capabilities_json`
-field contains a JSON object with `schema_version: 1` and a `ranks` array.
-The frontend reads it from the engine startup handshake. Discovery does not
-run a scheduler query for each inference request.
-
-Match each entry's global `rank` and `publisher_topic` to a ZMQ source's
-`data_parallel_rank` and `topic`. Use a unique topic per worker instance.
-The live gRPC stream for the same rank does not add another layout.
-Each entry describes the served model, full-width `sha256_cbor` hash chain
-(`root_hash` in hex and `hash_block_size` in tokens), partial hash hits,
-and the ordered `groups`. Each group identifies its index, cache kind,
-block size in tokens and applicable window or checkpoint policy.
-
-The initial report requires prefix caching, full-width event hashes, and
-a named ZMQ publisher with replay. If any local engine lacks a supported
-policy, such as a custom scheduler, the frontend omits the field.
-Consumers should use an explicit layout for absent or
-unknown versions. Connector-specific storage keys and shard mappings
-require separate configuration.
-
-Use `hash_lookahead_tokens` to bound prefix reuse. `speculative_tokens`
-reports scheduled drafts. A producer with `prefill_skip_draft_verification`
-schedules none, but reports the configured draft count if its hashes
-still require lookahead. Do not subtract draft blocks again.
-For Mooncake P/D, apply `prefill_backoff.min_tokens` and any
-`checkpoint_alignment_tokens` before estimating the prefill hit.
-`DFlashSlidingWindowSpec` requires a window anchored at the request end.
-Reject that layout if the consumer only supports ordinary sliding windows.
-
 ## Rust crate
 
 `vllm-proto` exposes the Prost message types and Tonic client and server modules for all APIs:
@@ -112,6 +80,9 @@ its configured endpoint: IPC when every engine it connects to runs on its node,
 and TCP on each engine's own node otherwise (under
 `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes).
 `Control.GetKvEventSources` lists the stream as a source with transport `grpc`.
+For [layout discovery](../../docs/features/automatic_prefix_caching.md#discovering-the-prefix-layout-over-grpc),
+match each `kv_routing_capabilities_json` entry to its ZMQ source by rank and
+publisher topic. Use an explicit layout for missing or unsupported reports.
 
 The stream carries live batches only, from the next one the engine publishes;
 the frontend keeps no history and does not replay. As with a ZMQ subscriber, a

@@ -1217,7 +1217,7 @@ class MooncakeConnectorScheduler:
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def get_prefill_backoff(self) -> tuple[int, int | None] | None:
+    def get_prefill_backoff(self) -> dict[str, int | None] | None:
         """Minimum P/D backoff and optional checkpoint alignment in tokens."""
         if self._kv_cache_manager is None:
             return None
@@ -1226,7 +1226,10 @@ class MooncakeConnectorScheduler:
             if self.connector_config.mamba_checkpoint_backoff
             else None
         )
-        return self._prefill_backoff(), alignment
+        return {
+            "min_tokens": self._prefill_backoff(),
+            "checkpoint_alignment_tokens": alignment,
+        }
 
     def _prefill_backoff(self) -> int:
         """Trailing prompt tokens the prefiller must not compute; the decoder

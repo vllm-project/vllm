@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Build the local DP rank's KV routing metadata once at startup.
-
-The scheduler bounds local reuse by hash lookahead without a second draft
-block drop. A P/D request first applies the connector's prefill backoff.
-DFlash windows are anchored at that request's end for local lookup only.
-"""
+"""Build the local DP rank's KV routing metadata once at startup."""
 
 from typing import Any
 
@@ -36,45 +31,8 @@ def _group_capability(
     metadata: KVCacheGroupMetadata, group: KVCacheGroup
 ) -> dict[str, Any] | None:
     spec_type = _SPEC_TYPES.get(metadata.kind)
-    if spec_type is None or not group.prefix_cacheable:
+    if not spec_type or not group.prefix_cacheable or metadata.block_size <= 0:
         return None
-    if group.manager_cls is MambaManager:
-        params = group.manager_config.params
-        if not (
-            isinstance(params, MambaManager.Params) and params.enable_prefix_caching
-        ):
-            return None
-    elif group.manager_cls in (
-        FullAttentionManager,
-        SlidingWindowManager,
-        DFlashSlidingWindowManager,
-    ):
-        # Compressed and sparse caches need additional resume boundaries.
-        if any(
-            not isinstance(spec, AttentionSpec)
-            or spec.cache_role is not None
-            or spec.tokens_per_state != 1
-            for spec in group.kv_cache_specs.values()
-        ):
-            return None
-        if group.manager_cls is not FullAttentionManager:
-            window = metadata.sliding_window
-            if window is None or window < 1 or metadata.block_size <= 0:
-                return None
-            # The event carries the original window. An extended MTP tail
-            # is representable only while it requires the same physical pages.
-            reach = group.sliding_window_reach
-            pages = max(1, cdiv(window - 1, metadata.block_size))
-            if not window - 1 <= reach <= pages * metadata.block_size:
-                return None
-            if group.manager_cls is DFlashSlidingWindowManager:
-                if metadata.kind != "sliding_window" or reach != window - 1:
-                    return None
-                # Older readers ignore unknown roles on ordinary sliding windows.
-                spec_type = "DFlashSlidingWindowSpec"
-    else:
-        return None
-
     entry: dict[str, Any] = {
         "group_idx": metadata.group_idx,
         "kind": metadata.kind,
@@ -84,10 +42,47 @@ def _group_capability(
         "prefix_cacheable": group.prefix_cacheable,
         "prefix_replay_tokens": group.prefix_replay_tokens,
     }
-    if metadata.kind == "mamba":
+    manager = group.manager_cls
+    if manager is MambaManager:
+        params = group.manager_config.params
+        if (
+            not isinstance(params, MambaManager.Params)
+            or not params.enable_prefix_caching
+        ):
+            return None
         entry["mamba_cache_mode"] = "align"
-    if group.manager_cls is DFlashSlidingWindowManager:
-        entry["cache_role"] = "dflash"
+        return entry
+
+    if manager not in (
+        FullAttentionManager,
+        SlidingWindowManager,
+        DFlashSlidingWindowManager,
+    ):
+        return None
+    # Compressed and sparse caches need additional resume boundaries.
+    if any(
+        not isinstance(spec, AttentionSpec)
+        or spec.cache_role is not None
+        or spec.tokens_per_state != 1
+        for spec in group.kv_cache_specs.values()
+    ):
+        return None
+    if manager is FullAttentionManager:
+        return entry
+
+    window = metadata.sliding_window
+    if window is None or window < 1:
+        return None
+    # MTP can retain extra tokens, but the event only describes the original window.
+    reach = group.sliding_window_reach
+    pages = max(1, cdiv(window - 1, metadata.block_size))
+    if not window - 1 <= reach <= pages * metadata.block_size:
+        return None
+    if manager is DFlashSlidingWindowManager:
+        if metadata.kind != "sliding_window" or reach != window - 1:
+            return None
+        # Older clients must never interpret a draft window as ordinary SWA.
+        entry.update(spec_type="DFlashSlidingWindowSpec", cache_role="dflash")
     return entry
 
 
@@ -110,9 +105,6 @@ def get_kv_routing_capabilities(
         or ready.supports_lora
         or ready.weight_transfer_backend is not None
         or not ready.kv_cache_groups
-        # P/D connectors can shorten a prompt before prefix lookup.
-        or ready.kv_connectors
-        not in ([], ["MooncakeStoreConnector"], ["MooncakeConnector"])
     ):
         return None
 
@@ -122,16 +114,6 @@ def get_kv_routing_capabilities(
     # A custom scheduler can change the lookup policy.
     if type(scheduler) is not Scheduler and type(scheduler) is not AsyncScheduler:
         return None
-    # Names alone cannot distinguish an external implementation or a
-    # MultiConnector whose child has the same name.
-    if ready.kv_connectors == ["MooncakeStoreConnector"]:
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
-            connector as mooncake_store,
-        )
-
-        connector = scheduler.get_kv_connector()
-        if type(connector) is not mooncake_store.MooncakeStoreConnector:
-            return None
     config = scheduler.vllm_config
     model = config.model_config.served_model_name
     manager = scheduler.kv_cache_manager
@@ -171,7 +153,7 @@ def get_kv_routing_capabilities(
 
     groups = []
     for metadata, group in zip(ready.kv_cache_groups, cache_groups, strict=True):
-        if metadata.group_idx != len(groups) or metadata.block_size <= 0:
+        if metadata.group_idx != len(groups):
             return None
         entry = _group_capability(metadata, group)
         if entry is None:
@@ -204,23 +186,32 @@ def get_kv_routing_capabilities(
     }
     if skip_verification:
         report["prefill_skip_draft_verification"] = True
-    if ready.kv_connectors == ["MooncakeConnector"]:
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
-            mooncake_connector,
+    # A custom connector can use a built-in name or change the prefill cutoff.
+    connector = scheduler.get_kv_connector()
+    if ready.kv_connectors == ["MooncakeStoreConnector"]:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+            connector as store,
         )
 
-        connector = scheduler.get_kv_connector()
+        if type(connector) is not store.MooncakeStoreConnector:
+            return None
+        lookup = connector.lookup_metadata
+        if lookup is not None and lookup.matches(report):
+            report["mooncake_store"] = lookup.layout
+    elif ready.kv_connectors == ["MooncakeConnector"]:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+            mooncake_connector as pd,
+        )
+
         if (
-            type(connector) is not mooncake_connector.MooncakeConnector
+            type(connector) is not pd.MooncakeConnector
             or connector.connector_scheduler is None
         ):
             return None
         backoff = connector.connector_scheduler.get_prefill_backoff()
         if backoff is None:
             return None
-        min_tokens, alignment = backoff
-        report["prefill_backoff"] = {
-            "min_tokens": min_tokens,
-            "checkpoint_alignment_tokens": alignment,
-        }
+        report["prefill_backoff"] = backoff
+    elif ready.kv_connectors or connector is not None:
+        return None
     return report
