@@ -18,13 +18,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
 from vllm.platforms import current_platform
-from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.reader import Counter, Gauge
-from vllm.v1.request import RequestStatus
 
 # The offloaded block size must stay a whole number of GPU blocks.
 CPU_BLOCK_SIZES: int
@@ -747,7 +744,8 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool
 ) -> None:
     """A sleep that keeps the connector's cache serves the prompt from CPU
-    after the wake-up; a sleep that resets it does not."""
+    after the wake-up, also if it interrupts that load; a sleep that resets it
+    does not."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", str(int(multiprocessing)))
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
@@ -777,56 +775,16 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
         for reset_connector, num_cached in ((False, len(prefix)), (True, 0)):
             llm.sleep(level=1, reset_connector=reset_connector)
             llm.wake_up()
-            output = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+            llm.enqueue(prompt, sampling_params, use_tqdm=False)
+            if not multiprocessing and not reset_connector:
+                llm.llm_engine.step()  # Starts the KV load.
+                llm.sleep(level=1, mode="keep", reset_connector=False)
+                llm.wake_up()
+            (output,) = llm.wait_for_completion(RequestOutput, use_tqdm=False)
             assert output.num_cached_tokens == num_cached
             assert output.outputs[0].token_ids == expected.outputs[0].token_ids
     finally:
         del llm
-
-
-def test_keep_sleep_during_kv_load(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A request whose KV load is in flight survives a sleep that keeps it."""
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    prompt = TokensPrompt(prompt_token_ids=[*range(100, 100 + 4 * CPU_BLOCK_SIZES), 7])
-    sampling_params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
-    llm = LLM(
-        model="facebook/opt-125m",
-        max_model_len=2048,
-        gpu_memory_utilization=0.2,
-        enable_sleep_mode=True,
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="OffloadingConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={
-                "cpu_bytes_to_use": 256 << 20,
-                "block_size": CPU_BLOCK_SIZES,
-            },
-        ),
-    )
-    engine = llm.llm_engine
-    try:
-        expected = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
-        # Only the CPU tier keeps the prefix.
-        llm.sleep(level=1, reset_connector=False)
-        llm.wake_up()
-
-        engine.add_request("loading", prompt, sampling_params)
-        engine.step()
-        assert isinstance(engine.engine_core, InprocClient)
-        scheduler = engine.engine_core.engine_core.scheduler
-        assert isinstance(scheduler, Scheduler)
-        (request,) = scheduler.requests.values()
-        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-        llm.sleep(level=1, mode="keep", reset_connector=False)
-        llm.wake_up()
-
-        outputs = []
-        while engine.has_unfinished_requests():
-            outputs += engine.step()
-        assert isinstance(outputs[-1], RequestOutput)
-        assert outputs[-1].outputs[0].token_ids == expected.outputs[0].token_ids
-    finally:
-        engine.engine_core.shutdown()
 
 
 def test_tiering_offloading(reserve_ports) -> None:

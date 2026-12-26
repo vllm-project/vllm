@@ -2112,6 +2112,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        self._set_kv_fetch_stage(request, None)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -3859,8 +3861,6 @@ class Scheduler(SchedulerInterface):
                 if self._handle_blocked_waiting_request(request):
                     self.kv_holding_waiting.remove_request(request)
                     self.deferred_waiting.discard(request)
-                    self._unreserve_parked(request)
-                    self._set_kv_fetch_stage(request, None)
                     request.status = RequestStatus.RUNNING
                     self.running.append(request)
             # Invalidate all the current running requests KV's by pushing them to

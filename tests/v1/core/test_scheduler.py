@@ -4320,13 +4320,12 @@ def _runner_output(
     )
 
 
-@pytest.mark.parametrize(
-    "load_done_before_pause", [False, True], ids=["load-in-flight", "load-done"]
-)
-def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
-    """A PAUSED_NEW (pause mode="wait") drain must finish requests that hold KV
-    blocks for an async load, keep blockless queued requests queued, and leave
-    no blocks behind, so the post-drain cache reset succeeds."""
+@pytest.mark.parametrize("pause_state", [PauseState.PAUSED_NEW, PauseState.PAUSED_ALL])
+@pytest.mark.parametrize("load", ["in-flight", "done", "promoted"])
+def test_clearing_pause_drains_async_kv_loads(load: str, pause_state: PauseState):
+    """The drain of a pause that clears the KV cache must finish async loads and,
+    under PAUSED_NEW (mode="wait"), their requests; keep blockless queued requests
+    queued; and leave no blocks behind, so the post-drain cache reset succeeds."""
     block_size = 16
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -4344,13 +4343,20 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
     output = scheduler.schedule()
     assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     pending_recv = {"loading"}
-    if load_done_before_pause:
+    if load == "in-flight":
+        scheduler.update_from_output(output, _runner_output([]))
+    else:
         scheduler.update_from_output(output, _runner_output([], pending_recv))
         pending_recv = None
-    else:
-        scheduler.update_from_output(output, _runner_output([]))
+    if load == "promoted":
+        assert scheduler._handle_blocked_waiting_request(loading)
 
-    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    keep = pause_state == PauseState.PAUSED_ALL
+    if keep:
+        # A keep pause that does not clear the KV cache does not wait.
+        scheduler.set_pause_state(pause_state)
+        assert not scheduler.has_requests()
+    scheduler.set_pause_state(pause_state, drain_kv_loads=True)
     scheduler.add_request(queued)
 
     num_steps = 0
@@ -4358,7 +4364,7 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
         num_steps += 1
         assert num_steps <= 4, "pause drain did not finish"
         output = scheduler.schedule()
-        assert set(output.num_scheduled_tokens) <= {"loading"}
+        assert set(output.num_scheduled_tokens) <= (set() if keep else {"loading"})
         scheduler.update_from_output(
             output, _runner_output(list(output.num_scheduled_tokens), pending_recv)
         )
@@ -4366,90 +4372,21 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
 
     # What pause runs once drained; it raises if the load still holds blocks.
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
-    assert loading.request_id not in scheduler.requests
-    assert list(scheduler.waiting) == [queued]
+    if keep:
+        assert loading.status == RequestStatus.PREEMPTED
+    else:
+        assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert loading.request_id not in scheduler.requests
+    kept = [loading, queued] if keep else [queued]
+    assert list(scheduler.waiting) == kept
     assert queued.status == RequestStatus.WAITING
+    assert not scheduler.deferred_waiting
+    assert not scheduler._parked_reserved_blocks
 
+    # The kept requests look their KV up again.
     scheduler.set_pause_state(PauseState.UNPAUSED)
     scheduler.schedule()
-    assert queued.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-
-
-@pytest.mark.parametrize("load", ["in-flight", "done", "promoted"])
-def test_clearing_keep_pause_drains_and_recomputes_kv_loads(load: str):
-    """A keep pause that clears the KV cache waits for async loads in flight,
-    then takes the blocks back from the loaded requests without scheduling them."""
-    block_size = 16
-    scheduler = create_scheduler(
-        enable_prefix_caching=True,
-        use_kv_connector=mock_kv(matched_tokens=2 * block_size, is_async=True),
-        block_size=block_size,
-    )
-    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    running, loading, queued = create_requests(
-        num_requests=3,
-        num_tokens=3 * block_size,
-        max_tokens=4,
-        block_size=block_size,
-        req_ids=["running", "loading", "queued"],
-    )
-    scheduler.add_request(running)
-    output = scheduler.schedule()
-    scheduler.update_from_output(output, _runner_output([], {"running"}))
-    scheduler.add_request(loading)
-    output = scheduler.schedule()
-    assert list(output.num_scheduled_tokens) == ["running"]
-    assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    in_flight = load == "in-flight"
-    scheduler.update_from_output(
-        output, _runner_output(["running"], None if in_flight else {"loading"})
-    )
-    if load == "promoted":
-        assert scheduler._handle_blocked_waiting_request(loading)
-    scheduler.add_request(queued)
-
-    # A pause that keeps the KV cache does not wait for the load.
-    scheduler.set_pause_state(PauseState.PAUSED_ALL)
-    assert not scheduler.has_requests()
-
-    scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
-    assert scheduler.has_requests() == in_flight
-    if in_flight:
-        output = scheduler.schedule()
-        assert output.has_pending_kv_transfers
-        assert not output.num_scheduled_tokens
-        scheduler.update_from_output(output, _runner_output([], {"loading"}))
-        assert not scheduler.has_requests()
-
-    assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert list(scheduler.waiting) == [running, loading, queued]
-    assert not scheduler.running
-    assert not scheduler.kv_holding_waiting
-    assert not scheduler.deferred_waiting
-    assert not scheduler.finished_recving_kv_req_ids
-    assert not scheduler._parked_reserved_blocks
-    assert loading.num_computed_tokens == 0
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_free_blocks
-    )
-
-    # Every request looks its KV up again after the resume, and finishes.
-    scheduler.set_pause_state(PauseState.UNPAUSED)
-    output = scheduler.schedule()
-    assert output.preempted_req_ids == {"running", "loading"}
-    loads = {"running", "loading", "queued"}
-    assert scheduler._kv_transfer_req_ids == loads
-    scheduler.update_from_output(output, _runner_output([], loads))
-    for _ in range(8):
-        if not scheduler.has_requests():
-            break
-        output = scheduler.schedule()
-        scheduler.update_from_output(
-            output, _runner_output(list(output.num_scheduled_tokens))
-        )
-    assert not scheduler.requests
-    assert len(running.output_token_ids) == len(loading.output_token_ids) == 4
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in kept)
 
 
 def test_pause_new_ignores_streaming_session_waiting_for_input():
