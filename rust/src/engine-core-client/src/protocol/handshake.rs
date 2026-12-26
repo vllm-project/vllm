@@ -119,6 +119,9 @@ pub struct EngineCoreReadyResponse {
     /// KV-event publisher configuration, if configured.
     #[serde(default)]
     pub kv_events_config: Option<KvEventsConfig>,
+    /// This engine's optional KV lookup policy for its event publisher.
+    #[serde(default)]
+    pub kv_routing_capabilities: Option<serde_json::Value>,
     /// Configured RL weight-transfer backend, if weight transfer is enabled.
     #[serde(default)]
     pub weight_transfer_backend: Option<String>,

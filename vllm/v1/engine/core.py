@@ -105,6 +105,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.kv_routing import get_kv_routing_capabilities
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -2237,7 +2238,7 @@ class EngineCoreProc(EngineCore):
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
         supported_tasks = self.get_supported_tasks()
-        return EngineCoreReadyResponse(
+        ready = EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
             block_size=self.vllm_config.cache_config.block_size,
@@ -2325,6 +2326,10 @@ class EngineCoreProc(EngineCore):
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
         )
+        ready.kv_routing_capabilities = get_kv_routing_capabilities(
+            ready, self.scheduler
+        )
+        return ready
 
     def process_input_sockets(
         self,

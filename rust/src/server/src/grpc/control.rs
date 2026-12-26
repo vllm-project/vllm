@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
@@ -8,7 +9,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
-use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
+use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig};
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
@@ -336,9 +337,8 @@ impl pb::control_server::Control for ControlServiceImpl {
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
-        let client = self.state.engine_core_client();
-        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
-        Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
+        let ready = self.client().ready_responses();
+        Ok(Response::new(kv_event_discovery(&ready)))
     }
 
     async fn pause_generation(
@@ -589,15 +589,60 @@ impl pb::control_server::Control for ControlServiceImpl {
     }
 }
 
+/// Keep discovery usable with older engines. Never pair a partial layout
+/// with the frontend's full set of publishers, even during rolling upgrades.
+pub(super) fn kv_event_discovery(
+    ready: &[&EngineCoreReadyResponse],
+) -> pb::GetKvEventSourcesResponse {
+    pb::GetKvEventSourcesResponse {
+        sources: ready.iter().flat_map(|response| kv_event_sources(response)).collect(),
+        kv_routing_capabilities_json: kv_routing_capabilities(ready),
+    }
+}
+
+fn kv_routing_capabilities(ready: &[&EngineCoreReadyResponse]) -> Option<String> {
+    #[derive(serde::Serialize)]
+    struct Layout<'a> {
+        schema_version: u32,
+        ranks: Vec<&'a JsonValue>,
+    }
+
+    let mut ranks = BTreeMap::new();
+    for engine in ready {
+        let rank = engine.data_parallel_rank;
+        let publisher = kv_publisher(engine)?;
+        let report = engine.kv_routing_capabilities.as_ref()?;
+        if publisher.topic.is_empty()
+            || report.get("rank")?.as_u64()? != u64::from(rank)
+            || report.get("publisher_topic")?.as_str()? != publisher.topic
+            || ranks.insert(rank, report).is_some()
+        {
+            return None;
+        }
+    }
+    if ranks.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&Layout {
+        schema_version: 1,
+        ranks: ranks.into_values().collect(),
+    })
+    .ok()
+}
+
+fn kv_publisher(response: &EngineCoreReadyResponse) -> Option<&KvEventsConfig> {
+    response
+        .kv_events_config
+        .as_ref()
+        .filter(|config| config.enable_kv_cache_events && config.publisher == "zmq")
+}
+
 /// The engine's ZMQ publisher, and the `KvEvents` stream of this server when
 /// the engine publishes to it.
 pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::KvEventSource> {
-    let Some(config) = response.kv_events_config.as_ref() else {
+    let Some(config) = kv_publisher(response) else {
         return Vec::new();
     };
-    if !config.enable_kv_cache_events || config.publisher != "zmq" {
-        return Vec::new();
-    }
 
     let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),

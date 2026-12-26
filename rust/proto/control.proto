@@ -232,7 +232,12 @@ message StopProfileResponse {}
 // ======================================================================================
 
 message GetKvEventSourcesRequest {}
-message GetKvEventSourcesResponse { repeated KvEventSource sources = 1; }
+message GetKvEventSourcesResponse {
+  repeated KvEventSource sources = 1;
+  // Versioned KV lookup policies for all advertised DP ranks, keyed by
+  // rank and publisher topic. Absent if any engine lacks a compatible report.
+  optional string kv_routing_capabilities_json = 2;
+}
 
 message KvEventSource {
   string transport = 1;

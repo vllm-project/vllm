@@ -12,6 +12,24 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Discovering the prefix layout over gRPC
+
+With the [native gRPC service](../usage/security.md#grpc-interface) enabled,
+call `vllm.Control/GetKvEventSources` to discover the event publishers and
+their optional prefix layout. To request full-width hashes, set
+`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` and use
+`--enable-prefix-caching --prefix-caching-hash-algo sha256_cbor`.
+Configure a ZMQ publisher with a replay endpoint and a unique topic for each
+worker start in `--kv-events-config`.
+
+When `kv_routing_capabilities_json` is present, check `schema_version` and match
+each entry in `ranks` to its source by global DP rank and topic. Version 1
+includes the hash root, tokens per hash, and ordered cache groups with their
+block sizes in tokens. For example, a hybrid worker can report Mamba
+checkpoint groups alongside full attention. Refresh the layout when a worker
+restarts. If any engine lacks a supported layout, the RPC still returns
+event sources. Use an explicit layout in that case.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

@@ -19,6 +19,29 @@ are to be deprecated: on requests each one shares a oneof with its `*_json`
 form, and responses set both. Options with a fixed set of keys get a typed
 message instead.
 
+## KV event discovery
+
+`Control.GetKvEventSources` returns event sources even when the engine cannot
+describe its prefix lookup policy. The optional `kv_routing_capabilities_json`
+field contains a JSON object with `schema_version: 1` and a `ranks` array.
+The frontend reads it from the engine startup handshake. Discovery does not
+run a scheduler query for each inference request.
+
+Match each entry's global `rank` and `publisher_topic` to a ZMQ source's
+`data_parallel_rank` and `topic`. Use a unique topic per worker instance.
+The live gRPC stream for the same rank does not add another layout.
+Each entry describes the served model, full-width `sha256_cbor` hash chain
+(`root_hash` in hex and `hash_block_size` in tokens), partial hash hits,
+and the ordered `groups`. Each group identifies its index, cache kind,
+block size in tokens and applicable window or checkpoint policy.
+
+The initial report requires prefix caching, full-width event hashes, and
+a named ZMQ publisher with replay. If any local engine lacks a supported
+policy, such as speculative decoding or a custom scheduler, the frontend
+omits the field. Consumers should use an explicit layout for absent or
+unknown versions. Connector-specific storage keys and shard mappings
+require separate configuration.
+
 ## Rust crate
 
 `vllm-proto` exposes the Prost message types and Tonic client and server modules for all APIs:
