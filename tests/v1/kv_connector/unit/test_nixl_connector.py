@@ -561,7 +561,7 @@ def test_kv_transfer_handshake(dist_init):
 
 
 class FakeNixlConnectorWorker(NixlConnectorWorker):
-    transfer_topo: TransferTopology
+    transfer_topo: TransferTopology | None
     REMOTE_ENGINE_ID = "remote_engine"
 
     def __init__(

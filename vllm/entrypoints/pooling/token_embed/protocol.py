@@ -35,8 +35,8 @@ class TokenEmbeddingRequest(
     """Token embeddings with optional full-document late chunking."""
 
     late_chunking_params: LateChunkingConfig | None = None
-    encoding_format: Literal["float"] = "float"
-    dimensions: None = None
+    encoding_format: Literal["float"] = "float"  # ty: ignore[incompatible-mutable-override]
+    dimensions: None = None  # ty: ignore[incompatible-mutable-override]
 
     @model_validator(mode="before")
     @classmethod

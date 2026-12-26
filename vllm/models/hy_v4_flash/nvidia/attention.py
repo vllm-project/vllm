@@ -39,7 +39,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
     q_a_layernorm: RMSNorm
     q_b_proj: ColumnParallelLinear
     fused_qkv_a_proj: MergedColumnParallelLinear
-    linear_gate: ColumnParallelLinear
+    linear_gate: ColumnParallelLinear | None
 
     def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
         nn.Module.__init__(self)
@@ -234,6 +234,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             device=hidden_states.device,
         )
         self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
+        assert self.linear_gate is not None
         if self.use_hpc_gated_mla:
             assert hidden_states.is_contiguous() and out.is_contiguous()
             out = hpc_gated_mla_gemm(hidden_states, self.linear_gate.weight, out)

@@ -143,7 +143,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
     """
 
-    medium: ClassVar[Medium] = Medium.STORAGE
+    medium: ClassVar[Medium | None] = Medium.STORAGE
 
     def __init__(
         self,
