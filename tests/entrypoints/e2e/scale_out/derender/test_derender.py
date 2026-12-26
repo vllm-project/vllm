@@ -3,6 +3,8 @@
 
 """Tests for the /derender endpoints (postprocessing counterpart to /render)."""
 
+import json
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -13,12 +15,12 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender import (
     _ensure_harmony_vocab,
     _make_generate_response,
 )
-from tests.utils import RemoteLaunchRenderServer
+from tests.utils import RemoteLaunchRenderServer, RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
 pytestmark = pytest.mark.skip_rust_frontend(
-    "`vllm launch render` does not start the Rust frontend yet"
+    "The Rust frontend does not implement /derender yet"
 )
 
 
@@ -96,6 +98,42 @@ async def test_derender_chat_roundtrip(client):
     assert len(data["choices"]) == 1
     assert data["choices"][0]["message"]["content"]
     assert data["choices"][0]["message"]["role"] == "assistant"
+
+
+def test_derender_xlam_single_tagged_call(tokenizer):
+    text = (
+        'Checking.<tool_call>{"name":"get_weather",'
+        '"arguments":{"city":"Dallas"}}</tool_call>'
+    )
+    args = [
+        "--enforce-eager",
+        "--enable-scale-out",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "xlam",
+    ]
+    with RemoteOpenAIServer(MODEL_NAME, args) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/derender"),
+            json={
+                "model": MODEL_NAME,
+                "generate_response": _make_generate_response(_encode(tokenizer, text)),
+                "chat_request": {
+                    "model": MODEL_NAME,
+                    "messages": [{"role": "user", "content": "Weather?"}],
+                    "tools": _E2E_TOOLS,
+                    "tool_choice": "auto",
+                },
+            },
+            timeout=30,
+        )
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Checking."
+    (call,) = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Dallas"}
 
 
 @pytest.mark.asyncio
