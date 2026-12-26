@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import argparse
 import json
+import math
 from abc import ABC, abstractmethod
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from types import TracebackType
@@ -158,7 +160,18 @@ class PlotBinner:
     def apply(self, df: "pd.DataFrame") -> "pd.DataFrame":
         """Applies this binner to a DataFrame."""
         df = df.copy()
-        df[self.var] = df[self.var] // self.bin_size * self.bin_size
+        if math.isfinite(self.bin_size) and self.bin_size % 1 != 0:
+            # Use decimal bin edges so a sample on an edge stays in that bin.
+            width = Fraction(str(self.bin_size))
+
+            def lower_edge(value: float) -> float:
+                if not math.isfinite(value):
+                    return math.nan
+                return float((Fraction(str(value)) // width) * width)
+
+            df[self.var] = df[self.var].map(lower_edge, na_action="ignore")
+        else:
+            df[self.var] = df[self.var] // self.bin_size * self.bin_size
         return df
 
 
