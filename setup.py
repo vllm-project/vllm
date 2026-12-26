@@ -1613,6 +1613,7 @@ package_data = {
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
         # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
         "model_executor/layers/mamba/ops/*.ll",
+        "v1/attention/backends/mla/rocm_kernels/*.co",
         "kernels/helion/configs/*/*.json",
         "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/*.json",
         # Expert placement plans (EPLB initial_placement)
