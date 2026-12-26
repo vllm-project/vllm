@@ -54,6 +54,7 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import (
+    copy_weight_,
     get_runtime_scratch_device,
     is_weights_pre_processed,
     set_weight_attrs,
@@ -532,7 +533,7 @@ def _engram_head_shard_weight_loader(
             part = slice(first, first + rows)
             param.data[part].copy_(shard[part])
     else:
-        param.data.copy_(shard)
+        copy_weight_(param.data, shard)
 
 
 # Branching on SORTED at runtime intermittently crashes Triton 3.8's
