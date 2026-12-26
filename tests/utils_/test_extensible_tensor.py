@@ -23,12 +23,18 @@ requires_vmm_device = pytest.mark.skipif(
 
 @pytest.mark.parametrize("device", ["hpu:2", torch.device("hpu:2")])
 def test_extensible_tensor_accelerator_device(monkeypatch, device):
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
+    )
     monkeypatch.setattr("vllm.utils.extensible_tensor._VirtualBuffer", lambda *a: None)
     assert ExtensibleTensor(4096, device=device).device == torch.device("hpu:2")
 
 
-@pytest.mark.parametrize("device", ["cpu", "meta"])
-def test_extensible_tensor_rejects_non_accelerator(device):
+@pytest.mark.parametrize("device", ["cpu", "meta", "cuda:0"])
+def test_extensible_tensor_rejects_non_accelerator(monkeypatch, device):
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
+    )
     with pytest.raises(ValueError, match="accelerator"):
         ExtensibleTensor(4096, device=device)
 
