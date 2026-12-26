@@ -281,6 +281,24 @@ def test_opencv_video_metadata_matches_sampled_frame_timeline(tmp_path):
     assert metadata["total_num_frames"] == 4
 
 
+def test_video_media_io_decode_frame_limit_rejected(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """VideoMediaIO rejects videos whose OpenCV walk exceeds the frame cap."""
+    from vllm.multimodal.video_decoders import opencv as opencv_decoders
+
+    monkeypatch.setenv("VLLM_MAX_VIDEO_DECODE_FRAMES", "5")
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    opencv_decoders._reset_decode_pool()
+    try:
+        data = _write_opencv_test_video(tmp_path, side=8, num_frames=20)
+        video_io = VideoMediaIO(ImageMediaIO())
+        with pytest.raises(ValueError, match="VLLM_MAX_VIDEO_DECODE_FRAMES"):
+            video_io.load_bytes(data)
+    finally:
+        opencv_decoders._reset_decode_pool()
+
+
 def _media_opencv_decode_worker_abort(*args, **kwargs):
     """Module-level abort so spawn can pickle the worker for VideoMediaIO tests."""
     os._exit(1)
