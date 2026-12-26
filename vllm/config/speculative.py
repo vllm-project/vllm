@@ -617,6 +617,24 @@ class SpeculativeConfig:
     """Deprecated and has no effect: the GPU suffix speculator always drafts
     `num_speculative_tokens` tokens."""
 
+    suffix_cascade_min_match: int = 0
+    """Minimum suffix match length (in tokens) required for the GPU suffix
+    speculator to override a neural draft model (e.g. DFlash/DFlash2, EAGLE,
+    MTP). Set 0 (default) to disable suffix cascading; set >= 1 (e.g. 4 or 6)
+    to cascade zero-VRAM GPU suffix matching ahead of the neural drafter."""
+
+    suffix_cascade_min_valid: int = 4
+    """Minimum number of valid suffix draft tokens required before a suffix
+    match overrides the neural draft model (only used when
+    `suffix_cascade_min_match > 0`)."""
+
+    suffix_cascade_neural_tokens: int | None = None
+    """Optional draft token count for the inner neural drafter when cascading
+    with a wider suffix window (`num_speculative_tokens > neural_tokens`, e.g.
+    `num_speculative_tokens=32` with DFlash-2 `block_size=16` -> `15`). When
+    unset on DFlash/DFlash2 and `num_speculative_tokens` exceeds
+    `block_size - 1`, defaults automatically to `block_size - 1`."""
+
     draft_load_config: LoadConfig | None = None
     """Load config for the draft model. If not specified, will use the load
     config from the target model."""
@@ -800,6 +818,9 @@ class SpeculativeConfig:
             "suffix_decoding_corpus_tokens",
             "suffix_decoding_max_spec_factor",
             "suffix_decoding_min_token_prob",
+            "suffix_cascade_min_match",
+            "suffix_cascade_min_valid",
+            "suffix_cascade_neural_tokens",
             "draft_load_config",
             "rejection_sample_method",
             "synthetic_acceptance_rates",
@@ -1669,6 +1690,92 @@ class SpeculativeConfig:
                 raise ValueError(
                     "draft_early_exit is not supported with prefill context "
                     "parallelism."
+                )
+
+        if self.suffix_cascade_min_match < 0:
+            raise ValueError(
+                f"suffix_cascade_min_match={self.suffix_cascade_min_match} must be >= 0"
+            )
+        if self.suffix_cascade_min_valid < 1:
+            raise ValueError(
+                f"suffix_cascade_min_valid={self.suffix_cascade_min_valid} must be >= 1"
+            )
+        if self.suffix_cascade_min_match == 0:
+            if self.suffix_cascade_neural_tokens is not None:
+                raise ValueError(
+                    "suffix_cascade_neural_tokens requires "
+                    "suffix_cascade_min_match > 0."
+                )
+        else:
+            if not issubclass(config_cls, DraftModelSpeculatorConfig):
+                raise ValueError(
+                    "suffix_cascade_min_match > 0 requires a draft-model "
+                    f"speculator; got method={self.custom_method or self.method!r}."
+                )
+            if self.draft_early_exit:
+                raise ValueError(
+                    "suffix_cascade_min_match > 0 is not supported with "
+                    "draft_early_exit."
+                )
+            if self.suffix_decoding_max_tree_depth < 1:
+                raise ValueError(
+                    f"suffix_decoding_max_tree_depth="
+                    f"{self.suffix_decoding_max_tree_depth} must be >= 1"
+                )
+            if self.suffix_cascade_min_match > self.suffix_decoding_max_tree_depth:
+                raise ValueError(
+                    f"suffix_cascade_min_match={self.suffix_cascade_min_match} "
+                    f"cannot exceed suffix_decoding_max_tree_depth="
+                    f"{self.suffix_decoding_max_tree_depth}"
+                )
+            if (
+                self.num_speculative_tokens is not None
+                and self.suffix_cascade_min_valid > self.num_speculative_tokens
+            ):
+                raise ValueError(
+                    f"suffix_cascade_min_valid={self.suffix_cascade_min_valid} "
+                    f"cannot exceed num_speculative_tokens="
+                    f"{self.num_speculative_tokens}"
+                )
+            if not 0 <= self.suffix_decoding_corpus_tokens < (1 << 31):
+                raise ValueError(
+                    f"suffix_decoding_corpus_tokens="
+                    f"{self.suffix_decoding_corpus_tokens} must be in [0, 2**31)"
+                )
+            if self.suffix_decoding_max_cached_requests < 0:
+                raise ValueError(
+                    f"suffix_decoding_max_cached_requests="
+                    f"{self.suffix_decoding_max_cached_requests} must be >= 0"
+                )
+            if self.suffix_cascade_neural_tokens is None:
+                dflash_cfg = (
+                    getattr(self.draft_model_config.hf_config, "dflash_config", None)
+                    if self.draft_model_config is not None
+                    else None
+                )
+                block_size = (
+                    dflash_cfg.get("block_size")
+                    if isinstance(dflash_cfg, dict)
+                    else None
+                )
+                if (
+                    isinstance(block_size, int)
+                    and block_size > 1
+                    and self.num_speculative_tokens is not None
+                    and self.num_speculative_tokens > block_size - 1
+                ):
+                    self.suffix_cascade_neural_tokens = block_size - 1
+            if self.suffix_cascade_neural_tokens is not None and (
+                self.num_speculative_tokens is None
+                or not 1
+                <= self.suffix_cascade_neural_tokens
+                <= self.num_speculative_tokens
+            ):
+                raise ValueError(
+                    f"suffix_cascade_neural_tokens="
+                    f"{self.suffix_cascade_neural_tokens} "
+                    f"must be in [1, num_speculative_tokens="
+                    f"{self.num_speculative_tokens}]"
                 )
 
         return self

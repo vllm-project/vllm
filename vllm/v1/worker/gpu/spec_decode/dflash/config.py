@@ -165,13 +165,21 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     @property
     def num_query_tokens(self) -> int:
         """Query tokens per request in one draft forward pass."""
-        return self.num_speculative_tokens + (0 if self.sample_from_anchor else 1)
+        k = self.num_speculative_tokens
+        if (
+            self.spec_config.suffix_cascade_min_match > 0
+            and self.spec_config.suffix_cascade_neural_tokens is not None
+        ):
+            k = self.spec_config.suffix_cascade_neural_tokens
+        return k + (0 if self.sample_from_anchor else 1)
 
     @property
     def num_lookahead_tokens(self) -> int:
-        return self.num_query_tokens if self.num_scheduled_spec_tokens else 0
+        if not self.num_scheduled_spec_tokens:
+            return 0
+        return max(self.num_speculative_tokens, self.num_query_tokens)
 
     def max_num_draft_seqs(self, max_num_batched_tokens: int) -> int | None:
-        # The draft pass has num_lookahead_tokens queries for every request.
-        num_queries = self.num_lookahead_tokens
+        # The draft pass has num_query_tokens queries for every request.
+        num_queries = self.num_query_tokens if self.num_scheduled_spec_tokens else 0
         return max_num_batched_tokens // num_queries if num_queries else None
