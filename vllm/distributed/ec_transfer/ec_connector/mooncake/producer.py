@@ -65,6 +65,7 @@ class ProducerPushRecord:
     shard_futures: list[Future[Any]] = field(default_factory=list)
     source_tensor: torch.Tensor | None = None
     source_event: torch.Event | None = None
+    source_release: Callable[[], None] | None = None
     batch_future: Future[None] | None = None
     error: str | None = None
 
@@ -150,6 +151,7 @@ class ProducerPushManager:
         mm_hash: str,
         tensor: torch.Tensor,
         ready_event: torch.Event | None,
+        acquire_source_release: Callable[[], Callable[[], None] | None] | None = None,
     ) -> None:
         with self._lock:
             waiters = self._source_waiters.pop(mm_hash, OrderedDict())
@@ -162,6 +164,8 @@ class ProducerPushManager:
                     continue
                 record.source_tensor = tensor
                 record.source_event = ready_event
+                if acquire_source_release is not None:
+                    record.source_release = acquire_source_release()
         self._wake()
 
     def submit_batches(
@@ -271,20 +275,28 @@ class ProducerPushManager:
                 self._transition(record, ProducerPushState.NOTIFYING)
 
     def complete(self, records: list[ProducerPushRecord]) -> None:
+        releases: list[Callable[[], None]] = []
         with self._lock:
             self._check_sources_releasable(records)
             for record in records:
                 self._transition(record, ProducerPushState.DONE)
-                self._release_source(record)
+                if (release := self._release_source(record)) is not None:
+                    releases.append(release)
+        for release in releases:
+            release()
 
     def fail(self, records: list[ProducerPushRecord], error: Exception) -> None:
+        releases: list[Callable[[], None]] = []
         with self._lock:
             self._check_sources_releasable(records)
             for record in records:
                 if record.state not in _TERMINAL_STATES:
                     self._set_error(record, error)
                     self._transition(record, ProducerPushState.FAILED)
-                self._release_source(record)
+                if (release := self._release_source(record)) is not None:
+                    releases.append(release)
+        for release in releases:
+            release()
 
     def cancel_requests(self, request_ids: set[str] | None) -> list[ProducerPushRecord]:
         """Cancel source-less waiters for requests, or all waiters at shutdown."""
@@ -357,9 +369,11 @@ class ProducerPushManager:
         with self._lock:
             return bool(self._active_ids or self._batch_ids)
 
-    def _release_source(self, record: ProducerPushRecord) -> None:
+    def _release_source(self, record: ProducerPushRecord) -> Callable[[], None] | None:
         record.source_tensor = None
         record.source_event = None
+        release, record.source_release = record.source_release, None
+        return release
 
     def _set_error(self, record: ProducerPushRecord, error: BaseException) -> None:
         if record.error is None:

@@ -646,6 +646,8 @@ class ECMooncakeWorker:
             else:
                 encoder_cache[spec.mm_hash] = tensor
                 self._completed_loads.add(spec.transfer_id)
+                if self.is_producer:
+                    self._bind_push_source(tensor, spec.mm_hash)
 
         # After the loads, so one dispatched before the finish is dropped too.
         dropped = []
@@ -864,7 +866,17 @@ class ECMooncakeWorker:
         if tensor.device.type == "cuda":
             ready_event = torch.Event()
             ready_event.record(torch.accelerator.current_stream(tensor.device))
-        self._producer_pushes.bind_source(mm_hash, tensor, ready_event)
+        acquire_release: Callable[[], Callable[[], None] | None] | None = None
+        if self.is_consumer:
+
+            def acquire() -> Callable[[], None] | None:
+                lease = self._consumer_memory.acquire_resident_lease(mm_hash, tensor)
+                if lease is None:
+                    return None
+                return partial(self._consumer_memory.release_cached, lease)
+
+            acquire_release = acquire
+        self._producer_pushes.bind_source(mm_hash, tensor, ready_event, acquire_release)
 
     def _cancel_orphaned_reservation(self, record: ProducerPushRecord) -> None:
         resolution_error: Exception | None = None
