@@ -91,17 +91,23 @@ impl StructuredDecisionRequest {
     /// The state as the model reads it: text as is, anything else as Python's
     /// `json.dumps(state, ensure_ascii=False)`.
     pub fn state_text(&self) -> String {
-        match &self.state {
-            Value::String(text) => text.clone(),
-            state => JsonFormat::new()
-                .comma(", ")
-                .expect("a valid separator")
-                .colon(": ")
-                .expect("a valid separator")
-                .ascii(false)
-                .format_to_string(state)
-                .expect("a JSON value serializes"),
-        }
+        format_json(&self.state)
+    }
+}
+
+/// Render a JSON value as text: strings as is, anything else as Python's
+/// `json.dumps(value, ensure_ascii=False)`.
+fn format_json(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        value => JsonFormat::new()
+            .comma(", ")
+            .expect("a valid separator")
+            .colon(": ")
+            .expect("a valid separator")
+            .ascii(false)
+            .format_to_string(value)
+            .expect("a JSON value serializes"),
     }
 }
 
@@ -234,8 +240,7 @@ fn build_question(id: &str, spec: &QuestionSpec) -> Result<Question, String> {
     }
     let instructions = match &spec.instructions {
         Value::Null => String::new(),
-        instructions => python_str(instructions)
-            .ok_or_else(|| format!("question {qid}: instructions must be text or a number"))?,
+        instructions => format_json(instructions),
     };
     Ok(Question {
         question_type,
@@ -251,10 +256,8 @@ fn parse_options(
     criteria: &Value,
 ) -> Result<Vec<QuestionOption>, String> {
     let description = |value: &Value| match value {
-        Value::Null => Ok(None),
-        value => python_str(value)
-            .map(Some)
-            .ok_or_else(|| format!("question {qid}: descriptions must be text or numbers")),
+        Value::Null => None,
+        value => Some(format_json(value)),
     };
     match question_type {
         // An option name maps to a description, or to null.
@@ -265,14 +268,12 @@ fn parse_options(
                     "question {qid}: choice criteria must map option names to a description or null"
                 ));
             };
-            (criteria.iter())
-                .map(|(name, value)| {
-                    Ok(QuestionOption {
-                        name: name.clone(),
-                        description: description(value)?,
-                    })
+            Ok((criteria.iter())
+                .map(|(name, value)| QuestionOption {
+                    name: name.clone(),
+                    description: description(value),
                 })
-                .collect()
+                .collect())
         }
         // Optional descriptions of what true and false mean.
         QuestionType::Noul => {
@@ -290,13 +291,11 @@ fn parse_options(
                     ));
                 }
             };
-            let side = |name: &str, key: &str| -> Result<QuestionOption, String> {
-                Ok(QuestionOption {
-                    name: name.to_owned(),
-                    description: description(criteria.get(key).unwrap_or(&Value::Null))?,
-                })
+            let side = |name: &str, key: &str| QuestionOption {
+                name: name.to_owned(),
+                description: description(criteria.get(key).unwrap_or(&Value::Null)),
             };
-            Ok(vec![side("yes", "true")?, side("no", "false")?])
+            Ok(vec![side("yes", "true"), side("no", "false")])
         }
         // The ordered level names, from the first to the last level.
         QuestionType::Score => {
@@ -305,16 +304,12 @@ fn parse_options(
                     "question {qid}: score criteria must be an ordered list of levels"
                 ));
             };
-            (levels.iter())
-                .map(|level| {
-                    let name = python_str(level)
-                        .ok_or_else(|| format!("question {qid}: levels must be text or numbers"))?;
-                    Ok(QuestionOption {
-                        name,
-                        description: None,
-                    })
+            Ok((levels.iter())
+                .map(|level| QuestionOption {
+                    name: format_json(level),
+                    description: None,
                 })
-                .collect()
+                .collect())
         }
     }
 }
@@ -347,20 +342,6 @@ pub(super) fn answer(question: &Question, read: &QuestionRead) -> StructuredAnsw
             confidence,
         },
     }
-}
-
-/// Python's `str()` of a JSON scalar: text as is, `True`, `False`, `None`.
-/// Numbers print as in the JSON state, which matches Python except for floats
-/// in exponent form. `None` for arrays and objects.
-fn python_str(value: &Value) -> Option<String> {
-    Some(match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) => number.to_string(),
-        Value::Array(_) | Value::Object(_) => return None,
-    })
 }
 
 #[cfg(test)]
@@ -449,6 +430,11 @@ mod tests {
                 json!({"type": "score", "instructions": "x", "criteria": ["a"]}),
             ),
             read(
+                "structured",
+                json!({"type": "choice", "instructions": {"task": "route"},
+                       "criteria": {"refund": {"allowed": true, "days": 30}, "deny": ["no"]}}),
+            ),
+            read(
                 "q",
                 json!({"type": "choice", "criteria": {"a": null}, "depends_on": ["x"]}),
             ),
@@ -461,7 +447,7 @@ mod tests {
                 "Question: Which team?\nA: billing\nB: shipping - parcels\nC: security - 7\nAnswer with the letter of one option only.",
                 "Question: Is money moving?\nyes\nno\nAnswer with yes or no only.",
                 "yes: it moves\nno\nAnswer with yes or no only.",
-                "Question: How upset?\n0: calm\n1: 2\n2: 2.5\n3: True\n4: None\nAnswer with the number of one level only.",
+                "Question: How upset?\n0: calm\n1: 2\n2: 2.5\n3: true\n4: null\nAnswer with the number of one level only.",
                 "Question: 5\nA: a\nAnswer with the letter of one option only.",
                 "ERR question ids must be non-empty",
                 "ERR unknown question type 'nope'; supported: ['choice', 'noul', 'score']",
@@ -473,6 +459,7 @@ mod tests {
                 "ERR question 'q': duplicate option names",
                 "ERR question 'q': at most 10 options for this model",
                 "ERR question 'it's': score criteria must be an ordered list of levels",
+                "Question: {\"task\": \"route\"}\nA: refund - {\"allowed\": true, \"days\": 30}\nB: deny - [\"no\"]\nAnswer with the letter of one option only.",
                 "ERR question 'q': unknown field(s) ['depends_on']",
             ]
         "#]]
@@ -491,14 +478,15 @@ mod tests {
             request.state_text(),
             r#"{"team": "billing", "n": [1, 2.5, null, true], "é": "ü"}"#
         );
-        // Python's `str()` of the same levels, but Python writes `1e-05` for `1e-5`.
+        // `json.dumps(level, ensure_ascii=False)` for the same levels, except
+        // Rust prints `0.00001` where Python writes `1e-05`.
         let levels: Vec<_> =
-            (json!([2, 2.5, 0.0001, 1e-5, 1e16, true, null]).as_array().unwrap().iter())
-                .map(|level| python_str(level).unwrap())
+            (json!([2, 2.5, 0.0001, 1e-5, 1e16, true, null, {"ok": true}]).as_array().unwrap().iter())
+                .map(format_json)
                 .collect();
         assert_eq!(
             levels,
-            ["2", "2.5", "0.0001", "0.00001", "1e+16", "True", "None"]
+            ["2", "2.5", "0.0001", "0.00001", "1e+16", "true", "null", r#"{"ok": true}"#]
         );
     }
 
