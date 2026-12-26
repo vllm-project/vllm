@@ -1204,6 +1204,24 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 endif()
 
+if (VLLM_GPU_LANG STREQUAL "CUDA")
+  cuda_archs_loose_intersection(
+    HISPARSE_SHARED_LRU_ARCHS "8.0;8.6;8.9;9.0;10.0;10.3;12.0+PTX" "${CUDA_ARCHS}")
+  if(HISPARSE_SHARED_LRU_ARCHS)
+    message(STATUS "Enabling HiSparse shared PureLRU CUDA extension for archs: "
+                   "${HISPARSE_SHARED_LRU_ARCHS}")
+    define_extension_target(
+      _hisparse_shared_lru_C
+      DESTINATION vllm
+      LANGUAGE CUDA
+      SOURCES csrc/hisparse_shared_lru.cu
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+      ARCHITECTURES ${HISPARSE_SHARED_LRU_ARCHS}
+      INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+      WITH_SOABI)
+  endif()
+endif()
+
 # Must run after the last HIP `define_extension_target` so every extension
 # has registered its sources.
 if (VLLM_GPU_LANG STREQUAL "HIP")
