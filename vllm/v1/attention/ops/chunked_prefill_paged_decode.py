@@ -335,6 +335,9 @@ def chunked_prefill_paged_decode(
     use_interleaved_v_cache: bool = False,
     causal: bool = True,
 ):
+    if sinks is not None:
+        assert sinks.shape[0] == query.shape[1], "Sinks must be num_query_heads size"
+
     if sm_scale is None:
         sm_scale = 1.0 / (query.shape[2] ** 0.5)
 
