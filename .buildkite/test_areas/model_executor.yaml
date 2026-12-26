@@ -93,6 +93,9 @@ steps:
 - label: ":nvidia: (B200) Model Loading and Weight Reload"
   device: b200-k8s
   key: weight-reload-refit
+  gpu_memory_gib: 44
+  env:
+    HOME: /dev/shm
   automatic_shard: true
   timeout_in_minutes: 45
   # Loader and reload coverage, including compact MoNE checkpoints.
