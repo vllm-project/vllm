@@ -29,13 +29,16 @@ use crate::routes::openai::utils::types::{
 /// Mirrors the Python vLLM `ChatCompletionRequest` class. The local copy keeps
 /// the request type route-owned so we can add vLLM-only fields directly instead
 /// of layering wrapper deserializers on top.
+///
+/// `M` is the type of `messages`, the only field in which a
+/// [`BatchChatCompletionRequest`] differs.
 #[serde_with::skip_serializing_none]
 #[serde_with::serde_as]
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ChatCompletionRequest {
+pub struct ChatCompletionRequest<M = Vec<ChatMessage>> {
     // -------- Standard OpenAI API Parameters --------
     /// A list of messages comprising the conversation so far
-    pub messages: Vec<ChatMessage>,
+    pub messages: M,
 
     /// ID of the model to use
     pub model: Option<String>,
@@ -281,6 +284,10 @@ pub struct ChatCompletionRequest {
     pub stream_interval: Option<NonZeroU32>,
 }
 
+/// Request type of `/v1/chat/completions/batch`: `messages` is a list of
+/// conversations, and every other field applies to each of them.
+pub(super) type BatchChatCompletionRequest = ChatCompletionRequest<Vec<Vec<ChatMessage>>>;
+
 impl Default for ChatCompletionRequest {
     #[expect(deprecated)]
     fn default() -> Self {
@@ -361,11 +368,16 @@ impl ChatCompletionRequest {
     /// The modality of each media part in the request's messages, in any
     /// role.
     pub fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
-        self.messages
-            .iter()
-            .flat_map(ChatMessage::content_parts)
-            .filter_map(ContentPart::modality)
+        media_modalities(&self.messages)
     }
+}
+
+/// The modality of each media part in the messages, in any role.
+pub(super) fn media_modalities(messages: &[ChatMessage]) -> impl Iterator<Item = MmModality> + '_ {
+    messages
+        .iter()
+        .flat_map(ChatMessage::content_parts)
+        .filter_map(ContentPart::modality)
 }
 
 /// Mirrors the Python vLLM `ChatCompletionResponse` class.

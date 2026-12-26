@@ -142,8 +142,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             "/v1/chat/completions",
             post(openai::chat_completions).layer(orca_layer),
         )
-        // TODO: implement batched chat completions.
-        .route("/v1/chat/completions/batch", post(not_supported))
+        .route(
+            "/v1/chat/completions/batch",
+            post(openai::batch_chat_completions),
+        )
         // TODO: implement elastic EP scaling.
         .route("/scale_elastic_ep", post(not_supported))
         .route("/is_scaling_elastic_ep", post(not_supported))

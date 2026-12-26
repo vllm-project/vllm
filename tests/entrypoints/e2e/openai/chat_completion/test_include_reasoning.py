@@ -100,7 +100,6 @@ async def test_reasoning_tokens_in_usage(client: openai.AsyncOpenAI):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
 async def test_batch_reasoning_tokens_in_usage(server: RemoteOpenAIServer):
     """The batch endpoint reports hidden reasoning in usage like single chats."""
     async with httpx.AsyncClient() as http_client:
