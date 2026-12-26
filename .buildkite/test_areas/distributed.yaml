@@ -997,6 +997,7 @@ steps:
 
 - label: ":nvidia: (B200) GEMM-RS/AR"
   key: gemm-rs-ar-2xb200
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s

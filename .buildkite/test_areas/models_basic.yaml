@@ -431,6 +431,7 @@ steps:
 
 - label: ":nvidia: (B200) ZAYA1"
   key: zaya-unit-tests-b200
+  gpu_memory_gib: 29
   timeout_in_minutes: 40
   device: b200-k8s
   source_file_dependencies:
@@ -630,6 +631,7 @@ steps:
 
 - label: ":nvidia: (B200) Qwen4 Exp Kernels"
   key: qwen4-exp-kernels-b200
+  gpu_memory_gib: 29
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -740,6 +742,7 @@ steps:
 
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200
+  gpu_memory_gib: 7
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -997,6 +1000,7 @@ steps:
 
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200
+  gpu_memory_gib: 16
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s

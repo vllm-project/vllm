@@ -339,6 +339,7 @@ steps:
 
 - label: ":nvidia: (B200) FLA Ops Kernels"
   key: kernels-fla-ops-test-b200
+  gpu_memory_gib: 26
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
@@ -384,6 +385,7 @@ steps:
 
 - label: ":nvidia: (B200) MiniMax M3 MegaMoE"
   key: minimax-m3-mega-moe-test-b200
+  gpu_memory_gib: 5
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -430,6 +432,7 @@ steps:
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
+  gpu_memory_gib: 20
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
@@ -1196,6 +1199,7 @@ steps:
 
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 15
   working_dir: "/vllm-workspace/"
@@ -1386,6 +1390,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] FP4 MoE Kernels"
   key: kernels-fp4-moe-test-b200
+  gpu_memory_gib: 28
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
