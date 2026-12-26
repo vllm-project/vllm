@@ -89,6 +89,8 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    # Concept-clock phase for per-phase FULL decode CUDA graphs.
+    concept_phase: int | None = None
 
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
@@ -117,6 +119,7 @@ def _is_compatible(
     num_active_loras: int,
     max_query_len: int | None,
     num_ubatches: int,
+    concept_phase: int | None = None,
 ) -> bool:
     # desc.uniform_token_count=None (PIECEWISE) can handle any uniform_token_count
     # desc.num_reqs=None means no request padding needed (PIECEWISE)
@@ -136,6 +139,7 @@ def _is_compatible(
         and desc.num_tokens >= num_tokens
         and desc.num_active_loras == num_active_loras
         and desc.num_ubatches == num_ubatches
+        and (desc.concept_phase is None or desc.concept_phase == concept_phase)
     )
 
 
@@ -274,6 +278,23 @@ class CudaGraphManager:
         # Counts above the largest captured case clamp to it.
         return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
 
+    def _concept_phases(self, mode: CUDAGraphMode) -> list[int | None]:
+        """Return per-phase keys `[0 .. stride - 1]` for FULL graphs, else `[None]`."""
+        stride = self.vllm_config.model_config.concept_stride
+        if stride is None or mode != CUDAGraphMode.FULL:
+            return [None]
+        return list(range(stride))
+
+    def _capture_reqs(self, desc: BatchExecutionDescriptor, num_tokens: int) -> int:
+        """Choose dummy request count so chunks close within max_model_len."""
+        if desc.num_reqs:
+            return desc.num_reqs
+        stride = self.vllm_config.model_config.concept_stride
+        if stride is None:
+            return min(num_tokens, self.max_num_reqs)
+        fits_the_context = cdiv(num_tokens, self.vllm_config.model_config.max_model_len)
+        return min(self.max_num_reqs, max(fits_the_context, num_tokens // stride, 1))
+
     def _maybe_ubatch_twin(
         self, desc: BatchExecutionDescriptor
     ) -> BatchExecutionDescriptor | None:
@@ -378,10 +399,19 @@ class CudaGraphManager:
                     uniform_token_count=q,
                     num_active_loras=num_active_loras,
                 )
-                decode_descs.append(desc)
-                ubatch_desc = self._maybe_ubatch_twin(desc)
-                if ubatch_desc is not None:
-                    decode_descs.append(ubatch_desc)
+                for concept_phase in self._concept_phases(decode_mode):
+                    phased_desc = BatchExecutionDescriptor(
+                        cg_mode=desc.cg_mode,
+                        num_tokens=desc.num_tokens,
+                        num_reqs=desc.num_reqs,
+                        uniform_token_count=desc.uniform_token_count,
+                        num_active_loras=desc.num_active_loras,
+                        concept_phase=concept_phase,
+                    )
+                    decode_descs.append(phased_desc)
+                    ubatch_desc = self._maybe_ubatch_twin(phased_desc)
+                    if ubatch_desc is not None:
+                        decode_descs.append(ubatch_desc)
 
         for num_tokens, num_active_loras in product(
             prefill_sizes, self.lora_capture_cases
@@ -588,6 +618,7 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        concept_phase: int | None = None,
     ) -> BatchExecutionDescriptor:
         """Find the graph to run a batch with, else an eager descriptor.
 
@@ -616,6 +647,7 @@ class CudaGraphManager:
                     effective_loras,
                     max_query_len,
                     num_ubatches,
+                    concept_phase,
                 ):
                     return desc
         return BatchExecutionDescriptor(
@@ -792,7 +824,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
-            num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
+            num_reqs = self._capture_reqs(desc, num_tokens)
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:
@@ -875,6 +907,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                concept_phase=desc.concept_phase or 0,
             )
 
             # Capture with dummy rows marked as padding.
@@ -890,6 +923,12 @@ class ModelCudaGraphManager(CudaGraphManager):
                         num_tokens=num_tokens,
                         num_active_loras=desc.num_active_loras,
                     )
+                elif desc.concept_phase is not None:
+                    batch_descriptor = BatchDescriptor(
+                        num_tokens=num_tokens,
+                        num_active_loras=desc.num_active_loras,
+                        concept_phase=desc.concept_phase,
+                    )
                 with set_forward_context(
                     attn_metadata,
                     self.vllm_config,
@@ -899,6 +938,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
+                    concept_phase=desc.concept_phase,
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside
@@ -978,13 +1018,18 @@ def prepare_inputs_to_capture(
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
+    concept_phase: int = 0,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
         # even when the dummy batch distributes one token to each request.
         max_query_len = num_tokens
     input_batch = InputBatch.make_dummy(
-        num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
+        num_reqs,
+        num_tokens,
+        input_buffers,
+        max_query_len=max_query_len,
+        concept_phase=concept_phase,
     )
     if pcp_manager is not None:
         input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
