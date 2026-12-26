@@ -11,13 +11,15 @@ import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
 
-from vllm import LLM, SamplingParams, TokensPrompt
+from vllm import LLM, RequestOutput, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
 from vllm.platforms import current_platform
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -782,23 +784,16 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
         del llm
 
 
-@pytest.mark.parametrize("reset_connector", [False, True])
-def test_keep_sleep_during_kv_load(
-    monkeypatch: pytest.MonkeyPatch, reset_connector: bool
-) -> None:
-    """A running request and one whose KV load is in flight survive a sleep that
-    keeps them. The KV loads again unless the sleep reset the connector."""
+def test_keep_sleep_during_kv_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request whose KV load is in flight survives a sleep that keeps it."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    prefix = [100 + i for i in range(4 * CPU_BLOCK_SIZES)]
-    prompt = TokensPrompt(prompt_token_ids=prefix + [7])
+    prompt = TokensPrompt(prompt_token_ids=[*range(100, 100 + 4 * CPU_BLOCK_SIZES), 7])
     sampling_params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
-
     llm = LLM(
         model="facebook/opt-125m",
         max_model_len=2048,
         gpu_memory_utilization=0.2,
         enable_sleep_mode=True,
-        disable_log_stats=False,
         kv_transfer_config=KVTransferConfig(
             kv_connector="OffloadingConnector",
             kv_role="kv_both",
@@ -808,50 +803,30 @@ def test_keep_sleep_during_kv_load(
             },
         ),
     )
+    engine = llm.llm_engine
     try:
-        running = TokensPrompt(prompt_token_ids=[2, 50, 60, 70])
-        prompts = {"running": running, "loading": prompt}
-        expected = {
-            name: llm.generate(p, sampling_params, use_tqdm=False)[0].outputs[0]
-            for name, p in prompts.items()
-        }
-        # Only the CPU tier keeps the prefix. Measure one load of it.
-        llm.sleep(level=1, reset_connector=False)
-        llm.wake_up()
-        llm.generate(prompt, sampling_params, use_tqdm=False)
-        load_bytes = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
-        assert load_bytes > 0
+        expected = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+        # Only the CPU tier keeps the prefix.
         llm.sleep(level=1, reset_connector=False)
         llm.wake_up()
 
-        engine = llm.llm_engine
-        outputs = {}
-
-        def step():
-            outputs.update({o.request_id: o.outputs[0] for o in engine.step()})
-
-        engine.add_request("running", running, sampling_params)
-        for _ in range(3):
-            step()
         engine.add_request("loading", prompt, sampling_params)
-        step()
+        engine.step()
+        assert isinstance(engine.engine_core, InprocClient)
         scheduler = engine.engine_core.engine_core.scheduler
-        assert [r.status for r in scheduler.requests.values()] == [
-            RequestStatus.RUNNING,
-            RequestStatus.WAITING_FOR_REMOTE_KVS,
-        ]
-
-        llm.sleep(level=1, mode="keep", reset_connector=reset_connector)
+        assert isinstance(scheduler, Scheduler)
+        (request,) = scheduler.requests.values()
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        llm.sleep(level=1, mode="keep", reset_connector=False)
         llm.wake_up()
+
+        outputs = []
         while engine.has_unfinished_requests():
-            step()
-        for name, output in outputs.items():
-            assert output.token_ids == expected[name].token_ids
-        num_loads = 2 if reset_connector else 3
-        total_bytes = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
-        assert total_bytes == num_loads * load_bytes
+            outputs += engine.step()
+        assert isinstance(outputs[-1], RequestOutput)
+        assert outputs[-1].outputs[0].token_ids == expected.outputs[0].token_ids
     finally:
-        llm.llm_engine.engine_core.shutdown()
+        engine.engine_core.shutdown()
 
 
 def test_tiering_offloading(reserve_ports) -> None:

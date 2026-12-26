@@ -222,8 +222,7 @@ class SchedulerInterface(ABC):
     def set_pause_state(
         self, pause_state: PauseState, drain_kv_loads: bool = False
     ) -> None:
-        """`drain_kv_loads`: requests frozen by PAUSED_ALL count as unfinished
-        while their KV loads are in flight, so that a KV cache reset can follow."""
+        """`drain_kv_loads`: KV loads in flight count as unfinished in PAUSED_ALL."""
         raise NotImplementedError
 
     @abstractmethod

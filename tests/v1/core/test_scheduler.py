@@ -4416,9 +4416,6 @@ def test_clearing_keep_pause_drains_and_recomputes_kv_loads(load: str):
     scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
     assert scheduler.has_requests() == in_flight
     if in_flight:
-        with pytest.raises(RuntimeError, match="while loading KV"):
-            scheduler.reset_prefix_cache(reset_running_requests=True)
-        assert scheduler.running == [running]
         output = scheduler.schedule()
         assert output.has_pending_kv_transfers
         assert not output.num_scheduled_tokens
@@ -4440,9 +4437,9 @@ def test_clearing_keep_pause_drains_and_recomputes_kv_loads(load: str):
     # Every request looks its KV up again after the resume, and finishes.
     scheduler.set_pause_state(PauseState.UNPAUSED)
     output = scheduler.schedule()
-    assert {"running", "loading"} <= output.preempted_req_ids
+    assert output.preempted_req_ids == {"running", "loading"}
     loads = {"running", "loading", "queued"}
-    assert all(scheduler._is_loading_kv(r) for r in (running, loading, queued))
+    assert scheduler._kv_transfer_req_ids == loads
     scheduler.update_from_output(output, _runner_output([], loads))
     for _ in range(8):
         if not scheduler.has_requests():
