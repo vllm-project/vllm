@@ -88,6 +88,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease
     SelectiveLookupLease,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
+    CacheCircuitOpen,
     MooncakeStoreService,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
@@ -691,6 +692,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # Retained only after a failed store so retry events can recover the
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
+        self._dropped_saves: dict[int, str] = {}
 
     def _put_stride_and_phase(self, group_id: int) -> tuple[int, int]:
         stride = self.group_put_steps[group_id]
@@ -704,7 +706,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self.stored_requests.setdefault(request.req_id, set()).add(
                 request.store_job_id
             )
-        super().add_request(request)
+        self.store_service.submit_save(request, self.finish_store_job)
+
+    def expire_queued_saves(self) -> None:
+        self.store_service.expire_saves(self.finish_store_job)
+
+    def take_dropped_saves(self) -> dict[int, str]:
+        with self.done_task_lock:
+            dropped = self._dropped_saves
+            self._dropped_saves = {}
+        return dropped
 
     def is_live_store_job(self, req_meta: ReqMeta) -> bool:
         with self.done_task_lock:
@@ -720,7 +731,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._saved_offset.pop(req_id, None)
             self._retry_token_ids.pop(req_id, None)
 
-    def finish_store_job(self, req_meta: ReqMeta) -> None:
+    def finish_store_job(
+        self, req_meta: ReqMeta, drop_reason: str | None = None
+    ) -> None:
         """Retire a job from the ledger and report its blocks as no longer read.
 
         Every path out of a job must reach this, skips and failures included: a
@@ -735,11 +748,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
             live = self.stored_requests.get(req_meta.req_id)
             if live is not None:
                 live.discard(store_job_id)
+            if drop_reason is not None:
+                self._dropped_saves.setdefault(store_job_id, drop_reason)
             self._completed_saves[store_job_id] = (
                 self._completed_saves.get(store_job_id, 0) + 1
             )
 
     def take_completed_saves(self) -> dict[int, int]:
+        self.expire_queued_saves()
         with self.done_task_lock:
             completed = self._completed_saves
             self._completed_saves = {}
@@ -858,10 +874,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     )
         return puts
 
-    def _check_keys_exist(self, req_id: str, keys: list[str]) -> list[int] | None:
+    def _check_keys_exist(self, req_meta: ReqMeta, keys: list[str]) -> list[int] | None:
+        req_id = req_meta.req_id
         start = time.perf_counter()
         try:
             results = self.store_service.check_save_exists(keys)
+        except CacheCircuitOpen:
+            assert req_meta.store_job_id is not None
+            with self.done_task_lock:
+                self._dropped_saves[req_meta.store_job_id] = "circuit_breaker"
+            return None
         except Exception as e:
             self._record_operation(
                 "save_exists",
@@ -922,7 +944,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_group_semantics and self.supports_group_ids
             else None
         )
-        exists = self._check_keys_exist(req_meta.req_id, keys)
+        exists = self._check_keys_exist(req_meta, keys)
         if exists is None:
             return False
         missing = [i for i, e in enumerate(exists) if e != 1]
@@ -992,13 +1014,21 @@ class KVCacheStoreSendingThread(KVTransferThread):
     def _handle_request(self, req_meta: ReqMeta):
         # The single `finally` is the only way out, so the scheduler releases
         # this job's GPU block references however the job ends.
+        self.store_service.start_save()
         save_completed = False
+        drop_reason: str | None = None
         available_token_len = 0
         checkpoint_len = 0
         req_id = req_meta.req_id
         event_token_ids = req_meta.token_ids
         token_ids_start = req_meta.token_ids_start
         try:
+            if (
+                req_meta.save_start_deadline is not None
+                and time.monotonic() >= req_meta.save_start_deadline
+            ):
+                drop_reason = "start_timeout"
+                return
             lcm_block_size = self.coord.lcm_block_size
             available_token_len = req_meta.token_len_chunk
             checkpoint_len = available_token_len // lcm_block_size * lcm_block_size
@@ -1110,7 +1140,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 return
 
             # Check which blocks already exist (dedup)
-            exists_states = self._check_keys_exist(req_id, keys)
+            exists_states = self._check_keys_exist(req_meta, keys)
             if exists_states is None:
                 return
             missing_indices = [
@@ -1317,6 +1347,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_kv_event and stored_events:
                 self.update_kv_event(stored_events)
         finally:
+            self.store_service.finish_save()
             if save_completed:
                 self._record_saved_offset(req_meta, checkpoint_len)
             if self.enable_kv_event and available_token_len:
@@ -1326,7 +1357,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     token_ids_start,
                     event_token_ids,
                 )
-            self.finish_store_job(req_meta)
+            self.finish_store_job(req_meta, drop_reason)
             self.request_queue.task_done()
 
 
@@ -1740,6 +1771,7 @@ class MooncakeStoreWorker:
         assert kv_role is not None
         self.kv_role = kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._recorded_save_drops: dict[str, int] = {}
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
@@ -2596,6 +2628,12 @@ class MooncakeStoreWorker:
         if self._capacity_only or not self.can_put:
             return
 
+        if metadata.save_drop_totals and self.lookup_server is not None:
+            with self._kv_connector_stats_lock:
+                self.kv_connector_stats.record_save_drop_totals(
+                    metadata.save_drop_totals, self._recorded_save_drops
+                )
+
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
         for req_id in metadata.preempted_req_ids:
@@ -2624,6 +2662,9 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return set(), set()
 
+        if self.can_put:
+            assert self.kv_send_thread is not None
+            self.kv_send_thread.expire_queued_saves()
         if self.can_put and meta is not None:
             self._close_ended_store_requests(finished_req_ids, meta)
 
@@ -2726,12 +2767,21 @@ class MooncakeStoreWorker:
                 self.kv_send_thread.delete_finished_stored_request(req_id)
 
     def build_connector_worker_meta(self) -> MooncakeStoreWorkerMetadata | None:
-        if self.kv_send_thread is None:
+        read_failures = self.store_service.take_read_failures()
+        completed_saves = (
+            self.kv_send_thread.take_completed_saves()
+            if self.kv_send_thread is not None
+            else {}
+        )
+        if not completed_saves and not read_failures:
             return None
-        completed_saves = self.kv_send_thread.take_completed_saves()
-        if not completed_saves:
-            return None
-        return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
+        return MooncakeStoreWorkerMetadata(
+            completed_saves=completed_saves,
+            dropped_saves=self.kv_send_thread.take_dropped_saves()
+            if self.kv_send_thread is not None
+            else {},
+            read_failures=read_failures,
+        )
 
     def lookup(
         self, num_tokens: int, block_hashes: Sequence[BlockHash]
@@ -3148,6 +3198,7 @@ class LookupKeyClient:
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
         self._lookups: dict[str, LookupState] = {}
+        self._loads_degraded = False
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -3224,7 +3275,8 @@ class LookupKeyClient:
                 return None
             try:
                 state.result = state.future.result(timeout=max(0, remaining_s))
-                self.circuit_breaker.record_success()
+                if not self._loads_degraded:
+                    self.circuit_breaker.record_success()
             except Exception as e:
                 # Expiring queued behind other lookups says nothing about the
                 # store; cancel() is True only if the lookup never started.
@@ -3267,6 +3319,17 @@ class LookupKeyClient:
             deadline=deadline,
         )
         return True
+
+    def record_read_outcomes(self, failures: int, successes: int) -> None:
+        if failures:
+            self._loads_degraded = True
+            for req_id in list(self._lookups):
+                self.discard(req_id)
+            for _ in range(failures):
+                self.circuit_breaker.record_failure()
+        elif successes:
+            self._loads_degraded = False
+            self.circuit_breaker.record_success()
 
     def discard(self, req_id: str) -> None:
         """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""
