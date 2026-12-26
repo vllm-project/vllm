@@ -12,6 +12,10 @@ import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
 from vllm.device_allocator import get_mem_allocator_instance
+from vllm.device_allocator.sleep_mode_backend import (
+    CuMemBackend,
+    SleepModeBackendFactory,
+)
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -610,3 +614,47 @@ def test_deep_sleep_fp8_kvcache_with_undefined_remap(
     actual = llm.generate(prompt, sampling_params)
 
     assert expected[0].outputs[0].text == actual[0].outputs[0].text
+
+
+class _TaggedPools:
+    """Delegate to the platform allocator with a distinct tag for model weights."""
+
+    def __init__(self):
+        self.allocator = get_mem_allocator_instance()
+
+    def use_memory_pool(self, tag=None):
+        return self.allocator.use_memory_pool("runtime" if tag == "weights" else tag)
+
+    def __getattr__(self, name):
+        return getattr(self.allocator, name)
+
+
+class TaggedPoolBackend(CuMemBackend):
+    def _get_allocator(self):
+        return _TaggedPools()
+
+
+@create_new_process_for_each_test()
+def test_custom_sleep_backend_owns_weight_pool(monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    SleepModeBackendFactory.register_backend(
+        "tagged_pools", __name__, "TaggedPoolBackend"
+    )
+    llm = LLM(
+        "Qwen/Qwen3-0.6B",
+        enable_sleep_mode=True,
+        sleep_mode_backend="tagged_pools",
+        enforce_eager=True,
+        gpu_memory_utilization=0.15,
+        max_model_len=256,
+        max_num_seqs=4,
+        kv_cache_memory_bytes=256 << 20,
+    )
+    tags = {data.tag for data in get_mem_allocator_instance().pointer_to_data.values()}
+    assert "runtime" in tags and "kv_cache" in tags
+    assert "weights" not in tags
+    params = SamplingParams(temperature=0, max_tokens=4)
+    expected = llm.generate("Hello", params)[0].outputs[0].token_ids
+    llm.sleep(1)
+    llm.wake_up()
+    assert llm.generate("Hello", params)[0].outputs[0].token_ids == expected

@@ -469,6 +469,8 @@ class Worker(WorkerBase):
         if current_platform.is_cpu():
             return nullcontext()
 
+        if self.vllm_config.model_config.enable_sleep_mode:
+            return self.sleep_mode_backend.use_memory_pool(tag)
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
 
     def _check_host_pinned_kv_cache(self) -> None:

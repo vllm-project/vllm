@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from vllm.config.model import ModelConfig
     from vllm.device_allocator import MemAllocator
 
@@ -40,6 +42,20 @@ class SleepModeBackend(ABC):
     (`/sleep` endpoint -> engine -> executor -> worker) is shared across all
     backends and lives outside this class.
     """
+
+    def _get_allocator(self) -> MemAllocator:
+        """Return the platform allocator used by this backend.
+
+        Downstream subclasses may override this method to provide an allocator
+        that implements the `MemAllocator` protocol.
+        """
+        from vllm.device_allocator import get_mem_allocator_instance
+
+        return get_mem_allocator_instance()
+
+    def use_memory_pool(self, tag: str) -> AbstractContextManager:
+        """Allocate worker tensors in the pool managed by this backend."""
+        return self._get_allocator().use_memory_pool(tag=tag)
 
     @abstractmethod
     def suspend(self, discardable: Collection[int] = ()) -> None:
@@ -82,16 +98,6 @@ class CuMemBackend(SleepModeBackend):
     `XpuMemAllocator` on XPU. Suspend offloads per allocation between GPU and
     host, with NCCL buffers left untouched (they are outside the allocator pool).
     """
-
-    def _get_allocator(self) -> MemAllocator:
-        """Return the platform allocator used by this backend.
-
-        Downstream subclasses may override this method to provide an allocator
-        that implements the `MemAllocator` protocol.
-        """
-        from vllm.device_allocator import get_mem_allocator_instance
-
-        return get_mem_allocator_instance()
 
     def suspend(self, discardable: Collection[int] = ()) -> None:
         self._get_allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
