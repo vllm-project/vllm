@@ -244,7 +244,7 @@ pub struct BenchServeArgs {
     /// '{"input": r1, "output": r2}' for independent control.
     /// NOTE: semantics changed — the old Rust-only form sampled [len*r, len]
     /// with default 1.0; old values like 1.0 are now rejected.
-    #[arg(long, default_value = "0.0")]
+    #[arg(long, default_value = "0.0", value_name = "JSON")]
     pub random_range_ratio: String,
 
     /// Batch multiple generated inputs into one request (embeddings/pooling
@@ -291,7 +291,11 @@ pub struct BenchServeArgs {
     pub random_mm_num_mm_items_range_ratio: f64,
 
     /// Per-modality hard caps as JSON, e.g. '{"image": 3, "video": 0}'.
-    #[arg(long, default_value = "{\"image\": 255, \"video\": 1}")]
+    #[arg(
+        long,
+        default_value = "{\"image\": 255, \"video\": 1}",
+        value_name = "JSON"
+    )]
     pub random_mm_limit_mm_per_prompt: String,
 
     /// Bucket config mapping (height,width,num_frames) to probability.
@@ -492,7 +496,7 @@ pub struct BenchServeArgs {
     pub headers: Option<Vec<String>>,
 
     /// JSON string for extra body parameters.
-    #[arg(long)]
+    #[arg(long, value_name = "JSON")]
     pub extra_body: Option<String>,
 
     /// Key-value pairs for metadata (KEY=VALUE).

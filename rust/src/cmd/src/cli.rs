@@ -40,7 +40,8 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_managed_engine::ManagedEngineConfig;
 use vllm_managed_engine::cli::{
-    ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
+    ManagedEngineArgs, expand_dotted_json_args, parse_human_readable_int,
+    repartition_managed_engine_args,
 };
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
@@ -105,6 +106,8 @@ impl Cli {
     {
         let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
         let repartitioned_args = repartition_managed_engine_args::<Self>(&args, Some("serve"))?;
+        let repartitioned_args =
+            expand_dotted_json_args::<Self>(&repartitioned_args, &["bench", "serve"])?;
         <Self as Parser>::try_parse_from(&repartitioned_args).inspect(|cli| {
             if let Command::Serve(serve) = &cli.command
                 && serve.debug_cli
