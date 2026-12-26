@@ -554,6 +554,11 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
         """
         raise NotImplementedError
 
+    @property
+    def receive_buffer_bytes(self) -> int:
+        """Peak device memory reserved for incoming transfer buffers."""
+        return 0
+
     @abstractmethod
     def start_weight_update(self) -> None:
         """Prepare the engine for a new weight update.

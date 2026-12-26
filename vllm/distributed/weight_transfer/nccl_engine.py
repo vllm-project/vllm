@@ -171,6 +171,12 @@ class NCCLWeightTransferEngine(
         self._plan_metadata: list[ParamMeta] | None = None
         self._plan: LoadPlan | None = None
 
+    @property
+    def receive_buffer_bytes(self) -> int:
+        if not self.packed:
+            return 0
+        return self.packed_num_buffers * self.packed_buffer_size_bytes
+
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize NCCL process group with the trainer and record the
         trainer-supplied wire params so the worker decodes exactly as the
