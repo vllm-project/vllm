@@ -49,6 +49,7 @@ async def init_render_app_state(
         skip_model_name_validation=resolve_skip_model_name_validation(
             args.skip_model_name_validation
         ),
+        lora_modules=args.lora_modules,
     )
 
     if args.enable_log_requests:
