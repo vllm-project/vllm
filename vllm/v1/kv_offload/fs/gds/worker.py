@@ -37,6 +37,12 @@ class GDSOffloadingWorker(DirectIOFSWorker):
     api_name = "cuFile"
     probe_hint = (
         "Run `gdscheck -p` to check that GDS is supported for this filesystem and GPU."
+        " If the cause is cuFileDriverOpen err=5001"
+        " (CU_FILE_DRIVER_NOT_INITIALIZED), the nvidia-fs kernel driver is missing:"
+        " /dev/nvidia-fs must exist and be passed into the container. Compat mode is"
+        " off, so there is no POSIX fallback; to offload KV without GDS use"
+        " --kv-offloading-backend native (host memory) or an LMCache L2 fs adapter"
+        " (disk)."
     )
 
     def __init__(
