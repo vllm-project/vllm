@@ -1487,6 +1487,12 @@ def test_store_threshold_needs_a_tracker():
         )
 
 
+def test_default_tracker_size_follows_the_cpu_tier():
+    spec = _create_connector_spec(cpu_bytes_to_use=1 << 30)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.max_tracker_size == 4 * spec.num_chunks > 64_000
+
+
 def test_tiering_rejects_store_threshold_first():
     with pytest.raises(ValueError, match="store_threshold is not supported"):
         _create_connector_spec(
