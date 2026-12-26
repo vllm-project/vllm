@@ -420,6 +420,26 @@ class TestEscapeCtrlCharsInStrings:
         text = "f(a=1,\x00b=2)"
         assert escape_ctrl_chars_in_strings(text) == text
 
+    def test_tab_in_raw_string_untouched(self):
+        # A tab is valid in any string; escaping it would change a raw string.
+        text = "f(cmd=r'a\tb')"
+        assert escape_ctrl_chars_in_strings(text) == text
+
+    def test_triple_quoted_string_untouched_except_nul(self):
+        # The apostrophe must not end the string, and the later one is escaped.
+        text = "f(a='''it's\n\x00''', b='x\ny')"
+        expected = "f(a='''it's\n\\x00''', b='x\\ny')"
+        assert escape_ctrl_chars_in_strings(text) == expected
+
+    def test_backslash_crlf_continuation_untouched(self):
+        text = "f(cmd='a\\\r\nb')"
+        assert escape_ctrl_chars_in_strings(text) == text
+
+    def test_quote_in_comment_untouched(self):
+        # The apostrophe in the comment opens no string.
+        text = "[f(x=1),  # it's fine\n g(y=2)]"
+        assert escape_ctrl_chars_in_strings(text) == text
+
 
 class TestGetParameterValueNegativeNumbers:
     # A negative number is parsed by Python as UnaryOp(USub, Constant(n)), not

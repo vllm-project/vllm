@@ -58,6 +58,11 @@ ESCAPED_STRING_FUNCTION_CALL = FunctionCall(
     name="get_weather",
     arguments='{"city": "Martha\'s Vineyard", "metric": "\\"cool units\\""}',
 )
+MULTILINE_STRING_FUNCTION_OUTPUT = "[write_file(content='a\nb'), get_weather()]"
+MULTILINE_STRING_FUNCTION_CALL = FunctionCall(
+    name="write_file",
+    arguments='{"content": "a\\nb"}',
+)
 PYTHON_TAG_FUNCTION_OUTPUT = (
     "<|python_start|>[get_weather(city='LA', metric='C')]<|python_end|>"
 )
@@ -150,6 +155,18 @@ TEST_CASES = [
         ESCAPED_STRING_FUNCTION_OUTPUT,
         [ESCAPED_STRING_FUNCTION_CALL],
         id="escaped_string_nonstreaming",
+    ),
+    pytest.param(
+        True,
+        MULTILINE_STRING_FUNCTION_OUTPUT,
+        [MULTILINE_STRING_FUNCTION_CALL, PARAMETERLESS_FUNCTION_CALL],
+        id="multiline_string_streaming",
+    ),
+    pytest.param(
+        False,
+        MULTILINE_STRING_FUNCTION_OUTPUT,
+        [MULTILINE_STRING_FUNCTION_CALL, PARAMETERLESS_FUNCTION_CALL],
+        id="multiline_string_nonstreaming",
     ),
     pytest.param(
         True,
