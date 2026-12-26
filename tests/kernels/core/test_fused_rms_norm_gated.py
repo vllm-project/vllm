@@ -170,3 +170,153 @@ def test_enforce_enable_with_custom_ops_off(enforce_enable: bool, num_tokens: in
     ref = module.forward_native(x, g)
     out = module(x.clone(), g)
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "x_shape,g_shape",
+    [
+        ((8, 3, 16), (8, 3, 16)),
+        ((1, 8, 3, 16), (8, 3, 16)),
+        ((2, 8, 3, 16), (2, 8, 3, 16)),
+    ],
+)
+@pytest.mark.parametrize(
+    "indices",
+    [
+        [2, 0, 2, -1],
+        [],
+        [7],
+    ],
+    ids=["repeat_negative", "empty", "single"],
+)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_token_indices_native(
+    default_vllm_config,
+    x_shape: tuple[int, ...],
+    g_shape: tuple[int, ...],
+    indices: list[int],
+    index_dtype: torch.dtype,
+) -> None:
+    set_random_seed(0)
+    device = torch.device("cpu")
+    module = FusedRMSNormGated(
+        x_shape[-1],
+        activation="swish",
+        device=device,
+        dtype=torch.float32,
+    )
+    assert module.weight is not None
+    module.weight.uniform_(-1, 1)
+
+    x = torch.randn(x_shape, dtype=torch.float32, device=device)
+    g = torch.randn(g_shape, dtype=torch.float32, device=device)
+    token_indices = torch.tensor(indices, dtype=index_dtype, device=device)
+
+    full = module.forward_native(x, g)
+    selected = module.forward_native(x, g, token_indices=token_indices)
+    expected = full[..., token_indices, :, :]
+
+    assert selected.shape == expected.shape
+    torch.testing.assert_close(selected, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "x_shape,g_shape",
+    [
+        ((1, 16, 4, 128), (16, 4, 128)),
+        ((2, 8, 4, 128), (2, 8, 4, 128)),
+    ],
+)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_token_indices_compiled_vs_eager(
+    default_vllm_config,
+    x_shape: tuple[int, ...],
+    g_shape: tuple[int, ...],
+    index_dtype: torch.dtype,
+) -> None:
+    torch._dynamo.reset()
+    set_random_seed(0)
+    device = torch.device(DEVICE)
+    module = FusedRMSNormGated(
+        x_shape[-1],
+        activation="sigmoid",
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    assert module.weight is not None
+    module.weight.uniform_(-1, 1)
+
+    num_tokens = x_shape[-3]
+    x = torch.randn(x_shape, dtype=torch.bfloat16, device=device)
+    g = torch.randn(g_shape, dtype=torch.bfloat16, device=device)
+    token_indices = torch.tensor(
+        [num_tokens - 1, 0, 3, -1, 3],
+        dtype=index_dtype,
+        device=device,
+    )
+
+    eager_out = module.forward_cuda(x.clone(), g.clone(), token_indices=token_indices)
+    compiled_native = torch.compile(module.forward_native, fullgraph=True)
+    native_out = compiled_native(x.clone(), g.clone(), token_indices=token_indices)
+    torch.testing.assert_close(native_out, eager_out, atol=1e-3, rtol=1e-2)
+
+    full_out = module.forward_cuda(x.clone(), g.clone())
+    expected = full_out[..., token_indices, :, :]
+    torch.testing.assert_close(eager_out, expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_token_indices_custom_op_forward(default_vllm_config) -> None:
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, custom_ops=["none"]
+        )
+    )
+    with set_current_vllm_config(config):
+        module = FusedRMSNormGated(
+            16,
+            activation="swish",
+            device="cpu",
+            dtype=torch.float32,
+        )
+    assert module.weight is not None
+    module.weight.uniform_(-1, 1)
+
+    x = torch.randn(1, 4, 2, 16, dtype=torch.float32)
+    g = torch.randn(4, 2, 16, dtype=torch.float32)
+    token_indices = torch.tensor([3, 1, 3])
+    expected = module.forward_native(x, g, token_indices=token_indices)
+
+    out = module(x, g, token_indices=token_indices)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_token_indices_rejects_unsupported_args(default_vllm_config) -> None:
+    module = FusedRMSNormGated(16, device="cpu", dtype=torch.float32)
+    x = torch.randn(1, 4, 2, 16, dtype=torch.float32)
+    g = torch.randn(4, 2, 16, dtype=torch.float32)
+    token_indices = torch.tensor([0, 2])
+
+    with pytest.raises(NotImplementedError, match="residual=None and prenorm=False"):
+        module.forward_native(x, g, residual=x.clone(), token_indices=token_indices)
+    with pytest.raises(NotImplementedError, match="residual=None and prenorm=False"):
+        module.forward_native(x, g, prenorm=True, token_indices=token_indices)
+
+    x_2d = torch.randn(4, 16, dtype=torch.float32)
+    g_2d = torch.randn(4, 16, dtype=torch.float32)
+    with pytest.raises(ValueError, match=r"\[\.\.\., T, H, D\]"):
+        module.forward_native(x_2d, g_2d, token_indices=token_indices)
+
+    with pytest.raises(ValueError, match="1-D int32 or int64"):
+        module.forward_native(
+            x, g, token_indices=torch.tensor([[0, 1]], dtype=torch.int64)
+        )
+    with pytest.raises(ValueError, match="1-D int32 or int64"):
+        module.forward_native(
+            x,
+            g,
+            token_indices=torch.tensor([True, False, True, False]),
+        )
