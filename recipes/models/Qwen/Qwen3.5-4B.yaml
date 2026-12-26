@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Qwen3.5 compact dense multimodal model (4B) — fits on 16 GB consumer GPUs with full 262K context or one Xeon 6 NUMA node or Intel Arc Pro B60/B70"
   date_added: 2026-04-22
-  date_updated: 2026-11-24
+  date_updated: 2026-12-26
   tasks:
     - multimodal
     - text
@@ -13,6 +13,8 @@ meta:
     - "Qwen/Qwen3.5-9B"
     - "Qwen/Qwen3.5-2B"
   hardware:
+    rtx_5090: verified
+    dgx_spark_gb10: verified
     xeon6: verified
     arc_pro_b60: verified
     arc_pro_b70: verified
@@ -84,7 +86,11 @@ variants:
 compatible_strategies:
   - single_node_tp
 
-hardware_overrides: {}
+hardware_overrides:
+  dgx_spark_gb10:
+    extra_args:
+      - "--gpu-memory-utilization"
+      - "0.8"
 
 strategy_overrides: {}
 
@@ -109,6 +115,14 @@ guide: |
 
   - **vLLM version:** >= 0.17.0
   - **Hardware:** single 16 GB GPU (RTX 4080 / L4 / A10 / T4-24GB) or one Xeon 6 NUMA node or one Intel Arc Pro B60/B70
+
+  ## NVIDIA Blackwell
+
+  The BF16 checkpoint was tested on a single GeForce RTX 5090 (32 GB) and
+  an ASUS Ascent GX10 (GB10, 128 GB unified memory) with vLLM 0.33.0 and
+  the Rust frontend. Both served text, image and tool-calling requests
+  with MTP off and with one speculative token. On GB10, the recipe reserves
+  headroom for the operating system and other processes sharing memory.
 
   ## Client Usage
 
