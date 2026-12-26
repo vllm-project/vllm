@@ -287,7 +287,8 @@ class ModelConfig:
     use the default version."""
     max_model_len: int = Field(default=None, ge=-1)  # type: ignore[assignment]
     """Model context length (prompt and output). If unspecified, will be
-    automatically derived from the model config.
+    automatically derived from the model config. For BERT and RoBERTa pooling
+    models, this cannot exceed the position table size minus any position offset.
 
     When passing via `--max-model-len`, supports k/m/g/K/M/G in human-readable
     format. Examples:
@@ -810,19 +811,39 @@ class ModelConfig:
             # MLA detection depends on the model implementation
             self.model_arch_config = self.get_model_arch_config()
 
-        # Backend pooling classes wrap encoders and decoders, so default per model
+        self.dtype: torch.dtype = _get_and_verify_dtype(
+            self.model,
+            self.hf_config,
+            self.dtype,
+            is_pooling_model=self.runner_type == "pooling",
+            revision=self.revision,
+            config_format=self.config_format,
+        )
+
+        self._position_embedding_limit: int | None = None
         if (
-            model_info.is_pooling_model
+            self.runner_type == "pooling"
             and not model_info.supports_multimodal
-            and self.using_transformers_backend()
+            and self._transformers_backend
         ):
             from vllm.model_executor.models.transformers.utils import (
-                get_default_seq_pooling_type,
+                get_pooling_model_info,
             )
 
-            seq_pooling_type = get_default_seq_pooling_type(self)
-            self._model_info = replace(
-                model_info, default_seq_pooling_type=seq_pooling_type
+            seq_pooling_type, limit = get_pooling_model_info(
+                self, model_info.architecture
+            )
+            self._position_embedding_limit = limit
+            # Converted models keep their adapter's pooling default.
+            if model_info.is_pooling_model:
+                self._model_info = replace(
+                    model_info, default_seq_pooling_type=seq_pooling_type
+                )
+        elif self.runner_type == "pooling":
+            from vllm.model_executor.models.config import get_position_embedding_limit
+
+            self._position_embedding_limit = get_position_embedding_limit(
+                model_info.architecture, hf_config
             )
 
         # Set default tokenizer modes based on model architecture
@@ -898,15 +919,6 @@ class ModelConfig:
                 pooler_config_sources["tok_pooling_type"] = "model_default"
             pooler_config_sources.setdefault("use_activation", "pooler_default")
             self._pooler_config_sources = pooler_config_sources
-
-        self.dtype: torch.dtype = _get_and_verify_dtype(
-            self.model,
-            self.hf_config,
-            self.dtype,
-            is_pooling_model=self.runner_type == "pooling",
-            revision=self.revision,
-            config_format=self.config_format,
-        )
 
         # Some checkpoints set sliding_window to 0 to indicate that sliding window is
         # disabled, but vLLM uses None for that. Convert 0 to None to avoid errors.
@@ -2456,6 +2468,16 @@ class ModelConfig:
         return self.get_hidden_size()
 
     def get_and_verify_max_len(self, max_model_len: int):
+        limit = self._position_embedding_limit
+        if limit is not None:
+            if limit <= 0:
+                raise ValueError("No usable positions in the position embedding table.")
+            if max_model_len is not None and max_model_len > limit:
+                raise ValueError(
+                    f"User-specified max_model_len ({max_model_len}) exceeds "
+                    f"the position embedding capacity ({limit})."
+                )
+
         # Consider max_model_len in tokenizer_config only when
         # pooling models use absolute position_embedding.
         tokenizer_config = None
@@ -2478,6 +2500,8 @@ class ModelConfig:
             spec_target_max_model_len=self.spec_target_max_model_len,
             encoder_config=self.encoder_config,
         )
+        if limit is not None:
+            max_model_len = min(max_model_len, limit)
         logger.info("Using max model len %s", max_model_len)
         return max_model_len
 

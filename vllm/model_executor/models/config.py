@@ -1267,12 +1267,38 @@ class JinaForRankingConfig(VerifyAndUpdateConfig):
         model_config.hf_config.embedding_size = 512
 
 
+def get_position_embedding_limit(
+    architecture: str, config: "PreTrainedConfig"
+) -> int | None:
+    """Usable rows in a native pooling model's learned position table."""
+    if architecture in (
+        "BertEmbeddingModel",
+        "BertForMaskedLM",
+        "BertForSequenceClassification",
+        "BertForTokenClassification",
+        "BertSpladeSparseEmbeddingModel",
+        "ColBERTModel",
+    ):
+        return config.max_position_embeddings
+
+    if architecture in ("RobertaEmbeddingModel", "BgeM3EmbeddingModel"):
+        if getattr(config, "position_embedding_type", "absolute") != "absolute":
+            return None
+    elif architecture not in (
+        "RobertaForSequenceClassification",
+        "RobertaForTokenClassification",
+    ):
+        return None
+
+    return config.max_position_embeddings - config.pad_token_id - 1
+
+
 class JinaRobertaModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         config = model_config.hf_config
 
-        if config.position_embedding_type == "rotary":
+        if getattr(config, "position_embedding_type", None) == "rotary":
             assert config.__class__.__name__ == "XLMRobertaFlashConfig"
 
             head_dim = config.hidden_size // config.num_attention_heads
