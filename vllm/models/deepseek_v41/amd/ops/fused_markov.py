@@ -25,7 +25,8 @@ bias value can differ in its last bf16 bit. That changes only which tokens
 the draft proposes, not the target's output, because the rejection sampler
 verifies every draft token against the target's own distribution.
 
-It runs on gfx942 and gfx950 with --monokernel (`ops.monokernel_cdna3_or_4()`).
+It runs on gfx942 (`ops.on_gfx942()`), and on gfx950 with --monokernel
+(`ops.monokernel_cdna3_or_4()`).
 The speculator asks the draft model's `sample_sequential` (dspark.py)
 before its loop, and that calls `sample_sequential` here.
 tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py compares it with vLLM's loop.
@@ -34,7 +35,7 @@ tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py compares it with vLLM
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
+from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4, on_gfx942
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 
@@ -246,7 +247,7 @@ def sample_sequential(
     """DSparkSpeculator._sample_sequential with the fused launches. Returns
     False, having done nothing, when this step takes vLLM's loop.
     `sample_hidden`: optional precomputed `head_hidden[spec.sample_indices]`."""
-    if not monokernel_cdna3_or_4():
+    if not (monokernel_cdna3_or_4() or on_gfx942()):
         return False
     why = _why_not(spec, num_reqs)
     if why is not None:

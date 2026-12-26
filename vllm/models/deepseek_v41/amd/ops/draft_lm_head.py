@@ -11,13 +11,13 @@ rows. So here the 5 rows get a sixth row of zeros, which makes vLLM's dispatch
 take the torch GEMM, and the logits of the sixth row are dropped. That takes
 96 us. Every other GEMM keeps vLLM's dispatch.
 
-It runs on gfx942 with --monokernel (`ops.enabled()`).
+It runs on gfx942 (`ops.on_gfx942()`).
 tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py checks it.
 """
 
 import torch
 
-from vllm.models.deepseek_v41.amd.ops import enabled
+from vllm.models.deepseek_v41.amd.ops import on_gfx942
 
 # The draft's rows with one request and 5 draft steps. It is also the most
 # rows that vLLM's dispatch sends to wvSplitK.
@@ -29,7 +29,7 @@ def compute_logits(logits_processor, lm_head, normed: torch.Tensor):
     --monokernel, 5 rows run as 6 rows with a row of zeros and come back as
     5. The processor returns None on a rank that does not get the gathered
     logits, and so does this function then."""
-    if normed.shape[0] != ROWS or not enabled():
+    if normed.shape[0] != ROWS or not on_gfx942():
         return logits_processor(lm_head, normed)
     # One row of zeros after the last row.
     padded = torch.nn.functional.pad(normed, (0, 0, 0, 1))
