@@ -642,6 +642,16 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub default_mm_loras: DefaultMmLoras,
 
+    /// Directory containing LoRA adapters to resolve by their requested model name.
+    #[arg(long, hide = true, env = "VLLM_LORA_RESOLVER_CACHE_DIR")]
+    #[serde(default)]
+    pub lora_resolver_cache_dir: Option<PathBuf>,
+
+    /// Plugin selection that enables the built-in filesystem LoRA resolver.
+    #[arg(long, hide = true, env = "VLLM_PLUGINS", value_delimiter = ',')]
+    #[serde(default)]
+    pub lora_resolver_plugins: Option<Vec<String>>,
+
     /// The format to render message content within a chat template.
     ///
     /// * "auto" detects the format from the template
@@ -1243,6 +1253,15 @@ impl SharedRuntimeArgs {
         }
     }
 
+    fn filesystem_lora_directory(&self) -> Option<&std::path::Path> {
+        self.lora_resolver_cache_dir.as_deref().filter(|dir| {
+            !dir.as_os_str().is_empty()
+                && self.lora_resolver_plugins.as_ref().is_none_or(|plugins| {
+                    plugins.iter().any(|name| name == "lora_filesystem_resolver")
+                })
+        })
+    }
+
     /// Build the engine-core config reaching the engines over `transport_mode`.
     fn engine_core_config(
         &self,
@@ -1255,6 +1274,7 @@ impl SharedRuntimeArgs {
             coordinator_mode,
             lora_modules: self.lora_modules.clone(),
             default_mm_loras: self.default_mm_loras.clone(),
+            lora_resolver_cache_dir: self.filesystem_lora_directory().map(PathBuf::from),
             stream_interval: self.stream_interval,
             admission_limits: self.admission_limits(),
             disable_log_stats: self.disable_log_stats,

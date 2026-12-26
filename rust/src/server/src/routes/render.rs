@@ -210,12 +210,12 @@ pub(crate) struct LoweredChatRender {
 }
 
 pub(crate) async fn lower_chat_render_request<S: RenderContext>(
-    state: &S,
+    state: &Arc<S>,
     body: ChatCompletionRequest,
     headers: &HeaderMap,
 ) -> Result<LoweredChatRender, ApiError> {
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
-    let lora_resolution = state.resolve_model(requested_model).await;
+    let lora_resolution = state.resolve_model(requested_model).await?;
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
 
     let request_context =
@@ -249,7 +249,7 @@ pub(crate) async fn render_chat<S: RenderContext>(
     let LoweredChatRender {
         chat_request,
         model,
-    } = lower_chat_render_request(state.as_ref(), body, &headers).await?;
+    } = lower_chat_render_request(&state, body, &headers).await?;
     let render_start = Instant::now();
     let text_request = state
         .chat_processor()
@@ -307,7 +307,7 @@ pub(crate) async fn render_messages<S: RenderContext>(
     }): Json<MessagesRenderRequest>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
     let model = request.model().to_string();
-    let lora_resolution = state.resolve_model(Some(&model)).await;
+    let lora_resolution = state.resolve_model(Some(&model)).await?;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
     let chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
     validate_max_output_tokens(
@@ -372,7 +372,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         );
     }
     let requested_model = request.model.as_deref().filter(|model| !model.is_empty());
-    let lora_resolution = state.resolve_model(requested_model).await;
+    let lora_resolution = state.resolve_model(requested_model).await?;
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
     let request_context =
         resolve_request_context(&headers, "resp_", request.request_id.as_deref())?;
@@ -410,7 +410,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
     Json(body): Json<CompletionRequest>,
 ) -> Result<Json<Vec<GenerateRequest>>, ApiError> {
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
-    let lora_resolution = state.resolve_model(requested_model).await;
+    let lora_resolution = state.resolve_model(requested_model).await?;
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
     let n = body.n;
     let stream = body.stream;

@@ -2659,6 +2659,245 @@ async fn test_app_with_default_image_lora<const N: usize>(
     )
 }
 
+async fn filesystem_lora_state<F>(
+    root: &std::path::Path,
+    supports_lora: bool,
+    script: F,
+) -> (Arc<AppState>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let adapter = root.join("alice");
+    std::fs::create_dir(&adapter).unwrap();
+    std::fs::write(
+        adapter.join("adapter_config.json"),
+        r#"{"peft_type":"LORA","base_model_name_or_path":"org/base"}"#,
+    )
+    .unwrap();
+
+    let mut ready = default_ready_response();
+    if supports_lora {
+        ready.supports_lora = true;
+        ready.max_loras = 1;
+    }
+    test_admin_state_with_backend_and_engine_script(
+        ready,
+        Arc::new(FakeChatBackend::new()),
+        |state| {
+            state
+                .with_model_path("org/base".into())
+                .with_lora_resolver_cache_dir(Some(root.into()))
+                .unwrap()
+                .with_api_server_options(ApiServerOptions {
+                    allow_runtime_lora_updating: true,
+                    ..Default::default()
+                })
+        },
+        script,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn filesystem_lora_reports_disabled_engine_only_for_matching_adapter() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, _engine) =
+        filesystem_lora_state(root.path(), false, |_, _| boxed_test_future(async {})).await;
+    let mut app = build_router(state);
+    for (model, expected) in [
+        ("missing", StatusCode::NOT_FOUND),
+        ("alice", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, error) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"model":model,"messages":[{"role":"user","content":"hello"}]}),
+        )
+        .await;
+        assert_eq!(status, expected, "{error}");
+        assert_eq!(error["error"]["param"], "model");
+        if model == "alice" {
+            assert_eq!(
+                error["error"]["message"],
+                "engine was not started with LoRA enabled"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn filesystem_lora_follows_a_replaced_resolver_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("release-1");
+    let new = root.path().join("release-2");
+    let current = root.path().join("current");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    std::os::unix::fs::symlink(&old, &current).unwrap();
+    let expected = new.join("bob");
+    let (state, engine) = filesystem_lora_state(
+        &current,
+        true,
+        add_lora_script(true, move |lora| {
+            assert_eq!(lora[0], Value::from("bob"));
+            assert_eq!(lora[2].as_str(), expected.to_str());
+        }),
+    )
+    .await;
+    std::fs::create_dir(new.join("bob")).unwrap();
+    std::fs::copy(
+        old.join("alice/adapter_config.json"),
+        new.join("bob/adapter_config.json"),
+    )
+    .unwrap();
+    let next = root.path().join("next");
+    std::os::unix::fs::symlink(&new, &next).unwrap();
+    std::fs::rename(next, current).unwrap();
+
+    let mut app = build_router(state);
+    let (status, body) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({"model":"bob","prompt":"hello"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    engine.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn filesystem_lora_returns_a_stable_error_when_engine_rejects_adapter() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, engine) =
+        filesystem_lora_state(root.path(), true, add_lora_script(false, |_| {})).await;
+    let mut app = build_router(state);
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({"model":"alice","messages":[{"role":"user","content":"hello"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "LoRA adapter 'alice' was found but could not be loaded."
+    );
+    engine.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn filesystem_lora_resolves_first_chat_render_request() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, engine) = filesystem_lora_state(
+        root.path(),
+        true,
+        add_lora_script(true, |lora| assert_eq!(lora[0], Value::from("alice"))),
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({"model": "alice", "messages": [{"role": "user", "content": "hello"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], "alice");
+    engine.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn filesystem_lora_unmatched_model_names_return_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, engine) =
+        filesystem_lora_state(root.path(), true, |_, _| boxed_test_future(async {})).await;
+    let mut app = build_router(state);
+    for (name, config) in [
+        (
+            "unbound",
+            json!({"peft_type": "LORA", "base_model_name_or_path": null}),
+        ),
+        ("ia3", json!({"peft_type": "IA3"})),
+    ] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("adapter_config.json"), config.to_string()).unwrap();
+    }
+    for name in [
+        "unbound".to_owned(),
+        "ia3".to_owned(),
+        "missing".to_owned(),
+        "x".repeat(256),
+        "a\0b".to_owned(),
+    ] {
+        let (status, error) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"model": name, "messages": [{"role": "user", "content": "hello"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert_eq!(error["error"]["param"], "model");
+    }
+    engine.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn filesystem_lora_concurrent_chat_requests_load_one_adapter() {
+    let root = tempfile::tempdir().unwrap();
+    let adapter = root.path().join("alice");
+    let (state, engine) = filesystem_lora_state(root.path(), true, move |dealer, push| {
+        boxed_test_future(async move {
+            add_lora_script(true, move |lora| {
+                assert_eq!(lora[0], Value::from("alice"));
+                assert_eq!(lora[2].as_str(), adapter.to_str());
+            })(dealer, push)
+            .await;
+            for _ in 0..2 {
+                let add = recv_engine_message(dealer).await;
+                assert_eq!(add[0].as_ref(), &[0x00]);
+                let request = decode_add_request(&add);
+                assert_eq!(request.lora_request.as_ref().unwrap().lora_int_id, 1);
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+    let mut app = build_router(state);
+    let uri = "/v1/chat/completions";
+    let body = json!({
+        "model": "alice",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_completion_tokens": 8,
+    });
+    let mut other = app.clone();
+    let (first, second) = tokio::join!(
+        post_json(&mut app, uri, body.clone()),
+        post_json(&mut other, uri, body),
+    );
+    for (status, response) in [first, second] {
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["model"], "alice");
+    }
+    engine.finish().await;
+}
+
 /// Like Python, a chat request that names no adapter takes the
 /// `--default-mm-loras` adapter of the modality it carries and reports it as
 /// the response `model`; a text-only request stays on the base model.

@@ -484,6 +484,8 @@ fn serve_args_forward_python_flags_with_separator() {
                         },
                         lora_modules: [],
                         default_mm_loras: {},
+                        lora_resolver_cache_dir: None,
+                        lora_resolver_plugins: None,
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
                         enable_log_requests: false,
@@ -3605,27 +3607,49 @@ fn unsupported_env_settings_fail_startup() {
         let error = serve(value).unwrap_err();
         assert!(error.contains("--max-tokenize-tokens"), "{value}: {error}");
     }
-    // LoRA resolvers are Python plugins, refused whether or not
+    // The Hugging Face resolver is unsupported whether or not
     // `VLLM_ALLOW_RUNTIME_LORA_UPDATING` would consult them.
-    for flag in ["--lora-resolver-cache-dir", "--lora-resolver-hf-repo-list"] {
-        let error = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", flag, "x"])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(flag), "{flag}: {error}");
-    }
+    let flag = "--lora-resolver-hf-repo-list";
+    let error = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", flag, "x"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(flag), "{flag}: {error}");
 
     expect!["--max-tokenize-tokens / VLLM_MAX_TOKENIZE_TOKENS: argument is not implemented in Rust frontend yet"]
         .assert_eq(
             &read_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","max_tokenize_tokens":4096}"#)
                 .unwrap_err(),
         );
-    expect!["VLLM_LORA_RESOLVER_CACHE_DIR: argument is not implemented in Rust frontend yet"]
+    expect!["VLLM_LORA_RESOLVER_HF_REPO_LIST: argument is not implemented in Rust frontend yet"]
         .assert_eq(
             &read_args_json(
-                r#"{"model_tag":"Qwen/Qwen3-0.6B","lora_resolver_cache_dir":"/loras"}"#,
+                r#"{"model_tag":"Qwen/Qwen3-0.6B","lora_resolver_hf_repo_list":"org/loras"}"#,
             )
             .unwrap_err(),
         );
+}
+
+#[test]
+fn filesystem_lora_respects_plugin_selection() {
+    for (plugins, enabled) in [
+        (None, true),
+        (Some(vec!["other"]), false),
+        (Some(vec!["other", "lora_filesystem_resolver"]), true),
+    ] {
+        let args = read_args_json(
+            &serde_json::json!({
+                "model_tag": "org/base",
+                "lora_resolver_cache_dir": "/adapters",
+                "lora_resolver_plugins": plugins,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            args.filesystem_lora_directory(),
+            enabled.then_some(std::path::Path::new("/adapters"))
+        );
+    }
 }
 
 /// Python switches that the Rust frontend implements only when off, such as
@@ -4545,6 +4569,8 @@ fn serve_args_accept_handshake_aliases() {
                         },
                         lora_modules: [],
                         default_mm_loras: {},
+                        lora_resolver_cache_dir: None,
+                        lora_resolver_plugins: None,
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
                         enable_log_requests: false,
@@ -5000,6 +5026,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 coordinator_mode: MaybeInProc,
                 lora_modules: [],
                 default_mm_loras: {},
+                lora_resolver_cache_dir: None,
                 stream_interval: 1,
                 admission_limits: AdmissionLimits {
                     max_num_queued_reqs: None,
@@ -5164,6 +5191,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 coordinator_mode: MaybeInProc,
                 lora_modules: [],
                 default_mm_loras: {},
+                lora_resolver_cache_dir: None,
                 stream_interval: 1,
                 admission_limits: AdmissionLimits {
                     max_num_queued_reqs: None,
@@ -5438,6 +5466,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 },
                 lora_modules: [],
                 default_mm_loras: {},
+                lora_resolver_cache_dir: None,
                 stream_interval: 1,
                 admission_limits: AdmissionLimits {
                     max_num_queued_reqs: None,

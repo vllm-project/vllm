@@ -35,7 +35,7 @@ pub(super) async fn count_tokens(
     body: Result<Json<MessagesInput>, ApiError>,
 ) -> Result<impl IntoResponse, AnthropicError> {
     let Json(body) = body?;
-    let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
+    let model_resolution = state.resolve_http_model(Some(&body.model), []).await?;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_chat_request(body, &model_resolution, ctx)?;
     let text_request = state
@@ -65,8 +65,8 @@ pub(super) async fn messages(
 ) -> Result<Response, AnthropicError> {
     let Json(body) = body?;
     let model_resolution = state
-        .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
-        .await;
+        .resolve_http_model(Some(&body.input.model), body.media_modalities())
+        .await?;
     let options = state.api_server_options;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_messages_request(body, &model_resolution, ctx)?;

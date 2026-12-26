@@ -20,6 +20,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 
+use crate::error::ApiError;
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
@@ -133,9 +134,9 @@ pub(crate) trait RenderContext: Send + Sync + 'static {
     fn served_model_name(&self) -> &str;
     /// Resolve the requested model against the served models and LoRA adapters.
     fn resolve_model(
-        &self,
+        self: &Arc<Self>,
         model: Option<&str>,
-    ) -> impl Future<Output = LoraModelResolution> + Send;
+    ) -> impl Future<Output = Result<LoraModelResolution, ApiError>> + Send;
 
     /// Record one request rendered successfully since `render_start`, like
     /// Python's `OnlineRenderer`, which every render route goes through.
@@ -161,8 +162,11 @@ impl RenderContext for AppState {
         self.chat.served_model_name()
     }
 
-    async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
-        self.resolve_model_with_loras(model).await
+    async fn resolve_model(
+        self: &Arc<Self>,
+        model: Option<&str>,
+    ) -> Result<LoraModelResolution, ApiError> {
+        self.resolve_http_model(model, []).await
     }
 }
 
@@ -182,11 +186,14 @@ impl RenderContext for RenderState {
     /// Accept LoRA adapter names as the model, like Python. Rendering does not
     /// use the adapter, so no LoRA request is resolved; the adapter name is
     /// passed through as the generate request's model.
-    async fn resolve_model(&self, _model: Option<&str>) -> LoraModelResolution {
-        LoraModelResolution {
+    async fn resolve_model(
+        self: &Arc<Self>,
+        _model: Option<&str>,
+    ) -> Result<LoraModelResolution, ApiError> {
+        Ok(LoraModelResolution {
             model_names: self.model_names(),
             lora_request: None,
-        }
+        })
     }
 }
 

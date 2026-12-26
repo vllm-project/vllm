@@ -267,6 +267,7 @@ async fn build_state(
         .with_decisions(decisions);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
+            .with_lora_resolver_cache_dir(engine_core.lora_resolver_cache_dir.clone())?
             .with_server_info(server_info.clone())
             .with_profiler(engine_core.profiler.clone())
             .with_default_mm_lora_modalities(

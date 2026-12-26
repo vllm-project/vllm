@@ -42,7 +42,7 @@ pub async fn decisions(
 ) -> Result<Response, ApiError> {
     let reads = (state.decisions()).expect("the route is registered only with a read strategy");
     let ctx = resolve_request_context(&headers, "decision-", None)?;
-    let lora_resolution = state.resolve_model_with_loras(Some(&request.model)).await;
+    let lora_resolution = state.resolve_http_model(Some(&request.model), []).await?;
     lora_resolution.model_names.check(Some(&request.model))?;
     request.check_limits()?;
     if request.questions.len() > MAX_QUESTIONS {
@@ -99,7 +99,7 @@ pub async fn systemone(
 ) -> Result<Response, ApiError> {
     let reads = (state.decisions()).expect("the route is registered only with a read strategy");
     let ctx = resolve_request_context(&headers, "decision-", request.request_id.as_deref())?;
-    let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
+    let lora_resolution = state.resolve_http_model(request.model.as_deref(), []).await?;
     lora_resolution.model_names.check(request.model.as_deref())?;
     let (ids, questions): (Vec<_>, Vec<_>) =
         structured::parse_questions(&request.questions)?.into_iter().unzip();
