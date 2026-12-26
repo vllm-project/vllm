@@ -158,11 +158,15 @@ def _chunks(text: str, size: int) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
-def _stream(parser, request, text: str, size: int) -> list[tuple[str, dict]]:
-    return _stream_deltas(parser, request, _chunks(text, size))
+def _stream(
+    parser, request, text: str, size: int, content: list[str] | None = None
+) -> list[tuple[str, dict]]:
+    return _stream_deltas(parser, request, _chunks(text, size), content)
 
 
-def _stream_deltas(parser, request, deltas: list[str]) -> list[tuple[str, dict]]:
+def _stream_deltas(
+    parser, request, deltas: list[str], content: list[str] | None = None
+) -> list[tuple[str, dict]]:
     """Reassemble streamed tool calls as a client would: by index."""
     previous = ""
     calls: dict[int, dict] = {}
@@ -172,6 +176,8 @@ def _stream_deltas(parser, request, deltas: list[str]) -> list[tuple[str, dict]]
             previous, current, chunk, [], [i], [i], request
         )
         previous = current
+        if content is not None and delta and delta.content:
+            content.append(delta.content)
         for call in (delta.tool_calls if delta else None) or []:
             entry = calls.setdefault(call.index, {"name": None, "arguments": ""})
             if call.function.name:
@@ -249,6 +255,22 @@ class TestTemplateArgumentTypes:
     ):
         text = f"{_START}call:get_time{{}}{_END}"
         assert _stream(parser, mock_request, text, size) == [("get_time", {})]
+
+    @pytest.mark.parametrize("tag", [_START, _END])
+    @pytest.mark.parametrize("size", [1, 1000])
+    def test_streaming_ignores_tags_inside_escaped_strings(
+        self, parser, mock_request, tag, size
+    ):
+        note = f"The call ends with {tag} and then stops."
+        output = (
+            f"{_START}call:write_file{{path:<escape>notes.txt<escape>,"
+            f"text:<escape>{note}<escape>}}{_END}"
+        )
+        content: list[str] = []
+        assert _stream(parser, mock_request, output, size, content) == [
+            ("write_file", {"path": "notes.txt", "text": note})
+        ]
+        assert content == []
 
     def test_escaped_strings_keep_delimiters(self, parser):
         args = "note:<escape>a, b: {c} [d]<escape>,count:2"

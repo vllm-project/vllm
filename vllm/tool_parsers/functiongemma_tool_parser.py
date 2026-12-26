@@ -43,6 +43,14 @@ def _skip_whitespace(text: str, pos: int) -> int:
     return pos
 
 
+def _mask_escaped(text: str) -> str:
+    """Blank out `<escape>` strings, keeping offsets, so tags inside them are
+    not taken for real ones."""
+    parts = text.split(_ESCAPE)
+    parts[1::2] = [" " * len(part) for part in parts[1::2]]
+    return _ESCAPE.join(parts)
+
+
 def _decode_escaped(raw: str):
     try:
         return json.loads(raw)
@@ -333,10 +341,12 @@ class FunctionGemmaToolParser(ToolParser):
             return None
 
         try:
-            start_count = current_text.count(self.tool_call_start_token)
-            end_count = current_text.count(self.tool_call_end_token)
-            prev_start_count = previous_text.count(self.tool_call_start_token)
-            prev_end_count = previous_text.count(self.tool_call_end_token)
+            masked_text = _mask_escaped(current_text)
+            masked_previous = _mask_escaped(previous_text)
+            start_count = masked_text.count(self.tool_call_start_token)
+            end_count = masked_text.count(self.tool_call_end_token)
+            prev_start_count = masked_previous.count(self.tool_call_start_token)
+            prev_end_count = masked_previous.count(self.tool_call_end_token)
 
             if self.tool_call_start_token not in current_text:
                 return DeltaMessage(content=delta_text)
@@ -357,7 +367,7 @@ class FunctionGemmaToolParser(ToolParser):
 
             # In the middle of a function call
             if start_count > end_count:
-                last_start = current_text.rfind(self.tool_call_start_token)
+                last_start = masked_text.rfind(self.tool_call_start_token)
                 partial_call = current_text[
                     last_start + len(self.tool_call_start_token) :
                 ]
