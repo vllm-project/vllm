@@ -25,6 +25,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
@@ -35,7 +36,8 @@ logger = init_logger(__name__)
 
 # M values that can select a distinct tile config: the union of the tuned
 # config-file keys and the `get_default_config` breakpoints. Larger batches
-# reuse the largest entry's config.
+# reuse the largest entry's config. 384 is the last M of the 256 entry, where
+# `moe_config_streams_weights` can differ from its answer at 256.
 _WARMUP_M_GRID = (
     1,
     2,
@@ -49,6 +51,7 @@ _WARMUP_M_GRID = (
     96,
     128,
     256,
+    384,
     512,
     1024,
     1536,
@@ -258,8 +261,11 @@ def _warmup_expert_gemms(
         layer.activation,
     )
     workspace_dtype = experts.workspace_dtype(act_dtype)
-    workspace13 = torch.zeros(workspace13_shape, device=device, dtype=workspace_dtype)
-    workspace2 = torch.zeros(workspace2_shape, device=device, dtype=workspace_dtype)
+    # Serving's own workspace: Triton's ROCm backend compiles another variant
+    # once the storage behind a view exceeds 2 GiB.
+    workspace13, workspace2 = current_workspace_manager().get_simultaneous(
+        (workspace13_shape, workspace_dtype), (workspace2_shape, workspace_dtype)
+    )
     output = torch.zeros(output_shape, device=device, dtype=act_dtype)
 
     for num_tokens in m_values:

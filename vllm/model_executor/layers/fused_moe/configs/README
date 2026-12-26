@@ -9,4 +9,10 @@ The example configurations provided are for the Mixtral model for TP2 on H100
 and TP4 on A100. Mixtral has intermediate size N = 14336, i.e. for TP2 we have
 N = 7168 and for TP4 we have N = 3584.
 
+A configuration may set the optional key `STREAM_WEIGHTS` to `true`: the kernel then
+loads the expert weights past the caches while an expert's tokens fit in one
+`BLOCK_SIZE_M` block (`moe_config_streams_weights` in `fused_moe.py`).
+`benchmark_moe.py` neither times nor writes the key: carry it over when you tune such
+a file again.
+
 See `benchmark/kernels/benchmark_moe.py` on how to generate these config files.
