@@ -294,10 +294,18 @@ def test_mla_attention_keeps_sinks_off_the_dense_prefill(
     assert layer.prefill_backend is None
 
 
-def test_dense_mla_attention_rejects_sinks(dist_init, default_vllm_config) -> None:
-    """No dense MLA backend applies sinks, so none may take them silently."""
+def test_mla_attention_rejects_sinks(
+    dist_init, default_vllm_config, monkeypatch
+) -> None:
+    """No dense MLA backend applies sinks, and under DCP each rank would add them."""
     with pytest.raises(ValueError, match="attention sinks"):
         _mla_attention(torch.zeros(8))
+
+    dcp = "vllm.distributed.parallel_state.get_dcp_world_size_and_rank"
+    monkeypatch.setattr(dcp, lambda _: (2, 0))
+    flashmla = AttentionBackendEnum.FLASHMLA_SPARSE.get_class()
+    with pytest.raises(ValueError, match="DCP not supported with attention sinks"):
+        _mla_attention(torch.zeros(8), attn_backend=flashmla, use_sparse=True)
 
 
 def test_sm120_dsv4_capability_checks_exact_dispatch_shape(monkeypatch) -> None:
