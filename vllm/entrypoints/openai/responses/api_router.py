@@ -16,12 +16,13 @@ from vllm.entrypoints.openai.responses.protocol import (
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     load_aware_call,
     validate_json_request,
     with_cancellation,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 def responses(request: Request) -> OpenAIServingResponses | None:
