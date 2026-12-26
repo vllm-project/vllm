@@ -721,14 +721,14 @@ def _process_weights_flashinfer(
 
 
 def _pad_w13_shard_cols(x: torch.Tensor, unit: int, padded_unit: int) -> torch.Tensor:
-    """Zero-pad each of the two gate/up shards of a `(E, rows, 2 * unit)`
-    tensor along its last dim, from `unit` to `padded_unit` columns."""
+    """Zero-pad each shard of a `(E, rows, num_shards * unit)` tensor along its
+    last dim, from `unit` to `padded_unit` columns."""
     if padded_unit == unit:
         return x
     e, rows, _ = x.shape
-    x = x.view(e, rows, 2, unit)
+    x = x.view(e, rows, -1, unit)
     x = torch.nn.functional.pad(x, (0, padded_unit - unit))
-    return x.reshape(e, rows, 2 * padded_unit).contiguous()
+    return x.flatten(2).contiguous()
 
 
 def _pad_rows(x: torch.Tensor, padded_rows: int) -> torch.Tensor:
@@ -739,13 +739,13 @@ def _pad_rows(x: torch.Tensor, padded_rows: int) -> torch.Tensor:
 
 
 def _pad_w13_bias(bias: torch.Tensor, n: int, padded_n: int) -> torch.Tensor:
-    """Zero-pad each gate/up shard of a `(E, 2 * n)` bias to `padded_n`."""
+    """Zero-pad each shard of a `(E, num_shards * n)` bias to `padded_n`."""
     if padded_n == n:
         return bias
     e = bias.size(0)
-    bias = bias.view(e, 2, n)
+    bias = bias.view(e, -1, n)
     bias = torch.nn.functional.pad(bias, (0, padded_n - n))
-    return bias.reshape(e, 2 * padded_n).contiguous()
+    return bias.flatten(1).contiguous()
 
 
 def _process_weights_marlin(

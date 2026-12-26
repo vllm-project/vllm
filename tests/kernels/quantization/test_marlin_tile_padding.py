@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     GPTQ_MARLIN_TILE,
@@ -155,7 +156,8 @@ def test_marlin_moe_padded_intermediate(intermediate, group_size):
         assert padded == intermediate
 
 
-def test_marlin_moe_pad_helpers_shapes():
+@pytest.mark.parametrize("num_shards", [1, 2])
+def test_marlin_moe_pad_helpers_shapes(num_shards):
     from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
         _pad_rows,
         _pad_w13_bias,
@@ -164,13 +166,15 @@ def test_marlin_moe_pad_helpers_shapes():
 
     E, rows, N, padded_N = 2, 8, 96, 128
 
-    # w13 stores the two gate/up shards along the last dim; padding each shard
-    # must preserve the loaded values and zero the padded columns.
-    w13 = torch.arange(E * rows * 2 * N).reshape(E, rows, 2 * N).float()
+    # w13 stores its shards (gate/up, or only up when non-gated) along the last
+    # dim; padding each shard must preserve the loaded values and zero the padded
+    # columns.
+    w13 = torch.arange(E * rows * num_shards * N).float()
+    w13 = w13.reshape(E, rows, num_shards * N)
     padded = _pad_w13_shard_cols(w13, N, padded_N)
-    assert padded.shape == (E, rows, 2 * padded_N)
-    shards = padded.view(E, rows, 2, padded_N)
-    orig = w13.view(E, rows, 2, N)
+    assert padded.shape == (E, rows, num_shards * padded_N)
+    shards = padded.view(E, rows, num_shards, padded_N)
+    orig = w13.view(E, rows, num_shards, N)
     assert torch.equal(shards[..., :N], orig)
     assert shards[..., N:].abs().sum() == 0
 
@@ -180,11 +184,11 @@ def test_marlin_moe_pad_helpers_shapes():
     assert padded.shape == (E, padded_N // 32, 16)
     assert padded[:, N // 32 :, :].abs().sum() == 0
 
-    bias = torch.arange(E * 2 * N).reshape(E, 2 * N).float()
+    bias = torch.arange(E * num_shards * N).reshape(E, num_shards * N).float()
     padded = _pad_w13_bias(bias, N, padded_N)
-    assert padded.shape == (E, 2 * padded_N)
-    bias_shards = padded.view(E, 2, padded_N)
-    assert torch.equal(bias_shards[..., :N], bias.view(E, 2, N))
+    assert padded.shape == (E, num_shards * padded_N)
+    bias_shards = padded.view(E, num_shards, padded_N)
+    assert torch.equal(bias_shards[..., :N], bias.view(E, num_shards, N))
     assert bias_shards[..., N:].abs().sum() == 0
 
 
@@ -539,9 +543,10 @@ def test_check_marlin_supports_layer_allow_tile_padding():
     _gpu_marlin_unsupported(),
     reason="Marlin is not supported on this GPU type.",
 )
+@pytest.mark.parametrize("activation", [MoEActivation.SILU, MoEActivation.RELU2_NO_MUL])
 @pytest.mark.parametrize("group_size", [-1, 32])
 @pytest.mark.parametrize("shape", [(96, 256, 8), (160, 512, 4)])
-def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
+def test_gptq_marlin_moe_padded_round_trip(shape, group_size, activation):
     """Pad a tile-misaligned MoE intermediate the way the WNA16 Marlin MoE prep
     does, run the real repack + fused_marlin_moe, and check against the
     dequantized reference. Symmetric int4's quantized zero decodes to -8, so the
@@ -564,6 +569,7 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
 
     n, k, e = shape
     topk, m = 2, 33
+    w13_n = (2 if activation.is_gated else 1) * n
     padded_n = marlin_moe_padded_intermediate(n, group_size)
     assert padded_n != n, "test should exercise padding"
 
@@ -573,8 +579,8 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
     bits = quant_type.size_bits
     pack = 32 // bits
 
-    a = torch.randn((m, k), device=device, dtype=dtype) / 10
-    w1 = torch.randn((e, 2 * n, k), device=device, dtype=dtype) / k**0.5
+    a = torch.randn((m, k), device=device, dtype=dtype)
+    w1 = torch.randn((e, w13_n, k), device=device, dtype=dtype) / k**0.5
     w2 = torch.randn((e, k, n), device=device, dtype=dtype) / n**0.5
 
     def quant(w, size_k, size_n):
@@ -585,8 +591,8 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
     w13_qw, w13_s, w13_ref = [], [], []
     w2_qw, w2_s, w2_ref = [], [], []
     for i in range(e):
-        ref, qw, s = quant(w1[i], k, 2 * n)
-        w13_ref.append(ref.T)  # (2n, k)
+        ref, qw, s = quant(w1[i], k, w13_n)
+        w13_ref.append(ref.T)  # (w13_n, k)
         w13_qw.append(qw)
         w13_s.append(s)
         ref, qw, s = quant(w2[i], n, k)
@@ -598,7 +604,7 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
     w2_qweight = torch.stack(w2_qw)
     w13_scales = torch.stack(w13_s)
     w2_scales = torch.stack(w2_s)
-    w1_ref = torch.stack(w13_ref)  # (e, 2n, k)
+    w1_ref = torch.stack(w13_ref)  # (e, w13_n, k)
     w2_ref = torch.stack(w2_ref)  # (e, k, n)
 
     # Pad the intermediate via the production helpers.
@@ -640,6 +646,7 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
         topk_ids,
         quant_type_id=quant_type.id,
         global_num_experts=e,
+        activation=activation,
     )
     with set_current_vllm_config(VllmConfig()):
         ref = torch_experts(
@@ -649,6 +656,7 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
             topk_weight=topk_weights,
             topk_ids=topk_ids,
             global_num_experts=e,
+            activation=activation,
         )
 
     torch.testing.assert_close(marlin_out, ref, atol=5e-2, rtol=0)
