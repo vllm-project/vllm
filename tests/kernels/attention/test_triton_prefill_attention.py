@@ -493,3 +493,40 @@ def test_narrow_tile_needs_the_alignment_hint(monkeypatch) -> None:
     assert capture.kwargs["BLOCK_DMODEL_TAIL"] == 16, "still a 64 + 16 split"
     assert capture.kwargs["HEAD_STRIDE_ALIGNED_8"] is False
     assert capture.kwargs["BLOCK_N"] == 32
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="int32 offset overflow is GPU-only"
+)
+@torch.inference_mode()
+def test_context_attention_int64_token_offset():
+    """Regression for #74130: a sequence whose start row puts
+    `start * stride(0)` past 2**31 elements must not wrap to a negative offset.
+
+    Interleaved QKV (32 heads x 128, stride(0) = 12288) as in the report.
+    Only 2 x 16 tokens are attended, so the cost is the ~6 GiB of buffers.
+    """
+    H, D, L = 32, 128, 16
+    stride = 3 * H * D
+    start = 2**31 // stride + 1  # first row whose offset is >= 2**31
+    total = start + L
+    needed = total * stride * 2 + total * H * D * 2 + (1 << 30)
+    if torch.accelerator.get_memory_info()[0] < needed:
+        pytest.skip(f"needs ~{needed / 2**30:.0f} GiB of free device memory")
+
+    torch.manual_seed(0)
+    qkv = torch.empty(total, stride, dtype=torch.float16, device=DEVICE_TYPE)
+    qkv[:L].normal_()
+    qkv[start:].normal_()
+    q, k, v = (qkv[:, i * H * D : (i + 1) * H * D].view(total, H, D) for i in range(3))
+    o = torch.zeros(total, H, D, dtype=torch.float16, device=DEVICE_TYPE)
+    b_start_loc = torch.tensor([0, start], dtype=torch.int32, device=DEVICE_TYPE)
+    b_seq_len = torch.tensor([L, L], dtype=torch.int32, device=DEVICE_TYPE)
+
+    context_attention_fwd(q, k, v, o, b_start_loc, b_seq_len, max_input_len=L)
+    torch.accelerator.synchronize()  # surface an async illegal memory access
+
+    for s0 in (0, start):
+        rows = slice(s0, s0 + L)
+        ref = ref_masked_attention(q[rows], k[rows], v[rows], is_causal=True)
+        torch.testing.assert_close(o[rows], ref.to(o.dtype), atol=2e-2, rtol=0)
