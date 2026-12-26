@@ -179,16 +179,16 @@ class DSparkDeepseekV4Model(nn.Module):
     @functools.cached_property
     def fused_glue(self) -> bool:
         """Whether the fused draft glue (mono/draft_embed.py, mono/draft_ctx.py)
-        runs: --monokernel on gfx950, without adaptive verification."""
+        runs: --monokernel on gfx950 (with adaptive verification: on 128 CUs)."""
         from vllm.platforms.rocm import get_cdna_version
 
-        from .ops import monokernel_cdna3_or_4
+        from .ops import mono_on_128_ctas, monokernel_cdna3_or_4
 
         fused = (
             monokernel_cdna3_or_4()
             and get_cdna_version() == 4
             and not self.use_sequence_parallel
-            and not self.adaptive_verification
+            and (not self.adaptive_verification or mono_on_128_ctas())
         )
         if fused:
             logger.info_once("DSpark draft glue (mono/draft_ctx.py): on")
@@ -319,7 +319,10 @@ class DSparkDeepseekV4Model(nn.Module):
                 residual,
             )
         mono_flush()
-        if self.fused_glue:
+        # adaptive verification's confidence head reads the hidden before the norm
+        if self.fused_glue and not (
+            self.adaptive_verification and self.confidence_head is not None
+        ):
             self.tail_normed = True
             return draft_ctx.tail(
                 self.norm, hidden_states, residual, post_mix, res_mix, pre_mix

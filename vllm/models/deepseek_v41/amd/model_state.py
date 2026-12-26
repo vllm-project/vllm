@@ -170,11 +170,14 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         if not hasattr(self.model, "compute_logits_local"):
             return "the model has no compute_logits_local"
         if spec is not None and (
-            spec.enable_adaptive_verification
-            or spec.rejection_sample_method == "fly"
-            or spec.fly_window_size is not None
+            spec.rejection_sample_method == "fly" or spec.fly_window_size is not None
         ):
-            return "adaptive verification or fly rejection (or its cost overlay)"
+            return "fly rejection (or its cost overlay)"
+        if spec is not None and spec.enable_adaptive_verification:
+            from vllm.models.deepseek_v41.amd.ops import mono_on_128_ctas
+
+            if not mono_on_128_ctas():
+                return "adaptive verification"
         lm = getattr(self.model, "language_model", self.model)
         lp = getattr(lm, "logits_processor", None)
         if lp is None or lp.scale != 1.0 or lp.soft_cap is not None:

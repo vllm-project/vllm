@@ -37,7 +37,7 @@ from ..utils import (
     multi_process_parallel,
 )
 
-MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
+MODEL = os.environ.get("DSV41_MONO_TEST_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
 HIDDEN, Q_RANK, HEAD_DIM, NOPE, ROPE = 5120, 1280, 512, 448, 64
 N_HEADS, O_GROUPS, O_RANK = 64, 8, 1024
 WINDOW, TOPK, SWA_BLOCK, CACHE_BLOCK = 128, 512, 32, 128
@@ -228,7 +228,7 @@ def _normed_kv(n: int, kv_norm, g, device):
 def _decode_step(
     ratio: int,
     R: int,
-    T: int,
+    T: int | tuple[int, ...],
     kv_norm,
     cos_sin,
     seed: int,
@@ -237,19 +237,20 @@ def _decode_step(
     ctx=None,
     lists=None,
 ):
-    """R requests x T tokens past random contexts: the step's metadata as
-    vLLM's builders lay it out, its window rows and (ratio > 0) the compressed
-    cache filled, a random top-512 a token. `fnuz`: the window records in
-    FNUZ, as on gfx942. The compressed records stay OCP, as vLLM's Triton
-    compressor writes them on gfx942 too. `plain`: both caches of plain fp8
-    rows. `ctx`: the requests' contexts. `lists`: the tokens' key lists
-    ([R * T, 512] int32, -1 past a short row's entries)."""
+    """R requests of T tokens each (a tuple: request r of T[r]) past random
+    contexts: the step's metadata as vLLM's builders lay it out, its window rows
+    and (ratio > 0) the compressed cache filled, a random top-512 a token.
+    `fnuz`: the window records in FNUZ, as on gfx942. The compressed records stay
+    OCP, as vLLM's Triton compressor writes them on gfx942 too. `plain`: both
+    caches of plain fp8 rows. `ctx`: the requests' contexts. `lists`: the tokens'
+    key lists ([R * T, 512] int32, -1 past a short row's entries)."""
     g = torch.Generator().manual_seed(seed)
     dev = kv_norm.device
     if ctx is None:
         ctx = [int(c) for c in torch.randint(2000, 40000, (R,), generator=g)]
-    assert len(ctx) == R
-    M = R * T
+    n_of = T if isinstance(T, tuple) else (T,) * R
+    assert len(ctx) == len(n_of) == R
+    M, T = sum(n_of), max(n_of)
     spans = [
         (max(0, c - WINDOW - T) // SWA_BLOCK, (c + T - 1) // SWA_BLOCK) for c in ctx
     ]
@@ -264,8 +265,8 @@ def _decode_step(
     def slot(r, p):
         return int(bt[r, p // SWA_BLOCK]) * SWA_BLOCK + p % SWA_BLOCK
 
-    pos = [ctx[r] + t for r in range(R) for t in range(T)]
-    t2r = [r for r in range(R) for _ in range(T)]
+    pos = [ctx[r] + t for r in range(R) for t in range(n_of[r])]
+    t2r = [r for r in range(R) for _ in range(n_of[r])]
     swa_idx = torch.full((M, WINDOW), -1, dtype=torch.int32)
     swa_len = torch.zeros(M, dtype=torch.int32)
     for i in range(M):
@@ -425,7 +426,9 @@ def _draft_moe_942(inter: int, gd, gr) -> dict:
 # ---------------------------------------------------------------- the worker
 
 
-def _numerics_worker(monkeypatch, tp_size, pp_size, rank, port, plain_fp8_kv):
+def _numerics_worker(
+    monkeypatch, tp_size, pp_size, rank, port, plain_fp8_kv, check=None
+):
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -441,7 +444,7 @@ def _numerics_worker(monkeypatch, tp_size, pp_size, rank, port, plain_fp8_kv):
         init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         init_workspace_manager(device)
-        _check_layers(rank, tp_size, device, plain_fp8_kv)
+        (check or _check_layers)(rank, tp_size, device, plain_fp8_kv)
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -475,6 +478,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.common.ops import fused_q_kv_rmsnorm
     from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, scratch_layout
     from vllm.models.deepseek_v41.amd.mono.runner import (
         AttnWeights,
@@ -595,7 +599,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     # ``hot``: the router's bias on six experts, so every row picks the same six:
     # a down round's rows then overflow its LDS block (``fits`` false in
     # ``moe.down_round_pipe``, which the random routing never reaches)
-    for ratio, R, T, hot in (
+    cases = [
         (0, 2, 6, False),
         (0, 6, 6, False),
         (1, 1, 6, False),
@@ -604,7 +608,29 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         (2, 6, 6, False),
         (2, 8, 6, False),
         (2, 6, 6, True),
-    ):
+    ]
+    if BLOCKS < 256:
+        # a 128-CTA grid takes the widths `mono_decode._max_rows` lets through,
+        # and the 1-row steps of a single request
+        from vllm.models.deepseek_v41.amd.mono_decode import _max_rows
+
+        # and the uneven requests of adaptive verification
+        trimmed = [
+            (2, 3, (1, 5, 2), False),
+            (1, 4, (6, 1, 1, 2), False),
+            (2, 6, (6, 1, 3, 4, 2, 4), False),
+            (2, 8, (6, 1, 3, 4, 2, 4, 6, 2), False),
+            (2, 16, (6, 1, 3, 4, 2, 4, 6, 2) * 2, False),
+            (0, 32, (1, 2, 1, 3) * 8, False),
+            (1, 32, (1, 2, 1, 4) * 8, False),
+            (2, 32, (1, 2, 1, 4) * 8, False),
+        ]
+        cases = [
+            (r, n, t, hot)
+            for r, n, t, hot in [(r, 1, 1, False) for r in (0, 1, 2)] + cases + trimmed
+            if (sum(t) if isinstance(t, tuple) else n * t) <= _max_rows()
+        ]
+    for ratio, R, T, hot in cases:
         saved_bias = gate_bias.detach().clone()
         if hot:
             gate_bias.data[:6] += 100.0
@@ -862,6 +888,115 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     _replay_skewed(steps, rank, tp)
 
 
+@ray.remote(num_gpus=1, max_calls=1)
+def _wide_ffn_numerics(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _numerics_worker(
+        monkeypatch, tp_size, pp_size, rank, distributed_init_port, False, _check_ffn
+    )
+
+
+def _check_ffn(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> None:
+    """The FFN launch at the steps too wide for a whole-layer launch, with the
+    target's routing and the DSpark draft's, against vLLM's all-reduce, seam and
+    MoE."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.mhc import MHCPreDelayedOp
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
+    from vllm.models.deepseek_v41.amd.mono.runner import (
+        DSV41MonoLayer,
+        MonoLayerWeights,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    vc = EngineArgs(
+        model=MODEL, tensor_parallel_size=tp, moe_backend="aiter",
+        load_format="dummy", max_model_len=65536, language_model_only=True,
+    ).create_engine_config()  # fmt: skip
+    cfg = vc.model_config.hf_config
+    cfg = getattr(cfg, "text_config", cfg)
+    bf = torch.bfloat16
+    runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
+    steps, weights = [], []
+    for layer, widths in ((21, (96, 192)), (cfg.num_hidden_layers, (65, 80, 160))):
+        with set_current_vllm_config(vc), set_default_torch_dtype(bf), device:
+            moe = DeepseekV4MoE(vc, prefix=f"model.layers.{layer}.ffn")
+            mhc = MHCPreDelayedOp()
+        _random_moe(
+            moe,
+            torch.Generator(device=device).manual_seed(2001 + rank),
+            torch.Generator(device=device).manual_seed(2000),
+            inter=2304 // tp,
+        )
+        sh, e = moe.shared_experts, moe.experts.routed_experts
+        for lin in (sh.gate_up_proj, sh.down_proj):
+            lin.keep_row_major_weight = True
+        process_weights_after_loading(moe, vc.model_config, device)
+        g = torch.Generator().manual_seed(1000 + layer)  # alike on every rank
+        gs = torch.Generator().manual_seed(1001 + rank)
+
+        def f32(*shape, s=1.0, gen=g):
+            return (torch.randn(*shape, generator=gen) * s).to(device)
+
+        fn, base = f32((2 + HC) * HC, HC * HIDDEN, s=0.01), f32((2 + HC) * HC, s=0.1)
+        scale, norm = f32(3, s=0.5).abs() + 0.5, (1 + f32(HIDDEN, s=0.1)).to(bf)
+        u8 = torch.uint8
+        mw = MonoLayerWeights(
+            attn=None, hc_attn_fn=fn, hc_attn_scale=scale, hc_attn_base=base,
+            attn_norm=norm, hc_ffn_fn=fn, hc_ffn_scale=scale, hc_ffn_base=base,
+            ffn_norm=norm, gate_w=moe.gate.weight,
+            bias=moe.gate.e_score_correction_bias, w13=e.w13_weight,
+            w13_s=e.w13_weight_scale, w2=e.w2_weight, w2_s=e.w2_weight_scale,
+            sgu=sh.gate_up_proj.weight, sgu_s=sh.gate_up_proj.weight_scale.view(u8),
+            sw2=sh.down_proj.weight, sw2_s=sh.down_proj.weight_scale.view(u8),
+        )  # fmt: skip
+        weights.append((moe, mw))
+        for M in widths:
+            res = f32(M, HC, HIDDEN).to(bf)
+            part = f32(M, HIDDEN, s=0.25, gen=gs).to(bf)
+            post = torch.sigmoid(f32(M, HC, 1)) * 2
+            comb = torch.softmax(f32(M, HC, HC), -1)
+            pre = torch.sigmoid(f32(M, HC))
+            want_res, _, _, xf, _ = mhc(
+                res, fn, scale, base, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_eps,
+                2.0, cfg.hc_sinkhorn_iters, pre_mix=pre,
+                sublayer_out=tensor_model_parallel_all_reduce(part.clone()),
+                post_layer_mix=post, comb_res_mix=comb, norm_weight=norm,
+                norm_eps=cfg.rms_norm_eps,
+            )  # fmt: skip
+            with set_forward_context(None, vc):
+                ids = torch.zeros(M, dtype=torch.int64, device=device)
+                want = moe(xf.clone(), ids)
+            topk = moe.n_activated_experts
+            outs = runner._outs(M, res)
+
+            def step(mw=mw, x=(part, res, post, comb, pre), outs=outs, topk=topk):
+                return runner.ffn(mw, *x, outs=outs, topk=topk)
+
+            got = step()
+            tag = f"{moe.n_routed_experts} experts, {M} rows"
+            torch.testing.assert_close(got[1], want_res, rtol=2**-8, atol=1e-6)
+            print(f"{tag}: cos {_cos(got[0], want)} rel {_rel(got[0], want)}")
+            assert _cos(got[0], want) > 0.9998 and _rel(got[0], want) < 0.02, tag
+            steps.append(step)
+    _replay_skewed(steps, rank, tp)
+
+
+@pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
+def test_wide_ffn_launch_matches_vllm(monkeypatch: pytest.MonkeyPatch):
+    if torch.accelerator.device_count() < 4:
+        pytest.skip("needs 4 GPUs")
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if BLOCKS == 256:
+        pytest.skip("the wide FFN launch is for 128 CTAs")
+    multi_process_parallel(monkeypatch, 4, 1, _wide_ffn_numerics)
+
+
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8_ds_mla", "fp8_e4m3"])
 @pytest.mark.parametrize("tp", [2, 4, 8])
@@ -871,6 +1006,10 @@ def test_mono_decode_layer_matches_vllm(
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if tp == 2 and BLOCKS < 256:
+        pytest.skip("128 CTAs take TP4 and TP8")
     plain = kv_cache_dtype == "fp8_e4m3"
     worker = _mono_numerics_plain_fp8_kv if plain else _mono_numerics
     multi_process_parallel(monkeypatch, tp, 1, worker)

@@ -37,6 +37,8 @@ from flydsl.expr.typing import T, as_ir_value
 
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, ocp_to_fnuz
+from ..common.sync import peer_flush, peer_flush_shared
+from ..common.waits import WAIT_ERR_K2_BACK_MAILBOX, WAIT_ERR_K2_EPOCH_END
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -1725,16 +1727,22 @@ def _wob_store(a, t, col, v0, v1):
     bo.buffer_store(word, rsrc(a["out"]), (t * a["out_stride"] + col) // 2)
 
 
+def wob_per_cta(d: Dims) -> int:
+    """wo_b tasks a CTA: two on 256 CTAs, three on 128."""
+    return cdiv(d.wob_tasks, BLOCKS)
+
+
 @traced
-def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False, settle=False):
-    """Rows 16 task .. (and 16 task2 .., `has2`) of wo_b -> bf16 -> out, or
-    (`c["wob_out"]`, the mono layer) the caller's hook with each bf16 pair
-    (`settle`: as `stage_woa`'s)."""
+def stage_wob(c, tasks, opss, haves, t0, n, mark=False, settle=False):
+    """Rows 16 tasks[k] .. of wo_b (`haves[k]`: task k is live; task 0
+    always is) -> bf16 -> out, or (`c["wob_out"]`, the mono layer) the
+    caller's hook with each bf16 pair (`settle`: as `stage_woa`'s)."""
     tid, red = c["tid"], c["red"]
     o_rows = c["d"].o_rows
     a = c["args"]
-    gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red, ops, rows=n)
-    gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red + RED, ops2, rows=n)
+    nt = len(tasks)
+    for k in range_constexpr(nt):
+        gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red + k * RED, opss[k], rows=n)
     if const_expr(settle):
         rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
@@ -1743,13 +1751,25 @@ def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False, settle=False):
     per = ROWS * n // 2  # bf16 pairs a task
     k = tid // per
     emit = c.get("wob_out") or (lambda t, col, v0, v1: _wob_store(a, t, col, v0, v1))
-    if (tid < 2 * per) & ((k == 0) | has2):
+
+    def live():
+        # `haves` is monotone (a CTA's later tasks are later rows), so the last
+        # task's needs no slot test
+        on = k == 0
+        for j in range_constexpr(1, nt - 1):
+            on = on | ((k == j) & haves[j])
+        return on | haves[nt - 1]
+
+    if (tid < nt * per) & live():
         u = tid % per
         rp = u % (ROWS // 2)
         tl = u // (ROWS // 2)
         t = plus(t0, tl)
         rk = red + k * RED
-        col = (k == 0).select(task, task2) * ROWS + 2 * rp
+        task = tasks[nt - 1]
+        for j in reversed(range(nt - 1)):
+            task = (k == j).select(tasks[j], task)
+        col = task * ROWS + 2 * rp
         v0 = row_sum(rk, 2 * rp, tl)
         v1 = row_sum(rk, 2 * rp + 1, tl)
         emit(t, col, v0, v1)
@@ -1910,7 +1930,8 @@ def back_plan(key):
     COMB0 = n_split % BLOCKS
     n_woa = woa_task_count(key)
     assert n_woa <= BLOCKS
-    assert BLOCKS < d.wob_tasks <= 2 * BLOCKS
+    assert d.wob_tasks > BLOCKS
+    assert wob_per_cta(d) * ROWS * tile_rows(s) // 2 <= THREADS
     # the GEMVs past the attention units, so CTAs without attention work have
     # their weights in flight from the start
     WOA0 = (n_split + n_comb) % BLOCKS
@@ -1943,14 +1964,15 @@ def back_lds_members(s: int, d: Dims) -> dict:
 
     @fx.struct
     class GemvLds:
-        red: fx.Array[fx.Float32, 2 * RED, 16]
+        red: fx.Array[fx.Float32, max(2, wob_per_cta(d)) * RED, 16]
         xl: fx.Array[fx.Int32, rows * lds_row(d.group_k // 4), 16]
         xsl: fx.Array[fx.Int32, rows * lds_row(d.group_k // 32), 16]
 
     return {"split": SplitLds, "gemv": GemvLds}
 
 
-def back_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
+def back_context(key, lds, args: dict, scratch, tag, layout=None, err=None,
+                 err_code=WAIT_ERR_K2_BACK_MAILBOX) -> dict:
     """The attention back's context: LDS views (`lds`: an allocated
     `back_lds`, or a dict of the members' views), mailbox (tag `tag`),
     scratch regions, arguments by name."""
@@ -1976,7 +1998,7 @@ def back_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "fuse": key.fuse,
         "fast": key.fast,
         "copies": key.tuned or key.fast,
-        "mb": Mailbox(tag),
+        "mb": Mailbox(tag, err=err, err_code=err_code),
         "nchunk": back_plan(key)[0],
         "sl": {"q": spl.q.ptr, "raw": spl.raw.ptr, "p": spl.p.ptr, "st": spl.st.ptr},
         "args": args,
@@ -2002,7 +2024,8 @@ def epoch_begin(c, epoch, ep):
 
 
 @traced
-def epoch_end(c, epoch, ep, reset=None):
+def epoch_end(c, epoch, ep, reset=None, err=None,
+              err_code=WAIT_ERR_K2_EPOCH_END):
     """CTA 0, once every CTA marked this epoch (thread u checks CTA u's mark;
     `c["ctas"]`: the launch's CTAs, BLOCKS by default): `reset()` (state
     later pairs must find cleared), then the epoch moved on. The next pair's
@@ -2026,7 +2049,9 @@ def epoch_end(c, epoch, ep, reset=None):
                     )
                 )
 
-            _ = spin_until(load_mark, lambda v: v != ep + 1)
+            _ = spin_until(
+                load_mark, lambda v: v != ep + 1, err=err, err_code=err_code
+            )
         gpu.barrier()
         if tid == 0:
             if const_expr(reset is not None):
@@ -2077,17 +2102,20 @@ def run_back(c, key, bid, pre=None, rows=None):
         pred=has_woa,
     )
     wob_task = first_task(bid, WOB0)
-    wob_second = wob_task + BLOCKS
-    has_second = wob_second < wob_tasks
+    wob_raw = [wob_task + BLOCKS * k for k in range(wob_per_cta(dd))]
+    wob_has = [None] + [w < wob_tasks for w in wob_raw[1:]]
+
+    def wob_list():
+        return [wob_task] + [fx.min(w, wob_tasks - 1) for w in wob_raw[1:]]
 
     def wob_weights():
-        return (
-            wob_loads(c, wob_task),
-            wob_loads(c, fx.min(wob_second, wob_tasks - 1), pred=has_second),
-        )
+        return [wob_loads(c, wob_task)] + [
+            wob_loads(c, fx.min(w, wob_tasks - 1), pred=h)
+            for w, h in zip(wob_raw[1:], wob_has[1:])
+        ]
 
     if const_expr(early_wob):
-        ops1, ops2 = wob_weights()
+        wob_ops = wob_weights()
     if const_expr(c.get("tl") is not None):
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
@@ -2142,7 +2170,7 @@ def run_back(c, key, bid, pre=None, rows=None):
     stamp(c, 3)
     # wo_b
     if const_expr(not early_wob):
-        ops1, ops2 = wob_weights()
+        wob_ops = wob_weights()
     stamp(c, 11)
     await_flags(c, c["ardy"], woa_tasks, lambda u: on_copy(acopy, u))
     stamp(c, 12)
@@ -2175,16 +2203,19 @@ def run_back(c, key, bid, pre=None, rows=None):
             regs = rows_loads(c, *x8b, *tiles[ti + 1])
         stage_wob(
             c,
-            wob_task,
-            ops1,
-            fx.min(wob_second, wob_tasks - 1),
-            ops2,
-            has_second,
+            wob_list(),
+            wob_ops,
+            wob_has,
             t0,
             n,
             mark=ti == 0,
             settle=c["tuned"] and ahead,
         )
+        if const_expr(c.get("wob_out") is not None):
+            if const_expr("push_count" in c):
+                peer_flush_shared(c["push_count"])
+            else:
+                peer_flush()
         if const_expr(ti == 0):
             stamp(c, 13)
     stamp(c, 4)
@@ -2401,11 +2432,9 @@ def run_back_fast(c, key, bid):
             stamp(c, 14)
         stage_wob(
             c,
-            wob_task,
-            ops1,
-            fx.min(wob_second, wob_tasks - 1),
-            ops2,
-            has_second,
+            [wob_task, fx.min(wob_second, wob_tasks - 1)],
+            [ops1, ops2],
+            [None, has_second],
             t0,
             n,
             mark=ti == 0,

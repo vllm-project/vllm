@@ -29,10 +29,12 @@ from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942, k2_ctas
 from .common.numa import numa_k
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, DUAL_IOD
+from .common.waits import wait_error_legend
 from .layer import (
     DUAL_EXTRA,
     EPOCH_WORDS,
+    FFN_MAX_TOKENS,
     K2_POINTS,
     MAX_TOKENS,
     ZONE_ALIGN,
@@ -317,8 +319,8 @@ class DSV41MonoLayer:
         self.d = Dims(tp)
         dev = self.device = torch.device(device)
         self._scratch: dict[tuple[int, bool, bool, int, int], torch.Tensor] = {}
-        # [epoch, -, -, -, a mark per CTA, the MoE's counters]
-        self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=dev)
+        # [epoch, -, -, -, a mark per CTA, the MoE's counters, wait error]
+        self.epoch = torch.zeros(EPOCH_WORDS + 1, dtype=torch.int32, device=dev)
         # K1's rotated q, K2's input: bf16 rows, or with plain_fp8_kv e4m3 rows of
         # H x 512 bytes a token at the start of the same buffer
         self.q = torch.zeros(
@@ -461,7 +463,8 @@ class DSV41MonoLayer:
                 tokens, self.tp, self.experts, self.topk, ug, tuned, front, ctas
             )
             buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
-            _calibrate_numa(buf, n)
+            if DUAL_IOD:
+                _calibrate_numa(buf, n)
             self._scratch[key] = buf
         return buf
 
@@ -513,7 +516,8 @@ class DSV41MonoLayer:
 
     def err_word(self) -> torch.Tensor:
         """This rank's sticky error word ([1] int32 in its peer buffer, TP4 /
-        TP8 on gfx950, `layer.has_err_word`): set by a tag-free wait
+        TP8 on gfx950, `layer.has_err_word`): set to a wait code
+        (`common.waits.WAIT_ERR_NAMES`) by a tag-free wait
         (`common.sync.dense_poll`) or K1's index projections' part wait
         (`stages.ixp`) that gave up."""
         assert has_err_word(self.tp) and self.peer.bytes is not None, self.tp
@@ -522,14 +526,23 @@ class DSV41MonoLayer:
 
     def _check_waits(self, w: MonoLayerWeights) -> None:
         """Once a step, at this runner's first layer (the DSpark draft's runner
-        has its own peer buffer and layer ids): a bounded wait that gave up
-        fails the step instead of passing stale words on."""
-        if not has_err_word(self.tp):
-            return
+        has its own peer buffer and layer ids): a bounded tagged or epoch wait
+        that gave up (word `EPOCH_WORDS` of the epoch buffer) or a tag-free wait
+        that gave up fails the step instead of passing stale words on."""
         if self._first_layer is None:
             self._first_layer = w
         if w is self._first_layer:
-            torch._assert_async(self.err_word()[0] == 0)
+            torch._assert_async(
+                self.epoch[EPOCH_WORDS] == 0,
+                "DSv4.1 mono tagged/epoch wait timed out; error word code names "
+                f"the wait: {wait_error_legend()}",
+            )
+            if has_err_word(self.tp):
+                torch._assert_async(
+                    self.err_word()[0] == 0,
+                    "DSv4.1 mono tag-free/part wait timed out; error word code "
+                    f"names the wait: {wait_error_legend()}",
+                )
 
     def ixp_outs(self, M: int, kv_rows: int, w_rows: int):
         """K1's indexer projections of an index source: kv_score [M, kv_rows]
@@ -906,7 +919,7 @@ class DSV41MonoLayer:
         weight's row count, and `topk` is the layer's picks a token: 384 / 6
         for the target, 128 / 3 for a DSpark draft layer."""
         M = part.shape[0]
-        assert self.supports(M), M
+        assert 1 <= M <= FFN_MAX_TOKENS, M
         self.flush()
         self._check_waits(w)
         for t_ in (part, residual, post_mix, res_mix, pre_mix):

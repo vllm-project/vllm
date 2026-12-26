@@ -30,6 +30,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_IXP_PART_WAIT
 from vllm.models.deepseek_v41.amd.mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -106,7 +107,9 @@ def _poll_bounded(mbox, idxs, tag, err):
         v = load_all()
         n = n + 1
     if pending(v):
-        bo.buffer_store(fx.Int32(1), rsrc(err), 0, cache_modifier=CM_DEV)
+        bo.buffer_store(
+            fx.Int32(WAIT_ERR_IXP_PART_WAIT), rsrc(err), 0, cache_modifier=CM_DEV
+        )
     return [v[2 * q].bitcast(fx.Float32) for q in range(len(idxs))]
 
 

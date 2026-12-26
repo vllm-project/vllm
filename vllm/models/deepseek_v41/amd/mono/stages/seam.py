@@ -52,8 +52,17 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     uniform,
     xshfl,
 )
-from vllm.models.deepseek_v41.amd.mono.common.plan import THREADS, WAVES, pair_layout
-from vllm.models.deepseek_v41.amd.mono.common.sync import dense_poll, dense_put, preg
+from vllm.models.deepseek_v41.amd.mono.common.plan import (
+    BLOCKS,
+    THREADS,
+    WAVES,
+    pair_layout,
+)
+from vllm.models.deepseek_v41.amd.mono.common.sync import (
+    dense_poll,
+    dense_put,
+    preg,
+)
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -159,6 +168,48 @@ def stage_rs_owner(c, j):
         at = 2 * dense_pair(0, t, s, RS_ROWS * (c["rank"] + tp * j) + 2 * rp)
         for p in range_constexpr(tp):
             c["put_bf"](c["ag_peers"][p], at, vs)
+
+
+def owner_of(col, tp):
+    """The rank that sums hidden column `col` (`stage_share`)."""
+    return udiv(col, HIDDEN // tp)
+
+
+def dense_rows(c):
+    """The rows of a tag-free region a reader sums: every rank's partial, or
+    the owners' sums, past them (`two_stage`)."""
+    tp = c["d"].tp
+    return [tp] if c.get("two_stage", False) else list(range(tp))
+
+
+@traced
+def stage_share(c):
+    """The two-stage exchange's sums: this rank's columns (`owner_of`) of every
+    rank's partial, in fp32 in rank order -> bf16 -> row `tp` of every rank's
+    region. Four columns a thread, in the region's order."""
+    s, tp = c["S"], c["d"].tp
+    own, peers, dense_err = c["dense_own"], c["dense_peers"], c.get("dense_err")
+    n = s * (HIDDEN // tp) // 4
+    first = c["bid"] * THREADS + c["tid"]
+    for pas in range_constexpr(0, n, BLOCKS * THREADS):
+        idx = plus(pas, first)
+        if idx < n:
+            t = idx // 4 % s
+            group = c["rank"] * (HIDDEN // tp // 16) + idx // (4 * s)
+            col = group * 16 + idx % 4 * 4
+            got = dense_poll(
+                [(own, dense_pair(src, t, s, col), 2) for src in range(tp)],
+                err=dense_err,
+            )
+            words = []
+            for q in range_constexpr(2):
+                lo, hi = bf2_f32(got[0][q])
+                for src in range_constexpr(1, tp):
+                    x0, x1 = bf2_f32(got[src][q])
+                    lo, hi = lo + x0, hi + x1
+                words.append(bf16_pair(lo, hi).bitcast(fx.Int32))
+            for p in range_constexpr(tp):
+                dense_put(peers[p], dense_pair(tp, t, s, col), words)
 
 
 def fma(a, b, c):
@@ -361,7 +412,9 @@ def stage_reduce_slice(c, task, reduce=True):
     their poll: the layer input leaves as soon as the partials land."""
     s, tid, a = c["S"], c["tid"], c["args"]
     c0 = task * COLS
-    n = s * COLS // QUAD
+    # a wide step's task takes one token group: `sn` tokens from `t0`
+    sn, t0 = c.get("sn", s), c.get("t0", 0)
+    n = sn * COLS // QUAD
     assert n <= THREADS
     fused = c.get("fused")
     # the TP partials' source: the tag-free ATTN region, the fast build's AG
@@ -383,17 +436,25 @@ def stage_reduce_slice(c, task, reduce=True):
     if const_expr(early):
         stage_fl(c, fs)
     idx = fx.min(tid, n - 1)
-    t = idx // (COLS // QUAD)
+    t = plus(t0, idx // (COLS // QUAD))
     col = c0 + QUAD * (idx % (COLS // QUAD))
     rw = [ld_vec(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2, 2) for h in range(HC)]
     if const_expr(fused is not None):
         mspecs = [(fused["mix"], t * MIX + 2 * k, 2) for k in range(MIX // 2)]
-        nred = c["d"].tp
-        rspecs = [
-            (fused["red"], attn_region_pair(src, t, s, col), 2) for src in range(nred)
-        ]
+        frows = fused.get("rows", list(range(c["d"].tp)))
+        nred = len(frows)
+        fdense, fpoll = fused.get("dense"), fused["poll"]
+
+        def poll_fused():
+            if fdense is None:
+                return fpoll(rspecs + mspecs, nred + MIX // 2, True)
+            return dense_poll(
+                [(fdense, dense_pair(src, t, s, col), 2) for src in frows]
+            ) + fpoll(mspecs, MIX // 2)
+
+        rspecs = [(fused["red"], attn_region_pair(src, t, s, col), 2) for src in frows]
         if tid < n:
-            got = fused["poll"](rspecs + mspecs, nred + MIX // 2, True)
+            got = poll_fused()
             mixes = fused_mixes([w for p in got[nred:] for w in p])
             reduce_slice_quad(c, task, t, col, got[:nred], rw, *mixes, out=fused["out"])
     else:
@@ -406,7 +467,7 @@ def stage_reduce_slice(c, task, reduce=True):
                     ws = dense_poll(
                         [
                             (dense, dense_pair(src, t, s, col), 2)
-                            for src in range(c["d"].tp)
+                            for src in dense_rows(c)
                         ],
                         err=dense_err,
                     )
@@ -651,6 +712,7 @@ def reduce_slice_quad(
             fx.Vector.from_elements(w, fx.Int32), rsrc(out), (t * HIDDEN + col) // 2
         )
     cc = col - task * COLS
+    tl = t - c["t0"] if "t0" in c else t
     r = [[x for q in range(2) for x in bf2_f32(fx.Int32(rw[h][q]))] for h in range(HC)]
     rows = []
     for o in range_constexpr(HC):
@@ -663,7 +725,7 @@ def reduce_slice_quad(
                 v = v + cm[h] * r[h][k]
             v = bf16_round(fma(cm[HC - 1], r[HC - 1][k], v))
             if const_expr(own is None):
-                fx.ptr_store(v, rl + (rl_row(c, t) + o * COLS + cc + k))
+                fx.ptr_store(v, rl + (rl_row(c, tl) + o * COLS + cc + k))
             vs.append(v)
         if const_expr(own is None):
             w = [
@@ -708,13 +770,14 @@ def slice_rest(c, task):
     projection partials (`fl` filled, `rl` complete)."""
     s, lane, wave = c["S"], c["lane"], c["wave"]
     rl = c["rl"]
-    for t in range_constexpr(s):
+    t0 = c.get("t0", 0)
+    for t in range_constexpr(c.get("sn", s)):
         if wave == t % WAVES:
             x0 = fx.ptr_load(rl + (rl_row(c, t) + 2 * lane))
             x1 = fx.ptr_load(rl + (rl_row(c, t) + 2 * lane + 1))
             sq = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
             if lane == 0:
-                c["put"](c["pmix"], (task * s + t) * PART + MIX, sq)
+                c["put"](c["pmix"], (task * s + plus(t0, t)) * PART + MIX, sq)
     if const_expr(mix_all(s)):
         slice_mix_all(c, task)
     else:
@@ -761,7 +824,8 @@ def slice_mix_all(c, task):
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     rl, fl, red = c["rl"], c["fl"], c["red"]
     kw = KT // WAVES
-    tiles = mix_tiles(s)
+    sn, first = c.get("sn", s), c.get("t0", 0)
+    tiles = mix_tiles(sn)
     for ti in range_constexpr(len(tiles)):
         t0, n = tiles[ti]
         tok = plus(t0, fx.min(lane % 16, n - 1))
@@ -782,7 +846,7 @@ def slice_mix_all(c, task):
                 cs[h], red + (ti * RED_TILE + ((wave * 2 + h) * 64 + lane) * 4)
             )
     gpu.barrier()
-    total = MIX * s
+    total = MIX * sn
     for pas in range_constexpr(0, total, THREADS):
         u = pas + tid
         if u < total:
@@ -798,7 +862,7 @@ def slice_mix_all(c, task):
                 tot = tot + fx.ptr_load(
                     red + (ti * RED_TILE + ((w * 2 + h) * 64 + ln) * 4 + j % 4)
                 )
-            c["put"](c["pmix"], (task * s + t) * PART + j, tot)
+            c["put"](c["pmix"], (task * s + plus(first, t)) * PART + j, tot)
     gpu.barrier()
 
 
@@ -1265,9 +1329,10 @@ def reduce_attn_pair(c, task, idx):
 def stage_push(c, task, part):
     """This rank's attention partial (`part`: bf16 [S, HIDDEN], wo_b's
     unreduced output) at this slice's 32 columns, every token, to every rank's
-    ATTN region: the pairs `stage_reduce` polls, as the bits vLLM wrote."""
+    ATTN region: the pairs `stage_reduce` polls, as the bits vLLM wrote. The
+    caller writes them back (`sync.peer_flush_shared`)."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
-    dense = c.get("dense_peers")
+    dense, two_stage = c.get("dense_peers"), c.get("two_stage", False)
     for pas in range_constexpr(0, s * COLS // 2, THREADS):
         idx = plus(pas, tid)
         if idx < s * COLS // 2:
@@ -1281,7 +1346,10 @@ def stage_push(c, task, part):
             else:
                 pair = attn_region_pair(c["rank"], t, s, col)
             for p in range_constexpr(tp):
-                if const_expr(dense is not None):
+                if const_expr(two_stage):
+                    if owner_of(col, tp) == p:
+                        dense_put(dense[p], pair, [w])
+                elif const_expr(dense is not None):
                     dense_put(dense[p], pair, [w])
                 else:
                     c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])

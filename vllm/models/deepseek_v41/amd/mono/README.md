@@ -123,6 +123,32 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   gfx942's fast build keeps its reduce-scatter and all-gather regions there
   (`layer.rsag_shift`) and no tag-free words.
 
+## MI350P: 128 CTAs, peers across PCIe
+
+A gfx950 with 128 CUs runs the same stages with these differences; the 256-CTA
+kernels do not depend on them.
+
+- Grid (`common/plan.py`, `BLOCKS`): 128 CTAs, one a CU. Stages with more tasks
+  than CTAs give each CTA several (`attention/back.py`, `wob_per_cta`). One copy
+  of the hand-off regions, not one an I/O die (`DUAL_IOD`).
+- Peer memory (`PEER_MEMORY`): without xGMI links the peer buffer is
+  fine-grained. A peer store is plain and lands in the XCD's L2; `peer_flush`
+  (`common/sync.py`), a system-scope release, writes that L2 back after a
+  stage's last push and before the CTA waits on anything. `peer_flush_shared`
+  does it once for `FLUSH_GROUP` CTAs of an XCD.
+- Steps: the whole layer up to 64 rows at TP4 and 48 at TP8
+  (`mono_decode._max_rows`). Up to 192 rows at TP4, vLLM's attention and the FFN
+  launch (`_ffn_max_rows`), for target and draft layers. TP2 takes vLLM's path.
+- K2 and the next K1 merge at every width, since adaptive verification trims a
+  step to any number of rows.
+- The indexer may be FP8 or MXFP4. K1 does not take the index projections.
+- Heads: `draft_head.py` folds a rank's words into one before the push (`FOLD`)
+  and takes up to 32 requests, also with the confidence head. `lm_head/` takes up
+  to 192 rows. It and the draft glue also run with adaptive verification.
+
+`DSV41_MONO_CTAS` and `DSV41_MONO_PEER_MEMORY` set the grid and the peer memory
+where no GPU is visible, to build the kernels for another GPU.
+
 ## DSpark draft head and glue (outside the layer launches)
 
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded

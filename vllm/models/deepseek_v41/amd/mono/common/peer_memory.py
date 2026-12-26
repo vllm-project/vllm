@@ -12,6 +12,8 @@ import torch
 import torch.distributed as dist
 from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
 
+from .plan import PEER_FINE
+
 
 # ---------------------------------------------------------------- TP agreement
 class MonoUnsupported(Exception):
@@ -44,7 +46,8 @@ class _DeviceBytes:
 
 
 class PeerBuffer:
-    """One uncached buffer per rank, every rank holding every peer's address
+    """One buffer per rank (uncached, or fine-grained: `plan.PEER_MEMORY`),
+    every rank holding every peer's address
     (`addresses`, int64, indexed by TP rank). What lives where, and why no rank
     overwrites a peer's unread data, is the model's layout's to say.
 
@@ -62,7 +65,8 @@ class PeerBuffer:
         npes: int,
         device: torch.device,
     ):
-        self.local = UncachedIpcHeap.alloc_uncached(nbytes)
+        fine = UncachedIpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED
+        self.local = UncachedIpcHeap.alloc(nbytes, fine if PEER_FINE else None)
         # a view, not an owner: close() frees the memory under it
         self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
         self.rank = rank

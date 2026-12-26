@@ -116,12 +116,18 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
     pair_layout,
 )
 from vllm.models.deepseek_v41.amd.mono.common.sync import (
+    SHARED_FLUSH,
+    WAIT_SPIN_LIMIT,
     dense_poll,
     dense_put,
+    flag_error,
+    peer_flush,
+    peer_flush_shared,
     preg,
     publish,
     sreg,
 )
+from vllm.models.deepseek_v41.amd.mono.common.waits import WAIT_ERR_MOE_UG_FLAGS
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART
 
@@ -143,7 +149,6 @@ from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
     token_tiles,
 )
 from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import (
-    MASK_WORDS,
     MoeBuild,
     route_shape,
 )
@@ -162,6 +167,9 @@ from vllm.models.deepseek_v41.amd.mono.stages.seam import (
     SQ_TASKS,
     attn_peer_bytes,
     dense_pair,
+    dense_rows,
+    owner_of,
+    stage_share,
 )
 from vllm.models.deepseek_v41.amd.mono.stages.seam import fma as fma_f32
 from vllm.models.deepseek_v41.amd.mono.weights942 import FOLD_HALVES, FOLD_NONE
@@ -1247,7 +1255,9 @@ def load_route(c, tab):
     prefix = lane_prefix_dpp if rs.fast else lane_prefix
     topk, max_u, experts = rs.topk, rs.max_u, rs.experts
     n = s * topk
-    assert s <= 32 * MASK_WORDS
+    mask_words = rs.mask_words
+    # a wide step's token bitmaps, only read here, in the stage buffer (free here)
+    masks, mask0 = (c["x8l"], 0) if rs.wide else (tab, rs.mask0)
     # a thread's route words in one poll batch: a pass each was a round trip
     # each in series past 256 picks (48 rows: 5 us from the last route to the
     # table); a word past 2n re-reads the last and is not stored
@@ -1257,19 +1267,21 @@ def load_route(c, tab):
     for i in range_constexpr(len(idxs)):
         if idxs[i] < 2 * n:
             fx.ptr_store(got[i][0], tab + idxs[i])
-    for pas in range_constexpr(0, MASK_WORDS * experts, THREADS):
+    for pas in range_constexpr(0, mask_words * experts, THREADS):
         idx = plus(pas, tid)
-        if idx < MASK_WORDS * experts:
-            fx.ptr_store(fx.Int32(0), tab + (rs.mask0 + idx))
+        if idx < mask_words * experts:
+            fx.ptr_store(fx.Int32(0), masks + (mask0 + idx))
     gpu.barrier()
-    if tid < n:
-        t = tid // topk
-        eid = fx.ptr_load(tab + (t * 2 * topk + tid % topk))
-        fx.llvm.atomic_or(
-            tab + (rs.mask0 + eid * MASK_WORDS + t // 32),
-            fx.Int32(1) << (t % 32),
-            syncscope="workgroup",
-        )
+    for pas in range_constexpr(0, n, THREADS):
+        pick = plus(pas, tid)
+        if pick < n:
+            t = pick // topk
+            eid = fx.ptr_load(tab + (t * 2 * topk + pick % topk))
+            fx.llvm.atomic_or(
+                masks + (mask0 + eid * mask_words + t // 32),
+                fx.Int32(1) << (t % 32),
+                syncscope="workgroup",
+            )
     gpu.barrier()
     base = 2 * n
     # a chunk of 64 experts a wave (wave 0 alone through 6 chunks in series
@@ -1281,8 +1293,8 @@ def load_route(c, tab):
     sums = c["red"]
     e = lane + 64 * fx.min(wave, chunks - 1)
     count = fx.Int32(0)
-    for w in range_constexpr(MASK_WORDS):
-        word = fx.ptr_load(tab + (rs.mask0 + e * MASK_WORDS + w))
+    for w in range_constexpr(mask_words):
+        word = fx.ptr_load(masks + (mask0 + e * mask_words + w))
         count = count + popcount(word)
     ball = ballot(count != 0)
     # this chunk's inclusive prefixes, lanes ascending: picks, and pick tiles
@@ -1326,23 +1338,25 @@ def load_route(c, tab):
         if const_expr(rs.multi):
             fx.ptr_store(tile0 + totals[2], tab + (rs.tile_first0 + n_all))
     gpu.barrier()
-    if tid < n:
-        t = tid // topk
-        eid = fx.ptr_load(tab + (t * 2 * topk + tid % topk))
-        slot = fx.ptr_load(tab + (rs.expert_slot0 + eid))
-        fx.ptr_store(slot, tab + (base + 1 + max_u + tid))
-        # the tokens below t that picked this expert: the picks before tid in it
-        rank = fx.Int32(0)
-        for w in range_constexpr(MASK_WORDS):
-            word = fx.ptr_load(tab + (rs.mask0 + eid * MASK_WORDS + w))
-            lo = t - 32 * w
-            keep = (lo >= 32).select(
-                fx.Int32(-1),
-                (lo > 0).select((fx.Int32(1) << fx.max(lo, 0)) - 1, fx.Int32(0)),
-            )
-            rank = rank + popcount(word & keep)
-        pos = fx.ptr_load(tab + (rs.first0 + slot)) + rank
-        fx.ptr_store(tid, tab + (rs.order0 + pos))
+    for pas in range_constexpr(0, n, THREADS):
+        pick = plus(pas, tid)
+        if pick < n:
+            t = pick // topk
+            eid = fx.ptr_load(tab + (t * 2 * topk + pick % topk))
+            slot = fx.ptr_load(tab + (rs.expert_slot0 + eid))
+            fx.ptr_store(slot, tab + (base + 1 + max_u + pick))
+            # the tokens below t that picked this expert: the picks before pick in it
+            rank = fx.Int32(0)
+            for w in range_constexpr(mask_words):
+                word = fx.ptr_load(masks + (mask0 + eid * mask_words + w))
+                lo = t - 32 * w
+                keep = (lo >= 32).select(
+                    fx.Int32(-1),
+                    (lo > 0).select((fx.Int32(1) << fx.max(lo, 0)) - 1, fx.Int32(0)),
+                )
+                rank = rank + popcount(word & keep)
+            pos = fx.ptr_load(tab + (rs.first0 + slot)) + rank
+            fx.ptr_store(pick, tab + (rs.order0 + pos))
     gpu.barrier()
 
 
@@ -1368,7 +1382,7 @@ def route_table_one(c, tab):
     assert n <= 64 and not rs.multi
     # a key below 2^15 (and 0x7FFF, past the picks, above them); the keys'
     # 64 words in the bitmaps'
-    assert rs.experts * 64 <= 0x7FFF and MASK_WORDS * rs.experts >= 64
+    assert rs.experts * 64 <= 0x7FFF and rs.mask_words * rs.experts >= 64
     base = 2 * n
     wave = uniform(c["wave"])
     live = lane < n
@@ -2132,7 +2146,7 @@ def ug_epilogue(c, part0, idx, first, count):
 # past the one computing. ``weights942.codes_tile_rounds`` stores the w13
 # codes in rounds of UG_ROUND_942 blocks, so the two must change together.
 UG_ROUND_942 = 8
-UG_AHEAD_942 = 2
+UG_AHEAD_942 = 3
 # TP8 (`gemv_fp4_pair_fast`): the rounds whose loads are in flight past the
 # one computing: the folded path's (20 VGPRs of loads a round), and the exact
 # path's (32 a round). The exact path takes the rare row halves the fold
@@ -3469,7 +3483,9 @@ def ug_flags_settle(c, ucs, v):
     """`c["poll"]` of the round's ug flags from their early load `v`: the
     same loads re-issued while a tag is stale."""
     flags = down_ug_flags(c, ucs)
-    tag = c["poll"].__self__.tag
+    mb = c["poll"].__self__
+    tag = mb.tag
+    err = mb.err
 
     def pending(x):
         bad = x[1] != tag
@@ -3477,9 +3493,14 @@ def ug_flags_settle(c, ucs, v):
             bad = bad | (x[e] != tag)
         return bad
 
-    while pending(v):
+    n = fx.Int32(0)
+    while pending(v) & (n < WAIT_SPIN_LIMIT):
         rocdl.s_sleep(1)
         v = ug_flags_peek(c, ucs, flags)
+        n = n + fx.Int32(1)
+    if const_expr(err is not None):
+        if pending(v):
+            flag_error(err, WAIT_ERR_MOE_UG_FLAGS)
 
 
 @traced
@@ -3809,6 +3830,7 @@ def down_combine(c, task, j, t0, n):
             for p in range_constexpr(d.tp):
                 dst = preg(c["peer_addr"](p), c["ffn_off"], "ffn")
                 c["put_bf"](dst, 2 * pair(c["rank"], t, s, col), [v0, v1])
+    peer_flush()
     gpu.barrier()
 
 
@@ -3817,8 +3839,10 @@ def down_push(c, t, col, v0, v1, live=True):
     """Token `t`'s output columns `col`, `col` + 1 (bf16 `v0`, `v1`) to
     every rank's FFN region (`live`: where true)."""
     dense = "dense_own" in c
+    two_stage = c.get("two_stage", False)
     for p in range_constexpr(c["d"].tp):
-        if live:
+        to_p = live & (owner_of(col, c["d"].tp) == p) if two_stage else live
+        if to_p:
             if const_expr(dense):
                 w = bf16_pair(v0, v1).bitcast(fx.Int32)
                 dense_put(
@@ -4054,6 +4078,16 @@ def run_down_y(c, tasks, unit):
     c = dict(c, peer_addr=c["push_bases"]().__getitem__) if c["push_bases"] else c
     for pas in range_constexpr(0, len(tasks) * c["S"] * (ROWS // 2), THREADS):
         down_y_combine(c, tasks, plus(pas, c["tid"]))
+    if const_expr(SHARED_FLUSH):
+        peer_flush_shared(c["ffq"].value + fx.Int64(c["tag"] * 4))
+    else:
+        peer_flush()
+    if const_expr(c.get("two_stage", False)):
+        stage_share(c)
+        if const_expr(SHARED_FLUSH):
+            peer_flush_shared(c["frq"].value + fx.Int64(c["tag"] * 4))
+        else:
+            peer_flush()
     gpu.barrier()
 
 
@@ -4061,7 +4095,7 @@ def run_down_y(c, tasks, unit):
 def down_y_run(c, unit, sl, routed, shared):
     """Unit `unit` of `run_down_y`: the shared expert's units first when wide
     (`shared_down_wide`), else the slots' units first."""
-    if const_expr(shared_down_wide(c["rs"])):
+    if const_expr(shared_down_wide(c["rs"]) or c["rs"].wide):
         if unit < shared:
             shared_down_unit(c, unit)
         if unit >= shared:
@@ -4276,8 +4310,13 @@ def down_y_combine(c, tasks, idx):
         task = tasks[0]
         live = j == 0
         if const_expr(len(tasks) > 1):
-            task = (j == 0).select(tasks[0], tasks[1])
-            live = (j == 0) | c["second_live"]
+            # `task_live` is monotone: the last task's needs no slot test
+            task = tasks[-1]
+            for k in reversed(range(len(tasks) - 1)):
+                task = (j == k).select(tasks[k], task)
+            for k in range_constexpr(1, len(tasks) - 1):
+                live = live | ((j == k) & c["task_live"][k])
+            live = live | c["task_live"][-1]
         col = task * ROWS + 2 * rp
         got = c["poll"](
             [
@@ -4345,11 +4384,12 @@ def reduce_pair(c, task, idx):
         t = udiv(idx, RED_COLS // 2, tuned)
         col = task * RED_COLS + 2 * umod(idx, RED_COLS // 2, tuned)
         if const_expr(dense):
+            rows = dense_rows(c)
             acc0, acc1 = sum_partials(
                 lambda specs: dense_poll(specs, err=dense_err),
                 c["dense_own"],
-                lambda src: dense_pair(src, t, s, col),
-                tp,
+                lambda i: dense_pair(rows[i], t, s, col),
+                len(rows),
             )
         else:
             own = preg(c["sym"], c["ffn_off"], "ffn")
@@ -4375,7 +4415,9 @@ def moe_smem(s, rs, timeline):
         # gfx942 sizes it for one tile, which is all a stage uses. Sized for
         # every token, the gfx942 kernels need more than 64 KB of LDS at 42
         # rows.
-        pair: fx.Array[fx.Float32, ROWS * (tile_rows(s) if GFX942 else s), 16]
+        pair: fx.Array[
+            fx.Float32, ROWS * (tile_rows(s) if GFX942 or rs.wide else s), 16
+        ]
         # one stage's buffers at a time (``stage_lds``)
         stage: fx.Array[fx.Int32, sum(stage_lds(s, rs)["words"].values()), 16]
         tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
@@ -4587,7 +4629,10 @@ def run_moe(c, key, bid, tls, tl0):
         for task in range(core_task(c, bid, c["rs"].router0), router_tasks, BLOCKS):
             wvs = router_task_weights(c, task) if early_w else None
             if const_expr("xtag" not in c):  # else the router polls its rows' pairs
-                await_x(c, list(range(s)))
+                if const_expr(c["rs"].wide):
+                    await_x_all(c, s)
+                else:
+                    await_x(c, list(range(s)))
             stage_router(c, task, wvs)
     stamp(timeline, tls, tid, tl0 + 2)
     if const_expr(sq is not None):
@@ -4611,27 +4656,33 @@ def run_moe(c, key, bid, tls, tl0):
     # whose tile loads LLVM does not hoist into one live set as it would out of
     # a task loop (spills). A task's tiles in series on one CTA put three tiles'
     # latency on the path down waits on (the weights read again a tile: L2 hits)
-    assert c["rs"].shared_units <= BLOCKS
-    unit = core_task(c, bid, shared0)
-    if unit < c["rs"].shared_units:
-        # the gate weights in flight before x's wait
-        a = c["args"]
-        gops = gemv_fp8_loads(
-            c, a["sgu"], a["sgu_s"], HIDDEN, unit % shared_tasks, row_major=True
-        )
-        # tuned, past one tile: the up rows' too (the HBM latencies overlapped)
-        uops = None
-        if const_expr(key.tuned and multi):
-            up = shared_tasks + unit % shared_tasks
-            uops = gemv_fp8_loads(c, a["sgu"], a["sgu_s"], HIDDEN, up, row_major=True)
-        if const_expr(not multi):
-            load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: j, s)
-            stage_shared(c, unit, gops, 0, s, uops)
-        else:
-            t0 = unit // shared_tasks * TILE
-            n = fx.min(fx.Int32(TILE), s - t0)
-            load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: t0 + j, n)
-            stage_shared(c, unit % shared_tasks, gops, t0, n, uops)
+    if const_expr(c["rs"].wide):
+        for unit in range(core_task(c, bid, shared0), c["rs"].shared_units, BLOCKS):
+            shared_unit_tile(c, unit)
+    else:
+        assert c["rs"].shared_units <= BLOCKS
+        unit = core_task(c, bid, shared0)
+        if unit < c["rs"].shared_units:
+            # the gate weights in flight before x's wait
+            a = c["args"]
+            gops = gemv_fp8_loads(
+                c, a["sgu"], a["sgu_s"], HIDDEN, unit % shared_tasks, row_major=True
+            )
+            # tuned, past one tile: the up rows' too (the HBM latencies overlapped)
+            uops = None
+            if const_expr(key.tuned and multi):
+                up = shared_tasks + unit % shared_tasks
+                uops = gemv_fp8_loads(
+                    c, a["sgu"], a["sgu_s"], HIDDEN, up, row_major=True
+                )
+            if const_expr(not multi):
+                load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: j, s)
+                stage_shared(c, unit, gops, 0, s, uops)
+            else:
+                t0 = unit // shared_tasks * TILE
+                n = fx.min(fx.Int32(TILE), s - t0)
+                load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: t0 + j, n)
+                stage_shared(c, unit % shared_tasks, gops, t0, n, uops)
     stamp(timeline, tls, tid, tl0 + 4)
     c["xl"], c["xsl"] = c["x8rl"], c["x8rsl"]
     if const_expr(multi):
@@ -4660,22 +4711,29 @@ def run_moe(c, key, bid, tls, tl0):
             loaded = fx.Int32(1)
             stage_ug(c, task)
     stamp(timeline, tls, tid, tl0 + 5)
-    assert ctas < DOWN_TASKS <= 2 * ctas
+    assert ctas < DOWN_TASKS
+    assert c["rs"].down_y or 2 * ctas >= DOWN_TASKS
     # the route table is in LDS already past one token tile (every CTA loads it
     # for the ug queue) or when every CTA ran an ug iteration (more ug task
     # slots than CTAs), whose first loads it; else load it
     if const_expr(not multi and ug_tasks <= ctas):
         load_route(c, c["tab"])
     # every CTA its tile; the first DOWN_TASKS - BLOCKS to get here an extra
-    # one too: the CTAs whose ug ended first (by bid, those ending last held
+    # one too (on 128 CTAs: every CTA a second, the first DOWN_TASKS - 256 a
+    # third): the CTAs whose ug ended first (by bid, those ending last held
     # two tiles and ended the stage)
     down_task = launch_task(bid, DOWN0, ctas)
     if const_expr(c["rs"].down_y):
         rank, unit0 = take_down_rank_unit(c)
-        has_second = rank < DOWN_TASKS - BLOCKS
+        lives = [None] + [
+            rank < DOWN_TASKS - BLOCKS * k for k in range(1, -(-DOWN_TASKS // BLOCKS))
+        ]
         cy = dict(c)
-        cy["second_live"] = has_second
-        run_down_y(cy, [down_task, has_second.select(BLOCKS + rank, down_task)], unit0)
+        cy["task_live"] = lives
+        tasks = [down_task] + [
+            lv.select(BLOCKS * k + rank, down_task) for k, lv in enumerate(lives) if k
+        ]
+        run_down_y(cy, tasks, unit0)
     else:
         rank = take_down_rank(c)
         dsh = rank if key.tuned else None
@@ -4691,6 +4749,29 @@ def run_moe(c, key, bid, tls, tl0):
         for task in range(core_task(c, bid, RED0), RED_TASKS, BLOCKS):
             stage_reduce(c, task)
     stamp(timeline, tls, tid, tl0 + 7)
+
+
+@traced
+def await_x_all(c, s):
+    """`await_x` of every token of a wide step, a token a thread."""
+    if const_expr(c["x_ready"]):
+        for pas in range_constexpr(0, s, THREADS):
+            t = plus(pas, c["tid"])
+            if t < s:
+                c["poll"]([(c["xrdy"], t, 1)])
+        gpu.barrier()
+
+
+@traced
+def shared_unit_tile(c, unit):
+    """One shared unit (task, token tile) of a wide step."""
+    a, s, shared_tasks = c["args"], c["S"], c["d"].shared_tasks
+    task = unit % shared_tasks
+    gops = gemv_fp8_loads(c, a["sgu"], a["sgu_s"], HIDDEN, task, row_major=True)
+    t0 = unit // shared_tasks * TILE
+    n = fx.min(fx.Int32(TILE), s - t0)
+    load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: t0 + j, n)
+    stage_shared(c, task, gops, t0, n, None)
 
 
 def await_x(c, tokens):

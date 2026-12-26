@@ -15,11 +15,33 @@ sources, in FlyDSL's JIT cache key)."""
 import enum
 import functools
 import hashlib
+import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
 # ---------------------------------------------------------------- execution model
-BLOCKS = 256
+
+
+def _grid_ctas() -> int:
+    """CTAs of a launch, one a CU: 256 (MI355X, MI300X), or 128 on a 128-CU
+    gfx950 (MI350P), where K2's registers and LDS leave room for one CTA a CU.
+    `DSV41_MONO_CTAS` sets it where no GPU is visible (an AOT build)."""
+    env = os.environ.get("DSV41_MONO_CTAS")
+    if env:
+        return int(env)
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            cus = torch.cuda.get_device_properties(0).multi_processor_count
+            if cus == 128:
+                return 128
+    except Exception:  # noqa: BLE001
+        pass
+    return 256
+
+
+BLOCKS = _grid_ctas()
 THREADS = 512
 WAVES = THREADS // 64
 # An MI300X's compute units: K2's CTAs of a gfx942 TP8 build on that GPU
@@ -161,9 +183,65 @@ def source_digest(*paths: str) -> str:
     return h.hexdigest()[:16]
 
 
+def _is_128cu_gfx950() -> bool:
+    """Whether the assigned GPU is a 128-CU gfx950 (MI350P, PCIe-only peers).
+
+    The in-pod KFD topology can be unreadable, so probe_xgmi_peer_links()
+    returns None there. This GPU has no xGMI peer links, so None is a
+    finegrained default rather than the xGMI/unknown fallback."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        props = torch.cuda.get_device_properties(0)
+        return props.multi_processor_count == 128 and "gfx950" in props.gcnArchName
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _peer_memory() -> str:
+    """The peer buffers' memory (`peer_memory.PeerBuffer`): "uncached" where
+    the GPUs share xGMI links, "finegrained" over PCIe, where uncached peer
+    stores go out a few bytes at a time and whole L2 lines written back
+    (`sync.peer_flush`) do not. `DSV41_MONO_PEER_MEMORY` sets it. MI350P, the
+    128-CU gfx950 (`BLOCKS == 128`), defaults to "finegrained": the xGMI probe
+    reports links in its pods and uncached peer memory was slower there
+    (V-Team #1286, #1288). Other cards keep the xGMI probe."""
+    env = os.environ.get("DSV41_MONO_PEER_MEMORY")
+    if env:
+        assert env in ("uncached", "finegrained"), env
+        return env
+    if BLOCKS == 128:
+        return "finegrained"
+    try:
+        from aiter.ops.flydsl.comm_collectives_host_shared import (
+            probe_xgmi_peer_links,
+        )
+
+        probe = probe_xgmi_peer_links()
+        if probe is False or (probe is None and _is_128cu_gfx950()):
+            return "finegrained"
+    except Exception:  # noqa: BLE001
+        pass
+    return "uncached"
+
+
+PEER_MEMORY = _peer_memory()
+PEER_FINE = PEER_MEMORY == "finegrained"
+# CTAs of an XCD that share one L2 writeback (`sync.peer_flush_shared`), a divisor
+# of the XCD_CTAS an XCD runs.
+XCD_CTAS = 32
+FLUSH_GROUP = 8
+assert XCD_CTAS % FLUSH_GROUP == 0
+# Two copies of the hand-off regions, one an I/O die (`layer.DUAL`): MI355X only
+DUAL_IOD = BLOCKS >= 256
+
+
 def key_tuple(key, sources: str) -> tuple:
     """`key`'s (field name, value) pairs, every value a scalar, then
-    ("sources", `sources`): the model's `source_digest`."""
+    ("sources", `sources`): the model's `source_digest`, and the grid and peer
+    memory, which the kernels' code depends on."""
     out = []
     for f in fields(key):
         value = getattr(key, f.name)
@@ -174,4 +252,5 @@ def key_tuple(key, sources: str) -> tuple:
             )
         out.append((f.name, value))
     out.append(("sources", sources))
+    out += [("blocks", BLOCKS), ("peer", PEER_MEMORY)]
     return tuple(out)

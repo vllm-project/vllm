@@ -38,6 +38,28 @@ logger = init_logger(__name__)
 
 _REGISTRY: dict[str, "AmdKernelsRoutes"] = {}
 
+# Temporary guard until amd-kernels#98 is released and pinned: these routes
+# wait on workgroups that do not fit, or launch fixed grids above 128, so on a
+# GPU with fewer than 256 CUs only these routes are turned off. Remove when
+# #98 is in.
+_WAIT_ROUTES = frozenset(
+    {"markov", "mhc_seam", "fused_ep8", "wq_b", "dense_gemm", "wo_b", "main_proj"}
+)
+
+
+@functools.cache
+def _cu_count() -> int:
+    """Compute units of this process's GPU, or 0 without a visible GPU."""
+    import torch
+
+    try:
+        if torch.cuda.is_available():
+            dev = torch.cuda.current_device()
+            return int(torch.cuda.get_device_properties(dev).multi_processor_count)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
 
 @functools.cache
 def available() -> bool:
@@ -88,6 +110,17 @@ class AmdKernelsRoutes:
         if not enabled or not available:
             return frozenset()
         on = set(self.names) - set(disabled)
+        cus = _cu_count()
+        if 0 < cus < 256:
+            removed = sorted(_WAIT_ROUTES & on)
+            if removed:
+                logger.warning(
+                    "amd_kernels routes off on %d CUs "
+                    "(need up to 256 resident workgroups; amd-kernels#98 pending): %s",
+                    cus,
+                    ", ".join(removed),
+                )
+            on -= _WAIT_ROUTES
         changed = True
         while changed:
             changed = False
