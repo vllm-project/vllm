@@ -1258,9 +1258,9 @@ def test_discard_drops_retained_and_defers_in_use_chunks(
 
     mgr.discard([k1, k2, _key(9)])
     # Retained k1 is gone now; in-use k2 misses but keeps its chunk.
-    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
-    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
-    assert mgr.lookup(k3, _ctx()) is LookupResult.HIT
+    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k2], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k3], _ctx())[0] is LookupResult.HIT
     assert _retained(mgr) == 1
     assert [e.keys for e in mgr.take_events() if e.removed] == [[k1]]
     assert len(mgr._free_list) == 1

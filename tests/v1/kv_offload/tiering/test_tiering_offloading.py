@@ -5127,7 +5127,7 @@ def test_tiering_discard_reaches_every_tier_but_the_reporting_one():
     tiers[0].reported = [k2]
     mgr.on_schedule_end(step)
     assert mgr.primary_tier.lookup([k2], other)[0] is LookupResult.MISS
-    assert [t.discarded for t in tiers] == [[[k1]], [[k1], [k2]]
+    assert [t.discarded for t in tiers] == [[[k1]], [[k1], [k2]]]
 
 
 def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
