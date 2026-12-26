@@ -22,6 +22,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -40,9 +41,11 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     gdn_spec,
 )
+from vllm.config import CacheConfig, KVTransferConfig, set_current_vllm_config
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
 )
@@ -3061,6 +3064,83 @@ def _p2p_store_config(**overrides: object) -> dict[str, object]:
     }
     config.update(overrides)
     return config
+
+
+def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    config = _p2p_store_config(protocol="tcp", tenant_id="tenant-a")
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, config))
+    monkeypatch.delenv("MOONCAKE_MASTER", raising=False)
+    monkeypatch.delenv("MC_MS_AUTO_DISC", raising=False)
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "False")
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", str(tmp_path))
+    kv_config = replace(
+        _make_qsa_hybrid_kv_cache_config(), cache_hit_alignment_tokens=400
+    )
+
+    def connector(role=KVConnectorRole.WORKER, **extra):
+        engine = create_test_vllm_config(
+            cache_config=CacheConfig(prefix_match_unit=400),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config=extra,
+            ),
+        )
+        # Construct both lookup endpoints without binding sockets or starting threads.
+        with (
+            set_current_vllm_config(engine),
+            patch("zmq.Context"),
+            patch.object(threading.Thread, "start"),
+        ):
+            return store_connector.MooncakeStoreConnector(engine, role, kv_config)
+
+    for extra in ({}, {"advertise_store_lookup_layout": "true"}):
+        assert connector(**extra).get_handshake_metadata() is None
+    owner = connector(advertise_store_lookup_layout=True)
+    metadata = owner.get_handshake_metadata()
+    assert metadata is not None
+    scheduler = connector(KVConnectorRole.SCHEDULER, advertise_store_lookup_layout=True)
+    scheduler.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
+
+    report = scheduler.get_kv_cache_lookup_metadata
+    assert report(hash_block_size=16, partial_hash_hits=True) == {}
+    assert report(hash_block_size=400, partial_hash_hits=False) == {}
+    lookup = report(hash_block_size=400, partial_hash_hits=True)
+    assert lookup is not None
+    layout = lookup["mooncake_store"]
+    assert layout["data_master"] == config["master_server_address"]
+    assert layout["tenant_id"] == "tenant-a"
+    groups = layout["groups"]
+    # The non-cacheable ring between full attention and Mamba has no keys.
+    assert [(g["group_idx"], g["chunk_tokens"]) for g in groups] == [(0, 800), (2, 800)]
+    assert "backend_id" not in layout
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    hashes = _hashes(b"x" * 32, b"y" * 32)
+    assert owner.connector_worker is not None
+    owner.connector_worker.lookup(800, hashes)
+    assert store.batch_is_exist.call_args.args[0] == [
+        prefix + digest.hex()
+        for group in groups
+        for digest in hashes
+        for prefix in group["object_prefixes"]
+    ]
+    scheduler.set_xfer_handshake_metadata_pp_aware({(1, 0): metadata})
+    assert report(hash_block_size=400, partial_hash_hits=True) == {}
+
+
+def test_static_master():
+    assert worker._is_static_master("master:50051")
+    assert worker._is_static_master("[::1]:50051")
+    for value in (
+        "user:pass@master:50051",
+        "master:50051/path",
+        "master:65536",
+        "[::1:50051",
+    ):
+        assert not worker._is_static_master(value)
 
 
 def test_worker_reuses_pd_transfer_engine(tmp_path, monkeypatch):
