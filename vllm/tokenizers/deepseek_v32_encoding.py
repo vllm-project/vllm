@@ -268,8 +268,8 @@ def render_message(
                 thinking_part += thinking_end_token
 
         if not tool_calls and is_prefix:
-            prompt += summary_content
-        elif continue_final_message and index == len(messages) - 1:
+            return summary_content
+        if continue_final_message and index == len(messages) - 1:
             prompt += assistant_msg_wo_eos_template.format(
                 reasoning=thinking_part,
                 content=summary_content,
