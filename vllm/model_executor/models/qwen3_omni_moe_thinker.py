@@ -1398,6 +1398,24 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
             assert isinstance(audios, (list, tuple))
             feature_extractor = self.info.get_hf_processor().feature_extractor
             hop_length = feature_extractor.hop_length
+            max_samples = int(feature_extractor.n_samples)
+            sampling_rate = int(feature_extractor.sampling_rate)
+
+            def waveform(audio: np.ndarray | tuple[np.ndarray, object]) -> np.ndarray:
+                return audio if isinstance(audio, np.ndarray) else audio[0]
+
+            for audio in audios:
+                if audio is None:
+                    continue
+                num_samples = waveform(audio).shape[-1]
+                if num_samples > max_samples:
+                    duration_s = num_samples / sampling_rate
+                    max_duration_s = max_samples / sampling_rate
+                    raise ValueError(
+                        f"Audio length ({num_samples} samples, {duration_s:.1f}s) "
+                        f"exceeds the profiled maximum of {max_samples} samples "
+                        f"({max_duration_s:.1f}s)."
+                    )
 
             def pad_to_hop_length(x: np.ndarray) -> np.ndarray:
                 length = x.shape[-1]
