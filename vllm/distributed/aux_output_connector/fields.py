@@ -83,15 +83,32 @@ def _snapshot_hidden_states(
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     """Locate and validate `(logits_processor, lm_head)` for vocab-parallel top-k."""
+    from vllm.model_executor.models.utils import (
+        PPMissingLayer,
+        resolve_language_model,
+        resolve_lm_head,
+    )
+
     target: Any = model
-    if not hasattr(target, "logits_processor"):
-        target = (
-            target.get_language_model()
-            if hasattr(target, "get_language_model")
-            else getattr(target, "language_model", target)
-        )
+    if getattr(target, "logits_processor", None) is None:
+        target = resolve_language_model(target)
     logits_processor = getattr(target, "logits_processor", None)
-    lm_head = getattr(target, "lm_head", None)
+    lm_head = resolve_lm_head(model, target)
+    if (
+        lm_head is None
+        and not hasattr(target, "lm_head")
+        and hasattr(target, "config")
+        and getattr(target.config, "tie_word_embeddings", False)
+        and hasattr(target, "model")
+    ):
+        embed = getattr(target.model, "embed_tokens", None)
+        if embed is not None:
+            from vllm.lora.layers.base import BaseLayerWithLoRA
+
+            if isinstance(embed, BaseLayerWithLoRA):
+                embed = embed.base_layer
+            if not isinstance(embed, PPMissingLayer):
+                lm_head = embed
     if (
         logits_processor is None
         or lm_head is None
@@ -152,21 +169,29 @@ def _compute_topk_logprobs(
     }
 
 
+# Per-rank workspace budget for local logits (2 B) + fp32 logsumexp (4 B).
+_TOPK_LOGITS_BUDGET_BYTES = 512 << 20
+_TOPK_LOGITS_BYTES_PER_ELEM = 6
+
+
 def _bind_topk_logprobs(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> FieldSnapshot:
-    from vllm.v1.worker.gpu.sample.prompt_logprob import (
-        CHUNK_SIZE as PROMPT_LOGPROBS_CHUNK_SIZE,
-    )
     from vllm.v1.worker.gpu.sample.prompt_logprob import TOPK_MAX_ELEMENTS
 
     k = vllm_config.aux_output_config.return_topk_logprobs
     assert k is not None and k > 0
     logits_processor, lm_head = _resolve_topk_head(model, k)
     tp_size = max(1, int(getattr(lm_head, "tp_size", 1)))
-    chunk_size = max(
-        1, min(PROMPT_LOGPROBS_CHUNK_SIZE * tp_size, TOPK_MAX_ELEMENTS // k)
+    vocab_per_rank = getattr(lm_head, "num_embeddings_per_partition", None)
+    if not isinstance(vocab_per_rank, int) or vocab_per_rank <= 0:
+        vocab_per_rank = getattr(logits_processor, "org_vocab_size", 0) or 0
+    max_rows_logits = (
+        _TOPK_LOGITS_BUDGET_BYTES // (vocab_per_rank * _TOPK_LOGITS_BYTES_PER_ELEM)
+        if isinstance(vocab_per_rank, int) and vocab_per_rank > 0
+        else TOPK_MAX_ELEMENTS
     )
+    chunk_size = max(1, min(max_rows_logits, TOPK_MAX_ELEMENTS // (k * tp_size)))
 
     def _snapshot(
         num_rows: int, ctx: FieldCaptureContext
