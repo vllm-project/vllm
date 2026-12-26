@@ -22,24 +22,10 @@ scaled by its expert's outer weight scale.
 
 import torch
 
+from vllm.platforms.rocm import on_rdna4
 from vllm.triton_utils import tl, triton
 
 from .triton_bmm import ExpertPlan
-
-
-@triton.jit
-def _e2m1_to_fp16(code):
-    """fp16 values of e2m1 codes (the low 4 bits of `code`, uint8)."""
-    code = code.to(tl.uint16)
-    mag = code & 7
-    # 0, 0.5, then (1 + m / 2) * 2^(e - 1) for exponent e = mag >> 1 >= 1.
-    bits = tl.where(
-        mag >= 2,
-        (((mag >> 1) + 14) << 10) | ((mag & 1) << 9),
-        tl.where(mag == 1, 0x3800, 0),
-    )
-    bits = (bits | ((code & 8) << 12)).to(tl.uint16)
-    return bits.to(tl.float16, bitcast=True)
 
 
 @triton.jit
@@ -52,24 +38,45 @@ def _e2m1_to_fp32_scaled(code):
 
 
 @triton.jit
-def _dequant(packed, scales, ROWS: tl.constexpr, BK: tl.constexpr):
-    """fp16 `(ROWS, BK)` values of packed e2m1 pairs `(ROWS, BK // 2)` (the
-    low nibble first) with e4m3 scales `(ROWS, BK // 16)`."""
-    values = tl.join(_e2m1_to_fp16(packed & 0xF), _e2m1_to_fp16(packed >> 4))
+def _e4m3_to_fp32_scaled(code):
+    """`fp32` values times `2^-8` of `tl.float8e4nv` (`fp8_e4m3fn`) tensor
+    `code`: placing the 7 magnitude bits (`[6:0]`) into `fp16` bits `[13:7]`
+    (bias 15 vs 7) and sign bit `[7]` into `[15]` reads `2^-8` times finite
+    values, subnormals included, all exactly; NaN codes (`0x7F`/`0xFF`) map
+    to `fp16` quiet NaN."""
+    code = code.to(tl.uint8, bitcast=True).to(tl.uint16)
+    mag = code & 0x7F
+    bits = (mag << 7) | ((code & 0x80) << 8)
+    bits = tl.where(mag == 0x7F, bits | 0x7E00, bits).to(tl.uint16)
+    return bits.to(tl.float16, bitcast=True).to(tl.float32)
+
+
+@triton.jit
+def _dequant_nvfp4(packed, scales, ROWS: tl.constexpr, BK: tl.constexpr):
+    """`fp32` `(ROWS, BK)` values of `uint8` packed e2m1 pairs
+    `(ROWS, BK // 2)` (low nibble first) with `fp8_e4m3fn` `scales`
+    `(ROWS, BK // 16)`."""
+    packed = packed.to(tl.uint16)
+    values = tl.join(
+        _e2m1_to_fp32_scaled(packed & 0xF), _e2m1_to_fp32_scaled(packed >> 4)
+    )
     values = tl.reshape(values, (ROWS, BK))
-    scales = scales.to(tl.float32).to(tl.float16)
+    # Undo 2^-14 (e2m1) * 2^-8 (e4m3) = 2^-22 on the 16x-smaller scale tensor
+    # so decoded weights and accumulators stay unscaled across full fp32 range.
+    scales = _e4m3_to_fp32_scaled(scales) * 4194304.0
     scales = tl.broadcast_to(scales[:, :, None], (ROWS, BK // 16, 16))
     return values * tl.reshape(scales, (ROWS, BK))
 
 
 @triton.jit
 def _dequant_mxfp8(values, exponents, ROWS: tl.constexpr, BK: tl.constexpr):
-    """bf16 `(ROWS, BK)` e4m3 `values` times 2^(e - 127) per 32 columns."""
+    """`fp32` `(ROWS, BK)` values of `fp8_e4m3fn` `values` `(ROWS, BK)`
+    times `2^(e - 127)` from `uint8` `ue8m0` `exponents` `(ROWS, BK // 32)`."""
     exponents = exponents.to(tl.uint32)
     scales = tl.where(exponents == 0, 0x00400000, exponents << 23)
     scales = scales.to(tl.float32, bitcast=True)
     scales = tl.broadcast_to(scales[:, :, None], (ROWS, BK // 32, 32))
-    return (values.to(tl.float32) * tl.reshape(scales, (ROWS, BK))).to(tl.bfloat16)
+    return (_e4m3_to_fp32_scaled(values) * 256.0) * tl.reshape(scales, (ROWS, BK))
 
 
 @triton.jit(do_not_specialize=["max_ctas"])
@@ -95,9 +102,13 @@ def _a16_gemm_kernel(
     if tile >= tl.load(Tiles + 2 * max_ctas):
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
-    row_end = tl.load(Tiles + max_ctas + tile)
-    rows = tile * TILE + tl.program_id(1) * BM + tl.arange(0, BM)
-    valid = rows < tl.minimum(row_end, (tile + 1) * TILE)
+    row_start = tile * TILE
+    row_end = tl.minimum(tl.load(Tiles + max_ctas + tile), row_start + TILE)
+    m_start = row_start + tl.program_id(1) * BM
+    if m_start >= row_end:
+        return
+    rows = m_start + tl.arange(0, BM)
+    valid = rows < row_end
     src = rows.to(tl.int64)
     if GATHER:
         src = tl.load(RowIndex + rows, valid, other=0).to(tl.int64)
@@ -119,15 +130,18 @@ def _a16_gemm_kernel(
                 WeightScale + w_rows[:, None] * (K // 16) + groups[None, :],
                 col_mask[:, None],
             )
-            w = _dequant(w, w_scale, BN, BK).to(tl.bfloat16)
+            w = _dequant_nvfp4(w, w_scale, BN, BK).to(tl.bfloat16)
         else:
             groups = k * (BK // 32) + tl.arange(0, BK // 32)
-            w = tl.load(Weight + w_rows[:, None] * K + kk[None, :], col_mask[:, None])
+            w = tl.load(
+                Weight + w_rows[:, None] * K + kk[None, :],
+                col_mask[:, None],
+            )
             w_scale = tl.load(
                 WeightScale + w_rows[:, None] * (K // 32) + groups[None, :],
                 col_mask[:, None],
             )
-            w = _dequant_mxfp8(w, w_scale, BN, BK)
+            w = _dequant_mxfp8(w, w_scale, BN, BK).to(tl.bfloat16)
         acc = tl.dot(a, tl.trans(w), acc)
     if NVFP4:
         acc *= tl.load(ExpertScale + expert)
@@ -157,62 +171,54 @@ def _a16_gemv_kernel(
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
 ):
-    # For tiles of at most ROWS routed rows (decode), unrolled over the rows
-    # with 2D math. Every product of a decoded weight and a bf16 activation
-    # is exact in fp32. Nothing is reshaped: a packed byte's low/high nibble
-    # multiplies the even/odd K activation, and block scales are gathered
-    # per byte (or value).
+    # For experts with at most ROWS routed rows, dequantize contiguous weight
+    # and scale groups once per K block and loop only over active rows.
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
-    row_end = tl.minimum(tl.load(Tiles + max_ctas + tile), (tile + 1) * TILE)
+    row_start = tile * TILE
+    row_end = tl.minimum(tl.load(Tiles + max_ctas + tile), row_start + TILE)
+    m_e = row_end - row_start
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     col_mask = cols < N
     w_rows = expert * N + cols.to(tl.int64)
     lane = tl.arange(0, ROWS)
     acc = tl.zeros((ROWS, BN), tl.float32)
     for k in range(K // BK):
+        kk = k * BK + tl.arange(0, BK)
         if NVFP4:
             packed = k * (BK // 2) + tl.arange(0, BK // 2)
-            w = tl.load(
+            groups = k * (BK // 16) + tl.arange(0, BK // 16)
+            w_u8 = tl.load(
                 Weight + w_rows[:, None] * (K // 2) + packed[None, :],
                 col_mask[:, None],
-            ).to(tl.uint16)
-            scale = tl.load(
-                WeightScale + w_rows[:, None] * (K // 16) + (packed // 8)[None, :],
+            )
+            w_scale = tl.load(
+                WeightScale + w_rows[:, None] * (K // 16) + groups[None, :],
                 col_mask[:, None],
-            ).to(tl.float32)
-            lo = _e2m1_to_fp32_scaled(w & 0xF) * scale
-            hi = _e2m1_to_fp32_scaled(w >> 4) * scale
+            )
+            w = _dequant_nvfp4(w_u8, w_scale, BN, BK)
         else:
-            kk = k * BK + tl.arange(0, BK)
-            w = tl.load(Weight + w_rows[:, None] * K + kk[None, :], col_mask[:, None])
-            exponent = tl.load(
-                WeightScale + w_rows[:, None] * (K // 32) + (kk // 32)[None, :],
+            groups = k * (BK // 32) + tl.arange(0, BK // 32)
+            w_fp8 = tl.load(
+                Weight + w_rows[:, None] * K + kk[None, :],
                 col_mask[:, None],
-            ).to(tl.uint32)
-            scale = tl.where(exponent == 0, 0x00400000, exponent << 23)
-            w = w.to(tl.float32) * scale.to(tl.float32, bitcast=True)
-        for r in tl.static_range(ROWS):
-            row = tile * TILE + r
-            valid = row < row_end
-            src = row.to(tl.int64)
-            if GATHER:
-                src = tl.load(RowIndex + row, valid, other=0).to(tl.int64)
-            if NVFP4:
-                act = Act + src * K + 2 * packed
-                a_lo = tl.load(act, valid, other=0.0).to(tl.float32)
-                a_hi = tl.load(act + 1, valid, other=0.0).to(tl.float32)
-                partial = tl.sum(lo * a_lo[None, :] + hi * a_hi[None, :], axis=1)
-            else:
-                a = tl.load(Act + src * K + kk, valid, other=0.0).to(tl.float32)
-                partial = tl.sum(w * a[None, :], axis=1)
+            )
+            w_scale = tl.load(
+                WeightScale + w_rows[:, None] * (K // 32) + groups[None, :],
+                col_mask[:, None],
+            )
+            w = _dequant_mxfp8(w_fp8, w_scale, BN, BK)
+        for r in range(0, m_e):
+            row = row_start + r
+            src = tl.load(RowIndex + row).to(tl.int64) if GATHER else row.to(tl.int64)
+            a = tl.load(Act + src * K + kk).to(tl.float32)
+            partial = tl.sum(w * a[None, :], axis=1)
             acc += tl.where(lane[:, None] == r, partial[None, :], 0.0)
     if NVFP4:
-        # The decoded values' 2^-14 is exact to undo with the expert scale.
-        acc *= tl.load(ExpertScale + expert) * 16384.0
-    rows = tile * TILE + lane
+        acc *= tl.load(ExpertScale + expert)
+    rows = row_start + lane
     tl.store(
         Out + rows[:, None].to(tl.int64) * N + cols[None, :],
         acc.to(tl.bfloat16),
@@ -220,8 +226,7 @@ def _a16_gemv_kernel(
     )
 
 
-# Most rows per expert (the batch's tokens) for the GEMV path: up to here it
-# beats the MMA kernel on RDNA4 (decode at low concurrency).
+# Most rows per expert handled by the GEMV path.
 GEMV_MAX_ROWS = 4
 
 
@@ -239,51 +244,70 @@ def bmm_a16(
     """bf16 `[plan.rows, N]` expert GEMM of bf16 rows `act` `[*, K]` (row
     `row_index[r]` for layout row `r`, or row `r`) by each tile's expert,
     with NVFP4 (uint8 `weight`, scaled by `expert_scale` per expert) or
-    MXFP8 weights. `max_rows` bounds the rows of any one expert (a batch's
-    tokens); up to `GEMV_MAX_ROWS` of them take a GEMV path."""
+    MXFP8 weights. `max_rows`, when given, must upper-bound every tile's
+    active rows (a batch's tokens); batches with `max_rows <= GEMV_MAX_ROWS`
+    take a GEMV path."""
     nvfp4 = weight.dtype == torch.uint8
     num_experts, n = weight.shape[:2]
     k = weight.shape[2] * (2 if nvfp4 else 1)
     assert act.dtype == torch.bfloat16 and act.shape[1] == k and act.is_contiguous()
     assert weight.is_contiguous() and weight_scale.is_contiguous()
-    assert not nvfp4 or expert_scale is not None
+    if nvfp4:
+        assert expert_scale is not None
+        assert weight_scale.dtype == torch.float8_e4m3fn
+    else:
+        assert weight.dtype == torch.float8_e4m3fn
+        assert weight_scale.dtype == torch.uint8
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
-    gemv = max_rows is not None and max_rows <= min(2 if nvfp4 else GEMV_MAX_ROWS, tile)
-    if gemv:
-        rows = triton.next_power_of_2(max_rows)
-        block_k = 256 if k % 256 == 0 else 128
-        if nvfp4:
-            cfg = dict(
-                BN=8 if rows == 1 else 16, BK=block_k, num_warps=3 - min(rows, 2)
-            )
-        else:
-            cfg = dict(BN=4 if rows <= 2 else 16, BK=block_k if rows == 1 else 128)
-            cfg["num_warps"] = 2 if rows == 1 else 1
-        cfg["num_stages"] = 1
-    else:
-        cfg = dict(BM=min(max(tile, 16), 64), BN=64, BK=128, num_warps=4, num_stages=2)
-    cfg.update(config or {})
-    assert k % cfg["BK"] == 0
-    common = dict(
+    gemv = (
+        (config is None or "BM" not in config)
+        and max_rows is not None
+        and 0 < max_rows <= min(GEMV_MAX_ROWS, tile)
+    )
+    args = (act, row_index, expert_scale, weight, weight_scale, out, tiles)
+    base = dict(
         max_ctas=plan.max_ctas,
         N=n,
         K=k,
         TILE=tile,
-        BN=cfg["BN"],
-        BK=cfg["BK"],
         GATHER=row_index is not None,
         NVFP4=nvfp4,
-        num_warps=cfg["num_warps"],
-        num_stages=cfg["num_stages"],
     )
-    args = (act, row_index, expert_scale, weight, weight_scale, out, tiles)
     if gemv:
-        grid: tuple[int, ...] = (plan.max_ctas, triton.cdiv(n, cfg["BN"]))
-        _a16_gemv_kernel[grid](*args, ROWS=rows, **common)
+        gemv_bk = 256 if k % 256 == 0 else (128 if k % 128 == 0 else 64)
+        gemv_cfg = dict(BN=8, BK=gemv_bk, num_warps=1, num_stages=1)
+        gemv_cfg.update(config or {})
+        assert k % gemv_cfg["BK"] == 0
+        rows = triton.next_power_of_2(max_rows)
+        grid: tuple[int, ...] = (plan.max_ctas, triton.cdiv(n, gemv_cfg["BN"]))
+        _a16_gemv_kernel[grid](*args, ROWS=rows, **base, **gemv_cfg)
     else:
-        grid = (plan.max_ctas, triton.cdiv(tile, cfg["BM"]), triton.cdiv(n, cfg["BN"]))
-        _a16_gemm_kernel[grid](*args, BM=cfg["BM"], **common)
+        block_m = min(max(tile, 16), 64)
+        if on_rdna4():
+            gemm_cfg = dict(
+                BM=block_m,
+                BN=64,
+                BK=64 if (block_m == 64 or k % 128 != 0) else 128,
+                num_warps=4,
+                num_stages=2 if block_m == 64 else 1,
+            )
+        else:
+            gemm_cfg = dict(
+                BM=block_m,
+                BN=64,
+                BK=128 if k % 128 == 0 else 64,
+                num_warps=4,
+                num_stages=2,
+            )
+        gemm_cfg.update(config or {})
+        assert k % gemm_cfg["BK"] == 0
+        grid = (
+            plan.max_ctas,
+            triton.cdiv(tile, gemm_cfg["BM"]),
+            triton.cdiv(n, gemm_cfg["BN"]),
+        )
+        _a16_gemm_kernel[grid](*args, **base, **gemm_cfg)
     return out
 
 
@@ -335,8 +359,8 @@ def _nvfp4_gemm_kernel(
             col_mask[:, None],
         )
         acc = tl.dot(
-            _dequant(a, a_scale, BM, BK),
-            tl.trans(_dequant(w, w_scale, BN, BK)),
+            _dequant_nvfp4(a, a_scale, BM, BK).to(tl.float16),
+            tl.trans(_dequant_nvfp4(w, w_scale, BN, BK).to(tl.float16)),
             acc,
         )
     acc *= tl.load(RowScale + rows, valid, other=0)[:, None]
@@ -365,6 +389,10 @@ def bmm(
     num_experts, n, k_half = weight.shape
     k = 2 * k_half
     assert weight.dtype == torch.uint8 and act.dtype == torch.uint8
+    assert (
+        act_scale.dtype == torch.float8_e4m3fn
+        and weight_scale.dtype == torch.float8_e4m3fn
+    )
     assert weight_scale.shape == (num_experts, n, k // 16)
     assert act.shape[1] == k_half and act_scale.shape[1] == k // 16
     assert act.is_contiguous() and act_scale.is_contiguous()

@@ -401,7 +401,9 @@ def test_bmm_matches_dequantized_matmul(
     )
 
 
-def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
+def _bmm_a16_matches_reference(
+    weight, weight_scale, tile, k, counts, nvfp4, gather: bool = True
+):
     assert nvfp4_bmm is not None
     plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     act = torch.randn(plan.rows, k, device="cuda").bfloat16()
@@ -420,8 +422,8 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
         dtype=torch.int32,
         device="cuda",
     )
-    # Layout rows read reversed activation rows, as a gather.
-    row_index = torch.arange(plan.rows, device="cuda").flip(0).int()
+    # Layout rows read reversed activation rows when gathering, else layout rows.
+    row_index = torch.arange(plan.rows, device="cuda").flip(0).int() if gather else None
     out = nvfp4_bmm.bmm_a16(
         act,
         weight,
@@ -435,7 +437,7 @@ def _bmm_a16_matches_reference(weight, weight_scale, tile, k, counts, nvfp4):
     dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
     index = torch.tensor([r for r, _ in rows], device="cuda")
     expert = torch.tensor([e for _, e in rows], device="cuda")
-    a = act.double()[row_index.long()[index]]
+    a = act.double()[row_index.long()[index] if row_index is not None else index]
     w = dequant(weight, weight_scale).double()[expert]
     ref = torch.einsum("rk,rnk->rn", a, w)
     if expert_scale is not None:
@@ -1007,7 +1009,13 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
 
     # Within each tile (and the decode GEMV's power-of-two rows): the fused
     # (<= 4 and 5..16 tokens) and separate routing paths.
-    for sizes in ([3, 4], [7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+    for sizes in (
+        [3, 4],
+        [7, 16],
+        [24, 64, 97, 113],
+        [200, 233, 301],
+        [900, 1500, 2047],
+    ):
         moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
         torch.accelerator.synchronize()
         before = compiled()
@@ -1024,6 +1032,208 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
             nvfp4_quantize(torch.randn(rows, 512, device="cuda").bfloat16())
         torch.accelerator.synchronize()
         assert compiled() == before, "nvfp4_quantize recompiled across M=1/3/16"
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm WxA16 expert kernels")
+def test_bmm_a16_multi_row_and_rdna4_no_spills():
+    """Multi-row GEMV (`max_rows <= 4`) and GEMM (`> 4`) `bmm_a16` match the
+    fp64 reference across `GATHER=True/False`; on RDNA4, every compiled
+    specialization must have zero register spills (`n_spills == 0`) to avoid
+    the AMDGPU spiller hazard (llvm/llvm-project#225054)."""
+    from vllm.platforms.rocm import on_rdna4
+
+    assert nvfp4_bmm is not None
+    torch.manual_seed(0)
+    # (N, K, nvfp4, gather, tile, counts): covers w13 (gather) and w2 (no
+    # gather) across GEMV (1/2/4) and GEMM (8/16/64).
+    cases = [
+        (2304, 2304, True, True, 16, [1, 1, 1, 1]),
+        (2304, 2304, True, True, 16, [2, 1, 2, 1]),
+        (2304, 2304, True, True, 16, [4, 2, 1, 3]),
+        (2304, 2304, True, True, 16, [1, 2, 4, 8]),
+        (2304, 2304, True, True, 32, [1, 4, 16, 3]),
+        (2304, 2304, True, True, 64, [1, 4, 64, 2]),
+        (2304, 1152, True, False, 16, [1, 1, 1, 1]),
+        (2304, 1152, True, False, 16, [4, 2, 1, 3]),
+        (2304, 1152, True, False, 16, [1, 2, 4, 8]),
+        (2304, 1152, True, False, 64, [1, 4, 64, 2]),
+        (2304, 1152, False, True, 16, [1, 1, 1, 1]),
+        (2304, 1152, False, True, 16, [2, 1, 2, 1]),
+        (2304, 1152, False, True, 16, [4, 2, 1, 3]),
+        (2304, 1152, False, True, 16, [1, 2, 4, 8]),
+        (2304, 1152, False, False, 16, [4, 2, 1, 3]),
+        (2304, 1152, False, False, 64, [1, 4, 64, 2]),
+    ]
+    for n, k, nvfp4, gather, tile, counts in cases:
+        random_q = random_nvfp4 if nvfp4 else random_mxfp8
+        w, ws = random_q(len(counts), n, k)
+        _bmm_a16_matches_reference(w, ws, tile, k, counts, nvfp4, gather=gather)
+    torch.accelerator.synchronize()
+    if on_rdna4():
+        for kernel in (nvfp4_bmm._a16_gemv_kernel, nvfp4_bmm._a16_gemm_kernel):
+            binaries = [
+                c for cache in kernel.device_caches.values() for c in cache[0].values()
+            ]
+            assert binaries, f"expected compiled binaries for {kernel.__name__}"
+            for binary in binaries:
+                assert hasattr(binary, "n_spills")
+                assert binary.n_spills == 0, (
+                    f"{kernel.__name__} spilled {binary.n_spills} registers"
+                )
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm fp8_e4m3fn decode and scale checks")
+def test_e4m3_decode_and_scale_edge_cases():
+    """All 256 `fp8_e4m3fn` codes (including subnormals, `-0.0`, and both NaN
+    codes `0x7F`/`0xFF`) decode accurately across `bmm_a16` and `bmm`, and
+    large finite `expert_scale` with zero activations yields `0` (not `NaN`)."""
+    assert nvfp4_bmm is not None
+    n, k, tile = 256, 128, 16
+    codes = torch.arange(256, dtype=torch.uint8, device="cuda").view(
+        torch.float8_e4m3fn
+    )
+    finite_idx = [i for i in range(256) if i not in (0x7F, 0xFF)]
+    expected_finite = codes.float()[finite_idx].bfloat16()
+
+    def single_expert_tiles(count: int):
+        plan = bmm_module.expert_plan(count, 1, 1, tile)
+        pad = [0] * (plan.max_ctas - 1)
+        tiles = torch.tensor(
+            [0] + pad + [count] + pad + [1, tile], dtype=torch.int32, device="cuda"
+        )
+        return plan, tiles
+
+    for count in (1, 16):
+        plan, tiles = single_expert_tiles(count)
+        act = torch.zeros((plan.rows, k), dtype=torch.bfloat16, device="cuda")
+        act[:count, 0] = 1.0
+
+        # NVFP4 `bmm_a16` (GEMV for count=1, GEMM for count=16) via weight_scale.
+        w_nvfp4 = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device="cuda")
+        ws_nvfp4 = torch.zeros((1, n, k // 16), dtype=torch.uint8, device="cuda").view(
+            torch.float8_e4m3fn
+        )
+        ws_nvfp4[0, :, 0] = codes
+        ones_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+        out_nvfp4 = nvfp4_bmm.bmm_a16(
+            act, w_nvfp4, ws_nvfp4, ones_scale, tiles, plan, max_rows=count
+        )
+        for row in range(count):
+            torch.testing.assert_close(
+                out_nvfp4[row, finite_idx], expected_finite, atol=0, rtol=0
+            )
+            assert out_nvfp4[row, 0x7F].isnan() and out_nvfp4[row, 0xFF].isnan()
+
+        # MXFP8 `bmm_a16` (GEMV for count=1, GEMM for count=16) via weight.
+        w_mxfp8 = torch.zeros((1, n, k), dtype=torch.uint8, device="cuda").view(
+            torch.float8_e4m3fn
+        )
+        w_mxfp8[0, :, 0] = codes
+        ws_mxfp8 = torch.full((1, n, k // 32), 127, dtype=torch.uint8, device="cuda")
+        out_mxfp8 = nvfp4_bmm.bmm_a16(
+            act, w_mxfp8, ws_mxfp8, None, tiles, plan, max_rows=count
+        )
+        for row in range(count):
+            torch.testing.assert_close(
+                out_mxfp8[row, finite_idx], expected_finite, atol=0, rtol=0
+            )
+            assert out_mxfp8[row, 0x7F].isnan() and out_mxfp8[row, 0xFF].isnan()
+
+        # Large `expert_scale` (`2^110 * 2^22 > fp32 max`) with zero activations.
+        zero_act = torch.zeros_like(act)
+        ws_ones = torch.ones((1, n, k // 16), dtype=torch.float32, device="cuda").to(
+            torch.float8_e4m3fn
+        )
+        huge_scale = torch.tensor([2.0**110], dtype=torch.float32, device="cuda")
+        out_zero = nvfp4_bmm.bmm_a16(
+            zero_act, w_nvfp4, ws_ones, huge_scale, tiles, plan, max_rows=count
+        )
+        assert (out_zero[:count] == 0).all()
+
+        # Tiny activation + min-subnormal weight (`2^-10`) must not underflow in `acc`.
+        tiny_act = torch.zeros_like(act)
+        tiny_act[:count, 0] = (1.0 + 1.0 / 128.0) * (2.0**-115)
+        w_half = torch.full((1, n, k // 2), 0x11, dtype=torch.uint8, device="cuda")
+        ws_min = torch.full(
+            (1, n, k // 16), 0x01, dtype=torch.uint8, device="cuda"
+        ).view(torch.float8_e4m3fn)
+        out_tiny = nvfp4_bmm.bmm_a16(
+            tiny_act, w_half, ws_min, huge_scale, tiles, plan, max_rows=count
+        )
+        expected_tiny = torch.full(
+            (count, n),
+            (1.0 + 1.0 / 128.0) * (2.0**-15),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        torch.testing.assert_close(out_tiny[:count], expected_tiny, atol=0, rtol=0)
+
+        # Large activation (`2^125`) + weight `2.0` with small or zero `expert_scale`.
+        big_act = torch.zeros_like(act)
+        big_act[:count, 0] = 2.0**125
+        w_two = torch.full((1, n, k // 2), 0x44, dtype=torch.uint8, device="cuda")
+        small_scale = torch.tensor([2.0**-10], dtype=torch.float32, device="cuda")
+        out_big = nvfp4_bmm.bmm_a16(
+            big_act, w_two, ws_ones, small_scale, tiles, plan, max_rows=count
+        )
+        expected_big = torch.full(
+            (count, n), 2.0**116, dtype=torch.bfloat16, device="cuda"
+        )
+        torch.testing.assert_close(out_big[:count], expected_big, atol=0, rtol=0)
+        zero_scale = torch.zeros(1, dtype=torch.float32, device="cuda")
+        out_big_zero = nvfp4_bmm.bmm_a16(
+            big_act, w_two, ws_ones, zero_scale, tiles, plan, max_rows=count
+        )
+        assert (out_big_zero[:count] == 0).all()
+
+        # All 16 e2m1 codes (low and high nibbles).
+        e2m1_vals = torch.tensor(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ],
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        w_e2m1 = torch.zeros((1, n, k // 2), dtype=torch.uint8, device="cuda")
+        nibbles = torch.arange(16, dtype=torch.uint8, device="cuda")
+        w_e2m1[0, :16, 0] = nibbles  # low nibble at k=0
+        w_e2m1[0, 16:32, 0] = nibbles << 4  # high nibble at k=1
+        act_e2m1 = torch.zeros_like(act)
+        act_e2m1[:count, 0] = 1.0
+        act_e2m1[:count, 1] = 1.0
+        out_e2m1 = nvfp4_bmm.bmm_a16(
+            act_e2m1, w_e2m1, ws_ones, ones_scale, tiles, plan, max_rows=count
+        )
+        for row in range(count):
+            torch.testing.assert_close(out_e2m1[row, :16], e2m1_vals, atol=0, rtol=0)
+            torch.testing.assert_close(out_e2m1[row, 16:32], e2m1_vals, atol=0, rtol=0)
+
+    # NVFP4 `bmm` (`_nvfp4_gemm_kernel`) via `_dequant_nvfp4`.
+    plan, tiles = single_expert_tiles(1)
+    act_q = torch.zeros((plan.rows, k // 2), dtype=torch.uint8, device="cuda")
+    act_q[0, 0] = 0x02  # low nibble = 1.0, high nibble = 0.0
+    act_s = torch.ones((plan.rows, k // 16), dtype=torch.float32, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    row_s = torch.ones(plan.rows, dtype=torch.float32, device="cuda")
+    out_bmm = nvfp4_bmm.bmm(act_q, act_s, row_s, w_nvfp4, ws_nvfp4, tiles, plan)
+    torch.testing.assert_close(out_bmm[0, finite_idx], expected_finite, atol=0, rtol=0)
+    assert out_bmm[0, 0x7F].isnan() and out_bmm[0, 0xFF].isnan()
 
 
 def _nan_filled(empty):
