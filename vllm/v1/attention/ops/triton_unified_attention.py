@@ -1632,6 +1632,18 @@ def unified_attention(
                 if config is not None:
                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
 
+    # 2D decode has one query token per program, so only its GQA group's rows
+    # are live. Tuned launches keep their BLOCK_M.
+    if (
+        not use_3d
+        and max_seqlen_q == 1
+        and launch_num_warps is None
+        and not is_batch_invariant
+    ):
+        BLOCK_M = triton.next_power_of_2(num_queries_per_kv)
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+
     # With a sliding window, splitting the whole sequence into segments leaves
     # most of them outside the window once seq_len exceeds it. For a plain
     # causal window and one query token per sequence (what

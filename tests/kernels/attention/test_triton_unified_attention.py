@@ -176,6 +176,30 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
 
 
 @pytest.mark.parametrize(
+    "query_len,options,expected",
+    [
+        (1, {"threshold": 1}, (8, 1)),
+        (1, {"threshold": 1, "num_query_heads": 5}, (8, 1)),
+        (1, {"threshold": 1, "num_query_heads": 1}, (1, 1)),
+        (1, {}, (16, 2)),
+        (5, {"threshold": 1}, (16, 2)),
+        (1, {"threshold": 1, "batch_invariant": True}, (16, 2)),
+    ],
+)
+def test_2d_decode_tile_holds_one_gqa_group(monkeypatch, query_len, options, expected):
+    """2D decode sizes the query tile to one GQA group instead of padding it to
+    16 rows; split-K, multi-token and batch-invariant launches keep 16."""
+    options = options.copy()
+    monkeypatch.setattr(
+        attention, "is_batch_invariant", options.pop("batch_invariant", False)
+    )
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    kernel, _ = _launch_kwargs(monkeypatch, query_len, _scratch(2), **options)
+    assert (kernel["BLOCK_M"], kernel["BLOCK_Q"]) == expected
+
+
+@pytest.mark.parametrize(
     "query_len,options,expect_3d,expect_window_segments",
     [
         (1, {}, True, True),
