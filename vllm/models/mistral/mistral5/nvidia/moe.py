@@ -10,9 +10,14 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm import ir
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
+from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+    is_available as is_ll_bf16_gemm_available,
+)
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     _AR_RESIDUAL_RMS_NORM,
     _can_use_flashinfer,
@@ -28,16 +33,59 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.models.mistral.mistral5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral5.nvidia.wide_residual import WideResidualReadout
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 RouterBiasSpace = Literal["logit", "score"]
 
 _INT64_MIN = tl.constexpr(-(2**63))
+
+# Largest batch whose latent down-projection runs on ll_bf16_gemm
+LL_BF16_DOWN_PROJ_MAX_TOKENS = 32
+
+
+def _mistral5_ll_bf16_down_proj(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int,
+) -> torch.Tensor:
+    """bf16 x @ weight.T: ll_bf16_gemm for 0 < M <= max_tokens, else cuBLAS.
+
+    Wrapped as a custom op because MistralLatentMoE.forward is Dynamo-compiled
+    with dropped guards, so a Python branch on x.shape[0] would freeze at trace
+    time.
+    """
+    m = x.shape[0]
+    if 0 < m <= max_tokens and x.is_cuda and weight.is_cuda:
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+            ll_bf16_gemm,
+        )
+
+        return ll_bf16_gemm(x.contiguous(), weight, torch.bfloat16)
+    return torch.mm(x, weight.T)
+
+
+def _mistral5_ll_bf16_down_proj_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.bfloat16)
+
+
+direct_register_custom_op(
+    op_name="mistral5_ll_bf16_down_proj",
+    op_func=_mistral5_ll_bf16_down_proj,
+    fake_impl=_mistral5_ll_bf16_down_proj_fake,
+)
 
 
 @triton.jit(do_not_specialize=["logits_stride", "routed_scale"])
@@ -56,13 +104,17 @@ def _sigmoid_bias_topk_kernel(
     BLOCK_K: tl.constexpr,
     BITONIC: tl.constexpr,
     HAS_PADDING: tl.constexpr,
+    LAUNCH_PDL: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + row * logits_stride
     cols = tl.arange(0, BLOCK_E)
     col_mask = cols < NUM_EXPERTS
-    logits = tl.load(row_ptr + cols, mask=col_mask, other=0.0)
     bias = tl.load(bias_ptr + cols, mask=col_mask, other=0.0)
+    if LAUNCH_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    logits = tl.load(row_ptr + cols, mask=col_mask, other=0.0)
     keys = logits + bias if BIAS_ON_LOGITS else tl.sigmoid(logits) + bias
     keys = tl.where(keys != keys, float("inf"), keys)
     bits = keys.to(tl.int32, bitcast=True)
@@ -123,6 +175,7 @@ def sigmoid_bias_topk(
             assert_never(bias_space)
     if num_tokens > 0:
         bitonic, num_warps = (True, 4) if num_tokens <= 256 else (False, 1)
+        launch_pdl = current_platform.is_arch_support_pdl()
         _sigmoid_bias_topk_kernel[(num_tokens,)](
             logits,
             bias,
@@ -138,6 +191,8 @@ def sigmoid_bias_topk(
             BLOCK_K=max(triton.next_power_of_2(topk), 2),
             BITONIC=bitonic,
             HAS_PADDING=is_padding is not None,
+            LAUNCH_PDL=launch_pdl,
+            launch_pdl=launch_pdl,
             num_warps=num_warps,
         )
     return topk_weights, topk_ids
@@ -282,6 +337,21 @@ class MistralLatentMoE(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.routed_expert_down_proj",
         )
+        self.ll_bf16_down_proj_max_tokens = LL_BF16_DOWN_PROJ_MAX_TOKENS
+        self.ll_bf16_down_proj = (
+            LL_BF16_DOWN_PROJ_MAX_TOKENS > 0
+            and not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+            and is_ll_bf16_gemm_available()
+            and isinstance(
+                self.routed_expert_down_proj.quant_method,
+                UnquantizedLinearMethod,
+            )
+            and self.routed_expert_down_proj.weight.dtype == torch.bfloat16
+            and hidden_size >= 2048
+            and hidden_size % 8 == 0
+        )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
         self.routed_expert_up_proj = ReplicatedLinear(
             latent_size,
@@ -343,6 +413,22 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results,
         )
 
+    def _down_proj(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if (
+            self.ll_bf16_down_proj
+            and isinstance(x, torch.Tensor)
+            and x.dim() == 2
+            and x.dtype == torch.bfloat16
+            and not isinstance(self.routed_expert_down_proj, BaseLayerWithLoRA)
+        ):
+            weight = self.routed_expert_down_proj.weight
+            assert isinstance(weight, torch.Tensor)
+            return torch.ops.vllm.mistral5_ll_bf16_down_proj(
+                x, weight, self.ll_bf16_down_proj_max_tokens
+            )
+        routed_input, _ = self.routed_expert_down_proj(x)
+        return routed_input
+
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
@@ -354,11 +440,11 @@ class MistralLatentMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if gather_routed is not None:
             router_logits = local_router_logits(self.gate, router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            routed_input = self._down_proj(down_proj_input)
             routed_input = gather_routed(routed_input)
         else:
             router_logits, _ = self.gate(router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            routed_input = self._down_proj(down_proj_input)
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = self.routed_expert_norm(scatter(routed_output))
