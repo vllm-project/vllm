@@ -585,6 +585,7 @@ FROM base AS extensions-build
 COPY tools/ep_kernels/install_python_libraries.sh /tmp/install_python_libraries.sh
 COPY tools/ep_kernels/patches /tmp/patches
 ARG DEEPEP_COMMIT_HASH=a56d6156febcd9976e55adc85b5155bfac9f28f8
+ARG MOONEP_COMMIT_HASH=33327eb9c4a8c95a158c3417d5e15ed2311a5849
 ARG NVSHMEM_VER
 ARG NCCL_VERSION
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -607,6 +608,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --workspace /tmp/ep_kernels_workspace \
         --mode wheel \
         ${DEEPEP_COMMIT_HASH:+--deepep-ref "$DEEPEP_COMMIT_HASH"} \
+        ${MOONEP_COMMIT_HASH:+--moonep-ref "$MOONEP_COMMIT_HASH"} \
         ${NVSHMEM_VER:+--nvshmem-ver "$NVSHMEM_VER"} && \
     find /tmp/ep_kernels_workspace/nvshmem -name '*.a' -delete
 
