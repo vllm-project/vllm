@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 
+import aiohttp
 import numpy as np
 import openai
 import pytest
@@ -13,6 +14,10 @@ import pytest_asyncio
 import soundfile as sf
 
 from tests.utils import RemoteOpenAIServer
+from vllm.benchmarks.lib.endpoint_request_func import (
+    RequestFuncInput,
+    async_request_openai_audio,
+)
 from vllm.multimodal.media.audio import load_audio
 from vllm.platforms import current_platform
 
@@ -95,6 +100,23 @@ async def test_basic_audio(whisper_client, mary_had_lamb):
     out_usage = out["usage"]
     assert "Mary had a little lamb," in out_text
     assert out_usage["seconds"] == 16, out_usage["seconds"]
+
+
+@pytest.mark.asyncio
+async def test_bench_audio_request_with_dict_vllm_xargs(server, mary_had_lamb):
+    """`vllm bench serve --extra-body` dicts must reach the server as JSON."""
+    request_input = RequestFuncInput(
+        prompt="",
+        api_url=server.url_for("v1/audio/transcriptions"),
+        prompt_len=0,
+        output_len=32,
+        model=MODEL_NAME,
+        multi_modal_content={"audio_path": mary_had_lamb.name},
+        extra_body={"vllm_xargs": {"frontend_window": 128}},
+    )
+    async with aiohttp.ClientSession() as session:
+        output = await async_request_openai_audio(request_input, session)
+    assert output.success, output.error
 
 
 @pytest.mark.asyncio
