@@ -761,3 +761,141 @@ class ReplicatedSharedExpert:
         assert self.up_bf16 is not None and self.down_bf16 is not None
         up = torch.ops.vllm.rocm_unquantized_gemm(x, self.up_bf16, None)
         return torch.ops.vllm.rocm_unquantized_gemm(act_fn(up), self.down_bf16, None)
+
+
+def rocm_triton_mxfp8_relu2_routes(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """One unweighted GEMM2 row per route for MXFP8 Triton (gfx942).
+
+    Produces ``[num_tokens * top_k, hidden]`` rows in route-major order
+    ``t * top_k + k`` (``route_major_moe_output`` contract). A synthetic
+    ``[M*top_k, E]`` logit matrix drives AITER's ``routing`` so each row
+    selects exactly its ``topk_ids[t,k]`` expert; GEMM1 uses ``gather_indx``
+    and GEMM2 scatters back with ``scatter_indx`` to preserve the route order.
+    Remote/padding rows are zeroed explicitly so CUDA-graphs need not rely
+    on downstream masks.
+    """
+    from vllm.model_executor.layers.fused_moe.activation import (
+        ApplyMoEActivationConfig,
+        MoEActivation,
+        apply_moe_activation,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
+        _mxfp8_quant,
+    )
+
+    assert hidden_states.dim() == 2, "hidden_states must be [M, H]"
+    assert hidden_states.dtype in (torch.bfloat16, torch.float16), (
+        f"unexpected hidden dtype {hidden_states.dtype}, expected bf16/fp16"
+    )
+    assert topk_ids.dim() == 2, "topk_ids must be [M, top_k]"
+    num_tokens, top_k = topk_ids.shape
+    assert hidden_states.shape[0] == num_tokens, (
+        "hidden_states and topk_ids batch mismatch"
+    )
+    assert w1.dim() == 3 and w2.dim() == 3, "w1/w2 must be [E, K, N]"
+    # For expert-parallel ranks the synthetic logits must only span the
+    # local experts: the kernel indexes w1/w2 by expt_id, which is in the
+    # LOCAL expert space. Remote routes are masked out below via the 0/1
+    # expert_mask; padding rows carry topk_ids < 0.
+    hidden_expanded = hidden_states.repeat_interleave(top_k, dim=0)
+    # AITER routing emits int16 topk ids; normalize to int64 once so masking
+    # arithmetic (>=0, <0) and the local-slot gather cannot silently wrap.
+    topk_flat = topk_ids.view(-1).long()
+    if expert_mask is not None:
+        # expert_mask is the AITER 0/1 mask (consumes_expert_mask=True) with a
+        # trailing sentinel slot; the first global_num_experts entries are
+        # the 0/1 mask for the global expert ids (0 = not on this rank).
+        global_mask = (
+            expert_mask[:-1] if expert_mask.numel() > w1.shape[0] else expert_mask
+        )
+        local_num_experts = w1.shape[0]
+        # Remap global expert ids to local ids for the synthetic routing.
+        # global_mask[g] == 1 iff global expert g is local; local slot index
+        # is the rank of the 1 within global_mask (0-based).
+        # Tensor-only cumsum avoids GPU->CPU sync (.item()/nonzero scatter)
+        # and keeps the function CUDA-graph capturable.
+        # local_slot[g] = local index if global_mask[g]==1 else -1
+        cumsum = torch.cumsum(global_mask.to(torch.int32), dim=0) - 1
+        local_slot = torch.where(
+            global_mask.bool(),
+            cumsum.to(torch.int32),
+            torch.full_like(cumsum, -1, dtype=torch.int32),
+        )
+        topk_flat = torch.where(
+            topk_flat >= 0,
+            local_slot[topk_flat.clamp(min=0).long()],
+            torch.full_like(topk_flat, -1),
+        )
+    else:
+        local_num_experts = w1.shape[0]
+    logits = torch.full(
+        (num_tokens * top_k, local_num_experts),
+        -1e4,
+        dtype=torch.float32,
+        device=hidden_states.device,
+    )
+    valid = topk_flat >= 0
+    if valid.any():
+        rows = torch.arange(num_tokens * top_k, device=hidden_states.device)[valid]
+        logits[rows, topk_flat[valid].long()] = 10.0
+    else:
+        return hidden_states.new_zeros(num_tokens * top_k, hidden_states.shape[1])
+    from aiter.ops.triton.moe.moe_routing.routing import routing
+
+    routing_data, gather_indx, scatter_indx = routing(
+        logits,
+        1,
+        score_mode="sigmoid",
+        bias=None,
+        renorm=False,
+        routed_scaling_factor=1.0,
+        use_grouped_topk=False,
+    )
+    act_config = ApplyMoEActivationConfig()
+    from aiter.ops.triton.moe.moe_op_gemm_a8w8 import moe_gemm_a8w8
+
+    xq, xs = _mxfp8_quant(hidden_expanded)
+    gate_up = moe_gemm_a8w8(
+        xq,
+        w1,
+        xs,
+        w1_scale,
+        routing_data=routing_data,
+        gather_indx=gather_indx,
+        gammas=None,
+        out_dtype=hidden_states.dtype,
+    )
+    act = gate_up.new_empty(gate_up.shape)
+    apply_moe_activation(
+        MoEActivation.RELU2_NO_MUL, act, gate_up, activation_config=act_config
+    )
+    aq, a_s = _mxfp8_quant(act)
+    # Scatter back to route-major order (t*top_k+k). With scatter=None the
+    # kernel leaves rows expert-sorted, which violates route_major_moe_output.
+    routes = moe_gemm_a8w8(
+        aq,
+        w2,
+        a_s,
+        w2_scale,
+        routing_data=routing_data,
+        scatter_indx=scatter_indx,
+        gammas=None,
+        out_dtype=hidden_states.dtype,
+    )
+    # Explicitly zero padding and remote-expert rows. topk_flat carries
+    # LOCAL expert ids for EP ranks (remapped above); for non-EP ranks it
+    # already carries global = local ids. Remote routes were remapped to -1
+    # above (so the routing never selects them) and padding rows carry -1;
+    # both are zeroed by this pass.
+    padding = topk_flat < 0
+    if padding.any():
+        routes[padding] = 0
+    return routes

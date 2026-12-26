@@ -10,6 +10,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     GroupCoordinator,
     get_ep_group,
+    get_tp_group,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
@@ -31,6 +32,9 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_one
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_two_sided import (  # noqa: E501
     FlashInferNVLinkTwoSidedPrepareAndFinalize,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+    MoEPrepareAndFinalizeNaiveTPEPMonolithic,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
@@ -228,13 +232,26 @@ def maybe_make_prepare_finalize(
                 rank=moe.moe_parallel_config.ep_rank,
             )
 
-        # For DP/TP case, fall back to naive P/F.
-        if moe.moe_parallel_config.dp_size > 1:
+        # For EP without all-to-all kernels, fall back to the naive
+        # all-gather + reduce-scatter dispatch/combine (same as the DP case).
+        if moe.moe_parallel_config.use_ep or moe.moe_parallel_config.dp_size > 1:
             logger.info_once(
-                "Detected DP deployment with no --enable-expert-parallel. "
+                "Detected expert parallelism with no all-to-all kernels. "
                 "Falling back to AllGather+ReduceScatter dispatch/combine."
             )
             if all2all_manager is None:
+                if moe.moe_parallel_config.dp_size <= 1:
+                    # Expert parallelism inside the TP group (dp_size=1):
+                    # the ep group has no all2all manager and spans the
+                    # TP group ranks, so dispatch/combine use TP collectives.
+                    logger.info_once(
+                        "Expert parallelism within the tensor-parallel group "
+                        "(dp_size=1): replicated inputs, AllReduce combine."
+                    )
+                    return MoEPrepareAndFinalizeNaiveTPEPMonolithic(
+                        is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
+                        num_dispatchers=get_tp_group().world_size,
+                    )
                 all2all_manager = get_ep_all2all_manager()
             return make_moe_prepare_and_finalize_naive_dp_ep(
                 is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
