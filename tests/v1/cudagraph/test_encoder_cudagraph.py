@@ -32,6 +32,8 @@ from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import (
     EncoderCudaGraphManager,
+    MultiTowerEncoderCudaGraphManager,
+    create_encoder_cudagraph_manager,
 )
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
@@ -2239,6 +2241,16 @@ class TestKimiVLCaptureMaxSeqlen:
 # ---------------------------------------------------------------------------
 
 
+_SMALL_QWEN3_OMNI_AUDIO_CONFIG: dict[str, Any] = {
+    "d_model": 128,
+    "encoder_layers": 2,
+    "encoder_attention_heads": 2,
+    "encoder_ffn_dim": 256,
+    "downsample_hidden_size": 32,
+    "output_dim": 96,
+}
+
+
 def _make_qwen3_omni_audio_host(device: torch.device, dtype: torch.dtype):
     from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
         Qwen3OmniMoeAudioEncoderConfig,
@@ -2261,14 +2273,7 @@ def _make_qwen3_omni_audio_host(device: torch.device, dtype: torch.dtype):
             self.config = config
 
     # Real defaults for the chunk/window sizes; small widths and depth.
-    audio_config = Qwen3OmniMoeAudioEncoderConfig(
-        d_model=128,
-        encoder_layers=2,
-        encoder_attention_heads=2,
-        encoder_ffn_dim=256,
-        downsample_hidden_size=32,
-        output_dim=96,
-    )
+    audio_config = Qwen3OmniMoeAudioEncoderConfig(**_SMALL_QWEN3_OMNI_AUDIO_CONFIG)
     torch.manual_seed(0)
     with set_default_torch_dtype(dtype), torch.device(device):
         audio_tower = Qwen3OmniMoeAudioEncoder(audio_config)
@@ -2426,6 +2431,364 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# Multi-tower encoder CUDA graphs
+# ---------------------------------------------------------------------------
+
+
+class _ConfigurableTower(_MockModel):
+    """Protocol implementation with configurable modalities for CPU tests."""
+
+    def __init__(
+        self,
+        modalities: list[str],
+        min_budget: int = 4,
+        max_budget: int = 128,
+    ):
+        super().__init__(min_budget=min_budget, max_budget=max_budget)
+        self._modalities = modalities
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        return EncoderCudaGraphConfig(
+            modalities=list(self._modalities),
+            buffer_keys=["dummy_buf"],
+            out_hidden_size=32,
+        )
+
+    def get_encoder_cudagraph_budget_range(self, vllm_config):
+        assert self._modalities, "inactive towers must not be initialized"
+        return super().get_encoder_cudagraph_budget_range(vllm_config)
+
+
+class _MultiTowerModel:
+    supports_multi_tower_encoder_cudagraph = True
+
+    def __init__(self, towers: list[_ConfigurableTower]):
+        self._towers = towers
+
+    def get_encoder_cudagraph_towers(self):
+        return self._towers
+
+
+def _make_encoder_vllm_config(
+    model_dir,
+    dtype: torch.dtype = torch.float32,
+    *,
+    token_budgets: list[int] | None = None,
+    max_vision_items: int = 0,
+    max_frames_per_batch: int | None = None,
+    limit_mm_per_prompt: dict[str, int] | None = None,
+    mm_encoder_attn_backend: str | None = None,
+    skip_tokenizer_init: bool = False,
+):
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+
+    mc_kwargs: dict[str, Any] = {
+        "model": str(model_dir),
+        "dtype": "bfloat16" if dtype == torch.bfloat16 else "float32",
+        "max_model_len": 2048,
+        "limit_mm_per_prompt": limit_mm_per_prompt or {},
+        "skip_tokenizer_init": skip_tokenizer_init,
+    }
+    if mm_encoder_attn_backend is not None:
+        mc_kwargs["mm_encoder_attn_backend"] = mm_encoder_attn_backend
+    return VllmConfig(
+        model_config=ModelConfig(**mc_kwargs),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=token_budgets or [104, 256],
+            encoder_cudagraph_max_vision_items_per_batch=max_vision_items,
+            encoder_cudagraph_max_frames_per_batch=max_frames_per_batch,
+        ),
+    )
+
+
+class TestMultiTowerEncoderCudaGraphManager:
+    """Factory and routing logic for `MultiTowerEncoderCudaGraphManager`."""
+
+    @pytest.fixture
+    def vllm_config(self, tmp_path):
+        from transformers import Gemma3Config
+
+        Gemma3Config(architectures=["Gemma3ForConditionalGeneration"]).save_pretrained(
+            tmp_path
+        )
+        return _make_encoder_vllm_config(
+            tmp_path, token_budgets=[16, 32], skip_tokenizer_init=True
+        )
+
+    def test_returns_none_when_all_towers_inactive(self, vllm_config):
+        """A multi-tower model whose towers have no graph modalities gets no manager."""
+        empty_model = _MultiTowerModel([_ConfigurableTower([]), _ConfigurableTower([])])
+        assert (
+            create_encoder_cudagraph_manager(
+                vllm_config, torch.device("cpu"), torch.float32, empty_model
+            )
+            is None
+        )
+
+    def test_skips_inactive_towers_and_routes_modalities(self, vllm_config):
+        """Active towers get one manager shared by their modalities; inactive
+        towers are never initialized and unknown/precomputed inputs stay eager."""
+        active_model = _MultiTowerModel(
+            [
+                _ConfigurableTower([]),
+                _ConfigurableTower(["audio"], min_budget=16, max_budget=64),
+                _ConfigurableTower(["image", "video"], min_budget=8, max_budget=64),
+            ]
+        )
+        multi = create_encoder_cudagraph_manager(
+            vllm_config, torch.device("cpu"), torch.float32, active_model
+        )
+        assert isinstance(multi, MultiTowerEncoderCudaGraphManager)
+        assert [mgr.config.modalities for mgr in multi.managers] == [
+            ["audio"],
+            ["image", "video"],
+        ]
+        assert multi.get_num_graphs_to_capture() == 4
+        assert multi.supports_batch("video", {})
+        assert not multi.supports_batch("image", {"image_embeds": None})
+        assert not multi.supports_batch("other", {})
+
+
+# ---------------------------------------------------------------------------
+# Qwen3-Omni dual-tower encoder CUDA graph integration
+# ---------------------------------------------------------------------------
+
+
+def _write_small_qwen3_omni_model_dir(model_dir, *, with_processor: bool = False):
+    from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+        Qwen3OmniMoeThinkerConfig,
+    )
+
+    out_dim = _SMALL_QWEN3_OMNI_AUDIO_CONFIG["output_dim"]
+    Qwen3OmniMoeThinkerConfig(
+        audio_config=_SMALL_QWEN3_OMNI_AUDIO_CONFIG,
+        vision_config={
+            "depth": 2,
+            "hidden_size": 288,
+            "intermediate_size": 256,
+            "num_heads": 4,
+            "patch_size": 4,
+            "out_hidden_size": out_dim,
+            "deepstack_visual_indexes": [0, 1],
+            "image_size": 16,
+            "apply_vit_abs_pos_embed": True,
+        },
+        text_config={
+            "vocab_size": 256,
+            "hidden_size": out_dim,
+            "moe_intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 24,
+            "num_experts": 2,
+            "num_experts_per_tok": 1,
+        },
+        architectures=["Qwen3OmniMoeThinkerForConditionalGeneration"],
+    ).save_pretrained(model_dir)
+    if with_processor:
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import (
+            Qwen2VLImageProcessor,
+            Qwen2VLVideoProcessor,
+            Qwen3OmniMoeProcessor,
+            TokenizersBackend,
+            WhisperFeatureExtractor,
+        )
+
+        special_tokens = {
+            "image_token": "<|image_pad|>",
+            "audio_token": "<|audio_pad|>",
+            "video_token": "<|video_pad|>",
+            "vision_bos_token": "<|vision_start|>",
+            "vision_eos_token": "<|vision_end|>",
+            "audio_bos_token": "<|audio_start|>",
+            "audio_eos_token": "<|audio_end|>",
+        }
+        vocab = {t: i for i, t in enumerate(("<unk>", *special_tokens.values()))}
+        tokenizer = TokenizersBackend(
+            tokenizer_object=Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>")),
+            unk_token="<unk>",
+            extra_special_tokens=special_tokens,
+        )
+        proc_kwargs = {"patch_size": 4, "merge_size": 2, "temporal_patch_size": 2}
+        Qwen3OmniMoeProcessor(
+            image_processor=Qwen2VLImageProcessor(**proc_kwargs),
+            video_processor=Qwen2VLVideoProcessor(
+                **proc_kwargs, size={"shortest_edge": 64, "longest_edge": 256}
+            ),
+            feature_extractor=WhisperFeatureExtractor(feature_size=128),
+            tokenizer=tokenizer,
+        ).save_pretrained(model_dir)
+    return model_dir
+
+
+def _build_real_qwen3_omni_thinker(
+    model_dir,
+    device: torch.device,
+    dtype: torch.dtype,
+    **config_kwargs: Any,
+):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeThinkerForConditionalGeneration as Thinker,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    vllm_config = _make_encoder_vllm_config(model_dir, dtype, **config_kwargs)
+    torch.manual_seed(0)
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(dtype),
+        torch.device(device),
+    ):
+        model = Thinker(  # ty: ignore[abstract-class-instantiation]
+            vllm_config=vllm_config
+        )
+        model = model.to(device).eval()
+        model.requires_grad_(False)
+        for p in model.parameters():
+            p.normal_(0.0, 0.05)
+    return model, vllm_config
+
+
+def _make_qwen3_omni_vision_mm_kwargs(
+    modality: str, grid_thw: list[list[int]], device: torch.device
+) -> dict[str, Any]:
+    num_patches = sum(t * h * w for t, h, w in grid_thw)
+    pv_key = "pixel_values" if modality == "image" else "pixel_values_videos"
+    return {
+        pv_key: torch.randint(
+            0, 256, (num_patches, 3 * 2 * 4 * 4), device=device, dtype=torch.uint8
+        ),
+        f"{modality}_grid_thw": torch.tensor(grid_thw),
+    }
+
+
+def test_qwen3_omni_audio_disabled_init(dist_init, tmp_path):
+    """`limit_mm_per_prompt={"audio": 0}` builds the audio tower on the meta
+    device; disabled and `TORCH_SDPA` adapters report no graph modalities."""
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    model, _ = _build_real_qwen3_omni_thinker(
+        _write_small_qwen3_omni_model_dir(tmp_path),
+        torch.device("cpu"),
+        torch.float32,
+        limit_mm_per_prompt={"audio": 0},
+        mm_encoder_attn_backend="TORCH_SDPA",
+        skip_tokenizer_init=True,
+    )
+    assert isinstance(model.audio_tower, StageMissingLayer)
+    audio_adapter, vision_adapter = model.get_encoder_cudagraph_towers()
+    assert audio_adapter.get_encoder_cudagraph_config().modalities == []
+    assert vision_adapter.get_encoder_cudagraph_config().modalities == []
+
+
+def test_qwen3_omni_vision_frame_slot_cap_and_override(dist_init, tmp_path):
+    """Auto-inferred vision frame slots scale down with token budget, while an
+    explicit `encoder_cudagraph_max_frames_per_batch` override is honored."""
+    device, dtype = torch.device("cpu"), torch.float32
+    model_dir = _write_small_qwen3_omni_model_dir(tmp_path)
+    common: dict[str, Any] = {
+        "limit_mm_per_prompt": {"image": 2, "video": 2, "audio": 0},
+        "mm_encoder_attn_backend": "TORCH_SDPA",
+        "skip_tokenizer_init": True,
+    }
+    for override, checks in (
+        (None, ((104, 512, 4), (256, 512, 8))),
+        (32, ((104, 32, 32),)),
+    ):
+        model, _ = _build_real_qwen3_omni_thinker(
+            model_dir, device, dtype, max_frames_per_batch=override, **common
+        )
+        _, vision_adapter = model.get_encoder_cudagraph_towers()
+        for budget, max_frames, expected_slots in checks:
+            inputs = vision_adapter.prepare_encoder_cudagraph_capture_inputs(
+                budget, 4, max_frames, device, dtype
+            )
+            assert inputs.values["cu_seqlens"].numel() == expected_slots + 1
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+class TestQwen3OmniDualTowerEncoderCudaGraph:
+    """Dual-tower audio + vision CUDA graph execution on real Qwen3-Omni."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, dist_init, workspace_init, tmp_path):
+        self.device = torch.device("cuda", 0)
+        self.dtype = torch.bfloat16
+        self.model, vllm_config = _build_real_qwen3_omni_thinker(
+            _write_small_qwen3_omni_model_dir(tmp_path, with_processor=True),
+            self.device,
+            self.dtype,
+            limit_mm_per_prompt={"image": 2, "video": 2, "audio": 2},
+            max_vision_items=4,
+        )
+        mgr = create_encoder_cudagraph_manager(
+            vllm_config, self.device, self.dtype, self.model
+        )
+        assert isinstance(mgr, MultiTowerEncoderCudaGraphManager)
+        self.mgr = mgr
+        self.audio_mgr, self.vision_mgr = mgr.managers
+        self.mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def test_replay_matches_eager(self):
+        """Audio and vision towers share one pool, match eager across audio,
+        image, and video batches, and retain earlier outputs."""
+        assert self.audio_mgr.config.modalities == ["audio"]
+        assert self.vision_mgr.config.modalities == ["image", "video"]
+        assert self.audio_mgr.graph_pool is self.vision_mgr.graph_pool
+
+        batches = (
+            ("audio", _make_audio_mm_kwargs([300, 150], self.device, self.dtype)),
+            (
+                "image",
+                _make_qwen3_omni_vision_mm_kwargs(
+                    "image", [[1, 4, 8], [1, 8, 8]], self.device
+                ),
+            ),
+            ("audio", _make_audio_mm_kwargs([500], self.device, self.dtype)),
+            (
+                "video",
+                _make_qwen3_omni_vision_mm_kwargs("video", [[3, 4, 8]], self.device),
+            ),
+        )
+        retained: list[tuple[torch.Tensor, torch.Tensor]] = []
+        with torch.inference_mode():
+            for modality, mm_kwargs in batches:
+                actuals = self.mgr.execute(mm_kwargs, modality=modality)
+                for prev, snapshot in retained:
+                    torch.testing.assert_close(prev, snapshot, rtol=0, atol=0)
+                refs = self.model.embed_multimodal(**mm_kwargs)
+                assert refs is not None
+                for actual, ref in zip(actuals, refs, strict=True):
+                    assert torch.isfinite(actual).all() and ref.abs().max() > 0
+                    # Two BF16 ulps at the output scale: replay runs padded GEMMs.
+                    bound = 2 * ref.abs().max().item() * 2**-7
+                    torch.testing.assert_close(actual, ref, rtol=0, atol=bound)
+                retained.extend((t, t.clone()) for t in actuals)
+        assert (self.audio_mgr.graph_hits, self.vision_mgr.graph_hits) == (3, 3)
+        assert self.audio_mgr.graph_misses == self.vision_mgr.graph_misses == 0
+
+    def test_vision_frame_overflow_falls_back_to_eager(self):
+        """Videos fitting the token budget but exceeding frame slots fall back."""
+        # 40 tokens fits the 104-token budget, but 10 frames exceeds its capped slots.
+        mm_kwargs = _make_qwen3_omni_vision_mm_kwargs(
+            "video", [[10, 4, 4]], self.device
+        )
+        with torch.inference_mode():
+            actuals = self.mgr.execute(mm_kwargs, modality="video")
+            refs = self.model.embed_multimodal(**mm_kwargs)
+        assert refs is not None
+        for actual, ref in zip(actuals, refs, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        assert (self.audio_mgr.graph_hits, self.vision_mgr.graph_hits) == (0, 0)
+        assert (self.audio_mgr.graph_misses, self.vision_mgr.graph_misses) == (0, 1)
 
 
 # ---------------------------------------------------------------------------

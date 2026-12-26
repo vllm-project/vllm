@@ -49,7 +49,6 @@ from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.inputs import PromptType, TextPrompt
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import _ACTIVATION_REGISTRY
 from vllm.model_executor.layers.attention.mm_encoder_attention import (
     MMEncoderAttention,
@@ -92,6 +91,7 @@ from vllm.multimodal.utils import copy_mm_embedding_modality
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import cached_processor_from_config
+from vllm.utils.cache import LRUCache
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -103,6 +103,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
+from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle3,
@@ -110,6 +111,7 @@ from .interfaces import (
     SupportsLoRA,
     SupportsMRoPE,
     SupportsMultiModal,
+    SupportsMultiTowerEncoderCudaGraph,
     SupportsPP,
     SupportsTranscription,
 )
@@ -133,6 +135,7 @@ from .qwen2_5_vl import (
     Qwen2_5_VLVideoInputs,
 )
 from .qwen3_moe import Qwen3MoeForCausalLM, Qwen3MoeModel
+from .qwen3_vl import Qwen3_VisionTransformer
 from .utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -141,9 +144,11 @@ from .utils import (
     _merge_multimodal_embeddings,
     maybe_prefix,
 )
-from .vision import get_vit_attn_backend
-
-logger = init_logger(__name__)
+from .vision import (
+    get_fp8_padded_hidden_size,
+    get_vit_attn_backend,
+    is_vit_use_data_parallel,
+)
 
 # Speech input languages supported by Qwen3-Omni
 # From: https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct
@@ -180,6 +185,13 @@ _AUDIO_CUDAGRAPH_BACKENDS = {
     AttentionBackendEnum.FLASH_ATTN,
     AttentionBackendEnum.TRITON_ATTN,
 }
+
+_MAX_VIDEO_FRAMES_FOR_CUDAGRAPH = 2048
+# Varlen attention pays per-slot overhead even for empty padding frames.
+# Assuming >=32 tokens/frame covers >=224x224 frames (49 tokens/frame)
+# while keeping <=2048 budgets at the default 64 slots. Batches with
+# more frames fall back to eager via `_replay_exceeds_capture`.
+_VISION_TOKENS_PER_FRAME_SLOT = 32
 
 
 def _get_feat_extract_output_lengths(input_lengths: torch.Tensor | np.ndarray | int):
@@ -907,6 +919,9 @@ class Qwen3Omni_VisionTransformer(nn.Module):
             ".attn.v.": (".attn.qkv.", "v"),
         }
     )
+    rot_pos_ids = Qwen3_VisionTransformer.rot_pos_ids  # unref: ignore[unused-attribute]
+    rot_pos_emb = Qwen3_VisionTransformer.rot_pos_emb
+    prepare_encoder_metadata = Qwen3_VisionTransformer.prepare_encoder_metadata
 
     def __init__(
         self,
@@ -926,6 +941,20 @@ class Qwen3Omni_VisionTransformer(nn.Module):
         self.num_grid_per_side = self.image_size // self.patch_size
         self.apply_vit_abs_pos_embed = vision_config.apply_vit_abs_pos_embed
         self.deepstack_visual_indexes = vision_config.deepstack_visual_indexes
+        self._rot_pos_ids_cache: LRUCache[  # unref: ignore[unused-attribute]
+            tuple[int, int, int], torch.Tensor
+        ] = LRUCache(capacity=1024)
+
+        use_data_parallel = is_vit_use_data_parallel()
+        self.tp_size = (
+            1 if use_data_parallel else get_tensor_model_parallel_world_size()
+        )
+        num_deepstack = (
+            len(self.deepstack_visual_indexes)
+            if self.deepstack_visual_indexes is not None
+            else 0
+        )
+        self.out_hidden_size = vision_config.out_hidden_size * (1 + num_deepstack)
 
         self.patch_embed = Qwen3_VisionPatchEmbed(
             patch_size=self.patch_size,
@@ -945,6 +974,9 @@ class Qwen3Omni_VisionTransformer(nn.Module):
 
         norm_layer = partial(nn.LayerNorm, eps=norm_eps)
         head_dim = self.hidden_size // self.num_heads
+        self.fp8_padded_hidden_size = (  # unref: ignore[unused-attribute]
+            get_fp8_padded_hidden_size(self.num_heads, head_dim)
+        )
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
             max_position=8192,
@@ -1003,42 +1035,11 @@ class Qwen3Omni_VisionTransformer(nn.Module):
     def device(self) -> torch.device:
         return self.patch_embed.proj.weight.device
 
-    def rot_pos_emb(self, grid_thw):
-        max_grid_size = grid_thw[:, 1:].max()
-
-        # Use pre-computed cos_sin_cache from RotaryEmbedding
-        cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
-
-        pos_ids = []
-        for t, h, w in grid_thw:
-            hpos_ids = torch.arange(h, device=cos.device).unsqueeze(1).expand(-1, w)
-            hpos_ids = hpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            hpos_ids = hpos_ids.permute(0, 2, 1, 3)
-            hpos_ids = hpos_ids.flatten()
-
-            wpos_ids = torch.arange(w, device=cos.device).unsqueeze(0).expand(h, -1)
-            wpos_ids = wpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            wpos_ids = wpos_ids.permute(0, 2, 1, 3)
-            wpos_ids = wpos_ids.flatten()
-            pos_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
-        pos_ids = torch.cat(pos_ids, dim=0)
-
-        cos_combined = cos[pos_ids].flatten(1)
-        sin_combined = sin[pos_ids].flatten(1)
-
-        return cos_combined, sin_combined
-
-    def fast_pos_embed_interpolate(self, grid_thw: list[list[int]]) -> torch.Tensor:
+    def fast_pos_embed_interpolate(
+        self, grid_thw: Sequence[Sequence[int]]
+    ) -> torch.Tensor | None:
+        if not self.apply_vit_abs_pos_embed:
+            return None
         num_grid_per_side = self.num_grid_per_side
         m_size = self.spatial_merge_size
         hidden_dim = self.pos_embed.embedding_dim
@@ -1106,71 +1107,35 @@ class Qwen3Omni_VisionTransformer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        grid_thw: torch.Tensor,
+        grid_thw: torch.Tensor | list[list[int]] | None,
+        *,
+        encoder_metadata: dict[str, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
-        hidden_states = self.input_norm(x.to(device=self.device), self.dtype)
+        hidden_states = self.input_norm(
+            x.to(device=self.device, non_blocking=True), self.dtype
+        )
         hidden_states = self.patch_embed(hidden_states)
 
-        if self.apply_vit_abs_pos_embed:
-            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
+        if encoder_metadata is None:
+            assert grid_thw is not None
+            grid_thw_list = (
+                grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
+            )
+            encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+
+        pos_embeds = encoder_metadata.get("pos_embeds")
+        if pos_embeds is not None:
             hidden_states = hidden_states + pos_embeds
-        rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw)
 
-        # RDNA3 (gfx11) specific bug workaround: torch.repeat_interleave triggers
-        # kernel crashes. We attempt the operation and catch the RuntimeError
-        # to switch to a vectorized cumsum + searchsorted approach.
-        try:
-            cu_seqlens = torch.repeat_interleave(
-                grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
-            ).cumsum(
-                dim=0,
-                dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
-            )
-            cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
-        except RuntimeError:
-            logger.warning(
-                "torch.repeat_interleave not executable, "
-                "switching to vectorized searchsorted implementation."
-            )
-            repeat_counts = grid_thw[:, 0]
-            values = grid_thw[:, 1] * grid_thw[:, 2]
-            repeat_cumsum = repeat_counts.cumsum(0)
-            total_items = repeat_cumsum[-1].item()
+        cu_seqlens = encoder_metadata["cu_seqlens"]
+        assert cu_seqlens is not None
+        rotary_pos_emb_cos = encoder_metadata["rotary_pos_emb_cos"]
+        rotary_pos_emb_sin = encoder_metadata["rotary_pos_emb_sin"]
+        assert rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None
+        max_seqlen = encoder_metadata["max_seqlen"]
+        sequence_lengths = encoder_metadata.get("sequence_lengths")
 
-            indices = torch.searchsorted(
-                repeat_cumsum,
-                torch.arange(total_items, device=grid_thw.device),
-                right=True,
-            )
-            cu_seqlens = values[indices].cumsum(
-                dim=0,
-                dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
-            )
-            cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
-
-        # Move cu_seqlens to GPU; grid_thw may be on CPU during profile_run
-        # and FA3 vit attention requires cu_seqlens on CUDA.
-        cu_seqlens = async_tensor_h2d(cu_seqlens, self.device)
         hidden_states = hidden_states.unsqueeze(1)
-        rotary_pos_emb_cos = rotary_pos_emb_cos.to(hidden_states.device)
-        rotary_pos_emb_sin = rotary_pos_emb_sin.to(hidden_states.device)
-
-        # Recompute cu_seqlens in numpy from grid_thw to avoid GPU->CPU sync
-        grid_thw_np = grid_thw.cpu().numpy()
-        cu_seqlens_np = np.repeat(
-            grid_thw_np[:, 1] * grid_thw_np[:, 2], grid_thw_np[:, 0]
-        ).cumsum(axis=0, dtype=np.int32)
-        cu_seqlens_np = np.concatenate([np.zeros(1, dtype=np.int32), cu_seqlens_np])
-        max_seqlen_val = 0
-        if self.attn_backend in _MAX_SEQLEN_BACKENDS:
-            max_seqlen_val = int(np.diff(cu_seqlens_np).max())
-        # Kept on the host: the attention wrappers read it with `.item()`.
-        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32, device="cpu")
-        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
-            self.attn_backend,
-            cu_seqlens_np,
-            self.device,
-        )
 
         hidden_states_list = []
         deepstack_visual_indexes = self.deepstack_visual_indexes
@@ -1907,6 +1872,117 @@ class Qwen3OmniMoeAudioEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         return self.audio_tower.forward_transformer(hidden_states, metadata)
 
 
+class _Qwen3OmniAudioCudaGraphAdapter(Qwen3OmniMoeAudioEncoderCudaGraphMixin):
+    """SupportsEncoderCudaGraph adapter for the Qwen3-Omni audio tower."""
+
+    def __init__(self, host: "Qwen3OmniMoeThinkerForConditionalGeneration") -> None:
+        self.audio_tower = host.audio_tower
+        self.config = host.config
+        self._parse_and_validate_audio_input = host._parse_and_validate_audio_input
+
+
+class _Qwen3OmniVisionCudaGraphAdapter(Qwen2VLEncoderCudaGraphMixin):
+    """SupportsEncoderCudaGraph adapter for the Qwen3-Omni vision tower."""
+
+    def __init__(self, host: "Qwen3OmniMoeThinkerForConditionalGeneration") -> None:
+        self._host = host
+        self.visual = host.visual
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        visual = self.visual
+        if (
+            isinstance(visual, StageMissingLayer)
+            or visual.attn_backend == AttentionBackendEnum.TORCH_SDPA
+            or any(
+                getattr(blk.attn.attn, "_fp8_dynamic_scale", False)
+                for blk in visual.blocks
+            )
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=self._host.config.vision_config.out_hidden_size,
+            )
+        mm_config = self._host.vllm_config.model_config.get_multimodal_config()
+        modalities = [
+            m for m in ("image", "video") if mm_config.get_limit_per_prompt(m)
+        ]
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=[
+                "pixel_values",
+                "pos_embeds",
+                "rotary_pos_emb_cos",
+                "rotary_pos_emb_sin",
+                "cu_seqlens",
+                "max_seqlen",
+                "sequence_lengths",
+            ],
+            padding_logics=MMEncoderAttention.get_cu_seqlens_padding_logics(
+                visual.attn_backend, "cu_seqlens"
+            ),
+            out_hidden_size=visual.out_hidden_size,
+            max_frames_per_video=(
+                self.get_max_frames_per_video() if "video" in modalities else 1
+            ),
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        model_config = self._host.vllm_config.model_config
+        info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+        assert isinstance(info, Qwen3OmniMoeThinkerProcessingInfo)
+        mm_config = model_config.get_multimodal_config()
+        return info.get_num_frames_with_most_features(
+            seq_len=model_config.max_model_len,
+            num_videos=mm_config.get_limit_per_prompt("video"),
+            max_frames_per_video=_MAX_VIDEO_FRAMES_FOR_CUDAGRAPH,
+        )
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        if (
+            self._host.vllm_config.compilation_config.encoder_cudagraph_max_frames_per_batch
+            is None
+        ):
+            max_frames_per_batch = min(
+                max_frames_per_batch,
+                max(max_batch_size, token_budget // _VISION_TOKENS_PER_FRAME_SLOT),
+            )
+        return super().prepare_encoder_cudagraph_capture_inputs(
+            token_budget,
+            max_batch_size,
+            max_frames_per_batch,
+            device,
+            dtype,
+            path,
+            axis_keys,
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        # Leave cu_seqlens unpadded here so the manager pads to the captured
+        # buffer size and falls back to eager if replay frames exceed it.
+        grid_thw_list = self._get_grid_thw_by_modality(mm_kwargs)
+        metadata = self.visual.prepare_encoder_metadata(grid_thw_list)
+        return EncoderCudaGraphReplayBuffers(
+            values=metadata
+            | {"pixel_values": self._get_pixel_values_by_modality(mm_kwargs)}
+        )
+
+
 class Qwen3OmniMoeConditionalGenerationMixin(Qwen2_5OmniConditionalGenerationMixin):
     def _process_audio_input(
         self,
@@ -1939,7 +2015,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     SupportsEagle3,
     Qwen3OmniMoeConditionalGenerationMixin,
     SupportsTranscription,
-    Qwen3OmniMoeAudioEncoderCudaGraphMixin,
+    SupportsMultiTowerEncoderCudaGraph,
 ):
     is_3d_moe_weight: ClassVar[bool] = True
     supports_mm_device_do_normalize = True
@@ -2042,6 +2118,12 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
+        )
+
+    def get_encoder_cudagraph_towers(self) -> Sequence[SupportsEncoderCudaGraph]:
+        return (
+            _Qwen3OmniAudioCudaGraphAdapter(self),
+            _Qwen3OmniVisionCudaGraphAdapter(self),
         )
 
     def _get_deepstack_input_embeds(
