@@ -70,6 +70,7 @@ def test_frontend_and_install_envs_are_not_compile_factors(
         "VLLM_USE_RUST_FRONTEND": "1",
         "VLLM_USE_RUST_BENCH": "1",
         "VLLM_RUST_FRONTEND_PATH": "/opt/vllm-rs",
+        "VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S": "0.1",
     }
     for name, value in frontend_envs.items():
         monkeypatch.setenv(name, value)

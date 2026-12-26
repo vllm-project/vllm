@@ -922,12 +922,17 @@ class AsyncLLM(EngineClient):
         # P0 multi-modal sender ("shadow") cache; None for text-only models.
         mm_processor_cache = renderer.mm_processor_cache
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+        yield_interval = envs.VLLM_V1_OUTPUT_PROC_YIELD_INTERVAL_S
 
         async def output_handler():
+            last_yield = time.monotonic()
             try:
                 while True:
                     # 1) Pull EngineCoreOutputs from the EngineCore.
+                    will_suspend = engine_core.outputs_queue.empty()
                     outputs = await engine_core.get_output_async()
+                    if will_suspend:
+                        last_yield = time.monotonic()
                     num_outputs = len(outputs.outputs)
 
                     iteration_stats = (
@@ -966,6 +971,7 @@ class AsyncLLM(EngineClient):
                         # Allow other asyncio tasks to run between chunks
                         if end < num_outputs:
                             await asyncio.sleep(0)
+                            last_yield = time.monotonic()
 
                         # 3) Abort any reqs that finished due to stop strings.
                         if processed_outputs.reqs_to_abort:
@@ -985,6 +991,16 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
+
+                    # Getting an already queued output does not suspend, so
+                    # yield once the budget has elapsed to bound event-loop
+                    # stalls while still batching outputs across steps.
+                    if (
+                        not engine_core.outputs_queue.empty()
+                        and time.monotonic() - last_yield >= yield_interval
+                    ):
+                        await asyncio.sleep(0)
+                        last_yield = time.monotonic()
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")
