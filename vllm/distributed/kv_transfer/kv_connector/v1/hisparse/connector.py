@@ -98,12 +98,10 @@ class HiSparseConnectorScheduler:
         *,
         async_speculative: bool,
         draft_kv_lookahead: int = 0,
-        import_step_tokens: int = 0,
     ) -> None:
         self.coordinator: HiSparseCoordinator | None = None
         self.async_speculative = async_speculative
         self.draft_kv_lookahead = draft_kv_lookahead
-        self.import_step_tokens = import_step_tokens
         self.requests: dict[str, Request] = {}
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
@@ -248,13 +246,6 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     and speculative_config is not None
                 ),
                 draft_kv_lookahead=vllm_config.num_lookahead_tokens,
-                import_step_tokens=(
-                    1
-                    + vllm_config.num_speculative_tokens
-                    + vllm_config.num_lookahead_tokens
-                    if vllm_config.num_speculative_tokens
-                    else 0
-                ),
             )
             max_model_len = vllm_config.model_config.max_model_len
             steady_concurrency = get_hisparse_steady_state_concurrency(
@@ -278,7 +269,6 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.bind_coordinator(
             get_hisparse_coordinator(
                 kv_cache_manager,
-                import_step_tokens=self.connector_scheduler.import_step_tokens,
                 num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
             )
         )
@@ -350,13 +340,13 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert request_ids is None or isinstance(request_ids, list)
         attn_metadata = kwargs.get("attn_metadata")
         assert attn_metadata is None or isinstance(attn_metadata, dict)
+        num_tokens = int(kwargs.get("num_tokens") or 0)
         self.connector_worker.start_step(
-            metadata,
-            request_state_indices,
-            request_ids,
-            num_tokens=int(kwargs.get("num_tokens") or 0),
+            metadata, request_state_indices, request_ids, num_tokens=num_tokens
         )
-        self.connector_worker.prepare_forward(attn_metadata)
+        self.connector_worker.prepare_forward(
+            attn_metadata, num_tokens, len(request_ids or ())
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         return

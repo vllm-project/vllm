@@ -28,6 +28,8 @@ def validate_remote_parallel_config(
             "Remote NixlConnector PCP+DCP does not span the full PCP group. "
             f"Remote PCP/DCP={remote_pcp_size}/{remote_dcp_size}."
         )
+    # Replicated-KV PCP peers expose PCP rank 0 for transfers and notifications.
+    # The remaining PCP ranks report send completions locally.
     if (local_pcp_size > 1 and local_dcp_size == 1 and remote_dcp_size > 1) or (
         remote_pcp_size > 1 and remote_dcp_size == 1 and local_dcp_size > 1
     ):
@@ -93,7 +95,6 @@ def check_remote_pp_supported(
         )
     if (
         worker.pp_size > 1
-        or worker._has_mamba
         or (worker._is_hma_required and (worker.use_mla or worker._is_csa_linear))
         or worker.dcp_size > 1
         or nixl_agent_meta.dcp_size > 1
@@ -101,8 +102,8 @@ def check_remote_pp_supported(
     ):
         raise NotImplementedError(
             "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-            "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
-            "only for attention KV without MLA or CSA-linear caches."
+            "consumer without DCP or mixed-memory KV caches, and no MLA or "
+            "CSA-linear caches under HMA."
         )
 
 

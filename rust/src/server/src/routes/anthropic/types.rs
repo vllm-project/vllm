@@ -27,7 +27,7 @@ pub(in crate::routes) struct MessagesInput {
 
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct MessagesRequest {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     pub(super) input: MessagesInput,
     pub(super) max_tokens: u32,
     pub(super) min_tokens: Option<u32>,
@@ -92,7 +92,7 @@ pub(super) enum ContextEdit {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum InputMessage {
-    System { content: TextContent },
+    System { content: SystemContent },
     User { content: UserContent },
     Assistant { content: AssistantContent },
 }
@@ -112,6 +112,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Content<T> {
 }
 
 pub(super) type TextContent = Content<TextBlock>;
+pub(super) type SystemContent = Content<SystemBlock>;
 pub(super) type UserContent = Content<UserInputBlock>;
 pub(super) type AssistantContent = Content<AssistantInputBlock>;
 pub(super) type ToolResultContent = Content<ToolResultBlock>;
@@ -124,6 +125,30 @@ pub(super) enum TextBlock {
         #[expect(dead_code, reason = "Prefix caching is automatic")]
         cache_control: Option<IgnoredAny>,
     },
+}
+
+/// Block of a system message inside `messages`. The top-level `system` prompt
+/// takes [`TextBlock`] only.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum SystemBlock {
+    Text {
+        text: String,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
+    ToolAddition {
+        tool: AddedTool,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum AddedTool {
+    ToolReference { name: String },
+    ToolDefinition { definition: ClientTool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,7 +244,7 @@ pub(super) struct ClientTool {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ToolChoice {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
     pub(super) disable_parallel_tool_use: Option<bool>,

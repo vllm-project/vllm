@@ -7,7 +7,6 @@ Module names mirror the checkpoint, so `model.visual.<name>` loads into
 `q_proj`/`k_proj`/`v_proj` load into one fused `qkv_proj`.
 """
 
-from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
 
@@ -264,7 +263,6 @@ class Inkling2VisionEncoder(nn.Module):
         """Load `model.visual.*` checkpoint tensors with that prefix stripped."""
         params = dict(self.named_parameters())
         loaded: set[str] = set()
-        qkv_shards: Counter[str] = Counter()
         for name, weight in weights:
             for shard, proj in enumerate(("q_proj", "k_proj", "v_proj")):
                 if f".self_attn.{proj}." in name:
@@ -274,11 +272,10 @@ class Inkling2VisionEncoder(nn.Module):
                     default_weight_loader(
                         param.data[shard * size : (shard + 1) * size], weight
                     )
-                    qkv_shards[name] += 1
                     break
             else:
                 if name not in params:
                     raise ValueError(f"Unexpected vision checkpoint tensor: {name}")
                 default_weight_loader(params[name], weight)
-                loaded.add(name)
-        return loaded | {name for name, count in qkv_shards.items() if count == 3}
+            loaded.add(name)
+        return loaded

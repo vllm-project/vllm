@@ -307,8 +307,15 @@ class BenchmarkConfig:
     sparse_mla_route: SparseMLAPrefillRoute | None = None
     sparse_mla_dense_mha_max_seq_len: int | None = None
     sparse_mla_masked_mha_max_seq_len: int | None = None
-    sparse_mla_topk_pattern: str = "random"  # "random", "prefix", "sliding_window"
+    # "random", "prefix", "sliding_window"
+    sparse_mla_topk_pattern: str = "random"
     num_splits: int | None = None  # FlashAttention split-K (0=auto, 1=disabled)
+    # Sparse MLA top-k width. None keeps the runner default (2048). The padded
+    # FlashMLA baseline requires a multiple of 128.
+    index_topk: int | None = None
+    # Force the FlashMLA sparse small-head kernel for A/B benchmarking:
+    # "native" always uses the ETAP kernel, "padded" always pads to 64 heads.
+    flashmla_small_head_kernel: str | None = None
 
 
 @dataclass(slots=True)

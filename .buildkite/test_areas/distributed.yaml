@@ -28,6 +28,7 @@ steps:
   - pytest -v -s tests/distributed/test_pipeline_partition.py
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
+  - pytest -v -s tests/distributed/aux_output_connector/test_fields.py
   - pytest -v -s tests/distributed/test_pp_group_cls.py
   mirror:
     amd:
@@ -43,8 +44,10 @@ steps:
       - vllm/distributed
       - tests/distributed
       - vllm/platforms/rocm.py
+      - vllm/model_executor/models/qwen3_dflash.py
       commands:
       - pytest -v -s tests/distributed/test_comm_ops.py
+      - pytest -v -s tests/distributed/test_dspark_fc_columns.py
       - pytest -v -s tests/distributed/test_cpu_all_reduce.py
       - pytest -v -s tests/distributed/test_pipeline_partition.py
       - pytest -v -s tests/distributed/test_shm_broadcast.py
@@ -65,10 +68,14 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
+  - tests/distributed/test_sharded_nixl_engine.py
+  - tests/distributed/test_sharded_nixl_trainer.py
   commands:
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
   mirror:
     amd:
       automatic_shard: true
@@ -87,6 +94,8 @@ steps:
       - tests/model_executor/model_loader/test_load_plan.py
       - tests/distributed/test_sharded_rdt_producer.py
       - tests/distributed/test_sharded_rdt_trainer.py
+      - tests/distributed/test_sharded_nixl_engine.py
+      - tests/distributed/test_sharded_nixl_trainer.py
       - vllm/platforms/rocm.py
       # The allocator policy decides whether the arena `_pin_arena` registers is
       # registrable at all: #69994 turned on expandable segments from these
@@ -100,6 +109,8 @@ steps:
       - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
       - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
       - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
 
 - label: ":nvidia: (L4) Distributed DP Basic"
   key: distributed-dp-tests-2-gpus
@@ -117,27 +128,31 @@ steps:
   - vllm/v1/engine/
   - vllm/v1/worker/
   - tests/v1/distributed
-  - tests/entrypoints/serve/instrumentator/readiness/
+  - tests/entrypoints/e2e/serve/instrumentator/readiness/
   - vllm/entrypoints/serve/instrumentator/health.py
-  - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/utils.py
+  - vllm/entrypoints/rl/online/api_router.py
+  - vllm/model_executor/model_loader/weight_checksum.py
+  - tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
-  - pytest -v -s tests/entrypoints/serve/instrumentator/readiness/test_ready_multi_gpu.py
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/readiness/test_ready_multi_gpu.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - >-
     pytest -v -s
     tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py::test_moe_mtp_dp_survives_idle_transitions
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py
-  - DP_SIZE=2 pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - DP_SIZE=2 pytest -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   # Batch-sharded sampling requires TP=2
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
+  - pytest -v -s tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py -m distributed
   mirror:
     amd:
       label: ":amd: (MI355) Distributed DP Basic"
@@ -147,6 +162,8 @@ steps:
       timeout_in_minutes: 45
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - vllm/distributed/
       - "!vllm/distributed/kv_transfer/"
@@ -156,12 +173,48 @@ steps:
       - vllm/v1/engine/
       - vllm/v1/worker/
       - tests/v1/distributed
-      - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+      - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
       - tests/v1/e2e/general/test_sharded_sampling.py
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/
+      - vllm/entrypoints/rl/online/api_router.py
+      - vllm/model_executor/model_loader/weight_checksum.py
+      - tests/entrypoints/e2e/rl/state_transitions/test_weight_checker.py
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/layernorm_kernels.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/per_token_group_quant.cu
+      - csrc/rocm/attention_dispatch.cu
+      - csrc/rocm/attention_kernels.cuh
+      - csrc/rocm/generate_paged_attn.py
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_llmm1.cu
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
+      - csrc/cuda_utils_kernels.cu
+      - csrc/cuda_utils.h
+      - csrc/cumem_allocator.cpp
+      - csrc/cumem_allocator_compat.h
 
 - label: ":nvidia: (L4) Distributed Compile + RPC"
   key: distributed-compile-rpc-tests-2-gpus
@@ -181,11 +234,11 @@ steps:
   - vllm/v1/worker/
   - tests/compile/test_wrapper.py
   - tests/compile/test_aot_compile.py
-  - tests/entrypoints/llm/test_collective_rpc.py
+  - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
-  - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
   - pytest -v -s tests/compile/test_aot_compile.py::test_load_on_another_device
   mirror:
@@ -207,10 +260,10 @@ steps:
       - vllm/v1/engine/
       - vllm/v1/worker/
       - tests/compile/test_wrapper.py
-      - tests/entrypoints/llm/test_collective_rpc.py
+      - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+      - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
       - pytest -v -s tests/compile/test_wrapper.py
 
 - label: ":nvidia: (L4) Distributed Torchrun + Shutdown"
@@ -479,6 +532,7 @@ steps:
   - vllm/distributed/
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed/test_pp_transport.py
+  - vllm/v1/worker/gpu/pp_utils.py
   - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_eplb_execute.py
   commands:
@@ -543,6 +597,14 @@ steps:
       - vllm/v1/executor/uniproc_executor.py
       - vllm/v1/worker/gpu_worker.py
       - vllm/platforms/rocm.py
+      - vllm/models/muse_spark/amd/mono/
+      - tests/distributed/test_muse_spark_drafter_fp8_kv.py
+      - vllm/models/ergo/amd/
+      - vllm/v1/worker/gpu/sample/batch_shard.py
+      - vllm/v1/worker/gpu/sample/gumbel.py
+      - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+      - vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+      - tests/models/ergo/test_amd_markov_fp32.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
@@ -551,6 +613,8 @@ steps:
       # Logs each process group's teardown, to locate the exit-time abort.
       - export TORCH_CPP_LOG_LEVEL=INFO
       - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
+      - pytest -v -s tests/distributed/test_muse_spark_drafter_fp8_kv.py -m 'distributed(num_gpus=8)'
+      - pytest -v -s tests/models/ergo/test_amd_markov_fp32.py -m 'distributed(num_gpus=8)'
 
 # Key kept from the former A100 step's mirror for job history and retries.
 - label: ':amd: (MI355) Distributed'
@@ -660,7 +724,7 @@ steps:
     tests/models/hy_v4/test_sequence_parallel.py
   mirror:
     amd:
-      label: ":amd: (MI355) HY4 Distributed"
+      label: ":amd: (MI355) HY4 and ShardQ Distributed"
       dind: false
       device: mi355_2
       num_devices: 2
@@ -672,6 +736,9 @@ steps:
       source_file_dependencies:
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
+      - vllm/models/deepseek_v32/
+      - vllm/models/kimi_k3/amd/
+      - vllm/models/mistral/amd/
       - vllm/model_executor/layers/attention/
       - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
       - vllm/v1/attention/backends/mla/indexer.py
@@ -684,6 +751,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       - tests/utils.py
+      - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
       - tests/models/hy_v4/test_shardq_sinks.py
       - tests/models/hy_v4/test_sequence_parallel.py
       - tests/models/test_hyv4_rocm.py
@@ -691,6 +759,59 @@ steps:
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_shardq_sinks.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_sequence_parallel.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v32/test_shardq_sequence_parallel.py -k rocm
+
+- label: ":nvidia: (H100) Context Parallel Core (2 GPUs)"
+  key: cp-correctness-2xh100
+  device: h100
+  num_devices: 2
+  optional: false
+  soft_fail: false
+  automatic_shard: false
+  source_file_dependencies:
+    - vllm/v1/worker/gpu/pcp_manager.py
+    - vllm/v1/worker/gpu/cp_utils.py
+    - vllm/v1/worker/cp_utils.py
+    - vllm/v1/attention/ops/pcp.py
+    - vllm/v1/attention/ops/dcp.py
+    - vllm/v1/attention/ops/cp_common.py
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/mla_attention.py
+    - vllm/v1/worker/gpu/block_table.py
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/attention/backends/mla/flashmla.py
+    - vllm/v1/attention/backends/flashinfer.py
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/distributed/test_cp_correctness.py
+
+- label: ":nvidia: (B200) Sparse MLA Context Parallel Core (2 GPUs)"
+  key: cp-sparse-correctness-2xb200
+  device: b200-k8s
+  num_devices: 2
+  automatic_shard: false
+  optional: false
+  soft_fail: false
+  timeout_in_minutes: 25
+  source_file_dependencies:
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/models/deepseek_v32/
+    - vllm/models/glm5next/
+    - vllm/v1/attention/
+    - vllm/v1/worker/gpu/
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s tests/distributed/test_cp_correctness.py
+      -k test_glm53_sparse_pcp_dcp
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
@@ -704,6 +825,7 @@ steps:
     - pytest -v -s tests/distributed/test_context_parallel.py
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
+    - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
     - pytest -v -s tests/v1/distributed/test_dbo.py
     # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
@@ -746,6 +868,9 @@ steps:
       - tests/models/test_muse_spark_rocm_mono.py
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
+      - vllm/models/ergo/
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/test_mega_moe.py
       - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
       - vllm/models/muse_spark/common/layers.py
       - tests/v1/e2e/general/test_rocm_aiter_custom_ar.py
@@ -766,6 +891,7 @@ steps:
       - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
       - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'distributed(num_gpus=2)'
 
 # Plain NCCL 2-GPU tests (no SM90/NVLink required).
 - label: ":nvidia: (L4) [Nightly] Distributed Features"
@@ -922,7 +1048,7 @@ steps:
 
 - label: ":nvidia: (L4) [Nightly] Distributed 2-Node"
   key: 2-node-test-4-gpus
-  timeout_in_minutes: 30
+  timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
   num_devices: 2
   num_nodes: 2
@@ -939,13 +1065,13 @@ steps:
   commands:
     - >-
       ./.buildkite/scripts/run-multi-node-test.sh /vllm-workspace 2 2 $IMAGE_TAG
-      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
-      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
-      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=0 --dp-master-addr=192.168.10.10 --dp-master-port=12345 --enforce-eager &&
+      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
+      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
+      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=0 --dp-master-addr=node0 --dp-master-port=12345 --enforce-eager &&
       VLLM_MULTI_NODE=1 pytest -v -s tests/distributed/test_pipeline_parallel.py"
-      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
-      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
-      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=1 --dp-master-addr=192.168.10.10 --dp-master-port=12345 --enforce-eager"
+      "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
+      NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=node0 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
+      python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=1 --dp-master-addr=node0 --dp-master-port=12345 --enforce-eager"
 
 - label: ":nvidia: (L4) [Nightly] Pipeline + Context Parallelism"
   key: pipeline-context-parallelism-4-gpus
@@ -969,6 +1095,7 @@ steps:
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/
   - tests/v1/distributed/test_pp_dp_v2.py
+  - vllm/v1/engine/core.py
   - vllm/benchmarks/forward/
   - tests/benchmarks/test_forward_cli.py
   commands:
@@ -1000,6 +1127,8 @@ steps:
       - vllm/v1/attention/backends/
       - vllm/v1/attention/selector.py
       - tests/distributed/
+      - tests/v1/distributed/test_pp_dp_v2.py
+      - vllm/v1/engine/core.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
@@ -1079,6 +1208,8 @@ steps:
       timeout_in_minutes: 30
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - vllm/entrypoints/cli/preload.py
       - vllm/preload/
@@ -1086,6 +1217,42 @@ steps:
       - vllm/model_executor/layers/fused_moe/expert_map_manager.py
       - tests/model_executor/model_loader/test_weight_cache.py
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/attention/dsa/topk/top_k_per_row.cu
+      - csrc/attention/merge_attn_states.cu
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/layernorm_kernels.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_llmm1.cu
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
+      commands:
+      # The Mooncake Store mirror runs the ROCm store test.
+      - >-
+        VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
+        tests/model_executor/model_loader/test_weight_cache.py
+        -m 'distributed(num_gpus=1) or distributed(num_gpus=2)'
+        --deselect tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_compile_cache_store_e2e_rocm
 
 - label: ":nvidia: (B200) Distributed Preload with Mooncake Store"
   key: preload-mooncake-store-2xb200
@@ -1098,10 +1265,12 @@ steps:
   - .buildkite/scripts/check-kv-connectors.sh
   - requirements/test/kv_connectors_cuda.txt
   - tests/model_executor/model_loader/test_weight_cache.py
+  - vllm/config/model_share.py
   - vllm/distributed/mooncake_store.py
   - vllm/entrypoints/cli/preload.py
   - vllm/preload/
   - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
+  - vllm/model_executor/model_loader/model_share_loader.py
   commands:
   # Mooncake ships in the CI image (hash-locked); verify, never install.
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
@@ -1109,3 +1278,62 @@ steps:
     pytest -v -s
     tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_warmup_cache_store_e2e
     tests/model_executor/model_loader/test_weight_cache.py::test_d2d_weight_seeding_cross_host
+    tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_e2e
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Distributed Preload with Mooncake Store"
+      dind: false
+      device: mi355_2
+      num_devices: 2
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
+      source_file_dependencies:
+      - .buildkite/scripts/check-kv-connectors.sh
+      - tests/model_executor/model_loader/test_weight_cache.py
+      - vllm/distributed/mooncake_store.py
+      - vllm/entrypoints/cli/preload.py
+      - vllm/preload/
+      - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
+      - vllm/model_executor/warmup/kernel_warmup.py
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/attention/dsa/topk/top_k_per_row.cu
+      - csrc/attention/merge_attn_states.cu
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/layernorm_kernels.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_llmm1.cu
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
+      commands:
+      - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+      # ROCm has no FlashInfer autotune table; the store test's counterpart
+      # shares AITER's compiled kernels instead.
+      - >-
+        VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
+        tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_compile_cache_store_e2e_rocm
