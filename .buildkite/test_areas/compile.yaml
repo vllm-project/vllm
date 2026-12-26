@@ -148,6 +148,7 @@ steps:
 # 6-layer DeepSeek-V3 FP8 requires ~37.5 GiB weights alone (exceeds 35GB MIG).
 - label: ":nvidia: (H100) Fusion E2E Quick (DeepSeek-V3)"
   key: fusion-e2e-quick-deepseek-v3-h100
+  gpu_memory_gib: 39
   automatic_shard: true
   timeout_in_minutes: 20
   working_dir: "/vllm-workspace/"
@@ -361,6 +362,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Fusion E2E TP2 AR-RMS Config Sweep"
   key: fusion-e2e-tp2-ar-rms-config-sweep-h100
+  gpu_memory_gib: 8
   automatic_shard: true
   timeout_in_minutes: 30
   working_dir: "/vllm-workspace/"

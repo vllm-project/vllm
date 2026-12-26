@@ -644,6 +644,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features Examples"
   key: distributed-examples-2xh100
+  gpu_memory_gib: 26
   timeout_in_minutes: 30
   device: h100
   optional: true
@@ -812,6 +813,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100

@@ -197,6 +197,7 @@ steps:
 
 - label: ":nvidia: (H100) BF16x3 Router GEMM Kernels"
   key: kernels-bf16x3-router-gemm-h100
+  gpu_memory_gib: 4
   automatic_shard: true
   timeout_in_minutes: 20
   device: h100
@@ -646,6 +647,7 @@ steps:
 
 - label: ":nvidia: (H100) MLA Kernel Test"
   key: kernels-flashmla-test-h100
+  gpu_memory_gib: 32
   automatic_shard: true
   timeout_in_minutes: 25
   device: h100
@@ -1354,6 +1356,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] DeepEP FP8 MoE Kernels"
   key: kernels-fp8-moe-test-2xh100
+  gpu_memory_gib: 10
   automatic_shard: true
   timeout_in_minutes: 45
   device: h100

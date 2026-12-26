@@ -970,6 +970,7 @@ steps:
 # No AMD mirror: tests/models/deepseek_v41/nvidia/ is NVIDIA SM80/SM90-only.
 - label: ":nvidia: (H100) [Nightly] DeepSeek-V4.1 SM80 and SM90 Decode (1 GPU)"
   key: dsv41-nvidia-sm80-sm90-decode-1gpu
+  gpu_memory_gib: 6
   optional: true
   automatic_shard: true
   timeout_in_minutes: 30
