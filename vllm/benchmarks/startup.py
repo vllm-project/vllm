@@ -370,8 +370,6 @@ def _bench_server(args: argparse.Namespace) -> None:
                         row["server_log"] = str(log_path)
                     session.trust_env = False
                     server = ServerProcess(cmd, [], show_stdout=True, session=session)
-                    if server.is_server_ready(timeout=1.0):
-                        raise RuntimeError(f"{server.server_address} already answers")
                     server.start(log=log, dev_mode=False)
                     try:
                         server.wait_until_ready(
