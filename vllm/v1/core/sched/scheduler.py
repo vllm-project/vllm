@@ -602,6 +602,15 @@ class Scheduler(SchedulerInterface):
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
 
+    @property
+    def can_pad_spec_decode(self) -> bool:
+        """Whether a 1-token waiting chunk can be padded to `1 + num_spec_tokens`."""
+        return (
+            self.num_spec_tokens > 0
+            and self.dynamic_sd_lookup is None
+            and self.num_sampled_tokens_per_step > 0
+        )
+
     def _validate_prefill_chunk_alignment(self) -> None:
         """Reject configs under which an aligned prefill could never advance."""
         alignment = self.prefill_chunk_alignment
@@ -1519,8 +1528,7 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
-                        and self.num_sampled_tokens_per_step > 0
+                        self.can_pad_spec_decode
                         and num_new_tokens == 1
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)

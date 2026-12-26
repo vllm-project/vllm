@@ -9,6 +9,7 @@ import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
@@ -1015,3 +1016,186 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def _make_prefill_aware_runner_output(
+    scheduler: Scheduler,
+    scheduler_output: SchedulerOutput,
+    token_id: int = 1,
+) -> ModelRunnerOutput:
+    """Emit a sampled token only once a request finishes computing its prompt."""
+    req_ids = list(scheduler_output.num_scheduled_tokens)
+    sampled = [
+        [token_id]
+        if scheduler.requests[rid].num_computed_tokens
+        >= scheduler.requests[rid].num_tokens
+        else []
+        for rid in req_ids
+    ]
+    return ModelRunnerOutput(
+        req_ids=req_ids,
+        sampled_token_ids=sampled,
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[None for _ in req_ids],
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_pp_microbatch_cap_spec_decode_prefix_hit_no_deadlock(
+    async_scheduling: bool,
+):
+    """A full prefix-cache hit (1 uncached token) with pad_spec_decode needs
+    1 + num_spec_tokens; PPMicrobatchCap must not cap token_budget below it."""
+    scheduler = create_scheduler(
+        async_scheduling=async_scheduling,
+        num_speculative_tokens=3,
+        speculative_method="ngram_gpu",
+        num_blocks=64,
+        block_size=16,
+        max_num_batched_tokens=512,
+        enable_prefix_caching=True,
+    )
+    scheduler.use_pp = True
+    if async_scheduling:
+        scheduler.decode_stagger = 2
+        scheduler.skip_idle_steps = True
+    scheduler.pp_microbatch_cap = PPMicrobatchCap(scheduler, pp_size=2, min_tokens=2)
+
+    # Warm the prefix cache with a 17-token prompt (1 full 16-token block).
+    (warm,) = create_requests(1, 17, max_tokens=1, req_ids=["warm"], same_prompt=True)
+    scheduler.add_request(warm)
+    for _ in range(6):
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0
+        scheduler.update_from_output(
+            out, _make_prefill_aware_runner_output(scheduler, out)
+        )
+        if warm.is_finished():
+            break
+    assert warm.is_finished() and warm.num_computed_tokens == 17
+
+    # Re-send the same 17-token prompt (16 cached + 1 uncached -> padded to 4)
+    # with a short bystander queued behind it.
+    (victim,) = create_requests(
+        1, 17, max_tokens=1, req_ids=["victim"], same_prompt=True
+    )
+    (bystander,) = create_requests(1, 4, max_tokens=1, req_ids=["bystander"])
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(victim) == 16
+    scheduler.add_request(victim)
+    scheduler.add_request(bystander)
+
+    padded_seen = False
+    for _ in range(10):
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0, "PP microbatch cap deadlocked"
+        if out.num_scheduled_tokens.get(
+            "victim"
+        ) == 4 and out.scheduled_spec_decode_tokens.get("victim") == [-1, -1, -1]:
+            padded_seen = True
+        scheduler.update_from_output(
+            out, _make_prefill_aware_runner_output(scheduler, out)
+        )
+        if victim.is_finished() and bystander.is_finished():
+            break
+    assert padded_seen, "expected pad_spec_decode to pad victim to 1 + 3 tokens"
+    assert victim.is_finished() and bystander.is_finished()
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_pp_microbatch_cap_spec_decode_running_decode_and_one_tok_prompt(
+    async_scheduling: bool,
+):
+    """A 1-token waiting prompt behind a running decode triggers pad_spec_decode
+    even without prefix caching and must not starve under small min_tokens."""
+    scheduler = create_scheduler(
+        async_scheduling=async_scheduling,
+        num_speculative_tokens=3,
+        speculative_method="ngram_gpu",
+        num_blocks=64,
+        block_size=16,
+        max_num_batched_tokens=512,
+        enable_prefix_caching=False,
+    )
+    scheduler.use_pp = True
+    if async_scheduling:
+        scheduler.decode_stagger = 2
+        scheduler.skip_idle_steps = True
+    scheduler.pp_microbatch_cap = PPMicrobatchCap(scheduler, pp_size=2, min_tokens=2)
+
+    # Advance a request into the decode phase so scheduler.running holds a decode.
+    (decoder,) = create_requests(1, 16, max_tokens=6, req_ids=["decoder"])
+    scheduler.add_request(decoder)
+    for _ in range(4):
+        out = scheduler.schedule()
+        assert out.total_num_scheduled_tokens > 0
+        scheduler.update_from_output(
+            out, _make_prefill_aware_runner_output(scheduler, out)
+        )
+        if decoder.num_output_tokens >= 1:
+            break
+    assert decoder in scheduler.running and decoder.num_output_tokens >= 1
+
+    # Under async PP with decode_stagger=2, step past the staggered idle slot so
+    # `decoder` is eligible on the very next step when `one_tok` arrives.
+    if async_scheduling:
+        next_step = scheduler.current_step + 1
+        if next_step < decoder.next_decode_eligible_step:
+            idle_out = scheduler.schedule()
+            if idle_out.total_num_scheduled_tokens > 0:
+                scheduler.update_from_output(
+                    idle_out, _make_prefill_aware_runner_output(scheduler, idle_out)
+                )
+
+    # Enqueue a 1-token prompt; on the next step with decoder running, it pads
+    # to 4 tokens and must be admitted without stalling.
+    (one_tok,) = create_requests(1, 1, max_tokens=1, req_ids=["one_tok"])
+    scheduler.add_request(one_tok)
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens.get("decoder") == (4 if async_scheduling else 1)
+    assert out.num_scheduled_tokens.get("one_tok") == 4
+    assert out.scheduled_spec_decode_tokens.get("one_tok") == [-1, -1, -1]
+    scheduler.update_from_output(out, _make_prefill_aware_runner_output(scheduler, out))
+    assert one_tok.is_finished()
+
+
+def test_pp_microbatch_cap_spec_decode_floor_conditions():
+    """Verify spec_pad_floor respects num_spec_tokens, dynamic_sd_lookup,
+    num_sampled_tokens_per_step, num_prefill_lookahead, decode tokens, and
+    the caller's overall budget ceiling."""
+    scheduler = _create_async_pp_scheduler(num_spec=3, pp_size=2, num_blocks=100)
+    cap = _pp_cap(scheduler, 2)
+    (req,) = create_requests(1, 1, max_tokens=1, req_ids=["one_tok"])
+    scheduler.add_request(req)
+
+    # Floor rises to 1 + num_spec_tokens (= 4) when pad_spec_decode is active.
+    assert scheduler.can_pad_spec_decode is True
+    assert cap.apply(512) == 4
+    # Caller's overall budget ceiling is still respected.
+    assert cap.apply(3) == 3
+
+    # Larger num_prefill_lookahead still wins over 1 + num_spec_tokens.
+    scheduler.num_prefill_lookahead = 6
+    assert cap.apply(512) == 6
+    scheduler.num_prefill_lookahead = 0
+
+    # Floor is skipped when pad_spec_decode is disabled (dynamic SD or diffusion).
+    scheduler.dynamic_sd_lookup = [3, 2, 1]
+    assert scheduler.can_pad_spec_decode is False
+    assert cap.apply(512) == 2
+    scheduler.dynamic_sd_lookup = None
+
+    orig_sampled = scheduler.num_sampled_tokens_per_step
+    scheduler.num_sampled_tokens_per_step = 0
+    assert scheduler.can_pad_spec_decode is False
+    assert cap.apply(512) == 2
+    scheduler.num_sampled_tokens_per_step = orig_sampled
+
+    # With a running decode (4 tokens), cap + decode leaves 4 tokens for the
+    # 1-token waiting prompt to pad to 1 + num_spec_tokens without stalling.
+    (running_req,) = create_requests(1, 16, max_tokens=4, req_ids=["decode_req"])
+    running_req.num_computed_tokens = 16
+    running_req.spec_token_ids = [-1, -1, -1]
+    scheduler.running.append(running_req)
+    assert cap.apply(512) == 8
