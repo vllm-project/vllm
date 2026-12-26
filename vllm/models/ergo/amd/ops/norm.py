@@ -13,6 +13,18 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..akr_glue import step_rows
 
+# The largest step whose routed and shared expert partials the stock boundary
+# all-reduces in one call on gfx950 without xGMI (MI350P), where decode-size
+# all-reduces over PCIe are latency-bound; for larger ones the concatenation
+# costs more than the launch it saves.
+PACKED_MAX_ROWS = 1024
+
+# The largest stock all-reduce, in bytes, that the fused boundary replaces on
+# gfx950 without xGMI (MI350P). AITER's all-reduce changes kernels above 1 MiB:
+# up to there it loses to the fused kernel over PCIe, from there on it is
+# several times faster (TP4 and TP8, without `AITER_FLY_AR=1`).
+PCIE_FUSED_MAX_BYTES = 1 << 20
+
 
 @triton.jit
 def _residual_norm_kernel(
@@ -160,6 +172,23 @@ class AllReduceBoundary:
     def __init__(self, route: str) -> None:
         self.route = route
         self.comms: list | None = None
+        # Set by the model on gfx950 without xGMI: the fused route serves steps
+        # whose stock all-reduce is at most `fused_max_bytes`, and the stock path
+        # reduces both partials of up to `packed_max_rows` rows in one call.
+        self.fused_max_bytes: int | None = None
+        self.packed_max_rows = 0
+
+    def _packs(self, branch: torch.Tensor, shared: torch.Tensor | None) -> bool:
+        return shared is not None and branch.shape[0] <= self.packed_max_rows
+
+    def fuses(self, branch: torch.Tensor, shared: torch.Tensor | None) -> bool:
+        """Whether the fused route serves a step of this size."""
+        if not step_rows(branch.shape[0], shared is not None):
+            return False
+        if self.fused_max_bytes is None:
+            return True
+        message = branch.nbytes * (2 if self._packs(branch, shared) else 1)
+        return message <= self.fused_max_bytes
 
     def __call__(
         self,
@@ -176,7 +205,7 @@ class AllReduceBoundary:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         args = (branch, residual, post_weight, branch_coef, residual_coef)
         args += (next_weight, eps, shared, shared_scale)
-        if self.comms and step_rows(branch.shape[0], shared is not None):
+        if self.comms and self.fuses(branch, shared):
             from amd_kernels.norm import allreduce_residual_norm_blocker
 
             comm = self.comms[dbo_current_ubatch_id()]
@@ -184,9 +213,17 @@ class AllReduceBoundary:
             # amd_kernels route `ergo_boundary_attn` / `ergo_boundary_ffn`
             if covered(self.route, reason):
                 return comm.allreduce_residual_norm(*args, next_input=next_input)
-        branch = tensor_model_parallel_all_reduce(branch)
-        if shared is not None:
-            shared = tensor_model_parallel_all_reduce(shared)
+        if self._packs(branch, shared):
+            # One 2-D all-reduce sums both partials (the nvidia path's). The
+            # shared expert's output is normed after the reduction, so it rides
+            # along rather than being added to the branch.
+            branch, shared = tensor_model_parallel_all_reduce(
+                torch.cat((branch, shared))
+            ).chunk(2)
+        else:
+            branch = tensor_model_parallel_all_reduce(branch)
+            if shared is not None:
+                shared = tensor_model_parallel_all_reduce(shared)
         return residual_norm(
             branch,
             *args[1:7],

@@ -113,7 +113,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 1-288 | `moe_experts` |
 | `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
-| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
+| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384); on gfx950 without xGMI (MI350P) at most 64, or 32 with a shared-expert term, and none at TP8 with `AITER_FLY_AR=1` | |
 | `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |

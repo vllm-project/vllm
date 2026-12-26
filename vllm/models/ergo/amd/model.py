@@ -44,7 +44,9 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enable
 from ..configs import ErgoConfig
 from .akr_glue import (
     ROUTES,
+    boundary_blocker,
     check_package,
+    pcie_only_gfx950,
     prepared,
     replicated_vocab_table_enabled,
 )
@@ -53,7 +55,12 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
-from .ops.norm import AllReduceBoundary, residual_norm
+from .ops.norm import (
+    PACKED_MAX_ROWS,
+    PCIE_FUSED_MAX_BYTES,
+    AllReduceBoundary,
+    residual_norm,
+)
 
 logger = init_logger(__name__)
 
@@ -308,6 +315,21 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
                 layer.ffn_boundary = None
+        tp = get_tp_group()
+        pcie_only = pcie_only_gfx950(tp)
+        if pcie_only:
+            for layer in layers:
+                for boundary in (layer.attn_boundary, layer.ffn_boundary):
+                    if boundary is not None:
+                        boundary.fused_max_bytes = PCIE_FUSED_MAX_BYTES
+                        boundary.packed_max_rows = PACKED_MAX_ROWS
+            logger.info_once(
+                "Ergo boundaries on gfx950 without xGMI: fused all-reduce for "
+                "messages up to %d KiB, one all-reduce for both expert partials up "
+                "to %d rows",
+                PCIE_FUSED_MAX_BYTES >> 10,
+                PACKED_MAX_ROWS,
+            )
         layers = [
             m
             for m in layers
@@ -320,13 +342,14 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             return  # only sequence parallelism defers the reductions
         from amd_kernels.norm import prepare_ergo_boundary_comm
 
-        tp = get_tp_group()
         device = torch.device("cuda", torch.accelerator.current_device_index())
+        reason = boundary_blocker(tp, pcie_only)
         comms = []
         for _ in range(self.num_ubatches):
             comm = prepared(
                 "ergo_boundary",
-                prepare_ergo_boundary_comm(
+                reason
+                or prepare_ergo_boundary_comm(
                     tp.rank_in_group,
                     tp.cpu_group,
                     device,

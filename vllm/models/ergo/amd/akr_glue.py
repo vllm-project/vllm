@@ -62,6 +62,22 @@ def step_rows(m: int, shared: bool = True) -> bool:
     return 0 < m <= MAX_ROWS
 
 
+def boundary_blocker(tp: Any, pcie_only: bool) -> str | None:
+    """Why the boundary routes stay on the stock path at every size for TP group
+    `tp`, or None: over PCIe (`pcie_only`, from `pcie_only_gfx950`) AITER's
+    FlyDSL one-shot all-reduce (`AITER_FLY_AR=1`) and `residual_norm` beat the
+    fused kernel at TP8. At TP4 the one-shot ends at 55 rows, where AITER's next
+    kernel is slower than the fused one. AITER agrees across ranks on whether
+    the one-shot is on."""
+    if not pcie_only or tp.world_size != 8:
+        return None
+    comm = tp.device_communicator
+    aiter = comm.aiter_ar_comm if comm.use_aiter_allreduce else None
+    if aiter is None or getattr(aiter.aiter_ca, "_fly_oneshot", None) is None:
+        return None
+    return "AITER's one-shot all-reduce is faster on gfx950 without xGMI"
+
+
 def prepared(route: str, handle: Any) -> Any:
     """A `prepare_<op>` result: the handle, or None after logging the reason
     the entry gave."""
@@ -79,6 +95,35 @@ def replicated_vocab_table_enabled() -> bool:
     cfg = get_current_vllm_config_or_none()
     akr = None if cfg is None else cfg.kernel_config.amd_kernels
     return akr is not None and akr.ergo_replicated_vocab_table
+
+
+def pcie_only_gfx950(tp: Any) -> bool:
+    """Whether TP group `tp` runs on one host whose GPUs are gfx950 without xGMI
+    links between them (MI350P: PCIe only). The same on every rank, and False
+    when the link query fails on any of them. Collective over `tp.cpu_group` on
+    gfx950."""
+    import torch
+    import torch.distributed as dist
+
+    from vllm.distributed.parallel_state import in_the_same_node_as
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import on_gfx950, pcie_links_only
+
+    if not on_gfx950():
+        return False
+    # Physical ids identify GPUs only within a host.
+    if not all(in_the_same_node_as(tp.cpu_group)):
+        return False
+    physical_id = current_platform.visible_device_id_to_physical_device_id(
+        torch.accelerator.current_device_index()
+    )
+    physical_ids: list = [None] * tp.world_size
+    dist.all_gather_object(physical_ids, physical_id, group=tp.cpu_group)
+    # The query can fail on some ranks only; ranks that then took different
+    # all-reduces would hang.
+    links_ok: list = [None] * tp.world_size
+    dist.all_gather_object(links_ok, pcie_links_only(physical_ids), group=tp.cpu_group)
+    return all(links_ok)
 
 
 # The `amd_kernels` entries each Ergo route calls, to tell an `amd_kernels` that

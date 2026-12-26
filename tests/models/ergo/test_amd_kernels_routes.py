@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's amd_kernels routes on gfx950 with `amd_kernels`: the weights
 `shared_ffn` computes on, the packed `wo` the projection route computes on,
-and the activations the routed experts run on."""
+the activations the routed experts run on, and the steps the boundary routes
+leave to the stock all-reduce on PCIe-only GPUs."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -256,3 +258,106 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+PCIE, XGMI = {"hops": 2, "type": 1}, {"hops": 1, "type": 2}
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="amdsmi topology")
+@pytest.mark.parametrize(
+    "gfx950, one_host, link, peers_ok, expected",
+    [
+        (True, True, PCIE, True, True),  # MI350P
+        (True, True, XGMI, True, False),  # MI355X
+        (True, False, PCIE, True, False),  # ranks on two hosts
+        (False, True, PCIE, True, False),  # other archs
+        (True, True, None, True, False),  # the query fails on this rank
+        (True, True, PCIE, False, False),  # the query fails on another rank
+    ],
+)
+def test_pcie_only_gfx950(monkeypatch, gfx950, one_host, link, peers_ok, expected):
+    """Only gfx950 GPUs of one host without xGMI between them, and only when
+    every rank's link query says so."""
+    from vllm.distributed import parallel_state
+    from vllm.models.ergo.amd import akr_glue
+    from vllm.platforms import rocm
+
+    class QueryError(Exception):
+        pass
+
+    def link_type(a, b):
+        if link is None:
+            raise QueryError
+        return link
+
+    def all_gather_object(out, obj, group=None):
+        if isinstance(obj, bool):  # the ranks' link results
+            out[:] = [obj] + [peers_ok] * (len(out) - 1)
+        else:  # their physical ids
+            out[:] = range(len(out))
+
+    for name, value in {
+        "_ON_GFX950": gfx950,
+        "amdsmi_init": lambda: None,
+        "amdsmi_shut_down": lambda: None,
+        "amdsmi_get_processor_handles": lambda: list(range(8)),
+        "amdsmi_topo_get_link_type": link_type,
+        "AmdSmiException": QueryError,
+    }.items():
+        monkeypatch.setattr(rocm, name, value)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        parallel_state, "in_the_same_node_as", lambda pg: [True, one_host]
+    )
+    tp = SingleRankGroup()
+    tp.world_size = 8
+    assert akr_glue.pcie_only_gfx950(tp) is expected
+
+
+@pytest.mark.parametrize(
+    "pcie_only, one_shot, ranks, blocked",
+    [
+        (True, True, 8, True),
+        (True, False, 8, False),  # no AITER_FLY_AR
+        (True, True, 4, False),  # TP4
+        (False, True, 8, False),  # xGMI
+    ],
+)
+def test_boundary_blocker(pcie_only, one_shot, ranks, blocked):
+    """The boundary routes are off at every size only where AITER's one-shot
+    all-reduce runs over eight PCIe-only GPUs."""
+    from vllm.models.ergo.amd import akr_glue
+
+    tp = SingleRankGroup()
+    tp.world_size = ranks
+    tp.use_aiter_allreduce = True
+    engine = object() if one_shot else None
+    tp.aiter_ar_comm = SimpleNamespace(aiter_ca=SimpleNamespace(_fly_oneshot=engine))
+    assert (akr_glue.boundary_blocker(tp, pcie_only) is not None) == blocked
+
+
+@pytest.mark.parametrize(
+    "pcie_only, with_shared, fused",
+    [
+        (False, True, [1, 4, 32, 33, 64, 65, 112, 1025, 4096]),
+        (False, False, [4, 32, 33, 64, 65, 112, 4096]),
+        # 1 MiB is 64 rows, or 32 when both partials share the message.
+        (True, True, [1, 4, 32]),
+        (True, False, [4, 32, 33, 64]),
+    ],
+)
+def test_boundary_sizes(pcie_only, with_shared, fused):
+    """On PCIe-only GPUs the fused boundary serves the steps whose stock
+    all-reduce is at most 1 MiB, counting both partials where they are packed."""
+    from vllm.models.ergo.amd.ops import norm
+
+    boundary = norm.AllReduceBoundary("ergo_boundary_ffn")
+    if pcie_only:
+        boundary.fused_max_bytes = norm.PCIE_FUSED_MAX_BYTES
+        boundary.packed_max_rows = norm.PACKED_MAX_ROWS
+    served = []
+    for rows in (1, 4, 32, 33, 64, 65, 112, 1025, 4096):
+        x = torch.empty(rows, 8192, dtype=torch.bfloat16, device="meta")
+        if boundary.fuses(x, x if with_shared else None):
+            served.append(rows)
+    assert served == fused
