@@ -147,7 +147,7 @@ class BaseModelLoader(ABC):
                     model_config=model_config,
                     prefix=prefix,
                 )
-                check_parallel_groups_used(model, vllm_config.parallel_config)
+                check_parallel_groups_used(model)
                 time_after_load = time.perf_counter()
                 logger.info_once(
                     "Initializing model took %.6f seconds",
