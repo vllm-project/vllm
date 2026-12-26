@@ -59,6 +59,7 @@ def _enum_items(
     init_item: Callable[[Any], None] | None = None,
 ) -> list[Any]:
     """Run Level Zero's two-call count-then-fill enumeration pattern."""
+    assert pyzes is not None
     count = ctypes.c_uint32(0)
     if (
         enum_fn(*args, ctypes.byref(count), None) != pyzes.ZE_RESULT_SUCCESS
@@ -92,10 +93,12 @@ def is_zes_available() -> bool:
 
 
 def get_drivers() -> list[Any]:
+    assert pyzes is not None
     return _enum_items(pyzes.zesDriverGet, pyzes.zes_driver_handle_t)
 
 
 def get_device_properties(handle: Any) -> Any:
+    assert pyzes is not None
     props = _make_struct(
         pyzes.zes_device_properties_t,
         pyzes.ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES,
@@ -109,6 +112,7 @@ def get_device_properties(handle: Any) -> Any:
 
 
 def get_pci_address(handle: Any) -> tuple[int, int, int, int] | None:
+    assert pyzes is not None
     pci_props = _make_struct(
         pyzes.zes_pci_properties_t,
         pyzes.ZES_STRUCTURE_TYPE_PCI_PROPERTIES,
@@ -131,13 +135,16 @@ def get_pci_bdf(handle: Any) -> str | None:
 
 
 def get_subdevice_properties(handle: Any) -> list[Any]:
+    zes = pyzes
+    assert zes is not None
+
     def _init_subdevice_prop(prop: Any) -> None:
-        prop.stype = pyzes.ZES_STRUCTURE_TYPE_SUBDEVICE_EXP_PROPERTIES
+        prop.stype = zes.ZES_STRUCTURE_TYPE_SUBDEVICE_EXP_PROPERTIES
         prop.pNext = None
 
     return _enum_items(
-        pyzes.zesDeviceGetSubDevicePropertiesExp,
-        pyzes.zes_subdevice_exp_properties_t,
+        zes.zesDeviceGetSubDevicePropertiesExp,
+        zes.zes_subdevice_exp_properties_t,
         handle,
         init_item=_init_subdevice_prop,
     )
@@ -145,6 +152,7 @@ def get_subdevice_properties(handle: Any) -> list[Any]:
 
 def get_gpu_devices() -> list[ZesGpuInfo]:
     """Enumerate physical GPU devices sorted in core Level Zero PCI BDF order."""
+    assert pyzes is not None
     gpus: list[ZesGpuInfo] = []
     for driver in get_drivers():
         for dev in _enum_items(pyzes.zesDeviceGet, pyzes.zes_device_handle_t, driver):
@@ -224,6 +232,7 @@ def get_physical_devices(
 def find_device_index_by_uuid(
     uuid_str: str, root_gpus: list[ZesGpuInfo] | None = None
 ) -> int:
+    assert pyzes is not None
     raw_uuid = uuid.UUID(uuid_str).bytes
     zes_uuid = pyzes.zes_uuid_t()
     for i, b in enumerate(raw_uuid):
@@ -266,6 +275,7 @@ def get_device_uuid(handle: Any, subdevice_id: int | None = None) -> str:
 
 
 def get_device_total_memory(handle: Any, subdevice_id: int | None = None) -> int | None:
+    assert pyzes is not None
     mem_handles = _enum_items(
         pyzes.zesDeviceEnumMemoryModules, pyzes.zes_mem_handle_t, handle
     )
