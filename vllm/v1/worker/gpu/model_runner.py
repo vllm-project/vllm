@@ -75,6 +75,7 @@ from vllm.model_executor.offloader import (
     get_offloader,
     set_offloader,
 )
+from vllm.model_executor.specialized_decode import build_decode_executor
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import (
@@ -508,6 +509,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+        self.decode_executor = build_decode_executor(self.model, self.vllm_config)
         if self.pp_handler is not None:
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
@@ -938,6 +940,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+        if self.decode_executor is not None:
+            self.decode_executor.bind_caches()
 
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
@@ -2358,6 +2362,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        # Common to eager and replay, independent of the sampling path.
+        if not dummy_run and self.decode_executor is not None:
+            self.decode_executor.after_step()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2742,6 +2749,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         free_before_shutdown(self.vllm_config)
         if hasattr(self, "model_state"):
             del self.model_state
+        self.decode_executor = None
         # Detach the layer-level KV/state cache tensors before dropping the
         # models; the model objects can outlive this runner.
         # Their compiled modules' bytecode hooks would keep them alive: by the
