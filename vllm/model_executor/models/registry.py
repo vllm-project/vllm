@@ -31,7 +31,7 @@ from vllm.config import (
 )
 from vllm.logger import init_logger
 from vllm.logging_utils import logtime
-from vllm.tasks import ScoreType
+from vllm.tasks import PoolingTask, ScoreType
 from vllm.transformers_utils.dynamic_module import try_get_class_from_dynamic_module
 from vllm.utils.file_utils import atomic_writer
 from vllm.utils.hashing import safe_hash
@@ -66,6 +66,7 @@ from .interfaces_base import (
     get_default_seq_pooling_type,
     get_default_tok_pooling_type,
     get_score_type,
+    get_supported_pooling_tasks,
     is_pooling_model,
     is_text_generation_model,
 )
@@ -1054,6 +1055,7 @@ class _ModelInfo:
     attn_type: AttnTypeStr
     default_seq_pooling_type: SequencePoolingType
     default_tok_pooling_type: TokenPoolingType
+    supported_pooling_tasks: tuple[PoolingTask, ...] | None
     score_type: ScoreType
     supports_multimodal: bool
     supports_multimodal_raw_input_only: bool
@@ -1084,6 +1086,7 @@ class _ModelInfo:
             is_pooling_model=is_pooling_model(model),
             default_seq_pooling_type=get_default_seq_pooling_type(model),
             default_tok_pooling_type=get_default_tok_pooling_type(model),
+            supported_pooling_tasks=get_supported_pooling_tasks(model),
             attn_type=get_attn_type(model),
             score_type=get_score_type(model),
             supports_multimodal=supports_multimodal(model),

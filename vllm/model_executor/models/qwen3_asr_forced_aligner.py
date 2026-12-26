@@ -21,7 +21,9 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
 
-@default_pooling_type(tok_pooling_type="ALL")
+@default_pooling_type(
+    tok_pooling_type="ALL", supported_pooling_tasks=("token_classify",)
+)
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3ASRMultiModalProcessor,
     info=Qwen3ASRProcessingInfo,

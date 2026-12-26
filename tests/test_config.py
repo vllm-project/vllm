@@ -4975,6 +4975,12 @@ def test_s3_url_different_model_and_tokenizer(mock_pull_files):
             "Pooling models with causal attn and LAST/ALL pooling support chunked prefill.",  # noqa: E501
         ),
         (
+            "Cloudflare/clef-flash",
+            "hybrid",
+            True,
+            "Pooling models with causal attn and LAST/ALL pooling support chunked prefill.",  # noqa: E501
+        ),
+        (
             "Qwen/Qwen2.5-Math-PRM-7B",
             "decoder",
             False,
@@ -5103,8 +5109,32 @@ def test_is_chunked_prefill_supported(
         (
             "internlm/internlm2-1_8b-reward",
             "decoder",
-            True,
-            "Pooling models with causal attn and LAST/ALL pooling support prefix caching.",  # noqa: E501
+            False,
+            "Pooling models with causal attn and token-only pooling do not support prefix caching.",  # noqa: E501
+        ),
+        (
+            "Cloudflare/clef-flash",
+            "hybrid",
+            False,
+            "Pooling models with hybrid attn do not support prefix caching.",
+        ),
+        (
+            "Cloudflare/clef-omni",
+            "decoder",
+            False,
+            "Pooling models with causal attn and token-only pooling do not support prefix caching.",  # noqa: E501
+        ),
+        (
+            "Qwen/Qwen2.5-Math-RM-72B",
+            "decoder",
+            False,
+            "Pooling models with causal attn and token-only pooling do not support prefix caching.",  # noqa: E501
+        ),
+        (
+            "Qwen/Qwen3-ForcedAligner-0.6B",
+            "decoder",
+            False,
+            "Pooling models with causal attn and token-only pooling do not support prefix caching.",  # noqa: E501
         ),
         (
             "BAAI/bge-base-en",
@@ -5196,6 +5226,67 @@ def test_is_prefix_caching_supported(
     with caplog_vllm.at_level(level=logging.DEBUG, logger="vllm"):
         assert model_config.is_prefix_caching_supported == expected_result
     assert reason in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
+    ("model_id", "is_hybrid"),
+    [
+        ("Cloudflare/clef-flash", True),
+        ("Cloudflare/clef-omni", False),
+    ],
+)
+def test_token_only_pooling_disables_prefix_caching_by_default(
+    model_id: str, is_hybrid: bool
+):
+    from vllm.engine.arg_utils import EngineArgs
+
+    config = EngineArgs(
+        model=model_id,
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+    ).create_engine_config()
+    assert config.model_config.is_hybrid is is_hybrid
+    assert config.cache_config.enable_prefix_caching is False
+    if is_hybrid:
+        assert config.cache_config.mamba_block_size == 4096
+
+
+def test_token_task_disables_prefix_caching_by_default():
+    from vllm.engine.arg_utils import EngineArgs
+
+    config = EngineArgs(
+        model="Qwen/Qwen3-Embedding-0.6B",
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+        pooler_config=PoolerConfig(task="token_embed"),
+    ).create_engine_config()
+    assert config.cache_config.enable_prefix_caching is False
+
+
+def test_hybrid_sequence_pooling_disables_prefix_caching_by_default():
+    from vllm.engine.arg_utils import EngineArgs
+
+    config = EngineArgs(
+        model="Qwen/Qwen3.5-0.8B",
+        runner="pooling",
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+    ).create_engine_config()
+    assert config.model_config.attn_type == "hybrid"
+    assert config.model_config.pooler_config.seq_pooling_type == "LAST"
+    assert config.cache_config.enable_prefix_caching is False
+
+
+def test_sequence_pooling_keeps_prefix_caching_by_default():
+    from vllm.engine.arg_utils import EngineArgs
+
+    config = EngineArgs(
+        model="Qwen/Qwen3-Embedding-0.6B",
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+    ).create_engine_config()
+    assert config.model_config.is_prefix_caching_supported is True
+    assert config.cache_config.enable_prefix_caching is True
 
 
 def test_replace_keeps_compile_factors_with_blocked_fp8_weights(tmp_path):

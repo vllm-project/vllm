@@ -2490,7 +2490,9 @@ class ModelConfig:
                 return "encoder_only"
             else:
                 is_causal = getattr(self.hf_config, "is_causal", True)
-                return "encoder_only" if not is_causal else self._model_info.attn_type
+                if not is_causal:
+                    return "encoder_only"
+                return "hybrid" if self.is_hybrid else self._model_info.attn_type
         elif self.is_hybrid:
             return "hybrid"
         elif self.is_attention_free:
@@ -2513,7 +2515,7 @@ class ModelConfig:
                 )
                 return False
 
-            if attn_type == "decoder":
+            if attn_type in ("decoder", "hybrid"):
                 if (
                     pooler_config.seq_pooling_type in ("MEAN", "CLS")
                     or pooler_config.tok_pooling_type == "STEP"
@@ -2534,8 +2536,7 @@ class ModelConfig:
                     )
                     return True
 
-            # vllm currently does not have pooling models using hybrid,
-            # attention_free or encoder_decoder attn types.
+            # Pooling models with attention_free or encoder_decoder attn types.
             return attn_type != "encoder_decoder"
         else:
             # for generative models
@@ -2559,6 +2560,12 @@ class ModelConfig:
                 )
                 return False
 
+            if attn_type == "hybrid":
+                logger.debug(
+                    "Pooling models with hybrid attn do not support prefix caching."
+                )
+                return False
+
             if attn_type == "decoder":
                 if (
                     pooler_config.seq_pooling_type in ("MEAN", "CLS")
@@ -2571,17 +2578,33 @@ class ModelConfig:
                         pooler_config.tok_pooling_type,
                     )
                     return False
-                else:
-                    logger.debug(
-                        "Pooling models with causal attn and %s/%s pooling "
-                        "support prefix caching.",
-                        pooler_config.seq_pooling_type,
-                        pooler_config.tok_pooling_type,
-                    )
-                    return True
 
-            # vllm currently does not have pooling models using hybrid,
-            # attention_free or encoder_decoder attn types.
+                supported_tasks = self._model_info.supported_pooling_tasks
+                if pooler_config.task in (
+                    "token_embed",
+                    "token_classify",
+                ) or (
+                    supported_tasks
+                    and all(
+                        task in ("token_embed", "token_classify")
+                        for task in supported_tasks
+                    )
+                ):
+                    logger.debug(
+                        "Pooling models with causal attn and token-only pooling "
+                        "do not support prefix caching."
+                    )
+                    return False
+
+                logger.debug(
+                    "Pooling models with causal attn and %s/%s pooling "
+                    "support prefix caching.",
+                    pooler_config.seq_pooling_type,
+                    pooler_config.tok_pooling_type,
+                )
+                return True
+
+            # attention_free and encoder_decoder pooling models.
             return False
         else:
             # for generative models
