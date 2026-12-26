@@ -303,6 +303,38 @@ async def test_commit_without_session_update_returns_error(model_name):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
+async def test_binary_frame_returns_error_and_keeps_session(model_name):
+    """Test that a binary frame (e.g. raw PCM) returns an error event and the
+    session stays usable, instead of the connection being torn down."""
+    server_args = ["--enforce-eager", "--max-model-len", "2048"]
+
+    if model_name.startswith("mistralai"):
+        server_args += MISTRAL_FORMAT_ARGS
+
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
+        ws_url = _get_websocket_url(remote_server)
+        async with websockets.connect(ws_url) as ws:
+            event = await receive_event(ws, timeout=30.0)
+            assert event["type"] == "session.created"
+
+            await ws.send(np.zeros(1600, dtype=np.int16).tobytes())
+
+            event = await receive_event(ws, timeout=10.0)
+            assert event["type"] == "error"
+            assert event["code"] == "invalid_frame"
+
+            await send_event(
+                ws,
+                {"type": "input_audio_buffer.commit", "final": True},
+            )
+
+            event = await receive_event(ws, timeout=10.0)
+            assert event["type"] == "error"
+            assert event["code"] == "model_not_validated"
+
+
+@pytest.mark.asyncio
 async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks):
     """`language` and `prompt` from session.update must reach the Qwen3-ASR
     realtime prompt as `get_generation_prompt()` builds it for
