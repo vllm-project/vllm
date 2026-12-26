@@ -16,11 +16,10 @@ the state or one write slot. Per batch row `n` and head `h`::
 
 One NVRTC-compiled kernel per (T, tile). State rows are independent, so a
 head's 64 rows are split over `64 / rows` CTAs (more CTAs for small batches,
-where CAKE runs one CTA per head); every global load of the prologue (state
-rows, all k / q / v / a / b of the window) is issued before the first use; the
-snapshots are written with coalesced 16-byte stores; and any T compiles to a
-static program (CAKE has static programs for T = 1, 4 and 8 only, so a window
-of six tokens runs its generic runtime-T program). Per row the arithmetic is
+where CAKE runs one CTA per head); short Blackwell windows overlap projection
+loads with the state index lookup. Snapshots use coalesced 16-byte stores.
+Any T compiles to a static program. CAKE has static programs only for T = 1,
+4 and 8, so a six-token window runs its generic program. Per row the arithmetic is
 CAKE's lane-owns-rows body, op for op: the lane width of the CAKE program the
 call would select, the same FP32 FMA chains and the same shuffle order.
 
@@ -88,11 +87,21 @@ __device__ __forceinline__ float2 fmul2(float2 a, float2 b) {
 #endif
 }
 
+// NVRTC 13.0 fits four CTAs per SM at 128 registers per thread.
+// Forcing that limit on 13.2 and 13.5 spills state to local memory.
+#define LARGE_VERIFY (T_STEPS == 3 && ROWS_PER_CTA == 64 && RPL == 2 && LANES == 4)
+#if (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) && LARGE_VERIFY && \
+    __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 0
+#define GDP_LAUNCH_BOUNDS __launch_bounds__(THREADS, 4)
+#else
+#define GDP_LAUNCH_BOUNDS __launch_bounds__(THREADS)
+#endif
+
 // One CTA = ROWS_PER_CTA state rows of one (batch row, head); LANES lanes per
 // row, lane u owns columns u*4 + 4*LANES*c + {0..3} (c < NCH) of RPL rows. Per
 // row the op sequence is CAKE's lane-owns-rows body with the same lane width:
 // one f32x2 FMA chain over the lane's columns, then xor-shuffle sums 1, 2(, 4).
-extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recur(
+extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
     const u16* __restrict__ q, const u16* __restrict__ k, const u16* __restrict__ v,
     const u16* __restrict__ a, const u16* __restrict__ b,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
@@ -119,24 +128,41 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
   const int h = blockIdx.x - n * heads;
   const int row_base = blockIdx.y * ROWS_PER_CTA;
   const long long r = read_idx[n];
-  if (r < 0 || r >= pool_size) return;
+  // Issue the independent projection loads while read_idx is in
+  // flight. Only the state access depends on the slot being in range.
+  // On the two-warp verify tile SM100 also benefits at seven tokens.
+  // Keep larger tiles on their existing schedule.
+  constexpr bool short_verify =
+      (T_STEPS == 6 || (__CUDA_ARCH__ == 1000 && T_STEPS == 7)) &&
+      ROWS_PER_CTA == 16 && RPL == 1 && LANES == 4;
+  constexpr bool overlap = (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) &&
+                           ((T_STEPS >= 3 && T_STEPS <= 5) || short_verify);
+  const bool valid = r >= 0 && r < pool_size;
+  if (!overlap && !valid) return;
   const int g = tid / LANES, u = tid % LANES;
-  const long long head_off = (long long)h * ss_h + (long long)(row_base + g * RPL) * ss_v + u * 4;
+  // On the large SM100 three-token tile a warp owns 16 rows. Group g
+  // takes row g within each of two contiguous eight-row stripes so the
+  // groups of a warp access adjacent rows at each snapshot store.
+  constexpr bool striped = __CUDA_ARCH__ == 1000 && LARGE_VERIFY;
+  constexpr int row_step = striped ? 32 / LANES : 1;
+  const int row = (g / row_step) * (RPL * row_step) + g % row_step;
+  const long long head_off = (long long)h * ss_h + (long long)(row_base + row) * ss_v + u * 4;
 
   float2 S[RPL][NPR];
-  {
+  auto load_state = [&]() {
     const float* sp = state + r * ss_p + head_off;
 #pragma unroll
     for (int i = 0; i < RPL; ++i)
 #pragma unroll
       for (int c = 0; c < NCH; ++c) {
-        const float4 x = *reinterpret_cast<const float4*>(sp + i * ss_v + c * 4 * LANES);
+        const float4 x = *reinterpret_cast<const float4*>(sp + i * row_step * ss_v + c * 4 * LANES);
         S[i][2 * c] = make_float2(x.x, x.y);
         S[i][2 * c + 1] = make_float2(x.z, x.w);
       }
-  }
+  };
+  if (!overlap) load_state();
 
-  // Every global load of the prologue is issued before any of them is used.
+  // Issue independent projection loads before evaluating the gates.
   const int warp = tid >> 5, lane = tid & 31;
   constexpr int NWARPS = THREADS / 32;
   constexpr int NV_ALL = NVEC + T_STEPS;
@@ -166,8 +192,10 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
   u16 braw = 0, araw = 0;
   int sraw = -1;
   float dtb = 0.0f, a_log = 0.0f;
-  if (tid < NVEC) {
-    const int t = tid / NHH, j = tid - t * NHH;
+  // Let another warp evaluate beta alongside warp zero's decay gate.
+  const unsigned bi = overlap && NWARPS > 1 ? tid - (striped ? 64 : 32) : tid;
+  if (bi < NVEC) {
+    const int t = bi / NHH, j = bi - t * NHH;
     braw = b[n * sb_n + t * sb_t + j * sb_j + h * sb_h];
   }
   if (tid < T_STEPS) {
@@ -176,6 +204,23 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
     a_log = A_log[h];
     if (use_scatter) sraw = scatter[n * sc_n + tid * sc_t];
   }
+  if (overlap && !valid) return;
+  auto eval_gates = [&]() {
+    // IEEE-accurate gates (libdevice expf / log1pf, IEEE division; built
+    // without --use_fast_math).
+    if (bi < NVEC) sBeta[bi] = 1.0f / (1.0f + expf(-__uint_as_float((u32)braw << 16)));
+    if (tid < T_STEPS) {
+      const float x = __uint_as_float((u32)araw << 16) + dtb;
+      float sp = x;
+      if (x <= 20.0f) sp = log1pf(expf(x));
+      sAlpha[tid] = expf((-expf(a_log)) * sp);
+      sSlot[tid] = (long long)sraw;
+    }
+  };
+  // Evaluate gates before normalizing Q/K on the striped tile and
+  // shorten the live range of the 64 state floats per thread.
+  if constexpr (striped) eval_gates();
+  else if (overlap) load_state();
 #pragma unroll
   for (int p = 0; p < PER_WARP; ++p) {
     const int vec = warp + p * NWARPS;
@@ -205,20 +250,18 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
       sV[vec][rr] = __uint_as_float((u32)vraw[p] << 16);
     }
   }
-  // IEEE-accurate gates (libdevice expf / log1pf, IEEE division; built
-  // without --use_fast_math).
-  if (tid < NVEC) sBeta[tid] = 1.0f / (1.0f + expf(-__uint_as_float((u32)braw << 16)));
-  if (tid < T_STEPS) {
-    const float x = __uint_as_float((u32)araw << 16) + dtb;
-    float sp = x;
-    if (x <= 20.0f) sp = log1pf(expf(x));
-    sAlpha[tid] = expf((-expf(a_log)) * sp);
-    sSlot[tid] = (long long)sraw;
-  }
+  if constexpr (striped) load_state();
+  else eval_gates();
   __syncthreads();
 
 #pragma unroll
   for (int t = 0; t < T_STEPS; ++t) {
+    // Let the gated norm set up its indices during the final token. On
+    // SM103 signaling at entry instead costs throughput on large grids.
+    if constexpr (overlap) {
+      if (t == T_STEPS - 1 && tid == 0)
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
     const float2 al = make_float2(sAlpha[t], sAlpha[t]);
 #pragma unroll
     for (int i = 0; i < RPL; ++i)
@@ -249,7 +292,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
         for (int i = 0; i < RPL; ++i) dot[i] += __shfl_xor_sync(0xffffffffu, dot[i], off);
 #pragma unroll
       for (int i = 0; i < RPL; ++i) {
-        const float cf = (sV[vec][g * RPL + i] - dot[i]) * beta;
+        const float cf = (sV[vec][row + i * row_step] - dot[i]) * beta;
         const float2 cf2 = make_float2(cf, cf);
 #pragma unroll
         for (int c = 0; c < NPR; ++c) S[i][c] = ffma2(kk[c], cf2, S[i][c]);
@@ -258,12 +301,14 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
     const long long slot = sSlot[t];
     if (slot >= 0 && slot < pool_size) {
       float* dp = state + slot * ss_p + head_off;
+      // Write the same columns of both stripes together on SM100.
 #pragma unroll
-      for (int i = 0; i < RPL; ++i)
-#pragma unroll
-        for (int c = 0; c < NCH; ++c)
-          *reinterpret_cast<float4*>(dp + i * ss_v + c * 4 * LANES) =
-              make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
+      for (int p = 0; p < RPL * NCH; ++p) {
+        const int i = striped ? p % RPL : p / NCH;
+        const int c = striped ? p / RPL : p % NCH;
+        *reinterpret_cast<float4*>(dp + i * row_step * ss_v + c * 4 * LANES) =
+            make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
+      }
     }
     float2 qq[NPR];
 #pragma unroll
@@ -288,7 +333,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
       float ov = o[0];
 #pragma unroll
       for (int i = 1; i < RPL; ++i) ov = (u == i) ? o[i] : ov;
-      out[n * so_n + t * so_t + h * so_h + row_base + g * RPL + u] = f2bf(ov);
+      out[n * so_n + t * so_t + h * so_h + row_base + row + u * row_step] = f2bf(ov);
     }
   }
   if (!use_scatter) {
@@ -299,7 +344,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recu
       for (int i = 0; i < RPL; ++i)
 #pragma unroll
         for (int c = 0; c < NCH; ++c)
-          *reinterpret_cast<float4*>(dp + i * ss_v + c * 4 * LANES) =
+          *reinterpret_cast<float4*>(dp + i * row_step * ss_v + c * 4 * LANES) =
               make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
     }
   }

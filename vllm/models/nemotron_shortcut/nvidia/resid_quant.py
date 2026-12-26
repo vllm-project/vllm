@@ -35,7 +35,7 @@ moves one of them into its producer and is bit-identical to the separate pass
 The kernels compute each output byte as the replaced kernels do (same
 statements per element, same reduction trees); only the work per thread, the
 NVFP4 packing and the store width differ: the gated norm loads and multiplies
-each element once and handles two (row, head) slots per thread, both quant
+each element once and handles up to two (row, head) slots per thread, both quant
 kernels convert E2M1 pairs in one instruction and store 32-bit words, and the
 boundary kernel is capped at 128 registers where it holds two residual writes
 (the MoE end), which fits two CTAs per SM.
@@ -64,6 +64,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic as _kNvfp4Dynamic,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -918,9 +919,16 @@ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.
     if T == 0:
         return q, sf
     kt = H // 64
-    n_main = triton.cdiv(T * (H // 16), RELU2_Q2_BLOCK_G)
+    # Smaller tiles keep more SMs busy on short projections.
+    block_g = RELU2_Q2_BLOCK_G
+    if x.numel() <= 2**20:
+        if current_platform.is_device_capability(103):
+            block_g = 64
+        elif current_platform.is_device_capability(100):
+            block_g = 32
+    n_main = triton.cdiv(T * (H // 16), block_g)
     _relu2_q2_kernel[(n_main + _round128(T) - T,)](
-        x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=RELU2_Q2_BLOCK_G, KT=kt,
+        x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=block_g, KT=kt,
         NKP2=triton.next_power_of_2(kt * 4), num_warps=RELU2_Q2_WARPS,
     )  # fmt: skip
     return q, sf
@@ -970,6 +978,7 @@ def _gnorm_q2_kernel(
     XBLOCK: tl.constexpr,
     KT: tl.constexpr,
     NKP2: tl.constexpr,
+    PDL: tl.constexpr,
 ):
     """RMSNormGated(norm_before_gate=False, group 64) of x * silu(z) as the
     Inductor kernel triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_
@@ -981,8 +990,8 @@ def _gnorm_q2_kernel(
     second time ((index) % (W_N * T), the same elements) and recomputes the
     product for the output (tmp15 .. tmp23), the same value as tmp9. The
     reduction keeps its [XBLOCK, 64] tile with 8 lanes x 8 values per (row,
-    head) slot (the layout fixes the tree), here with 2 slots per thread. The
-    NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
+    head) slot (the layout fixes the tree), here with one or two slots per
+    thread. The NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
     R0_BLOCK: tl.constexpr = 64
     W_N: tl.constexpr = NG * 64
     pid = tl.program_id(0)
@@ -995,6 +1004,10 @@ def _gnorm_q2_kernel(
         r0_index = tl.arange(0, R0_BLOCK)[None, :]
         r0_1 = r0_index
         x0 = xindex
+        # The recurrence can signal before it writes the final token.
+        # Wait before any loads, including when a different op precedes us.
+        if PDL:
+            tl.extra.cuda.gdc_wait()
         tmp0 = tl.load(
             X + (r0_1 + 64 * x0), xmask, eviction_policy="evict_last", other=0.0
         ).to(tl.float32)
@@ -1044,6 +1057,8 @@ def _gnorm_q2_kernel(
         _st_u32(Q + row[:, None] * (W_N // 2) + col, word, mg[:, None] & (col >= 0))
         _st_u8(SF + _sf_offsets(row, k, KT), sf8, mg)
     else:
+        if PDL:
+            tl.extra.cuda.gdc_wait()
         _zero_sf_row(SF, T + (pid - n_main), KT, NKP2)
 
 
@@ -1065,12 +1080,21 @@ def gated_norm_quant(
     if T == 0:
         return q, sf
     ng = H // 64
-    kt = H // 64
-    n_main = triton.cdiv(T * ng, GNORM_Q2_XBLOCK)
+    # One slot per thread keeps the eight-lane reduction and gives short
+    # Blackwell launches twice as many programs for non-padding rows.
+    xblock = GNORM_Q2_XBLOCK
+    pdl = False
+    if x.numel() <= 2**21 and (
+        current_platform.is_device_capability(100)
+        or current_platform.is_device_capability(103)
+    ):
+        xblock = 16
+        pdl = ng in (10, 40) and current_platform.is_arch_support_pdl()
+    n_main = triton.cdiv(T * ng, xblock)
     _gnorm_q2_kernel[(n_main + _round128(T) - T,)](
-        x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=GNORM_Q2_XBLOCK,
-        KT=kt, NKP2=triton.next_power_of_2(kt * 4), num_warps=GNORM_Q2_WARPS,
-        num_stages=1,
+        x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=xblock,
+        KT=ng, NKP2=triton.next_power_of_2(ng * 4), num_warps=GNORM_Q2_WARPS,
+        num_stages=1, PDL=pdl, launch_pdl=pdl,
     )  # fmt: skip
     return q, sf
 
@@ -1453,7 +1477,6 @@ def fc2_q8_ok(norm, projection) -> bool:
     kernel (bf16 weight, no variance-size override) and its projection takes a
     static per-tensor FP8 input (fp8_static_input_ok). Model init."""
     from vllm.model_executor.layers.layernorm import RMSNorm
-    from vllm.platforms import current_platform
 
     if not isinstance(norm, RMSNorm) or not fp8_static_input_ok(projection):
         return False

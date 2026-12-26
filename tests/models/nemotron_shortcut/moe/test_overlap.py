@@ -143,15 +143,27 @@ def test_overlap_matches_the_synchronous_transport(group, dtype, compiled):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_full_graph_replays_the_overlap(group, dtype):
+@pytest.mark.parametrize("early", [False, True])
+def test_full_graph_replays_the_overlap(group, dtype, early):
     """One capture of all stages: the experts and the finish join the side
     stream inside it."""
     moe = _moe(dtype)
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
+    moe.runner.early_experts = early
+    group.streams.clear()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = _forward(moe, routed, shared)
+        compute = torch.cuda.current_stream().cuda_stream
+        dispatch = moe.begin_staged(routed)
+        assert len(group.streams) == (2 if early else 1)
+        projection = shared * 0.5
+        dispatch = moe.receive_staged(dispatch, (projection,))
+        combine = moe.run_staged_experts(dispatch, projection)
+        output = moe.finish_staged(combine, shared)
+    gather, combine_stream = group.streams
+    assert gather != compute
+    assert combine_stream == gather
     routed.neg_()
     shared.mul_(-0.5)
 
@@ -160,6 +172,31 @@ def test_full_graph_replays_the_overlap(group, dtype):
     torch.testing.assert_close(
         output, _synchronous(moe, routed, shared), atol=0, rtol=0
     )
+
+
+def test_mtp_routing_follows_rejections_on_replay(group):
+    moe = _moe(torch.bfloat16)
+    logits = torch.randn(12, moe.n_routed_experts, device="cuda", dtype=torch.float32)
+
+    def route(x):
+        return moe.route_logit_space(x, x, moe.top_k, True)
+
+    weights, ids = route(logits)
+    rows = torch.tensor([2, 5, 8, 11], device="cuda")
+    moe.prefill_rows = rows
+    route(logits)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        masked_weights, masked_ids = route(logits)
+
+    # Reject 0, 1, 2 and 0 tokens from four three-token queries.
+    rows.copy_(torch.tensor([2, 4, 6, 11], device="cuda"))
+    graph.replay()
+    unread = torch.ones(12, device="cuda", dtype=torch.bool)
+    unread[rows] = False
+    assert torch.equal(masked_weights, weights.masked_fill(unread[:, None], 0))
+    assert torch.equal(masked_ids, ids.masked_fill(unread[:, None], -1))
+    assert torch.equal(route(logits[:4])[1], ids[:4])
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

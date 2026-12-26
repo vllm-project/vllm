@@ -48,6 +48,8 @@ def _rows(num_tokens: int, width: int, device, scale: float = 1.0) -> torch.Tens
         ((64, 1, 130), False, False, None),
         ((200, 3), False, False, None),
         ((1, 2, 63, 64, 65, 193), False, False, None),
+        # Exercise the last lane of the parallel chunk lookup and tile tails.
+        ((1, 2, 64, 65) * 16, False, False, None),
         ((200, 3), True, False, None),
         ((64, 1, 130), False, True, (10, 0, 65)),
     ],
@@ -178,13 +180,17 @@ def pdl_supported():
 
 
 @pytest.mark.parametrize("num_rows", [1, 37])
-def test_pdl_row_copies_match_indexing(pdl_supported, num_rows):
+@pytest.mark.parametrize("stride", [1, 3])
+def test_pdl_row_copies_match_indexing(pdl_supported, num_rows, stride):
     """The state gather (with the zero fill) and scatter as one PDL launch
     each equal PyTorch's indexing."""
     device = torch.device(current_platform.device_type)
     torch.manual_seed(num_rows)
     pool = torch.randn(64, HEADS, 64, 128, device=device)
-    index = torch.randperm(63, device=device)[:num_rows].add_(1).to(torch.int32)
+    slots = torch.zeros(num_rows, stride, dtype=torch.int32, device=device)
+    index = slots[:, -1]
+    index.copy_(torch.randperm(63, device=device)[:num_rows])
+    index[0] = -1
     keep = torch.rand(num_rows, device=device) < 0.6
     gathered = gdp_pdl.gather_rows(pool, index, keep)
     expected = pool[index.long()].masked_fill(~keep[:, None, None, None], 0)

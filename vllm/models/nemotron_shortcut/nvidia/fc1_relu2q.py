@@ -7,8 +7,8 @@ Without it the dense MLP / shared expert runs fc1 as FlashInfer's CuTe-DSL persi
 (`mm_fp4(backend="cute-dsl")`, BF16 out), then `resid_quant.relu2_quant` re-reads that BF16 output.
 Here one kernel does both: FlashInfer's kernel with the same mainloop, tile scheduler and tactic
 (nvidia/kernels/nemotron_shortcut_fc1_relu2q_sm100.py, a generated port), whose epilogue computes the
-GEMM's `bf16(alpha * acc)` and then relu2_quant's FP32 chain (x 0.0625, libdevice tanh as Triton
-compiles it, x 16, NaN-propagating max with 0, square, BF16) and its NVFP4 recipe op for op, and stores
+GEMM's `bf16(alpha * acc)` and then relu2_quant's BF16 clamped ReLU squared (including a shorter
+equivalent sequence on SM103) and its NVFP4 recipe, and stores
 the FP4 bytes and the 128x4-swizzled scale factors (zero on the padding rows). Same output bytes.
 
 Per call it uses the tactic the plain call uses (FlashInfer's untuned SM100 choice for the shape). Calls
@@ -145,6 +145,7 @@ def _compile(tactic, l2: str | None, dev: int):
     K = importlib.import_module(_KERNEL_MODULE)
     mma_tiler_mn, cluster_shape_mn, _, use_prefetch, _, slot = tactic
     t0 = time.perf_counter()
+    sm103 = torch.cuda.get_device_capability(dev) == (10, 3)
     gemm = K.NemotronShortcutFc1Relu2QGemmKernel(
         16,
         mma_tiler_mn,
@@ -157,6 +158,7 @@ def _compile(tactic, l2: str | None, dev: int):
         b_l2_evict_first=l2 == "b_ef",
         a_l2_evict_last=l2 == "ab_el",
         b_l2_evict_last=l2 == "ab_el",
+        relu2_tanh="sm103" if sm103 else "ptx",
     )
     mac = get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1])
     sym_m, sym_k, sym_n, sym_nh, sym_s = (cute.sym_int() for _ in range(5))

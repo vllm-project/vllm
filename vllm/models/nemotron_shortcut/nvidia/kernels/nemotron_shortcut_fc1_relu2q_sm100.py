@@ -326,12 +326,24 @@ NEMOTRON_SHORTCUT_TANH_PTX = (
 )
 
 
+# Only for BF16( ReLU(16 * tanh(BF16(v) / 16)) ** 2 ) on SM103.
+# Across all BF16 inputs the hardware tanh changes the rounded square only
+# for v = 0.27734375. There the square falls just below the BF16 midpoint
+# 0.076904296875. Use the correctly rounded FP32 tanh(v / 16) at that input.
+_RELU2_TANH_SM103 = (
+    "{ .reg .pred edge; .reg .f32 y;"
+    " setp.eq.f32 edge, $1, 0f3C8E0000;"
+    " tanh.approx.f32 y, $1;"
+    " selp.f32 $0, 0f3C8DFC5C, y, edge; }"
+)
+
+
 @dsl_user_op
-def _nemotron_shortcut_tanh_ptx(a, *, loc=None, ip=None):
+def _nemotron_shortcut_tanh_ptx(a, *, mode="ptx", loc=None, ip=None):
     return cutlass.Float32(
         _nemotron_shortcut_asm(
             T.f32(),
-            NEMOTRON_SHORTCUT_TANH_PTX,
+            _RELU2_TANH_SM103 if mode == "sm103" else NEMOTRON_SHORTCUT_TANH_PTX,
             "=f,f",
             cutlass.Float32(a),
             loc=loc,
@@ -341,12 +353,10 @@ def _nemotron_shortcut_tanh_ptx(a, *, loc=None, ip=None):
 
 
 def _nemotron_shortcut_tanh(x, mode="ptx"):
-    """Triton's libdevice.tanh. "ptx" (default): the transcription above. "dsl": cute.math.tanh(fastmath=False),
-    which is exact only if the DSL links the same __nv_tanhf with the same FTZ setting (only "ptx" is used by
-    the fused GEMM)."""
+    """The SM103 shortcut is equivalent only after squaring and BF16 rounding."""
     if mode == "dsl":
         return cute.math.tanh(cutlass.Float32(x), fastmath=False)
-    return _nemotron_shortcut_tanh_ptx(x)
+    return _nemotron_shortcut_tanh_ptx(x, mode=mode)
 
 
 def _nemotron_shortcut_relu2_pair(alpha, a0, a1, tanh="ptx"):
@@ -507,6 +517,7 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
         b_l2_evict_last: bool = False,
         b_l2_evict_first: bool = False,
         a_l2_evict_last: bool = False,
+        relu2_tanh: str = "ptx",
     ):
         """Initializes the configuration for a Blackwell dense GEMM kernel.
 
@@ -537,6 +548,7 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
                 swap_ab when M fits one tile). Exclusive with b_l2_evict_last.
         """
 
+        self.relu2_tanh = relu2_tanh
         self.per_token_alpha = per_token_alpha
         if mma_inst_tile_k not in (4, 8):
             raise ValueError(f"mma_inst_tile_k must be 4 or 8, got {mma_inst_tile_k}")
@@ -2038,6 +2050,7 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
                         nemotron_shortcut_sfo,
                         nemotron_shortcut_gs_value,
                         nemotron_shortcut_nfrag,
+                        self.relu2_tanh,
                     )
 
                 #
