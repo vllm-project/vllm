@@ -9,7 +9,7 @@ use vllm_text::tokenizer::DynTokenizer;
 
 use super::deepseek::{self, DsDialect};
 use super::prompt_writer::SpecialTokenizer;
-use super::{ChatRenderer, RenderedPrompt};
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::Result;
 use crate::reasoning::ReasoningControl;
 use crate::request::ChatRequest;
@@ -37,6 +37,12 @@ impl DeepSeekV41ChatRenderer {
             DsDialect::V41,
         )?));
         Ok(self)
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(
+            Self::new(ctx.default_chat_template_kwargs).with_tokenizer(ctx.tokenizer)?,
+        ))
     }
 }
 

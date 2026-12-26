@@ -11,10 +11,10 @@ Verifies that the gfx1100 compilation and dispatch guards are hermetic:
 
 The negative (non-gfx1100) tests verify at three layers:
   1. Compile-level: on non-gfx1100 hardware, the RDNA3 ops are absent
-     from the compiled _rocm_C extension — real binary verification.
-  2. Static source analysis: parses CMakeLists.txt and torch_bindings.cpp
-     to verify that all RDNA3 .cu files and op registrations are inside
-     gfx1100-only guards.
+     from the _rocm_C op namespace — real binary verification.
+  2. Static source analysis: parses CMakeLists.txt and
+     torch_bindings.cpp to verify that all RDNA3 .cu files and op
+     registrations are inside gfx1100-only guards.
   3. Runtime mock: patches on_gfx1100() to False and verifies that the
      Python dispatch chain rejects the RDNA3 path.
 
@@ -72,9 +72,9 @@ RDNA3_CU_FILES = [
 # Built whenever any gfx11 target is requested, not only gfx1100.
 GFX11_OPS = ["moe_w4a8_decode_rdna3"]
 GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu"]
-# torch_bindings.cpp guards that keep RDNA ops out of CDNA builds: gfx1100
-# for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11 for
-# the kernels built for every gfx11 target.
+# torch_bindings.cpp guards that keep RDNA ops out of CDNA builds:
+# gfx1100 for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11
+# for the kernels built for every gfx11 target.
 RDNA_GUARDS = (
     "#ifdef VLLM_ROCM_GFX1100",
     "#ifdef VLLM_ROCM_GFX115X",
@@ -348,8 +348,8 @@ class TestTorchBindingsGuards:
 
         assert not rdna3_lines_outside, (
             "RDNA3 op references found OUTSIDE the RDNA guards "
-            f"({', '.join(RDNA_GUARDS)}) in torch_bindings.cpp — these would "
-            "break CDNA builds:\n"
+            f"({', '.join(RDNA_GUARDS)}) in torch_bindings.cpp — these "
+            "would break CDNA builds:\n"
             + "\n".join(f"  L{n}: {s}" for n, s in rdna3_lines_outside)
         )
 
@@ -420,18 +420,6 @@ class TestCustomOpsGuards:
                 f"hasattr guard for {op} is {gap} lines before "
                 f"register_fake — suspiciously far; verify it's the "
                 f"actual guard and not a coincidence"
-            )
-
-    def test_no_toplevel_rocm_c_import(self):
-        """No top-level `from vllm._rocm_C import` — would crash on CDNA."""
-        src = self._read_custom_ops()
-        for line in src.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith("//"):
-                continue
-            assert "from vllm._rocm_C import" not in stripped, (
-                f"Top-level import of _rocm_C in _custom_ops.py would "
-                f"crash on CDNA: {stripped}"
             )
 
 

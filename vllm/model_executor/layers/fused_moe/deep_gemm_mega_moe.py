@@ -11,7 +11,6 @@ carry one FP32 scale per 128x128 block.
 """
 
 import math
-import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from inspect import signature
@@ -43,49 +42,28 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, round_up
 
-# Hybrid TP decode (VLLM_KIMI_K3_HYBRID_EP_MOE) turns pre-dispatch (K31_M1) and its route stage (K31_M1C) on by
-# default; elsewhere they are opt-in. An explicit value overrides.
-_K31_HYB_DEFAULT = "1" if envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
-# Pre-dispatch route stage (K31_M1C=1, with K31_M1=1): the route stage of the input staging (EPLB map and
-# load record included) inside the early dispatch kernel
-_K31_M1C = os.environ.get("K31_M1C", _K31_HYB_DEFAULT) == "1"
-from vllm.model_executor.layers.fused_moe.prepare_megamoe import _eplb_kernel_args  # noqa: E402
-
-_K31_M1C_LOGGED = []
-# Staged fold launches (opt-in K31_PX): pre-dispatch and input staging in the early kernel (k31_predispatch.px_route)
-_K31_PX_LOGGED = []
-
 logger = init_logger(__name__)
-
-
-def _k31_situ_header() -> bool:
-    """Whether the loaded DeepGEMM has the Kimi K3 NVFP4 MegaMoE header (K31_NVFP4_SITU_HEADER=1 / =0 overrides)."""
-    env = os.environ.get("K31_NVFP4_SITU_HEADER")
-    if env is not None:
-        return env == "1"
-    from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-    return k31_predispatch.header_supports_situ()
 
 
 @dataclass(frozen=True, slots=True)
 class MegaMoEActivation:
-    """Gated activation fused into the MegaMoE L1 epilogue.
+    """Activation fused into the MegaMoE L1 epilogue.
 
     `swiglu` computes `gate * sigmoid(alpha * gate) * (up + beta)` after
     clamping gate from above and up symmetrically to `clamp`; this covers
     plain, DeepSeek-V4 (`clamp`) and GPT-OSS style (`alpha`/`beta`)
     experts. `situ` is Kimi K3's SiTU with gate tanh scale `alpha` and
     linear tanh scale `beta`; `beta=0` leaves the linear branch unscaled.
+    `relu2` is the non-gated `relu(x)²`: L1 has `intermediate_size` rows.
     """
 
-    name: Literal["swiglu", "situ"] = "swiglu"
+    name: Literal["swiglu", "situ", "relu2"] = "swiglu"
     clamp: float | None = None
     alpha: float = 1.0
     beta: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.name not in ("swiglu", "situ"):
+        if self.name not in ("swiglu", "situ", "relu2"):
             raise ValueError(f"Unsupported MegaMoE activation {self.name!r}.")
         if not (math.isfinite(self.alpha) and math.isfinite(self.beta)):
             raise ValueError(f"MegaMoE activation scales must be finite: {self}.")
@@ -98,6 +76,15 @@ class MegaMoEActivation:
                 "SiTU takes no clamp, a positive alpha and a non-negative beta; "
                 f"got {self}."
             )
+        if self.name == "relu2" and (
+            self.clamp is not None or self.alpha != 1.0 or self.beta != 0.0
+        ):
+            raise ValueError(f"ReLU² takes no clamp, alpha or beta; got {self}.")
+
+    @property
+    def is_gated(self) -> bool:
+        """L1 holds interleaved gate and up rows."""
+        return self.name != "relu2"
 
     def kernel_kwargs(self) -> dict[str, Any]:
         # Defaults stay implicit so DeepGEMM builds without alpha/beta still work.
@@ -164,7 +151,8 @@ class MegaMoEWeightFormat:
     # Quantization of the dispatched hidden states; None dispatches BF16.
     hidden_quant: QuantKey | None
     activations: frozenset[str]
-    # SM90 kernel: FP32 1x128 activation scales and a BLOCK_M all ranks agree on.
+    # SM90 kernel: FP32 1x128 activation scales; it always takes
+    # `num_tokens_for_block_m`.
     sm90: bool = False
 
     @property
@@ -180,7 +168,7 @@ MEGA_MOE_MXFP4 = MegaMoEWeightFormat(
     routed=_MXFP4_WEIGHT,
     shared=(_MXFP8_WEIGHT,),
     hidden_quant=kMxfp8Dynamic,
-    activations=frozenset({"swiglu", "situ"}),
+    activations=frozenset({"swiglu", "situ", "relu2"}),
 )
 MEGA_MOE_MXFP8 = MegaMoEWeightFormat(
     name="mxfp8",
@@ -189,7 +177,7 @@ MEGA_MOE_MXFP8 = MegaMoEWeightFormat(
     routed=_MXFP8_WEIGHT,
     shared=(_MXFP8_WEIGHT,),
     hidden_quant=kMxfp8Dynamic,
-    activations=frozenset({"swiglu", "situ"}),
+    activations=frozenset({"swiglu", "situ", "relu2"}),
 )
 MEGA_MOE_NVFP4 = MegaMoEWeightFormat(
     name="nvfp4",
@@ -198,8 +186,7 @@ MEGA_MOE_NVFP4 = MegaMoEWeightFormat(
     routed=_NVFP4_WEIGHT,
     shared=(_MXFP8_WEIGHT, _BF16_WEIGHT),
     hidden_quant=kNvfp4DynamicToken,
-    # SiTU comes from the patched NVFP4 MegaMoE header (build option VLLM_K31_NVFP4_SITU_PATCH, see _k31_situ_header).
-    activations=frozenset({"swiglu", "situ"}),
+    activations=frozenset({"swiglu"}),
 )
 MEGA_MOE_BF16 = MegaMoEWeightFormat(
     name="bf16",
@@ -234,46 +221,22 @@ MEGA_MOE_FP8_BLOCK_SM90 = replace(
 )
 
 
-_DEP_DECODE_BLOCK_M_DONE = False
+@dataclass(frozen=True)
+class MegaMoEStagedInputs:
+    """The symmetric buffer's input views for one launch, for a caller that
+    writes them itself in `prepare_megamoe_inputs`' layout and then calls
+    `forward(..., prestaged=True)`.
 
-
-def _dep_decode_block_m(
-    vllm_config: VllmConfig, weight_format: MegaMoEWeightFormat
-) -> None:
-    """NVFP4 MegaMoE BLOCK_M 128 on every rank of a DEP decode instance.
-
-    DeepGEMM's host picks the NVFP4 MegaMoE BLOCK_M per launch from the mean tokens
-    per expert, but under DEP every rank waits for the busiest one, whose hot experts
-    spill into a second M block. One fixed BLOCK_M of 128 on every rank was never slower
-    on a DEP28 decode step (up to about 1 ms per step faster) and is bitwise the same
-    (row results do not depend on the M tiling). Applies once per process, before any
-    DeepGEMM call reads the knob, when the instance is a P/D decode pool (kv_consumer,
-    or VLLM_PD_ROLE=decode) with DEP MoE (attention TP 1, data parallel > 1)
-    and the environment sets no MegaMoE tile itself (DG_NVFP4_MOE_BLOCK_M /
-    DG_NVFP4_MOE_BLOCK_K win).
+    `x`: FP8 rows; `x_sf`: their UE8M0 scales per 32 columns, four packed
+    per int32 per 128 columns; `topk_idx`: int64 expert ids, -1 for rows in
+    `is_padding`; `topk_weights`: fp32 weights, 0 for those rows.
     """
-    global _DEP_DECODE_BLOCK_M_DONE
-    if _DEP_DECODE_BLOCK_M_DONE:
-        return
-    _DEP_DECODE_BLOCK_M_DONE = True
-    if not weight_format.uses_nvfp4_api:
-        return
-    if any(k in os.environ for k in ("DG_NVFP4_MOE_BLOCK_M", "DG_NVFP4_MOE_BLOCK_K")):
-        return
-    from vllm.k31_served_defaults import pd_role
 
-    parallel = vllm_config.parallel_config
-    if (
-        pd_role(vllm_config) != "decode"
-        or parallel.tensor_parallel_size != 1
-        or parallel.data_parallel_size <= 1
-    ):
-        return
-    os.environ["DG_NVFP4_MOE_BLOCK_M"] = "128"
-    logger.info(
-        "DEP decode (TP 1, DP %d): NVFP4 MegaMoE BLOCK_M 128 on every rank",
-        parallel.data_parallel_size,
-    )
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    topk_idx: torch.Tensor
+    topk_weights: torch.Tensor
+    is_padding: torch.Tensor | None
 
 
 def check_deep_gemm_mega_moe_supported(
@@ -281,6 +244,7 @@ def check_deep_gemm_mega_moe_supported(
     hidden_size: int,
     intermediate_size: int,
     weight_format: MegaMoEWeightFormat,
+    activation: MegaMoEActivation | None = None,
 ) -> None:
     """Raise unless DeepGEMM MegaMoE can run on `device` with these shapes.
 
@@ -304,6 +268,19 @@ def check_deep_gemm_mega_moe_supported(
         raise ValueError(
             "DeepGEMM MegaMoE requires hidden and intermediate sizes "
             "to be multiples of 128."
+        )
+    if (
+        activation is not None
+        and activation.name == "relu2"
+        and (
+            hidden_size % 256 != 0
+            or intermediate_size % 256 != 0
+            or intermediate_size > 8192
+        )
+    ):
+        raise ValueError(
+            "DeepGEMM ReLU² MegaMoE requires hidden and intermediate sizes "
+            "to be multiples of 256 and the intermediate size to be at most 8192."
         )
 
 
@@ -337,7 +314,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
     """Routed experts, and optionally the shared expert, as one MegaMoE launch.
 
     Parameters are registered in the kernel layout and every checkpoint shard is
-    written straight into it, so loading (and reloading) needs no post-load
+    written straight into it, so the weights and block scales need no post-load
     transform, except the SM90 requantization of a fused FP8 shared expert
     and the SM90 layout of FP32 block scales.
     Whether the shared expert runs inside the launch is decided here, before
@@ -346,9 +323,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     NVFP4 experts also take per-expert `weight_scale_2` (`w1` and `w3`
     must match: one L1 scale per expert) and `w2` `input_scale`; the kernel
-    quantizes every L2 input with the max of the latter over all loaded
-    experts. Dispatch uses per-token scales, so `w1`/`w3` `input_scale`
-    are not loaded.
+    quantizes every L2 input with the max of the latter over all experts. Each
+    lands in its own checkpoint slot; `process_weights_after_loading` checks
+    and combines them. Dispatch uses per-token scales, so `w1`/`w3`
+    `input_scale` are not loaded.
 
     Args:
         num_experts: Physical experts across EP ranks, redundant included.
@@ -363,6 +341,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
         l2_input_scale: Fixed `w2` `input_scale` that replaces the
             checkpoint's, for QAT recipes that quantize the L2 input with a
             constant scale.
+        post_expert_norm_eps: Turns on the post-expert norm
+            `rms_norm(y) * post_expert_norm_scale[e]` of every route before
+            the weighted top-k sum. `post_expert_norm_scale` is FP32
+            `[num_local_experts, hidden_size]`, moved by EPLB and loaded from
+            the `[num_logical_experts, hidden_size]` checkpoint tensor. A
+            fused shared expert is normalized too, with
+            `shared_post_expert_norm_scale` `[hidden_size]`: the row after the
+            routed ones in the kernel's table, which EPLB does not move.
 
     """
 
@@ -386,17 +372,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
         fast_math: bool = True,
         max_num_tokens: int | None = None,
         l2_input_scale: float | None = None,
+        post_expert_norm_eps: float | None = None,
         prefix: str = "",
     ):
         super().__init__()
-        _dep_decode_block_m(vllm_config, weight_format)
         device = torch.get_default_device()
         if device.type != current_platform.device_type:  # meta under ipc_cache
             device = torch.device(
                 current_platform.device_type, torch.accelerator.current_device_index()
             )
         check_deep_gemm_mega_moe_supported(
-            device, hidden_size, intermediate_size, weight_format
+            device, hidden_size, intermediate_size, weight_format, activation
         )
         if weight_format == MEGA_MOE_MXFP4 and current_platform.is_device_capability(
             90, device_id=device.index or 0
@@ -429,35 +415,21 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.activation = activation
         self.fast_math = fast_math
         self.l2_input_scale = l2_input_scale
-        self._kernel_kwargs = activation.kernel_kwargs()
-        if weight_format.uses_nvfp4_api and activation.name == "situ":
-            # A DeepGEMM built with VLLM_K31_NVFP4_SITU_PATCH=ON computes SiTU (scales activation_alpha /
-            # activation_beta) in the NVFP4 MegaMoE epilogue of its 'swiglu' launch.
-            if not _k31_situ_header():
-                raise NotImplementedError(
-                    "NVFP4 MegaMoE SiTU needs the patched DeepGEMM header (VLLM_K31_NVFP4_SITU_PATCH)."
-                )
-            self._kernel_kwargs.pop("activation", None)
-        self.eplb_state = EplbLayerState()
-        # L2 input scale of every logical expert; the NVFP4 kernel takes the max.
-        self._w2_input_scales = torch.zeros(self.num_logical_experts, device="cpu")
-        self.l2_activation_scale = 1.0
-        # NVFP4 (patched header; K31_NVFP4_CKPT_SCALES=0 for per-token dispatch scales): the checkpoint's scales as
-        # they are. The dispatch quantizes every token with the static w1/w3 `input_scale` (one value shared by all
-        # experts: their max, as vLLM's FlashInfer NVFP4 MoE does), and each expert quantizes its intermediate with
-        # its own `w2.input_scale`.
-        self.ckpt_scales = (
-            weight_format.uses_nvfp4_api
-            and os.environ.get("K31_NVFP4_CKPT_SCALES", "1") == "1"
-        )
-        if self.ckpt_scales and not _k31_situ_header():
+        self.post_expert_norm_eps = post_expert_norm_eps
+        if post_expert_norm_eps is not None and (
+            weight_format.kernel != "fp8_fp4_mega_moe" or weight_format.sm90
+        ):
             raise NotImplementedError(
-                "NVFP4 MegaMoE checkpoint scales need the patched DeepGEMM header (VLLM_K31_NVFP4_SITU_PATCH)."
+                "The MegaMoE post-expert norm runs in the SM100 fp8_fp4_mega_moe "
+                f"kernel only, not with {weight_format.name} experts."
             )
-        self._w13_input_scales = torch.zeros(self.num_logical_experts, device="cpu")
-        self.x_static_scale: float | None = None
-        # The first of each expert's w1/w3 weight_scale_2 until the other loads.
-        self._pending_l1_scales: dict[int, tuple[str, float]] = {}
+        self._kernel_kwargs = activation.kernel_kwargs()
+        self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
+        self.eplb_state = EplbLayerState()
+        # Routed weights split over the GPU's locality domains (`localize_weights`)
+        self.localized = False
+        # Max of w2_input_scale, set after loading.
+        self.l2_activation_scale = 1.0
         # Shared-expert shards whose weight / scale loaded since the last SM90
         # requantization.
         self._new_shared_weights: set[str] = set()
@@ -466,9 +438,22 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.num_shared_experts, self.shared_spec = self._fusable_shared_experts(
             shared_experts
         )
+        # The FP8 kernel reads BF16 shared-expert inputs from the caller.
+        self._shared_takes_x_bf16 = (
+            self.shared_spec is not None
+            and self.shared_spec.scale_group_k is None
+            and weight_format.kernel == "fp8_fp4_mega_moe"
+        )
         self._create_weights()
         for name, param in self.named_parameters(recurse=False):
             shared = name.startswith("shared_")
+            if name == "post_expert_norm_scale":
+                set_weight_attrs(
+                    param, {"weight_loader": self.post_expert_norm_scale_loader}
+                )
+                continue
+            if name == "shared_post_expert_norm_scale":
+                continue
             loader = self.shared_weight_loader if shared else self.weight_loader
             set_weight_attrs(param, {"weight_loader": loader})
             if not shared and name.endswith("weight_scale"):
@@ -550,44 +535,82 @@ class DeepGemmMegaMoEExperts(nn.Module):
             }
         except (AttributeError, TypeError, ValueError):
             return False
+        required = {"num_shared_experts", "shared_l1_weights", "shared_l2_weights"}
+        if spec.scale_group_k is None and fmt.kernel == "fp8_fp4_mega_moe":
+            required |= {"shared_dtype", "x_bf16"}
         # Scaled shared inputs are laid out by the runtime BLOCK_M.
-        return {
-            "num_shared_experts",
-            "shared_l1_weights",
-            "shared_l2_weights",
-        } <= api and (spec.scale_group_k is None or hasattr(deep_gemm, block_m_api))
+        return required <= api and (
+            spec.scale_group_k is None or hasattr(deep_gemm, block_m_api)
+        )
+
+    def _kernel_takes_block_m_hint(self) -> bool:
+        """Whether the kernel takes `num_tokens_for_block_m`.
+
+        The SM90 kernel always does. In DeepGEMM builds from before the SM100
+        kernels took it, `fp8_fp4_mega_moe` accepts it but asserts SM90, and
+        `bf16_mega_moe` (which gained it with the SM100 kernels) lacks it, so
+        check `bf16_mega_moe` as well as the format's kernel.
+        """
+        if self.weight_format.sm90:
+            return True
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
+        apis = ("bf16_mega_moe", self.weight_format.kernel)
+        try:
+            params = [signature(getattr(deep_gemm, api)).parameters for api in apis]
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return all("num_tokens_for_block_m" in p for p in params)
 
     def _create_weights(self) -> None:
         """Register the routed and fused shared-expert parameters.
 
-        Routed parameters are indexed by local expert on dim 0, which EPLB moves.
+        Routed parameters are indexed by local expert on dim 0, which EPLB moves,
+        except `w13_weight_scale_2`, `(2, e)` so its w1 row is the kernel's
+        contiguous L1 alpha, and `w2_input_scale`, indexed by logical expert on
+        every rank and not moved.
         """
         e, h, i = self.num_local_experts, self.hidden_size, self.intermediate_size
         fmt = self.weight_format
-        self._register_weight("w13", (e, 2 * i, h), fmt.routed)
+        l1_rows = 2 * i if self.activation.is_gated else i
+        self._register_weight("w13", (e, l1_rows, h), fmt.routed)
         self._register_weight("w2", (e, h, i), fmt.routed)
         if fmt.routed.has_global_scale:
-            # w13_weight_scale_2 is the kernel's L1 alpha (per-token dispatch).
-            names = ["w13_weight_scale_2", "w2_weight_scale_2", "w2_input_scale"]
-            if self.ckpt_scales:
-                names.append("w13_input_scale")
-            for name in names:
-                scale = torch.zeros(e, dtype=torch.float32)
-                self.register_parameter(name, nn.Parameter(scale, requires_grad=False))
-                if name.endswith("input_scale"):
-                    # Dummy loads: unit activation scales (the checkpoint's values).
-                    set_weight_attrs(getattr(self, name), {"dummy_weight_value": 1.0})
+            # Checkpoint scales: w1 and w3 per local expert, w2 per local expert,
+            # and the w2 input scale of every logical expert, so all ranks agree
+            # on the L2 activation scale and EPLB can move experts.
+            l2_dummy = self.l2_input_scale or 1.0
+            for name, shape, dummy in (
+                ("w13_weight_scale_2", (2, e), 1e-3),
+                ("w2_weight_scale_2", (e,), 1e-3),
+                ("w2_input_scale", (self.num_logical_experts,), l2_dummy),
+            ):
+                scale = nn.Parameter(
+                    torch.zeros(shape, dtype=torch.float32), requires_grad=False
+                )
+                # Dummy loads keep the scales positive, w1 and w3 equal and the
+                # L2 scale at `l2_input_scale` (else 1), so graphs capture it.
+                set_weight_attrs(scale, {"dummy_weight_value": dummy})
+                self.register_parameter(name, scale)
             # w2 global weight scale times the L2 activation scale, per launch.
             l2_alpha = torch.zeros(e, dtype=torch.float32)
             self.register_buffer("_l2_alpha", l2_alpha, persistent=False)
-            if self.ckpt_scales:
-                # L1 alphas with the static input scale folded in, per launch.
-                l1_alpha = torch.zeros(e, dtype=torch.float32)
-                self.register_buffer("_l1_alpha_ckpt", l1_alpha, persistent=False)
+        if self.post_expert_norm_eps is not None:
+            # The kernel's table: local expert rows, then the fused shared row.
+            rows = e + int(self.has_fused_shared_experts)
+            table = torch.zeros(rows, h, dtype=torch.float32)
+            self.register_parameter(
+                "post_expert_norm_scale", nn.Parameter(table[:e], requires_grad=False)
+            )
+            if self.has_fused_shared_experts:
+                shared = nn.Parameter(table[e], requires_grad=False)
+                self.register_parameter("shared_post_expert_norm_scale", shared)
         if self.shared_spec is not None:
             # The shared expert has the layout of one routed expert slice.
             s = i * self.num_shared_experts
-            self._register_weight("shared_l1", (2 * s, h), self.shared_spec)
+            shared_l1_rows = 2 * s if self.activation.is_gated else s
+            self._register_weight("shared_l1", (shared_l1_rows, h), self.shared_spec)
             self._register_weight("shared_l2", (h, s), self.shared_spec)
 
     def _register_weight(
@@ -612,6 +635,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
             scale_k = k // (4 * spec.scale_group_k)
             scale = torch.zeros(*outer, scale_k, n, dtype=torch.int32)
             register(f"{name}_weight_scale", scale.transpose(-1, -2))
+            # Loaders copy the scales as bytes; layerwise reload counts those.
+            param = getattr(self, f"{name}_weight_scale")
+            param.weight_loader_numel = param.numel() * param.element_size()
 
     def _kernel_weights(
         self, name: str
@@ -619,6 +645,41 @@ class DeepGemmMegaMoEExperts(nn.Module):
         weight = getattr(self, f"{name}_weight")
         scale = getattr(self, f"{name}_weight_scale", None)
         return weight if scale is None else (weight, scale)
+
+    def localize_weights(self) -> bool:
+        """Home each routed weight's N slices in the GPU's locality domains
+        (B200: one per die), the domains whose SMs the MegaMoE scheduler gives
+        those N clusters, so that every expert streams from die-local memory.
+
+        Outputs are bitwise unchanged. The weights become `(domains, experts,
+        N / domains, K)`, which neither reloading nor EPLB handles, so callers
+        opt in once loading is done. Returns whether the weights moved.
+        """
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
+        fmt = self.weight_format
+        if (
+            self.localized
+            or not hasattr(deep_gemm, "localize")
+            or fmt.uses_nvfp4_api
+            or fmt.routed.scale_group_k is None
+            or self.shared_spec is not None
+            or self.eplb_state.logical_to_physical_map is not None
+        ):
+            return False
+        domains = deep_gemm.get_num_locality_domains()
+        if domains < 2 or not deep_gemm.is_localization_available():
+            return False
+        # The kernel splits N over the domains in whole 2-SM clusters of up to
+        # 256 columns each, else runs one domain
+        params = [self.w13_weight, self.w2_weight]
+        if any(p.shape[-2] % (domains * 2 * 256) for p in params):
+            return False
+        for param in params:
+            param.data = deep_gemm.localize(param.data, dim=-2)
+        self.localized = True
+        return True
 
     @property
     def l1_weights(self) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -645,13 +706,19 @@ class DeepGemmMegaMoEExperts(nn.Module):
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
-        if not loaded_weight.is_meta:
-            self._record_global_scale(weight_name, loaded_weight, shard_id, expert_id)
-        local_expert_ids = self._map_global_expert_id(expert_id)
+        if self.localized:
+            raise RuntimeError(f"{self.prefix}: localized weights cannot be reloaded")
         param_prefix = "w2_" if shard_id == "w2" else "w13_"
-        if not local_expert_ids or param_prefix not in weight_name:
+        if param_prefix not in weight_name:
             return False if return_success else None
-        is_global_scale = weight_name.endswith(("weight_scale_2", "input_scale"))
+        if weight_name.endswith("w2_input_scale"):
+            # Indexed by logical expert on every rank.
+            param.data[expert_id].copy_(loaded_weight.reshape(()))
+            return True if return_success else None
+        local_expert_ids = self._map_global_expert_id(expert_id)
+        if not local_expert_ids:
+            return False if return_success else None
+        is_global_scale = weight_name.endswith("weight_scale_2")
         is_scale = weight_name.endswith("weight_scale")
         if self.weight_format == MEGA_MOE_MXFP4_SM90 and not param.is_meta:
             try:
@@ -663,49 +730,85 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     f"MegaMoE MXFP4 expert {expert_id} {shard_id} ({weight_name}) "
                     f"cannot run on SM90: {e}"
                 ) from e
+        dst = param.data
+        if is_global_scale and shard_id != "w2":
+            # One row per shard; row 0 (w1) is the kernel's L1 alpha.
+            dst = dst[{"w1": 0, "w3": 1}[shard_id]]
         for local_expert_id in local_expert_ids:
             if is_global_scale:
-                param.data[local_expert_id].copy_(loaded_weight.reshape(()))
+                dst[local_expert_id].copy_(loaded_weight.reshape(()))
             else:
                 self._load_weight(
-                    param.data[local_expert_id], loaded_weight, shard_id, is_scale
+                    dst[local_expert_id], loaded_weight, shard_id, is_scale
                 )
         return True if return_success else None
 
-    def _record_global_scale(
-        self, weight_name: str, scale: torch.Tensor, shard_id: str, expert_id: int
+    def post_expert_norm_scale_loader(
+        self, param: nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
-        """Track NVFP4 global scales the kernel takes one of per launch or expert.
-
-        Every rank sees the scales of all experts, so ranks agree and EPLB can
-        move experts.
-        """
-        if weight_name.endswith("w2_input_scale"):
-            self._w2_input_scales[expert_id] = scale.max()
-            self.l2_activation_scale = float(self._w2_input_scales.max()) or 1.0
-        elif weight_name.endswith("w13_input_scale"):
-            # w1 and w3 of one expert, then all experts, share the dispatch's static scale: the max.
-            self._w13_input_scales[expert_id] = torch.maximum(
-                self._w13_input_scales[expert_id], scale.max().float().cpu()
+        """Write the rows of the local slots of a `[num_logical_experts,
+        hidden_size]` norm scale."""
+        expected = (self.num_logical_experts, self.hidden_size)
+        if tuple(loaded_weight.shape) != expected:
+            raise ValueError(
+                f"{self.prefix}: post-expert norm scale shape "
+                f"{tuple(loaded_weight.shape)} is not {expected}"
             )
-            self.x_static_scale = float(self._w13_input_scales.max())
-        elif weight_name.endswith("w13_weight_scale_2"):
-            # Compare w1 and w3 of the same load, not the live (maybe stale) slot.
-            prev = self._pending_l1_scales.pop(expert_id, None)
-            value = float(scale)
-            if prev is None or prev[0] == shard_id:
-                self._pending_l1_scales[expert_id] = (shard_id, value)
-            elif not math.isclose(value, prev[1], rel_tol=1e-5):
-                raise ValueError(
-                    f"MegaMoE NVFP4 expert {expert_id}: {prev[0]} weight_scale_2 "
-                    f"{prev[1]} != {shard_id} weight_scale_2 {value}; the kernel "
-                    "takes one L1 scale per expert."
-                )
+        for expert_id in range(self.num_logical_experts):
+            for local_expert_id in self._map_global_expert_id(expert_id):
+                param.data[local_expert_id].copy_(loaded_weight[expert_id])
 
-    # Fused checkpoint tensors, [num_experts, ...] with gate rows before up rows.
+    def _post_expert_norm_kwargs(self) -> dict[str, Any]:
+        """Kernel arguments of the post-expert norm; empty when it is off."""
+        if self.post_expert_norm_eps is None:
+            return {}
+        scales = self.post_expert_norm_scale
+        if self.has_fused_shared_experts:
+            # The table with the shared row, which shares its storage.
+            shared = self.shared_post_expert_norm_scale
+            assert shared.data_ptr() == scales.data_ptr() + scales.nbytes
+            scales = scales.as_strided(
+                (len(scales) + 1, scales.shape[1]), scales.stride()
+            )
+        return {
+            "post_expert_norm_scales": scales,
+            "post_expert_norm_eps": self.post_expert_norm_eps,
+        }
+
+    def process_weights_after_loading(self) -> None:
+        """Requantize SM90 shared experts, check the NVFP4 global scales and
+        set the L2 activation scale; runs after every load and reload.
+
+        Raises:
+            ValueError: If a shared-expert shard's weight or scale loaded
+                without the other (SM90), or if an expert's `w1` and `w3`
+                `weight_scale_2` differ; the kernel takes one L1 scale per
+                expert.
+
+        """
+        self._requantize_sm90_shared_experts()
+        scales = getattr(self, "w13_weight_scale_2", None)
+        if scales is None or scales.is_meta:
+            return
+        w1_scale, w3_scale = scales
+        mismatch = ~torch.isclose(w3_scale, w1_scale, rtol=1e-5, atol=0.0)
+        if mismatch.any():
+            # A local slot: EPLB may have moved experts since the first load.
+            slot = int(mismatch.nonzero()[0])
+            raise ValueError(
+                f"{self.prefix}: MegaMoE NVFP4 local expert slot {slot}: "
+                f"w1 weight_scale_2 "
+                f"{float(w1_scale[slot])} != w3 weight_scale_2 "
+                f"{float(w3_scale[slot])}; the kernel takes one L1 scale per expert."
+            )
+        self.l2_activation_scale = float(self.w2_input_scale.max()) or 1.0
+
+    # Fused checkpoint tensors, [num_experts, ...] with gate rows before up rows;
+    # `up_proj` is the L1 of non-gated experts.
     _FUSED_EXPERT_SHARDS: ClassVar[dict[str, tuple[str, ...]]] = {
         "gate_up_proj": ("w1", "w3"),
         "w13": ("w1", "w3"),
+        "up_proj": ("w1",),
         "down_proj": ("w2",),
         "w2": ("w2",),
     }
@@ -800,7 +903,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             new.add(shard_id)
 
     @torch.no_grad()
-    def process_weights_after_loading(self) -> None:
+    def _requantize_sm90_shared_experts(self) -> None:
         """Requantize newly loaded shared-expert shards to SM90 scales.
 
         Requantization is row-local and leaves requantized rows unchanged, so a
@@ -840,11 +943,18 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         `dst` is one routed expert's slice or a shared-expert parameter.
         """
-        if shard_id not in ("w1", "w2", "w3"):
-            raise ValueError(f"Unsupported expert shard id: {shard_id}")
-        rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
+        gated = self.activation.is_gated
+        if shard_id not in ("w1", "w2", "w3") or (shard_id == "w3" and not gated):
+            raise ValueError(
+                f"Unsupported expert shard id {shard_id} for "
+                f"{self.activation.name} experts"
+            )
+        rows = dst.shape[0] // (1 if shard_id == "w2" or not gated else 2)
         if is_scale:
-            src = self._pack_scale(src, rows, dst.shape[1] * 4)
+            # Byte views of both sides, (rows, K / 4, 4): a load plan replays a copy
+            # between them, not one into an int32 reinterpretation of the scales.
+            src = self._expand_scale(src, rows, dst.shape[1] * 4).unflatten(-1, (-1, 4))
+            dst = dst.unsqueeze(-1).view(torch.uint8)
         else:
             src = src.view(dst.dtype)
             if tuple(src.shape) != (rows, dst.shape[1]):
@@ -852,7 +962,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     f"MegaMoE {shard_id} weight shape {tuple(src.shape)} does not "
                     f"match the kernel shard ({rows}, {dst.shape[1]})"
                 )
-        dst, src = self._kernel_layout_shard(dst, src, shard_id, is_scale)
+        dst, src = self._kernel_layout_shard(dst, src, shard_id, is_scale, gated)
         dst.copy_(src)
 
     @staticmethod
@@ -876,16 +986,19 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return relayout_fp4_weights_for_sm90_mega_moe(src.view(torch.int8))
 
     @staticmethod
-    def _pack_scale(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
-        """Expand block scales to the kernel granularity, four per int32 along K."""
+    def _expand_scale(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+        """Block scales as bytes at the kernel granularity, `(rows, cols)`."""
         sf = sf.view(torch.uint8)
         if rows % sf.shape[0] or cols % sf.shape[1]:
             raise ValueError(
                 f"Scale shape {tuple(sf.shape)} does not tile ({rows}, {cols})"
             )
-        sf = sf.repeat_interleave(rows // sf.shape[0], 0)
-        sf = sf.repeat_interleave(cols // sf.shape[1], 1)
-        return sf.contiguous().clone().view(torch.int32)
+        # A view unless the scales are coarser than the kernel's.
+        if sf.shape[0] != rows:
+            sf = sf.repeat_interleave(rows // sf.shape[0], 0)
+        if sf.shape[1] != cols:
+            sf = sf.repeat_interleave(cols // sf.shape[1], 1)
+        return sf
 
     @staticmethod
     def _kernel_layout_shard(
@@ -893,51 +1006,27 @@ class DeepGemmMegaMoEExperts(nn.Module):
         src: torch.Tensor,
         shard_id: str,
         is_scale: bool,
+        gated: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pair a checkpoint shard with its destination in the MegaMoE layout."""
-        k = src.shape[-1]
-        if shard_id == "w2":
+        """Pair a checkpoint shard with its destination in the MegaMoE layout.
+
+        Only dim 0 (rows) is rearranged; the trailing dims are carried as is.
+        Non-gated L1 shards take the w2 layout: no gate/up interleave.
+        """
+        k = src.shape[1:]
+        if shard_id == "w2" or not gated:
             if not is_scale:
                 return dst, src
             # UTCCP: scale row 128*b + 32*j + i -> 128*b + 4*i + j.
-            return dst.view(-1, 32, 4, k).transpose(1, 2), src.reshape(-1, 4, 32, k)
+            return dst.view(-1, 32, 4, *k).transpose(1, 2), src.reshape(-1, 4, 32, *k)
         half = 0 if shard_id == "w1" else 1
         if not is_scale:
             # Interleave gate/up by 8 rows: r -> (r // 8) * 16 + 8 * half + r % 8.
-            return dst.view(-1, 2, 8, k)[:, half], src.reshape(-1, 8, k)
+            return dst.view(-1, 2, 8, *k)[:, half], src.reshape(-1, 8, *k)
         # Interleave + UTCCP: 64b + 16j + 8q + m -> 128b + 64q + 32half + 4m + j.
-        dst = dst.view(-1, 2, 2, 8, 4, k)[:, :, half].permute(0, 3, 1, 2, 4)
-        return dst, src.reshape(-1, 4, 2, 8, k)
-
-    def k31_stage_alphas(self) -> bool:
-        """Stage the per-local-expert alphas of the checkpoint-scales NVFP4 input stage
-        (prepare stage "alpha": the same FP32 products, and the L2 input scales into
-        the symmetric x-scales region) ahead of `forward`, e.g. on DepMoeMx's
-        pre-dispatch stream at the layer start when its latent down projection
-        quantizes the activations itself. The next `forward` then skips its stage.
-        Returns False (nothing staged) outside the NVFP4 checkpoint-scales path."""
-        if not (self.weight_format.uses_nvfp4_api and self.ckpt_scales):
-            return False
-        symm_buffer = self.get_symm_buffer()
-        prepare_megamoe_nvfp4_inputs(
-            None,
-            None,
-            None,
-            None,
-            None,
-            symm_buffer.x_scales,
-            None,
-            None,
-            w2_global_scale=self.w2_weight_scale_2,
-            l2_alpha=self._l2_alpha,
-            a2_scales=self.w2_input_scale,
-            l1_global_scale=self.w13_weight_scale_2,
-            l1_alpha_out=self._l1_alpha_ckpt,
-            static_x_scale=self.x_static_scale or 1.0,
-            stage="alpha",
-        )
-        self._k31_alpha_staged = True
-        return True
+        dst = dst.view(-1, 2, 2, 8, 4, *k)[:, :, half]
+        dst = dst.permute(0, 3, 1, 2, *range(4, dst.dim()))
+        return dst, src.reshape(-1, 4, 2, 8, *k)
 
     def get_symm_buffer(self):
         from vllm.utils.deep_gemm import _import_deep_gemm
@@ -956,6 +1045,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             None if self.shared_spec is None else self.shared_spec.dtype,
             self.weight_format.mma_type,
             self.activation.name,
+            self.post_expert_norm_eps is not None,
         )
         symm_buffer = self._symm_buffers.get(key)
         if symm_buffer is None:
@@ -976,11 +1066,19 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     else self.shared_spec.dtype,
                 )
             else:
+                kwargs = (
+                    {"shared_dtype": torch.bfloat16}
+                    if self._shared_takes_x_bf16
+                    else {}
+                )
+                if self.post_expert_norm_eps is not None:
+                    kwargs["with_post_expert_norm"] = True
                 symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
                     *args,
                     num_shared_experts=self.num_shared_experts,
                     mma_type=self.weight_format.mma_type,
                     activation=self.activation.name,
+                    **kwargs,
                 )
             self._symm_buffers[key] = symm_buffer
             # DeepGEMM measures the SM locality-domain map that MegaMoE reads through
@@ -993,7 +1091,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return symm_buffer
 
     def get_block_m(self, num_tokens: int) -> int:
-        """BLOCK_M the MegaMoE scheduler runs `num_tokens` local tokens with."""
+        """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
+        or the `num_tokens_for_block_m` passed to it."""
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
@@ -1023,6 +1122,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
 
     def get_expert_weights(self) -> list[torch.Tensor]:
+        if self.localized:
+            raise RuntimeError(f"{self.prefix}: EPLB cannot move localized weights")
+
         def _to_eplb_view(name: str, t: torch.Tensor) -> torch.Tensor:
             """Return a (num_local_experts, -1) view with contiguous memory layout."""
             assert t.shape[0] == self.num_local_experts
@@ -1044,11 +1146,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 f"stride={tuple(t.stride())} dtype={t.dtype}"
             )
 
-        return [
-            _to_eplb_view(name, param)
-            for name, param in self.named_parameters(recurse=False)
-            if not name.startswith("shared_")
-        ]
+        views = []
+        for name, param in self.named_parameters(recurse=False):
+            # w2_input_scale holds every logical expert on every rank.
+            if name.startswith("shared_") or name == "w2_input_scale":
+                continue
+            # w13_weight_scale_2 has the expert dim second, so it goes by row.
+            rows = param.unbind(0) if name == "w13_weight_scale_2" else (param,)
+            views += [_to_eplb_view(name, t) for t in rows]
+        return views
 
     def update_expert_map(self) -> None:
         pass
@@ -1079,231 +1185,35 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Warmup: every rank runs the same token counts.
         return num_tokens
 
-    def k31_m1_enabled(self) -> bool:
-        """Pre-dispatch (M1, K31_M1=1): whether this layer can run pre-dispatched launches (env, format, patched header)."""
-        ok = getattr(self, "_k31_m1_ok", None)
-        if ok is None:
-            ok = False
-            if (
-                os.environ.get("K31_M1", _K31_HYB_DEFAULT) == "1"
-                and self.weight_format.uses_nvfp4_api
-                and self.ckpt_scales
-                and not self.has_fused_shared_experts
-                # one ready-mask bit per EP rank (the header skips M1 above 32)
-                and get_ep_group().world_size <= 32
-            ):
-                from vllm.model_executor.layers.fused_moe import k31_predispatch
+    def _padding_mask(self, num_tokens: int) -> torch.Tensor | None:
+        """Rows the launch leaves unrouted (the forward context's padding)."""
+        if not (envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available()):
+            return None
+        is_padding = get_forward_context().is_padding
+        return None if is_padding is None else is_padding[:num_tokens]
 
-                ok = k31_predispatch.header_supports_m1()
-                if not ok:
-                    logger.warning_once(
-                        "K31_M1=1 but the DeepGEMM NVFP4 MegaMoE header is not the M1 one; off"
-                    )
-            self._k31_m1_ok = ok
-        return ok
-
-    def k31_fold_enabled(self, tp: int = 8, chunk: int | None = None) -> bool:
-        """Fold launches (opt-in, used by the hybrid TP decode): whether this layer can run fold launches for TP groups of `tp` (= 8) ranks that are
-        consecutive EP ranks in TP order, and (given `chunk`) whether chunk own tokens fit the buffer (the 8 * chunk
-        group rows' slices are packed flat in chunk rows' bytes)."""
-        ok = getattr(self, "_k31_fold_ok", None)
-        if ok is None:
-            ok = False
-            if tp == 8 and self.k31_m1_enabled():
-                from vllm.model_executor.layers.fused_moe import (
-                    k31_fold,
-                    k31_predispatch,
-                )
-
-                group = self.get_symm_buffer().group
-                ok = k31_predispatch.header_supports_fold() and group.size() % tp == 0
-                if not ok:
-                    logger.warning_once(
-                        "K31 fold: the MegaMoE header has no fold launch; stock launches"
-                    )
-                elif not k31_fold.tp_groups_are_ep_blocks(group, tp):
-                    logger.warning_once(
-                        "K31 fold: TP groups are not consecutive EP ranks; stock launches"
-                    )
-                    ok = False
-            self._k31_fold_ok = ok
-        return ok and (chunk is None or 0 < chunk <= self.max_num_tokens)
-
-    def k31_fold_sumsq_ok(self, chunk: int) -> bool:
-        """Fold launches: whether a fold launch of `chunk` own tokens publishes the tagged sums of
-        squares (its combine rows leave the reserved tail free); if not, want_sumsq returns None for the sums."""
-        from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-        return k31_predispatch.fold_sumsq_ok(self.get_symm_buffer(), chunk)
-
-    def k31_fold_forward(
-        self,
-        xk: torch.Tensor,
-        topk_weights=None,
-        topk_ids=None,
-        tp: int = 8,
-        want_sumsq: bool = False,
-    ):
-        """Fold launches: see k31_fold.fold_forward (y [8 chunk, hidden/8], or (y, sumsq) with want_sumsq)."""
-        from vllm.model_executor.layers.fused_moe import k31_fold
-
-        return k31_fold.fold_forward(self, xk, topk_weights, topk_ids, tp, want_sumsq)
-
-    def k31_fold_sumsq_tags(self):
-        """Fold launches: (words, epoch) for a norm kernel that waits on the tagged slice sums itself
-        (see k31_predispatch.fold_sumsq_tags); with want_sumsq="tags" k31_fold_forward skips the sum kernel. The views
-        are the same for every layer (shared symmetric buffer). First call outside CUDA graph capture."""
-        tags = getattr(self, "_k31_fold_tags", None)
-        if tags is None:
-            from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-            tags = k31_predispatch.fold_sumsq_tags(self.get_symm_buffer())
-            self._k31_fold_tags = tags
-        return tags
-
-    def k31_predispatch(
-        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, fold: bool = False
-    ) -> None:
-        """Pre-dispatch (M1): stage the routing and run the dispatch head of this launch now, on the current stream.
-
-        Call right after the router top-k (on a side stream); the next forward() of this layer then stages only
-        the activations and launches the MegaMoE kernel, which starts at the token pulls. Every rank must
-        pre-dispatch the same launches (DEP ranks run the same padded batch)."""
-        from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-        num_tokens = topk_ids.shape[0]
-        self._synchronize_first_launch()
-        is_padding = None
-        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-            is_padding = get_forward_context().is_padding
-            if is_padding is not None:
-                is_padding = is_padding[:num_tokens]
-        symm_buffer = self.get_symm_buffer()
-        if _K31_M1C and k31_predispatch.predispatch_route(
-            symm_buffer,
-            topk_ids,
-            topk_weights,
-            is_padding,
-            num_tokens,
-            eplb_args=_eplb_kernel_args(self.eplb_state),
-            fold=fold,
+    def staged_inputs(self, num_tokens: int) -> MegaMoEStagedInputs | None:
+        """The input views a caller fills to skip `prepare_megamoe_inputs`
+        for a launch of `num_tokens` rows, or None where only that staging
+        applies: other than MXFP8 dispatch, fused shared experts, EPLB or a
+        routing capture."""
+        if (
+            self.weight_format.hidden_quant != kMxfp8Dynamic
+            or self.weight_format.uses_nvfp4_api
+            or self.shared_spec is not None
+            or self.eplb_state.logical_to_physical_map is not None
+            or self.capture_fn is not None
+            or num_tokens > self.max_num_tokens
         ):
-            if not _K31_M1C_LOGGED:
-                _K31_M1C_LOGGED.append(True)
-                print(
-                    f"K31 M1d route stage in the early dispatch kernel: ids {topk_ids.dtype}, "
-                    f"padding {is_padding is not None}, eplb {self.eplb_state is not None}",
-                    flush=True,
-                )
-            return
-        prepare_megamoe_nvfp4_inputs(
-            None,
-            topk_weights,
-            topk_ids,
+            return None
+        symm_buffer = self.get_symm_buffer()
+        return MegaMoEStagedInputs(
             symm_buffer.x[:num_tokens],
             symm_buffer.x_sf[:num_tokens],
-            symm_buffer.x_scales,
             symm_buffer.topk_idx[:num_tokens],
             symm_buffer.topk_weights[:num_tokens],
-            is_padding=is_padding,
-            eplb_state=self.eplb_state,
-            stage="route",
+            self._padding_mask(num_tokens),
         )
-        k31_predispatch.predispatch(symm_buffer, num_tokens, fold=fold)
-
-    def k31_px(
-        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, xk: torch.Tensor
-    ) -> bool:
-        """K31_PX=1 (fold launches): the route stage, the early dispatch and the fold input staging of this launch in
-        one kernel on the current stream (call after the router top-k and the latent down projection); it releases
-        this rank's indices, counts and inputs to every destination with one input-ready word, so the launch has no
-        before-pull barrier. Returns False (nothing launched) when unavailable; the caller pre-dispatches and stages
-        as before."""
-        from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-        if not k31_predispatch.header_supports_px():
-            return False
-        num_tokens = topk_ids.shape[0]
-        self._synchronize_first_launch()
-        is_padding = None
-        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-            is_padding = get_forward_context().is_padding
-            if is_padding is not None:
-                is_padding = is_padding[:num_tokens]
-        ok = k31_predispatch.px_route(
-            self.get_symm_buffer(),
-            topk_ids,
-            topk_weights,
-            is_padding,
-            num_tokens,
-            xk,
-            self.x_static_scale or 1.0,
-            self.w2_weight_scale_2,
-            self._l2_alpha,
-            self.w2_input_scale,
-            self.w13_weight_scale_2,
-            self._l1_alpha_ckpt,
-            eplb_args=_eplb_kernel_args(self.eplb_state),
-        )
-        if not _K31_PX_LOGGED:
-            _K31_PX_LOGGED.append(True)
-            print(
-                f"K31 PX fold pre-dispatch + staging in one kernel: {ok} (ids {topk_ids.dtype}, "
-                f"padding {is_padding is not None}, eplb {self.eplb_state is not None})",
-                flush=True,
-            )
-        return ok
-
-    def k31_px_split_route(
-        self, topk_weights: torch.Tensor, topk_ids: torch.Tensor, rows: int, slice_: int
-    ) -> bool:
-        """K31_PX=2: the routing part of a fold launch's staged early kernel on the current stream (right after the
-        router top-k). If it returns True, k31_px_split_stage must follow for this launch (after the latent down
-        projection); if False, nothing was launched."""
-        from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-        if not k31_predispatch.header_supports_px():
-            return False
-        num_tokens = topk_ids.shape[0]
-        self._synchronize_first_launch()
-        is_padding = None
-        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-            is_padding = get_forward_context().is_padding
-            if is_padding is not None:
-                is_padding = is_padding[:num_tokens]
-        ok = k31_predispatch.px_route_part(
-            self.get_symm_buffer(),
-            topk_ids,
-            topk_weights,
-            is_padding,
-            num_tokens,
-            rows,
-            slice_,
-            self.x_static_scale or 1.0,
-            self.w2_weight_scale_2,
-            self._l2_alpha,
-            self.w2_input_scale,
-            self.w13_weight_scale_2,
-            self._l1_alpha_ckpt,
-            eplb_args=_eplb_kernel_args(self.eplb_state),
-        )
-        if not _K31_PX_LOGGED:
-            _K31_PX_LOGGED.append(True)
-            print(
-                f"K31 PX split (routing after top-k, staging after the down projection): {ok} "
-                f"(ids {topk_ids.dtype}, padding {is_padding is not None}, eplb {self.eplb_state is not None})",
-                flush=True,
-            )
-        return ok
-
-    def k31_px_split_stage(self, xk: torch.Tensor) -> None:
-        """K31_PX=2: the staging part of the fold launch whose routing part k31_px_split_route launched."""
-        from vllm.model_executor.layers.fused_moe import k31_predispatch
-
-        k31_predispatch.px_stage_part(
-            self.get_symm_buffer(), xk, self.x_static_scale or 1.0
-        )
-        self._k31_px_split = True
 
     def forward(
         self,
@@ -1311,6 +1221,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: nn.Module | None = None,
+        prestaged: bool = False,
     ) -> torch.Tensor:
         """Run the routed and shared experts on this rank's tokens.
 
@@ -1321,6 +1232,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
             shared_experts: Unfused shared MLP, run on `hidden_states` and
                 added to the output. Must be `None` when this layer fused the
                 shared expert at construction.
+            prestaged: The caller has written this launch's inputs into
+                `staged_inputs(num_tokens)`; `hidden_states` then only
+                gives the output's shape and is not read, and the routing
+                arguments are not read either.
 
         Returns:
             BF16 `[num_tokens, hidden_size]` routed plus shared expert output.
@@ -1338,12 +1253,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 f"sized for {self.max_num_tokens}."
             )
         self._synchronize_first_launch()
+        if prestaged and self.staged_inputs(num_tokens) is None:
+            raise ValueError(f"{self.prefix} cannot take prestaged inputs")
 
-        is_padding = None
-        if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-            is_padding = get_forward_context().is_padding
-            if is_padding is not None:
-                is_padding = is_padding[:num_tokens]
+        is_padding = self._padding_mask(num_tokens)
 
         # Capture logical ids; staging maps them to EPLB physical replicas.
         if self.capture_fn is not None:
@@ -1356,8 +1269,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         symm_buffer = self.get_symm_buffer()
         kwargs = dict(self._kernel_kwargs)
         block_m_num_tokens = num_tokens
-        if fmt.sm90:
-            # Pick BLOCK_M from the mean tokens per rank so all ranks agree.
+        if self._block_m_from_mean_tokens:
+            # Each rank's experts receive the tokens of every rank, so pick
+            # BLOCK_M from the mean tokens per rank, the same on all ranks, not
+            # from this rank's count (16-row tiles on a light or empty rank).
             block_m_num_tokens = self._mean_num_tokens(num_tokens)
             kwargs["num_tokens_for_block_m"] = block_m_num_tokens
         shared_x_sf = None
@@ -1365,54 +1280,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.shared_spec is not None and self.shared_spec.scale_group_k:
             shared_x_sf = symm_buffer.shared_l1_acts_sf
             shared_block_m = self.get_block_m(block_m_num_tokens)
-        # Pre-dispatch (M1): an event set by DepMoeMx after k31_predispatch() on its side stream
-        k31_pre_event = getattr(self, "_k31_pre_event", None)
-        self._k31_pre_event = None
-        # Set by DepMoeMx for this call: x / x_sf already hold the NVFP4 activations
-        # (its latent down projection's epilogue), the alphas are staged
-        # (k31_stage_alphas on the pre-dispatch stream).
-        x_staged = getattr(self, "_k31_x_staged", False)
-        self._k31_x_staged = False
-        alpha_staged = getattr(self, "_k31_alpha_staged", False)
-        self._k31_alpha_staged = False
-        if fmt.uses_nvfp4_api and self.ckpt_scales:
-            # Checkpoint scales: static input scale, per-expert L2 input scales (staged into the unused x-scales
-            # region, where the patched header reads them when use_x_scales=False). Dummy loads keep unit scales.
-            static_x_scale = self.x_static_scale or 1.0
-            if not (x_staged and alpha_staged and k31_pre_event is not None):
-                prepare_megamoe_nvfp4_inputs(
-                    hidden_states,
-                    topk_weights,
-                    topk_ids,
-                    symm_buffer.x[:num_tokens],
-                    symm_buffer.x_sf[:num_tokens],
-                    symm_buffer.x_scales,
-                    symm_buffer.topk_idx[:num_tokens],
-                    symm_buffer.topk_weights[:num_tokens],
-                    is_padding=is_padding,
-                    shared_x=symm_buffer.shared_l1_acts[:num_tokens]
-                    if self.has_fused_shared_experts
-                    else None,
-                    shared_x_sf=shared_x_sf,
-                    shared_block_m=shared_block_m,
-                    w2_global_scale=self.w2_weight_scale_2,
-                    l2_alpha=self._l2_alpha,
-                    eplb_state=self.eplb_state,
-                    a2_scales=self.w2_input_scale,
-                    l1_global_scale=self.w13_weight_scale_2,
-                    l1_alpha_out=self._l1_alpha_ckpt,
-                    static_x_scale=static_x_scale,
-                    stage="all"
-                    if k31_pre_event is None
-                    else ("alpha" if x_staged else "x"),
-                )
-            kwargs.update(
-                l1_alpha=self._l1_alpha_ckpt,
-                l2_alpha=self._l2_alpha,
-                l2_activation_scale=1.0,
-                use_x_scales=False,
-            )
-        elif fmt.uses_nvfp4_api:
+        if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(
                 hidden_states,
@@ -1435,12 +1303,12 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 eplb_state=self.eplb_state,
             )
             kwargs.update(
-                l1_alpha=self.w13_weight_scale_2,
+                l1_alpha=self.w13_weight_scale_2[0],
                 l2_alpha=self._l2_alpha,
                 l2_activation_scale=l2_activation_scale,
                 use_x_scales=True,
             )
-        else:
+        elif not prestaged:
             quantized = fmt.hidden_quant is not None
             prepare_megamoe_inputs(
                 hidden_states,
@@ -1460,9 +1328,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.has_fused_shared_experts:
             kwargs["shared_l1_weights"] = self._kernel_weights("shared_l1")
             kwargs["shared_l2_weights"] = self._kernel_weights("shared_l2")
+        if self._shared_takes_x_bf16:
+            kwargs["x_bf16"] = hidden_states.contiguous()
+        kwargs.update(self._post_expert_norm_kwargs())
         y = torch.empty_like(hidden_states, dtype=torch.bfloat16)
-        if k31_pre_event is not None:
-            torch.cuda.current_stream().wait_event(k31_pre_event)
         getattr(deep_gemm, fmt.kernel)(
             y,
             self.l1_weights,

@@ -1138,6 +1138,16 @@ def _compile(hidden: int, sinkhorn_iters: int, tile: int) -> Callable:
 _KERNELS: dict[tuple[int, int, int], Callable] = {}
 
 
+def warmup_mhc_boundary(
+    hidden: int, sinkhorn_iters: int, capture_sizes: list[int]
+) -> None:
+    for tokens in capture_sizes:
+        if 0 < tokens <= MAX_TOKENS:
+            key = (hidden, sinkhorn_iters, boundary_tile(tokens))
+            if key not in _KERNELS:
+                _KERNELS[key] = _compile(*key)
+
+
 def mhc_shifted_post_pre_boundary(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -1156,9 +1166,9 @@ def mhc_shifted_post_pre_boundary(
     norm_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """`mhc_shifted_post_pre_deep_gemm` with `weight = prepare_boundary_weight(fn)` in
-    place of `fn`, or None for more than `MAX_TOKENS` tokens. Each token tile compiles
-    on its first call, which vLLM's eager run before each graph capture makes; a
-    capture that would have to compile returns None too."""
+    place of `fn`, or None for more than `MAX_TOKENS` tokens. Capture-size token tiles
+    are precompiled by `warmup_mhc_boundary` before graph capture; a capture for an
+    uncompiled tile returns None too."""
     tokens, mult, hidden = residual.shape
     if not 0 < tokens <= MAX_TOKENS:
         return None

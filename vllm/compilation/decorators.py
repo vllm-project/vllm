@@ -50,11 +50,6 @@ IGNORE_COMPILE_KEY = "_ignore_compile_vllm"
 _T = TypeVar("_T", bound=nn.Module)
 
 
-def should_torch_compile_mm_encoder(vllm_config: VllmConfig) -> bool:
-    """Callable to be passed to `@support_torch_compile`'s `enable_if` argument."""
-    return vllm_config.compilation_config.compile_mm_encoder
-
-
 def ignore_torch_compile(cls: type[_T]) -> type[_T]:
     """A decorator to ignore support_torch_compile decorator
     on the class. This is useful when a parent class has
@@ -706,6 +701,7 @@ def _support_torch_compile(
                     "run together took %.2f s in total",
                     is_encoder=self._is_encoder,
                     tag=self._compile_tag,
+                    discard_peak=False,
                 ):
                     output = TorchCompileWithNoGuardsWrapper.__call__(
                         self,  # type: ignore[arg-type]

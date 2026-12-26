@@ -7,11 +7,8 @@ from typing import Any, Literal
 from pydantic import Field, field_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
-from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -31,9 +28,17 @@ class HiSparseConfig:
 
     eager_host_mirror: bool = True
     """Mirror decode-written KV rows to the host pool during the forward so
-    page spills complete without moving data. When disabled, decode rows stay
-    resident-only and evicted pages are copied to host at spill time. Prefill
-    rows are always mirrored during the forward."""
+    page write-backs complete without moving data. When disabled, decode rows
+    stay on the GPU until their page is written back. Prefill rows are always
+    mirrored during the forward."""
+
+    auto_total_host_mem_gib: float | None = Field(default=None, gt=0)
+    """Enable HiSparse with this host memory budget. vLLM adds
+    `HiSparseConnector` and, when prefix caching is enabled, an
+    `OffloadingConnector` for the indexer cache, and splits the budget so both
+    hold the same tokens: a prefix hit needs both. Any connector in
+    `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
+    with them through `MultiConnector`."""
 
 
 @config
@@ -92,7 +97,16 @@ class AttentionConfig:
     falls back to ROCM_AITER_FA for inputs the FlyDSL kernel cannot take."""
 
     use_prefill_query_quantization: bool = False
-    """If set, quantize query for attention in prefill."""
+    """If set, quantize query for attention in prefill. On ROCM_AITER_FA
+    (gfx942 and gfx950, FP8 KV cache) this applies to the full-attention
+    layers. As in the attention backends that quantize the query with an FP8
+    KV cache, the query uses the layer's static q scale, 1.0 unless the
+    checkpoint provides one, so values whose magnitude exceeds the FP8 maximum
+    are clipped."""
+
+    flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
+    """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
+    prefill calls. Set to "cake" by `--attention-backend CAKE`."""
 
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
@@ -149,17 +163,17 @@ class AttentionConfig:
     the query and the attention output between the layouts. Applies to steps
     with at least `sparse_mla_shard_q_min_tokens` prefill tokens on the
     FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on FlashMLA
-    sparse with an FP8 DeepSeek KV cache, without PCP or HiSparse.
+    sparse with an FP8 DeepSeek KV cache, without PCP.
     Under DCP (on FlashInfer and SM100, with
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
     tokens stay sharded by head in the default mode (on the DCP path under
-    DCP). On ROCm, models that opt in (currently HY4) shard on
-    `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
-    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
-    local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its
-    indexer prefill this way and all-gathers the top-k back, with its
-    attention sharded by head."""
+    DCP). On ROCm, models that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3
+    DSA, Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an
+    `fp8_ds_mla` KV cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both
+    gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
+    DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
+    all-gathers the top-k back, with its attention sharded by head."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded
@@ -172,12 +186,20 @@ class AttentionConfig:
     Q/UK weight memory and less balanced causal indexer work for eliminating
     the hidden-state all-gather and query all-to-all. Requires
     `sparse_mla_shard_q=True`; unsupported configurations and ineligible
-    steps retain the default path."""
+    steps retain the default path. `fuse_sp` is disabled when HiSparse is
+    active."""
 
     sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
-    1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
+    `max_decode_query_len` tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
+
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Threshold the mean context length of a step's tokens after its decodes
+    (sequence length, weighted by query tokens) must exceed for
+    `sparse_mla_shard_q` to apply. Batches of short prefills save too little
+    attention work to amortize the all-to-all exchanges. None skips the check.
+    Defaults to 4096 on ROCm and None elsewhere."""
 
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
@@ -191,9 +213,10 @@ class AttentionConfig:
 
     hisparse_config: HiSparseConfig | None = None
     """HiSparse host-resident KV configuration. Setting this enables experimental
-    Model Runner V2-only HiSparse DSA and QSA decode hot-buffering. It is inferred
-    with defaults when HiSparseConnector is configured (directly or via
-    MultiConnector); set it explicitly only to tune its fields."""
+    Model Runner V2-only HiSparse DSA and QSA decode hot-buffering. Set its
+    `auto_total_host_mem_gib` to have vLLM configure HiSparse's KV connectors. It is
+    inferred with defaults when HiSparseConnector is configured (directly or via
+    MultiConnector)."""
 
     use_non_causal: bool = False
     """Whether to use non-causal (bidirectional) attention."""
@@ -244,6 +267,9 @@ class AttentionConfig:
             # The alias selects only MiniMax's sparse decode kernel. Dense
             # layers still use the platform's normal automatic backend.
             self.backend = None
+        if self.backend == AttentionBackendEnum.CAKE:
+            self.flashinfer_paged_backend = "cake"
+            self.backend = AttentionBackendEnum.FLASHINFER
         if AttentionBackendEnum.TORCH_SDPA in (
             self.backend,
             *self.backend_per_kind.values(),

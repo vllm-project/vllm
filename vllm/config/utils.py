@@ -16,8 +16,8 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, get_type_hints, overload
 
 import torch
-from pydantic import ConfigDict
-from pydantic.dataclasses import dataclass
+from pydantic import ConfigDict, WrapSerializer, WrapValidator
+from pydantic.dataclasses import dataclass, is_pydantic_dataclass
 from pydantic.fields import Field as PydanticField
 from pydantic.fields import FieldInfo
 from typing_extensions import dataclass_transform, runtime_checkable
@@ -83,6 +83,79 @@ def config(
     return decorator(cls)
 
 
+class _RuntimeDefault:
+    """Falsy, so truthiness checks before resolution behave like `None`."""
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __reduce__(self) -> str:
+        return "_RUNTIME_DEFAULT"
+
+    def __repr__(self) -> str:
+        return "RuntimeDefault()"
+
+
+_RUNTIME_DEFAULT = _RuntimeDefault()
+
+
+def is_runtime_default(value: Any) -> bool:
+    """Whether `value` is an unset `RuntimeDefault()` field."""
+    return value is _RUNTIME_DEFAULT
+
+
+def _none_to_runtime_default(value: Any, handler: Callable) -> Any:
+    if value is None or value is _RUNTIME_DEFAULT:
+        return _RUNTIME_DEFAULT
+    return handler(value)
+
+
+def _runtime_default_to_none(value: Any, handler: Callable) -> Any:
+    return None if value is _RUNTIME_DEFAULT else handler(value)
+
+
+def RuntimeDefault() -> Any:
+    """Declare a config field whose value is decided at runtime.
+
+    The annotation is the resolved type. The field must be set by the end of
+    `VllmConfig.__post_init__`, which raises otherwise. Passing `None` means
+    unset.
+    """
+    field_info = cast(
+        FieldInfo,
+        PydanticField(default=_RUNTIME_DEFAULT, validate_default=False),
+    )
+    field_info.metadata += [
+        WrapValidator(_none_to_runtime_default),
+        WrapSerializer(_runtime_default_to_none),
+    ]
+    return field_info
+
+
+def assert_runtime_defaults_resolved(obj: Any) -> None:
+    """Raise if any `RuntimeDefault()` field in `obj` or its nested configs is
+    still unset."""
+    unset: list[str] = []
+    seen: set[int] = set()
+
+    def visit(node: Any, path: str = "") -> None:
+        if not is_pydantic_dataclass(type(node)) or id(node) in seen:
+            return
+        seen.add(id(node))
+        for f in fields(node):
+            value = getattr(node, f.name)
+            if is_runtime_default(value):
+                unset.append(f"{path}{f.name}")
+            visit(value, f"{path}{f.name}.")
+
+    visit(obj)
+    if unset:
+        raise ValueError(
+            f"RuntimeDefault() fields must be set by the end of "
+            f"VllmConfig.__post_init__, but these are unset: {unset}"
+        )
+
+
 def get_field(cls: ConfigType, name: str) -> Any:
     """Get the default factory field of a dataclass by name. Used for getting
     default factory fields in `EngineArgs`."""
@@ -105,6 +178,8 @@ def get_field(cls: ConfigType, name: str) -> Any:
         if default.default_factory is not None:
             default_factory = cast(Callable[[], Any], default.default_factory)
             default = MISSING
+        elif is_runtime_default(default.default):
+            return field(default=None, init=init)
         else:
             default = default.default
 
@@ -416,9 +491,9 @@ def get_compile_factors(config: ConfigT, ignored_factors: set[str]) -> CompileFa
     return factors
 
 
-def hash_factors(items: dict[str, object]) -> str:
+def hash_factors(items: Mapping[str, object]) -> str:
     """Return a SHA-256 hex digest of the canonical items structure."""
-    return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(dict(items), sort_keys=True).encode()).hexdigest()
 
 
 @dataclass

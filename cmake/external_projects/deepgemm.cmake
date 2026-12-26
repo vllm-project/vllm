@@ -8,19 +8,6 @@ if (DEFINED ENV{DEEPGEMM_SRC_DIR})
   set(DEEPGEMM_SRC_DIR $ENV{DEEPGEMM_SRC_DIR})
 endif()
 
-# Opt-in build option for Kimi K3 images only: also apply
-# deepgemm_nvfp4_mega_moe_situ_k31.patch (SiTU in place of SwiGLU in the NVFP4
-# Mega MoE epilogue, so other NVFP4 Mega MoE models must not use the build)
-# and deepgemm_nvfp4_mega_moe_fold_k31.patch,
-# deepgemm_nvfp4_mega_moe_px_k31.patch and
-# deepgemm_nvfp4_mega_moe_dep_k31.patch on top of it.
-# It can be set as an environment variable or passed as a cmake argument.
-if (DEFINED ENV{VLLM_K31_NVFP4_SITU_PATCH})
-  set(VLLM_K31_NVFP4_SITU_PATCH $ENV{VLLM_K31_NVFP4_SITU_PATCH})
-endif()
-option(VLLM_K31_NVFP4_SITU_PATCH
-  "Apply the Kimi K3 SiTU patch to DeepGEMM's NVFP4 Mega MoE kernel" OFF)
-
 # Local tree: set deepgemm_SOURCE_DIR directly (no FetchContent download).
 # Upstream git: use FetchContent_Populate with explicit options (CMP0169 NEW
 # disallows one-argument Populate(dep) after Declare; MakeAvailable would run
@@ -56,9 +43,22 @@ else()
   # plus the SM90 paged-MQA metadata kernel compiled once for every batch size
   # (vllm-project/DeepGEMM#63), the SM90 mHC prenorm GEMM WGMMA register
   # reuse fix (vllm-project/DeepGEMM#64), and the SM90 FP8 Mega MoE kernel
-  # with 128x128 block scales (vllm-project/DeepGEMM#57).
+  # with 128x128 block scales (vllm-project/DeepGEMM#57), plus the SM90 Mega
+  # MoE task-group L1 warmup deadlock fix (vllm-project/DeepGEMM#66),
+  # upstream's 26/11/26 release (2.9.4, vllm-project/DeepGEMM#71), the SM90
+  # `__fmul2_rn` and SM120 epilogue `apply_values` build fixes
+  # (vllm-project/DeepGEMM#72, #73), the fork code moved into
+  # `deep_gemm/mega_moe/` (vllm-project/DeepGEMM#78), SM100 Mega MoE relu2,
+  # per-expert post-expert RMSNorm and BF16 shared experts
+  # (vllm-project/DeepGEMM#79), 2 KiB dispatch pulls for SM90 FP8 Mega MoE
+  # (vllm-project/DeepGEMM#70), the device-only `fast_exp_ftz` fix for
+  # the nvcc AOT host pass (vllm-project/DeepGEMM#82), TRT-LLM MXFP4
+  # ReLU² weights for the SM100 FP8/FP4 Mega MoE extension
+  # (vllm-project/DeepGEMM#84), the SM100 Mega MoE BLOCK_M hint
+  # `num_tokens_for_block_m` (vllm-project/DeepGEMM#83), and FP8 shared
+  # experts with TRT-LLM routed weights (vllm-project/DeepGEMM#85).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "44cba7d28066182852005c59052f035ebc18e211")
+  set(_DEEPGEMM_UPSTREAM_TAG "462baad06ad20b42a4b59d2f79959e5b11a08aa3")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
@@ -84,112 +84,13 @@ else()
     )
   endif()
   message(STATUS "DeepGEMM is available at ${deepgemm_SOURCE_DIR}")
-
-  # Local changes on top of the pinned commit, applied to the fetched tree only
-  # (a DEEPGEMM_SRC_DIR tree is used as is). A tree that already has a patch,
-  # such as a reused _deps checkout, is left alone.
-  #   deepgemm_mega_moe_situ_fixed_cost.patch: lower fixed per-call cost of the
-  #   FP8/FP4 SiTU Mega MoE kernel for decode-sized launches; outputs are
-  #   bitwise identical.
-  #   deepgemm_mqa_logits_tmem_prefetch.patch: in the SM100 MQA logits kernel
-  #   (contiguous KV, 32 heads), load the next Q token's TMEM accumulators
-  #   before the current token's head reduction; logits are bitwise identical.
-  #   deepgemm_nvfp4_mega_moe_situ_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH):
-  #   Kimi K3 SiTU in the NVFP4 Mega MoE epilogue in place of SwiGLU, static
-  #   checkpoint input scales and an optional pre-dispatched launch.
-  #   deepgemm_nvfp4_mega_moe_fold_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH,
-  #   after the SiTU patch): an optional fold launch of a pre-dispatched NVFP4
-  #   Mega MoE launch (TP-sliced latent in and out) for tensor-parallel decode.
-  #   deepgemm_nvfp4_mega_moe_px_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH,
-  #   after the fold patch): an optional staged launch released by input-ready
-  #   words, the fold combine with every top-k slice in flight, and the combine
-  #   readiness of a pre-dispatched launch after the cleanup sync.
-  #   deepgemm_nvfp4_mega_moe_dep_k31.patch (only with VLLM_K31_NVFP4_SITU_PATCH,
-  #   after the staged-launch patch): decode-path dispatch, combine, multicast,
-  #   task order and L1 epilogue changes; outputs are bitwise identical.
-  set(_dg_patches
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mega_moe_situ_fixed_cost.patch"
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mqa_logits_tmem_prefetch.patch")
-  find_package(Git REQUIRED)
-  if(VLLM_K31_NVFP4_SITU_PATCH)
-    set(_dg_situ_patch
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_situ_k31.patch")
-    set(_dg_fold_patch
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_fold_k31.patch")
-    set(_dg_px_patch
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_px_k31.patch")
-    set(_dg_dep_patch
-      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_nvfp4_mega_moe_dep_k31.patch")
-    # Each of these patches edits lines the one before adds, so once a later
-    # patch is in the tree the earlier ones no longer reverse-apply: they are in
-    # too.
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_dep_patch}"
-      WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-      RESULT_VARIABLE _dg_dep_present
-      OUTPUT_QUIET ERROR_QUIET)
-    if(NOT _dg_dep_present EQUAL 0)
-      execute_process(
-        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_px_patch}"
-        WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-        RESULT_VARIABLE _dg_px_present
-        OUTPUT_QUIET ERROR_QUIET)
-      if(NOT _dg_px_present EQUAL 0)
-        execute_process(
-          COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_fold_patch}"
-          WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-          RESULT_VARIABLE _dg_fold_present
-          OUTPUT_QUIET ERROR_QUIET)
-        if(NOT _dg_fold_present EQUAL 0)
-          list(APPEND _dg_patches "${_dg_situ_patch}")
-        endif()
-        list(APPEND _dg_patches "${_dg_fold_patch}")
-      endif()
-      list(APPEND _dg_patches "${_dg_px_patch}")
-    endif()
-    list(APPEND _dg_patches "${_dg_dep_patch}")
-  endif()
-  foreach(_dg_patch ${_dg_patches})
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_patch}"
-      WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-      RESULT_VARIABLE _dg_patch_present
-      OUTPUT_QUIET ERROR_QUIET)
-    if(NOT _dg_patch_present EQUAL 0)
-      message(STATUS "DeepGEMM: applying ${_dg_patch}")
-      execute_process(
-        COMMAND "${GIT_EXECUTABLE}" apply "${_dg_patch}"
-        WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
-        COMMAND_ERROR_IS_FATAL ANY)
-    endif()
-  endforeach()
 endif()
 
-# DeepGEMM requires CUDA 12.3+ for SM90, 12.9+ for SM100 (official upstream),
-# and 12.8+ for SM120 / SM12x. CUDA 13+ can use the family-specific SM12x
-# arch; CUDA 12.x builds the arch-specific SM120/SM121 variants.
-set(DEEPGEMM_SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
-  list(APPEND DEEPGEMM_SUPPORT_ARCHS "9.0a")
-endif()
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-      list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.7f")
-    endif()
-  else()
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.0a")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "12.0f")
-  else()
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "12.0a" "12.1a")
-  endif()
-endif()
-
-cuda_archs_loose_intersection(DEEPGEMM_ARCHS
-  "${DEEPGEMM_SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
+  12.9: 9.0a 10.0f 12.0a 12.1a
+  13.0: 12.0f # overrides 12.0a 12.1a
+  13.4: 10.7f
+)
 
 if(DEEPGEMM_ARCHS)
   message(STATUS "DeepGEMM CUDA architectures: ${DEEPGEMM_ARCHS}")
@@ -270,6 +171,11 @@ if(DEEPGEMM_ARCHS)
 
   install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/mega/"
     DESTINATION vllm/third_party/deep_gemm/mega
+    COMPONENT _deep_gemm_C
+    FILES_MATCHING PATTERN "*.py")
+
+  install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/mega_moe/"
+    DESTINATION vllm/third_party/deep_gemm/mega_moe
     COMPONENT _deep_gemm_C
     FILES_MATCHING PATTERN "*.py")
 

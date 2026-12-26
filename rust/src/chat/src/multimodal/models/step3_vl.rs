@@ -21,6 +21,7 @@ use llm_multimodal::{
 };
 
 use self::processor::Step3VLProcessor;
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
 
@@ -265,7 +266,10 @@ mod tests {
             )
             .with_extra(
                 "patch_newline_mask",
-                ModelSpecificValue::uint_1d(newline_mask.to_vec()),
+                ModelSpecificValue::UintTensor {
+                    shape: vec![newline_mask.len()],
+                    data: newline_mask.to_vec(),
+                },
             )
     }
 
@@ -279,7 +283,7 @@ mod tests {
                 tokenizer: &tokenizer,
                 config: &config,
             };
-            let spec = super::super::lookup_spec(&metadata).expect("step3_vl spec");
+            let spec = super::super::test_helpers::lookup_spec(&metadata).expect("step3_vl spec");
             assert_eq!(spec.name(), "step3_vl");
         }
     }

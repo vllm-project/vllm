@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
 
-import copy
 import hashlib
 import math
 import os
@@ -1169,23 +1168,6 @@ def get_max_concurrency_for_kv_cache_config(
             kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
         )
     return min(limits)
-
-
-def generate_scheduler_kv_cache_config(
-    kv_cache_configs: list[KVCacheConfig],
-) -> KVCacheConfig:
-    """Generate the KV cache configuration for the scheduler."""
-    assert all(
-        [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
-    )
-    assert all(
-        cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
-        for cfg in kv_cache_configs
-    )
-    # Worker configs share scheduler geometry and the resolved zeroing
-    # decision, so use an arbitrary one to initialize the scheduler.
-    cfg = copy.deepcopy(kv_cache_configs[0])
-    return cfg
 
 
 def get_kv_cache_capacity(

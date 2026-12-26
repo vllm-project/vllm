@@ -75,8 +75,8 @@ async fn stream_events(
                         stop_reason: None,
                         stop_sequence: None,
                         usage,
-                        // TODO: return the transfer params once Messages forwards them
-                        // for disaggregated serving, as the chat route does.
+                        // Like Python, streamed replies do not return transfer params:
+                        // P/D proxies send the prefill leg with `stream: false`.
                         kv_transfer_params: None,
                         ec_transfer_params: None,
                     }),

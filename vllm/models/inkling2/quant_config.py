@@ -8,7 +8,7 @@ Only the routed experts are quantized (NVFP4 or MXFP8); they are handled by
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -17,9 +17,31 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.models.inkling2.configs import INKLING2_ARCHITECTURES
+from vllm.transformers_utils.repo_utils import (
+    file_or_path_exists,
+    get_hf_file_to_dict,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
 
 _COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
+
+
+def load_inkling2_quant_config(model_config: ModelConfig) -> None:
+    if model_config.model_arch_config.quantization_config is None:
+        return
+
+    model = model_config.model
+    revision = model_config.revision
+    if not file_or_path_exists(model, "hf_quant_config.json", revision):
+        return
+    companion = get_hf_file_to_dict("hf_quant_config.json", model, revision)
+    if companion is None:
+        raise ValueError(f"Failed to read hf_quant_config.json for {model}")
+    if isinstance(companion, dict) and companion.get("quant_method") == "inkling2":
+        model_config.hf_config.quantization_config = companion
+        model_config.model_arch_config.quantization_config = companion
 
 
 class Inkling2QuantConfig(QuantizationConfig):
@@ -52,21 +74,6 @@ class Inkling2QuantConfig(QuantizationConfig):
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Inkling2QuantConfig:
         return cls(config)
-
-    @classmethod
-    def override_quantization_method(
-        cls,
-        hf_quant_cfg: dict[str, Any],
-        user_quant: str | None,
-        hf_config: Any = None,
-    ) -> QuantizationMethods | None:
-        # Released checkpoints also declare a ModelOpt `quantization_config`
-        # in config.json; their per-tensor precisions are in
-        # hf_quant_config.json.
-        architectures = getattr(hf_config, "architectures", None) or []
-        if INKLING2_ARCHITECTURES & set(architectures):
-            return "inkling2"
-        return None
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
