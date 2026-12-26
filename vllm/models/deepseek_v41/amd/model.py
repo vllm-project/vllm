@@ -185,6 +185,11 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             self.n_physical_experts = self.n_routed_experts
             self.n_local_physical_experts = self.n_local_experts
             self.n_redundant_experts = 0
+            # The MXFP4 naive DP dispatch is validated on the AITER a4w4
+            # experts (VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4); the experts pick the
+            # token window by their shape (`mxfp4_dispatch_token_window`), so
+            # other quantizations keep the BF16 dispatch.
+            self.experts.moe_config.allow_mxfp4_dispatch = True
         # Under --monokernel on gfx942, decode steps too large for the mono
         # decode layer run this block on the large-step kernels
         # (`largestep.moe`, built after the weights load). The gate needs the
