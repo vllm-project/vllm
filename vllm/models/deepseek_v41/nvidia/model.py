@@ -10,7 +10,12 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config import (
+    CompilationMode,
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -99,6 +104,7 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -129,6 +135,7 @@ from .specialized_decode.ampere import is_ampere
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
+    from .specialized_decode.moe.routed_expert_gemm import RoutedExpertGemm
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
@@ -162,6 +169,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
+        self.decode_gemm: RoutedExpertGemm | None = None
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
@@ -195,10 +203,23 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
     ) -> MoEOutput:
         """`forward` with the routed top-k reduction and all-reduce left open."""
+        gemm = self.decode_gemm
+        deferred_experts = None
+        if (
+            gemm is not None
+            and not in_piecewise_cudagraph()
+            and torch.cuda.is_current_stream_capturing()
+            and gemm.accepts(hidden_states, self.experts)
+        ):
+            deferred_experts = gemm.try_run_deferred
         # The runner's custom op returns tensors only, so run its body directly.
         shared_output, routed = _unpack(
             self.experts._forward_impl(
-                hidden_states, hidden_states, hidden_states, input_ids
+                hidden_states,
+                hidden_states,
+                hidden_states,
+                input_ids,
+                deferred_experts=deferred_experts,
             )
         )
         assert shared_output is not None
@@ -1997,8 +2018,55 @@ class DeepseekV41LLMForCausalLM(
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
+    def _bind_decode_gemms(self) -> None:
+        config = self.model.vllm_config
+        parallel = config.parallel_config
+        graphs = config.compilation_config.cudagraph_mode
+        if not (
+            self.model.fuse_mhc_all_reduce
+            and current_platform.is_device_capability(100)
+            and parallel.pipeline_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and config.kernel_config.moe_backend == "auto"
+            and config.speculative_config is None
+            and config.kv_transfer_config is None
+            and config.weight_transfer_config is None
+            and not config.model_config.enable_sleep_mode
+            and not envs.VLLM_BATCH_INVARIANT
+            and config.compilation_config.mode != CompilationMode.STOCK_TORCH_COMPILE
+            and graphs.decode_mode() == CUDAGraphMode.FULL
+            and graphs.mixed_mode() != CUDAGraphMode.FULL
+            and has_cutedsl()
+        ):
+            return
+
+        # Only layers whose next mHC boundary consumes the unfinalized rows.
+        ffns = [
+            layer.ffn for layer in self.model.layers if layer.ffn.defers_finalize(1)
+        ]
+        if not ffns:
+            return
+        try:
+            from .specialized_decode.moe.routed_expert_gemm import (
+                build_routed_expert_gemms,
+            )
+
+            gemms = build_routed_expert_gemms(
+                [ffn.experts for ffn in ffns], fused_front=False
+            )
+        except ImportError as exc:
+            logger.warning_once(
+                "CuTe decode GEMMs unavailable, keeping FlashInfer: %s", exc
+            )
+            return
+        for ffn, gemm in zip(ffns, gemms, strict=True):
+            ffn.decode_gemm = gemm
+
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()
+        self._bind_decode_gemms()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             engrams = [
