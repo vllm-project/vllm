@@ -240,6 +240,7 @@ class CakeMtpLauncher:
             "heads": int(v.shape[3]),
             "num_tokens": int(T),
             "scale": float(K**-0.5),
+            "lower_bound": float("-inf"),  # FlashInfer's default unbounded log decay
             "disable_state_update": 0,
             "use_ssm_state_indices": 1,
         }

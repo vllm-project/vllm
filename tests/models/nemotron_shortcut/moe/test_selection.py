@@ -223,18 +223,28 @@ def test_mxfp8_experts_selection(monkeypatch, backend, cute_dsl, expected):
     assert moe_experts.select_mxfp8_experts(config) is classes[expected]
 
 
-@pytest.mark.parametrize("num_experts,local,offset", [(64, 32, 32), (10, 3, None)])
-def test_nvfp4_expert_parallel_requires_even_partitions(
-    monkeypatch, num_experts, local, offset
+@pytest.mark.parametrize(
+    "num_experts,size,rank,local,offset",
+    [
+        (64, 2, 1, 32, 32),
+        (10, 3, 0, 4, 0),
+        (10, 3, 1, 3, 4),
+        (10, 3, 2, 3, 7),
+        (10, 3, 1, 4, None),
+        (2, 3, 0, 1, None),
+    ],
+)
+def test_flashinfer_linear_expert_partitions(
+    monkeypatch, num_experts, size, rank, local, offset
 ):
     monkeypatch.setattr(moe_flashinfer, "has_cute_dsl_options", lambda *_: True)
     parallel = replace(
         FusedMoEParallelConfig.make_no_parallel(),
         use_ep=True,
-        ep_size=2 if offset else 3,
-        ep_rank=1,
-        dp_size=2 if offset else 3,
-        dp_rank=1,
+        ep_size=size,
+        ep_rank=rank,
+        dp_size=size,
+        dp_rank=rank,
     )
     config = _moe_config(
         num_experts=num_experts,
@@ -245,12 +255,18 @@ def test_nvfp4_expert_parallel_requires_even_partitions(
     )
     quant = FusedMoEQuantConfig.make(quant_dtype="nvfp4")
     if offset is None:
-        with pytest.raises(NotImplementedError, match="split evenly"):
+        with pytest.raises(NotImplementedError, match="nonempty linear"):
             moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
         return
     experts = moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
     assert experts.local_expert_offset == offset
     assert experts.clamp == 4.0
+
+    unquantized = FusedMoEQuantConfig.make()
+    mxfp8 = moe_flashinfer.NemotronShortcutCuteDslMxfp8Experts(config, unquantized)
+    bf16 = moe_flashinfer.NemotronShortcutFlashInferExperts(config, unquantized)
+    assert mxfp8.local_expert_offset == offset
+    assert rank * local + bf16._expert_id_shift == offset
 
 
 def test_experts_claim_only_the_non_gated_relu2():

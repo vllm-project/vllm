@@ -47,6 +47,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.model_executor.utils import refill_derived
 from vllm.models.nemotron_shortcut.nvidia.moe.config import (
     activation_clamp,
@@ -139,6 +140,15 @@ def _tokens_replicated(parallel: FusedMoEParallelConfig) -> bool:
     return not parallel.use_all2all_kernels or parallel.use_ag_rs_all2all_kernels
 
 
+def _local_expert_offset(config: FusedMoEConfig) -> int:
+    if config.ep_size == 1:
+        return 0
+    shard = get_linear_expert_range(config.num_experts, config.ep_size, config.ep_rank)
+    if config.num_experts < config.ep_size or len(shard) != config.num_local_experts:
+        raise NotImplementedError("FlashInfer requires nonempty linear EP shards")
+    return shard.start
+
+
 class NemotronShortcutFlashInferExperts(FlashInferExperts):
     """BF16 experts on FlashInfer's CUTLASS fused MoE."""
 
@@ -148,6 +158,11 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
         super().__init__(moe_config, quant_config)
         self.clamp_limit = _clamp_limit(moe_config)
         parallel = moe_config.moe_parallel_config
+        # CUTLASS assumes equally sized shards. Shift IDs on ranks that
+        # follow the larger shards so they index the weights we loaded.
+        self._expert_id_shift = (
+            _local_expert_offset(moe_config) - self.ep_rank * self.num_experts
+        )
         # The most tokens a call takes: a full batch from every DP (and PCP)
         # rank, as the all-gather dispatch hands each EP rank all of them.
         self.max_num_tokens: int = (
@@ -235,6 +250,8 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool | None,
     ):
+        if self._expert_id_shift:
+            topk_ids = (topk_ids - self._expert_id_shift).clamp_min_(-1)
         if self.clamp_limit is None:
             return super().apply(
                 output,
@@ -322,9 +339,7 @@ class NemotronShortcutCuteDslMxfp8Experts(mk.FusedMoEExpertsModular):
         self.topk = moe_config.experts_per_token
         self.local_num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
-        self.local_expert_offset = (
-            moe_config.moe_parallel_config.ep_rank * self.local_num_experts
-        )
+        self.local_expert_offset = _local_expert_offset(moe_config)
         self._w1_sf: torch.Tensor | None = None
         self._w2_sf: torch.Tensor | None = None
         self._alpha: torch.Tensor | None = None
@@ -530,14 +545,11 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
             raise NotImplementedError(
                 "NVFP4 experts with DP require the allgather_reducescatter backend"
             )
-        if moe_config.num_experts % parallel.ep_size:
-            raise NotImplementedError(
-                "NVFP4 experts require the experts to split evenly over EP ranks"
-            )
         aligned, reason = _check_aligned(moe_config)
         if not aligned:
             raise NotImplementedError(f"NVFP4 experts: {reason}")
         super().__init__(moe_config, quant_config, per_token_activation)
+        self.local_expert_offset = _local_expert_offset(moe_config)
         self.clamp = activation_clamp(moe_config)
         self.clamp_limit = _clamp_limit(moe_config)
 
