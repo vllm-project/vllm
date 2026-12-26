@@ -128,6 +128,16 @@ impl ChatDelta {
 pub struct ChunkUsage {
     pub completion_tokens: Option<u64>,
     pub prompt_tokens: Option<u64>,
+    /// Present only when the server was started with
+    /// `--enable-prompt-tokens-details`.
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// The prompt-token breakdown of one usage block.
+#[derive(Deserialize)]
+pub struct PromptTokensDetails {
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: Option<u64>,
 }
 
 impl ChunkUsage {
@@ -140,6 +150,14 @@ impl ChunkUsage {
         }
         if let Some(pt) = self.prompt_tokens.filter(|&pt| pt > 0) {
             output.prompt_len = pt as usize;
+            output.server_prompt_tokens = Some(pt);
+            // A cached count only means something next to the prompt count it
+            // was served against, so it records only with this same chunk.
+            output.cached_tokens = self
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens)
+                .filter(|&cached| cached <= pt);
         }
     }
 }
@@ -197,6 +215,18 @@ pub struct RequestFuncOutput {
     pub itl: Vec<f64>,
     pub tpot: f64,
     pub prompt_len: usize,
+    /// The server-reported `usage.prompt_tokens`, kept next to `prompt_len`
+    /// because the latter falls back to the client estimate when a server sends
+    /// no usage block (or a placeholder zero). Only an API count can anchor the
+    /// prefix-cache metrics, so the provenance has to stay visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_prompt_tokens: Option<u64>,
+    /// Prompt tokens the server served from its prefix cache
+    /// (`usage.prompt_tokens_details.cached_tokens`). `None` when the server did
+    /// not report the breakdown, which is the case unless it runs with
+    /// `--enable-prompt-tokens-details`, so `0` and "unknown" stay distinct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     pub error: String,
     pub start_time: f64,
     pub server_queue_time: Option<f64>,
@@ -219,6 +249,8 @@ impl Default for RequestFuncOutput {
             itl: Vec::new(),
             tpot: 0.0,
             prompt_len: 0,
+            server_prompt_tokens: None,
+            cached_tokens: None,
             error: String::new(),
             start_time: 0.0,
             server_queue_time: None,
@@ -356,6 +388,7 @@ mod tests {
         ChunkUsage {
             completion_tokens: Some(3),
             prompt_tokens: Some(0),
+            prompt_tokens_details: None,
         }
         .apply(&mut output);
         assert_eq!((output.prompt_len, output.output_tokens), (100, 3));
@@ -405,6 +438,66 @@ mod tests {
 
         assert_eq!(output.server_queue_time, None);
         assert_eq!(output.server_ttft, Some(0.5));
+    }
+
+    /// The cache breakdown rides along with the prompt count it describes.
+    #[test]
+    fn chunk_usage_records_cached_tokens() {
+        let usage: ChunkUsage = serde_json::from_value(serde_json::json!({
+            "completion_tokens": 2,
+            "prompt_tokens": 4096,
+            "prompt_tokens_details": {"cached_tokens": 4095},
+        }))
+        .unwrap();
+        let mut output = RequestFuncOutput::default();
+        usage.apply(&mut output);
+        assert_eq!(output.prompt_len, 4096);
+        assert_eq!(output.cached_tokens, Some(4095));
+    }
+
+    /// No breakdown in usage means unknown, not zero: servers report it only
+    /// with `--enable-prompt-tokens-details`.
+    #[test]
+    fn chunk_usage_without_details_leaves_cached_tokens_unknown() {
+        let usage: ChunkUsage = serde_json::from_value(serde_json::json!({
+            "completion_tokens": 2,
+            "prompt_tokens": 4096,
+        }))
+        .unwrap();
+        let mut output = RequestFuncOutput::default();
+        usage.apply(&mut output);
+        assert_eq!(output.cached_tokens, None);
+    }
+
+    /// A cached count larger than the prompt it covers cannot be true, so the
+    /// request stays unknown instead of poisoning the hit rate.
+    #[test]
+    fn chunk_usage_rejects_cached_tokens_above_prompt_tokens() {
+        let usage: ChunkUsage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 200},
+        }))
+        .unwrap();
+        let mut output = RequestFuncOutput::default();
+        usage.apply(&mut output);
+        assert_eq!(output.prompt_len, 100);
+        assert_eq!(output.cached_tokens, None);
+    }
+
+    /// A placeholder zero prompt count cannot anchor the breakdown either.
+    #[test]
+    fn chunk_usage_ignores_details_without_positive_prompt_tokens() {
+        let usage: ChunkUsage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }))
+        .unwrap();
+        let mut output = RequestFuncOutput {
+            prompt_len: 100,
+            ..Default::default()
+        };
+        usage.apply(&mut output);
+        assert_eq!((output.prompt_len, output.cached_tokens), (100, None));
     }
 
     /// Stream cases shared with the Python client, which runs the same file in

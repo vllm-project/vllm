@@ -11,6 +11,47 @@ use crate::error::Result;
 use crate::metrics::{BenchmarkMetrics, MultiTurnMetrics};
 use crate::multi_turn::ConversationOutput;
 
+/// Add the server-reported prefix-cache reuse to a result object.
+///
+/// The counts are omitted when no measured request carried a usage block, so a
+/// server without `--enable-prompt-tokens-details` keeps producing the result
+/// files it produced before.
+fn insert_prefix_cache(result: &mut serde_json::Map<String, Value>, metrics: &BenchmarkMetrics) {
+    let cache = &metrics.prefix_cache;
+    if cache.valid_requests == 0 {
+        return;
+    }
+
+    result.insert(
+        "cache_valid_samples".into(),
+        serde_json::json!(cache.valid_requests),
+    );
+    result.insert(
+        "cache_eligible_samples".into(),
+        serde_json::json!(cache.eligible_requests),
+    );
+    result.insert(
+        "total_cached_tokens".into(),
+        serde_json::json!(cache.cached_tokens),
+    );
+    result.insert(
+        "cache_covered_prompt_tokens".into(),
+        serde_json::json!(cache.covered_prompt_tokens),
+    );
+    result.insert(
+        "prefix_cache_hit_rate_percent".into(),
+        serde_json::json!(cache.hit_rate_percent()),
+    );
+    result.insert(
+        "cache_request_coverage_percent".into(),
+        serde_json::json!(cache.request_coverage_percent()),
+    );
+    result.insert(
+        "cache_token_coverage_percent".into(),
+        serde_json::json!(cache.token_coverage_percent()),
+    );
+}
+
 fn insert_server_metrics(
     result: &mut serde_json::Map<String, Value>,
     outputs: &[RequestFuncOutput],
@@ -114,6 +155,7 @@ pub fn build_result_json(
         "total_input_tokens".into(),
         serde_json::json!(metrics.total_input),
     );
+    insert_prefix_cache(&mut result, metrics);
     if !is_pooling {
         result.insert(
             "total_output_tokens".into(),
@@ -402,6 +444,7 @@ pub fn build_multi_turn_result_json(
         "total_input_tokens".into(),
         serde_json::json!(overall.total_input),
     );
+    insert_prefix_cache(&mut result, overall);
     result.insert(
         "total_output_tokens".into(),
         serde_json::json!(overall.total_output),
@@ -484,6 +527,7 @@ pub fn build_multi_turn_result_json(
                 "total_input_tokens".into(),
                 serde_json::json!(m.total_input),
             );
+            insert_prefix_cache(&mut turn, m);
             turn.insert(
                 "total_output_tokens".into(),
                 serde_json::json!(m.total_output),
@@ -962,6 +1006,90 @@ mod tests {
         }
         for key in ["input_lens", "errors"] {
             assert!(!rust_keys.contains(&key), "{key} needs --save-detailed");
+        }
+    }
+
+    /// Prefix-cache reuse is written as its own keys, with `total_cached_tokens`
+    /// spelled as the Python bench PR spells it.
+    #[test]
+    fn test_result_json_reports_prefix_cache() {
+        let config = config(&["--percentile-metrics", "ttft"]);
+        let outputs: Vec<RequestFuncOutput> = [(4096, Some(3072)), (1024, Some(0))]
+            .into_iter()
+            .map(|(prompt_len, cached_tokens)| RequestFuncOutput {
+                success: true,
+                latency: 1.0,
+                ttft: 0.1,
+                output_tokens: 2,
+                prompt_len,
+                server_prompt_tokens: Some(prompt_len as u64),
+                cached_tokens,
+                ..Default::default()
+            })
+            .collect();
+        let (metrics, lens) = calculate_metrics(
+            &outputs,
+            1.0,
+            &config.selected_percentiles,
+            true,
+            &GoodputConfig::default(),
+        );
+        let json = build_result_json(
+            &config,
+            "org/model",
+            &metrics,
+            &lens,
+            &outputs,
+            1.0,
+            "20261221-120000",
+            None,
+        );
+
+        assert_eq!(json["total_cached_tokens"], 3072);
+        assert_eq!(json["cache_covered_prompt_tokens"], 5120);
+        assert_eq!(json["cache_valid_samples"], 2);
+        assert_eq!(json["cache_eligible_samples"], 2);
+        assert_eq!(json["prefix_cache_hit_rate_percent"], 60.0);
+        assert_eq!(json["cache_request_coverage_percent"], 100.0);
+        assert_eq!(json["cache_token_coverage_percent"], 100.0);
+    }
+
+    /// A server that reports no cache breakdown must leave the result file
+    /// unchanged, so existing consumers and golden files keep working.
+    #[test]
+    fn test_result_json_omits_prefix_cache_when_not_reported() {
+        let config = config(&["--percentile-metrics", "ttft"]);
+        let outputs = vec![RequestFuncOutput {
+            success: true,
+            latency: 1.0,
+            prompt_len: 128,
+            ..Default::default()
+        }];
+        let (metrics, lens) = calculate_metrics(
+            &outputs,
+            1.0,
+            &config.selected_percentiles,
+            true,
+            &GoodputConfig::default(),
+        );
+        let json = build_result_json(
+            &config,
+            "org/model",
+            &metrics,
+            &lens,
+            &outputs,
+            1.0,
+            "20261221-120000",
+            None,
+        );
+
+        let rust_keys = keys(&json);
+        for key in [
+            "total_cached_tokens",
+            "prefix_cache_hit_rate_percent",
+            "cache_eligible_samples",
+        ] {
+            assert!(!rust_keys.contains(&key), "{key} needs a usage block");
         }
     }
 

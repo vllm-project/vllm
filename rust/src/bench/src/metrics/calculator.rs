@@ -3,7 +3,7 @@
 
 use crate::backends::RequestFuncOutput;
 use crate::config::GoodputConfig;
-use crate::metrics::{BenchmarkMetrics, LatencyStats, MultiTurnMetrics};
+use crate::metrics::{BenchmarkMetrics, LatencyStats, MultiTurnMetrics, PrefixCacheMetrics};
 use crate::multi_turn::ConversationOutput;
 
 fn log_failed_requests(outputs: &[RequestFuncOutput]) {
@@ -32,6 +32,7 @@ pub fn calculate_metrics(
     _has_tokenizer: bool,
     goodput_config: &GoodputConfig,
 ) -> (BenchmarkMetrics, Vec<usize>) {
+    let mut prefix_cache = PrefixCacheMetrics::default();
     let mut actual_output_lens: Vec<usize> = Vec::with_capacity(outputs.len());
     let mut total_input: usize = 0;
     let mut completed: usize = 0;
@@ -56,6 +57,7 @@ pub fn calculate_metrics(
 
             actual_output_lens.push(output_len);
             total_input += output.prompt_len;
+            prefix_cache.record(output);
 
             if output_len > 1 {
                 let latency_minus_ttft = output.latency - output.ttft;
@@ -182,6 +184,7 @@ pub fn calculate_metrics(
         completed,
         failed,
         total_input,
+        prefix_cache,
         total_input_sequences: completed,
         total_output,
         request_throughput: completed as f64 / dur_s,
@@ -379,6 +382,7 @@ pub fn calculate_embedding_metrics(
         completed,
         failed,
         total_input,
+        prefix_cache: PrefixCacheMetrics::default(),
         total_input_sequences,
         total_output: 0,
         request_throughput: completed as f64 / dur_s,
@@ -494,6 +498,91 @@ pub fn calculate_multi_turn_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cached_output(
+        success: bool,
+        server_prompt_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+    ) -> RequestFuncOutput {
+        RequestFuncOutput {
+            success,
+            latency: 1.0,
+            server_prompt_tokens,
+            cached_tokens,
+            ..Default::default()
+        }
+    }
+
+    /// Cached counts are summed only over the requests the server described, so
+    /// a partial usage report narrows the coverage instead of skewing the rate.
+    #[test]
+    fn test_prefix_cache_sums_only_reported_requests() {
+        let outputs = vec![
+            cached_output(true, Some(4096), Some(4000)),
+            cached_output(true, Some(100), Some(0)),
+            cached_output(true, Some(1000), None),
+            cached_output(false, Some(2048), Some(2048)),
+        ];
+        let metrics = calculate_metrics(&outputs, 1.0, &[50.0], true, &GoodputConfig::default()).0;
+        let cache = &metrics.prefix_cache;
+
+        assert_eq!(cache.eligible_requests, 3, "failed requests stay out");
+        assert_eq!(cache.eligible_prompt_tokens, 4096 + 100 + 1000);
+        assert_eq!(cache.valid_requests, 2);
+        assert_eq!(cache.covered_prompt_tokens, 4096 + 100);
+        assert_eq!(cache.cached_tokens, 4000);
+        assert!((cache.hit_rate_percent().unwrap() - 95.328_884_65).abs() < 1e-6);
+        assert!((cache.request_coverage_percent().unwrap() - 200.0 / 3.0).abs() < 1e-9);
+        assert!((cache.token_coverage_percent().unwrap() - 100.0 * 4196.0 / 5196.0).abs() < 1e-9);
+    }
+
+    /// A server that reports no usage at all leaves every metric unknown.
+    #[test]
+    fn test_prefix_cache_absent_without_server_usage() {
+        let outputs = vec![
+            cached_output(true, None, None),
+            cached_output(true, None, None),
+        ];
+        let metrics = calculate_metrics(&outputs, 1.0, &[50.0], true, &GoodputConfig::default()).0;
+        let cache = &metrics.prefix_cache;
+
+        assert_eq!(cache.eligible_requests, 0);
+        assert_eq!(cache.hit_rate_percent(), None);
+        assert_eq!(cache.request_coverage_percent(), None);
+        assert_eq!(cache.token_coverage_percent(), None);
+    }
+
+    /// Eligible requests without a breakdown give a hit rate over the covered
+    /// subset and a coverage below 100%, which is how a missing
+    /// --enable-prompt-tokens-details shows up.
+    #[test]
+    fn test_prefix_cache_reports_partial_coverage_not_zero_hit_rate() {
+        let outputs = vec![
+            cached_output(true, Some(1000), None),
+            cached_output(true, Some(1000), Some(500)),
+        ];
+        let metrics = calculate_metrics(&outputs, 1.0, &[50.0], true, &GoodputConfig::default()).0;
+        let cache = &metrics.prefix_cache;
+
+        assert!((cache.hit_rate_percent().unwrap() - 50.0).abs() < 1e-9);
+        assert!((cache.request_coverage_percent().unwrap() - 50.0).abs() < 1e-9);
+        assert!((cache.token_coverage_percent().unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    /// Zero covered tokens has no meaningful rate.
+    #[test]
+    fn test_prefix_cache_hit_rate_undefined_without_covered_tokens() {
+        let cache = PrefixCacheMetrics {
+            eligible_requests: 1,
+            eligible_prompt_tokens: 0,
+            valid_requests: 1,
+            covered_prompt_tokens: 0,
+            cached_tokens: 0,
+        };
+        assert_eq!(cache.hit_rate_percent(), None);
+        assert_eq!(cache.request_coverage_percent(), Some(100.0));
+        assert_eq!(cache.token_coverage_percent(), None);
+    }
 
     /// Python only reports client queueing with --max-concurrency, and the
     /// queue-inclusive E2EL only for a finite request rate.
