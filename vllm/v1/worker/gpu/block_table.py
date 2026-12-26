@@ -156,6 +156,18 @@ class BlockTables:
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
 
+    def clear_input_block_tables(self) -> None:
+        """Zero the forward-pass block tables.
+
+        `gather_block_tables` copies only the first `num_blocks` entries of each
+        row, so the rest of a row keeps the ids of whichever request held that
+        batch slot before. A kernel that also loads from those entries reads
+        pages the request does not own, which must stay mapped.
+        """
+        for table in self.input_block_tables:
+            table.zero_()
+        self._num_dirty_rows = 0
+
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:
             return

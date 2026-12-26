@@ -436,6 +436,27 @@ def test_shared_block_tables_clear_rows_from_larger_batch(
                 torch.testing.assert_close(view[:num_reqs], expected.to(torch.int32))
 
 
+def test_clear_input_block_tables_zeroes_stale_row_tails():
+    """A row keeps ids past its block count until the tables are cleared."""
+    tables = BlockTables([16], 4, 64, [6], torch.device("cuda"))
+    idx = torch.tensor([0], device="cuda")
+    tables.append_block_ids(0, ([5, 6, 7, 8],), overwrite=True)
+    tables.apply_staged_writes()
+    tables.gather_block_tables(idx, num_reqs_padded=1)
+    # A shorter request takes the slot: only its own entries are copied.
+    tables.append_block_ids(0, ([0],), overwrite=True)
+    tables.apply_staged_writes()
+    (table,) = tables.gather_block_tables(idx, num_reqs_padded=1)
+    torch.accelerator.synchronize()
+    assert table[0, :4].tolist() == [0, 6, 7, 8]
+    tables.clear_input_block_tables()
+    torch.accelerator.synchronize()
+    assert torch.count_nonzero(tables.input_block_tables[0]).item() == 0
+    (table,) = tables.gather_block_tables(idx, num_reqs_padded=1)
+    torch.accelerator.synchronize()
+    assert table[0, :4].tolist() == [0, 0, 0, 0]
+
+
 def test_external_block_table_output_preserves_shared_rows(populated_block_tables):
     """PCP-local gathers must neither clear shared rows nor reset their tracking."""
     tables = populated_block_tables
