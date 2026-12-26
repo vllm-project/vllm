@@ -9,7 +9,7 @@ import mmap
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -25,7 +25,7 @@ from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.host_memory import host_registration_ranges
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv, round_down, round_up
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import (
@@ -283,6 +283,22 @@ def allocate_pinned_host_pool(size: int) -> tuple[torch.Tensor, torch.Tensor]:
     return backing, registered
 
 
+def null_block_registration_ranges(
+    blocks: Iterable[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Merge the pages covering each (offset, size) so no null block is split."""
+    page = mmap.PAGESIZE
+    ranges: list[tuple[int, int]] = []
+    for offset, size in sorted(blocks):
+        start = round_down(offset, page)
+        end = round_up(offset + size, page)
+        if ranges and start <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+        else:
+            ranges.append((start, end))
+    return ranges
+
+
 def pin_tensor(tensor: torch.Tensor) -> None:
     get_hisparse_backend().pin_tensor(tensor)
 
@@ -360,23 +376,17 @@ class HiSparseHostPool:
 
     def _pin_null_blocks(self) -> None:
         # Gather kernels validate each layer's base pointer during capture.
-        # Register just its null block, merging overlapping boundary pages.
         assert self.registered is not None
-        page = mmap.PAGESIZE
-        blocks = sorted(
+        blocks = (
             (tensor.offset + i * tensor.layer_stride, tensor.block_stride)
             for tensor in self.kv_cache_config.kv_cache_tensors
             if tensor.host_resident
             for i in range(len(tensor.layers))
         )
-        end = 0
-        for offset, size in blocks:
-            start = max(end, offset - offset % page)
-            end = max(end, round_up(offset + size, page))
-            if start < end:
-                tensor = self.registered[start:end]
-                pin_tensor(tensor)
-                self.pinned.append(tensor)
+        for start, end in null_block_registration_ranges(blocks):
+            tensor = self.registered[start:end]
+            pin_tensor(tensor)
+            self.pinned.append(tensor)
 
     def checkpoint_prepare(self) -> None:
         """Discard host KV pages without moving the layer views bound at startup."""

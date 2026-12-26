@@ -553,6 +553,18 @@ def test_shared_host_pool_tracks_successful_registrations(
         region.abort_startup_cleanup.assert_called_once_with()
 
 
+def test_hisparse_null_block_registration_ranges():
+    """Keep a straddling block in one registration without pinning unused pages."""
+    page = mmap.PAGESIZE
+    size = 3 * page // 8
+    blocks = [(0, size), (2 * size, size), (2 * page, size), (4 * page, size)]
+
+    assert hisparse_runtime_module.null_block_registration_ranges(blocks) == [
+        (0, 3 * page),
+        (4 * page, 5 * page),
+    ]
+
+
 def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
     """Aliased tensor configs must not count the shared backing once per view."""
     region = SimpleNamespace(base_tensor=torch.empty(64, dtype=torch.int8))
