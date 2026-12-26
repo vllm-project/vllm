@@ -2275,6 +2275,649 @@ def test_unify_kv_cache_spec_page_size_padded_attention(
     assert sw_spec.page_size_bytes == draft_page
 
 
+@pytest.mark.parametrize("kernel_block_size", [16, 64, 256])
+def test_unify_kv_cache_spec_page_size_nvfp4_with_larger_fp8_draft_allocator(
+    kernel_block_size,
+):
+    """Non-divisible NVFP4 full-attention pages (18 KiB) unified against a
+    larger power-of-2 FP8 draft page (128 KiB) scale by the largest aligned
+    power-of-2 ratio (4x -> block_size 256) in LBNHC without KV transfer/offload,
+    and allocate cleanly across kernel block sizes dividing 256."""
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.kv_cache_interface import KVCacheLayout, create_kv_cache_views
+
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            # FlashInfer SM80/90/120 stamps MultipleOf(64) via
+            # customize_attention_spec.
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    # Include target.sw (32 KiB -> exact-divisible 256) matching the hybrid
+    # layout whose baseline lcm is already 256.
+    target_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    assert target_full.spec.unpadded_page_size_bytes == 18432
+    assert target_swa.spec.page_size_bytes == 32768
+    assert draft_swa.spec.page_size_bytes == 131072
+    layer_configs = {
+        "target.full": target_full,
+        "target.sw": target_swa,
+        "draft.sw": draft_swa,
+    }
+
+    # Both default (0) and dense (None) retention intervals permit scaling.
+    for retention_interval in (0, None):
+        cfg_retention = VllmConfig(
+            cache_config=CacheConfig(
+                block_size=64, prefix_cache_retention_interval=retention_interval
+            )
+        )
+        cfg_retention.cache_config.kv_cache_layout = "LBNHC"
+        retention_groups = get_kv_cache_groups(cfg_retention, layer_configs)
+        retention_full = next(
+            g for g in retention_groups if "target.full" in g.layer_names
+        )
+        assert retention_full.kv_cache_specs["target.full"].block_size == 256
+
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
+    full_group = next(g for g in groups if "target.full" in g.layer_names)
+    full_spec = full_group.kv_cache_specs["target.full"]
+    assert isinstance(full_spec, AttentionSpec)
+    assert full_spec.block_size == 256
+    assert full_spec.page_size_padded == 131072
+    assert full_spec.page_size_bytes == 131072
+
+    num_blocks = 2
+    kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks
+    )
+    tensor = next(t for t in kv_config.kv_cache_tensors if "target.full" in t.layers)
+    assert tensor.block_stride == 131072
+
+    raw = torch.zeros(tensor.size, dtype=torch.int8)
+    views = create_kv_cache_views(
+        raw,
+        full_spec,
+        num_blocks,
+        KVCacheLayout.LBNHC,
+        tensor,
+        kernel_block_size=kernel_block_size,
+    )
+    expected_ratio = 256 // kernel_block_size
+    assert len(views) == 1
+    assert views[0].shape[0] == num_blocks * expected_ratio
+    assert views[0].stride(0) == 131072 // expected_ratio
+
+
+def test_unify_kv_cache_spec_page_size_padded_scaling_guards():
+    """Verify fallback to ratio=1 when layout, transfer, offloading, dtype
+    alignment under sub-block splitting, or int stride alignment disqualifies
+    padded block scaling."""
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+        )
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+
+    # 1. Non-layer-compact layout (BLNHC).
+    # 2. kv_transfer_config set.
+    # 3. cache_config.kv_offloading_size set.
+    for layout_name, offload_size, transfer_cfg in [
+        ("BLNHC", None, None),
+        (
+            "LBNHC",
+            None,
+            KVTransferConfig(
+                kv_connector="ExampleConnector",
+                kv_role="kv_both",
+            ),
+        ),
+        ("LBNHC", 1.0, None),
+    ]:
+        cache_cfg = CacheConfig(block_size=64, kv_offloading_size=offload_size)
+        cache_cfg.kv_cache_layout = layout_name
+        cfg = VllmConfig(cache_config=cache_cfg, kv_transfer_config=transfer_cfg)
+        groups = get_kv_cache_groups(
+            cfg,
+            {"target.full": target_full, "draft.sw": draft_swa},
+        )
+        full_group = next(g for g in groups if "target.full" in g.layer_names)
+        assert full_group.kv_cache_specs["target.full"].block_size == 64
+
+    # 4. BF16 counterexample: 1284 // 64 is not divisible by bf16 itemsize (2).
+    bf16_small = full_layer(
+        AttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=5,
+            dtype=torch.bfloat16,
+        )
+    )
+    bf16_large = sliding_window_layer(
+        AttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=5,
+            dtype=torch.bfloat16,
+            page_size_padded=1284,
+        ),
+        sliding_window=1024,
+    )
+    unified_bf16 = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"small": bf16_small, "large": bf16_large},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_bf16["small"].spec.block_size == 32
+    assert unified_bf16["small"].spec.page_size_padded == 1284
+
+    # 5. Strict int block_stride_alignment disqualifies non-aligned sub-pages.
+    aligned_small = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=4096,
+        )
+    )
+    unified_aligned = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.full": aligned_small, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_aligned["target.full"].spec.block_size == 64
+    assert unified_aligned["target.full"].spec.page_size_padded == 131072
+
+    # 6. Explicit prefix_match_unit preserves block sizes and resolves cleanly.
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    pmu_cfg = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=64
+        )
+    )
+    pmu_cfg.cache_config.kv_cache_layout = "LBNHC"
+    pmu_groups = get_kv_cache_groups(
+        pmu_cfg, {"target.full": target_full, "draft.sw": draft_swa}
+    )
+    pmu_full = next(g for g in pmu_groups if "target.full" in g.layer_names)
+    assert pmu_full.kv_cache_specs["target.full"].block_size == 64
+    pmu_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        pmu_cfg, pmu_groups, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(pmu_kv_config, pmu_cfg) == (
+        64,
+        64,
+    )
+
+    # 7. Positive prefix_cache_retention_interval preserves block sizes and
+    # allows KVCacheManager initialization without ValueError.
+    ret_cfg = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64,
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=64,
+        )
+    )
+    ret_cfg.cache_config.kv_cache_layout = "LBNHC"
+    ret_groups = get_kv_cache_groups(
+        ret_cfg, {"target.full": target_full, "draft.sw": draft_swa}
+    )
+    ret_full = next(g for g in ret_groups if "target.full" in g.layer_names)
+    assert ret_full.kv_cache_specs["target.full"].block_size == 64
+    ret_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        ret_cfg, ret_groups, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(ret_kv_config, ret_cfg) == (
+        64,
+        64,
+    )
+    KVCacheManager(
+        ret_kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=64,
+        scheduler_block_size=64,
+    )
+
+
+def test_unify_kv_cache_spec_page_size_chunked_local_prefix_lookup():
+    """Mixing a non-divisible full-attention page (18 KiB) with a larger
+    chunked-local page (128 KiB) must keep block_size=64 on both groups so
+    ChunkedLocalAttentionManager's block_size == alignment_tokens invariant
+    holds during prefix lookup."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    target_local = chunked_local_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        attention_chunk_size=512,
+    )
+    layer_configs = {"target.full": target_full, "target.local": target_local}
+
+    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
+        layer_configs, allow_padded_block_scaling=True
+    )
+    assert list(unified.keys()) == ["target.full", "target.local"]
+    assert unified["target.full"].spec.block_size == 64
+    assert unified["target.local"].spec.block_size == 64
+
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
+    assert sorted(g.block_size for g in groups) == [64, 64]
+
+    kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=16
+    )
+    manager = KVCacheManager(
+        kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=64,
+        scheduler_block_size=64,
+    )
+    req = make_request("chunked-local-req", list(range(128)), 64, sha256)
+    _, num_computed = manager.get_computed_blocks(req)[:2]
+    assert num_computed == 0
+
+
+def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
+    """Verify padded block scaling skips SinkFullAttentionManager (including
+    under DCP), leaves CircularBufferManager ring capacity untouched, and skips
+    compressed AttentionSpecs with tokens_per_state != 1."""
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import SinkFullAttentionManager
+
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    small_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=72,
+        dtype=torch.uint8,
+        block_stride_alignment=MultipleOf(64),
+    )
+
+    # 1. SinkFullAttentionManager is skipped (StaticSinkAttention uses
+    # cache_config.block_size rather than the group block size).
+    sink_128 = SinkFullAttentionManager.layer_config(small_spec, sink_len=128)
+    unified_sink_128 = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.sink": sink_128, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_sink_128["target.sink"].spec.block_size == 64
+    assert unified_sink_128["target.sink"].spec.page_size_padded == 131072
+
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    sink_groups = get_kv_cache_groups(
+        vllm_config, {"target.sink": sink_128, "draft.sw": draft_swa}
+    )
+    sink_group = next(g for g in sink_groups if "target.sink" in g.layer_names)
+    assert sink_group.block_size == 64
+    sink_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, sink_groups, num_blocks=16
+    )
+    KVCacheManager(
+        sink_kv_config,
+        max_model_len=1024,
+        enable_caching=False,
+        hash_block_size=64,
+        scheduler_block_size=64,
+    )
+
+    # 2. DCP=2 with sink_len=256 also stays at block_size=64 so
+    # sink_len % (block_size * dcp) == 0 holds.
+    sink_256 = SinkFullAttentionManager.layer_config(small_spec, sink_len=256)
+    draft_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        )
+    )
+    dcp_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    dcp_cfg.cache_config.kv_cache_layout = "LBNHC"
+    dcp_cfg.parallel_config.decode_context_parallel_size = 2
+    dcp_groups = get_kv_cache_groups(
+        dcp_cfg, {"target.sink": sink_256, "draft.full": draft_full}
+    )
+    dcp_sink_group = next(g for g in dcp_groups if "target.sink" in g.layer_names)
+    assert dcp_sink_group.block_size == 64
+    dcp_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        dcp_cfg, dcp_groups, num_blocks=16
+    )
+    KVCacheManager(
+        dcp_kv_config,
+        max_model_len=1024,
+        enable_caching=False,
+        dcp_world_size=2,
+        hash_block_size=128,
+        scheduler_block_size=128,
+    )
+
+    # 3. CircularBufferManager keeps ring capacity untouched.
+    ring_layer = CircularBufferManager.layer_config(small_spec)
+    unified_ring = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.ring": ring_layer, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_ring["target.ring"].spec.block_size == 64
+
+    # 4. Compressed AttentionSpec (tokens_per_state != 1) skips scaling.
+    compressed = full_layer(replace(small_spec, tokens_per_state=2))
+    unified_compressed = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.comp": compressed, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_compressed["target.comp"].spec.block_size == 64
+
+    # 5. With Mamba prefix caching enabled, managers lacking fine-grained hash
+    # lookup (SWA) keep block_size=64 while full attention still scales so
+    # partial_hash_hits_enabled remains True.
+    mamba_spec = new_mamba_spec(
+        shapes=((2, 256), (3, 32, 32)),
+        block_size=256,
+        page_size_padded=131072,
+    )
+    mamba_pc = mamba_layer(mamba_spec, enable_prefix_caching=True)
+    full_small = full_layer(small_spec)
+    swa_small = sliding_window_layer(small_spec, sliding_window=2048)
+    unified_mamba_hybrid = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"mamba": mamba_pc, "full": full_small, "swa": swa_small},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_mamba_hybrid["full"].spec.block_size == 256
+    assert unified_mamba_hybrid["swa"].spec.block_size == 64
+
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    hybrid_groups = [
+        KVCacheGroup.from_layers({name: unified_mamba_hybrid[name]})
+        for name in ("mamba", "full", "swa")
+    ]
+    assert kv_cache_utils.partial_hash_hits_enabled(
+        hybrid_groups,
+        hash_block_size=64,
+        dcp_world_size=1,
+        manager_classes=[g.manager_cls for g in hybrid_groups],
+    )
+
+
+def test_unify_kv_cache_spec_page_size_preserves_prefix_cache_hit_granularity():
+    """When enable_prefix_caching=True, a 2-group (18 KiB full @ 64,
+    128 KiB SWA @ 64) model must preserve (64, 64) so a 128-token shared prefix
+    remains a cache hit instead of dropping to 0. With prefix caching disabled,
+    the full group may scale to 256."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    layer_configs = {"target.full": target_full, "draft.sw": draft_swa}
+
+    pc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    pc_cfg.cache_config.kv_cache_layout = "LBNHC"
+    pc_groups = get_kv_cache_groups(pc_cfg, layer_configs)
+    assert sorted(g.block_size for g in pc_groups) == [64, 64]
+
+    pc_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, pc_groups, num_blocks=16
+    )
+    scheduler_bs, hash_bs = kv_cache_utils.resolve_kv_cache_block_sizes(
+        pc_kv_config, pc_cfg
+    )
+    assert (scheduler_bs, hash_bs) == (64, 64)
+
+    manager = KVCacheManager(
+        pc_kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        scheduler_block_size=scheduler_bs,
+    )
+    prefix = list(range(128))
+    req1 = make_request("pc-1", prefix + list(range(1000, 1064)), 64, sha256)
+    assert manager.allocate_slots(req1, 192) is not None
+    req1.num_computed_tokens = 192
+    manager.free(req1)
+
+    req2 = make_request("pc-2", prefix + list(range(2000, 2064)), 64, sha256)
+    _, num_computed = manager.get_computed_blocks(req2)[:2]
+    assert num_computed == 128
+
+    # With prefix caching disabled, the same 2-group model scales to 256.
+    nopc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    nopc_cfg.cache_config.kv_cache_layout = "LBNHC"
+    nopc_groups = get_kv_cache_groups(nopc_cfg, layer_configs)
+    nopc_full = next(g for g in nopc_groups if "target.full" in g.layer_names)
+    assert nopc_full.block_size == 256
+
+
+def test_unify_kv_cache_spec_page_size_preserves_mamba_partial_prefix_hits():
+    """With Mamba prefix caching enabled and DCP=1, scaling must not raise the
+    auto hash_block_size (GCD) when baseline Mamba partial hash hits are active,
+    so a 128-token sub-block checkpoint remains a cache hit."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    mamba_spec = new_mamba_spec(
+        shapes=((2, 256), (3, 32, 32)),
+        block_size=256,
+        page_size_padded=131072,
+    )
+    mamba_pc = mamba_layer(mamba_spec, enable_prefix_caching=True)
+    small_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=72,
+        dtype=torch.uint8,
+        block_stride_alignment=MultipleOf(64),
+    )
+    full_small = full_layer(small_spec)
+    swa_small = sliding_window_layer(small_spec, sliding_window=2048)
+
+    pc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    pc_cfg.cache_config.kv_cache_layout = "LBNHC"
+
+    # 1. 2-group (Mamba 256, Full 18 KiB @ 64): keep GCD=64 and 128-token hit.
+    groups = get_kv_cache_groups(pc_cfg, {"mamba": mamba_pc, "full": full_small})
+    assert {g.layer_names[0]: g.block_size for g in groups} == {
+        "mamba": 256,
+        "full": 64,
+    }
+    kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, groups, num_blocks=16
+    )
+    scheduler_bs, hash_bs = kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_config, pc_cfg
+    )
+    assert (scheduler_bs, hash_bs) == (256, 64)
+    assert kv_cache_utils.partial_hash_hits_enabled(
+        groups,
+        hash_bs,
+        dcp_world_size=1,
+        manager_classes=[g.manager_cls for g in groups],
+    )
+    manager = KVCacheManager(
+        kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        scheduler_block_size=scheduler_bs,
+    )
+    prefix = list(range(128))
+    req1 = make_request("mamba-pc-1", prefix + [999], hash_bs, sha256)
+    computed_blocks, num_computed = manager.get_computed_blocks(req1)[:2]
+    assert num_computed == 0
+    assert manager.allocate_slots(req1, 128, num_computed, computed_blocks) is not None
+    manager.free(req1)
+    manager.new_step_starts()
+
+    req2 = make_request("mamba-pc-2", prefix + list(range(2000, 2064)), hash_bs, sha256)
+    assert manager.get_computed_blocks(req2)[1] == 128
+
+    # 2. 3-group (Mamba 256, Full 64, SWA 64): SWA anchors GCD=64 so Full scales.
+    groups_3 = get_kv_cache_groups(
+        pc_cfg, {"mamba": mamba_pc, "full": full_small, "swa": swa_small}
+    )
+    sizes_3 = {g.layer_names[0]: g.block_size for g in groups_3}
+    assert sizes_3 == {"mamba": 256, "full": 256, "swa": 64}
+    kv_config_3 = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, groups_3, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(kv_config_3, pc_cfg) == (
+        256,
+        64,
+    )
+    assert kv_cache_utils.partial_hash_hits_enabled(
+        groups_3,
+        64,
+        dcp_world_size=1,
+        manager_classes=[g.manager_cls for g in groups_3],
+    )
+
+    # 3. With prefix caching disabled, the 2-group model scales Full to 256.
+    nopc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    nopc_cfg.cache_config.kv_cache_layout = "LBNHC"
+    mamba_nopc = mamba_layer(mamba_spec, enable_prefix_caching=False)
+    groups_nopc = get_kv_cache_groups(
+        nopc_cfg, {"mamba": mamba_nopc, "full": full_small}
+    )
+    assert {g.layer_names[0]: g.block_size for g in groups_nopc} == {
+        "mamba": 256,
+        "full": 256,
+    }
+
+    # 4. Multiple deferred scalable layers must not jointly raise GCD 64 -> 128.
+    full_36k = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=4,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    groups_4 = get_kv_cache_groups(
+        pc_cfg, {"mamba": mamba_pc, "full": full_small, "full_36k": full_36k}
+    )
+    assert {g.layer_names[0]: g.block_size for g in groups_4} == {
+        "mamba": 256,
+        "full": 64,
+        "full_36k": 64,
+    }
+    kv_config_4 = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, groups_4, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(kv_config_4, pc_cfg) == (
+        256,
+        64,
+    )
+
+
 def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
     """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
     max_page_size."""

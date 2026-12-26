@@ -29,6 +29,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
+    SinkFullAttentionManager,
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.layout import (
@@ -213,8 +214,58 @@ def _pool_bytes_per_block_from_builder(
     return backing_sizes.pop()
 
 
+def _largest_padded_block_scale(
+    layer_config: KVCacheLayerConfig,
+    max_page_size: int,
+    *,
+    lcm_cap: int | None = None,
+    dcp_world_size: int = 1,
+) -> int:
+    """Largest power-of-2 block_size multiplier fitting in max_page_size
+    whose per-token padded stride satisfies alignment for any kernel block
+    size dividing the scaled block size."""
+    layer_spec = layer_config.spec
+    assert isinstance(layer_spec, AttentionSpec)
+    if (
+        layer_spec.tokens_per_state != 1
+        or not layer_spec.has_layer_views
+        or issubclass(
+            layer_config.manager_cls, (CircularBufferManager, SinkFullAttentionManager)
+        )
+    ):
+        return 1
+    max_ratio = max_page_size // layer_spec.unpadded_page_size_bytes
+    if max_ratio < 2:
+        return 1
+    eff_scale = dcp_world_size if layer_spec.dcp_sharded else 1
+    alignment = layer_spec.block_stride_alignment
+    dtype_size = get_dtype_size(layer_spec.dtype)
+    sub_page_align = (
+        math.lcm(alignment, dtype_size) if isinstance(alignment, int) else dtype_size
+    )
+    ratio = 1 << (max_ratio.bit_length() - 1)
+    while ratio > 1:
+        new_block_size = layer_spec.block_size * ratio
+        if (
+            lcm_cap is None or lcm_cap % (new_block_size * eff_scale) == 0
+        ) and max_page_size % (new_block_size * sub_page_align) == 0:
+            candidate = replace(
+                layer_spec,
+                block_size=new_block_size,
+                page_size_padded=max_page_size,
+            )
+            if max_page_size % candidate.get_block_stride_alignment() == 0:
+                return ratio
+        ratio >>= 1
+    return 1
+
+
 def unify_kv_cache_spec_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    allow_padded_block_scaling: bool = False,
+    preserve_scheduler_block_size: bool = False,
+    dcp_world_size: int = 1,
 ) -> dict[str, KVCacheLayerConfig]:
     """Unify the page size of the given KVCacheSpec. If the page size of all layers
     are the same, return the original KVCacheSpec. If not same, unify the page
@@ -232,6 +283,16 @@ def unify_kv_cache_spec_page_size(
 
     Args:
         layer_configs: The KV cache config of each attention layer in the model
+        allow_padded_block_scaling: Whether non-divisible non-MLA attention
+            specs may scale `block_size` by an aligned power-of-2 ratio
+            before padding to `max_page_size`. Enable only when the resolved
+            layout is layer- and block-compact without KV transfer or
+            offloading.
+        preserve_scheduler_block_size: When True and padded block scaling is
+            enabled, cap scaling so each scaled effective block size still
+            divides the baseline `lcm` of effective group block sizes.
+        dcp_world_size: Decode context parallel world size used to compute
+            effective block sizes when `preserve_scheduler_block_size` is True.
 
     Returns:
         The updated KVCacheSpec with the same page_size_bytes.
@@ -243,7 +304,30 @@ def unify_kv_cache_spec_page_size(
         return layer_configs
 
     max_page_size = max(page_sizes)
-    new_layer_configs = {}
+    # ChunkedLocalAttentionManager requires all groups to share the same
+    # block_size (alignment_tokens == block_size) during prefix lookup.
+    can_scale_padded_blocks = allow_padded_block_scaling and not any(
+        issubclass(lc.manager_cls, ChunkedLocalAttentionManager)
+        for lc in layer_configs.values()
+    )
+    has_non_pc_mamba = any(
+        issubclass(lc.manager_cls, MambaManager)
+        and not (
+            isinstance(lc.manager_config.params, MambaManager.Params)
+            and lc.manager_config.params.enable_prefix_caching
+        )
+        for lc in layer_configs.values()
+    )
+    # Scaling a group whose manager lacks fine-grained hash lookup, or raising
+    # the prefix-cacheable GCD hash_block_size, would disable or coarsen Mamba
+    # sub-block prefix-cache hits.
+    has_mamba_prefix_caching = not has_non_pc_mamba and any(
+        isinstance(lc.manager_config.params, MambaManager.Params)
+        and lc.manager_config.params.enable_prefix_caching
+        for lc in layer_configs.values()
+    )
+    new_layer_configs: dict[str, KVCacheLayerConfig] = {}
+    deferred_nondivisible: list[tuple[str, KVCacheLayerConfig]] = []
     for layer_name, layer_config in layer_configs.items():
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
@@ -278,7 +362,8 @@ def unify_kv_cache_spec_page_size(
                     page_size_padded=max_page_size,
                 )
             else:
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                deferred_nondivisible.append((layer_name, layer_config))
+                continue
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
@@ -292,7 +377,98 @@ def unify_kv_cache_spec_page_size(
                 )
         assert new_spec.page_size_bytes == max_page_size
         new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
-    return new_layer_configs
+
+    if deferred_nondivisible:
+
+        def _eff_block_size(lc: KVCacheLayerConfig, block_size: int) -> int:
+            return block_size * (
+                dcp_world_size
+                if isinstance(lc.spec, AttentionSpec) and lc.spec.dcp_sharded
+                else 1
+            )
+
+        all_baseline = (
+            *new_layer_configs.values(),
+            *(lc for _, lc in deferred_nondivisible),
+        )
+        lcm_cap: int | None = None
+        if can_scale_padded_blocks and preserve_scheduler_block_size:
+            lcm_cap = math.lcm(
+                *(_eff_block_size(lc, lc.spec.block_size) for lc in all_baseline)
+            )
+        baseline_mamba_hash_gcd: int | None = None
+        if can_scale_padded_blocks and has_mamba_prefix_caching:
+            baseline_hashing = [
+                _eff_block_size(lc, lc.spec.block_size)
+                for lc in all_baseline
+                if lc.manager_cls.prefix_cacheable(lc.manager_config)
+            ] or [_eff_block_size(lc, lc.spec.block_size) for lc in all_baseline]
+            baseline_gcd = math.gcd(*baseline_hashing)
+            has_baseline_mamba_partial = any(
+                isinstance(lc.manager_config.params, MambaManager.Params)
+                and lc.manager_config.params.enable_prefix_caching
+                and (
+                    (dcp_world_size == 1 and lc.spec.block_size > baseline_gcd)
+                    or (dcp_world_size > 1 and lc.spec.block_size >= baseline_gcd)
+                )
+                for lc in all_baseline
+            )
+            has_unsupported_fine_grained = any(
+                lc.manager_cls.prefix_cacheable(lc.manager_config)
+                and not lc.manager_cls.supports_fine_grained_hash_lookup
+                and _eff_block_size(lc, lc.spec.block_size) != baseline_gcd
+                for lc in all_baseline
+            )
+            if has_baseline_mamba_partial and not has_unsupported_fine_grained:
+                baseline_mamba_hash_gcd = baseline_gcd
+        candidate_ratios = [
+            _largest_padded_block_scale(
+                layer_config,
+                max_page_size,
+                lcm_cap=lcm_cap,
+                dcp_world_size=dcp_world_size,
+            )
+            if can_scale_padded_blocks
+            and (
+                not has_mamba_prefix_caching
+                or layer_config.manager_cls.supports_fine_grained_hash_lookup
+            )
+            else 1
+            for _, layer_config in deferred_nondivisible
+        ]
+        if baseline_mamba_hash_gcd is not None:
+            new_hashing = [
+                _eff_block_size(lc, lc.spec.block_size)
+                for lc in new_layer_configs.values()
+                if lc.manager_cls.prefix_cacheable(lc.manager_config)
+            ] + [
+                _eff_block_size(lc, lc.spec.block_size * ratio)
+                for (_, lc), ratio in zip(deferred_nondivisible, candidate_ratios)
+                if lc.manager_cls.prefix_cacheable(lc.manager_config)
+            ]
+            if not new_hashing:
+                new_hashing = [
+                    _eff_block_size(lc, lc.spec.block_size)
+                    for lc in new_layer_configs.values()
+                ] + [
+                    _eff_block_size(lc, lc.spec.block_size * ratio)
+                    for (_, lc), ratio in zip(deferred_nondivisible, candidate_ratios)
+                ]
+            if math.gcd(*new_hashing) != baseline_mamba_hash_gcd:
+                candidate_ratios = [1] * len(deferred_nondivisible)
+        for (layer_name, layer_config), ratio in zip(
+            deferred_nondivisible, candidate_ratios
+        ):
+            layer_spec = layer_config.spec
+            assert isinstance(layer_spec, AttentionSpec)
+            new_spec = replace(
+                layer_spec,
+                block_size=layer_spec.block_size * ratio,
+                page_size_padded=max_page_size,
+            )
+            assert new_spec.page_size_bytes == max_page_size
+            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+    return {name: new_layer_configs[name] for name in layer_configs}
 
 
 def _get_kv_cache_groups_uniform_page_size(
@@ -974,8 +1150,36 @@ def get_kv_cache_groups(
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
     # be unified, try a supported allocation-only fallback before failing.
+    cache_config = vllm_config.cache_config
+    layout = (
+        cache_config.get_resolved_kv_cache_layout()
+        if cache_config.kv_cache_layout is not None
+        else None
+    )
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    allow_padded_block_scaling = (
+        layout is not None
+        and layout.is_layer_compact
+        and layout.is_block_compact
+        and kv_transfer_config is None
+        and getattr(cache_config, "kv_offloading_size", None) is None
+        and getattr(cache_config, "prefix_match_unit", None) is None
+        and getattr(cache_config, "prefix_cache_retention_interval", 0) in (None, 0)
+    )
     try:
-        filtered_spec = unify_kv_cache_spec_page_size(filtered_spec)
+        filtered_spec = unify_kv_cache_spec_page_size(
+            filtered_spec,
+            allow_padded_block_scaling=allow_padded_block_scaling,
+            preserve_scheduler_block_size=bool(
+                getattr(cache_config, "enable_prefix_caching", True)
+            ),
+            dcp_world_size=(
+                parallel_config.decode_context_parallel_size
+                if parallel_config is not None
+                else 1
+            ),
+        )
     except NotImplementedError:
         fallback_groups = _try_get_full_allocation_fallback_groups(layer_configs)
         if fallback_groups is None:
