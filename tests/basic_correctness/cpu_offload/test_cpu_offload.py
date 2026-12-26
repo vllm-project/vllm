@@ -14,10 +14,15 @@ from vllm.model_executor.offloader import (
     get_offloader,
     set_offloader,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from ...models.utils import check_logprobs_close
 from ...utils import compare_two_settings
+
+requires_accelerator = pytest.mark.skipif(
+    current_platform.is_cpu(), reason="requires an accelerator"
+)
 
 
 @pytest.mark.parametrize("disable_pin_memory", [False, True])
@@ -63,6 +68,105 @@ def test_uva_offloader_skips_meta_weights():
     layer = nn.Linear(8, 8, device="meta")
     offloader.wrap_modules(iter([layer]))
     assert layer.weight.is_meta and offloader.cpu_offload_bytes == 0
+
+
+class _MixedDeviceModule(nn.Module):
+    """Module with an accelerator weight plus CPU and non-persistent state."""
+
+    def __init__(self, device: torch.device):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(4, 4, device=device))
+        self.alias = self.weight
+        self.host_table = nn.Parameter(torch.zeros(4, 4))
+        self.register_buffer("cpu_buffer", torch.ones(4))
+        self.register_buffer("scratch", torch.zeros(4), persistent=False)
+
+    def forward(self):
+        return self.weight, self.alias, self.host_table, self.cpu_buffer, self.scratch
+
+
+@requires_accelerator
+def test_uva_fallback_stages_only_offloaded_parameters(monkeypatch):
+    """The fallback stages the parameters the offloader moved, nothing else."""
+    device_type = current_platform.device_type
+    with monkeypatch.context() as env:
+        env.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+        envs.disable_envs_cache()
+        offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
+    envs.disable_envs_cache()
+
+    module = _MixedDeviceModule(torch.device(device_type))
+    host_table_ptr = module.host_table.data_ptr()
+
+    offloader.wrap_modules(iter([module]))
+    # process_weights_after_loading may replace a parameter object after
+    # wrapping; the replacement is restored to CPU by device_loading_context.
+    replacement = nn.Parameter(module.weight.detach().clone())
+    module.weight = replacement
+    module.alias = replacement
+    weight, alias, host_table, cpu_buffer, scratch = module()
+
+    assert weight.device.type == device_type
+    assert alias is weight
+    assert host_table.device.type == "cpu"
+    assert host_table.data_ptr() == host_table_ptr
+    assert cpu_buffer.device.type == device_type
+    assert scratch.device.type == "cpu"
+    assert module.weight.device.type == "cpu"
+    expected_bytes = module.weight.numel() * module.weight.element_size()
+    assert offloader.cpu_offload_bytes == expected_bytes
+
+
+def test_prefetch_skips_cpu_and_meta_parameters():
+    """Layers without accelerator parameters are not offloaded."""
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+    layer = nn.Linear(4, 4)
+    layer.meta_weight = nn.Parameter(torch.empty(4, 4, device="meta"))
+
+    offloader.wrap_modules(iter([layer]))
+
+    assert not offloader.module_offloaders
+
+
+@requires_accelerator
+def test_prefetch_offloads_only_accelerator_parameters():
+    """CPU host tables and meta weights are excluded from the whitelist."""
+    device = torch.device(current_platform.device_type)
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+    layer = nn.Linear(4, 4, device=device)
+    layer.host_table = nn.Parameter(torch.ones(4, 4))
+    layer.meta_weight = nn.Parameter(torch.empty(4, 4, device="meta"))
+
+    offloader.wrap_modules(iter([layer]))
+    (module_offloader,) = offloader.module_offloaders
+    module_offloader.post_init()
+
+    expected_bytes = sum(
+        param.numel() * param.element_size() for param in (layer.weight, layer.bias)
+    )
+    assert module_offloader.offloaded_bytes == expected_bytes
+
+
+@requires_accelerator
+def test_prefetch_rejects_parameters_shared_across_layers():
+    device = torch.device(current_platform.device_type)
+    layers = [nn.Linear(4, 4, device=device) for _ in range(2)]
+    layers[1].weight = layers[0].weight
+    offloader = PrefetchOffloader(group_size=1, num_in_group=1, prefetch_step=1)
+
+    with pytest.raises(ValueError, match="shared"):
+        offloader.wrap_modules(iter(layers))
+
+
+@requires_accelerator
+def test_prefetch_rejects_shared_parameter_from_unselected_layer():
+    device = torch.device(current_platform.device_type)
+    layers = [nn.Linear(4, 4, device=device) for _ in range(2)]
+    layers[1].weight = layers[0].weight
+    offloader = PrefetchOffloader(group_size=2, num_in_group=1, prefetch_step=1)
+
+    with pytest.raises(ValueError, match="shared"):
+        offloader.wrap_modules(iter(layers))
 
 
 @pytest.mark.parametrize(
