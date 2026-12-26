@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cuda_runtime.h>
+#include <torch/csrc/stable/macros.h>
 #include <type_traits>
 
 #include "torch_utils.h"
@@ -612,6 +613,7 @@ template <typename KernelFn, typename... Args>
 void launchWithPDL(KernelFn kernel, dim3 gridDim, dim3 blockDim,
                    size_t smem_bytes, cudaStream_t stream, bool enable_pdl,
                    Args... args) {
+  if (gridDim.x == 0) return;
 #ifndef USE_ROCM
   cudaLaunchConfig_t config;
   config.gridDim = gridDim;
@@ -631,6 +633,7 @@ void launchWithPDL(KernelFn kernel, dim3 gridDim, dim3 blockDim,
   kernel<<<gridDim, blockDim, smem_bytes, stream>>>(args...);
   // clang-format on
 #endif
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
 
@@ -709,15 +712,15 @@ void launchFusedQKNormRopeNTokenHeads(
     return;
   }
 
-  // NTokenHeads kernel uses cp.async to load cos/sin in 16-byte chunks.
-  // If rotary_dim * sizeof(cache_dtype) is not a multiple of 16, the last
-  // cp.async would write past the shared memory allocation.
-  // Fall back to the base kernel instead of failing.
+  // NTokenHeads kernel copies each cos/sin row to shared memory in 16-byte
+  // cp.async chunks, so rows must be 16-byte aligned and a multiple of 16
+  // bytes long. Fall back to the base kernel instead of failing.
   {
     size_t const rotary_bytes =
         static_cast<size_t>(rotary_dim) *
         (std::is_same_v<scalar_t_cache, float> ? sizeof(float) : 2u);
-    if (rotary_bytes % 16 != 0) {
+    if (rotary_bytes % 16 != 0 ||
+        reinterpret_cast<uintptr_t>(cos_sin_cache) % 16 != 0) {
       launchFusedQKNormRope<scalar_t_in, scalar_t_cache>(
           qkv, num_tokens, num_heads_q, num_heads_k, num_heads_v, head_dim,
           rotary_dim, eps, q_weight, k_weight, weight_fp32, cos_sin_cache,
@@ -849,6 +852,13 @@ void fused_qk_norm_rope(
   STD_TORCH_CHECK(
       qkv.size(1) == total_heads * head_dim,
       "QKV tensor size must match total number of heads and head dimension");
+  STD_TORCH_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256,
+                  "Unsupported head dimension: ", head_dim);
+  // Each lane loads and stores its head_dim / 32 two-byte elements as one
+  // vector.
+  STD_TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(qkv.data_ptr()) % (head_dim / 16) == 0,
+      "QKV tensor must be ", head_dim / 16, "-byte aligned");
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       qkv.get_device_index());
