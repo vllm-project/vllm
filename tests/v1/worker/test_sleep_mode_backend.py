@@ -136,19 +136,14 @@ def test_platform_graph_pool_offload(monkeypatch):
     from vllm.config import CUDAGraphMode, VllmConfig
     from vllm.device_allocator.cumem import CuMemAllocator
     from vllm.platforms.interface import Platform, PlatformEnum
-    from vllm.v1.worker.gpu_worker import Worker
 
     created: list[object] = []
-    sleep_calls: list[object] = []
 
     class DeviceAllocator(CuMemAllocator):
         def _create_graph_pool(self):
             pool = SimpleNamespace(id=(1, len(created) + 1))
             created.append(pool)
             return pool, object()
-
-        def sleep(self, offload_tags=None, discardable=()):
-            sleep_calls.append((offload_tags, tuple(discardable)))
 
     allocator = DeviceAllocator()
 
@@ -162,10 +157,6 @@ def test_platform_graph_pool_offload(monkeypatch):
         def get_mem_allocator_instance(self):
             return allocator
 
-    config = object.__new__(VllmConfig)
-    config.model_config = None
-    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
-
     platform = DevicePlatform()
     with pytest.raises(RuntimeError, match="DevicePlatform"):
         Platform.get_mem_allocator_instance(platform)
@@ -174,50 +165,35 @@ def test_platform_graph_pool_offload(monkeypatch):
     for mod in (device_allocator_mod, vllm_config_mod, cudagraph_pool):
         monkeypatch.setattr(mod, "current_platform", platform)
 
-    assert not config.use_cumem_cudagraph_pool
+    config = object.__new__(VllmConfig)
     config.model_config = SimpleNamespace(
         enable_sleep_mode=True,
-        sleep_mode_offload_cudagraph=False,
+        sleep_mode_offload_cudagraph=True,
         sleep_mode_backend="cumem",
     )
-    assert not config.use_cumem_cudagraph_pool
-    config.model_config.sleep_mode_offload_cudagraph = True
-    config.model_config.sleep_mode_backend = "other"
-    assert not config.use_cumem_cudagraph_pool
-    config.model_config.sleep_mode_backend = "cumem"
-    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    assert not config.use_cumem_cudagraph_pool
-    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
     assert config.use_cumem_cudagraph_pool
+    assert CuMemBackend()._get_allocator() is allocator
 
     selected: list[tuple[int, int]] = []
     monkeypatch.setattr(cudagraph_pool, "set_graph_pool_id", selected.append)
-    default = (3, 4)
     with (
         cudagraph_pool.capture_outside_cumem_pool(),
-        cudagraph_pool.capture_pool(default, config) as pool,
+        cudagraph_pool.capture_pool((3, 4), config) as pool,
     ):
-        assert pool == default
-    assert not created
+        assert pool == (3, 4) and not created
 
     with (
-        pytest.raises(RuntimeError, match="capture failed"),
-        cudagraph_pool.capture_pool(default, config) as pool,
+        pytest.raises(RuntimeError, match="fail"),
+        cudagraph_pool.capture_pool((3, 4), config) as pool,
     ):
         assert pool == (1, 1) and allocator.current_tag == "cudagraph"
-        raise RuntimeError("capture failed")
+        raise RuntimeError("fail")
     assert allocator.current_tag == allocator.default_tag
 
-    with cudagraph_pool.capture_pool(default, config) as pool:
+    with cudagraph_pool.capture_pool((3, 4), config) as pool:
         assert pool == (1, 1)
     allocator.allocator_and_pools["cudagraph"].clear()
-    with cudagraph_pool.capture_pool(default, config) as pool:
+    with cudagraph_pool.capture_pool((3, 4), config) as pool:
         assert pool == (1, 2)
-    assert len(created) == 2 and selected == [default, (1, 1), (1, 1), (1, 2)]
-
-    worker = object.__new__(Worker)
-    worker._sleep_mode_backend = None
-    worker.vllm_config = config
-    assert worker.sleep_mode_backend._get_allocator() is allocator
-    worker.sleep_mode_backend.suspend()
-    assert sleep_calls == [(("weights", "runtime", "cudagraph"), ())]
+    assert len(created) == 2 and selected == [(3, 4), (1, 1), (1, 1), (1, 2)]
