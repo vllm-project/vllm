@@ -264,6 +264,8 @@ async def async_request_openai_completions(
                     if not chunk_bytes:
                         continue
 
+                    # Events completed by one read share its arrival time.
+                    timestamp = time.perf_counter()
                     messages = handler.add_chunk(chunk_bytes)
                     for message in messages:
                         # NOTE: SSE comments (often used as pings) start with
@@ -287,7 +289,6 @@ async def async_request_openai_completions(
                                 # Note that text could be empty here
                                 # e.g. for special tokens
                                 text = choices[0].get("text")
-                                timestamp = time.perf_counter()
                                 # First token
                                 if not first_chunk_received:
                                     first_chunk_received = True
@@ -466,6 +467,7 @@ async def async_request_openai_chat_completions(
                     if not chunk_bytes:
                         continue
 
+                    timestamp = time.perf_counter()
                     message_strings = handler.add_chunk(chunk_bytes)
                     for message in message_strings:
                         # NOTE: SSE comments (often used as pings) start with
@@ -477,7 +479,6 @@ async def async_request_openai_chat_completions(
                         chunk = message.removeprefix("data: ")
 
                         if chunk != "[DONE]":
-                            timestamp = time.perf_counter()
                             data = json.loads(chunk)
                             _update_server_metrics(output, data)
 
@@ -638,6 +639,7 @@ async def async_request_openai_responses(
                 handler = StreamedResponseHandler()
 
                 async for chunk_bytes in response.content.iter_any():
+                    timestamp = time.perf_counter()
                     for message in handler.add_chunk(chunk_bytes):
                         # NOTE: `_extract_sse_data` returns None for SSE
                         # comments, which servers may send as keep-alives.
@@ -645,7 +647,6 @@ async def async_request_openai_responses(
                         if not chunk or chunk == "[DONE]":
                             continue
 
-                        timestamp = time.perf_counter()
                         data = json.loads(chunk)
                         event_type = data.get("type")
 
@@ -783,13 +784,13 @@ async def async_request_openai_audio(
                         if not chunk_bytes:
                             continue
 
+                        timestamp = time.perf_counter()
                         messages = handler.add_chunk(chunk_bytes)
                         for message in messages:
                             if type(message) is bytes:
                                 message = message.decode("utf-8")
                             chunk = message.removeprefix("data: ")
                             if chunk != "[DONE]":
-                                timestamp = time.perf_counter()
                                 data = json.loads(chunk)
 
                                 if error := data.get("error"):
