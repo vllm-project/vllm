@@ -1260,8 +1260,8 @@ def init_nvfp4_linear_kernel(
                 envs.VLLM_NVFP4_W4A16_DISPATCH
                 and cutedsl_ok
                 and MarlinNvFp4LinearKernel.is_supported()[0]
-                and compute_capability is not None
-                and 120 <= compute_capability < 130
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
             ):
                 from vllm.model_executor.kernels.linear.nvfp4.dispatch import (
                     MarlinCuteDslNvFp4W4A16DispatchKernel,
