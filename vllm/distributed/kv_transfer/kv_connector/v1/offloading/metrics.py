@@ -386,6 +386,19 @@ class OffloadingConnectorStats(KVConnectorStats):
         histogram_values = self._values.setdefault(histogram_name, {})
         histogram_values.setdefault(labelvalues, []).append(histogram_value)
 
+    def observe_histogram_batch(
+        self,
+        histogram_name: str,
+        histogram_values_batch: Sequence[int | float],
+        labelvalues: tuple[str, ...] = (),
+    ) -> None:
+        """Record a batch of histogram observations on the stats payload."""
+        if not histogram_values_batch:
+            return
+        self._types.setdefault(histogram_name, _MetricType.HISTOGRAM)
+        histogram_values = self._values.setdefault(histogram_name, {})
+        histogram_values.setdefault(labelvalues, []).extend(histogram_values_batch)
+
 
 class OffloadPromMetrics(KVConnectorPromMetrics):
     def __init__(

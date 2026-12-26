@@ -379,11 +379,13 @@ def test_helper_methods_accept_labeled_metrics():
     stats.set_gauge(PENDING_STORES, 2, ("b",))
     stats.observe_histogram(LOOKUP_LATENCY, 0.1, ("b",))
     stats.observe_histogram(LOOKUP_LATENCY, 0.2, ("b",))
+    stats.observe_histogram_batch(LOOKUP_LATENCY, [0.3, 0.4], ("b",))
+    stats.observe_histogram_batch(LOOKUP_LATENCY, [], ("a",))
 
     values = stats.data[_StatsKey.DATA]
     assert values[MY_COUNTER][("a",)] == 7
     assert values[PENDING_STORES][("b",)] == 2
-    assert values[LOOKUP_LATENCY][("b",)] == [0.1, 0.2]
+    assert values[LOOKUP_LATENCY] == {("b",): [0.1, 0.2, 0.3, 0.4]}
 
 
 def test_aggregate_merges_types():
