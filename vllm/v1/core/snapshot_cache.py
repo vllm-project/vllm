@@ -173,7 +173,8 @@ class SnapshotCache:
         idx = pos // self.hash_block_size - 1
         key = request.block_hashes[idx]
         saved = self.nodes.get(key)
-        if saved is not None and saved.kv_only == kv_only:
+        same_kind = saved is not None and saved.kv_only == kv_only
+        if same_kind and not self.optional_context_groups:
             return
 
         # Collect the blocks beyond the longest prefix we already store.
@@ -202,11 +203,15 @@ class SnapshotCache:
         if not any(blocks):
             return
 
-        if saved is not None:
-            self.remove(key)
         node = SnapshotNode(
             key, parent, pos, first_block, blocks, request.block_hashes, kv_only=kv_only
         )
+        if saved is not None:
+            # Replace a saved snapshot only to fill in its draft window.
+            if same_kind and sum(first_block) >= sum(saved.first_block):
+                return
+            node.completed_prompt = saved.completed_prompt
+            self.remove(key)
         self.nodes[key] = node
         self.max_tokens = max(self.max_tokens, pos)
         # A snapshot holds one reference to each block it stores.
