@@ -363,7 +363,8 @@ class SamplingParams(
         | None
     ) = None
     """Token IDs to score per causal prompt row: an integer array of shape
-    [num_rows, num_ids] or nested lists; -1 entries (padding) score -inf.
+    [num_rows, num_ids] or nested lists of integers. Booleans, floats and
+    strings are rejected. Padding entries (-1) score -inf.
     Row i scores its IDs as predictions of prompt token
     prompt_logprob_start + i + 1, so the last prompt row is excluded.
     See docs/training/rollout_artifacts/prompt_token_id_logprobs.md."""
@@ -1076,6 +1077,14 @@ class SamplingParams(
             if isinstance(ids, list):
                 # Pad only after the checks above bound the allocation.
                 try:
+                    # NumPy would silently coerce non-integers during padding.
+                    if not all(
+                        (isinstance(t, int) and not isinstance(t, bool))
+                        or (isinstance(t, np.generic) and t.dtype.kind in "iu")
+                        for row in ids
+                        for t in row
+                    ):
+                        raise TypeError
                     ids = make_ndarray_with_pad(ids, -1, np.int64, max_len=num_ids)
                 except (TypeError, ValueError, OverflowError) as e:
                     raise VLLMValidationError(
