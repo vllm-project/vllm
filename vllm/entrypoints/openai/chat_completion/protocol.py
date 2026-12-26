@@ -901,10 +901,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
             )
 
         # These fields are integers, but `mode="before"` runs on the raw
-        # request data, so a non-numeric value (e.g. a JSON string) would
-        # reach the comparisons below and raise TypeError -> HTTP 500. Reject
-        # it here so the client gets a clean 400 instead.
-        for field_name in ("prompt_logprobs", "top_logprobs"):
+        # request data, so non-integer values (e.g. JSON booleans or strings)
+        # would otherwise be coerced by Pydantic (`bool` is an `int` subclass)
+        # or raise TypeError -> HTTP 500 in the comparisons below.
+        for field_name in (
+            "prompt_logprobs",
+            "top_logprobs",
+            "max_tokens",
+            "max_completion_tokens",
+            "min_tokens",
+            "n",
+            "seed",
+            "top_k",
+            "truncate_prompt_tokens",
+            "priority",
+            "routed_experts_prompt_start",
+            "stream_interval",
+        ):
             validate_integer_input(data.get(field_name), field_name)
         if (prompt_logprobs := data.get("prompt_logprobs")) is not None:
             if data.get("stream") and (prompt_logprobs > 0 or prompt_logprobs == -1):
@@ -1254,6 +1267,17 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 validate_structural_tag_response_format(response_format)
         if (structured_outputs := data.get("structured_outputs")) is not None:
             validate_structured_outputs_structural_tag(structured_outputs)
+        for field_name in (
+            "top_logprobs",
+            "max_tokens",
+            "max_completion_tokens",
+            "n",
+            "seed",
+            "best_of",
+            "top_k",
+            "priority",
+        ):
+            validate_integer_input(data.get(field_name), field_name)
         n = data.get("n", 1)
         if n is not None and n != 1:
             raise VLLMValidationError(

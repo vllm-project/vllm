@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
 )
@@ -294,3 +295,111 @@ def test_non_iterable_tool_calls_are_validation_errors(tool_calls):
                 "model": "facebook/opt-125m",
             }
         )
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "max_tokens",
+        "max_completion_tokens",
+        "min_tokens",
+        "n",
+        "seed",
+        "top_k",
+        "truncate_prompt_tokens",
+        "priority",
+        "routed_experts_prompt_start",
+        "stream_interval",
+    ],
+)
+@pytest.mark.parametrize("value", [True, False])
+def test_chat_completion_request_rejects_boolean_integer_fields(field_name, value):
+    """JSON/Python booleans must not be coerced to 0/1 for integer fields."""
+    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+        ChatCompletionRequest.model_validate(
+            {
+                "model": "facebook/opt-125m",
+                "messages": [{"role": "user", "content": "Hello"}],
+                field_name: value,
+            }
+        )
+
+
+def test_chat_completion_request_rejects_boolean_max_completion_tokens_in_json():
+    """model_validate_json must reject JSON boolean false for max_completion_tokens."""
+    with pytest.raises(
+        VLLMValidationError, match="`max_completion_tokens` must be an integer"
+    ):
+        ChatCompletionRequest.model_validate_json(
+            '{"model": "facebook/opt-125m", '
+            '"messages": [{"role": "user", "content": "Hello"}], '
+            '"max_completion_tokens": false}'
+        )
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "top_logprobs",
+        "max_tokens",
+        "max_completion_tokens",
+        "n",
+        "seed",
+        "best_of",
+        "top_k",
+        "priority",
+    ],
+)
+@pytest.mark.parametrize("value", [True, False])
+def test_batch_chat_completion_request_rejects_boolean_integer_fields(
+    field_name, value
+):
+    """BatchChatCompletionRequest must reject boolean inputs on integer fields."""
+    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+        BatchChatCompletionRequest.model_validate(
+            {
+                "model": "facebook/opt-125m",
+                "messages": [[{"role": "user", "content": "Hello"}]],
+                field_name: value,
+            }
+        )
+
+
+def test_chat_and_batch_requests_accept_valid_integer_fields():
+    """Valid integers remain accepted for chat and batch completion requests."""
+    chat_req = ChatCompletionRequest.model_validate(
+        {
+            "model": "facebook/opt-125m",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 16,
+            "max_completion_tokens": 32,
+            "min_tokens": 1,
+            "n": 2,
+            "seed": 42,
+            "top_k": 50,
+            "truncate_prompt_tokens": 128,
+            "priority": 0,
+            "routed_experts_prompt_start": 0,
+            "stream_interval": 2,
+        }
+    )
+    assert chat_req.max_tokens == 16
+    assert chat_req.max_completion_tokens == 32
+    assert chat_req.stream_interval == 2
+
+    batch_req = BatchChatCompletionRequest.model_validate(
+        {
+            "model": "facebook/opt-125m",
+            "messages": [[{"role": "user", "content": "Hello"}]],
+            "max_tokens": 16,
+            "max_completion_tokens": 32,
+            "n": 1,
+            "seed": 42,
+            "best_of": 1,
+            "top_k": 50,
+            "priority": 0,
+        }
+    )
+    assert batch_req.max_tokens == 16
+    assert batch_req.max_completion_tokens == 32
+    assert batch_req.n == 1
