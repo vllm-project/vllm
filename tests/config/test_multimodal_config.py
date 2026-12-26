@@ -91,6 +91,17 @@ def test_use_gpu_video_backend_from_media_io_kwargs(backend_arg: str):
     assert config.use_gpu_video_backend()
 
 
+@pytest.mark.parametrize("max_num_frames", [0, -1, True, False, 1.5, "8"])
+def test_max_num_frames_must_be_a_positive_int(max_num_frames):
+    with pytest.raises(ValueError, match="max_num_frames"):
+        MultiModalConfig(media_io_kwargs={"video": {"max_num_frames": max_num_frames}})
+
+
+def test_max_num_frames_accepts_a_positive_int():
+    config = MultiModalConfig(media_io_kwargs={"video": {"max_num_frames": 8}})
+    assert config.media_io_kwargs["video"]["max_num_frames"] == 8
+
+
 def test_mm_encoder_fp8_scale_path_requires_fp8():
     with pytest.raises(ValueError, match="mm_encoder_attn_dtype"):
         MultiModalConfig(mm_encoder_fp8_scale_path="/tmp/scales.json")
