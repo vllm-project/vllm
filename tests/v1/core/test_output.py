@@ -225,3 +225,58 @@ def test_from_request_keeps_computed_prompt_embeds_unless_stripped() -> None:
     new_req, request = _embeds_new_request_data(4, strip=False)
     assert new_req.prompt_embeds_offset == 0
     assert new_req.prompt_embeds is request.prompt_embeds
+
+
+def test_from_request_trims_prompt_tail() -> None:
+    prompt = list(range(100, 300))
+    request = Request(
+        request_id="test_tail",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+    )
+    request.num_computed_tokens = 180
+    new_req = NewRequestData.from_request(
+        request,
+        (array("i"),),
+        request.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_req.prompt_token_ids_offset == 116
+    assert new_req.prompt_token_ids == prompt[116:]
+    assert new_req.prefill_token_ids is new_req.prompt_token_ids
+    assert new_req.prompt_len == 200
+
+
+def test_from_request_keeps_full_prompt_when_ineligible() -> None:
+    prompt = list(range(100, 300))
+    # Default prompt_tail_window=0 keeps full prompt.
+    req_default = Request(
+        request_id="test_default",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+    )
+    req_default.num_computed_tokens = 180
+    new_default = NewRequestData.from_request(
+        req_default, (array("i"),), req_default.prefill_token_ids
+    )
+    assert new_default.prompt_token_ids_offset == 0
+    assert new_default.prompt_token_ids is prompt
+
+    # Presence penalty needs full prompt history.
+    req_pen = Request(
+        request_id="test_pen",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(presence_penalty=0.5),
+        pooling_params=None,
+    )
+    req_pen.num_computed_tokens = 180
+    new_pen = NewRequestData.from_request(
+        req_pen,
+        (array("i"),),
+        req_pen.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_pen.prompt_token_ids_offset == 0
+    assert new_pen.prompt_token_ids is prompt
