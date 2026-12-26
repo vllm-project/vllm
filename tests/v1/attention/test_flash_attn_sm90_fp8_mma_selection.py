@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Routing of the FA4 SM90 FP8 MMA path (head_size=512 with an FP8 KV cache).
+"""FlashAttention version selection and rejections for an FP8 KV cache and DCP.
 
 The device capability is mocked, so no GPU is needed.
 """
 
 from contextlib import contextmanager
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,10 +20,20 @@ fa_interface = pytest.importorskip(
     exc_type=ImportError,
 )
 
+from vllm.model_executor.layers.attention.cross_attention import (  # noqa: E402
+    create_cross_attention_backend,
+)
+from vllm.model_executor.models.whisper_causal import (  # noqa: E402
+    create_whisper_attention_backend_with_block_pooling,
+)
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version  # noqa: E402
 from vllm.v1.attention.backends.flash_attn import (  # noqa: E402
     FlashAttentionBackend,
     FlashAttentionImpl,
+)
+from vllm.v1.attention.backends.flash_attn_diffkv import (  # noqa: E402
+    FlashAttentionDiffKVBackend,
+    FlashAttentionDiffKVImpl,
 )
 
 SM80 = DeviceCapability(8, 0)
@@ -79,15 +90,22 @@ def _supports_combination(capability, head_size, kv_cache_dtype, block_size=64):
     )
 
 
-def _impl(head_size, kv_cache_dtype):
-    return FlashAttentionImpl(
+def _impl(
+    head_size,
+    kv_cache_dtype,
+    impl_cls=FlashAttentionImpl,
+    alibi_slopes=None,
+    **kwargs,
+):
+    return impl_cls(
         num_heads=8,
         head_size=head_size,
         scale=head_size**-0.5,
         num_kv_heads=1,
-        alibi_slopes=None,
+        alibi_slopes=alibi_slopes,
         sliding_window=None,
         kv_cache_dtype=kv_cache_dtype,
+        **kwargs,
     )
 
 
@@ -151,6 +169,76 @@ def test_sm90_fp8_mma_rejects_dcp(head_size, kv_cache_dtype, rejected):
                 _impl(head_size, kv_cache_dtype)
         else:
             assert _impl(head_size, kv_cache_dtype).dcp_world_size == 2
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("capability,fa_version", [(SM90, 3), (SM100, 4)])
+def test_diffkv_selects_with_value_head_size(
+    monkeypatch, capability, fa_version, kv_cache_dtype
+):
+    """On SM100, FA4 supports 192/128 but not 192/192."""
+    monkeypatch.setattr(FlashAttentionDiffKVBackend, "head_size_v", 128)
+    with _device(capability, head_size=192, kv_cache_dtype=kv_cache_dtype):
+        impl = _impl(192, kv_cache_dtype, FlashAttentionDiffKVImpl)
+    assert impl.vllm_flash_attn_version == fa_version
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_sm90_diffkv_sinks(monkeypatch, kv_cache_dtype):
+    """Sinks move Diff-KV from FA3 to FA4, whose FP8 KV needs equal head sizes."""
+    monkeypatch.setattr(FlashAttentionDiffKVBackend, "head_size_v", 128)
+    sinks = torch.zeros(8)
+    with _device(SM90, head_size=192, kv_cache_dtype=kv_cache_dtype):
+        if kv_cache_dtype == "fp8":
+            with pytest.raises(NotImplementedError, match="(?i)fp8"):
+                _impl(192, "fp8", FlashAttentionDiffKVImpl, sinks=sinks)
+        else:
+            impl = _impl(192, "auto", FlashAttentionDiffKVImpl, sinks=sinks)
+            assert impl.vllm_flash_attn_version == 4
+
+
+def test_fp8_kv_rejected_without_usable_version():
+    """ALiBi needs FA2. Without it, FP8 must not pass the check with FA3."""
+    with (
+        _device(SM90, head_size=64, kv_cache_dtype="fp8"),
+        patch.object(
+            fa_interface, "is_fa_version_supported", side_effect=lambda v: v == 3
+        ),
+        pytest.raises(NotImplementedError, match="does not support fp8"),
+    ):
+        _impl(64, "fp8", alibi_slopes=[0.5] * 8)
+
+
+@pytest.mark.parametrize("dcp,kv_cache_dtype", [(1, "fp8"), (2, "auto"), (2, "fp8")])
+@pytest.mark.parametrize(
+    "create_backend",
+    [
+        create_cross_attention_backend,
+        partial(create_whisper_attention_backend_with_block_pooling, block_pool_size=2),
+    ],
+)
+def test_encoder_wrappers_reject_fp8_dcp(create_backend, dcp, kv_cache_dtype):
+    """These wrappers do not take the original query."""
+    impl_cls = create_backend(FlashAttentionBackend).get_impl_cls()
+    with _device(SM90, head_size=64, kv_cache_dtype=kv_cache_dtype, dcp=dcp):
+        if dcp > 1 and kv_cache_dtype == "fp8":
+            with pytest.raises(NotImplementedError, match="context parallelism"):
+                _impl(64, kv_cache_dtype, impl_cls)
+        else:
+            _impl(64, kv_cache_dtype, impl_cls)
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+@pytest.mark.parametrize("impl_cls", [FlashAttentionImpl, FlashAttentionDiffKVImpl])
+def test_shared_kv_layer_rejects_dcp(impl_cls, dcp):
+    """A layer that reads another layer's KV cache has no new K/V for DCP."""
+    target = "model.layers.0.self_attn.attn"
+    with _device(SM90, head_size=128, kv_cache_dtype="auto", dcp=dcp):
+        if dcp > 1:
+            with pytest.raises(NotImplementedError, match="share the KV cache"):
+                _impl(128, "auto", impl_cls, kv_sharing_target_layer_name=target)
+        else:
+            _impl(128, "auto", impl_cls, kv_sharing_target_layer_name=target)
 
 
 @pytest.mark.parametrize(

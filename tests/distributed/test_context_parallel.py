@@ -15,6 +15,7 @@ import socket
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, NamedTuple
 
 import lm_eval
@@ -38,7 +39,7 @@ from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_dcp_a2a_lse_reduce
-from vllm.v1.metrics.reader import Counter, Gauge
+from vllm.v1.metrics.reader import Counter, Gauge, Histogram
 from vllm.v1.simple_kv_offload.metrics import MetricName
 
 from ..models.registry import HF_EXAMPLE_MODELS
@@ -578,6 +579,134 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     )
 
 
+# A unit scale cannot detect a missing or repeated FP8 scale.
+_FP8_KV_SCALE = 0.25
+# TP reads the current K/V back from the FP8 cache and DCP does not, which moves a
+# logprob of these models by about 0.25 at most. A wrong query or scale moves one by
+# more than 1.
+_FP8_KV_ATOL = 0.5
+
+
+def _save_checkpoint(
+    model: torch.nn.Module,
+    path: Path,
+    *,
+    fp8_kv: bool = False,
+    extra_weights: dict[str, torch.Tensor] | None = None,
+) -> None:
+    """Save a one-layer model, optionally with calibrated FP8 KV cache scales."""
+    from safetensors.torch import save_file
+
+    weights = model.state_dict() | (extra_weights or {})
+    if fp8_kv:
+        model.config.quantization_config = {
+            "quant_method": "compressed-tensors",
+            "format": "dense",
+            "config_groups": {},
+            "kv_cache_scheme": {
+                "num_bits": 8,
+                "type": "float",
+                "strategy": "tensor",
+                "symmetric": True,
+            },
+        }
+        for name in ("q_scale", "k_scale", "v_scale"):
+            weights[f"model.layers.0.self_attn.{name}"] = torch.tensor([_FP8_KV_SCALE])
+    model.config.save_pretrained(path)
+    save_file(weights, path / "model.safetensors")
+
+
+def _check_fp8_kv_scales(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.attention import Attention
+
+    layers = [layer for layer in model.modules() if isinstance(layer, Attention)]
+    assert layers
+    for layer in layers:
+        for scale in (layer._q_scale, layer._k_scale, layer._v_scale):
+            assert scale.item() == _FP8_KV_SCALE
+
+
+def _num_full_decode_steps(llm) -> int:
+    return sum(
+        metric.count
+        for metric in llm.get_metrics()
+        if isinstance(metric, Histogram)
+        and metric.name == "vllm:cudagraph_step_tokens"
+        and metric.labels["runtime_mode"] == "FULL"
+        and metric.labels["batch"] == "decode"
+    )
+
+
+def _forced_token_logprobs(
+    vllm_runner,
+    model_path: Path,
+    vocab_size: int,
+    *,
+    max_num_batched_tokens: int = 32,
+    fp8_kv: bool = False,
+    full_decode_graphs: bool = False,
+    **kwargs,
+) -> torch.Tensor:
+    """Return every raw logprob of a short and a long prompt, for fixed output tokens.
+
+    With the default token budget, the long prompt covers prefill, context extension
+    and decode, and the short prompt decodes in the same batches.
+    """
+    prompts = [TokensPrompt(prompt_token_ids=list(range(3, 3 + n))) for n in (8, 80)]
+    sampling_params = SamplingParams(
+        temperature=0,
+        max_tokens=4,
+        ignore_eos=True,
+        allowed_token_ids=[1],
+        logprobs=vocab_size,
+    )
+    with vllm_runner(
+        str(model_path),
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        kv_cache_dtype="fp8" if fp8_kv else "auto",
+        max_model_len=128,
+        max_logprobs=vocab_size,
+        logprobs_mode="raw_logprobs",
+        max_num_seqs=2,
+        max_num_batched_tokens=max_num_batched_tokens,
+        enable_chunked_prefill=max_num_batched_tokens < 80,
+        enable_prefix_caching=False,
+        enforce_eager=not full_decode_graphs,
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [2],
+        }
+        if full_decode_graphs
+        else None,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+        gpu_memory_utilization=0.5,
+        disable_log_stats=False,
+        **kwargs,
+    ) as runner:
+        if fp8_kv:
+            runner.apply_model(_check_fp8_kv_scales)
+        results = runner.llm.generate(prompts, sampling_params, use_tqdm=False)
+        for result in results:
+            assert list(result.outputs[0].token_ids) == [1] * 4
+        if full_decode_graphs:
+            assert _num_full_decode_steps(runner.get_llm()) > 0
+    logprobs = torch.tensor(
+        [
+            [
+                [step[token_id].logprob for token_id in range(vocab_size)]
+                for step in result.outputs[0].logprobs
+            ]
+            for result in results
+        ]
+    )
+    assert logprobs.shape == (len(prompts), sampling_params.max_tokens, vocab_size)
+    assert logprobs.isfinite().all()
+    return logprobs
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
@@ -586,12 +715,15 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
+@pytest.mark.usefixtures("enable_pickle")
+@pytest.mark.parametrize("fp8_kv", [False, True])
 @multi_gpu_test(num_gpus=2)
-def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
+def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path, fp8_kv):
     """DCP matches TP for unequal Q/K and V dimensions in prefill and decode."""
     from transformers import MiMoV2FlashConfig, MiMoV2FlashForCausalLM
 
     config = MiMoV2FlashConfig(
+        architectures=["MiMoV2FlashForCausalLM"],
         vocab_size=256,
         hidden_size=256,
         intermediate_size=512,
@@ -606,60 +738,24 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
         hybrid_layer_pattern=[0],
         moe_layer_freq=[0],
         layernorm_epsilon=1e-5,
+        initializer_range=0.05,
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        MiMoV2FlashForCausalLM(config).save_pretrained(tmp_path)
+        _save_checkpoint(MiMoV2FlashForCausalLM(config), tmp_path, fp8_kv=fp8_kv)
 
-    prompts = [
-        TokensPrompt(prompt_token_ids=list(range(3, 3 + length))) for length in (8, 80)
-    ]
-    sampling_params = SamplingParams(
-        temperature=0, max_tokens=4, ignore_eos=True, logprobs=5
-    )
-    results = []
-    for dcp_size in (1, 2):
-        with vllm_runner(
-            str(tmp_path),
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
-            tensor_parallel_size=2,
+    tp, dcp = (
+        _forced_token_logprobs(
+            vllm_runner,
+            tmp_path,
+            config.vocab_size,
+            fp8_kv=fp8_kv,
             decode_context_parallel_size=dcp_size,
-            distributed_executor_backend="mp",
             attention_config={"backend": "FLASH_ATTN_DIFFKV"},
-            max_model_len=128,
-            max_num_seqs=2,
-            max_num_batched_tokens=32,
-            enable_chunked_prefill=True,
-            enable_prefix_caching=False,
-            enforce_eager=True,
-            kv_cache_memory_bytes=64 * 1024 * 1024,
-        ) as runner:
-            outputs = runner.llm.generate(prompts, sampling_params, use_tqdm=False)
-
-        completions = [output.outputs[0] for output in outputs]
-        assert len(completions) == len(prompts)
-        for completion in completions:
-            assert len(completion.token_ids) == sampling_params.max_tokens
-            assert completion.logprobs is not None
-            assert all(
-                math.isfinite(logprob.logprob)
-                for step in completion.logprobs
-                for logprob in step.values()
-            )
-        results.append(
-            [
-                (list(output.token_ids), output.text, output.logprobs)
-                for output in completions
-            ]
         )
-
-    check_logprobs_close(
-        outputs_0_lst=results[0],
-        outputs_1_lst=results[1],
-        name_0="TP",
-        name_1="TP+DCP",
+        for dcp_size in (1, 2)
     )
+    torch.testing.assert_close(dcp, tp, atol=_FP8_KV_ATOL if fp8_kv else 0.05, rtol=0)
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
@@ -794,22 +890,8 @@ def test_dcp_routed_experts_match_tp(vllm_runner, dcp_size: int, monkeypatch):
     assert shifted.mean() < 0.8 * overlap.mean(), f"{shifted.mean()=}"
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
-    reason="FlashAttention 3 requires Hopper",
-)
-@pytest.mark.parametrize("has_sinks", [False, True])
-@pytest.mark.parametrize("chunked_prefill", [False, True])
-@create_new_process_for_each_test()
-def test_flash_attention_dcp_sinks(
-    vllm_runner, tmp_path, num_gpus_available, has_sinks, chunked_prefill
-):
-    """DCP must preserve sink logits in prefill, context extension and decode."""
-    from safetensors.torch import save_file
+def _tiny_granite(attention_sinks: bool = False, **kwargs) -> torch.nn.Module:
     from transformers import GraniteConfig, GraniteForCausalLM
-
-    if num_gpus_available < 2:
-        pytest.skip("DCP requires two GPUs")
 
     config = GraniteConfig(
         architectures=["GraniteForCausalLM"],
@@ -824,66 +906,82 @@ def test_flash_attention_dcp_sinks(
         embedding_multiplier=1.0,
         residual_multiplier=1.0,
         logits_scaling=1.0,
-        attention_sinks=has_sinks,
+        attention_sinks=attention_sinks,
+        **kwargs,
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        model = GraniteForCausalLM(config)
-    weights = model.state_dict()
-    if has_sinks:
-        # Distinct per-head logits expose missing or misaligned sink contributions.
-        weights["model.layers.0.self_attn.sinks"] = torch.tensor([1.0, 2.0, 3.0, 4.0])
-    config.save_pretrained(tmp_path)
-    save_file(weights, tmp_path / "model.safetensors")
+        return GraniteForCausalLM(config)
 
-    prompts = [TokensPrompt(prompt_token_ids=list(range(3, 3 + n))) for n in (8, 80)]
-    outputs = []
-    for dcp_size in (1, 2):
-        with vllm_runner(
-            str(tmp_path),
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
-            tensor_parallel_size=2,
-            decode_context_parallel_size=dcp_size,
-            distributed_executor_backend="mp",
-            attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 3},
-            max_model_len=128,
-            max_logprobs=config.vocab_size,
-            logprobs_mode="raw_logprobs",
-            max_num_seqs=2,
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="FlashAttention 3 requires Hopper",
+)
+@pytest.mark.parametrize("has_sinks", [False, True])
+@pytest.mark.parametrize("chunked_prefill", [False, True])
+@create_new_process_for_each_test()
+def test_flash_attention_dcp_sinks(
+    vllm_runner, tmp_path, num_gpus_available, has_sinks, chunked_prefill
+):
+    """DCP must preserve sink logits in prefill, context extension and decode."""
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    model = _tiny_granite(attention_sinks=has_sinks)
+    # Distinct per-head logits expose missing or misaligned sink contributions.
+    sinks = {"model.layers.0.self_attn.sinks": torch.tensor([1.0, 2.0, 3.0, 4.0])}
+    _save_checkpoint(model, tmp_path, extra_weights=sinks if has_sinks else None)
+
+    tp, dcp = (
+        _forced_token_logprobs(
+            vllm_runner,
+            tmp_path,
+            model.config.vocab_size,
             max_num_batched_tokens=32 if chunked_prefill else 128,
-            enable_chunked_prefill=chunked_prefill,
-            enable_prefix_caching=False,
-            enforce_eager=True,
-            kv_cache_memory_bytes=64 * 1024 * 1024,
-        ) as runner:
-            results = runner.llm.generate(
-                prompts,
-                SamplingParams(
-                    temperature=0,
-                    max_tokens=4,
-                    ignore_eos=True,
-                    allowed_token_ids=[1],
-                    logprobs=config.vocab_size,
-                ),
-                use_tqdm=False,
-            )
-        # Fix the decode trajectory while comparing the unmasked model logprobs.
-        outputs.append(
-            torch.tensor(
-                [
-                    [
-                        [
-                            step[token_id].logprob
-                            for token_id in range(config.vocab_size)
-                        ]
-                        for step in result.outputs[0].logprobs
-                    ]
-                    for result in results
-                ]
-            )
+            decode_context_parallel_size=dcp_size,
+            attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 3},
         )
-    torch.testing.assert_close(outputs[0], outputs[1], atol=0.02, rtol=0)
+        for dcp_size in (1, 2)
+    )
+    torch.testing.assert_close(dcp, tp, atol=0.02, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="This test uses FA3/FA4 on SM90 or FA4 on SM100-family GPUs",
+)
+@pytest.mark.usefixtures("enable_pickle")
+@pytest.mark.parametrize(
+    "dcp_comm_backend,full_decode_graphs",
+    [("ag_rs", False), ("a2a", True)],
+)
+@multi_gpu_test(num_gpus=2)
+def test_flash_attention_dcp_fp8_kv_cache(
+    vllm_runner, tmp_path, dcp_comm_backend, full_decode_graphs
+):
+    """DCP with FP8 KV matches TP in prefill, context extension and decode."""
+    model = _tiny_granite(initializer_range=0.05)
+    _save_checkpoint(model, tmp_path, fp8_kv=True)
+
+    tp, dcp = (
+        _forced_token_logprobs(
+            vllm_runner,
+            tmp_path,
+            model.config.vocab_size,
+            fp8_kv=True,
+            full_decode_graphs=full_decode_graphs,
+            decode_context_parallel_size=dcp_size,
+            dcp_comm_backend=dcp_comm_backend,
+            attention_config={"backend": "FLASH_ATTN"},
+        )
+        for dcp_size in (1, 2)
+    )
+    torch.testing.assert_close(dcp, tp, atol=_FP8_KV_ATOL, rtol=0)
 
 
 def _set_flashinfer_test_scales(model: torch.nn.Module) -> None:

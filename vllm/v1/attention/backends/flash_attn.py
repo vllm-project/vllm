@@ -1290,6 +1290,7 @@ class FlashAttentionImpl(AttentionImpl):
         self.vllm_flash_attn_version = get_flash_attn_version(
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
+            head_size_v=self._get_head_size_v(),
             has_sinks=sinks is not None,
             requires_softcap=bool(self.logits_soft_cap),
             fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
@@ -1301,14 +1302,14 @@ class FlashAttentionImpl(AttentionImpl):
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
-        if is_quantized_kv_cache(
-            self.kv_cache_dtype
-        ) and not flash_attn_supports_kv_cache_dtype(
-            self.kv_cache_dtype,
-            requires_alibi=alibi_slopes is not None,
-            head_size=head_size,
-            head_size_v=head_size,
-            has_sinks=sinks is not None,
+        if is_quantized_kv_cache(self.kv_cache_dtype) and (
+            self.vllm_flash_attn_version is None
+            or not flash_attn_supports_kv_cache_dtype(
+                self.kv_cache_dtype,
+                fa_version=self.vllm_flash_attn_version,
+                head_size=head_size,
+                head_size_v=self._get_head_size_v(),
+            )
         ):
             raise NotImplementedError(
                 f"FlashAttention does not support {self.kv_cache_dtype}"
@@ -1343,6 +1344,16 @@ class FlashAttentionImpl(AttentionImpl):
                 "FA4 SM90 FP8 KV cache does not support decode context "
                 "parallelism; use an unquantized KV cache."
             )
+        if self.dcp_world_size > 1 and kv_sharing_target_layer_name is not None:
+            # DCP attends to the new K/V separately, but a layer that reads another
+            # layer's KV cache has no K/V of its own.
+            raise NotImplementedError(
+                "FlashAttention does not support decode context parallelism for "
+                "layers that share the KV cache of another layer."
+            )
+        self.requires_unquantized_query = (
+            self.dcp_world_size > 1 and self.supports_quant_query_input
+        )
 
         dcp_a2a = (
             vllm_config is not None
@@ -1358,6 +1369,10 @@ class FlashAttentionImpl(AttentionImpl):
             self._dcp_max_num_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
+
+    def _get_head_size_v(self) -> int:
+        """Head size of V, which differs from Q/K for Diff-KV."""
+        return self.head_size
 
     def _descale(
         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
@@ -1391,6 +1406,7 @@ class FlashAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        unquantized_query: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with FlashAttention.
 
@@ -1407,6 +1423,7 @@ class FlashAttentionImpl(AttentionImpl):
                 by this backend.
             output_block_scale: Block scale for fused output quantization;
                 not supported by this backend.
+            unquantized_query: Original query for DCP attention to the new K/V.
 
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -1507,6 +1524,7 @@ class FlashAttentionImpl(AttentionImpl):
                 q_descale=q_descale,
                 k_descale=k_descale,
                 v_descale=v_descale,
+                unquantized_query=unquantized_query,
             )
             return output
         else:
@@ -1672,6 +1690,7 @@ class FlashAttentionImpl(AttentionImpl):
         q_descale: torch.Tensor | None = None,
         k_descale: torch.Tensor | None = None,
         v_descale: torch.Tensor | None = None,
+        unquantized_query: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self.vllm_flash_attn_version is not None, (
             "FlashAttention version not detected."
@@ -1682,9 +1701,13 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         query = query.contiguous()
+        # The new K/V are not quantized and need a query of the same dtype.
+        new_token_query = (
+            query if unquantized_query is None else unquantized_query[: query.shape[0]]
+        )
         if attn_metadata.max_dcp_context_kv_len == 0:
             flash_attn_varlen_func(
-                q=query,
+                q=new_token_query,
                 k=key,
                 v=value,
                 out=output,
@@ -1701,9 +1724,6 @@ class FlashAttentionImpl(AttentionImpl):
                 softcap=self.logits_soft_cap,
                 return_softmax_lse=True,
                 fa_version=self.vllm_flash_attn_version,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
                 num_splits=attn_metadata.max_num_splits,
                 s_aux=self.sinks,
             )
@@ -1809,7 +1829,7 @@ class FlashAttentionImpl(AttentionImpl):
         # Include sinks only in the new-token partition so the merged
         # softmax denominator counts each sink once.
         query_attn_out, query_lse = flash_attn_varlen_func(
-            q=query,
+            q=new_token_query,
             k=key,
             v=value,
             out=output,
@@ -1824,9 +1844,6 @@ class FlashAttentionImpl(AttentionImpl):
             softcap=self.logits_soft_cap,
             return_softmax_lse=True,
             fa_version=self.vllm_flash_attn_version,
-            q_descale=q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
             num_splits=attn_metadata.max_num_splits,
             s_aux=self.sinks,
         )

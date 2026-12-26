@@ -129,6 +129,14 @@ def create_cross_attention_backend(
 
     # Use the slot mapping computed by CrossAttentionBuilder.
     class CrossAttentionImpl(underlying_impl):  # type: ignore[valid-type,misc]
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            if self.requires_unquantized_query and self.kv_quant_mode:
+                raise NotImplementedError(
+                    "Cross-attention does not support decode context parallelism "
+                    "with an FP8 KV cache."
+                )
+
         def forward(
             self,
             layer: torch.nn.Module,

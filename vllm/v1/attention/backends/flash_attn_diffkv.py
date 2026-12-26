@@ -11,7 +11,6 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.fa_utils import (
-    flash_attn_supports_kv_cache_dtype,
     get_flash_attn_version,
     is_flash_attn_varlen_func_available,
 )
@@ -78,32 +77,8 @@ class FlashAttentionDiffKVBackend(FlashAttentionBackend):
 
 
 class FlashAttentionDiffKVImpl(FlashAttentionImpl):
-    vllm_flash_attn_version: int | None
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        # Re-derive the FA version with diff-kv context so that
-        # get_flash_attn_version can apply the FA3 -> FA4 upgrade rule
-        # for sinks + hdim != hdim_v.
-        self.vllm_flash_attn_version = get_flash_attn_version(
-            requires_alibi=self.alibi_slopes is not None,
-            head_size=self.head_size,
-            head_size_v=FlashAttentionDiffKVBackend.head_size_v,
-            has_sinks=self.sinks is not None,
-        )
-        # An explicitly requested backend can bypass automatic selection.
-        if is_quantized_kv_cache(
-            self.kv_cache_dtype
-        ) and not flash_attn_supports_kv_cache_dtype(
-            self.kv_cache_dtype,
-            requires_alibi=self.alibi_slopes is not None,
-            head_size=self.head_size,
-            head_size_v=FlashAttentionDiffKVBackend.head_size_v,
-            has_sinks=self.sinks is not None,
-        ):
-            raise NotImplementedError(
-                "Unsupported FP8 Diff-KV configuration; use an unquantized KV cache."
-            )
+    def _get_head_size_v(self) -> int:
+        return FlashAttentionDiffKVBackend.head_size_v
 
     def do_kv_cache_update(
         self,
@@ -143,6 +118,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        unquantized_query: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with FlashAttention.
 
@@ -159,6 +135,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
                 by this backend.
             output_block_scale: Block scale for fused output quantization;
                 not supported by this backend.
+            unquantized_query: Original query for DCP attention to the new K/V.
 
         Returns:
             shape = [num_tokens, num_heads * head_size_v]
@@ -252,6 +229,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
                 q_descale=layer._q_scale.expand(descale_shape),
                 k_descale=layer._k_scale.expand(descale_shape),
                 v_descale=layer._v_scale.expand(descale_shape),
+                unquantized_query=unquantized_query,
             )
             return output
         else:
