@@ -873,16 +873,20 @@ def _expand_pools_and_append_tail_kernel(
     BLOCK_COLS: tl.constexpr,
     SEQ_OFFSET: tl.constexpr,
     pid_s0,
+    pid_s1,
+    seq_s0,
     out_s0,
+    out_s1,
 ):
     # Fuses expand_pools_to_tokens + append_tail_to_topk (identity path) into a
     # single kernel. Each program writes one (row, column-tile) of the output.
-    row = tl.program_id(0)
+    # Offsets are int64 so large row/column strides cannot wrap in int32.
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     cols = tile * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
     mask = cols < out_cols
 
-    seq_len = tl.load(seq_lens_ptr + row) + SEQ_OFFSET
+    seq_len = tl.load(seq_lens_ptr + row * seq_s0) + SEQ_OFFSET
     pool_len = seq_len // POOL_SIZE
     tail_start = pool_len * POOL_SIZE
     tail_count = seq_len - tail_start  # in [0, POOL_SIZE)
@@ -893,7 +897,11 @@ def _expand_pools_and_append_tail_kernel(
     is_history = cols < history_len
     g = cols // POOL_SIZE
     o = cols % POOL_SIZE
-    pid = tl.load(pool_ids_ptr + row * pid_s0 + g, mask=mask & is_history, other=-1)
+    pid = tl.load(
+        pool_ids_ptr + row * pid_s0 + g.to(tl.int64) * pid_s1,
+        mask=mask & is_history,
+        other=-1,
+    )
     hist_val = (pid * POOL_SIZE + o).to(tl.int32)
     hist_out = tl.where(pid >= 0, hist_val, -1)
 
@@ -904,7 +912,7 @@ def _expand_pools_and_append_tail_kernel(
     tail_out = tl.where(is_tail, tail_val, -1)
 
     result = tl.where(is_history, hist_out, tail_out)
-    tl.store(out_ptr + row * out_s0 + cols, result, mask=mask)
+    tl.store(out_ptr + row * out_s0 + cols.to(tl.int64) * out_s1, result, mask=mask)
 
 
 def expand_pools_and_append_tail(
@@ -948,6 +956,9 @@ def expand_pools_and_append_tail(
         BLOCK_COLS=BLOCK_COLS,
         SEQ_OFFSET=seq_offset,
         pid_s0=pool_ids.stride(0),
+        pid_s1=pool_ids.stride(1),
+        seq_s0=seq_lens.stride(0),
         out_s0=out.stride(0),
+        out_s1=out.stride(1),
     )
     return out
