@@ -246,3 +246,75 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+def test_async_lookup_bounds_inflight_and_releases_slots(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    client._async_lookup_slots = threading.BoundedSemaphore(2)
+    release = threading.Event()
+    served = 0
+
+    def serve() -> None:
+        nonlocal served
+        while served < 3:
+            peer.recv_multipart()
+            release.wait(10)
+            served += 1
+            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        # First 2 async lookups occupy both slots; the 3rd defers without
+        # creating lookup state.
+        assert client.lookup("r0", 128, [], non_block=True) is None
+        assert client.lookup("r1", 128, [], non_block=True) is None
+        assert client.lookup("r2", 128, [], non_block=True) is None
+        assert "r2" not in client._lookups
+
+        # Discarding a queued lookup cancels it and frees its slot immediately.
+        client.discard("r1")
+        assert client.lookup("r2", 128, [], non_block=True) is None
+        assert "r2" in client._lookups
+
+        # Blocking lookup bypasses the async bound even while both async slots
+        # are occupied.
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            blocking_fut = caller.submit(client.lookup, "blocking", 128, [], False)
+            release.set()
+            assert blocking_fut.result(5).hit_length == 16
+        assert _resolve_lookup(client, "r0", "async").hit_length == 16
+        assert _resolve_lookup(client, "r2", "async").hit_length == 16
+    finally:
+        release.set()
+        server.join(10)
+    assert not server.is_alive()
+    assert served == 3
+
+
+def test_async_lookup_releases_slot_on_open_breaker_and_submit_error(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = lookup_service
+    client._async_lookup_slots = threading.BoundedSemaphore(1)
+
+    # Open breaker must release the acquired slot immediately.
+    client.circuit_breaker.record_failure()
+    assert client.circuit_breaker.is_open
+    res = client.lookup("open", 128, [], non_block=True)
+    assert res is not None and res.hit_length == 0
+    assert client._async_lookup_slots.acquire(blocking=False)
+    client._async_lookup_slots.release()
+
+    # Submit failure must also release the acquired slot.
+    client.circuit_breaker.record_success()
+    monkeypatch.setattr(
+        client.executor, "submit", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError)
+    )
+    with pytest.raises(RuntimeError):
+        client.lookup("boom", 128, [], non_block=True)
+    assert client._async_lookup_slots.acquire(blocking=False)
+    client._async_lookup_slots.release()

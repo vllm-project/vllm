@@ -3077,6 +3077,9 @@ LOOKUP_BREAKER_FAILURE_THRESHOLD = 3
 LOOKUP_BREAKER_COOLDOWN_S = 30.0
 # Reset drains pending saves on the server before replying, so allow longer.
 RESET_TIMEOUT_S = 60.0
+# Cap concurrent non-blocking lookups queued in front of the single ZMQ REQ
+# socket so large waiting queues do not flood the store or expire in queue.
+MAX_INFLIGHT_ASYNC_LOOKUPS = 4
 
 
 @dataclasses.dataclass(slots=True)
@@ -3148,6 +3151,9 @@ class LookupKeyClient:
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
         self._lookups: dict[str, LookupState] = {}
+        self._async_lookup_slots = threading.BoundedSemaphore(
+            MAX_INFLIGHT_ASYNC_LOOKUPS
+        )
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -3207,13 +3213,25 @@ class LookupKeyClient:
             state = None
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
+            if non_block and not self._async_lookup_slots.acquire(blocking=False):
+                return None
             if not self.circuit_breaker.allow():
+                if non_block:
+                    self._async_lookup_slots.release()
                 return MooncakeLookupResult(0)
             deadline = now + self._lookup_timeout_s
-            state = LookupState(
-                future=self.executor.submit(
+            try:
+                future = self.executor.submit(
                     self._lookup, num_tokens, list(block_hashes), deadline
-                ),
+                )
+            except BaseException:
+                if non_block:
+                    self._async_lookup_slots.release()
+                raise
+            if non_block:
+                future.add_done_callback(lambda _: self._async_lookup_slots.release())
+            state = LookupState(
+                future=future,
                 signature=signature,
                 deadline=deadline,
             )
