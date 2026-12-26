@@ -21,6 +21,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -89,6 +90,39 @@ def test_encoder_graph_unsupported_modality_uses_eager_output():
     assert len(result) == 1
     assert result[0] is output
     manager.execute.assert_not_called()
+
+
+def test_encoder_outputs_do_not_share_batch_storage():
+    """Per-item slices of a batch output must not pin the whole batch in cache."""
+    tokens_per_item = 3
+    slices: list[torch.Tensor] = []
+
+    def embed_multimodal(**kwargs):
+        n = kwargs["pixel_values"].shape[0]
+        flat = torch.randn(n * tokens_per_item, HIDDEN)
+        slices.extend(
+            flat[i * tokens_per_item : (i + 1) * tokens_per_item] for i in range(n)
+        )
+        return slices[-n:]
+
+    def item() -> MultiModalKwargsItem:
+        return MultiModalKwargsItem(
+            {
+                "pixel_values": MultiModalFieldElem(
+                    data=torch.zeros(1), field=MultiModalBatchedField()
+                )
+            }
+        )
+
+    runner = _make_runner([], [])
+    runner.model = MagicMock()
+    runner.model.embed_multimodal.side_effect = embed_multimodal
+    result = runner.execute_mm_encoder([("image", item()) for _ in range(4)])
+
+    assert len(result) == 4
+    for output, expected in zip(result, slices):
+        assert output.untyped_storage().nbytes() == output.nbytes
+        assert torch.equal(output, expected)
 
 
 def _model_state(cache: EncoderCache) -> MagicMock:

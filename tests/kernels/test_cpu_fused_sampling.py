@@ -9,8 +9,8 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)

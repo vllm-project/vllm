@@ -76,18 +76,18 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.ops.dcp import (
+    run_split_fa2_dcp_context_attention,
+    should_skip_dcp_context_attention,
+    should_split_fa2_dcp_context_attention,
+    split_dcp_context_queries,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
-)
-from vllm.v1.worker.cp_utils import (
-    run_split_fa2_dcp_context_attention,
-    should_skip_dcp_context_attention,
-    should_split_fa2_dcp_context_attention,
-    split_dcp_context_queries,
 )
 
 logger = init_logger(__name__)

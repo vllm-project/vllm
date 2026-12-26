@@ -338,7 +338,6 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         # Call counters for tests and tools.
         self.kernel_calls = 0
         self.fallback_calls = 0
-        self.prefill_calls = 0
         vllm_config = get_current_vllm_config_or_none()
         self._max_seqs = (
             vllm_config.scheduler_config.max_num_seqs if vllm_config is not None else 1
@@ -561,7 +560,6 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             kv_cache, attn_metadata, args
         ):
             self.kernel_calls += 1
-            self.prefill_calls += 1
             return output
         self.fallback_calls += 1
         return super().forward(

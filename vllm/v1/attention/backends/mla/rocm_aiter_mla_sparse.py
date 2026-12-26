@@ -679,10 +679,6 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         return "ROCM_AITER_MLA_SPARSE"
 
     @staticmethod
-    def get_metadata_cls() -> type["ROCMAiterMLASparseMetadata"]:
-        return ROCMAiterMLASparseMetadata
-
-    @staticmethod
     def get_builder_cls() -> type["ROCMAiterMLASparseMetadataBuilder"]:
         return ROCMAiterMLASparseMetadataBuilder
 
@@ -967,9 +963,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         # Bounds the KV-split heuristic (see `_sparse_decode_max_split`).
         self._num_compute_units = current_platform.num_compute_units()
-        self.max_model_len_tensor = torch.tensor(
-            [self.model_config.max_model_len], device=device, dtype=torch.int32
-        )
         # this is ignored by `flash_mla_with_kvcache` if indices not None
         self.dummy_block_table = torch.empty(
             (1, 1), dtype=torch.int32, device=self.device
@@ -1343,35 +1336,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         shard.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
         shard.num_actual_tokens = num_rows
         shard.attn_out_dtype = self.model_dtype
-
-
-# Take from
-# https://github.com/deepseek-ai/FlashMLA/blob/main/tests/test_flash_mla_prefill.py#L72
-def reference_mla_sparse_prefill(
-    q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float, d_v: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    import math
-
-    def log2sumexp2(a: torch.Tensor, dim: int) -> torch.Tensor:
-        return torch.logsumexp(a * math.log(2), dim=dim) * math.log2(math.e)
-
-    skv = kv.shape[0]
-    sq = q.shape[0]
-    topk = indices.shape[-1]
-    dqk = q.shape[-1]
-    indices = indices[:, 0, :]  # [s_q, topk]
-    invalid_indices_mask = (indices < 0) | (indices >= skv)
-    indices[invalid_indices_mask] = 0
-    qs = q  # [s_q, h_q, d_qk]
-    kvs = kv[:, 0, :][indices].view(sq, topk, dqk)  # [s_q, topk, d_qk]
-
-    attn_score = (qs @ kvs.transpose(1, 2)).float()  # [s_q, h_q, topk]
-    attn_score.masked_fill_(invalid_indices_mask.unsqueeze(1), float("-inf"))
-    attn_score *= sm_scale * math.log2(math.e)
-    lse = log2sumexp2(attn_score, dim=-1)  # [s_q, h_q]
-    attn_score = torch.exp2(attn_score - lse.unsqueeze(-1))  # [s_q, h_q, topk]
-    result = attn_score.to(q.dtype) @ kvs[:, :, :d_v]
-    return (result, lse)
 
 
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):

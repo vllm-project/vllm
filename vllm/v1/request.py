@@ -233,6 +233,8 @@ class Request:
         self.num_preemptions = 0
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
+        # Prefill tokens left at the last progress report; 0 before the first.
+        self.last_prefill_progress = 0
 
         # Per-request speculative-decoding acceptance accumulator. Populated by
         # the scheduler when --per-request-spec-decode-metrics is set (eagerly on
@@ -406,6 +408,20 @@ class Request:
             return None
         events, self.events = self.events, []
         return events
+
+    def take_prefill_progress(self) -> int | None:
+        """Return the prefill tokens left, or None if no report is due.
+
+        A report is due once 1/32 of the prompt is computed since the last one,
+        or when the work left has grown (after a preemption).
+        """
+        computed = self.num_computed_tokens - self.num_in_flight_tokens
+        remaining = self.num_tokens - computed
+        progress = self.last_prefill_progress - remaining
+        if remaining <= 0 or 0 <= progress < self.num_tokens / 32:
+            return None
+        self.last_prefill_progress = remaining
+        return remaining
 
     def take_prefill_stats(self) -> PrefillStats | None:
         if self.prefill_stats is None:

@@ -52,10 +52,7 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.multimodal import (
     MultiModalConfig,
@@ -75,6 +72,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -131,6 +129,7 @@ from vllm.utils.cache import LRUCache
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
 from ...utils.torch_utils import async_tensor_h2d
@@ -163,6 +162,7 @@ from .qwen2_vl import (
 from .qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM, Qwen3Model
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
@@ -187,13 +187,6 @@ logger = init_logger(__name__)
 DUMMY_VIDEO_NUM_FRAMES = 2048
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen3_VisionPatchEmbed(nn.Module):
     def __init__(
         self,
@@ -260,17 +253,6 @@ class Qwen3_VisionMLP(nn.Module):
         return mlp_output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen3_VisionBlock(nn.Module):
     def __init__(
         self,
@@ -284,7 +266,7 @@ class Qwen3_VisionBlock(nn.Module):
     ) -> None:
         super().__init__()
         if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+            norm_layer = partial(LayerNorm, eps=1e-6, enforce_enable=True)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.attn = Qwen2_5_VisionAttention(
@@ -311,18 +293,24 @@ class Qwen3_VisionBlock(nn.Module):
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
-    ) -> torch.Tensor:
-        x = x + self.attn(
-            self.norm1(x),
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.norm1(x)
+        else:
+            x, residual = self.norm1(x, residual=residual)
+        x = self.attn(
+            x,
             cu_seqlens=cu_seqlens,
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-
-        x = x + self.mlp(self.norm2(x))
-        return x
+        x, residual = self.norm2(x, residual=residual)
+        x = self.mlp(x)
+        return x, residual
 
 
 class Qwen3_VisionPatchMerger(nn.Module):
@@ -434,7 +422,7 @@ class Qwen3_VisionTransformer(nn.Module):
 
         self.pos_embed = nn.Embedding(self.num_position_embeddings, self.hidden_size)
 
-        norm_layer = partial(nn.LayerNorm, eps=norm_eps)
+        norm_layer = partial(LayerNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
 
         # FP8 attention: Q/K/V become independent contiguous tensors
@@ -697,25 +685,31 @@ class Qwen3_VisionTransformer(nn.Module):
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
         pos_embeds = encoder_metadata["pos_embeds"]
-        hidden_states = hidden_states + pos_embeds
+        assert pos_embeds is not None
         hidden_states = hidden_states.unsqueeze(1)
+        residual: torch.Tensor | None = pos_embeds.unsqueeze(1)
 
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(
+            hidden_states, residual = blk(
                 hidden_states,
                 cu_seqlens=encoder_metadata["cu_seqlens"],
                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
                 max_seqlen=encoder_metadata["max_seqlen"],
                 sequence_lengths=encoder_metadata.get("sequence_lengths"),
+                residual=residual,
             )
             if layer_num in self.deepstack_visual_indexes:
+                hidden_states = hidden_states + residual
+                residual = None
                 deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
                 deepstack_feature = self.deepstack_merger_list[deepstack_merger_idx](
                     hidden_states
                 )
                 deepstack_feature_lists.append(deepstack_feature)
+        if residual is not None:
+            hidden_states = hidden_states + residual
         hidden_states = self.merger(hidden_states)
         hidden_states = torch.cat(
             [hidden_states] + deepstack_feature_lists, dim=1
@@ -1744,6 +1738,7 @@ class Qwen3VLForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -1919,14 +1914,15 @@ class Qwen3VLForConditionalGeneration(
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
             return None  # If vision tower is skipped
-        if num_tokens > self.deepstack_input_embeds[0].size(0):
-            self._resize_deepstack_input_embeds(num_tokens)
+        start = dbo_current_ubatch_token_offset()
+        end = start + num_tokens
+        if end > self.deepstack_input_embeds[0].size(0):
+            self._resize_deepstack_input_embeds(end)
 
-        # get deepstack_input_embeds from buffer, and clear the buffer
         return IntermediateTensors(
             {
                 f"deepstack_input_embeds_{idx}": self.deepstack_input_embeds[idx][
-                    :num_tokens
+                    start:end
                 ]
                 for idx in range(self.deepstack_num_level)
             }
@@ -1951,22 +1947,17 @@ class Qwen3VLForConditionalGeneration(
         num_tokens = deepstack_input_embeds.size(1)
         if num_tokens > self.deepstack_input_embeds[0].size(0):
             self._resize_deepstack_input_embeds(num_tokens)
+        self.deepstack_input_embeds_num_tokens = num_tokens
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][:num_tokens].copy_(
                 deepstack_input_embeds[idx]
             )
-        self.deepstack_input_embeds_num_tokens = num_tokens
 
-    def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
-        if not getattr(self, "deepstack_input_embeds", None):
-            return
-        if getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0:
-            return
-
-        # clear deepstack_input_embeds in buffer
-        if num_tokens > 0:
-            for idx in range(self.deepstack_num_level):
-                self.deepstack_input_embeds[idx][:num_tokens].zero_()
+    def _clear_deepstack_input_embeds(self) -> None:
+        num_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        if num_tokens:
+            for buf in self.deepstack_input_embeds:
+                buf[:num_tokens].zero_()
             self.deepstack_input_embeds_num_tokens = 0
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -2569,6 +2560,8 @@ class Qwen3VLForConditionalGeneration(
         multimodal_embeddings: Sequence[torch.Tensor],
         mrope_positions: torch.LongTensor,
         num_computed_tokens: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         """Update part of input mrope positions (starting with
         num_computed_tokens index). Original mrope_positions are computed
@@ -2584,6 +2577,8 @@ class Qwen3VLForConditionalGeneration(
             mrope_positions: Existing mrope positions (3, N) for entire
                 sequence
             num_computed_tokens: A number of computed tokens so far.
+            multimodal_ranges: Request-local placeholder ranges, one per
+                gathered embedding, including passthrough text.
 
         Returns:
             Tuple of (multimodal_embeddings, mrope_positions,
@@ -2595,6 +2590,7 @@ class Qwen3VLForConditionalGeneration(
             multimodal_embeddings=multimodal_embeddings,
             mrope_positions=mrope_positions,
             num_computed_tokens=num_computed_tokens,
+            multimodal_ranges=multimodal_ranges,
             image_token_id=self.config.image_token_id,
             video_token_id=self.config.video_token_id,
             vision_start_token_id=self.config.vision_start_token_id,
@@ -2609,6 +2605,8 @@ class Qwen3VLForConditionalGeneration(
         vision_start_token_id: int,
         image_token_id: int,
         video_token_id: int,
+        *,
+        multimodal_ranges: Sequence[PlaceholderRange] | None = None,
     ) -> tuple[Sequence[torch.Tensor], torch.Tensor, int]:
         # Device
         device = (
@@ -2626,9 +2624,16 @@ class Qwen3VLForConditionalGeneration(
 
         mm_embeddings_out = []
         mm_embeddings_pos = []
+        ranges: list[PlaceholderRange] = []
         # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
-        for mm in multimodal_embeddings:
+        for i, mm in enumerate(multimodal_embeddings):
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
+            if multimodal_ranges is not None:
+                ranges.append(multimodal_ranges[i])
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -2649,6 +2654,7 @@ class Qwen3VLForConditionalGeneration(
                 vision_start_token_id,
                 image_token_id,
                 video_token_id,
+                multimodal_ranges=ranges if multimodal_ranges is not None else None,
             )
 
         return mm_embeddings_out, positions, mrope_positions_delta
@@ -2683,47 +2689,6 @@ class Qwen3VLForConditionalGeneration(
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
 
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, multimodal_embeddings
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -2731,6 +2696,8 @@ class Qwen3VLForConditionalGeneration(
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        self._clear_deepstack_input_embeds()
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
             self.language_model.embed_input_ids,
@@ -2815,9 +2782,6 @@ class Qwen3VLForConditionalGeneration(
             # args for deepstack
             deepstack_input_embeds=deepstack_input_embeds,
         )
-
-        if inputs_embeds is not None and get_pp_group().is_first_rank:
-            self._clear_deepstack_input_embeds(inputs_embeds.size(0))
 
         return hidden_states
 

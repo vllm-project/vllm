@@ -82,17 +82,7 @@ def _compute_drop_info(
     if not drop_texts:
         return None
 
-    import regex as re
-
-    drop_terminal_defs = [
-        TerminalDef(
-            name=DROP_TERMINAL,
-            pattern=re.compile(re.escape(text)),
-            is_literal=True,
-            literal=text,
-        )
-        for text in drop_texts
-    ]
+    drop_terminal_defs = [TerminalDef(DROP_TERMINAL, text) for text in drop_texts]
 
     all_terminal_defs = terminals_from_literals(dict(terminals)) + drop_terminal_defs
     lexer_shape = LexerShape(all_terminal_defs)

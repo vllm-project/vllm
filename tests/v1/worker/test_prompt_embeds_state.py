@@ -193,13 +193,15 @@ def test_index_reuse_clears_stale_entry():
 
 @pytest.mark.skipif(not is_uva_available(), reason="UVA is not available")
 def test_embeds_take_no_device_memory():
-    """With UVA the kernel reads the embeddings from pinned host memory."""
+    """With UVA the kernel reads the embeddings through their device view."""
     state = _make_state()
     before = torch.accelerator.memory_allocated()
     embeds = torch.randn(1024, HIDDEN, dtype=torch.float32)
     state.add_request(0, _NewReqData("a", embeds))
     state.apply_staged_writes()
     assert torch.accelerator.memory_allocated() == before
+    embeds_view, _ = state.tensors["a"]
+    assert embeds_view.device.type == DEVICE.type
 
     batch = _batch(num_scheduled=[8], idx_mapping=[0], req_ids=["a"])
     out, _ = _apply(state, batch, num_computed=[100], num_tokens=8)

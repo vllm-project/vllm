@@ -104,7 +104,6 @@ export_kernel_symbol_map_from_cache() {
     export PARENT_COMMIT
     tmp_dir="$(mktemp -d)" || return 1
     docker buildx bake -f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" --progress plain \
-        --allow "fs.write=${tmp_dir}" \
         --set "kernel-symbol-map.output=type=local,dest=${tmp_dir}" kernel-symbol-map \
         && upload_kernel_symbol_map "${tmp_dir}" || rc=$?
     rm -rf -- "${tmp_dir}"
@@ -368,6 +367,12 @@ BAKE_FILES=(-f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" -f "${ZSTD_HCL_PATH}
 if [[ "${TAG_SUFFIX}" == *-arm64 ]]; then
     TARGET="test-ci-arm64"
     BAKE_FILES+=(-f .buildkite/image_build/arm64.hcl)
+    # ci.hcl's kernel-symbol-map target builds from the x86 base image, which
+    # has no arm64 manifest. The map comes from the x86 image only.
+    if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
+        echo "kernel symbol map: skipped for the arm64 image"
+        VLLM_KERNEL_SYMBOL_MAP=0
+    fi
 fi
 
 prepare_cache_tags
@@ -443,9 +448,12 @@ BUILD_STATUS=0
 TARGET_ARGS=("${TARGET}")
 if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
     # Build and export the map alongside the image.
-    # buildx asks before writing a local output to a new directory outside the
-    # checkout; under a TTY that prompt would hang the job, so grant it here.
-    TARGET_ARGS+=(--allow "fs.write=${BUILD_TMP_DIR}"
+    # buildx asks before writing a local output to a directory outside the
+    # checkout that does not exist yet; under a TTY that prompt would hang the
+    # job. An existing `--set` output dest needs no prompt and no `--allow`,
+    # which older buildx clients reject.
+    mkdir -p "${BUILD_TMP_DIR}/kernel-symbol-map"
+    TARGET_ARGS+=(
         --set "kernel-symbol-map.output=type=local,dest=${BUILD_TMP_DIR}/kernel-symbol-map"
         kernel-symbol-map)
 fi

@@ -83,6 +83,11 @@ impl ChatRenderer for Glm5NextChatRenderer {
             effective_template_kwargs: kwargs,
         })
     }
+
+    /// `none` renders as `Max`; `low` is the lowest effort.
+    fn none_effort_fallback(&self) -> Option<&'static str> {
+        Some("low")
+    }
 }
 
 #[cfg(test)]

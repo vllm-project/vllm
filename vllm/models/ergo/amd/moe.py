@@ -25,6 +25,12 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
+    AiterTritonMxfp4Mxfp8Experts,
+)
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+    AiterW4A16Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -55,7 +61,7 @@ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -70,6 +76,7 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
+from .ops.sequence_parallel import sp_reduce_scatter_fp32
 
 logger = init_logger(__name__)
 
@@ -148,7 +155,7 @@ class ErgoMLP(nn.Module):
         """With `sequence_parallel`, `x` and the output hold the current rank's
         `sp_shard` rows."""
         if sequence_parallel:
-            return sp_reduce_scatter(self.forward(sp_all_gather(x)))
+            return sp_reduce_scatter_fp32(self.forward(sp_all_gather(x)))
         if self.akr is not None and self.akr.serves(x):
             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
             # left unreduced when the `ergo_boundary_ffn` route reduces it.
@@ -316,9 +323,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        # The stock experts run BF16 activations, the higher-precision fallback
-        # of MXFP8 (`oracle.mxfp4`); the amd_kernels routes and the monokernel
-        # run MXFP8.
+        # The stock gfx9 experts run BF16 activations, the higher-precision
+        # fallback of MXFP8 (`oracle.mxfp4`); the gfx1250 experts, the amd_kernels
+        # routes and the monokernel run MXFP8.
         if user_activation_override("moe", vllm_config)[0] not in (
             None,
             kMxfp8Dynamic,
@@ -483,7 +490,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        if not isinstance(experts, (ErgoAiterMxfp4Experts, TritonExperts)):
+        hookable = (
+            ErgoAiterMxfp4Experts,
+            AiterTritonMxfp4Mxfp8Experts,
+            AiterW4A16Experts,
+            TritonExperts,
+        )
+        if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo needs an expert backend with unweighted GEMM2 rows; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
@@ -672,7 +685,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if self.replicated_shared is not None:
             shared = self.replicated_shared(x, self.shared_act_fn)
         else:
-            shared = sp_reduce_scatter(self._shared_partial(sp_all_gather(x)))
+            shared = sp_reduce_scatter_fp32(self._shared_partial(sp_all_gather(x)))
         return routed, shared
 
     def forward(
@@ -701,13 +714,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     routed = self.experts(
                         hidden_states=x_full, router_logits=router_logits
                     )
-                return sp_reduce_scatter(routed), shared
+                return sp_reduce_scatter_fp32(routed), shared
             if self.akr_experts is not None and self.akr_experts.serves(x_full):
                 routed, shared = self._forward_amd_kernels(x_full, router_logits)
             else:
                 shared = self._shared_expert(x_full)
                 routed = self.experts(hidden_states=x_full, router_logits=router_logits)
-            return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
+            return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)

@@ -17,15 +17,21 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.distributed.ec_transfer.ec_connector.base import ECLookupResult
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
     create_ec_shared_region,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
+    ECCPUConnectorStats,
+    ECCPUMetricName,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    bypasses_encoder,
     get_encoder_output_width,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
@@ -61,6 +67,9 @@ class ECCPUScheduler:
     def __init__(
         self, vllm_config: "VllmConfig", *, enable_admission_reservations: bool = True
     ) -> None:
+        self._collect_stats = True
+        self._stats = ECCPUConnectorStats()
+        self._fallback_inputs: dict[str, set[str]] = {}
         self._vllm_config = vllm_config
         self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         ec_config = vllm_config.ec_transfer_config
@@ -177,6 +186,29 @@ class ECCPUScheduler:
                 self.shutdown()
                 raise
 
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        if self._collect_stats == collect_stats:
+            return
+        self._collect_stats = collect_stats
+        if not collect_stats:
+            self._stats.reset()
+
+    def _record_counter(self, name: str, value: int | float = 1) -> None:
+        if self._collect_stats:
+            self._stats.increase_counter(name, value)
+
+    def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
+        if not self._collect_stats or self._stats.is_empty():
+            return None
+        stats, self._stats = self._stats, ECCPUConnectorStats()
+        return stats
+
+    def _record_fallback(self, request: "Request", mm_hash: str) -> None:
+        pending = self._fallback_inputs.setdefault(request.request_id, set())
+        if mm_hash not in pending:
+            pending.add(mm_hash)
+            self._record_counter(ECCPUMetricName.LOCAL_FALLBACKS)
+
     def _create_data_transport(self, engine_id: str) -> "DataTransport":
         """Build the P2P data plane named by `ec_transport` (default nixl)."""
         name = str(self._ec_config.get_from_extra_config("ec_transport", "nixl"))
@@ -276,10 +308,27 @@ class ECCPUScheduler:
             self._transport = ZmqClientTransport()
 
     def has_cache_item(self, identifier: str) -> bool:
+        return self.lookup_cache_item(identifier) is ECLookupResult.HIT
+
+    def lookup_cache_item(self, identifier: str) -> ECLookupResult:
+        """Check whether to reload, recompute, or wait for a local CPU save."""
         if not self._is_consumer:
-            return False
+            return ECLookupResult.MISS
         entry = self._cache.get(identifier)
-        return entry is not None and entry.ready
+        # A reset invalidates the entry even if a transfer still holds its blocks.
+        if entry is None or entry.stale:
+            return ECLookupResult.MISS
+        if entry.ready:
+            return ECLookupResult.HIT
+
+        # In local ec_both mode the GPU can evict an embedding before the
+        # worker confirms the CPU copy is ready. A miss would allow a second
+        # encode. Defer until update_connector_output marks the entry ready.
+        if self._is_producer and not self._nixl_enabled:
+            return ECLookupResult.HIT_PENDING
+
+        # P2P transfers have their own retry logic in _nixl_consumer_admit.
+        return ECLookupResult.MISS
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int
@@ -427,7 +476,7 @@ class ECCPUScheduler:
                 self._republish_candidates[request] = candidates
 
         if not self._nixl_enabled:
-            return True  # CPU offload never blocks.
+            return True  # Local saves are checked per input during scheduling.
         first = self._first_in_batch
         self._first_in_batch = False
         if not self._is_consumer:
@@ -567,6 +616,7 @@ class ECCPUScheduler:
                     # processed. A rewind before a prior occurrence also
                     # makes the hash eligible for remote admission again.
                     pos = feature.mm_position
+                    self._record_fallback(request, mm_hash)
                     self._capacity_fallbacks.setdefault(request, {})[mm_hash] = (
                         prior_ends.get(mm_hash, 0),
                         pos.offset + pos.length,
@@ -810,6 +860,8 @@ class ECCPUScheduler:
         except _RemoteUnavailable:
             raise
         except Exception as error:
+            # Failed starts never reach the session results poll.
+            self._record_counter(ECCPUMetricName.REMOTE_FAILURES)
             logger.exception(
                 "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
             )
@@ -908,6 +960,7 @@ class ECCPUScheduler:
         mm_hash = feature.identifier
         self._clear_remote_wait(request.request_id, mm_hash)
         if self._metadata_resolver.has_encoder_input(feature):
+            self._record_fallback(request, mm_hash)
             # Passthrough embeddings bypass the processor cache. SHM address
             # items therefore refer to media that the worker can encode.
             request.ec_transfer_params = dict(request.ec_transfer_params or {})
@@ -919,6 +972,8 @@ class ECCPUScheduler:
                 why,
             )
             return True
+        if request.request_id not in self._unrecoverable:
+            self._record_counter(ECCPUMetricName.UNAVAILABLE_REQUESTS)
         self._unrecoverable.add(request.request_id)
         logger.error(
             "EC consumer: request %s needs remote encoding mm_hash=%s but %s. "
@@ -1016,6 +1071,14 @@ class ECCPUScheduler:
 
     def _process_session_results(self, session: Any) -> None:
         r = session.take_results()
+        # Count shared reads once, even when several requests wait on a hash.
+        for metric, total in (
+            (ECCPUMetricName.REMOTE_HITS, len(r.completed)),
+            (ECCPUMetricName.REMOTE_FAILURES, len(r.tombstoned) + len(r.quarantined)),
+            (ECCPUMetricName.REMOTE_RETRIES, len(r.retryable)),
+        ):
+            if total:
+                self._record_counter(metric, total)
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
             self._in_flight_readers.pop(mm_hash, None)
@@ -1107,6 +1170,9 @@ class ECCPUScheduler:
         return (size_bytes + block_size - 1) // block_size
 
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+        if bypasses_encoder(self._vllm_config, feature.modality):
+            return
+
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = (
@@ -1139,6 +1205,13 @@ class ECCPUScheduler:
         self.reserve_load(request, index)
 
     def prepare_local_save(self, request: "Request", index: int) -> None:
+        pending = self._fallback_inputs.get(request.request_id)
+        if pending and request.mm_features[index].identifier in pending:
+            pending.remove(request.mm_features[index].identifier)
+            # Passthrough embeddings use the same scheduling path as media.
+            feature = request.mm_features[index]
+            if not feature.data or f"{feature.modality}_embeds" not in feature.data:
+                self._record_counter(ECCPUMetricName.LOCAL_RECOMPUTES)
         self._prepare_save(request.mm_features[index])
 
     def reserve_load(self, request: "Request", index: int) -> None:
@@ -1192,7 +1265,7 @@ class ECCPUScheduler:
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
-        meta = ECCPUConnectorMetadata()
+        meta = ECCPUConnectorMetadata(collect_stats=self._collect_stats)
         if self._is_producer:
             # CPU loads are already pinned, so republishing can only evict
             # entries that aren't needed by those loads.
@@ -1210,6 +1283,8 @@ class ECCPUScheduler:
                     self._poll_step()
                 self._promote_completed_reads()
             meta.loads = self._pending_loads
+            # EmbeddingCache.alloc sorts the unique block IDs of each entry.
+            meta.load_blocks_sorted = True
             self._pending_loads = {}
         if self._nixl_enabled:
             self._first_in_batch = True
@@ -1290,6 +1365,7 @@ class ECCPUScheduler:
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
         self._release_admission(request)
+        self._fallback_inputs.pop(request.request_id, None)
         self._capacity_fallbacks.pop(request, None)
         self._waiting_kv_lookup_blocked.discard(request.request_id)
         for feature in request.mm_features:
@@ -1380,6 +1456,7 @@ class ECCPUScheduler:
         for request in list(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self._fallback_inputs.clear()
         self._capacity_fallbacks.clear()
         self._waiting_kv_lookup_blocked.clear()
         self.set_waiting_lora_blocked(None)

@@ -22,6 +22,7 @@ from vllm.platforms import current_platform
 from vllm.utils import flashinfer as vllm_flashinfer
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_cutedsl
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
@@ -64,6 +65,8 @@ def _pad_n(
 
 class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer CUTLASS (SM100+)."""
+
+    backend = "flashinfer_cutlass"
 
     supports_pre_processed_weights = True
 
@@ -161,6 +164,8 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer CuTe-DSL (SM100/SM103)."""
 
+    backend = "flashinfer_cutedsl"
+
     supports_pre_processed_weights = True
 
     @classmethod
@@ -227,13 +232,12 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
                 x.view(-1, K), is_sf_swizzled_layout=True
             )
 
-        output = vllm_flashinfer.mm_mxfp8(
+        output = _cutedsl_mxfp8_gemm_op(
             input_mxfp8,
             weight,
             input_scale,
             weight_scale,
-            out_dtype=out_dtype,
-            backend="cute-dsl",
+            out_dtype,
         )
         if padded_n != N:
             output = output[:, :N].contiguous()
@@ -244,9 +248,85 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
         output_shape = (*input_shape[:-1], N)
         return output.view(output_shape)
 
+    def autotune_small_m(self, layer: torch.nn.Module) -> None:
+        """Tune cutedsl_low_latency at M <= 8 and run this layer's shape on it.
+
+        Tuned, it is 7-34% faster than cute-dsl on B200 / B300 at K >= 2048;
+        at smaller K the gain is small and not on every shape.
+
+        This is a stop-gap: FlashInfer's own autotuner does not consider
+        cutedsl_low_latency for small M yet. Once it does, remove this method,
+        its warm-up call and `_cutedsl_mxfp8_gemm_op`, and call `mm_mxfp8`
+        directly again.
+        """
+        K = layer.weight.shape[0]
+        if K < 2048 or K % 128 != 0:
+            return
+        x = torch.randn(8, K, dtype=layer.params_dtype, device=layer.weight.device)
+        x_mxfp8, x_scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
+        with vllm_flashinfer.autotune(tuning_buckets=(1, 2, 4, 8)):
+            vllm_flashinfer.mm_mxfp8(
+                x_mxfp8,
+                layer.weight,
+                x_scale,
+                layer.weight_scale,
+                out_dtype=layer.params_dtype,
+                backend="cutedsl_low_latency",
+            )
+        _low_latency_shapes.add((*layer.weight.shape, layer.params_dtype))
+
+
+# (K, N, out dtype) of the weights tuned by `autotune_small_m`: untuned,
+# cutedsl_low_latency is slower than cute-dsl.
+_low_latency_shapes: set[tuple[int, int, torch.dtype]] = set()
+
+
+def _cutedsl_mxfp8_gemm_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    low_latency = (
+        0 < A.shape[0] <= 8
+        and A.is_contiguous()
+        and (*B.shape, out_dtype) in _low_latency_shapes
+    )
+    return vllm_flashinfer.mm_mxfp8(
+        A,
+        B,
+        A_scale,
+        B_scale,
+        out_dtype=out_dtype,
+        backend="cutedsl_low_latency" if low_latency else "cute-dsl",
+    )
+
+
+def _cutedsl_mxfp8_gemm_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return A.new_empty((A.shape[0], B.shape[1]), dtype=out_dtype)
+
+
+direct_register_custom_op(
+    "cutedsl_mxfp8_gemm",
+    _cutedsl_mxfp8_gemm_impl,
+    fake_impl=_cutedsl_mxfp8_gemm_fake,
+)
+_cutedsl_mxfp8_gemm_op = eager_bypass_custom_op(
+    "cutedsl_mxfp8_gemm", _cutedsl_mxfp8_gemm_impl
+)
+
 
 class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer's TensorRT-LLM wrapper."""
+
+    backend = "flashinfer_trtllm"
 
     @classmethod
     def is_supported(
