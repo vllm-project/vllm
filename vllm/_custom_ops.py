@@ -10,6 +10,8 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
 from vllm.utils.flashinfer import (
     flashinfer_quant_nvfp4_8x4_sf_layout,
+    flashinfer_scaled_fp4_quant,
+    has_flashinfer,
 )
 
 current_platform.import_kernels()
@@ -1506,6 +1508,11 @@ if hasattr(torch.ops._C, "cutlass_encode_and_reorder_int4b_grouped"):
 
 
 # fp4
+@torch.compiler.assume_constant_result
+def _use_flashinfer_scaled_fp4_quant() -> bool:
+    return not current_platform.has_device_capability(100) and has_flashinfer()
+
+
 def scaled_fp4_quant(
     input: torch.Tensor,
     input_global_scale: torch.Tensor,
@@ -1562,6 +1569,19 @@ def scaled_fp4_quant(
     if use_8x4_sf_layout:
         output, output_scale = flashinfer_quant_nvfp4_8x4_sf_layout(
             input, input_global_scale
+        )
+    elif _use_flashinfer_scaled_fp4_quant():
+        # vLLM compiles this kernel for SM100+ only; FlashInfer has it for SM80+.
+        # The vLLM kernel reads input_global_scale[0]; FlashInfer wants shape [1].
+        # nvfp4_4over6=None keeps the vLLM kernel's standard recipe, which the
+        # caller's global scale assumes, even if FLASHINFER_NVFP4_4OVER6 is set.
+        # Zero K padding quantizes to zero codes and block scales.
+        if padded_n is not None and padded_n > n:
+            input = torch.nn.functional.pad(input, (0, padded_n - n))
+        output, output_scale = flashinfer_scaled_fp4_quant(
+            input,
+            input_global_scale.reshape(-1)[:1],
+            is_sf_swizzled_layout,
         )
     else:
         # Pre-allocate and call .out variant (same behavior as old in-place API)

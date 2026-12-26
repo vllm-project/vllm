@@ -1267,6 +1267,50 @@ if has_flashinfer():
         "flashinfer_nvfp4_quantize", _flashinfer_nvfp4_quantize
     )
 
+    def _flashinfer_scaled_fp4_quant(
+        a: torch.Tensor,
+        a_global_sf: torch.Tensor,
+        is_sf_swizzled_layout: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from flashinfer import fp4_quantize as fp4_quantize_
+
+        # nvfp4_4over6=None keeps the standard NVFP4 recipe assumed by callers
+        # even when FLASHINFER_NVFP4_4OVER6 is set.
+        return fp4_quantize_(
+            a,
+            a_global_sf,
+            is_sf_swizzled_layout=is_sf_swizzled_layout,
+            nvfp4_4over6=None,
+        )
+
+    def flashinfer_scaled_fp4_quant_fake(
+        a: torch.Tensor,
+        a_global_sf: torch.Tensor,
+        is_sf_swizzled_layout: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n = a.shape[-1]
+        m = a.numel() // n
+        scale_n = n // 16
+        if is_sf_swizzled_layout:
+            rounded_m = ((m + 127) // 128) * 128
+            rounded_n = ((scale_n + 3) // 4) * 4
+            sf_shape = (rounded_m, rounded_n)
+        else:
+            sf_shape = (m, scale_n)
+        return (
+            torch.empty((*a.shape[:-1], n // 2), dtype=torch.uint8, device=a.device),
+            torch.empty(sf_shape, dtype=torch.uint8, device=a.device),
+        )
+
+    direct_register_custom_op(
+        op_name="flashinfer_scaled_fp4_quant",
+        op_func=_flashinfer_scaled_fp4_quant,
+        fake_impl=flashinfer_scaled_fp4_quant_fake,
+    )
+    flashinfer_scaled_fp4_quant = eager_bypass_custom_op(
+        "flashinfer_scaled_fp4_quant", _flashinfer_scaled_fp4_quant
+    )
+
     def _flashinfer_mxfp8_quantize_8x4(
         a: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1531,6 +1575,7 @@ __all__ = [
     "flashinfer_cutedsl_grouped_gemm_nt_masked",
     "flashinfer_prepare_bf16_fp4_weights",
     "flashinfer_fp4_quantize",
+    "flashinfer_scaled_fp4_quant",
     "silu_and_mul_scaled_nvfp4_experts_quantize",
     "scaled_fp4_grouped_quantize",
     "mxfp8_grouped_quantize",

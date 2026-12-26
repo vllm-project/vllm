@@ -153,9 +153,11 @@ def _norm_quant_spec(
     if key in (kFp8Dynamic128Sym, kMxfp8Dynamic):
         return (key, layout) if linear.input_size_per_partition % 128 == 0 else None
     # The norm writes block scales for K = hidden_size in whole 4-column tiles;
-    # swizzled NVFP4 consumers also require unpadded weights.
+    # swizzled NVFP4 consumers also require unpadded weights. It packs FP4
+    # with cvt.e2m1x2, which needs SM100+.
     if key == kNvfp4Dynamic and (
-        linear.input_size_per_partition % 64
+        not current_platform.has_device_capability(100)
+        or linear.input_size_per_partition % 64
         or (layout is None and nvfp4_weight_padding_bytes(linear))
     ):
         return None
