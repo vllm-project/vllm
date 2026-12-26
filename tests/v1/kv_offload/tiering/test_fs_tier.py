@@ -22,8 +22,10 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.tiering.conftest import (
+    make_gdn_offloading_spec,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
+    run_gdn_cross_tp_promotion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.v1.kv_offload.base import (
@@ -1651,6 +1653,156 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
     )
 
 
+@pytest.mark.parametrize("writer_tp,reader_tp", [(2, 4), (4, 2)])
+def test_gdn_canonical_fs_cross_tp_promotion(
+    tmp_path, manager_lock, writer_tp, reader_tp
+):
+    """GDN canonical pages stored at one TP are promoted at another TP: the
+    promoted chunk records the writer TP so the GPU load picks that writer's
+    cross-TP copy plan."""
+    chunk_bytes = make_gdn_offloading_spec(writer_tp).kv_bytes_per_chunk
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 251) + 7).to(torch.uint8)
+
+    run_gdn_cross_tp_promotion(
+        make_tier_fn=lambda spec, view, lock: FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(view, lock),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=2,
+            n_write_threads=2,
+        ),
+        alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
+        writer_tp=writer_tp,
+        reader_tp=reader_tp,
+        manager_lock=manager_lock,
+        target_keys=[key(50), key(51)],
+        expected=expected,
+    )
+
+
+@pytest.mark.parametrize("writer_scale,reader_scale", [(1, 2), (2, 1)])
+def test_gdn_fs_incompatible_row_is_a_miss(tmp_path, writer_scale, reader_scale):
+    """An incompatible reader must not consume or invalidate a writer's file."""
+
+    def make_tier(tp, scale):
+        config = make_gdn_offloading_spec(tp).config
+        # Smaller logical sizes can round to the same physical row.
+        row_bytes = TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT * scale
+        spec = TieringOffloadingSpec(
+            replace(config, worker_kv_bytes_per_block=row_bytes // tp)
+        )
+        assert spec.kv_bytes_per_chunk == row_bytes
+        buffer = _page_aligned_zero_tensor(1, spec.kv_bytes_per_chunk, torch.uint8)
+        return FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(memoryview(buffer.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=1,
+            n_write_threads=1,
+        )
+
+    keys = [key(63)]
+    writer = make_tier(2, writer_scale)
+    try:
+        writer.submit_store(make_job(1, keys, [0]))
+        (result,) = drain(writer)
+        assert result.success
+        path = Path(writer.file_mapper.get_file_name(keys[0]))
+        stored = path.read_bytes()
+    finally:
+        writer.shutdown()
+
+    reader = make_tier(4, reader_scale)
+    try:
+        assert lookup_and_wait(reader, keys) == [LookupResult.MISS]
+        assert path.read_bytes() == stored
+    finally:
+        reader.shutdown()
+
+
+@pytest.mark.parametrize("missing_after_lookup", [False, True])
+def test_gdn_canonical_fs_reports_writer_tp(tmp_path, missing_after_lookup):
+    """Rank-major GDN canonical pages are named by writer TP: a TP4 reader
+    hits the TP2 page and learns its writer TP, then prefers its own TP once
+    it has stored the block itself."""
+    writer_spec = make_gdn_offloading_spec(2)
+    reader_spec = make_gdn_offloading_spec(4)
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
+    payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    payload = ((payload % 249) + 3).to(torch.uint8)
+    keys = [key(60), key(61)]
+
+    writer_tensor = _page_aligned_zero_tensor(2, chunk_bytes, torch.uint8)
+    writer_tensor[:] = payload
+    writer = FileSystemTierManager(
+        offloading_spec=writer_spec,
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    try:
+        writer.submit_store(make_job(1, keys, [0, 1]))
+        (result,) = drain(writer)
+        assert result.success
+        tp2_paths = [writer.file_mapper.get_file_name(k) for k in keys]
+        assert all("_tp2/" in path for path in tp2_paths)
+    finally:
+        writer.shutdown()
+
+    reader_tensor = _page_aligned_zero_tensor(2, chunk_bytes, torch.uint8)
+    reader = FileSystemTierManager(
+        offloading_spec=reader_spec,
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    try:
+        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+        if missing_after_lookup:
+            Path(tp2_paths[1]).unlink()
+        reader.submit_load(make_job(2, keys, [1, 0], is_promotion=True))
+        (result,) = drain(reader)
+        if missing_after_lookup:
+            # Keep the loaded prefix and its writer TP, even on a partial hit.
+            assert not result.success
+            assert result.successful_keys == (keys[0],)
+            assert result.source_tps == {keys[0]: 2}
+            assert result.transfer_bytes == chunk_bytes
+            assert torch.equal(reader_tensor[1], payload[0])
+            assert list(reader.lookup(keys, _CTX)) == [
+                LookupResult.HIT,
+                LookupResult.MISS,
+            ]
+            return
+        assert result.success
+        assert result.source_tps == {k: 2 for k in keys}
+        assert torch.equal(reader_tensor[[1, 0]], payload)
+
+        # Storing at TP4 writes a second, TP4-layout page beside the TP2 one,
+        # and a TP4 load then resolves this engine's own page.
+        reader.submit_store(make_job(3, keys, [0, 1]))
+        (store_result,) = drain(reader)
+        assert store_result.success
+        tp4_paths = [reader.file_mapper.get_file_name(k) for k in keys]
+        assert all("_tp4/" in path for path in tp4_paths)
+        assert set(tp4_paths).isdisjoint(tp2_paths)
+
+        reader.submit_load(make_job(4, keys, [0, 1], is_promotion=True))
+        (result,) = drain(reader)
+        assert result.success
+        assert result.source_tps is None
+    finally:
+        reader.shutdown()
+
+
 @pytest.mark.parametrize(
     "already_stored, expected_blocks",
     [
@@ -1961,3 +2113,36 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+def test_gdn_canonical_fs_probes_only_local_misses(tmp_path, monkeypatch):
+    import vllm.v1.kv_offload.fs.lookup as lookup_mod
+
+    spec = make_gdn_offloading_spec(4)
+    tensor = _page_aligned_zero_tensor(2, spec.kv_bytes_per_chunk, torch.uint8)
+    tier = FileSystemTierManager(
+        offloading_spec=spec,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        fm = tier.file_mapper
+        keys = [key(1), key(2)]
+        local = [fm.get_file_name(k) for k in keys]
+        remote = [
+            fm.get_file_name(keys[1], source_tp=tp)
+            for tp in fm.source_tp_candidates[1:]
+        ]
+        probes = []
+
+        def exists(paths):
+            probes.append(paths)
+            return [p in (local[0], remote[0]) for p in paths]
+
+        monkeypatch.setattr(lookup_mod, "_HAS_BATCH_LOOKUP_C", True)
+        monkeypatch.setattr(lookup_mod, "batch_lookup_C", exists, raising=False)
+        assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * 2
+        assert probes == [local, remote]
+    finally:
+        tier.shutdown()

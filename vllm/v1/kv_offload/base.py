@@ -794,6 +794,11 @@ class CanonicalPageMapping:
     writer_index: int
     # Canonical bytes identical under any parallel config with this block span
     parallelism_agnostic: bool
+    # Rank-independent encoding tag of this canonical page, when known.
+    format_tag: str | None = None
+    # Per-source-TP runs from a canonical page written at another TP into this
+    # rank's local page. Only TP-bound canonical pages (GDN rank-major) set it.
+    cross_tp_runs: Mapping[int, tuple[CopyRun, ...]] | None = None
 
     def is_writer(self, block_id: int) -> bool:
         """Whether this worker stores the canonical page of the given block.

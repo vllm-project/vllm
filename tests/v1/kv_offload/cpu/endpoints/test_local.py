@@ -56,6 +56,42 @@ def host_register(monkeypatch):
     return register, unregister
 
 
+@pytest.mark.parametrize("fragment_size", [8, 12])
+def test_canonical_copy_alignment(iid, fragment_size):
+    """A whole page can be word-aligned while a cross-TP copy is not."""
+    page = 56
+    rest = page - fragment_size
+    mapping = CanonicalPageMapping(
+        canonical_page_size_bytes=2 * page,
+        local_page_size_bytes=page,
+        runs=(CopyRun(0, 0, page, 1, page, page),),
+        num_writers=1,
+        writer_index=0,
+        parallelism_agnostic=False,
+        cross_tp_runs={
+            1: (
+                CopyRun(0, 0, fragment_size, 1, fragment_size, fragment_size),
+                CopyRun(fragment_size, page, rest, 1, rest, rest),
+            )
+        },
+    )
+    caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(torch.zeros(4, page, dtype=torch.uint8), page)],
+        group_data_refs=[[_ref(mapping)]],
+    )
+    runtime = MagicMock(spec=DeviceRuntime)
+    with _region(iid) as region:
+        endpoint = LocalCPUEndpoint(
+            caches, 1, 4, mmap_region=region, canonical_layout=True, runtime=runtime
+        )
+        try:
+            endpoint.create_engine(device_to_cpu=False)
+            sizes = runtime.create_copy_engine.call_args.kwargs["page_sizes"]
+            assert sizes == ([page] if fragment_size == 8 else [])
+        finally:
+            endpoint.cleanup()
+
+
 def test_local_endpoint_rows_and_cleanup(iid):
     """The endpoint exposes one row set per tensor and releases both the rows and
     the region on cleanup."""

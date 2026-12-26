@@ -142,6 +142,9 @@ class CPUOffloadingManager(OffloadingManager):
         self.counts: OrderedDict[OffloadKey, int] | None = (
             OrderedDict() if store_threshold >= 2 else None
         )
+        # Canonical source TP of the bytes in each chunk. 0 means this
+        # worker's own layout; promoted cross-TP chunks record their source TP.
+        self._chunk_source_tps: list[int] = [0] * num_chunks
 
     # --- chunk pool ---
 
@@ -162,9 +165,12 @@ class CPUOffloadingManager(OffloadingManager):
         # allocate reused chunks
         for _ in range(num_reused):
             chunks.append(ChunkStatus(self._free_list.pop()))
+        for chunk in chunks:
+            self._chunk_source_tps[chunk.chunk_id] = 0
         return chunks
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        self._chunk_source_tps[chunk.chunk_id] = 0
         self._retention.on_chunk_evicted(key)
         self._free_list.append(chunk.chunk_id)
 
@@ -226,7 +232,27 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Iterable[OffloadKey],
         chunks: Iterable[ChunkStatus],
     ) -> CPULoadStoreSpec:
-        return CPULoadStoreSpec([chunk.chunk_id for chunk in chunks])
+        chunk_list = list(chunks)
+        source_tps = [self._chunk_source_tps[chunk.chunk_id] for chunk in chunk_list]
+        return CPULoadStoreSpec(
+            [chunk.chunk_id for chunk in chunk_list],
+            source_tps=source_tps if any(source_tps) else None,
+        )
+
+    def set_chunk_source_tps(
+        self,
+        keys: Collection[OffloadKey],
+        source_tps: Mapping[OffloadKey, int],
+    ) -> None:
+        """Record the canonical source TP of chunks promoted into this tier.
+
+        The scheduler reads the marker through `prepare_load` so the worker
+        can pick the matching CopyPlan for each CPU chunk.
+        """
+        for key in keys:
+            chunk = self._policy.get(key)
+            assert chunk is not None, f"Chunk {key!r} not found in cache"
+            self._chunk_source_tps[chunk.chunk_id] = int(source_tps.get(key, 0))
 
     def _record_accesses(
         self, keys: Collection[OffloadKey], counted: Collection[OffloadKey]
@@ -828,6 +854,7 @@ class CPUOffloadingManager(OffloadingManager):
             if state.counted_keys or state.stored_chunks is not None
         }
         self._finished_req_ids.clear()
+        self._chunk_source_tps = [0] * self._num_chunks
         self._commit_pins.clear()
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0

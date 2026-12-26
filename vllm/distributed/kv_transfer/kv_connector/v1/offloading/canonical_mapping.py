@@ -10,10 +10,12 @@ Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from math import gcd
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.layers.mamba.mamba_utils import create_conv_temporal_state_spec
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -31,7 +33,9 @@ if TYPE_CHECKING:
 CANONICAL_FORMAT_VERSION = 2
 
 
-def canonical_format_id(kv_cache_layout: str) -> str:
+def canonical_format_id(
+    kv_cache_layout: str, state_formats: tuple[str, ...] = ()
+) -> str:
     """Identity of the canonical byte format, for namespacing persisted KV.
     Canonical pages keep the worker's KV layout family, so the id couples the
     format version with that family; consumers must match it exactly. The family
@@ -40,7 +44,241 @@ def canonical_format_id(kv_cache_layout: str) -> str:
     layout = KVCacheLayout[kv_cache_layout]
     legacy = {KVCacheLayout.LBNHC: "nhd", KVCacheLayout.LBHNC: "hnd"}
     family = legacy.get(layout, layout.name.lower())
-    return f"v{CANONICAL_FORMAT_VERSION}-{family}"
+    return "+".join((f"v{CANONICAL_FORMAT_VERSION}-{family}", *state_formats))
+
+
+def _common_tp_sizes(kh: int, vh: int) -> tuple[int, ...]:
+    common = gcd(kh, vh)
+    return tuple(tp for tp in range(1, common + 1) if common % tp == 0)
+
+
+def short_conv_format_tag(spec: MambaSpec) -> str:
+    """Rank-independent format tag for a TP-replicated short-conv state."""
+    return f"short-conv-{spec.shapes}-{spec.dtypes}"
+
+
+@dataclass(frozen=True)
+class _GdnGeometry:
+    kh: int
+    vh: int
+    kd: int
+    vd: int
+    window: int
+    layout: str
+    conv_elem: int
+    recurrent_elem: int
+
+    @property
+    def field_widths(self) -> tuple[int, int, int]:
+        return (self.kh * self.kd, self.kh * self.kd, self.vh * self.vd)
+
+    def widths(self, tp_size: int) -> tuple[int, int, int]:
+        wq, wk, wv = self.field_widths
+        return (wq // tp_size, wk // tp_size, wv // tp_size)
+
+    def conv_bytes(self, tp_size: int) -> int:
+        return sum(self.widths(tp_size)) * self.window * self.conv_elem
+
+    def recurrent_bytes(self, tp_size: int) -> int:
+        return (self.vh // tp_size) * self.vd * self.kd * self.recurrent_elem
+
+    def page_bytes(self, tp_size: int) -> int:
+        return self.conv_bytes(tp_size) + self.recurrent_bytes(tp_size)
+
+
+def _gdn_cross_tp_runs(
+    geometry: _GdnGeometry,
+    target_tp: int,
+    target_rank: int,
+    source_tp: int,
+) -> tuple[CopyRun, ...] | None:
+    if (
+        source_tp <= 0
+        or target_tp <= 0
+        or not 0 <= target_rank < target_tp
+        or any(width % source_tp for width in geometry.field_widths)
+    ):
+        return None
+
+    target_widths = geometry.widths(target_tp)
+    source_widths = geometry.widths(source_tp)
+    target_channels = sum(target_widths)
+    source_channels = sum(source_widths)
+    target_conv_bytes = geometry.conv_bytes(target_tp)
+    source_conv_bytes = geometry.conv_bytes(source_tp)
+    target_page = geometry.page_bytes(target_tp)
+    source_page = geometry.page_bytes(source_tp)
+    if target_page * target_tp != source_page * source_tp:
+        return None
+
+    elem = geometry.conv_elem
+    runs: list[CopyRun] = []
+    for field_idx, (target_width, source_width) in enumerate(
+        zip(target_widths, source_widths, strict=True)
+    ):
+        target_start = target_rank * target_width
+        target_end = target_start + target_width
+        target_field = sum(target_widths[:field_idx])
+        source_field = sum(source_widths[:field_idx])
+        for source_rank in range(source_tp):
+            source_start = source_rank * source_width
+            source_end = source_start + source_width
+            start = max(target_start, source_start)
+            end = min(target_end, source_end)
+            if start >= end:
+                continue
+            length = end - start
+            if geometry.layout == "sd":
+                runs.append(
+                    CopyRun(
+                        (target_field + start - target_start) * elem,
+                        source_rank * source_page
+                        + (source_field + start - source_start) * elem,
+                        length * elem,
+                        geometry.window,
+                        target_channels * elem,
+                        source_channels * elem,
+                    )
+                )
+            else:
+                row_bytes = geometry.window * elem
+                runs.append(
+                    CopyRun(
+                        (target_field + start - target_start) * row_bytes,
+                        source_rank * source_page
+                        + (source_field + start - source_start) * row_bytes,
+                        length * row_bytes,
+                        1,
+                        length * row_bytes,
+                        length * row_bytes,
+                    )
+                )
+
+    target_heads = geometry.vh // target_tp
+    source_heads = geometry.vh // source_tp
+    head_bytes = geometry.vd * geometry.kd * geometry.recurrent_elem
+    target_head_start = target_rank * target_heads
+    target_head_end = target_head_start + target_heads
+    for source_rank in range(source_tp):
+        source_head_start = source_rank * source_heads
+        source_head_end = source_head_start + source_heads
+        start = max(target_head_start, source_head_start)
+        end = min(target_head_end, source_head_end)
+        if start >= end:
+            continue
+        length = (end - start) * head_bytes
+        runs.append(
+            CopyRun(
+                target_conv_bytes + (start - target_head_start) * head_bytes,
+                source_rank * source_page
+                + source_conv_bytes
+                + (start - source_head_start) * head_bytes,
+                length,
+                1,
+                length,
+                length,
+            )
+        )
+    return _coalesce_runs(runs)
+
+
+def gdn_canonical_mapping(
+    spec: MambaSpec, hf_config: Any, tp_size: int, rank: int
+) -> tuple[CanonicalPageMapping, str] | None:
+    """Map each rank's GDN page into one contiguous canonical slot.
+
+    GDN packs local Q, K, V histories followed by the recurrent state in
+    each page. Keeping each rank page contiguous preserves the full local
+    copy; cross_tp_runs describe the slices needed when a reader has a
+    different TP from the writer.
+    """
+    if (
+        spec.mamba_type.name != "GDN_ATTN"
+        or spec.tp_replicated
+        or len(spec.shapes) != 2
+        or len(spec.dtypes) != 2
+        or tp_size <= 0
+    ):
+        return None
+    names = (
+        "linear_num_key_heads",
+        "linear_num_value_heads",
+        "linear_key_head_dim",
+        "linear_value_head_dim",
+        "linear_conv_kernel_dim",
+    )
+    values: list[int] = []
+    for name in names:
+        value = getattr(hf_config, name, None)
+        if type(value) is not int or value <= 0:
+            return None
+        values.append(value)
+    kh, vh, kd, vd, kernel = values
+    if kh % tp_size or vh % tp_size:
+        return None
+    widths = (kh * kd // tp_size, kh * kd // tp_size, vh * vd // tp_size)
+    channels = sum(widths)
+    conv_shape, recurrent_shape = spec.shapes
+    if len(conv_shape) != 2 or recurrent_shape != (vh // tp_size, vd, kd):
+        return None
+    if conv_shape[0] == channels and conv_shape[1] != channels:
+        layout, window = "ds", conv_shape[1]
+    elif conv_shape[1] == channels and conv_shape[0] != channels:
+        layout, window = "sd", conv_shape[0]
+    else:
+        return None
+    if window < kernel - 1 or window <= 0:
+        return None
+    if any(
+        dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        for dtype in spec.dtypes
+    ):
+        return None
+    # Equal shapes do not imply the projection order or the sharding contract.
+    expected = create_conv_temporal_state_spec(
+        spec, {"q": widths[0], "k": widths[1], "v": widths[2]}, dim_first=layout == "ds"
+    )
+    if spec.component_specs != expected.component_specs:
+        return None
+    conv_elem, recurrent_elem = (dtype.itemsize for dtype in spec.dtypes)
+    geometry = _GdnGeometry(
+        kh=kh,
+        vh=vh,
+        kd=kd,
+        vd=vd,
+        window=window,
+        layout=layout,
+        conv_elem=conv_elem,
+        recurrent_elem=recurrent_elem,
+    )
+    page = geometry.page_bytes(tp_size)
+    if page != spec.real_page_size_bytes:
+        return None
+    runs = (CopyRun(0, rank * page, page, 1, page, page),)
+    cross_tp_runs: dict[int, tuple[CopyRun, ...]] = {}
+    for source_tp in _common_tp_sizes(kh, vh):
+        if source_tp == tp_size:
+            continue
+        alternate = _gdn_cross_tp_runs(geometry, tp_size, rank, source_tp)
+        if alternate is not None:
+            cross_tp_runs[source_tp] = alternate
+    conv_dtype, recurrent_dtype = (
+        str(dtype).removeprefix("torch.") for dtype in spec.dtypes
+    )
+    identity = (
+        f"gdn-v4-rankmajor-{layout}-{conv_dtype}-{recurrent_dtype}"
+        f"-k{kh}x{kd}-v{vh}x{vd}-w{window}"
+    )
+    return CanonicalPageMapping(
+        canonical_page_size_bytes=page * tp_size,
+        local_page_size_bytes=page,
+        runs=runs,
+        num_writers=1,
+        writer_index=0,
+        parallelism_agnostic=False,
+        format_tag=identity,
+        cross_tp_runs=cross_tp_runs or None,
+    ), identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,13 +502,44 @@ def _attention_byte_regions(
     return None
 
 
+def _replicated_page(page: int, ctx: _RankContext, tag: str) -> CanonicalPageMapping:
+    return CanonicalPageMapping(
+        canonical_page_size_bytes=page,
+        local_page_size_bytes=page,
+        runs=(CopyRun(0, 0, page, 1, page, page),),
+        num_writers=ctx.tp_size,
+        writer_index=ctx.tp_rank,
+        parallelism_agnostic=True,
+        format_tag=tag,
+    )
+
+
 def _layer_mapping(
     spec: KVCacheSpec,
     kv_cache: torch.Tensor | list[torch.Tensor] | None,
     num_blocks: int,
     ctx: _RankContext,
+    hf_config: Any = None,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
+    if isinstance(spec, MambaSpec):
+        if (
+            ctx.cp_size != 1
+            or not isinstance(kv_cache, torch.Tensor)
+            or kv_cache.ndim < 2
+            or kv_cache.shape[0] != num_blocks
+            or not kv_cache[0].is_contiguous()
+            or kv_cache[0].numel() * kv_cache.element_size()
+            not in (spec.real_page_size_bytes, spec.page_size_bytes)
+            or kv_cache.stride(0) * kv_cache.element_size() != spec.page_size_bytes
+        ):
+            return None
+        if spec.tp_replicated and spec.mamba_type.name == "SHORT_CONV":
+            return _replicated_page(
+                spec.real_page_size_bytes, ctx, short_conv_format_tag(spec)
+            )
+        result = gdn_canonical_mapping(spec, hf_config, ctx.tp_size, ctx.tp_rank)
+        return result[0] if result is not None else None
     if not isinstance(spec, AttentionSpec):
         return None
     bs = spec.block_size
@@ -391,6 +660,37 @@ def _verify_tiling(layer_name: str, per_rank: list[CanonicalPageMapping]) -> Non
         )
 
 
+def _verify_cross_tp_tiling(
+    layer_name: str, per_rank: list[CanonicalPageMapping]
+) -> None:
+    """Validate the per-source-TP mappings from a source canonical page to
+    every target rank's local page."""
+    source_tps = set(per_rank[0].cross_tp_runs or ())
+    for mapping in per_rank[1:]:
+        assert set(mapping.cross_tp_runs or ()) == source_tps, (
+            f"ranks disagree on cross-TP source layouts for layer {layer_name}"
+        )
+    if not source_tps:
+        return
+    size = per_rank[0].canonical_page_size_bytes
+    for source_tp in sorted(source_tps):
+        stored: list[tuple[int, int]] = []
+        for mapping in per_rank:
+            runs = (mapping.cross_tp_runs or {})[source_tp]
+            local = _run_intervals(runs, canonical=False)
+            assert _is_exact_partition(local, mapping.local_page_size_bytes), (
+                f"cross-TP runs do not cover local page of layer {layer_name} "
+                f"source_tp={source_tp}"
+            )
+            assert mapping.canonical_page_size_bytes == size
+            stored += _run_intervals(runs, canonical=True)
+        stored.sort()
+        assert _is_exact_partition(stored, size), (
+            f"cross-TP runs do not tile canonical page of layer {layer_name} "
+            f"source_tp={source_tp}"
+        )
+
+
 def _unpadded_page_size(spec: KVCacheSpec) -> int | None:
     if isinstance(spec, AttentionSpec):
         return spec.unpadded_page_size_bytes
@@ -435,7 +735,11 @@ def derive_canonical_mappings(
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    spec,
+                    kv_caches.get(layer_name),
+                    num_blocks,
+                    ctx(rank),
+                    getattr(vllm_config.model_config, "hf_text_config", None),
                 )
                 if mapping is None:
                     break
@@ -449,5 +753,6 @@ def derive_canonical_mappings(
                     for rank in range(group_size)
                 ]
             _verify_tiling(layer_name, per_rank)
+            _verify_cross_tp_tiling(layer_name, per_rank)
             mappings[layer_name] = per_rank[my_rank]
     return mappings

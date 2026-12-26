@@ -5,6 +5,7 @@
 import ctypes
 import time
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
@@ -12,7 +13,7 @@ import numpy as np
 from vllm.distributed.nixl_utils import NixlWrapper as nixl_agent
 from vllm.distributed.nixl_utils import nixl_agent_config
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.async_lookup import AsyncLookupManager, LookupHit
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -103,11 +104,16 @@ def _build_primary_dram_descriptors(
     return descriptors
 
 
+@dataclass(frozen=True, slots=True)
+class _RemoteWriter(LookupHit):
+    tp: int
+
+
 class ObjAsyncLookupManager(AsyncLookupManager):
     """Async lookup manager for ObjectStoreSecondaryTierManager.
 
-    Batches existence probes into a single query_memory() call so the
-    background thread issues one round-trip per step instead of one per key.
+    Batch local probes into one query_memory() call. Cross-TP misses
+    require at most one additional round trip.
     """
 
     def __init__(
@@ -118,18 +124,29 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         super().__init__(tier_type=tier_type)
         self._tier = tier
 
+    def source_tp(self, key: OffloadKey) -> int | None:
+        state = self._lookup_state.get(key)
+        if state is not None and isinstance(state.result, _RemoteWriter):
+            return state.result.tp
+        return None
+
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
-        descriptors = [
-            (
-                _PROBE_ADDR,
-                _PROBE_LEN,
-                _PROBE_DEV_ID,
-                self._tier._file_mapper.get_file_name(k),
-            )
-            for k in keys
-        ]
+    ) -> Iterable[bool | LookupHit]:
+        fm = self._tier._file_mapper
+        if fm.source_tp is None:
+            return self._batch_exists([fm.get_file_name(k) for k in keys])
+
+        found: list[bool | LookupHit] = []
+        for tp in fm.lookup_writer_tps(keys, self._batch_exists):
+            if tp is None or tp == fm.source_tp:
+                found.append(tp is not None)
+            else:
+                found.append(_RemoteWriter(tp))
+        return found
+
+    def _batch_exists(self, paths: list[str]) -> Iterable[bool]:
+        descriptors = [(_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, path) for path in paths]
         results = self._tier._agent.query_memory(
             descriptors, self._tier._backend, "OBJ"
         )
@@ -201,6 +218,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         # Keys of in-flight load (promotion) jobs, so a failed download can
         # mark its own cached lookup verdicts False (see get_finished_jobs).
         self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
+        # Writer TP of each promoted key that came from another TP, per load job.
+        self._load_source_tps: dict[JobId, dict[OffloadKey, int]] = {}
 
         agent_config = nixl_agent_config(backends=[], capture_telemetry=True)
         self._agent = nixl_agent("ObjAgent", agent_config)
@@ -220,6 +239,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             offloading_spec,
             blocks_per_file=offloading_spec.blocks_per_chunk,
             parallel_agnostic=True,
+            source_tp_namespace=True,
         )
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
@@ -388,7 +408,22 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
             return
         self._load_job_keys[job_metadata.job_id] = list(job_metadata.keys)
-        obj_keys = (self._file_mapper.get_file_name(k) for k in job_metadata.keys)
+        fm = self._file_mapper
+        if fm.source_tp is None:
+            obj_keys = (fm.get_file_name(k) for k in job_metadata.keys)
+        else:
+            # Both the object path and the copy plan use the same snapshot.
+            source_tps = {
+                key: tp
+                for key in job_metadata.keys
+                if (tp := self._lookup_manager.source_tp(key)) is not None
+            }
+            if source_tps:
+                self._load_source_tps[job_metadata.job_id] = source_tps
+            obj_keys = (
+                fm.get_file_name(k, source_tp=source_tps.get(k))
+                for k in job_metadata.keys
+            )
         self._submit_transfer(
             job_metadata.job_id, job_metadata.chunk_ids, obj_keys, NIXL_READ
         )
@@ -484,10 +519,13 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             # so today this marks all keys; the subtraction keeps it correct if
             # partial results are ever reported.
             load_keys = self._load_job_keys.pop(result.job_id, None)
+            source_tps = self._load_source_tps.pop(result.job_id, None)
             if load_keys is not None and not result.success:
                 successful = set(result.successful_keys or ())
                 failed = [k for k in load_keys if k not in successful]
                 self._lookup_manager.mark_miss(failed)
+            if result.success and source_tps:
+                result.source_tps = source_tps
         return results
 
     def drain_jobs(self) -> None:

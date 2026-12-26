@@ -52,6 +52,19 @@ def _canonical_block_sizes(
     return canonical_bytes_per_block
 
 
+def _word_aligned_copies(ref: CanonicalKVCacheRef) -> bool:
+    """The Triton copy kernel moves whole 64-bit words per descriptor."""
+    mapping = ref.mapping
+    assert mapping is not None
+    for runs in (mapping.runs, *(mapping.cross_tp_runs or {}).values()):
+        for run in runs:
+            if (run.local_offset | run.canonical_offset | run.fragment_size) % 8:
+                return False
+            if run.num_fragments > 1 and (run.local_stride | run.canonical_stride) % 8:
+                return False
+    return mapping.canonical_page_size_bytes % 8 == 0
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -231,6 +244,13 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._page_sizes = [
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
             ]
+            if canonical_layout and any(
+                not _word_aligned_copies(ref)
+                for refs in self._layer_refs
+                for ref in refs
+            ):
+                # No safe page-size hint: use DMA even for small pages.
+                self._page_sizes = []
         except Exception:
             self.abort_startup_cleanup()
             raise

@@ -3,7 +3,7 @@
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -40,13 +40,32 @@ class FileMapper:
         replicated_layout: bool = False,
         canonical_format: str | None = None,
         kv_cache_layout: str | None = None,
+        source_tp_namespace: bool = False,
+        source_tp_candidates: tuple[int, ...] = (),
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
         When `parallel_agnostic=True`, tp/pp/pcp/dcp are forced to 1 and rank
         to 0 so multiple parallelism layouts collapse into the same folder.
+
+        `source_tp_namespace` collapses the topology in the same way for
+        canonical pages whose byte layout is bound to the writer's TP (GDN is
+        stored rank-major): the storage namespace is shared across TP sizes,
+        and the writer TP that selects the page layout moves into the file
+        name (`_tp<n>` instead of `_r<n>`).
         """
-        if parallel_agnostic:
+        # Writer TP of this engine's canonical pages, captured before the
+        # topology is collapsed into the namespace identity.
+        self.source_tp: int | None = tp_size if source_tp_namespace else None
+        candidate_tps = tuple(
+            dict.fromkeys(
+                (tp_size, *(tp for tp in sorted(source_tp_candidates) if tp > 0))
+            )
+        )
+        self.source_tp_candidates: tuple[int, ...] = (
+            candidate_tps if source_tp_namespace and source_tp_candidates else ()
+        )
+        if parallel_agnostic or source_tp_namespace:
             tp_size = pp_size = pcp_size = dcp_size = 1
             rank = 0
         self.rank: int = rank
@@ -68,6 +87,11 @@ class FileMapper:
         # unchanged (False is the historical default and must not appear).
         if replicated_layout:
             self.fields["replicated_layout"] = True
+        # Rank-major canonical pages share one namespace across TP sizes even
+        # though their bytes are TP-bound; mark it so the hashed identity never
+        # collides with a portable canonical layout.
+        if source_tp_namespace:
+            self.fields["source_tp_namespace"] = True
         # The canonical byte format is not interchangeable with the direct
         # layout (or with other canonical format versions/families), so its
         # identity participates in the storage namespace.
@@ -89,8 +113,15 @@ class FileMapper:
         offloading_spec: OffloadingSpec,
         blocks_per_file: int = 1,
         parallel_agnostic: bool = False,
+        source_tp_namespace: bool = False,
     ) -> "FileMapper":
-        """Build a FileMapper from an OffloadingSpec."""
+        """Build a FileMapper from an OffloadingSpec.
+
+        `parallel_agnostic` opts into collapsing the topology for a portable
+        canonical page. `source_tp_namespace` additionally opts tiers that can
+        read a TP-bound canonical page (`cross_tp_runs`) into sharing the
+        namespace across TP sizes, with the writer TP carried in the name.
+        """
         config = offloading_spec.config
         kv_cache_groups = [
             {
@@ -103,7 +134,19 @@ class FileMapper:
         canonical_format = None
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
-            canonical_format = canonical_format_id(config.kv_cache_layout)
+            canonical_format = canonical_format_id(
+                config.kv_cache_layout, config.canonical_state_formats
+            )
+        # Rank-major canonical pages are TP-bound, so they share the namespace
+        # only with tiers that can re-map another writer's TP.
+        rank_major = source_tp_namespace and config.canonical_gdn_rank_major
+        if rank_major:
+            # A short read may invalidate an otherwise valid writer's file.
+            # Isolate incompatible rows before lookup, including old formats.
+            row_size = getattr(offloading_spec, "kv_bytes_per_chunk", None)
+            if type(row_size) is not int or row_size <= 0:
+                raise ValueError("Rank-major GDN requires a positive row size")
+            canonical_format = f"{canonical_format}-row{row_size}"
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,
@@ -123,11 +166,52 @@ class FileMapper:
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
+            source_tp_namespace=rank_major,
+            source_tp_candidates=(
+                config.canonical_gdn_tp_candidates if rank_major else ()
+            ),
         )
 
-    def get_file_name(self, key: OffloadKey) -> str:
-        """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
-        return self._get_file_name(key, self.rank)
+    def get_file_name(self, key: OffloadKey, source_tp: int | None = None) -> str:
+        """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin.
+
+        With a source-TP namespace the prefix is `<base>_tp<source_tp>`
+        instead: `source_tp` names the TP whose canonical layout the page is
+        stored in, defaulting to this engine's own TP.
+        """
+        if self.source_tp is None:
+            if source_tp is not None:
+                raise ValueError("source_tp requires a source-tp namespace")
+            return self._get_file_name(key, self.rank)
+        tp = self.source_tp if source_tp is None else source_tp
+        if tp not in self.source_tp_candidates:
+            raise ValueError(
+                f"TP {tp} is not a compatible GDN canonical writer for this "
+                f"engine (candidates: {self.source_tp_candidates})"
+            )
+        return self._get_file_name(key, source_tp=tp)
+
+    def lookup_writer_tps(
+        self, keys: list[OffloadKey], exists: Callable[[list[str]], Iterable[bool]]
+    ) -> list[int | None]:
+        """Probe local pages first, then batch other writers only for misses."""
+        local, *others = self.source_tp_candidates
+        hits = exists([self.get_file_name(key) for key in keys])
+        writers = [local if hit else None for _, hit in zip(keys, hits, strict=True)]
+        missing = [i for i, tp in enumerate(writers) if tp is None]
+        if not missing or not others:
+            return writers
+
+        paths = [
+            self.get_file_name(keys[i], source_tp=tp) for i in missing for tp in others
+        ]
+        for j, (_, hit) in enumerate(zip(paths, exists(paths), strict=True)):
+            if hit:
+                row, col = divmod(j, len(others))
+                i = missing[row]
+                if writers[i] is None:
+                    writers[i] = others[col]
+        return writers
 
     @property
     def ranks(self) -> range:
@@ -144,12 +228,15 @@ class FileMapper:
         """File names of `keys` for one rank."""
         return [self._get_file_name(key, rank) for key in keys]
 
-    def _get_file_name(self, key: OffloadKey, rank: int) -> str:
+    def _get_file_name(
+        self, key: OffloadKey, rank: int = 0, source_tp: int | None = None
+    ) -> str:
         hash_hex = get_offload_block_hash(key).hex()
         group_idx = get_offload_group_idx(key)
         subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
+        prefix = f"_r{rank}" if source_tp is None else f"_tp{source_tp}"
         return (
-            f"{self.base_path}_r{rank}"
+            f"{self.base_path}{prefix}"
             f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
         )
 

@@ -559,14 +559,19 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 self.config.replicated_layout
                 or (
                     self.config.canonical_layout
-                    and self.config.parallel.is_parallelism_agnostic
+                    and (
+                        self.config.parallel.is_parallelism_agnostic
+                        or self.config.canonical_gdn_rank_major
+                    )
                 )
             ):
                 logger.warning(
                     "Secondary-tier KV is only valid for engines with the same "
                     "parallel configuration; sharing it across TP sizes needs "
-                    "canonical_layout=true in kv_connector_extra_config, "
-                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                    "canonical_layout=true in kv_connector_extra_config and KV "
+                    "cache layers that certify a cross-TP canonical page "
+                    "(parallelism-agnostic, or GDN with cross-TP runs), with "
+                    "no PP, DCP or PCP."
                 )
 
         return self._manager
@@ -709,6 +714,25 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 "kv_connector_extra_config or disable parallel-agnostic "
                 "secondary tiers."
             )
+        if self.config.canonical_gdn_rank_major:
+            # Every certified mapping must be able to read the canonical pages
+            # of the other TP sizes the storage namespace admits.
+            own_tp = self.config.parallel.tp_size
+            wanted = [
+                tp for tp in self.config.canonical_gdn_tp_candidates if tp != own_tp
+            ]
+            for ref in all_refs:
+                assert ref.mapping is not None
+                missing = [
+                    tp for tp in wanted if tp not in (ref.mapping.cross_tp_runs or {})
+                ]
+                if not ref.mapping.parallelism_agnostic and missing:
+                    raise RuntimeError(
+                        "canonical_layout certified GDN canonical pages for "
+                        f"writer TP(s) {missing} that this layer has no "
+                        "cross-TP mapping for. Remove canonical_layout from "
+                        "kv_connector_extra_config."
+                    )
         logger.info(
             "Canonical KV layout enabled (all_layers_portable=%s)",
             self.all_layers_portable,
