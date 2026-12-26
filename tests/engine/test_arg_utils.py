@@ -750,6 +750,16 @@ def test_spec_aliases_leave_parsed_args_reusable():
         assert vllm_config.speculative_config.num_speculative_tokens == 4
 
 
+def test_spec_alias_conflicts_with_dashed_config_key():
+    engine_args = EngineArgs(
+        model="facebook/opt-125m",
+        speculative_config={"method": "ngram", "num-speculative-tokens": 4},
+        spec_tokens=2,
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        engine_args.create_engine_config()
+
+
 def test_spec_tokens_overrides_speculators_checkpoint(vllm_runner):
     model = "nm-testing/Llama3_2_1B_speculator.eagle3"
     with vllm_runner(model, max_model_len=1024, spec_tokens=2) as vllm_model:

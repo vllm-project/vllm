@@ -2242,9 +2242,6 @@ class EngineArgs:
                 )
             return None
 
-        self.speculative_config = {
-            k.replace("-", "_"): v for k, v in self.speculative_config.items()
-        }
         if draft_lm_head is not None:
             key = "draft_lm_head_quantization"
             if self.speculative_config.get(key) not in (None, draft_lm_head):
@@ -2407,6 +2404,10 @@ class EngineArgs:
         current_platform.validate_environ(self.fail_on_environ_validation)
 
         # Merge the aliases before the speculators config fills in the same keys.
+        if self.speculative_config is not None:
+            self.speculative_config = {
+                k.replace("-", "_"): v for k, v in self.speculative_config.items()
+            }
         for flag, key, value in (
             ("--spec-method", "method", self.spec_method),
             ("--spec-model", "model", self.spec_model),
@@ -2414,12 +2415,13 @@ class EngineArgs:
         ):
             if value is None:
                 continue
-            user_config = self.speculative_config or {}
-            if key in user_config:
+            if self.speculative_config is None:
+                self.speculative_config = {}
+            if key in self.speculative_config:
                 raise ValueError(
                     f"{flag} and --speculative-config['{key}'] are mutually exclusive"
                 )
-            self.speculative_config = {**user_config, key: value}
+            self.speculative_config[key] = value
 
         # Check if the model is a speculator and override model/tokenizer/config
         # BEFORE creating ModelConfig, so the config is created with the target model
