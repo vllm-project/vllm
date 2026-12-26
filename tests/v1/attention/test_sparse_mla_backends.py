@@ -631,26 +631,27 @@ def _build_mla_batch(
     )
     if fp8_cute_dsl:
         _configure_fp8_cute_dsl(vllm_config.attention_config)
-    with set_current_vllm_config(vllm_config), torch.device(DEVICE_TYPE):
-        layer = mla_attention.MLAAttention(
-            num_heads=128,
-            scale=192**-0.5,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
-            q_lora_rank=1536,
-            kv_lora_rank=512,
-            kv_b_proj=ColumnParallelLinear(512, 128 * 256, bias=False),
-            cache_config=CacheConfig(block_size=64, cache_dtype=cache_dtype),
-            prefix="placeholder",
-            attn_backend=backend,
-            use_sparse=backend.is_sparse(),
-            topk_indices_buffer=(
-                torch.empty((4096, 2048), dtype=torch.int32)
-                if backend.is_sparse()
-                else None
-            ),
-        )
+    with set_current_vllm_config(vllm_config):
+        with torch.device(DEVICE_TYPE):
+            layer = mla_attention.MLAAttention(
+                num_heads=128,
+                scale=192**-0.5,
+                qk_nope_head_dim=128,
+                qk_rope_head_dim=64,
+                v_head_dim=128,
+                q_lora_rank=1536,
+                kv_lora_rank=512,
+                kv_b_proj=ColumnParallelLinear(512, 128 * 256, bias=False),
+                cache_config=CacheConfig(block_size=64, cache_dtype=cache_dtype),
+                prefix="placeholder",
+                attn_backend=backend,
+                use_sparse=backend.is_sparse(),
+                topk_indices_buffer=(
+                    torch.empty((4096, 2048), dtype=torch.int32)
+                    if backend.is_sparse()
+                    else None
+                ),
+            )
         builder = backend.get_builder_cls()(
             layer.get_kv_cache_config(vllm_config).spec,
             ["placeholder"],
@@ -3181,6 +3182,17 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
             assert sorted(indices[row, :count].tolist()) == sorted(
                 expected[row][expected[row] >= 0].tolist()
             )
+
+
+def test_sparse_mla_index_group_rejects_mixed_kv_cache_dtypes():
+    logical = torch.empty((8, 128), dtype=torch.int32, device=DEVICE_TYPE)
+    builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=2)
+
+    builder.register_layer(True, kv_cache_dtype="fp8_ds_mla")
+    builder.register_layer(False, kv_cache_dtype="fp8_ds_mla")
+    with pytest.raises(ValueError, match="must use the same KV cache dtype"):
+        builder.register_layer(False, kv_cache_dtype="nvfp4_ds_mla")
+    builder.register_layer(True, kv_cache_dtype="nvfp4_ds_mla")
 
 
 @pytest.mark.parametrize(
@@ -6886,20 +6898,9 @@ def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
     assert rows.data_ptr() == buffer[3 if ubatch_rows else 0].data_ptr()
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
-@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
-def test_rocm_fused_v32_dense_prefill_matches_mqa(
-    tmp_path, vllm_runner, kv_cache_dtype
-):
-    """Fused normalization, RoPE and mixed dispatch preserve generation/logprobs.
-
-    Chunking unequal prompts exercises prefill alongside decode. The two long
-    prompts straddle the dense-prefill threshold. No pretrained weights or
-    tokenizer download is needed.
-    """
+def _write_tiny_deepseek_v32(tmp_path) -> str:
+    """A 2-layer DeepSeek-V3.2 config for dummy-weight runs without a download."""
     import json
-
-    from vllm import SamplingParams
 
     config = {
         "architectures": ["DeepseekV32ForCausalLM"],
@@ -6956,6 +6957,23 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
         "vocab_size": 4096,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
+    return str(tmp_path)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_rocm_fused_v32_dense_prefill_matches_mqa(
+    tmp_path, vllm_runner, kv_cache_dtype
+):
+    """Fused normalization, RoPE and mixed dispatch preserve generation/logprobs.
+
+    Chunking unequal prompts exercises prefill alongside decode. The two long
+    prompts straddle the dense-prefill threshold. No pretrained weights or
+    tokenizer download is needed.
+    """
+    from vllm import SamplingParams
+
+    model = _write_tiny_deepseek_v32(tmp_path)
     prompts = [
         {"prompt_token_ids": [2 + (i * 17 + j * 13) % 4000 for i in range(n)]}
         for j, n in enumerate([64, 128, 2048, 2049])
@@ -6964,7 +6982,7 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
     results = []
     for force_mqa in [True, False]:
         with vllm_runner(
-            str(tmp_path),
+            model,
             load_format="dummy",
             skip_tokenizer_init=True,
             dtype="bfloat16",
@@ -6999,6 +7017,59 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
                 rtol=0.01,
                 atol=0.01,
             )
+
+
+def _layer_kv_cache_dtypes(model) -> dict[int, str]:
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    return {
+        extract_layer_index(name): module.kv_cache_dtype
+        for name, module in model.named_modules()
+        if isinstance(module, mla_attention.MLAAttention)
+    }
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100), reason="nvfp4 needs SM100"
+)
+@pytest.mark.parametrize("backend", [None, "FLASHMLA_SPARSE"])
+def test_mixed_per_layer_kv_cache_dtypes_generate(
+    tmp_path, vllm_runner, enable_pickle, backend
+):
+    """A model with fp8 and nvfp4 DS-MLA layers serves chunked prefill and decode,
+    with an automatically selected or an explicit backend."""
+    from vllm import SamplingParams
+
+    prompts = [
+        {"prompt_token_ids": [2 + (i * 17 + j * 13) % 4000 for i in range(n)]}
+        for j, n in enumerate([64, 300, 2049])
+    ]
+    with vllm_runner(
+        _write_tiny_deepseek_v32(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype="nvfp4_ds_mla",
+        kv_cache_dtype_per_layer={"fp8_ds_mla": "0"},
+        max_model_len=4096,
+        max_num_seqs=4,
+        max_num_batched_tokens=256,
+        block_size=64,
+        enable_chunked_prefill=True,
+        enforce_eager=True,
+        gpu_memory_utilization=0.25,
+        attention_config={"backend": backend},
+    ) as runner:
+        assert runner.llm.apply_model(_layer_kv_cache_dtypes)[0] == {
+            0: "fp8_ds_mla",
+            1: "nvfp4_ds_mla",
+        }
+        outputs = runner.llm.generate(
+            prompts,
+            SamplingParams(temperature=0, max_tokens=16, ignore_eos=True),
+            use_tqdm=False,
+        )
+    assert [len(o.outputs[0].token_ids) for o in outputs] == [16] * len(prompts)
 
 
 def test_resolve_decode_rows_keeps_real_decode_tokens():

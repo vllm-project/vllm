@@ -541,17 +541,26 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype = "auto"
         self.quant_config = quant_config
 
-        if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
+        if cache_config is not None and (
+            cache_config.kv_cache_dtype_skip_layers
+            or cache_config.resolved_kv_cache_dtype_per_layer
+        ):
             from vllm.model_executor.models.utils import extract_layer_index
 
-            layer_idx = extract_layer_index(prefix)
+            # KV-sharing readers follow the layer that owns the cache.
+            layer_idx = extract_layer_index(kv_sharing_target_layer_name or prefix)
             if str(layer_idx) in cache_config.kv_cache_dtype_skip_layers:
                 kv_cache_dtype = "auto"
-            logger.debug(
-                "Layer %s: kv_cache_dtype=%s",
-                prefix,
-                kv_cache_dtype,
-            )
+            elif override := cache_config.resolved_kv_cache_dtype_per_layer.get(
+                layer_idx
+            ):
+                if attn_backend and not attn_backend.supports_kv_cache_dtype(override):
+                    raise ValueError(
+                        f"Layer {prefix}: {attn_backend.get_name()} does not support "
+                        f"KV cache dtype {override!r}."
+                    )
+                kv_cache_dtype = override
+            logger.debug("Layer %s: kv_cache_dtype=%s", prefix, kv_cache_dtype)
 
         requested_kv_cache_dtype = kv_cache_dtype
         self._check_sliding_window_kv_cache_dtype(kv_cache_dtype, kv_cache_dtype)
@@ -582,7 +591,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             requested_kv_cache_dtype, normalized_kv_cache_dtype
         )
         if normalized_kv_cache_dtype != kv_cache_dtype:
-            if cache_config is not None:
+            if cache_config is not None and kv_cache_dtype == cache_config.cache_dtype:
                 cache_config.cache_dtype = normalized_kv_cache_dtype
             kv_cache_dtype = normalized_kv_cache_dtype
             logger.info_once(

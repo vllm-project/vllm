@@ -11,10 +11,12 @@ from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
+from vllm.utils.cpu_resource_utils import parse_id_list
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
 )
 from vllm.v1.kv_cache_interface import (
+    DS_MLA_STATE_CONTENT_BYTES,
     KVQuantMode,
     is_quantized_kv_cache,
     kv_cache_uses_per_token_head_scales,
@@ -321,6 +323,14 @@ class CacheConfig:
     """KV cache dtype of sliding-window layers; `None` follows `cache_dtype`.
     Set only by the `KV_CACHE_DTYPE_RECIPES` recipes. Layers in
     `kv_cache_dtype_skip_layers` keep the model dtype regardless."""
+    kv_cache_dtype_per_layer: dict[CacheDType, str] = field(default_factory=dict)
+    """Per-layer KV cache dtype overrides for MLA models, mapping a dtype to the
+    layer indices or ranges that use it (e.g., '{"fp8_ds_mla": "0-2,59"}'). Only
+    packed DS-MLA formats are supported; layers not listed use `cache_dtype`."""
+    resolved_kv_cache_dtype_per_layer: dict[int, CacheDType] = field(
+        default_factory=dict, init=False
+    )
+    """Expanded KV cache dtype overrides keyed by layer index."""
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""
@@ -480,6 +490,7 @@ class CacheConfig:
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
+            "resolved_kv_cache_dtype_per_layer",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
             # Post-init/derived counters
@@ -584,6 +595,26 @@ class CacheConfig:
                 str(cache_dtype),
             )
         return cache_dtype
+
+    def __post_init__(self) -> None:
+        for dtype, indices in self.kv_cache_dtype_per_layer.items():
+            if dtype not in DS_MLA_STATE_CONTENT_BYTES:
+                raise ValueError(
+                    "kv_cache_dtype_per_layer only supports "
+                    f"{sorted(DS_MLA_STATE_CONTENT_BYTES)}, got {dtype!r}."
+                )
+            for layer in parse_id_list(indices):
+                if layer in self.resolved_kv_cache_dtype_per_layer:
+                    raise ValueError(
+                        f"kv_cache_dtype_per_layer assigns layer {layer} "
+                        "to more than one dtype."
+                    )
+                if str(layer) in self.kv_cache_dtype_skip_layers:
+                    raise ValueError(
+                        f"Layer {layer} is in both kv_cache_dtype_per_layer and "
+                        "kv_cache_dtype_skip_layers."
+                    )
+                self.resolved_kv_cache_dtype_per_layer[layer] = dtype
 
     def get_resolved_kv_cache_layout(self) -> KVCacheLayout:
         if self.kv_cache_layout is None:
