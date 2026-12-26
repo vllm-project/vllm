@@ -3,6 +3,10 @@
 """Tests for `InputHadamardLinearMethod`, the format-agnostic block Hadamard
 rotation of linear-layer inputs."""
 
+import sys
+import types
+from collections.abc import Callable
+
 import pytest
 import torch
 
@@ -15,11 +19,13 @@ from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
 )
 from vllm.model_executor.layers.linear import LinearMethodBase
+from vllm.model_executor.layers.quantization import input_hadamard
 from vllm.model_executor.layers.quantization.input_hadamard import (
     InputHadamardFusable,
     InputHadamardLinearMethod,
     block_hadamard_rotate,
     hadamard_matrix,
+    quack_hadamard_transform,
 )
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
     Mxfp4OnlineLinearMethod,
@@ -54,6 +60,138 @@ def test_block_hadamard_rotate_preserves_products(size: int):
     )
 
 
+class _RecordingFwht:
+    """Records the shapes it is called with on the way to `kernel`."""
+
+    def __init__(self, kernel: Callable[..., torch.Tensor] | None = None):
+        self.kernel = kernel
+        self.shapes: list[tuple[int, ...]] = []
+
+    def __call__(self, x: torch.Tensor, scale: float) -> torch.Tensor:
+        self.shapes.append(tuple(x.shape))
+        assert self.kernel is not None
+        return self.kernel(x, scale=scale)
+
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs CUDA.")
+
+
+@pytest.fixture
+def fwht() -> _RecordingFwht:
+    kernel = torch.cuda.is_available() and quack_hadamard_transform(
+        32, torch.bfloat16, torch.device("cuda")
+    )
+    if not kernel:
+        pytest.skip("QuACK's Hadamard kernel needs CUDA and quack-kernels.")
+    return _RecordingFwht(kernel)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("size", [1, 32, 256])
+@pytest.mark.parametrize(
+    "shape, step",
+    [((1, 512), 1), ((3, 5, 512), 1), ((7, 1024), 2)],
+    ids=["one-row", "3d", "strided"],
+)
+def test_quack_rotation_matches_torch(fwht, dtype, size, shape, step):
+    set_random_seed(0)
+    x = torch.randn(shape, dtype=dtype, device="cuda")[..., ::step]
+    x[..., :: size + 1] *= 50.0
+    assert x.is_contiguous() == (step == 1)
+    h = hadamard_matrix(size, x.device)
+    before = x.clone()
+
+    got = block_hadamard_rotate(x, h, fwht)
+
+    assert fwht.shapes == [(x.numel() // size, size)]
+    assert torch.equal(x, before)
+    assert got.dtype == x.dtype and got.shape == x.shape
+    # Both paths round an fp32 result to x.dtype: they agree to one rounding
+    # step, or to the fp32 error of the block where its terms cancel.
+    torch.testing.assert_close(
+        got.float(),
+        block_hadamard_rotate(x, h).float(),
+        rtol=torch.finfo(dtype).eps,
+        atol=size**0.5 * x.abs().max().item() * 2**-22,
+    )
+
+
+def test_quack_rotation_compiles(fwht):
+    """Serving runs the rotation inside the compiled forward pass."""
+    h = hadamard_matrix(32, torch.device("cuda"))
+    x = torch.randn(4, 3, 128, dtype=torch.bfloat16, device="cuda")
+    rotate = torch.compile(block_hadamard_rotate, fullgraph=True)
+    assert torch.equal(rotate(x, h, fwht), block_hadamard_rotate(x, h, fwht))
+    assert len(fwht.shapes) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cpu",
+        pytest.param("fp64", marks=needs_cuda),
+        pytest.param("above-size-cap", marks=needs_cuda),
+        pytest.param("unaligned", marks=needs_cuda),
+    ],
+)
+def test_unsupported_inputs_dispatch_to_torch(case, monkeypatch):
+    """Inputs the kernel does not take never reach it and rotate in PyTorch."""
+    device = "cpu" if case == "cpu" else "cuda"
+    dtype = torch.float64 if case == "fp64" else torch.bfloat16
+    set_random_seed(0)
+    x = torch.randn(1, 130, dtype=dtype, device=device)[:, 1:129]
+    if case != "unaligned":
+        x = x.clone()
+    if case == "above-size-cap":
+        monkeypatch.setattr(input_hadamard, "_FWHT_MAX_SIZE", 16)
+    assert x.is_contiguous()
+    h = hadamard_matrix(32, x.device)
+    never_called = _RecordingFwht()
+
+    got = block_hadamard_rotate(x, h, never_called)
+
+    assert never_called.shapes == []
+    assert torch.equal(got, block_hadamard_rotate(x, h))
+
+
+def _not_a_rotation(x: torch.Tensor, scale: float) -> torch.Tensor:
+    return x * scale
+
+
+def _raising(x: torch.Tensor, scale: float) -> torch.Tensor:
+    raise RuntimeError("Unsupported compute capability: sm_999")
+
+
+@pytest.fixture
+def uncached_probe():
+    quack_hadamard_transform.cache_clear()
+    yield
+    quack_hadamard_transform.cache_clear()
+
+
+@needs_cuda
+@pytest.mark.parametrize("kernel", [None, _raising, _not_a_rotation])
+def test_unusable_quack_falls_back_to_torch(
+    kernel, monkeypatch, uncached_probe, caplog_vllm
+):
+    """A missing, failing or wrong kernel is found when the weights are
+    processed, not in the forward pass."""
+    stub = kernel and types.SimpleNamespace(hadamard_transform_fwd=kernel)
+    monkeypatch.setitem(sys.modules, "quack.transform.hadamard", stub)
+    layer, method = _make_layer(rotate_weight=True)
+    set_random_seed(0)
+    layer.weight.data.copy_(torch.randn(16, 128))
+    layer.cuda()
+
+    method.process_weights_after_loading(layer)
+
+    assert method.fwht is None
+    assert "QuACK's Hadamard kernel is not usable" in caplog_vllm.text
+    x = torch.randn(4, 128, device="cuda")
+    want = block_hadamard_rotate(x, layer.input_hadamard) @ layer.weight.T
+    assert torch.equal(method.apply(layer, x), want)
+
+
 class _DenseOnlineMethod(LinearMethodBase):
     """Stand-in for an online method: plain fp32 GEMM that, like the online
     methods, flags the layer once it has processed the weight."""
@@ -82,7 +220,7 @@ class _DenseOnlineMethod(LinearMethodBase):
         layer._already_called_process_weights_after_loading = True
 
     def apply(self, layer, x, bias=None):
-        return x @ layer.weight.T
+        return x.to(layer.weight.dtype) @ layer.weight.T
 
 
 def _make_layer(
@@ -118,6 +256,28 @@ def test_rotates_weight_once_and_input_on_apply():
     h = hadamard_matrix(32, w.device)
     torch.testing.assert_close(layer.processed_weight, block_hadamard_rotate(w, h))
     torch.testing.assert_close(method.apply(layer, x), x @ w.T, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "dtype, kernel_calls", [(torch.float32, [(32, 32)]), (torch.bfloat16, [])]
+)
+def test_apply_rotates_only_the_probed_dtype_through_quack(fwht, dtype, kernel_calls):
+    """Weights rotate in PyTorch. Activations reach the kernel only in the
+    dtype it was tried on when the weights were processed."""
+    layer, method = _make_layer(rotate_weight=True)
+    set_random_seed(0)
+    layer.weight.data.copy_(torch.randn(16, 128))
+    layer.cuda()
+    method.process_weights_after_loading(layer)
+    assert method.fwht is fwht.kernel
+    method.fwht = fwht
+    x = torch.randn(2, 4, 128, dtype=dtype, device="cuda")
+
+    got = method.apply(layer, x)
+
+    assert fwht.shapes == kernel_calls
+    want = block_hadamard_rotate(x, layer.input_hadamard).float() @ layer.weight.T
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
 
 
 def test_checkpoint_rotation_is_checked_and_dropped():
