@@ -1108,6 +1108,7 @@ steps:
 
 - label: ":nvidia: (B200) Batch Invariance"
   key: batch-invariance-b200
+  gpu_memory_gib: 89
   automatic_shard: true
   timeout_in_minutes: 45
   device: b200-k8s
