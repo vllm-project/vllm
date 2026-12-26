@@ -112,6 +112,7 @@ from ..common.engram import (
     gather_engram_hashes,
 )
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from .ops.mega_mhc import is_mega_mhc_supported
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     hc_expand,
@@ -444,6 +445,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
         self.hc_post_alpha = 2.0
+        max_tokens = 0
         if vllm_config.kernel_config.enable_jit_warmup and current_platform.is_cuda():
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
                 mhc_fused_post_pre_splits,
@@ -576,6 +578,21 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hidden_size, self.hc_mult, self.hc_attn_fn.device
             )
             self.register_buffer(name, weight, persistent=False)
+
+        # SM90 uses the boundary directly. On SM100 it serves Mega mHC.
+        if (
+            max_tokens
+            and self.hc_attn_boundary_weight is not None
+            and (
+                current_platform.is_device_capability(90)
+                or is_mega_mhc_supported(self.hidden_size, self.hc_mult)
+            )
+        ):
+            from .ops.mhc_boundary import MHC_BOUNDARY_KERNEL
+
+            MHC_BOUNDARY_KERNEL.register_warmup(
+                self.hidden_size, self.hc_sinkhorn_iters, max_tokens=max_tokens
+            )
 
     def process_weights_after_loading(self) -> None:
         """Lay out the mHC mixer weights for the CuTe DSL boundary kernel (see
