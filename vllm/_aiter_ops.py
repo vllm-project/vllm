@@ -2534,6 +2534,8 @@ class rocm_aiter_ops:
     # FlyDSL sparse MLA configs (heads, has_invalid, return_lse) that already
     # ran eagerly, i.e. are compiled and loaded; see _flydsl_sparse_mla_fwd.
     _FLYDSL_SPARSE_MLA_COMPILED: set[tuple[int, bool, bool]] = set()
+    # Heads per FlyDSL sparse MLA launch (the kernel's MAX_HEADS).
+    _FLYDSL_SPARSE_MLA_MAX_HEADS = 16
     _MOE_SHARED_EXPERTS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS
     _MOE_SITUV2 = _resolve_situv2_activation()
     # TODO: Consolidate under _LINEAR_ENABLED
@@ -4584,6 +4586,10 @@ class rocm_aiter_ops:
         capture it stays on the Triton kernel rather than JIT-compiling and
         loading a module mid-capture. A row with no unmasked
         key gives out 0 and lse -inf (the Triton kernel gives NaN).
+
+        The kernel takes at most 16 heads. A wider call (ShardQ's token slice
+        with all heads, 96 on Kimi-K3.1 at TP8) runs as equal head groups of
+        at most 16, one launch each, and their lse are concatenated.
         """
         if not cls._FLYDSL_SPARSE_MLA or not cls._AITER_ENABLED:
             return False, None
@@ -4593,41 +4599,52 @@ class rocm_aiter_ops:
         if flydsl_ops is None:
             return False, None
         supported, fwd = flydsl_ops
+        num_heads = q.shape[1]
+        num_groups = -(-num_heads // cls._FLYDSL_SPARSE_MLA_MAX_HEADS)
+        group = -(-num_heads // num_groups)
         if not supported(
-            q,
+            q[:, :group],
             kv_buffer,
             kv_indptr,
             kv_indices,
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
-            out=o,
+            out=o[:, :group],
             **support_kwargs,
         ):
             return False, None
-        key = (q.shape[1], has_invalid, return_lse)
-        if key not in cls._FLYDSL_SPARSE_MLA_COMPILED:
+        heads = range(0, num_heads, group)
+        keys = {(min(group, num_heads - h), has_invalid, return_lse) for h in heads}
+        if not keys <= cls._FLYDSL_SPARSE_MLA_COMPILED:
             if torch.cuda.is_current_stream_capturing():
                 return False, None
-            cls._FLYDSL_SPARSE_MLA_COMPILED.add(key)
-            logger.info(
-                "FlyDSL sparse MLA: heads=%d has_invalid=%s return_lse=%s "
-                "(first call: %d tokens)",
-                *key,
-                q.shape[0],
+            for key in keys - cls._FLYDSL_SPARSE_MLA_COMPILED:
+                cls._FLYDSL_SPARSE_MLA_COMPILED.add(key)
+                logger.info(
+                    "FlyDSL sparse MLA: heads=%d has_invalid=%s return_lse=%s "
+                    "(first call: %d tokens, %d heads)",
+                    *key,
+                    q.shape[0],
+                    num_heads,
+                )
+        lses = []
+        for h in heads:
+            _, lse = fwd(
+                q[:, h : h + group],
+                kv_buffer,
+                kv_indptr,
+                kv_indices,
+                sm_scale,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                has_invalid=has_invalid,
+                out=o[:, h : h + group],
+                return_lse=return_lse,
             )
-        _, lse = fwd(
-            q,
-            kv_buffer,
-            kv_indptr,
-            kv_indices,
-            sm_scale,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            has_invalid=has_invalid,
-            out=o,
-            return_lse=return_lse,
-        )
-        return True, lse
+            lses.append(lse)
+        if not return_lse:
+            return True, None
+        return True, lses[0] if len(lses) == 1 else torch.cat(lses, dim=1)
 
     @staticmethod
     def triton_sparse_mla_fwd(
