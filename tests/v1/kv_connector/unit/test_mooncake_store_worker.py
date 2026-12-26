@@ -22,6 +22,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -40,9 +41,11 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     gdn_spec,
 )
+from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
 )
@@ -3061,6 +3064,56 @@ def _p2p_store_config(**overrides: object) -> dict[str, object]:
     }
     config.update(overrides)
     return config
+
+
+@pytest.mark.parametrize("enable_lookup", [True, False])
+def test_store_lookup_layout_matches_probed_keys(
+    tmp_path, monkeypatch, dist_init, enable_lookup
+):
+    store = MagicMock()
+    store.setup.return_value = 0
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    _install_fake_mooncake(monkeypatch, store)
+    config = _p2p_store_config(protocol="tcp", tenant_id="tenant-a")
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, config))
+    monkeypatch.delenv("MOONCAKE_MASTER", raising=False)
+    vllm_config = create_test_vllm_config(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"enable_lookup": enable_lookup},
+        ),
+    )
+    with set_current_vllm_config(vllm_config), patch.object(worker, "LookupKeyServer"):
+        connector = store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_qsa_hybrid_kv_cache_config()
+        )
+
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH")
+    layout = connector.get_store_lookup_layout()
+    store.batch_is_exist.assert_not_called()
+    if not enable_lookup:
+        assert layout is None
+        return
+
+    assert layout is not None
+    assert layout.master_server_address == config["master_server_address"]
+    assert layout.tenant_id == "tenant-a"
+    # The non-cacheable ring between full attention and Mamba has no Store keys.
+    assert [(g.group_idx, g.chunk_tokens) for g in layout.groups] == [
+        (0, 800),
+        (2, 800),
+    ]
+    assert layout.hash_block_size == 800
+    assert not layout.partial_hash_hits
+    assert layout.allow_mixed_media
+    digest = b"x" * 32
+    assert connector.connector_worker is not None
+    connector.connector_worker.lookup(800, _hashes(digest))
+    keys = store.batch_is_exist.call_args.args[0]
+    assert keys == [
+        prefix + digest.hex() for g in layout.groups for prefix in g.object_prefixes
+    ]
 
 
 def test_worker_reuses_pd_transfer_engine(tmp_path, monkeypatch):

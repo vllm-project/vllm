@@ -60,6 +60,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ChunkedTokenDatabase,
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
+    MooncakeStoreGroupLayout,
+    MooncakeStoreLookupLayout,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     TailKeyBoundary,
@@ -1834,6 +1836,12 @@ class MooncakeStoreWorker:
         self.lookup_server: LookupKeyServer | None = None
         if vllm_config.parallel_config.rank == 0:
             self.lookup_server = LookupKeyServer(self, vllm_config)
+        self._lookup_identity = (
+            (store_config.master_server_address, store_config.tenant_id)
+            if self.lookup_server is not None
+            and extra_config.get("enable_lookup", True)
+            else None
+        )
 
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = False
@@ -2378,6 +2386,37 @@ class MooncakeStoreWorker:
                     writer_index //= self.dcp_size
             indices.append(writer_index)
         return tuple(indices)
+
+    def get_store_lookup_layout(self) -> MooncakeStoreLookupLayout | None:
+        if self._lookup_identity is None or self.store is None:
+            return None
+
+        master, tenant = self._lookup_identity
+        groups = tuple(
+            MooncakeStoreGroupLayout(
+                group_idx=group_id,
+                chunk_tokens=db.chunk_size,
+                object_prefixes=tuple(
+                    PoolKey.build_key_string(p, "") for p in prefixes
+                ),
+            )
+            for group_id, db, prefixes in zip(
+                self._kv_cache_config.prefix_cacheable_group_ids,
+                self.token_dbs,
+                self._lookup_key_prefixes,
+                strict=True,
+            )
+        )
+        return MooncakeStoreLookupLayout(
+            master_server_address=master,
+            tenant_id=tenant,
+            hash_block_size=self.hash_block_size,
+            partial_hash_hits=self.coord.enable_partial_hash_hits,
+            allow_mixed_media=callable(
+                getattr(self.store, "batch_get_into_multi_buffers", None)
+            ),
+            groups=groups,
+        )
 
     def _init_lookup_key_prefixes(self) -> None:
         def rank_namespaces(

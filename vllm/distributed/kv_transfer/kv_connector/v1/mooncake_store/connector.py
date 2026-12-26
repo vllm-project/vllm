@@ -49,7 +49,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from .data import MooncakeStoreConnectorMetadata
+from .data import MooncakeStoreConnectorMetadata, MooncakeStoreLookupLayout
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import KVCacheMapping, MooncakeStoreWorker, _is_mla_group
@@ -377,6 +377,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # ============================================================
     # Worker-side methods
     # ============================================================
+
+    def get_store_lookup_layout(self) -> MooncakeStoreLookupLayout | None:
+        """Return the lookup owner's layout, or `None` if this rank does no lookup.
+
+        Group IDs refer to the original KV cache configuration. Append the
+        hex chunk hash to each prefix to get all keys required for a hit.
+        Reading the layout performs no Store requests or collectives.
+        """
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.get_store_lookup_layout()
 
     def get_mem_pool_context(self) -> AbstractContextManager | None:
         """Return a context manager for the custom MemPool, or None.

@@ -29,6 +29,28 @@ from vllm.v1.core.kv_cache_utils import (
 logger = init_logger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class MooncakeStoreGroupLayout:
+    """All object prefixes required for one chunk of an engine KV cache group."""
+
+    group_idx: int
+    chunk_tokens: int
+    object_prefixes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MooncakeStoreLookupLayout:
+    """Snapshot of a worker's Store lookup requirements."""
+
+    master_server_address: str
+    tenant_id: str
+    hash_block_size: int
+    partial_hash_hits: bool
+    allow_mixed_media: bool
+    groups: tuple[MooncakeStoreGroupLayout, ...]
+    schema_version: int = 1
+
+
 class BlobBlockHashes(Sequence[BlockHash]):
     """Lazy view over a flat buffer of fixed-size block hashes to avoid the overhead
     of materializing all hashes upfront.

@@ -358,6 +358,24 @@ A disaggregation proxy routes requests between prefiller and decoder nodes.
 When `MooncakeConnector` is also used for direct P2P transfer, refer to its
 [usage guide](mooncake_connector_usage.md) for proxy setup details.
 
+### Inspecting the Store lookup layout
+
+After initialization, a worker plugin can call
+`MooncakeStoreConnector.get_store_lookup_layout()` to interpret Mooncake object
+events. Only the worker serving lookups returns a snapshot. The scheduler,
+other ranks and workers with lookup disabled return `None`. Reading the snapshot
+does not query the Store or start a collective.
+
+Each entry in `layout.groups` gives the original engine `group_idx`, the Store
+`chunk_tokens` and the complete `object_prefixes` across shards and pipeline
+stages. Group IDs can have gaps. To check a chunk, append its hex hash directly
+to each prefix, which already includes the separator. Every resulting key must
+be present. A local cache block can span multiple Store chunks.
+
+The snapshot also reports the configured `master_server_address`, `tenant_id`,
+`hash_block_size`, whether lookups accept partial hashes (`partial_hash_hits`),
+and whether objects can be read across RAM and disk (`allow_mixed_media`).
+
 ### Disk Offloading
 
 Disk offloading is most commonly run in `standalone-store` mode: an external
