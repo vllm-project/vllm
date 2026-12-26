@@ -539,7 +539,7 @@ def _get_backend_priorities(
         if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
-    if is_aiter_found_and_supported():
+    if is_aiter_found_and_supported() and not on_rdna():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     if rocm_aiter_ops.is_rdna_aiter_enabled():
         if on_rdna4():
