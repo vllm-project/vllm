@@ -966,6 +966,10 @@ class ROCMAiterMLASparseMetadataBuilder(
             reduce_final_map = self._mla_reduce_final_map
             reduce_partial_map = self._mla_reduce_partial_map
 
+        if not use_dense_prefill:
+            # FULL graph padding is counted here but has no per-token entries. A
+            # PCP drafter runs eagerly on this metadata: attend the real rows only.
+            metadata.num_actual_tokens = num_tokens
         metadata.attn_out_dtype = self.model_dtype
         metadata.req_id_per_token = req_id_per_token
         metadata.qo_indptr = qo_indptr

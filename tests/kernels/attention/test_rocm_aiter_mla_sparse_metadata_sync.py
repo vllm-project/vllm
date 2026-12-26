@@ -928,3 +928,62 @@ def test_sparse_metadata_workload_length_dtype_matrix(
     else:
         assert result.work_meta_data is builder._mla_work_meta_data
         assert result.reduce_indptr is builder._mla_reduce_indptr
+
+
+@pytest.mark.parametrize("query_start_loc", [[0, 0, 0], [0, 4, 4], [0, 4, 8]])
+def test_eager_forward_on_graph_padded_metadata(monkeypatch, query_start_loc):
+    """Under PCP the drafter runs eagerly on the metadata of the target's FULL
+    graph. It must attend only the rows that have per-token entries, on a rank
+    without a request and on one with fewer requests than the graph."""
+    # Runs without a GPU.
+    monkeypatch.setattr(type(current_platform), "num_compute_units", lambda *_: 8)
+    monkeypatch.setattr(sparse_mod, "np_to_pinned_tensor", torch.from_numpy)
+    monkeypatch.setattr(sparse_mod, "gpu_sync_allowed", contextlib.nullcontext)
+    builder = _make_builder()
+    _patch_build_deps(monkeypatch)
+    starts = torch.tensor(query_start_loc, dtype=torch.int32)
+    seq_lens = starts.diff() * 5
+    num_padded, num_real = 8, query_start_loc[-1]
+    md = builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=CommonAttentionMetadata(
+            query_start_loc=starts,
+            query_start_loc_cpu=starts,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens,
+            num_reqs=2,
+            num_actual_tokens=num_padded,
+            max_query_len=4 if num_real else 0,
+            max_seq_len=20,
+            block_table_tensor=torch.zeros((2, 8), dtype=torch.int32),
+            slot_mapping=torch.full((num_padded,), -1, dtype=torch.int64),
+        ),
+    )
+
+    launched = []
+    monkeypatch.setattr(
+        sparse_mod,
+        "_convert_req_index_to_global_index_kernel",
+        {(n, 1): lambda *args: launched.append(args[0]) for n in (4, 8)},
+    )
+    impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
+    impl.kv_cache_dtype = "fp8"
+    impl.dcp_world_size = 1
+    impl.owns_indexer = True
+    impl.index_epoch = 0
+    impl.num_heads = 16
+    impl.use_aiter_sparse_mla = False
+    impl.topk_indices_buffer = torch.zeros((num_padded, 128), dtype=torch.int32)
+    impl._forward_mla = lambda layer, q, kv, md: (q, None)  # type: ignore[method-assign]
+    md.topk_tokens = 128
+    q = torch.zeros((num_padded, 16, 576), dtype=current_platform.fp8_dtype())
+    kv_cache = torch.zeros((4, 1, 576), dtype=torch.uint8)
+
+    # As the attention layer: it slices its rows and skips an empty batch.
+    if md.num_actual_tokens > 0:
+        out, _ = impl.forward_mqa(
+            q[: md.num_actual_tokens], kv_cache, md, SimpleNamespace()
+        )
+        assert out.shape[0] == num_real
+        assert launched[0].tolist() == [i // 4 for i in range(num_real)]
+    assert md.num_actual_tokens == num_real
