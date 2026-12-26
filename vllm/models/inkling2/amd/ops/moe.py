@@ -627,7 +627,7 @@ def route(
     and `counts` (one per local expert) are zeroed int32s that the kernels
     reset. Tokens marked in the bool `is_padding` have no local rows on any
     rank: their `src2dst` is -1, so they combine to 0. Without `quantize`
-    (NVFP4 experts, `nvfp4_bmm`), `x` is not quantized and the second output
+    (NVFP4 experts, `bmm`), `x` is not quantized and the second output
     is None.
     """
     tokens, hidden = x.shape

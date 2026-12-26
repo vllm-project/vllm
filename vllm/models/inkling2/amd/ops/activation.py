@@ -76,7 +76,7 @@ def _quantize_part(
     if BF16:
         tl.store(Values + row * N + start + tl.arange(0, BLOCK), y.to(tl.bfloat16))
     elif NVFP4:
-        # NVFP4 block scales are row-major (`nvfp4_bmm.bmm`).
+        # NVFP4 block scales are row-major (`bmm.bmm`).
         packed, scales = _quantize_block(
             y, encoder_scale, decoder_scale, outer_scale, BLOCK
         )
