@@ -165,6 +165,8 @@ class RequestOutput:
         num_cached_tokens: The number of tokens with prefix cache hit.
         num_cache_creation_tokens: Prompt tokens currently counted as local
             prefix-cache writes for this request.
+        cached_tokens_by_source: `num_cached_tokens` by the cache tier that
+            supplied them. None if the tiers are not known.
         kv_transfer_params: The params for remote K/V transfer.
         ec_transfer_params: The params for remote encoder-cache transfer.
 
@@ -186,6 +188,7 @@ class RequestOutput:
         num_cache_creation_tokens: int | None = None,
         *,
         prompt_token_id_logprobs: np.ndarray | None = None,
+        cached_tokens_by_source: dict[str, int] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         # Forward compatibility, code that uses args added in new release can
@@ -209,6 +212,7 @@ class RequestOutput:
         self.encoder_prompt_token_ids = encoder_prompt_token_ids
         self.num_cached_tokens = num_cached_tokens
         self.num_cache_creation_tokens = num_cache_creation_tokens
+        self.cached_tokens_by_source = cached_tokens_by_source
         self.kv_transfer_params = kv_transfer_params
         self.ec_transfer_params = ec_transfer_params
 

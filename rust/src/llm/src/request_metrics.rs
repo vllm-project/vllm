@@ -436,7 +436,8 @@ impl RequestMetricsTracker {
     fn record_prompt_tokens(&self, prefill_stats: &PrefillStats) {
         let computed = prefill_stats.num_computed_tokens as u64;
         let local_cache_hit = prefill_stats.num_local_cached_tokens as u64;
-        let external_kv_transfer = prefill_stats.num_external_cached_tokens as u64;
+        let external_kv_transfer =
+            prefill_stats.external_tokens_by_source.counts().into_iter().sum();
 
         self.handles.prompt_tokens.inc_by(prefill_stats.num_prompt_tokens as u64);
         self.handles.prompt_tokens_local_compute.inc_by(computed);
@@ -614,7 +615,6 @@ mod tests {
                     num_computed_tokens: 60,
                     num_cached_tokens: 4,
                     num_local_cached_tokens: 4,
-                    num_external_cached_tokens: 0,
                     ..Default::default()
                 })),
                 ..Default::default()

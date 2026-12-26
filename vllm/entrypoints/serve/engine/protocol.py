@@ -120,6 +120,11 @@ class ModelList(OpenAIBaseModel):
 
 class PromptTokenUsageInfo(OpenAIBaseModel):
     cached_tokens: int | None = None
+    cached_tokens_details: dict[str, int] | None = Field(
+        default=None, exclude_if=lambda value: not value
+    )
+    """`cached_tokens` by the cache tier that supplied them, keyed by the `source`
+    labels of `vllm:prompt_tokens_cached_by_source`."""
     created_cache_tokens: int | None = None
     multimodal_tokens: dict[str, int] | None = None
     """Prompt tokens contributed by each input modality, keyed by modality name
