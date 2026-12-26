@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from collections import defaultdict
 from collections.abc import Iterable
 
 import safetensors
@@ -109,6 +110,11 @@ class LoRAModel:
         unsupported_lora_modules: set[str] | None,
     ) -> None:
         unexpected_modules: list[str] = []
+        # Check both factors before EP drops remote keys. An absent projection
+        # is valid, but a targeted projection must cover every expert in its layer.
+        coverage: dict[tuple[str, str], tuple[set[str], set[str]]] = defaultdict(
+            lambda: (set(), set())
+        )
         for lora_module in module_names:
             if is_base_embedding_weights(lora_module):
                 continue
@@ -119,7 +125,9 @@ class LoRAModel:
             # Skip modules based on model-defined prefixes
             if skip_prefixes and cls._should_skip_module(lora_module, skip_prefixes):
                 continue
-            module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
+            module_name, is_lora_a = parse_fine_tuned_lora_name(
+                lora_module, weights_mapper
+            )
             base_name = module_name.rsplit(".", 1)[-1]
             # Case for expert lora weights
             if ".experts" in module_name:
@@ -127,6 +135,13 @@ class LoRAModel:
                 expert_suffix = module_name[expert_idx + 1 :]
                 if expert_suffix not in expected_lora_modules:
                     unexpected_modules.append(module_name)
+                    continue
+                # Only numbered 2D experts, not fused or shared-outer weights.
+                parts = expert_suffix.split(".", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    _, expert, projection = parts
+                    a, b = coverage[module_name[:expert_idx], projection]
+                    (a if is_lora_a else b).add(expert)
 
             elif base_name not in expected_lora_modules and base_name not in (
                 peft_helper.modules_to_save or ()
@@ -143,6 +158,20 @@ class LoRAModel:
                 f" but received {unexpected_modules}."
                 f" Please verify that the loaded LoRA module is correct"
             )
+
+        if not coverage:
+            return
+        expected_experts = set()
+        for name in expected_lora_modules:
+            parts = name.split(".", 2)
+            if len(parts) == 3 and parts[0] == "experts" and parts[1].isdigit():
+                expected_experts.add(parts[1])
+        for (layer, projection), (a, b) in coverage.items():
+            if a != expected_experts or b != expected_experts:
+                raise ValueError(
+                    f"Incomplete 2D MoE LoRA for {layer}.experts.{projection}: "
+                    f"{len(a & b)} of {len(expected_experts)} experts have A/B pairs."
+                )
 
     @classmethod
     def from_lora_tensors(
