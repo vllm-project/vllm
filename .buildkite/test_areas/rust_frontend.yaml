@@ -196,7 +196,11 @@ steps:
     VLLM_WORKER_MULTIPROC_METHOD: spawn
   source_file_dependencies:
   - rust/
+  - vllm/entrypoints/launchers/
   - vllm/entrypoints/openai/
+  - vllm/multimodal/
+  - vllm/renderers/
+  - vllm/v1/utils.py
   - tests/utils.py
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/multimodal

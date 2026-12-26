@@ -17,6 +17,7 @@ use tracing::{error, info, warn};
 use vllm_chat::ModelRegistry;
 use vllm_managed_engine::ManagedEngineHandle;
 use vllm_mm_cache::MmProcessorShmCache;
+use vllm_mm_processor::PythonProcessor;
 use vllm_remote_llm::GrpcLlm;
 use vllm_server::{LlmSource, Server};
 use vllm_tracing::LogLevel;
@@ -181,7 +182,16 @@ async fn async_main(cli: Cli) -> Result<()> {
             dry_run::report(outcome)
         }
         Command::Frontend(args) => {
-            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
+            let mm_processor_listener_fd = args.mm_processor_listener_fd;
+            let config = args.into_config()?;
+            let mut registry = model_registry();
+            if let Some(fd) = mm_processor_listener_fd {
+                let processor = PythonProcessor::connect(fd)
+                    .await
+                    .context("failed to connect to the multimodal processor")?;
+                registry.multimodal.set_processor(Arc::new(processor));
+            }
+            config.into_server(registry).serve(shutdown_signal()).await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();

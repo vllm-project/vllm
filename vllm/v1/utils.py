@@ -319,6 +319,22 @@ _RUST_FRONTEND_ENV_ARGS = {
     "engine_ready_timeout_secs": "VLLM_ENGINE_READY_TIMEOUT_S",
 }
 
+# Settings of fetching, decoding and processing media. The Rust frontend refuses
+# the values it does not implement.
+_MEDIA_ARGS = (
+    "media_io_kwargs",
+    "mm_hasher_algorithm",
+    "mm_processor_cache_gb",
+    "media_cache",
+    "media_fetch_max_retries",
+    "media_url_allow_redirects",
+    "max_image_pixels",
+    "max_audio_decode_duration_s",
+    "max_audio_decode_bytes",
+    "video_loader_backend",
+    "media_connector",
+)
+
 
 def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
     """The class name of the Decisions API read strategy Python serves this
@@ -350,10 +366,14 @@ def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
 
 
 def rust_frontend_args(
-    args: argparse.Namespace, model_config: "ModelConfig | None"
+    args: argparse.Namespace,
+    model_config: "ModelConfig | None",
+    *,
+    processes_media: bool = True,
 ) -> dict[str, Any]:
     """The `--args-json` object for `vllm-rs frontend`: the non-default
-    arguments and the settings Python resolves for it."""
+    arguments and the settings Python resolves for it. Without
+    `processes_media`, a Python process applies the media settings."""
     from vllm.entrypoints.common.cli_args import (
         resolve_keep_alive_on_engine_death,
         resolve_skip_model_name_validation,
@@ -421,11 +441,16 @@ def rust_frontend_args(
             value = sys.float_info.max
         args_dict[key] = value
 
+    if not processes_media:
+        for key in _MEDIA_ARGS:
+            args_dict.pop(key, None)
+
     return args_dict
 
 
 class RustFrontendProcessManager:
-    """Manages a single Rust frontend subprocess.
+    """Manages a single Rust frontend subprocess, and the process of the
+    Python multimodal processor where the frontend uses one.
 
     Launches the Rust vllm-rs binary in 'frontend' mode, passing the
     HTTP and ZMQ listener file descriptors. Provides the same
@@ -445,6 +470,7 @@ class RustFrontendProcessManager:
         stats_update_address: str | None = None,
         grpc_sock: Any | None = None,
         model_config: "ModelConfig | None" = None,
+        mm_processor: tuple[BaseProcess, ZmqListener] | None = None,
     ):
         import os
         import subprocess
@@ -479,6 +505,14 @@ class RustFrontendProcessManager:
             inherited_fds.append(grpc_fd)
         if stats_update_address is not None:
             cmd.extend(["--coordinator-address", stats_update_address])
+        self._listeners = [input_listener, output_listener]
+        if mm_processor is not None:
+            mm_processor_proc, mm_processor_listener = mm_processor
+            mm_processor_fd = mm_processor_listener.socket.fileno()
+            os.set_inheritable(mm_processor_fd, True)
+            cmd.extend(["--mm-processor-listener-fd", str(mm_processor_fd)])
+            inherited_fds.append(mm_processor_fd)
+            self._listeners.append(mm_processor_listener)
         # `--log-level` and `--logging-config` default to
         # argparse.SUPPRESS, so get_non_default_args() never sees them;
         # cli/main.py has already merged them into `args.logging_config`.
@@ -500,7 +534,9 @@ class RustFrontendProcessManager:
                     "Python logging only, not to the Rust frontend's logs."
                 )
 
-        args_dict = rust_frontend_args(args, model_config)
+        args_dict = rust_frontend_args(
+            args, model_config, processes_media=mm_processor is None
+        )
         args_json = json.dumps(args_dict, sort_keys=True)
         cmd.extend(["--args-json", args_json])
 
@@ -510,26 +546,27 @@ class RustFrontendProcessManager:
 
         redacted_json = json.dumps(redact_sensitive_args(args_dict), sort_keys=True)
         logger.info("Launching Rust frontend: %s", " ".join(cmd[:-1] + [redacted_json]))
-        self._listeners = [input_listener, output_listener]
+        self.processes: list[_SubprocessWrapper | BaseProcess] = []
         try:
             self._proc = subprocess.Popen(cmd, pass_fds=inherited_fds)
+            # Create a process wrapper with a sentinel fd for monitoring
+            self.processes.append(_SubprocessWrapper(self._proc, "RustFrontend"))
+            if mm_processor is not None:
+                self.processes.append(mm_processor_proc)
+                mm_processor_proc.start()
         except BaseException:
-            for listener in self._listeners:
-                listener.cleanup()
+            _shutdown_subprocesses_and_cleanup_listeners(
+                self.processes, self._listeners
+            )
             raise
         else:
-            input_listener.close()
-            output_listener.close()
+            for listener in self._listeners:
+                listener.close()
             # Rust owns these now; an open copy here keeps the ports listening
             # after Rust closes them.
             sock.close()
             if grpc_sock is not None:
                 grpc_sock.close()
-
-        # Create a process wrapper with a sentinel fd for monitoring
-        self.processes: list[_SubprocessWrapper] = [
-            _SubprocessWrapper(self._proc, "RustFrontend")
-        ]
 
         self._finalizer = weakref.finalize(
             self,
@@ -600,7 +637,7 @@ class _SubprocessWrapper:
 
 
 def _shutdown_subprocesses(
-    procs: list[_SubprocessWrapper], timeout: float | None = None
+    procs: list[_SubprocessWrapper | BaseProcess], timeout: float | None = None
 ) -> None:
     """Shutdown subprocess wrappers (mirrors the shutdown() function)."""
     if timeout is None:
@@ -640,7 +677,7 @@ def _shutdown_subprocesses(
 
 
 def _shutdown_subprocesses_and_cleanup_listeners(
-    procs: list[_SubprocessWrapper],
+    procs: list[_SubprocessWrapper | BaseProcess],
     listeners: list[ZmqListener],
     timeout: float | None = None,
 ) -> None:

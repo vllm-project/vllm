@@ -198,7 +198,7 @@ impl MmFeatureSpec {
 
     /// Resolve tensor buffers sent in auxiliary frames, the inverse of
     /// [`Self::extract_aux_frames`].
-    pub(crate) fn resolve_aux_frames(&mut self, frames: &[Bytes]) -> Result<(), String> {
+    pub fn resolve_aux_frames(&mut self, frames: &[Bytes]) -> Result<(), String> {
         if let Some(data) = &mut self.data {
             for elem in data.values_mut() {
                 if let Some(value) = &mut elem.data {

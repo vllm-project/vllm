@@ -14,11 +14,11 @@ use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 #[cfg(test)]
 use super::MmProcessorCache;
 use super::{
-    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
+    MmCacheItem, MmCachePins, PreparedItem, PreparedMedia, ResolvedPlaceholder, SpecProcessor,
 };
 use crate::error::Result;
 
-impl MultimodalModelInfo {
+impl SpecProcessor {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
     // TODO: use a processor capability flag once llm-multimodal exposes one.
@@ -154,6 +154,7 @@ pub(super) mod tests {
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmKwargValue, MmKwargsItem};
 
+    use super::super::MultimodalModelInfo;
     use super::super::tests::{
         QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
     };
@@ -252,7 +253,7 @@ pub(super) mod tests {
                 entry(test_item(0), Arc::new(test_replacement())),
             )
             .data;
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
         let placeholder = &info.image.as_ref().unwrap().placeholder;
         let keys = ["content:a", "uuid:b", "content:hot", "content:a", "uuid:b"];
         let sources = keys.iter().enumerate().map(|(i, key)| (i, key.to_string())).collect();
@@ -308,7 +309,7 @@ pub(super) mod tests {
         let cache = test_shm_cache();
         let metrics = vllm_metrics::Metrics::new();
         cache.set_metrics(metrics.mm_cache.resolve("model", 0));
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
         let result = info
             .prepare_media(
                 Modality::Image,
@@ -440,6 +441,7 @@ pub(super) mod tests {
         key: &str,
         m: Modality,
     ) -> (MmKwargsItem, u32) {
+        let info = info.clone().into_spec();
         let tok = match m {
             Modality::Image => info.image.as_ref().unwrap().placeholder.embed_token_id,
             Modality::Video => info.video.as_ref().unwrap().placeholder.embed_token_id,

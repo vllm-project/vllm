@@ -20,7 +20,7 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use metrics::EngineLoadReport;
-pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId};
+pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId, adopt_listener};
 
 #[cfg(test)]
 mod tests;

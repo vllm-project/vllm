@@ -343,11 +343,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         else:
             self._items_by_modality[original_modality].append(item)
 
-        placeholder = self.model_cls.get_placeholder_str(modality, num_items)
+        return self.get_placeholder_str(modality, num_items)
+
+    def get_placeholder_str(self, modality: ModalityStr, i: int) -> str | None:
+        """The placeholder text for the `i`th `modality` item in the prompt."""
+        placeholder = self.model_cls.get_placeholder_str(modality, i)
         if placeholder is None:
-            placeholder = self.mm_processor.info.get_placeholder_str(
-                modality, num_items
-            )
+            placeholder = self.mm_processor.info.get_placeholder_str(modality, i)
         return placeholder
 
     def _validate_add(self, modality: ModalityStr) -> tuple[str, str, bool, int] | None:

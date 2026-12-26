@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
 use llm_multimodal::{
     EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
 };
 
-use super::MmModality;
+use super::{MmModality, MultimodalProcessor};
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -45,7 +45,8 @@ pub(crate) impl ModelMetadata<'_> {
 }
 
 /// Model-specific multimodal facts: processor specs consulted before the
-/// `llm-multimodal` registry, model type aliases, and default item limits.
+/// `llm-multimodal` registry, model type aliases, and default item limits, or
+/// a processor that takes the place of them all.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
     /// Consulted before the `llm-multimodal` registry, first match in
@@ -64,6 +65,8 @@ pub struct MultimodalRegistry {
     video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
+    /// Serves the loaded model instead of a spec.
+    processor: Option<Arc<dyn MultimodalProcessor>>,
 }
 
 impl MultimodalRegistry {
@@ -128,6 +131,16 @@ impl MultimodalRegistry {
     pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
         self.separate_images.insert(model_type.to_string());
         self
+    }
+
+    /// Serve the model with `processor`, built for it, instead of a spec.
+    pub fn set_processor(&mut self, processor: Arc<dyn MultimodalProcessor>) -> &mut Self {
+        self.processor = Some(processor);
+        self
+    }
+
+    pub(crate) fn processor(&self) -> Option<Arc<dyn MultimodalProcessor>> {
+        self.processor.clone()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered

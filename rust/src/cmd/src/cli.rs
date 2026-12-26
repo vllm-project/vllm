@@ -1588,6 +1588,11 @@ pub struct FrontendArgs {
     /// Inherited frontend output PULL listener file descriptor.
     #[arg(long, required_unless_present = "dry_run")]
     pub output_listener_fd: Option<i32>,
+    /// Inherited DEALER listener file descriptor that vLLM's Python multimodal
+    /// processor connects to. When set, it processes the media of every request
+    /// in place of a Rust spec.
+    #[arg(long)]
+    pub mm_processor_listener_fd: Option<i32>,
     /// Optional Python-owned frontend-side DP coordinator socket address for
     /// external coordinator mode in the bootstrapped frontend path, i.e.,
     /// `stats_update_address`.

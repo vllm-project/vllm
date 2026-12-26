@@ -20,8 +20,8 @@ use vllm_engine_core_client::protocol::multimodal::{
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
-    VisionModalitySupport, tensor,
+    MmCachePins, PreparedItem, PreparedMedia, RawMediaInput, SpecProcessor, VisionModalitySupport,
+    tensor,
 };
 use crate::error::{Result, bail_multimodal, multimodal};
 
@@ -31,7 +31,7 @@ use crate::error::{Result, bail_multimodal, multimodal};
 /// `video_grid_thw`, mirroring the HF processor output naming.
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
 
-impl MultimodalModelInfo {
+impl SpecProcessor {
     /// Decode and preprocess fetched video inputs, skipping decode and
     /// preprocessing on SHM cache hits.
     ///
@@ -310,7 +310,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.video.is_some());
+        assert!(info.into_spec().video.is_some());
 
         // `video_processor` section of the combined processor config.
         let processor_config_path = dir.path().join("processor_config.json");
@@ -326,7 +326,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.video.is_some());
+        assert!(info.into_spec().video.is_some());
 
         // Neither source: video support still resolves on the image config.
         let info = info_for(MultimodalConfigFiles {
@@ -335,7 +335,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(info.video.is_some());
+        assert!(info.into_spec().video.is_some());
 
         // Malformed dedicated file is a real error, not a silent fallback.
         std::fs::write(&video_config_path, r#"{"size""#).unwrap();
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn build_video_item_names_primary_tensor_and_layouts() {
-        let info = qwen3_vl_info();
+        let info = qwen3_vl_info().into_spec();
         // One clip flattened to 6 patches with 4 features each.
         let preprocessed = PreprocessedEncoderInputs {
             encoder_input: ArrayD::zeros(vec![6, 4]).into(),
@@ -414,7 +414,7 @@ mod tests {
                 "image_token_id": QWEN3_IMAGE_PAD_ID,
                 "video_token_id": QWEN3_VIDEO_PAD_ID,
             });
-            let info = test_info(model_type, config, qwen3_vl_tokenizer());
+            let info = test_info(model_type, config, qwen3_vl_tokenizer()).into_spec();
             let support = info.video.as_ref().unwrap();
             let frames = vec![image::DynamicImage::new_rgb8(56, 56); 4];
             let clip = VideoClipOptions {
@@ -454,7 +454,7 @@ mod tests {
 
         use super::super::tests::{glm53_flash_info, glm53_flash_video_config};
 
-        let info = glm53_flash_info(glm53_flash_video_config());
+        let info = glm53_flash_info(glm53_flash_video_config()).into_spec();
         let clip = |sampling: Option<VideoSamplingInfo>| {
             let frames = (0..8)
                 .map(|_| DynamicImage::ImageRgb8(RgbImage::from_pixel(80, 40, Rgb([128; 3]))))
@@ -528,7 +528,7 @@ mod tests {
         use super::super::expand::expand_prompt_token_ids;
         use super::super::tests::nemotron_omni_info;
 
-        let info = nemotron_omni_info();
+        let info = nemotron_omni_info().into_spec();
         let frame_len = 3 * 80 * 40;
         let video = DecodedRgbVideo::new(
             bytes::Bytes::from(vec![128; frame_len * 4]),

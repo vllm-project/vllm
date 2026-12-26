@@ -48,6 +48,8 @@ impl HfChatBackend {
         let model_type = model_config.model_type().unwrap_or_default();
         let multimodal_model_info = if options.language_model_only {
             None
+        } else if let Some(processor) = registry.multimodal.processor() {
+            Some(MultimodalModelInfo::external(processor, tokenizer.clone()))
         } else {
             MultimodalModelInfo::from_paths(
                 model_id.clone(),
@@ -227,7 +229,7 @@ fn resolve_multimodal_render_info(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -256,7 +258,7 @@ mod tests {
         std::fs::write(path, content).unwrap();
     }
 
-    fn resolved_files(
+    pub(crate) fn resolved_files(
         config_json: &str,
         tokenizer_config_json: &str,
     ) -> vllm_text::backend::hf::ResolvedModelFiles {

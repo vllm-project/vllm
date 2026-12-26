@@ -8061,8 +8061,9 @@ async fn generate_rejects_content_parts_before_features() {
     )
     .await;
 
+    let mut app = multimodal_generate_app(chat);
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
+        &mut app,
         "/inference/v1/generate",
         json!({
             "token_ids": rendered["token_ids"],
@@ -8085,6 +8086,15 @@ async fn generate_rejects_content_parts_before_features() {
         "{message}"
     );
     assert!(message.contains("was not found"), "{message}");
+
+    // A failure that is not an invalid request keeps its own status.
+    let request = json!({
+        "token_ids": [151655],
+        "content_parts": [{"type": "image_url", "url": "not a URL"}],
+        "sampling_params": {},
+    });
+    let (status, json) = post_json(&mut app, "/inference/v1/generate", request).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
 }
 
 /// `--limit-mm-per-prompt` counts the `features` and `content_parts` items of
