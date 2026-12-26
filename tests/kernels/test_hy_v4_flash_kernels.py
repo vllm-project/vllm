@@ -885,6 +885,112 @@ def test_amd_select_groups_matches_per_row_topk(width, budget):
     assert select_groups(logits[:0], upper[:0], budget).shape == (0, budget)
 
 
+def _select_reference(logits, upper, budget):
+    """Per row: the `budget` highest scores below the bound, equal scores by
+    lowest column, never -inf; columns ascending, then -1."""
+    rows, width = logits.shape
+    expected = torch.full((rows, budget), -1, dtype=torch.int32)
+    for row in range(rows):
+        bound = min(max(int(upper[row]), 0), width)
+        scores = logits[row, :bound].cpu().double()
+        order = scores.sort(descending=True, stable=True).indices[:budget]
+        chosen = order[scores[order] != -torch.inf].sort().values
+        expected[row, : chosen.numel()] = chosen.int()
+    return expected
+
+
+def _select_scores(kind, rows, width):
+    scores = torch.randn(rows, width, device="cuda")
+    if kind == "relu":
+        return scores.clamp_min(0) * torch.rand_like(scores)
+    if kind == "ties":
+        return torch.randint(0, 5, (rows, width), device="cuda").float()
+    if kind == "neg_inf":
+        return scores.masked_fill(torch.rand_like(scores) < 0.3, -torch.inf)
+    if kind == "few_finite":
+        return scores.masked_fill(torch.rand_like(scores) < 0.99, -torch.inf)
+    return scores
+
+
+def _select_bounds(rows, width, budget):
+    upper = torch.randint(0, width + 50, (rows,), device="cuda").int()
+    edges = [width, 0, 1, budget - 1, budget, budget + 1, width + 50, width // 2]
+    upper[: len(edges)] = torch.tensor(edges)
+    return upper
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "width,budget",
+    [(200, 511), (6144, 511), (32768, 511), (262144, 511), (32768, 7)],
+)
+@pytest.mark.parametrize("kind", ["distinct", "relu", "ties", "neg_inf", "few_finite"])
+def test_amd_select_groups_triton_matches_per_row_reference(width, budget, kind):
+    """Rows keep their highest-scoring groups below the bound in ascending
+    order, equal scores by lowest column and never -inf, over one to three
+    ranking passes."""
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    rows = 12
+    upper = _select_bounds(rows, width, budget)
+    logits = _select_scores(kind, rows, width)
+    columns = torch.arange(width, device="cuda")
+    # The paged logits kernel leaves arbitrary scores past each row's bound.
+    logits.masked_fill_(columns[None] >= upper[:, None], 1e30)
+    scores, bounds = logits.clone(), upper.clone()
+
+    out = select_groups_triton(logits, upper, budget)
+
+    assert out.dtype == torch.int32 and out.shape == (rows, budget)
+    assert torch.equal(out.cpu(), _select_reference(scores, bounds, budget))
+    assert torch.equal(logits, scores) and torch.equal(upper, bounds)
+    assert torch.equal(out, select_groups_triton(logits, upper, budget))
+
+
+@requires_rocm
+def test_amd_select_groups_triton_handles_empty_inputs():
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    logits = torch.randn(3, 6144, device="cuda")
+    upper = torch.full((3,), 6144, dtype=torch.int32, device="cuda")
+    assert select_groups_triton(logits[:0], upper[:0], 511).shape == (0, 511)
+    assert torch.all(select_groups_triton(logits[:, :0], upper, 511) == -1)
+    nowhere = select_groups_triton(logits, torch.zeros_like(upper), 511)
+    assert nowhere.shape == (3, 511) and torch.all(nowhere == -1)
+
+
+@requires_rocm
+@pytest.mark.parametrize("width", [6144, 32768])
+def test_amd_select_groups_triton_replays_under_cuda_graph(width):
+    """A captured selection replays new scores and bounds like eager execution."""
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import select_groups_triton
+
+    rows, budget = 32, 511
+
+    def inputs(kind):
+        return {
+            "logits": _select_scores(kind, rows, width),
+            "upper": _select_bounds(rows, width, budget),
+        }
+
+    static = inputs("distinct")
+    select_groups_triton(static["logits"], static["upper"], budget)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = select_groups_triton(static["logits"], static["upper"], budget)
+    for kind in ("relu", "neg_inf"):
+        fresh = inputs(kind)
+        for name, tensor in fresh.items():
+            static[name].copy_(tensor)
+        graph.replay()
+        assert torch.equal(
+            out, select_groups_triton(fresh["logits"], fresh["upper"], budget)
+        )
+        expected = _select_reference(fresh["logits"], fresh["upper"], budget)
+        assert torch.equal(out.cpu(), expected)
+
+
 @requires_rocm
 @pytest.mark.parametrize("with_active", [False, True])
 def test_amd_expand_groups_matches_per_row_reference(with_active):
