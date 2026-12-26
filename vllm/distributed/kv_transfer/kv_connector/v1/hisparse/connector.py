@@ -35,6 +35,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+from vllm.v1.hisparse.host_pool_provider import create_host_pool_provider
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
@@ -190,6 +191,8 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        if (pool := self.coordinator.provider_block_pool) is not None:
+            pool.flush_releases()
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
@@ -275,22 +278,46 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.bind_coordinator(
-            get_hisparse_coordinator(
+        provider = create_host_pool_provider(
+            self._vllm_config, kv_cache_manager.kv_cache_config, is_worker=False
+        )
+        try:
+            coordinator = get_hisparse_coordinator(
                 kv_cache_manager,
                 import_step_tokens=self.connector_scheduler.import_step_tokens,
                 num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
+                provider=provider,
             )
-        )
+            self.connector_scheduler.bind_coordinator(coordinator)
+        except BaseException:
+            if provider is not None:
+                provider.close()
+            raise
 
     @property
     def requires_kv_delivery(self) -> bool:
         return False
 
+    @property
+    def requires_deferred_block_free(self) -> bool:
+        options = self._kv_transfer_config.kv_connector_extra_config
+        return "host_pool_provider" in options
+
+    @property
+    def has_unordered_loads(self) -> bool:
+        # The worker must also wait for draft writes before a peer can reuse pages.
+        return super().has_unordered_loads or self.requires_deferred_block_free
+
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
         assert self.connector_scheduler.coordinator is not None
         return self.connector_scheduler.coordinator.has_pending_work()
+
+    def should_defer_preemption(self) -> bool:
+        assert self.connector_scheduler is not None
+        coordinator = self.connector_scheduler.coordinator
+        assert coordinator is not None
+        return coordinator.retry_next_step or coordinator.has_pending_block_frees()
 
     def has_pending_block_frees(self) -> bool:
         assert self.connector_scheduler is not None
@@ -371,7 +398,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         return
 
     def wait_for_save(self) -> None:
-        return
+        if self.connector_worker is not None:
+            self.connector_worker.finish_draft_host_mirror()
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
@@ -388,6 +416,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     def shutdown(self) -> None:
         if self.connector_worker is not None:
             self.connector_worker.shutdown()
+        elif self.connector_scheduler is not None:
+            coordinator = self.connector_scheduler.coordinator
+            if coordinator is not None and coordinator.provider_block_pool is not None:
+                coordinator.provider_block_pool.close()
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int

@@ -13,6 +13,15 @@ from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.hisparse.host_pool_provider import (
+        HostKVBinding,
+        SchedulerHostPoolProvider,
+        WorkerHostPoolProvider,
+    )
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -36,6 +45,63 @@ class HiSparseBackend:
 
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         raise NotImplementedError
+
+    def create_host_pool_provider(
+        self,
+        name: str,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+        *,
+        is_worker: bool,
+    ) -> SchedulerHostPoolProvider | WorkerHostPoolProvider:
+        """Create an engine endpoint. The scheduler must not initialize a device."""
+        raise ValueError(
+            f"{type(self).__name__} does not support host pool provider {name!r}"
+        )
+
+    def bind_host_addresses(
+        self,
+        runtime: HiSparseRuntime,
+        layer_name: str,
+        binding: HostKVBinding,
+        kv_caches: dict[str, torch.Tensor],
+    ) -> Any:
+        """Install any attention views and return address-aware cache ops.
+
+        Prefill and decode pass None for the host tensor. Implementations must
+        also support provider CoW and reject incompatible transport layouts.
+        """
+        raise NotImplementedError("HiSparse backend requires a host tensor")
+
+    def transfer_host_rows(
+        self,
+        binding: HostKVBinding,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        sizes: torch.Tensor,
+        *,
+        to_host: bool,
+    ) -> None:
+        """Order the batch on the current stream, including its completion.
+
+        Only the host side contains resolved addresses. For a synchronous
+        transport, wait for the stream's dependencies before copying.
+        """
+        raise NotImplementedError("HiSparse backend requires native DMA addresses")
+
+    def copy_host_blocks(
+        self,
+        provider: WorkerHostPoolProvider,
+        host_caches: Sequence[torch.Tensor] | HostKVBinding,
+        num_blocks: int,
+        copies: Sequence[KVCacheBlockCopy],
+        previous_write: torch.Event,
+    ) -> None:
+        """Complete provider CoW before returning, ordered after previous_write.
+
+        An imported mapping may be device-only despite a CPU tensor view.
+        """
+        raise NotImplementedError("Host pool provider requires safe host block copies")
 
     def allocate_host_pool(self, size: int) -> torch.Tensor | None:
         """Allocate device-readable host memory that is freed with the tensor.
@@ -89,7 +155,7 @@ class HiSparseBackend:
     def swap_blocks_batch(
         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor
     ) -> None:
-        """Enqueue device-to-host copies on the current stream."""
+        """Enqueue native host/device copies on the current stream."""
         raise NotImplementedError
 
 

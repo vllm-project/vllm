@@ -268,6 +268,11 @@ class KVConnectorBase_V1(ABC):
         return self._kv_transfer_config.is_kv_producer
 
     @property
+    def requires_deferred_block_free(self) -> bool:
+        """Whether blocks must wait for step completion even with one batch."""
+        return False
+
+    @property
     def has_unordered_loads(self) -> bool:
         """Whether this connector may load KV into blocks without ordering the
         writes after GPU work already enqueued on the compute stream.
@@ -870,6 +875,10 @@ class KVConnectorBase_V1(ABC):
 
         """
         return ()
+
+    def should_defer_preemption(self) -> bool:
+        """Whether to wait for another step before preempting for KV space."""
+        return self.has_pending_block_frees()
 
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""

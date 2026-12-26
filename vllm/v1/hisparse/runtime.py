@@ -25,6 +25,11 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.host_pool_provider import (
+    HostKVBinding,
+    WorkerHostPoolProvider,
+    create_host_pool_provider,
+)
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -279,7 +284,9 @@ def int64_address(tensor: torch.Tensor) -> int:
 
 
 class HiSparseHostPool:
-    """Keep the single host backing and its exact registration range."""
+    """Own the host storage or its external address binding."""
+
+    binding: HostKVBinding | None = None
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
         self.vllm_config = vllm_config
@@ -288,8 +295,9 @@ class HiSparseHostPool:
         self.registered: torch.Tensor | None = None
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
+        self.provider: WorkerHostPoolProvider | None = None
 
-    def allocate(self, size: int) -> torch.Tensor:
+    def allocate(self, size: int) -> torch.Tensor | HostKVBinding:
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
@@ -325,6 +333,62 @@ class HiSparseHostPool:
         return self.backing
 
 
+class _ProviderHostPool(HiSparseHostPool):
+    """Keep provider allocation separate from platform native pool overrides."""
+
+    closing = False
+    _bound_size: int | None = None
+
+    def prepare_close(self, *, registered: bool = False) -> None:
+        # Keep the mapping alive and unavailable for reuse if the wait fails.
+        self.closing = True
+        if registered or (
+            self._bound_size is not None
+            and torch.accelerator.current_accelerator() is not None
+        ):
+            torch.accelerator.synchronize()
+
+    def close(self) -> None:
+        key = self.vllm_config.instance_id
+        if _host_pools.get(key) is self:
+            del _host_pools[key]
+            assert self.provider is not None
+            self.provider.close()
+
+    def allocate(self, size: int) -> torch.Tensor | HostKVBinding:
+        if self.closing:
+            raise RuntimeError("HiSparse provider host pool is closing")
+        if self._bound_size is not None:
+            if self._bound_size != size:
+                raise ValueError("HiSparse provider host pool size changed")
+            if self.binding is not None:
+                return self.binding
+            assert self.backing is not None
+            return self.backing
+        assert self.provider is not None
+        try:
+            backing = self.provider.bind(size)
+            if isinstance(backing, HostKVBinding):
+                self._bound_size = size
+                self.binding = backing
+                return backing
+            if (
+                not isinstance(backing, torch.Tensor)
+                or backing.device.type != "cpu"
+                or backing.dtype != torch.int8
+                or backing.shape != (size,)
+                or not backing.is_contiguous()
+                or backing.storage_offset() != 0
+            ):
+                raise ValueError("Invalid HiSparse host pool provider tensor")
+        except BaseException:
+            drop_hisparse_host_pool(self.vllm_config)
+            raise
+        self._bound_size = size
+        self.backing = self.registered = backing
+        return backing
+
+
 _host_pools: dict[str, HiSparseHostPool] = {}
 
 
@@ -334,12 +398,42 @@ def get_hisparse_host_pool(
     """Return the engine's host pool, which outlives the profiling KV cache."""
     instance_id = vllm_config.instance_id
     if instance_id not in _host_pools:
-        _host_pools[instance_id] = HiSparseHostPool(vllm_config, kv_cache_config)
-    return _host_pools[instance_id]
+        provider = create_host_pool_provider(
+            vllm_config, kv_cache_config, is_worker=True
+        )
+        pool_cls = HiSparseHostPool if provider is None else _ProviderHostPool
+        try:
+            pool = pool_cls(vllm_config, kv_cache_config)
+        except BaseException:
+            if provider is not None:
+                provider.close()
+            raise
+        pool.provider = provider
+        _host_pools[instance_id] = pool
+    pool = _host_pools[instance_id]
+    if isinstance(pool, _ProviderHostPool) and pool.closing:
+        raise RuntimeError("HiSparse provider host pool is closing")
+    return pool
+
+
+def prepare_hisparse_provider_close(
+    vllm_config: VllmConfig, registered_provider: WorkerHostPoolProvider | None
+) -> _ProviderHostPool | None:
+    pool = _host_pools.get(vllm_config.instance_id)
+    if not isinstance(pool, _ProviderHostPool):
+        return None
+    if registered_provider is not None and pool.provider is not registered_provider:
+        return None
+    pool.prepare_close(registered=registered_provider is not None)
+    return pool
 
 
 def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
-    _host_pools.pop(vllm_config.instance_id, None)
+    pool = prepare_hisparse_provider_close(vllm_config, None)
+    if pool is None:
+        _host_pools.pop(vllm_config.instance_id, None)
+    else:
+        pool.close()
 
 
 def use_shared_hisparse_host_pool(vllm_config: VllmConfig) -> bool:
@@ -722,12 +816,12 @@ class HiSparseRuntime:
     hot: PagedCacheView
     hot_backing: torch.Tensor
     hot_block_table: torch.Tensor
-    _host_cache: torch.Tensor
+    _host_cache: torch.Tensor | None
     registered_host_pool: torch.Tensor
     # Residency is tracked in units of `rows_per_unit` consecutive rows; the
     # views below are `hot` and the host cache in those units.
     residency_hot: PagedCacheView
-    residency_host_cache: torch.Tensor
+    residency_host_cache: torch.Tensor | None
     # The hot slab as flat units: index i is the unit a resolved index i names.
     hot_units: torch.Tensor
 
@@ -792,6 +886,8 @@ class HiSparseRuntime:
 
     @property
     def host_cache(self) -> torch.Tensor:
+        if self._host_cache is None:
+            raise RuntimeError("HiSparse address mode has no host tensor")
         return self._host_cache
 
     def _reset_binding_state(self) -> None:
@@ -882,6 +978,19 @@ class HiSparseRuntime:
             .view(num_units, unit * self.row_width)
         )
 
+    def bind_host_addresses(
+        self,
+        layer_name: str,
+        binding: HostKVBinding,
+        kv_caches: dict[str, torch.Tensor],
+    ) -> None:
+        self._host_cache = self.residency_host_cache = None
+        self.cache_ops = self.backend.bind_host_addresses(
+            self, layer_name, binding, kv_caches
+        )
+        if self.cache_ops is None:
+            raise RuntimeError("HiSparse address mode requires gather support")
+
     def bind_host_cache(
         self,
         kv_cache: torch.Tensor,
@@ -919,23 +1028,23 @@ class HiSparseRuntime:
 
     def gather_prefill_cache(
         self,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | None,
         plan: HiSparsePrefillStagingPlan,
         device_cache: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Gather this runtime's host cache using a shared staging plan."""
-        if kv_cache.shape[1] != plan.block_size:
+        if kv_cache is not None and kv_cache.shape[1] != plan.block_size:
             raise ValueError(
                 f"HiSparse staging block size {plan.block_size} does not match "
                 f"the KV cache block size {kv_cache.shape[1]}."
             )
-        row_width = kv_cache.shape[-1]
+        row_width = self.row_width if kv_cache is None else kv_cache.shape[-1]
 
         num_blocks = plan.row_ids.shape[1] // plan.block_size
         min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
         staged = torch.empty(
             (max(num_blocks, min_blocks), plan.block_size, row_width),
-            dtype=kv_cache.dtype,
+            dtype=self.kv_dtype if kv_cache is None else kv_cache.dtype,
             device=plan.block_table.device,
         )[:num_blocks]
         if plan.gpu_row_ids is not None and device_cache is not None:
@@ -943,7 +1052,7 @@ class HiSparseRuntime:
                 device_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
             )
         self.cache_ops.hisparse_gather_plan(
-            kv_cache.view(-1, row_width),
+            None if kv_cache is None else kv_cache.view(-1, row_width),
             staged,
             plan.row_ids,
             plan.dst_rows,
@@ -1406,7 +1515,7 @@ class HiSparseCacheHandle:
         )
 
     def stage_prefill_rows(
-        self, host_cache: torch.Tensor, plan: HiSparsePrefillStagingPlan
+        self, host_cache: torch.Tensor | None, plan: HiSparsePrefillStagingPlan
     ) -> torch.Tensor:
         device_cache = None
         if self.view is not None and self.block_table is not None:

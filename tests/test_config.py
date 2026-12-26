@@ -1381,6 +1381,58 @@ def _hisparse_vllm_config(monkeypatch, **kwargs) -> VllmConfig:
     )
 
 
+@pytest.mark.parametrize("multi", [False, True])
+def test_hisparse_provider_plans_logical_capacity(monkeypatch, multi):
+    from vllm.v1.hisparse.layout import get_hisparse_host_pool_bytes
+
+    connector = {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "host_pool_provider": {"provider": "test", "logical_capacity_gib": 1.5}
+        },
+    }
+    if multi:
+        connector = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"connectors": [connector]},
+        }
+    config = _hisparse_vllm_config(
+        monkeypatch, kv_transfer_config=KVTransferConfig(**connector)
+    )
+    assert config.attention_config.hisparse_config is not None
+    assert get_hisparse_host_pool_bytes(config) == 1536 * 2**20
+
+
+@pytest.mark.parametrize(
+    "options, error",
+    [
+        ({"host_pool_gib": 1, "host_pool_provider": {}}, "mutually exclusive"),
+        ({"host_pool_provider": "test"}, "must be an object"),
+        ({"host_pool_provider": {"provider": " "}}, "non-empty name"),
+        ({"host_pool_provider": {"provider": "test"}}, "logical_capacity_gib"),
+        (
+            {"host_pool_provider": {"provider": "test", "logical_capacity_gib": 0}},
+            "logical_capacity_gib",
+        ),
+        ({"host_pool_gib": True}, "host_pool_gib"),
+        ({"host_pool_gib": 1e-12}, "host_pool_gib"),
+        ({"host_pool_gib": 1e308}, "host_pool_gib"),
+    ],
+)
+def test_hisparse_rejects_invalid_host_pool_provider(monkeypatch, options, error):
+    with pytest.raises(ValueError, match=error):
+        _hisparse_vllm_config(
+            monkeypatch,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="HiSparseConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config=options,
+            ),
+        )
+
+
 @pytest.mark.parametrize(
     "enable_prefix_caching,connectors",
     [
@@ -1457,6 +1509,10 @@ def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
     "kv_connector,extra_config",
     [
         ("HiSparseConnector", {"host_pool_gib": 128}),
+        (
+            "HiSparseConnector",
+            {"host_pool_provider": {"provider": "test", "logical_capacity_gib": 64}},
+        ),
         ("OffloadingConnector", {"cpu_bytes_to_use": 1 << 30}),
     ],
 )

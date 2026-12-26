@@ -39,6 +39,10 @@ from vllm.v1.request import Request, RequestStatus
 logger = init_logger(__name__)
 
 
+_FinishReservation = Callable[[bool], None]
+_ReserveBlocks = Callable[[Request, bool, int], _FinishReservation | None]
+
+
 @dataclass
 class KVCacheBlocks:
     """The allocation result of KVCacheManager, work as the interface between
@@ -221,6 +225,7 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        self.reserve_block_capacity: _ReserveBlocks | None = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -754,28 +759,40 @@ class KVCacheManager:
         ):
             return None
 
-        if (
-            new_computed_block_list is not self.empty_kv_cache_blocks.blocks
-            or num_external_computed_tokens > 0
-        ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
-            self.coordinator.allocate_new_computed_blocks(
-                request_id=request.request_id,
-                new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                skip_zeroing_group_ids=skip_zeroing_group_ids,
+        finish = None
+        if self.reserve_block_capacity is not None:
+            finish = self.reserve_block_capacity(
+                request, deficit > 0, full_num_tokens if full_sequence_must_fit else 0
             )
+            if finish is None:
+                return None
+        new_blocks = None
+        try:
+            if (
+                new_computed_block_list is not self.empty_kv_cache_blocks.blocks
+                or num_external_computed_tokens > 0
+            ):
+                # Append the new computed blocks to the request blocks until now to
+                # avoid the case where the new blocks cannot be allocated.
+                self.coordinator.allocate_new_computed_blocks(
+                    request_id=request.request_id,
+                    new_computed_blocks=new_computed_block_list,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_external_computed_tokens=num_external_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    skip_zeroing_group_ids=skip_zeroing_group_ids,
+                )
 
-        new_blocks = self.coordinator.allocate_new_blocks(
-            request.request_id,
-            num_tokens_need_slot,
-            num_tokens_main_model,
-            num_encoder_tokens,
-            reachable_boundaries=boundaries,
-        )
+            new_blocks = self.coordinator.allocate_new_blocks(
+                request.request_id,
+                num_tokens_need_slot,
+                num_tokens_main_model,
+                num_encoder_tokens,
+                reachable_boundaries=boundaries,
+            )
+        finally:
+            if finish is not None:
+                finish(new_blocks is not None)
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.

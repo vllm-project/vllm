@@ -47,7 +47,7 @@ from .engram import EngramConfig, is_ple_engram_model, model_has_engram_layers
 from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
-from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
+from .kv_transfer import KVCacheAccess, KVTransferConfig, get_hisparse_host_pool_config
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
@@ -1370,9 +1370,11 @@ class VllmConfig:
                 "--kv-offloading-size."
             )
         kv_transfer_config = self.kv_transfer_config
+        pool = get_hisparse_host_pool_config(kv_transfer_config)
         if (
-            hisparse_host_pool_gib(kv_transfer_config)
-            == hisparse_config.auto_total_host_mem_gib
+            pool is not None
+            and pool.provider is None
+            and pool.logical_capacity_gib == hisparse_config.auto_total_host_mem_gib
         ):
             return
         if kv_transfer_config is not None and any(
@@ -2576,13 +2578,13 @@ class VllmConfig:
         self._post_init_kv_transfer_config()
         if (
             self.attention_config.hisparse_config is not None
-            and hisparse_host_pool_gib(self.kv_transfer_config) is None
+            and get_hisparse_host_pool_config(self.kv_transfer_config) is None
         ):
             raise ValueError(
                 "HiSparse requires hisparse_config.auto_total_host_mem_gib, or a KV "
-                "transfer config with HiSparseConnector and host_pool_gib; to "
-                "combine it with another connector, nest both in MultiConnector "
-                "instead of using --kv-offloading-size."
+                "transfer config with HiSparseConnector and either host_pool_gib "
+                "or host_pool_provider. To combine it with another connector, "
+                "nest both in MultiConnector instead of using --kv-offloading-size."
             )
         if (
             self.attention_config.hisparse_config is not None

@@ -214,6 +214,7 @@ class Scheduler(SchedulerInterface):
             # receives KV can reallocate and fill those blocks via a load that
             # isn't ordered against that write, so defer freeing them.
             multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
+            self.defer_block_free = self.connector.requires_deferred_block_free
             if multiple_inflight_batches and (
                 kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
             ):
@@ -1016,7 +1017,7 @@ class Scheduler(SchedulerInterface):
 
                     if (
                         self.connector is not None
-                        and self.connector.has_pending_block_frees()
+                        and self.connector.should_defer_preemption()
                     ):
                         break
 

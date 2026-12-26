@@ -26,7 +26,8 @@ from vllm.distributed.parallel_state import (
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
-from vllm.v1.hisparse.binding import get_kv_sharing_readers
+from vllm.v1.hisparse.binding import get_kv_sharing_readers, unbind_hisparse_caches
+from vllm.v1.hisparse.host_pool_provider import HostKVBinding, WorkerHostPoolProvider
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -35,6 +36,7 @@ from vllm.v1.hisparse.runtime import (
     drop_hisparse_host_pool,
     get_hisparse_host_leader_rank,
     int64_address,
+    prepare_hisparse_provider_close,
     release_pinned_state,
     update_hisparse_residency,
 )
@@ -229,6 +231,9 @@ class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
     _in_step = False
+    _closed = False
+    _host_pool_provider: WorkerHostPoolProvider | None = None
+    _host_binding: HostKVBinding | None = None
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
@@ -238,6 +243,16 @@ class HiSparseConnectorWorker:
         self._initialized = False
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        if self._initialized:
+            raise RuntimeError("HiSparse connector worker is already initialized.")
+        self._closed = False
+        try:
+            self._register_kv_caches()
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def _register_kv_caches(self) -> None:
         forward_context = self.vllm_config.compilation_config.static_forward_context
         cache_handles: list[HiSparseCacheHandle] = []
         cache_layer_names: list[str] = []
@@ -268,6 +283,7 @@ class HiSparseConnectorWorker:
         if len(host_pools) != 1:
             raise RuntimeError("HiSparse caches must share one host pool.")
         host_pool = next(iter(host_pools.values()))
+        self._host_binding = host_pool.binding
         shared_host_region = host_pool.shared_region
         pinned_host_pools = host_pool.pinned
         host_leader_rank = get_hisparse_host_leader_rank(self.vllm_config)
@@ -290,14 +306,17 @@ class HiSparseConnectorWorker:
                 host_leader_rank=host_leader_rank,
             )
         except Exception:
+            if host_pool.provider is not None:
+                raise
             release_pinned_state(
                 pinned_host_pools,
                 shared_host_region,
             )
-            for cache in cache_handles:
+            for cache in chain(cache_handles, self.kv_sharing_handles):
                 cache.unbind_cache()
             drop_hisparse_host_pool(self.vllm_config)
             raise
+        self._host_pool_provider = host_pool.provider
 
     def initialize(
         self,
@@ -366,6 +385,7 @@ class HiSparseConnectorWorker:
         self.host_write_event = self.host_write_events[1]
         self._next_host_write_event = 0
         self.cache_handles = cache_handles
+        self._layer_names = cache_layer_names
         self.leader_runtimes = [cache.runtime for _, cache in self._group_leaders]
         request_state_indices = {
             indices.data_ptr(): indices
@@ -426,7 +446,11 @@ class HiSparseConnectorWorker:
             self._pending_invalid_block_ids.clear()
 
     def _init_dma(self) -> None:
-        host_caches = tuple(cache.runtime.host_cache for cache in self.cache_handles)
+        host_caches = (
+            tuple(cache.runtime.host_cache for cache in self.cache_handles)
+            if self._host_binding is None
+            else ()
+        )
         device_caches = []
         for cache in self.cache_handles:
             assert cache.view is not None and cache.slot_mapping is not None
@@ -434,7 +458,7 @@ class HiSparseConnectorWorker:
         self.host_caches = host_caches
         self.device_caches = tuple(device_caches)
 
-        for device_cache, host_cache in zip(device_caches, host_caches):
+        for i, device_cache in enumerate(device_caches):
             row_bytes = device_cache.shape[-1] * device_cache.element_size()
             if (
                 device_cache.ndim != 3
@@ -442,12 +466,35 @@ class HiSparseConnectorWorker:
                 or device_cache.stride(1) * device_cache.element_size() != row_bytes
             ):
                 raise RuntimeError("HiSparse DMA requires contiguous device rows.")
+            if self._host_binding is not None:
+                runtime = self.cache_handles[i].runtime
+                if runtime.row_width * runtime.kv_dtype.itemsize != row_bytes:
+                    raise RuntimeError("HiSparse provider row size mismatch")
+                continue
+            host_cache = host_caches[i]
             if (
                 host_cache.ndim != 2
                 or not host_cache.is_contiguous()
                 or host_cache.shape[1] * host_cache.element_size() != row_bytes
             ):
                 raise RuntimeError("HiSparse DMA requires contiguous host rows.")
+
+    def _host_addresses(
+        self, layer: int, rows: np.ndarray, counts: np.ndarray | int, row_bytes: int
+    ) -> np.ndarray:
+        binding = self._host_binding
+        limit = (
+            self.host_caches[layer].shape[0]
+            if binding is None
+            else self.host_num_blocks * self.kernel_block_size
+        )
+        if np.any(rows < 0) or np.any(rows > limit - counts):
+            raise RuntimeError("HiSparse host DMA row range is out of bounds")
+        if binding is None:
+            return int64_address(self.host_caches[layer]) + rows * row_bytes
+        return binding.row_addresses(
+            self._layer_names[layer], rows, counts, self.kernel_block_size
+        )
 
     def start_step(
         self,
@@ -570,16 +617,27 @@ class HiSparseConnectorWorker:
     ) -> None:
         if not host_cow_copies:
             return
+        if self.is_host_writer:
+            if self._host_pool_provider is not None:
+                self.backend.copy_host_blocks(
+                    self._host_pool_provider,
+                    self.host_caches
+                    if self._host_binding is None
+                    else self._host_binding,
+                    self.host_num_blocks,
+                    host_cow_copies,
+                    previous_host_write_event,
+                )
+            else:
+                previous_host_write_event.synchronize()
+                copy_kv_cache_blocks_inplace(
+                    self.host_caches,
+                    self.host_num_blocks,
+                    host_cow_copies,
+                )
         self._completed_host_copy_dst_ids.extend(
             copy.dst_block_id for copy in host_cow_copies
         )
-        if self.is_host_writer:
-            previous_host_write_event.synchronize()
-            copy_kv_cache_blocks_inplace(
-                self.host_caches,
-                self.host_num_blocks,
-                host_cow_copies,
-            )
         if self.shared_host_region is not None:
             get_tp_group().barrier()
 
@@ -649,6 +707,19 @@ class HiSparseConnectorWorker:
                 return self._dma_free_descriptors.pop(index)
         return _allocate_dma_descriptors(size)
 
+    def _copy_rows(
+        self, descriptors: _DMADescriptors, count: int, *, to_host: bool
+    ) -> None:
+        src = descriptors.src[:count]
+        dst = descriptors.dst[:count]
+        sizes = descriptors.sizes[:count]
+        if self._host_binding is None:
+            self.backend.swap_blocks_batch(src, dst, sizes)
+        else:
+            self.backend.transfer_host_rows(
+                self._host_binding, src, dst, sizes, to_host=to_host
+            )
+
     def _submit_dma_descriptors(
         self,
         descriptors: _DMADescriptors,
@@ -664,11 +735,7 @@ class HiSparseConnectorWorker:
             stream.wait_event(ready_event)
         completion_event = torch.Event()
         with stream:
-            self.backend.swap_blocks_batch(
-                descriptors.src[:descriptor_count],
-                descriptors.dst[:descriptor_count],
-                descriptors.sizes[:descriptor_count],
-            )
+            self._copy_rows(descriptors, descriptor_count, to_host=True)
             self.host_write_event.record(stream)
             completion_event.record(stream)
         self._pending_dma_descriptors.append((completion_event, descriptors))
@@ -721,7 +788,6 @@ class HiSparseConnectorWorker:
                 raise RuntimeError("HiSparse row DMA source index is out of range.")
             source_rows = self._row_mirror_source_starts[:, device_group_index]
             source = self.device_caches[layer_index]
-            destination = self.host_caches[layer_index]
             row_bytes = source.shape[-1] * source.element_size()
             source_blocks, source_row_offsets = np.divmod(
                 source_rows, self.kernel_block_size
@@ -733,18 +799,14 @@ class HiSparseConnectorWorker:
             )
             if source_out_of_range:
                 raise RuntimeError("HiSparse row DMA source is out of range.")
-            if np.any(destination_starts < 0) or np.any(
-                destination_starts + row_counts > destination.shape[0]
-            ):
-                raise RuntimeError("HiSparse row DMA index is out of range.")
             descriptor_slice = slice(descriptor_offset, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
                 int64_address(source)
                 + source_blocks * source.stride(0) * source.element_size()
                 + source_row_offsets * row_bytes
             )
-            descriptors.dst_np[descriptor_slice] = (
-                int64_address(destination) + destination_starts * row_bytes
+            descriptors.dst_np[descriptor_slice] = self._host_addresses(
+                layer_index, destination_starts, row_counts, row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = row_counts * row_bytes
 
@@ -827,20 +889,15 @@ class HiSparseConnectorWorker:
             device_blocks = device_blocks_by_transfer[
                 :, cache.runtime.device_group_index
             ]
-            source = self.host_caches[layer_index]
             destination = self.device_caches[layer_index]
             if np.any(device_blocks < 0) or np.any(
                 device_blocks >= destination.shape[0]
             ):
                 raise RuntimeError("HiSparse restore destination is out of range.")
-            if np.any(host_rows < 0) or np.any(
-                host_rows + self.kernel_block_size > source.shape[0]
-            ):
-                raise RuntimeError("HiSparse restore source is out of range.")
             row_bytes = destination.shape[-1] * destination.element_size()
             descriptor_slice = slice(layer_index, descriptor_count, num_layers)
-            descriptors.src_np[descriptor_slice] = (
-                int64_address(source) + host_rows * row_bytes
+            descriptors.src_np[descriptor_slice] = self._host_addresses(
+                layer_index, host_rows, self.kernel_block_size, row_bytes
             )
             descriptors.dst_np[descriptor_slice] = (
                 int64_address(destination)
@@ -848,11 +905,7 @@ class HiSparseConnectorWorker:
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
         stream = torch.accelerator.current_stream()
-        self.backend.swap_blocks_batch(
-            descriptors.src[:descriptor_count],
-            descriptors.dst[:descriptor_count],
-            descriptors.sizes[:descriptor_count],
-        )
+        self._copy_rows(descriptors, descriptor_count, to_host=False)
         completion_event = torch.Event()
         completion_event.record(stream)
         self._pending_dma_descriptors.append((completion_event, descriptors))
@@ -890,23 +943,16 @@ class HiSparseConnectorWorker:
                 )
             source_blocks = source_blocks_by_transfer[:, device_group_index]
             source = self.device_caches[layer_index]
-            destination = self.host_caches[layer_index]
             if np.any(source_blocks < 0) or np.any(source_blocks >= source.shape[0]):
                 raise RuntimeError("HiSparse write-back DMA source is out of range.")
-            if np.any(destination_rows < 0) or np.any(
-                destination_rows + self.kernel_block_size > destination.shape[0]
-            ):
-                raise RuntimeError(
-                    "HiSparse write-back DMA destination is out of range."
-                )
             row_bytes = source.shape[-1] * source.element_size()
             descriptor_slice = slice(layer_index, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
                 int64_address(source)
                 + source_blocks * source.stride(0) * source.element_size()
             )
-            descriptors.dst_np[descriptor_slice] = (
-                int64_address(destination) + destination_rows * row_bytes
+            descriptors.dst_np[descriptor_slice] = self._host_addresses(
+                layer_index, destination_rows, self.kernel_block_size, row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
         self._submit_dma_descriptors(
@@ -955,8 +1001,7 @@ class HiSparseConnectorWorker:
         if num_rows == 0:
             return
         if self.is_host_writer:
-            # The drafter has not written its layers' rows yet; the next
-            # start_step mirrors them after it runs.
+            # Mirror draft rows only after the drafter has run.
             self._draft_mirror_pending = bool(self._draft_layers)
             expected_layers = {index for index, _ in active}.difference(
                 self._draft_layers
@@ -1004,6 +1049,19 @@ class HiSparseConnectorWorker:
                 self.host_write_event.record(compute_stream)
         self._release_completed_dma_descriptors()
 
+    def finish_draft_host_mirror(self) -> None:
+        """Order external host writes before the drafter's step output."""
+        if self._host_pool_provider is None or not self._draft_mirror_pending:
+            return
+        self._submit_draft_mirror()
+        if self._dma_submitted:
+            torch.accelerator.current_stream().wait_event(self.host_write_event)
+            self._dma_submitted = False
+
+    def _submit_draft_mirror(self) -> None:
+        self._draft_mirror_pending = False
+        self._enqueue_row_dma(self._draft_layers)
+
     def _finish_previous_step(self) -> None:
         """Mirror the previous step's draft-layer rows, then hand its pages over.
 
@@ -1016,8 +1074,10 @@ class HiSparseConnectorWorker:
         finished requests' blocks they read and write.
         """
         if self._draft_mirror_pending:
-            self._draft_mirror_pending = False
-            self._enqueue_row_dma(self._draft_layers)
+            if self._host_pool_provider is not None:
+                # The previous step may already have returned the pages to a peer.
+                raise RuntimeError("HiSparse draft mirror missed wait_for_save()")
+            self._submit_draft_mirror()
         transfers = self._post_forward_transfers
         self._post_forward_transfers = []
         self._submit_transfers(transfers)
@@ -1041,7 +1101,20 @@ class HiSparseConnectorWorker:
         return enqueued, completed
 
     def shutdown(self) -> None:
-        if not self._initialized:
+        if self._closed:
+            return
+        if not self._initialized or self._host_pool_provider is not None:
+            pool = prepare_hisparse_provider_close(
+                self.vllm_config, self._host_pool_provider
+            )
+            if pool is not None:
+                ctx = self.vllm_config.compilation_config.static_forward_context
+                unbind_hisparse_caches(ctx)
+                pool.close()
+            self._host_pool_provider = None
+            self._host_binding = None
+            self._initialized = False
+            self._closed = True
             return
         if self._slot_mapping_staging is not None:
             self._slot_mapping_staging.stream.synchronize()
@@ -1051,7 +1124,8 @@ class HiSparseConnectorWorker:
             self.pinned_host_pools,
             self.shared_host_region,
         )
-        for cache in self.cache_handles:
+        for cache in chain(self.cache_handles, self.kv_sharing_handles):
             cache.unbind_cache()
         drop_hisparse_host_pool(self.vllm_config)
         self._initialized = False
+        self._closed = True

@@ -153,7 +153,10 @@ def _lay_out_hisparse_groups(
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
     if host_pool_gib is None:
-        raise ValueError("HiSparse requires HiSparseConnector with host_pool_gib")
+        raise ValueError(
+            "HiSparse requires HiSparseConnector with host_pool_gib "
+            "or host_pool_provider"
+        )
     return int(host_pool_gib * 2**30)
 
 
@@ -422,12 +425,13 @@ def create_hisparse_layout(
         raise ValueError(
             f"HiSparse host pool holds {host_num_blocks * gpu_block_size} tokens "
             f"but max_model_len needs {min_host_blocks * gpu_block_size}; "
-            f"increase host_pool_gib to at least "
+            "increase host_pool_gib or host_pool_provider.logical_capacity_gib "
+            "to at least "
             f"{cdiv(min_host_blocks * logical_block_bytes * 100, GiB_bytes) / 100:.2f}."
         )
     logger.info_once(
-        "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
-        "%.2f GiB %s%s.",
+        "HiSparse host pool: %.2f GiB per replica holds %d tokens; "
+        "host views span %.2f GiB %s%s.",
         host_budget / GiB_bytes,
         host_num_blocks * gpu_block_size,
         host_num_blocks * host_block_stride / GiB_bytes,

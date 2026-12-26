@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -3135,6 +3135,7 @@ class HiSparseHostManager(FullAttentionManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
     coordinator: "HiSparseCoordinator | None" = None
+    step_demand: tuple[str, Sequence[KVCacheBlock], int, int, int] | None = None
     # The host tier keeps prefixes the device groups have already lost.
     retains_longer_hit = True
 
@@ -3146,10 +3147,16 @@ class HiSparseHostManager(FullAttentionManager):
         self.new_block_ids = []
         return []
 
-    def bind_host_pool(self, num_blocks: int) -> None:
+    def bind_host_pool(
+        self,
+        num_blocks: int,
+        block_pool_factory: Callable[
+            ..., SharedEventQueueBlockPool
+        ] = SharedEventQueueBlockPool,
+    ) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        self.block_pool = block_pool_factory(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -3188,6 +3195,9 @@ class HiSparseHostManager(FullAttentionManager):
         prefill_end: int = 0,
     ) -> int:
         assert self.coordinator is not None
+        provider = self.coordinator.provider_block_pool
+        if provider is not None and apply_admission_cap:
+            return 0
         available = self.block_pool.get_num_free_blocks()
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
             num_tokens += self.coordinator.import_step_tokens
@@ -3201,6 +3211,20 @@ class HiSparseHostManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
+        if provider is not None:
+            hits = new_computed_blocks
+            # Idle hits leave the free queue but already own their mappings.
+            if hits:
+                required -= self._get_num_evictable_blocks(hits)
+            existing = len(self.req_to_blocks.get(request_id, ())) + len(hits)
+            covered = max(existing, cdiv(num_tokens, self.block_size))
+            imported = (
+                total_computed_tokens
+                if total_computed_tokens > num_local_computed_tokens
+                else 0
+            )
+            self.step_demand = (request_id, hits, required, covered, imported)
+            return 0
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
         if required > available:

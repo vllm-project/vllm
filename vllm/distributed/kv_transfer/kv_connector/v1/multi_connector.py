@@ -325,6 +325,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.requires_kv_delivery for c in self._connectors)
 
     @property
+    def requires_deferred_block_free(self) -> bool:
+        return any(c.requires_deferred_block_free for c in self._connectors)
+
+    @property
     def has_unordered_loads(self) -> bool:
         return any(c.has_unordered_loads for c in self._connectors)
 
@@ -1113,6 +1117,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def take_events(self) -> Iterable["KVCacheEvent"]:
         for c in self._connectors:
             yield from c.take_events()
+
+    def should_defer_preemption(self) -> bool:
+        return any(c.should_defer_preemption() for c in self._connectors)
 
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
