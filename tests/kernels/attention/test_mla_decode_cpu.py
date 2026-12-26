@@ -82,3 +82,37 @@ def test_mla_decode_cpu(
 
     assert not out_mla.isnan().any(), "Likely read out of bounds"
     torch.testing.assert_close(out_mla, out_ref)
+
+
+@pytest.mark.parametrize("bad_block_idx", [-1, 4, 1000])
+@pytest.mark.cpu_model
+@pytest.mark.skipif(not current_platform.is_cpu(), reason="CPU only")
+def test_mla_decode_cpu_rejects_out_of_range_block_table(bad_block_idx: int):
+    num_blocks, block_size = 4, 16
+    out = torch.empty(1, 2, 512, dtype=torch.bfloat16)
+    q = torch.randn(1, 2, 576, dtype=torch.bfloat16)
+    kv_cache = torch.randn(num_blocks, block_size, 576, dtype=torch.bfloat16)
+    block_tables = torch.tensor([[bad_block_idx]], dtype=torch.int32)
+    seq_lens = torch.tensor([4], dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="out of range"):
+        ops.mla_decode_kvcache_cpu(out, q, kv_cache, 1.0, block_tables, seq_lens)
+
+
+@pytest.mark.cpu_model
+@pytest.mark.skipif(not current_platform.is_cpu(), reason="CPU only")
+def test_mla_decode_cpu_ignores_unused_block_table_padding():
+    torch.manual_seed(0)
+    num_blocks, block_size = 4, 16
+    q = torch.randn(1, 2, 576, dtype=torch.bfloat16)
+    kv_cache = torch.randn(num_blocks, block_size, 576, dtype=torch.bfloat16)
+    seq_lens = torch.tensor([4], dtype=torch.int32)
+    # Only block 0 is active for seq_len=4; trailing slots are unused padding.
+    padded_bt = torch.tensor([[0, -1, 1000]], dtype=torch.int32)
+    clean_bt = torch.tensor([[0]], dtype=torch.int32)
+
+    out_padded = torch.empty(1, 2, 512, dtype=torch.bfloat16)
+    out_clean = torch.empty(1, 2, 512, dtype=torch.bfloat16)
+    ops.mla_decode_kvcache_cpu(out_padded, q, kv_cache, 1.0, padded_bt, seq_lens)
+    ops.mla_decode_kvcache_cpu(out_clean, q, kv_cache, 1.0, clean_bt, seq_lens)
+    torch.testing.assert_close(out_padded, out_clean)

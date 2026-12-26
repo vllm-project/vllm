@@ -367,6 +367,7 @@ void mla_decode_kvcache(torch::Tensor& out, torch::Tensor& query,
   const int num_seqs = query.size(0);
   const int num_heads = query.size(1);
   const int head_dim = query.size(2);
+  const int num_blocks = kv_cache.size(0);
   const int block_size = kv_cache.size(1);
   const int v_head_dim = out.size(2);
 
@@ -374,6 +375,35 @@ void mla_decode_kvcache(torch::Tensor& out, torch::Tensor& query,
   const int o_stride = out.stride(0);
   const int q_stride = query.stride(0);
   const int kv_stride = kv_cache.stride(0);
+
+  TORCH_CHECK(block_size > 0, "block_size must be positive, got ", block_size);
+  TORCH_CHECK(block_tables.size(0) >= num_seqs, "block_tables.size(0) (",
+              block_tables.size(0), ") must be >= num_seqs (", num_seqs, ")");
+  TORCH_CHECK(seq_lens.size(0) >= num_seqs, "seq_lens.size(0) (",
+              seq_lens.size(0), ") must be >= num_seqs (", num_seqs, ")");
+
+  const int* block_tables_ptr = block_tables.data_ptr<int>();
+  const int* seq_lens_ptr = seq_lens.data_ptr<int>();
+  for (int seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
+    const int seq_len = seq_lens_ptr[seq_idx];
+    TORCH_CHECK(seq_len >= 0, "seq_lens[", seq_idx,
+                "] must be non-negative, got ", seq_len);
+    const int block_num = (seq_len + block_size - 1) / block_size;
+    TORCH_CHECK(
+        block_num <= max_num_blocks_per_seq, "seq_lens[", seq_idx,
+        "] = ", seq_len, " requires ", block_num,
+        " blocks, exceeding block_tables.size(1) = ", max_num_blocks_per_seq);
+    const int* seq_block_table =
+        block_tables_ptr +
+        static_cast<int64_t>(seq_idx) * max_num_blocks_per_seq;
+    for (int block_idx = 0; block_idx < block_num; ++block_idx) {
+      const int physical_block_idx = seq_block_table[block_idx];
+      TORCH_CHECK(physical_block_idx >= 0 && physical_block_idx < num_blocks,
+                  "block_tables[", seq_idx, ", ", block_idx,
+                  "] = ", physical_block_idx, " is out of range [0, ",
+                  num_blocks, ")");
+    }
+  }
 
   VLLM_DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "mla_decode_kvcache_cpu_impl", [&] {
