@@ -662,22 +662,16 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         pixels_per_token = self._pixels_per_token(proc)
         return int(min_tokens) * pixels_per_token, int(max_tokens) * pixels_per_token
 
-    def _get_image_max_pixels(self) -> int:
+    def _get_image_max_pixels(self, modality: str = "image") -> int:
         processor = self.get_hf_processor()
-        mm_kwargs: dict[str, Any] = (
-            self.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
-        )
-        mm_kwargs = mm_kwargs | mm_kwargs.get("images_kwargs", {})
+        mm_kwargs = self.ctx.get_modality_mm_kwargs({}, modality)
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(processor.image_processor, mm_kwargs)[1]
 
     def _get_video_max_pixels(self) -> int:
         processor = self.get_hf_processor()
-        mm_kwargs: dict[str, Any] = (
-            self.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
-        )
-        mm_kwargs = mm_kwargs | mm_kwargs.get("videos_kwargs", {})
+        mm_kwargs = self.ctx.get_modality_mm_kwargs({}, "video")
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(processor.video_processor, mm_kwargs)[1]
@@ -705,7 +699,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             max_frames,
             max_tokens * temporal_factor // image_processor.patch_expand_factor**2,
         )
-        width, height = self.get_image_size_with_most_features()
+        width, height = self.get_image_size_with_most_features(modality="video")
         best_frames, best_tokens = temporal_factor, 0
         for num_frames in range(temporal_factor, max_frames + 1, temporal_factor):
             _, num_tokens = self._get_vision_info(
@@ -720,7 +714,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
                     break
         return best_frames
 
-    def get_image_size_with_most_features(self) -> ImageSize:
+    def get_image_size_with_most_features(self, modality: str = "image") -> ImageSize:
         # The inherited square probe strands budget whenever the token
         # ceiling is not a perfect square: with max_image_tokens=8000 the
         # square refits to 2492x2492 (89x89 = 7921 tokens) while a
@@ -734,7 +728,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             * self.get_hf_processor().image_processor.patch_expand_factor
         )
         pixels_per_token = vision_config.temporal_patch_size * factor * factor
-        max_tokens = max(1, self._get_image_max_pixels() // pixels_per_token)
+        max_tokens = max(1, self._get_image_max_pixels(modality) // pixels_per_token)
         short_side = math.isqrt(max_tokens)
         while max_tokens % short_side:
             short_side -= 1
