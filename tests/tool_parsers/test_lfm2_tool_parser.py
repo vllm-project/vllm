@@ -895,3 +895,25 @@ def test_unescaped_apostrophe_with_echo_and_inner_end_marker(
             "text": expected_val
         }
         assert rec_s.other_content.strip() == "Done."
+
+    # 4. Unparseable call body (e.g. missing closing `]`) must still treat
+    # <|tool_call_end|> as the call boundary so trailing prose is streamed.
+    malformed_missing_bracket = (
+        f'{TOOL_CALL_START}[get_weather(location="Paris")'
+        f"{TOOL_CALL_END}Trailing explanation."
+    )
+    c_bad, tc_bad = run_tool_extraction(
+        cls(lfm2_tokenizer), malformed_missing_bracket, streaming=False
+    )
+    assert tc_bad == []
+    assert "Trailing explanation." in (c_bad or "")
+
+    tail_bad = malformed_missing_bracket[len(TOOL_CALL_START) :]
+    chunks_bad = [
+        TOOL_CALL_START,
+        *(tail_bad[i : i + 4] for i in range(0, len(tail_bad), 4)),
+    ]
+    rec_bad = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), chunks_bad, assert_one_tool_per_delta=False
+    )
+    assert rec_bad.other_content.strip() == "Trailing explanation."

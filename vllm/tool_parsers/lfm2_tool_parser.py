@@ -155,10 +155,44 @@ class Lfm2ToolParser(ToolParser):
         )
 
     @classmethod
+    def _can_continue_in_string_arg(cls, body: str) -> bool:
+        """Return whether a ``<|tool_call_end|>`` immediately after ``body``
+        can belong to an unclosed string literal inside a ``[...]`` call list.
+        """
+        stripped = body.lstrip()
+        if not stripped.startswith("["):
+            return False
+
+        norm = escape_ctrl_chars_in_strings(
+            normalize_leading_zero_ints(stripped + TOOL_CALL_END)
+        )
+        renamed, _ = rename_reserved_kwargs(norm)
+        try:
+            completed = make_valid_python(renamed)
+        except UnexpectedAstError:
+            completed = None
+        if completed is not None:
+            comp_text, added = completed
+            if (
+                added
+                and added[0] in ("'", '"')
+                and cls._is_closed_call_list_body(comp_text)
+            ):
+                return True
+
+        for quote in ("'", '"', "'''", '"""'):
+            for closers in (")]", "])]", "})]", "])])]", "})])]"):
+                if cls._is_closed_call_list_body(
+                    stripped + TOOL_CALL_END + quote + closers
+                ):
+                    return True
+        return False
+
+    @classmethod
     def _find_tool_call_end(cls, text: str, start: int = 0) -> int:
         """Find the first ``<|tool_call_end|>`` at or after ``start`` that
-        terminates a complete ``[...]`` tool-call list rather than appearing
-        inside a string argument."""
+        terminates the tool-call block rather than appearing inside a string
+        argument."""
         first_marker = text.find(TOOL_CALL_END, start)
         if first_marker == -1:
             return -1
@@ -168,7 +202,10 @@ class Lfm2ToolParser(ToolParser):
 
         cand_idx = first_marker
         while cand_idx != -1:
-            if cls._is_closed_call_list_body(text[start:cand_idx]):
+            prefix = text[start:cand_idx]
+            if cls._is_closed_call_list_body(
+                prefix
+            ) or not cls._can_continue_in_string_arg(prefix):
                 return cand_idx
             cand_idx = text.find(TOOL_CALL_END, cand_idx + len(TOOL_CALL_END))
         return -1
@@ -200,7 +237,10 @@ class Lfm2ToolParser(ToolParser):
         if self._stream_end_idx == -1:
             cand_idx = current_text.find(TOOL_CALL_END, self._stream_scan_pos)
             while cand_idx != -1:
-                if self._is_closed_call_list_body(current_text[body_start:cand_idx]):
+                prefix = current_text[body_start:cand_idx]
+                if self._is_closed_call_list_body(
+                    prefix
+                ) or not self._can_continue_in_string_arg(prefix):
                     self._stream_end_idx = cand_idx
                     break
                 # current_text[body_start:cand_idx] is immutable across future
