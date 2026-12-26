@@ -203,6 +203,22 @@ def test_last_loop_kv_matches_final_loop_history(model_factory, num_loops):
                 ref_cache.values = final.values.clone()
 
 
+@pytest.mark.usefixtures("disable_log_dedup")
+@pytest.mark.parametrize(
+    ("num_loops", "cache_mode", "warns"),
+    [(3, "last_loop", True), (1, "last_loop", False), (3, "per_loop", False)],
+)
+def test_last_loop_cache_warning(
+    model_factory, caplog_vllm, num_loops, cache_mode, warns
+):
+    """Warn when loops share a KV cache, as outputs then depend on chunking."""
+    model_factory(
+        n_recurrent_loops=num_loops,
+        hf_overrides={"recurrent_kv_cache_mode": cache_mode},
+    )
+    assert ("prefill chunk boundaries" in caplog_vllm.text) == warns
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @torch.inference_mode()
 def test_split_scales_load_independently_in_either_order(model_factory, reverse):
