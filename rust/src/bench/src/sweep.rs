@@ -1,30 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use crate::backends::build_headers;
 use crate::config::BenchConfig;
 use crate::error::{BenchError, Result};
 use crate::output::json::save_point_result;
 
 /// Reset the server's prefix cache by calling POST /reset_prefix_cache.
-/// Requires VLLM_SERVER_DEV_MODE=1 on the vLLM server.
-async fn reset_prefix_cache(base_url: &str) -> Result<()> {
-    let url = format!("{}/reset_prefix_cache", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(&url)
+/// Requires --enable-cache-reset on the vLLM server.
+async fn reset_prefix_cache(config: &BenchConfig) -> Result<()> {
+    let url = format!(
+        "{}/reset_prefix_cache",
+        config.base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    let mut request = client.post(&url);
+    for (key, value) in build_headers(None, &config.extra_headers, &None) {
+        request = request.header(key, value);
+    }
+    let resp = request
         .send()
         .await
         .map_err(|e| BenchError::Backend(format!("Failed to reset prefix cache: {e}")))?;
-    if resp.status().is_success() {
-        tracing::info!(url = %url, "reset prefix cache");
-    } else {
+    if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         return Err(BenchError::Backend(format!(
             "Failed to reset prefix cache: HTTP {status} — {body}. \
-             Is VLLM_SERVER_DEV_MODE=1 set on the server?"
+             Was the server started with --enable-cache-reset?"
         )));
     }
+    let body: serde_json::Value = resp.json().await?;
+    if body.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(BenchError::Backend(
+            "Prefix cache reset did not succeed; stopping the sweep".into(),
+        ));
+    }
+    tracing::info!(url = %url, "reset prefix cache");
     Ok(())
 }
 
@@ -63,7 +75,7 @@ pub async fn run_concurrency_sweep(
         );
 
         if base_config.reset_prefix_cache {
-            reset_prefix_cache(&base_config.base_url).await?;
+            reset_prefix_cache(base_config).await?;
         }
 
         let mut config = base_config.clone();
@@ -123,7 +135,7 @@ pub async fn run_multi_turn_concurrency_sweep(
         );
 
         if base_config.reset_prefix_cache {
-            reset_prefix_cache(&base_config.base_url).await?;
+            reset_prefix_cache(base_config).await?;
         }
 
         let mut config = base_config.clone();
@@ -188,7 +200,7 @@ pub async fn run_rate_sweep(base_config: &BenchConfig, values: &[f64]) -> Result
         );
 
         if base_config.reset_prefix_cache {
-            reset_prefix_cache(&base_config.base_url).await?;
+            reset_prefix_cache(base_config).await?;
         }
 
         let mut config = base_config.clone();
@@ -403,9 +415,97 @@ fn fmt_f64(v: Option<f64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::cli::BenchServeArgs;
+
+    #[tokio::test]
+    async fn prefix_cache_reset_requires_http_and_json_success() {
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: BenchServeArgs,
+        }
+
+        for (status, body, succeeds) in [
+            (200, r#"{"success": true}"#, true),
+            (200, r#"{"success": false}"#, false),
+            (200, "{}", false),
+            (200, "null", false),
+            (200, r#"{"success": "true"}"#, false),
+            (200, "not json", false),
+            (401, r#"{"success": true}"#, false),
+            (300, r#"{"success": true}"#, false),
+            (301, r#"{"success": true}"#, false),
+            (302, r#"{"success": true}"#, false),
+            (303, r#"{"success": true}"#, false),
+            (307, r#"{"success": true}"#, false),
+            (308, r#"{"success": true}"#, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (done, mut stopped) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                loop {
+                    let (mut stream, _) = tokio::select! {
+                        accepted = listener.accept() => accepted.unwrap(),
+                        _ = &mut stopped => break,
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        assert!(read > 0);
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let authorization: Vec<_> = request
+                        .lines()
+                        .filter_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("authorization").then(|| value.trim())
+                        })
+                        .collect();
+                    assert_eq!(authorization, ["Bearer test"]);
+                    let response_status = if requests.is_empty() { status } else { 200 };
+                    let response = format!(
+                        "HTTP/1.1 {response_status} test\r\nlocation: /redirected\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    requests.push(request.lines().next().unwrap().to_owned());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                requests
+            });
+            let base_url = format!("http://{address}/proxy");
+            let args = TestCli::parse_from([
+                "vllm-bench",
+                "--model",
+                "stub",
+                "--base-url",
+                &base_url,
+                "--header",
+                "Authorization=Bearer replaced",
+                "--header",
+                "aUtHoRiZaTiOn=Bearer test",
+            ])
+            .args;
+            let config = BenchConfig::from_args(&args).unwrap();
+            let result = reset_prefix_cache(&config).await;
+            done.send(()).unwrap();
+            let requests = server.await.unwrap();
+            assert_eq!(requests, ["POST /proxy/reset_prefix_cache HTTP/1.1"]);
+            assert_eq!(
+                result.is_ok(),
+                succeeds,
+                "status={status} body={body}: {result:?}"
+            );
+        }
+    }
 
     fn point(result_json: serde_json::Value) -> SweepPoint {
         let ss_request_throughput = ss_f64(&result_json, "request_throughput");

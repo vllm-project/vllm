@@ -18,6 +18,7 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - vllm/entrypoints/serve/
+  - vllm/benchmarks/sweep/
   - vllm/v1/engine/
   - tests/utils.py
   - tests/entrypoints/e2e/conftest.py
