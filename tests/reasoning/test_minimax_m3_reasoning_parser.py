@@ -494,3 +494,244 @@ def test_streaming_end_check_ignores_prompt_markers():
     assert parser.is_reasoning_end_streaming(
         prompt_ids + open_ids + closed_ids, closed_ids
     )
+
+
+# ---------------------------------------------------------------------------
+# A `<` inside content is literal and must not be held back (#77331)
+# ---------------------------------------------------------------------------
+
+
+def test_streaming_content_keeps_trailing_lt():
+    """The first delta ends with `<`, which could be the start of `<mm:think>`.
+
+    Only a *leading* `<mm:think>` opens a block, so the `<` is emitted as
+    content right away instead of being held back. Holding it back while still
+    ending the reasoning phase made the caller drop the character.
+    """
+    parser, tokenizer = make_parser()
+
+    reasoning, content, end_states = run_streaming(
+        parser,
+        tokenizer,
+        ["1 < 2 <", " 3"],
+    )
+
+    assert reasoning is None
+    assert content == "1 < 2 < 3"
+    # Content was already visible in the first delta, so reasoning ended there.
+    assert end_states == [True, True]
+
+
+def test_streaming_content_keeps_lt_before_tool_call_tag():
+    parser, tokenizer = make_parser()
+
+    reasoning, content, _ = run_streaming(
+        parser,
+        tokenizer,
+        ["<tool_call>\n<", 'invoke name="f">'],
+    )
+
+    assert reasoning is None
+    assert content == '<tool_call>\n<invoke name="f">'
+
+
+def test_streaming_waits_while_reply_is_marker_prefix():
+    """While the reply is still a prefix of `<mm:think>` the parser waits."""
+    parser, tokenizer = make_parser()
+
+    reasoning, content, end_states = run_streaming(
+        parser,
+        tokenizer,
+        ["<mm:", "think>reason</mm:think>answer"],
+    )
+
+    assert reasoning == "reason"
+    assert content == "answer"
+    assert end_states == [False, True]
+
+
+def test_streaming_lt_not_followed_by_marker_is_content():
+    """`<` followed by something else is content, with no delay."""
+    parser, tokenizer = make_parser()
+
+    reasoning, content, end_states = run_streaming(
+        parser,
+        tokenizer,
+        ["<", "b>bold</b>"],
+    )
+
+    assert reasoning is None
+    assert content == "<b>bold</b>"
+    assert end_states == [False, True]
+
+
+def test_streaming_held_back_end_marker_prefix_in_enabled_mode():
+    """Enabled mode starts inside reasoning and holds back a `</mm:think>`
+    prefix; reasoning must stay open until the next delta settles it."""
+    parser, tokenizer = make_parser({"thinking_mode": "enabled"})
+
+    reasoning, content, end_states = run_streaming(
+        parser,
+        tokenizer,
+        ["thinking </mm:", "think>answer"],
+    )
+
+    assert reasoning == "thinking "
+    assert content == "answer"
+    assert end_states == [False, True]
+
+
+def test_streaming_content_without_marker_prefix_still_ends_reasoning_phase():
+    """Control: a plain first delta still ends the reasoning phase at once."""
+    parser, tokenizer = make_parser()
+
+    reasoning, content, end_states = run_streaming(parser, tokenizer, ["a b", " c"])
+
+    assert reasoning is None
+    assert content == "a b c"
+    assert end_states == [True, True]
+
+
+def _compose_m3_parser(tokenizer, tools):
+    from vllm.parser.parser_manager import ParserManager
+
+    parser_cls = ParserManager._compose_parser(
+        tool_parser_name="minimax_m3",
+        reasoning_parser_name="minimax_m3",
+        enable_auto_tools=True,
+        model_name="MiniMaxAI/MiniMax-M3",
+        is_harmony=False,
+        tool_strict_level=None,
+        tokenizer=tokenizer,
+    )
+    return parser_cls(tokenizer, tools=tools)
+
+
+def _run_composed_stream(parser, tokenizer, request, chunks):
+    previous_text = ""
+    previous_token_ids: list[int] = []
+    content_parts: list[str] = []
+    names: list[str] = []
+    arguments: list[str] = []
+
+    for chunk in chunks:
+        delta_token_ids = tokenizer.encode(chunk)
+        delta = parser.parse_delta(
+            chunk,
+            delta_token_ids,
+            request,
+            prompt_token_ids=None,
+            finished=False,
+        )
+        if delta is not None:
+            if delta.content:
+                content_parts.append(delta.content)
+            for tool_call in delta.tool_calls or []:
+                if tool_call.function is not None:
+                    if tool_call.function.name:
+                        names.append(tool_call.function.name)
+                    if tool_call.function.arguments:
+                        arguments.append(tool_call.function.arguments)
+        previous_text += chunk
+        previous_token_ids += delta_token_ids
+
+    return "".join(content_parts), "".join(names), "".join(arguments)
+
+
+M3_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        },
+    }
+]
+
+M3_TOOL_CALL = (
+    "]<]minimax[>[<tool_call>\n"
+    ']<]minimax[>[<invoke name="get_weather">'
+    "]<]minimax[>[<city>Paris]<]minimax[>[</city>"
+    "]<]minimax[>[</invoke>\n"
+    "]<]minimax[>[</tool_call>"
+)
+
+
+@pytest.mark.parametrize(
+    "split_at",
+    [
+        pytest.param(M3_TOOL_CALL.index("<invoke") + 1, id="after_lt_of_invoke"),
+        pytest.param(M3_TOOL_CALL.index("<city>") + 1, id="after_lt_of_city"),
+        pytest.param(M3_TOOL_CALL.index("</invoke>") + 2, id="after_lt_slash"),
+    ],
+)
+def test_composed_parser_keeps_tool_call_split_inside_marker(split_at):
+    """End-to-end through the composed parser: a delta boundary inside a
+    `<...>` tag used to lose the `<` and with it the whole tool call."""
+    tokenizer = SplitMiniMaxM3Tokenizer()
+    parser = _compose_m3_parser(tokenizer, M3_TOOLS)
+    request = ChatCompletionRequest(
+        model="MiniMaxAI/MiniMax-M3", messages=[], tools=M3_TOOLS
+    )
+
+    content, names, arguments = _run_composed_stream(
+        parser, tokenizer, request, [M3_TOOL_CALL[:split_at], M3_TOOL_CALL[split_at:]]
+    )
+
+    assert content == ""
+    assert names == "get_weather"
+    assert arguments == '{"city": "Paris"}'
+
+
+def test_composed_parser_keeps_plain_text_trailing_lt():
+    tokenizer = SplitMiniMaxM3Tokenizer()
+    parser = _compose_m3_parser(tokenizer, None)
+    request = ChatCompletionRequest(model="MiniMaxAI/MiniMax-M3", messages=[])
+
+    content, names, arguments = _run_composed_stream(
+        parser, tokenizer, request, ["1 < 2 <", " 3"]
+    )
+
+    assert content == "1 < 2 < 3"
+    assert names == "" and arguments == ""
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param(
+            ["<mm:thi", "nk>reason</mm:think>answer"], id="split_start_marker"
+        ),
+        pytest.param(["<mm:think>reason</mm:th", "ink>answer"], id="split_end_marker"),
+    ],
+)
+def test_composed_parser_keeps_reasoning_block_split_inside_marker(chunks):
+    """Reasoning that really is a block still parses when the marker is split."""
+    tokenizer = SplitMiniMaxM3Tokenizer()
+    parser = _compose_m3_parser(tokenizer, None)
+    request = ChatCompletionRequest(model="MiniMaxAI/MiniMax-M3", messages=[])
+
+    previous_text = ""
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+
+    for chunk in chunks:
+        delta = parser.parse_delta(
+            chunk,
+            tokenizer.encode(chunk),
+            request,
+            prompt_token_ids=None,
+            finished=False,
+        )
+        if delta is not None:
+            if delta.reasoning:
+                reasoning_parts.append(delta.reasoning)
+            if delta.content:
+                content_parts.append(delta.content)
+        previous_text += chunk
+
+    assert "".join(reasoning_parts) == "reason"
+    assert "".join(content_parts) == "answer"
