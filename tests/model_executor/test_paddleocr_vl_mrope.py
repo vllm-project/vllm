@@ -23,10 +23,8 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 @pytest.fixture(autouse=True, scope="module")
 def _force_cpu_default_device():
-    original = torch.get_default_device()
-    torch.set_default_device("cpu")
-    yield
-    torch.set_default_device(original)
+    with torch.device("cpu"):
+        yield
 
 
 @dataclass(slots=True)
