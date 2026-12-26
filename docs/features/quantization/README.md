@@ -81,10 +81,9 @@ A quantized checkpoint (or `--quantization` / `--quantization-config`) requests 
 MarlinExperts runs QuantKey(...) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
 ```
 
-For packed compressed-tensors and AutoRound MXFP4 MoE checkpoints that declare
-MXFP4 activations, `--moe-backend auto` tries native MXFP4 activation kernels,
-then native BF16 activation kernels, then MXFP4 emulation. This order applies
-when using the checkpoint's activation scheme with strict mode disabled.
+For MXFP4 MoE checkpoints and activation overrides, `--moe-backend auto` tries
+kernels matching the requested activation scheme, then native BF16 activation
+kernels (when strict mode is disabled), then MXFP4 emulation.
 Outside strict mode, Humming uses BF16 for checkpoint-default MXFP4
 activations on CUDA GPUs older than SM100. Explicitly requesting MXFP4
 activations with Humming requires SM100 or newer, and explicitly requesting
