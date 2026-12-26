@@ -8,6 +8,7 @@ The attention reference uses scale-after-add relative bias::
     rel_bias(i, j, h) = rel_logits[i, h, i - j] if 0 <= i - j < rel_extent else 0
 """
 
+from functools import partial
 from types import SimpleNamespace
 from typing import cast
 
@@ -725,15 +726,20 @@ def test_inkling2_reload_refills_rel_proj(is_local):
 
     proj = torch.randn(16, REL_EXTENT, device="cuda").bfloat16()
     layer = cast(
-        Inkling2Attention, SimpleNamespace(rel_logits_proj=proj, is_local=is_local)
+        Inkling2Attention,
+        SimpleNamespace(
+            rel_logits_proj=proj, is_local=is_local, use_unified_attention=True
+        ),
     )
     Inkling2Attention.process_weights_after_loading(layer)
-    captured = layer.rel_proj_shifted
+    captured, captured_t = layer.rel_proj_shifted, layer.rel_proj_t
     proj.copy_(torch.randn_like(proj))
     Inkling2Attention.process_weights_after_loading(layer)
     assert layer.rel_proj_shifted is captured
     expected = shift_rel_proj(proj, is_local)
     torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+    # AITER's unified attention reads the transposed projection.
+    assert layer.rel_proj_t is captured_t and torch.equal(captured_t, proj.t())
 
 
 @requires_rocm
@@ -914,3 +920,213 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     expected = _gated_reference(batch, seqs, window_left)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
     assert (out[nt:] == 0).all()
+
+
+_UA_DR, _UA_W, _UA_NC = 16, 4, 4
+
+
+def _ua_batch(reqs, heads, kv_heads, page, num_padding=0):
+    """Prologue inputs for `reqs` ((cached prefix, new tokens) per request),
+    with q/r/gate/sinks as row-strided views of one projection as in the
+    model, then `num_padding` CUDA-graph padding tokens (slots -1); prefix
+    keys and conv rows are random cache content."""
+    g = torch.Generator(device="cuda").manual_seed(0)
+
+    def rnd(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=g, device="cuda") * scale).bfloat16()
+
+    D, DR, NC = HEAD_DIM, _UA_DR, _UA_NC
+    max_blocks = max(-(-(p + n) // page) for p, n in reqs) + 1
+    bt = torch.arange(len(reqs) * max_blocks, dtype=torch.int32, device="cuda")
+    bt = bt.view(len(reqs), max_blocks) + 1
+    cmax = max(-(-(p + n) // NC) for p, n in reqs) + 1
+    cbt = torch.arange(len(reqs) * cmax, dtype=torch.int32, device="cuda")
+    cbt = cbt.view(len(reqs), cmax) + 1
+    pos, seq, slot, cslot, qs, cu, sl = [], [], [], [], [], [0], []
+    for i, (p, n) in enumerate(reqs):
+        for x in range(p, p + n):
+            pos.append(x)
+            seq.append(i)
+            qs.append(cu[-1])
+            slot.append(int(bt[i, x // page]) * page + x % page)
+            cslot.append(int(cbt[i, x // NC]) * NC + x % NC)
+        cu.append(cu[-1] + n)
+        sl.append(p + n)
+    T, H = cu[-1], heads
+    pos += [0] * num_padding
+    seq += [0] * num_padding
+    qs += [0] * num_padding
+    slot += [-1] * num_padding
+    cslot += [-1] * num_padding
+    N = T + num_padding
+    proj_out = rnd(N, 2 * H * D + H * DR + H + 2)  # q | r | gate | sinks | pad
+    kv = rnd(N, 2 * kv_heads * D)
+    t = lambda v, dtype: torch.tensor(v, dtype=dtype, device="cuda")  # noqa: E731
+    return dict(
+        T=T,
+        N=N,
+        heads=H,
+        q=proj_out[:, : H * D].view(N, H, D),
+        r=proj_out[:, H * D : H * D + H * DR].view(N, H, DR),
+        gate=proj_out[:, H * D + H * DR : 2 * H * D + H * DR],
+        sinks=proj_out[:, 2 * H * D + H * DR : 2 * H * D + H * DR + H],
+        k=kv[:, : kv_heads * D],
+        v=kv[:, kv_heads * D :],
+        kvc=rnd(len(reqs) * max_blocks + 1, kv_heads, page, 2 * D),
+        conv=rnd(len(reqs) * cmax + 1, kv_heads, NC, 2 * D),
+        bt=bt,
+        cbt=cbt,
+        pos=t(pos, torch.int64),
+        seq=t(seq, torch.int32),
+        slot=t(slot, torch.int64),
+        cslot=t(cslot, torch.int64),
+        qs=t(qs, torch.int32),
+        cu=t(cu, torch.int32),
+        sl=t(sl, torch.int32),
+        maxq=max(n for _, n in reqs),
+        q_scale=1 + 0.1 * rnd(H, D),
+        r_scale=1 + 0.1 * rnd(H, DR),
+        proj=rnd(DR, REL_EXTENT, scale=0.5),
+        kw=rnd(kv_heads * D, _UA_W, scale=0.3),
+        vw=rnd(kv_heads * D, _UA_W, scale=0.3),
+    )
+
+
+def _unified_supported() -> bool:
+    if not _rocm_supported:
+        return False
+    try:
+        from aiter.ops.triton.attention.unified_attention import rel_bias_supported
+    except ImportError:
+        return False
+    return rel_bias_supported(
+        head_size=HEAD_DIM, num_query_heads=6, num_kv_heads=1, d_rel=16, block_size=256
+    )
+
+
+requires_unified = pytest.mark.skipif(
+    not _unified_supported(),
+    reason="needs gfx950 and an AITER with relative-bias unified attention",
+)
+
+
+def _attention_layer(c, unified, local, kv_heads):
+    """An `Inkling2Attention` stand-in with its own copy of the caches."""
+    from vllm.models.inkling2.amd.attention import Inkling2Attention
+    from vllm.models.inkling2.amd.ops.sconv import shift_rel_proj
+
+    layer = SimpleNamespace(
+        prefix="attn", use_unified_attention=unified, is_local=local,
+        num_heads=c["heads"], num_kv_heads=kv_heads, head_dim=HEAD_DIM,
+        d_rel=_UA_DR, rel_extent=REL_EXTENT, window=REL_EXTENT - 1 if local else -1,
+        scaling=HEAD_DIM**-0.5, max_decode_query_len=8, qk_clip=22.6, rel_clip=8.0,
+        eps=1e-6, q_scale=c["q_scale"], r_scale=c["r_scale"],
+        rel_proj_shifted=shift_rel_proj(c["proj"], local),
+        rel_proj_t=c["proj"].t().contiguous(),
+        k_sconv=SimpleNamespace(conv_weight=c["kw"]),
+        v_sconv=SimpleNamespace(conv_weight=c["vw"]),
+        conv_states=(SimpleNamespace(prefix="conv", kv_cache=c["conv"].clone()),),
+        kv_cache=c["kvc"].clone(), pass_caches=(),
+    )  # fmt: skip
+    attn = cast(Inkling2Attention, layer)
+    for name in (
+        "_pass_cache", "_split_kv_cache", "_rel_attention", "_unified_attention"
+    ):  # fmt: skip
+        setattr(layer, name, partial(getattr(Inkling2Attention, name), attn))
+    return attn
+
+
+@requires_rocm
+@requires_unified
+@pytest.mark.parametrize("heads,kv_heads,page", [(6, 1, 256), (24, 4, 64)])
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize(
+    "reqs,num_decodes",
+    [
+        ([(2300, 1), (40, 1), (9000, 1)], 3),
+        ([(2300, 8), (40, 3)], 2),
+        ([(0, 3000), (700, 1500), (4000, 64)], 0),
+        ([(2300, 1), (900, 1), (0, 2048)], 2),
+        # Long enough for the decodes to get their own launch on full layers.
+        ([(20000, 1), (900, 1), (0, 2048)], 2),
+    ],
+    ids=["decode", "verify", "prefill", "mixed", "mixed-long"],
+)
+@pytest.mark.parametrize("graph", [False, True])
+@torch.inference_mode()
+def test_inkling2_unified_attention_matches_own_kernels(
+    monkeypatch, heads, kv_heads, page, local, reqs, num_decodes, graph
+):
+    """`Inkling2Attention._attention` on AITER's unified attention against
+    Inkling2's kernels, eager and replayed from a CUDA graph: same KV cache, outputs
+    within the bf16 rounding of the bias, padding tokens zero."""
+    from vllm.models.inkling2.amd import attention as amd_attention
+    from vllm.models.inkling2.amd import sconv as amd_sconv
+    from vllm.models.inkling2.amd.ops.attention import compute_log_scaling_tau
+
+    if graph and num_decodes != len(reqs):
+        pytest.skip("only decode batches run in full graphs")
+    c = _ua_batch(reqs, heads, kv_heads, page, num_padding=5)
+    T, N = c["T"], c["N"]
+    # As the model runner pads a graph's batch: empty requests without keys.
+    pad = (lambda t, v: torch.cat([t, t.new_full((5, *t.shape[1:]), v)])) if graph else (
+        lambda t, v: t
+    )  # fmt: skip
+    md = SimpleNamespace(
+        num_decode_reqs=num_decodes,
+        num_decode_tokens=sum(n for _, n in reqs[:num_decodes]),
+        slot_mapping=c["slot"],
+        query_start_loc=pad(c["cu"], T),
+        seq_lens=pad(c["sl"], 0),
+        block_table=pad(c["bt"], 0),
+        num_actual_tokens=T,
+        max_query_len=c["maxq"],
+        max_seq_len=1 << 20 if graph else int(c["sl"].max()),
+    )
+    conv_md = SimpleNamespace(
+        block_table=c["cbt"],
+        seq_idx=c["seq"],
+        slot_mapping=c["cslot"],
+        query_start=c["qs"],
+    )
+    context = SimpleNamespace(attn_metadata={"attn": md, "conv": conv_md})
+    for module in (amd_attention, amd_sconv):
+        monkeypatch.setattr(module, "get_forward_context", lambda: context)
+    tau = None if local else compute_log_scaling_tau(c["pos"], 8192, 0.1)
+
+    def run(unified):
+        attn = _attention_layer(c, unified, local, kv_heads)
+        shape = (N, heads * HEAD_DIM)
+        out = torch.full(shape, float("nan"), dtype=torch.bfloat16, device="cuda")
+
+        def forward():
+            amd_attention.Inkling2Attention._attention(
+                attn, c["pos"], c["q"], c["r"], c["gate"], c["sinks"], c["k"], c["v"],
+                None, None, tau, out,
+            )  # fmt: skip
+
+        forward()
+        if graph:
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph):
+                forward()
+            out.fill_(float("nan"))
+            cuda_graph.replay()
+        return out, attn.kv_cache
+
+    ref, ref_kv = run(unified=False)
+    out, kv = run(unified=True)
+    assert torch.equal(kv, ref_kv)
+    assert (out[T:] == 0).all() and torch.isfinite(out).all()
+    err = ((out[:T].float() - ref[:T].float()).norm() / ref[:T].float().norm()).item()
+    assert err < 1.5e-2, err
+
+
+@requires_rocm
+def test_inkling2_unified_attention_selection():
+    """On wherever AITER has the relative bias and takes the layer."""
+    from vllm.models.inkling2.amd.attention import _use_unified_attention
+
+    assert _use_unified_attention(HEAD_DIM, 6, 1, 16, 256) == _unified_supported()
+    assert not _use_unified_attention(HEAD_DIM, 4, 4, 16, 256)  # GQA ratio 1
+    assert not _use_unified_attention(HEAD_DIM, 6, 1, 32, 256)
