@@ -721,7 +721,10 @@ def parse_chat_message_content(
     return result
 
 
-def _postprocess_messages(messages: list[ConversationMessage]) -> None:
+def _postprocess_messages(
+    messages: list[ConversationMessage],
+    parse_tool_call_arguments: bool = True,
+) -> None:
     # per the Transformers docs & maintainers, tool call arguments in
     # assistant-role messages with tool_calls need to be dicts not JSON str -
     # this is how tool-use chat templates will expect them moving forwards
@@ -754,6 +757,12 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
                         "of type 'function'.",
                         parameter="tool_calls",
                     )
+
+                if not parse_tool_call_arguments:
+                    # Renderers whose encoder parses `arguments` itself
+                    # (Kimi K3) need the string exactly as the client sent
+                    # it, with its literals, spacing and invalid JSON kept.
+                    continue
 
                 # if arguments is None or empty string, set to {}
                 if content := function.get("arguments"):
@@ -803,6 +812,7 @@ def parse_chat_messages(
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    parse_tool_call_arguments: bool = True,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -830,7 +840,7 @@ def parse_chat_messages(
 
         conversation.extend(sub_messages)
 
-    _postprocess_messages(conversation)
+    _postprocess_messages(conversation, parse_tool_call_arguments)
 
     mm_data, mm_uuids = mm_tracker.resolve_items()
 
@@ -844,6 +854,7 @@ async def parse_chat_messages_async(
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    parse_tool_call_arguments: bool = True,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -871,7 +882,7 @@ async def parse_chat_messages_async(
 
         conversation.extend(sub_messages)
 
-    _postprocess_messages(conversation)
+    _postprocess_messages(conversation, parse_tool_call_arguments)
 
     mm_data, mm_uuids = await mm_tracker.resolve_items()
 
