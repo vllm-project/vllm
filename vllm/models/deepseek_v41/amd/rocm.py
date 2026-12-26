@@ -55,7 +55,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import _ON_GFX950, on_gfx1250
+from vllm.platforms.rocm import _ON_GFX950, on_gfx1250, on_mi300x
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
@@ -111,7 +111,9 @@ def _mla_query_small_m_op() -> ModuleType | None:
     from vllm._aiter_ops import rocm_aiter_ops
 
     if envs.VLLM_BATCH_INVARIANT or not (
-        rocm_aiter_ops.is_linear_enabled() and rocm_aiter_ops.is_mla_enabled()
+        rocm_aiter_ops.is_linear_enabled()
+        and rocm_aiter_ops.is_mla_enabled()
+        and on_mi300x()
     ):
         return None
     try:

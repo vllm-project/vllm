@@ -340,7 +340,9 @@ def test_one_launch_query_in_a_graph_and_out_of_range(aiter_gemm, query_layer):
 
 
 def test_no_copy_for_layers_that_cannot_use_it(aiter_gemm, query_layer, monkeypatch):
+    mi325x = staticmethod(lambda device_id=0: "AMD_Instinct_MI325X")
     for owner, name, value in (
+        (type(current_platform), "get_device_name", mi325x),
         (query_layer, "n_local_heads", 8),
         (query_layer, "indexer", object()),
         (query_layer.wq_b, "_small_m_weight", None),
