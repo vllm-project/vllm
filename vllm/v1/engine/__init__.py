@@ -280,6 +280,9 @@ class EngineCoreRequest(
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
 
+    # Each suffix forms an independent request with prompt_token_ids as its prefix.
+    prompt_suffix_token_ids: list[list[int]] | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""
