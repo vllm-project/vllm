@@ -1177,6 +1177,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             metrics_info["engine"] = str(engine_index)
             info_gauge.labels(**metrics_info).set(1)
 
+    @staticmethod
+    def _set_scheduler_gauge(gauge: Gauge, value: float, snapshot_time: float) -> None:
+        if isinstance(gauge, Gauge):
+            # Gauge.set stamps the frontend write time in mostrecent mode.
+            gauge._value.set(float(value), timestamp=snapshot_time)
+        else:
+            gauge.set(value)
+
     def record(
         self,
         scheduler_stats: SchedulerStats | None,
@@ -1186,28 +1194,43 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if scheduler_stats is not None:
+            snapshot_time = scheduler_stats.snapshot_time
             self.counter_num_preempted_reqs[engine_idx].inc(
                 scheduler_stats.num_preempted_reqs
             )
-            self.gauge_scheduler_running[engine_idx].set(
-                scheduler_stats.num_running_reqs
+            self._set_scheduler_gauge(
+                self.gauge_scheduler_running[engine_idx],
+                scheduler_stats.num_running_reqs,
+                snapshot_time,
             )
             total_waiting = (
                 scheduler_stats.num_waiting_reqs
                 + scheduler_stats.num_skipped_waiting_reqs
             )
-            self.gauge_scheduler_waiting[engine_idx].set(total_waiting)
-            self.gauge_waiting_by_reason[WAITING_REASON_CAPACITY][engine_idx].set(
-                scheduler_stats.num_waiting_reqs
+            self._set_scheduler_gauge(
+                self.gauge_scheduler_waiting[engine_idx], total_waiting, snapshot_time
             )
-            self.gauge_waiting_by_reason[WAITING_REASON_DEFERRED][engine_idx].set(
-                scheduler_stats.num_skipped_waiting_reqs
+            self._set_scheduler_gauge(
+                self.gauge_waiting_by_reason[WAITING_REASON_CAPACITY][engine_idx],
+                scheduler_stats.num_waiting_reqs,
+                snapshot_time,
+            )
+            self._set_scheduler_gauge(
+                self.gauge_waiting_by_reason[WAITING_REASON_DEFERRED][engine_idx],
+                scheduler_stats.num_skipped_waiting_reqs,
+                snapshot_time,
             )
             for stage, gauges in self.gauge_kv_fetch_by_stage.items():
-                gauges[engine_idx].set(
-                    scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
+                self._set_scheduler_gauge(
+                    gauges[engine_idx],
+                    scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0),
+                    snapshot_time,
                 )
-            self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+            self._set_scheduler_gauge(
+                self.gauge_kv_cache_usage[engine_idx],
+                scheduler_stats.kv_cache_usage,
+                snapshot_time,
+            )
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries

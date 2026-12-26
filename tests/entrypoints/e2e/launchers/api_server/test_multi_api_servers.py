@@ -54,11 +54,9 @@ async def client(server):
         yield async_client
 
 
-# Runs first, while the server has not served any request yet.
-def test_scheduler_gauges_before_first_request(server: RemoteOpenAIServer) -> None:
+def assert_scheduler_gauges_idle(server: RemoteOpenAIServer) -> None:
     engines = [str(rank) for rank in range(int(DP_SIZE))]
     expected = {(name, engine): 0 for name in SCHEDULER_GAUGES for engine in engines}
-    # API server 0 records the engines' initial stats shortly after startup.
     deadline = time.monotonic() + 30
     while True:
         text = requests.get(server.url_for("metrics"), timeout=10).text
@@ -72,6 +70,11 @@ def test_scheduler_gauges_before_first_request(server: RemoteOpenAIServer) -> No
             break
         time.sleep(1)
     assert samples == expected
+
+
+# Runs first, while the server has not served any request yet.
+def test_scheduler_gauges_before_first_request(server: RemoteOpenAIServer) -> None:
+    assert_scheduler_gauges_idle(server)
 
 
 @pytest.mark.asyncio
@@ -124,6 +127,8 @@ async def test_single_completion(
     results = await asyncio.gather(*tasks)
     assert len(results) == num_requests
     assert all(completion is not None for completion in results)
+
+    await asyncio.to_thread(assert_scheduler_gauges_idle, server)
 
     # Check request balancing via Prometheus metrics if DP_SIZE > 1
     check_request_balancing(server, int(DP_SIZE))
