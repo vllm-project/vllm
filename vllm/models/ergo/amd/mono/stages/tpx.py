@@ -220,8 +220,9 @@ def run_ug(c, nu):
     total = nu * ug_groups(c["tp"])
     last = total - 1
     task = c["bid"]
-    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     X.xq_to_lds(c)
+    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
+    X.xq_wait(X.UG_LOADS)
     half = fx.Int32(0)
     while task + BLOCKS < total:
         nxt = ug_loads(c, task + BLOCKS)
