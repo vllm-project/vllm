@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -2441,6 +2442,16 @@ def ihc_boundary(
     )
 
 
+DSV41_WO_A_SM120_LARGE_SM_THRESHOLD = 128
+
+
+@cache
+def _cuda_sm_count(device_index: int) -> int:
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
 def dsv41_fused_inv_rope_wo_a_sm120_supported(
     num_tokens: int,
     groups: int,
@@ -2448,6 +2459,7 @@ def dsv41_fused_inv_rope_wo_a_sm120_supported(
     heads_per_group: int,
     nope_dim: int,
     rope_dim: int,
+    device_index: int | None = None,
 ) -> bool:
     if (
         (heads_per_group, nope_dim, rope_dim) != (8, 448, 64)
@@ -2460,7 +2472,12 @@ def dsv41_fused_inv_rope_wo_a_sm120_supported(
     if num_tokens == 1:
         return total_out_rows <= 2048
     if num_tokens == 2:
-        return groups >= 2 and total_out_rows <= 2048
+        idx = 0 if device_index is None else device_index
+        return (
+            groups >= 2
+            and total_out_rows <= 2048
+            and _cuda_sm_count(idx) >= DSV41_WO_A_SM120_LARGE_SM_THRESHOLD
+        )
     return False
 
 

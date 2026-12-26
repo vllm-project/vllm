@@ -1554,6 +1554,7 @@ def test_b12x_mxfp8_grouped_o_proj_matches_emulation_compile_and_graph():
 
 @pytest.mark.parametrize(
     (
+        "sm_count",
         "groups",
         "out_per_group",
         "tokens",
@@ -1564,19 +1565,26 @@ def test_b12x_mxfp8_grouped_o_proj_matches_emulation_compile_and_graph():
         "expect_fast",
     ),
     [
-        (1, 1024, 1, 8, 448, 64, True, True),
-        (1, 1024, 2, 8, 448, 64, True, False),
-        (2, 1024, 1, 8, 448, 64, True, True),
-        (2, 1024, 2, 8, 448, 64, True, True),
-        (2, 1024, 3, 8, 448, 64, True, False),
-        (4, 1024, 1, 8, 448, 64, True, False),
-        (8, 1024, 1, 8, 448, 64, True, False),
-        (2, 1024, 1, 4, 448, 64, True, False),
-        (2, 1024, 1, 8, 448, 64, False, False),
+        (188, 1, 1024, 1, 8, 448, 64, True, True),
+        (48, 1, 1024, 1, 8, 448, 64, True, True),
+        (188, 1, 1024, 2, 8, 448, 64, True, False),
+        (188, 2, 1024, 1, 8, 448, 64, True, True),
+        (48, 2, 1024, 1, 8, 448, 64, True, True),
+        # G=2, T=2 wins on >=128-SM SM120, while 48-SM GB10 takes b12x Tensor-Core MMA.
+        (188, 2, 1024, 2, 8, 448, 64, True, True),
+        (128, 2, 1024, 2, 8, 448, 64, True, True),
+        (127, 2, 1024, 2, 8, 448, 64, True, False),
+        (48, 2, 1024, 2, 8, 448, 64, True, False),
+        (188, 2, 1024, 3, 8, 448, 64, True, False),
+        (188, 4, 1024, 1, 8, 448, 64, True, False),
+        (188, 8, 1024, 1, 8, 448, 64, True, False),
+        (188, 2, 1024, 1, 4, 448, 64, True, False),
+        (188, 2, 1024, 1, 8, 448, 64, False, False),
     ],
 )
 def test_b12x_mxfp8_bmm_inv_rope_sm120_fast_path_dispatch(
     monkeypatch,
+    sm_count: int,
     groups: int,
     out_per_group: int,
     tokens: int,
@@ -1594,6 +1602,7 @@ def test_b12x_mxfp8_bmm_inv_rope_sm120_fast_path_dispatch(
         else types.SimpleNamespace()
     )
     monkeypatch.setattr(torch.ops, "_C", fake_c)
+    monkeypatch.setattr(b12x_bmm_mod.ops, "_cuda_sm_count", lambda _idx: sm_count)
 
     called: list[str] = []
     monkeypatch.setattr(
@@ -1657,6 +1666,7 @@ def test_b12x_mxfp8_sm120_fused_inv_rope_wo_a_matches_emulation_compile_and_grap
     if not hasattr(torch.ops._C, "dsv41_fused_inv_rope_wo_a_sm120"):
         pytest.skip("SM120 dsv41_fused_inv_rope_wo_a_sm120 op not compiled")
 
+    from vllm import _custom_ops as ops
     from vllm.model_executor.kernels.linear.mxfp8.emulation import (
         EmulationMxfp8LinearKernel,
     )
@@ -1733,7 +1743,16 @@ def test_b12x_mxfp8_sm120_fused_inv_rope_wo_a_matches_emulation_compile_and_grap
         cos = torch.nn.functional.cosine_similarity(
             ref.float().flatten(), got_eager.float().flatten(), dim=0
         ).item()
-        min_cos = 0.9999 if (tokens == 1 or (tokens == 2 and n_groups == 2)) else 0.999
+        used_fast = ops.dsv41_fused_inv_rope_wo_a_sm120_supported(
+            tokens,
+            n_groups,
+            o_lora_rank,
+            heads_per_group,
+            nope_dim,
+            rope_dim,
+            o_t.device.index,
+        )
+        min_cos = 0.9999 if used_fast else 0.999
         assert cos > min_cos
 
     # CUDA Graph capture & allocation-free replay at T=1
