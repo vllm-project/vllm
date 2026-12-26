@@ -117,85 +117,85 @@ _KERNELS = {
 _KERNELS_SM107 = {
     (True, 8): (
         (
-            "t128x8x512_s5_et128x8_m128x8x128_c1x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x8x512_s5_et128x8_m128x8x128_c1x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (True, 16): (
         (
-            "t128x16x512_s5_et128x16_m256x16x128_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x16x512_s5_et128x16_m256x16x128_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (True, 32): (
         (
-            "t128x32x512_s5_et128x32_m256x32x128_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x32x512_s5_et128x32_m256x32x128_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (True, 64): (
         (
-            "t128x64x512_s4_et128x64_m256x64x128_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x64x512_s4_et128x64_m256x64x128_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (True, 128): (
         (
-            "t128x128x256_s6_et128x128_m256x128x128_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x128x256_s6_et128x128_m256x128x128_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (True, 256): (
         (
-            "t128x256x256_s5x5x5x5x1x1_et128x64_m256x256x128_c2x1x1_rM_TN_transOut_"
-            "schPdx3_biasFp32M_fCp_tmOv_bN_rgTma_clmp_dynB_sm107a"
+            "t128x256x256_s5x5x5x5x1x1_et128x64_m256x256x128_c2x1x1_rM_TN_transO_"
+            "schPdx3_bFp32M_fCp_tmOv_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (False, 8): (
         (
-            "t128x8x512_s3_et128x8_m128x8x64_c1x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x8x512_s3_et128x8_m128x8x64_c1x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (False, 16): (
         (
-            "t128x16x256_s6_et128x16_m256x16x64_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x16x256_s6_et128x16_m256x16x64_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (False, 32): (
         (
-            "t128x32x256_s4_et128x32_m256x32x64_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x32x256_s4_et128x32_m256x32x64_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (False, 64): (
         (
-            "t128x64x256_s4_et128x64_m256x64x64_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x64x256_s4_et128x64_m256x64x64_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (False, 128): (
         (
-            "t128x128x256_s4_et128x64_m256x128x64_c2x1x1_rM_TN_transOut_schPd2x1x2x3_"
-            "biasFp32M_bN_rgTma_clmp_dynB_sm107a"
+            "t128x128x256_s4_et128x64_m256x128x64_c2x1x1_rM_TN_transO_schPd2x1x2x3_"
+            "bFp32M_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,
     (False, 256): (
         (
-            "t128x256x128_s5x5x5x5x1x1_et128x64_m256x256x64_c2x1x1_rM_TN_transOut_"
-            "schPdx3_biasFp32M_fCp_tmOv_bN_rgTma_clmp_dynB_sm107a"
+            "t128x256x128_s5x5x5x5x1x1_et128x64_m256x256x64_c2x1x1_rM_TN_transO_"
+            "schPdx3_bFp32M_fCp_tmOv_bN_rgTma_clmp_dynB_sm107a"
         ),
     )
     * 2,

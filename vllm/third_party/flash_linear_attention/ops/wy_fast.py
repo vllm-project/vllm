@@ -14,6 +14,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
+from .utils import use_cdna3_launchers
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
@@ -117,7 +118,7 @@ def recompute_w_u_fwd(
     BV = 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    recompute_w_u_fwd_kernel[(NT, B * H)](
+    args = dict(
         k=k,
         v=v,
         beta=beta,
@@ -136,4 +137,11 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
     )
+    if use_cdna3_launchers:
+        from .cdna3 import recompute_w_u_fwd_cdna3
+
+        return recompute_w_u_fwd_cdna3(
+            **args, num_chunks=NT, num_batch_heads=B * H, device=k.device.index
+        )
+    recompute_w_u_fwd_kernel[(NT, B * H)](**args)
     return w, u

@@ -35,7 +35,7 @@ from tests.kernels.utils import _assert_deterministic
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950
+from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950, on_gfx1250
 from vllm.utils.torch_utils import set_random_seed
 
 pytestmark = pytest.mark.skipif(
@@ -223,7 +223,9 @@ def ref_moe_forward(
         gate_up = expanded[expert_mask] @ w1_f[expert_idx].T
         gate = gate_up[:, :intermediate_dim]
         up = gate_up[:, intermediate_dim:]
-        if activation == "silu":
+        if activation == "relu2":
+            act = F.relu(gate_up).square()
+        elif activation == "silu":
             if swiglu_limit is not None:
                 gate = gate.clamp(max=swiglu_limit)
                 up = up.clamp(-swiglu_limit, swiglu_limit)
@@ -327,6 +329,7 @@ def _make_aiter_mxfp4_moe_case(
     num_experts: int,
     topk: int,
     seed: int,
+    activation: str = "SWIGLUOAI",
 ) -> AiterMxfp4MoeCase:
     from triton_kernels.numerics_details.mxfp import (
         downcast_to_mxfp,
@@ -334,6 +337,10 @@ def _make_aiter_mxfp4_moe_case(
     )
 
     from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
@@ -344,9 +351,10 @@ def _make_aiter_mxfp4_moe_case(
     set_random_seed(seed)
 
     hidden_states = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16)
+    relu2 = activation == "RELU2_NO_MUL"
     w1 = torch.randn(
         num_experts,
-        intermediate_dim * 2,
+        intermediate_dim if relu2 else intermediate_dim * 2,
         hidden_dim,
         dtype=torch.bfloat16,
     ) / math.sqrt(hidden_dim)
@@ -366,32 +374,47 @@ def _make_aiter_mxfp4_moe_case(
     w1_ref = upcast_from_mxfp(w1_q, w1_scale, torch.bfloat16, axis=-1)
     w2_ref = upcast_from_mxfp(w2_q, w2_scale, torch.bfloat16, axis=-1)
 
-    (
-        w1_kernel,
-        w2_kernel,
-        w1_scale_kernel,
-        w2_scale_kernel,
-        _,
-        _,
-    ) = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
-        mxfp4_backend=Mxfp4MoeBackend.AITER,
-        layer=torch.nn.Module(),
-        # w13 rows must be gpt-oss-interleaved; the converter de-interleaves them
-        # back to the contiguous gate/up blocks that ``w1_ref`` / ``ref_moe_forward``
-        # use. w2 has no gate/up split, so it stays as-is.
-        w13_weight=_interleave_gate_up_rows(w1_q),
-        w2_weight=w2_q.clone(),
-        w13_weight_scale=_interleave_gate_up_rows(w1_scale),
-        w2_weight_scale=w2_scale.clone(),
-    )
-
     moe_config = make_dummy_moe_config(
         num_experts=num_experts,
         experts_per_token=topk,
         hidden_dim=hidden_dim,
         intermediate_size=intermediate_dim,
         in_dtype=torch.bfloat16,
+        activation=MoEActivation[activation],
     )
+    if relu2:
+        layer = torch.nn.Module()
+        layer.moe_config = moe_config
+        (
+            w1_kernel,
+            w2_kernel,
+            w1_scale_kernel,
+            w2_scale_kernel,
+            _,
+            _,
+        ) = AiterMxfp4Experts.prepare_mxfp4_weights(
+            layer, w1_q, w2_q, w1_scale, w2_scale, None, None, None
+        )
+    else:
+        (
+            w1_kernel,
+            w2_kernel,
+            w1_scale_kernel,
+            w2_scale_kernel,
+            _,
+            _,
+        ) = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=Mxfp4MoeBackend.AITER,
+            layer=torch.nn.Module(),
+            # w13 rows must be gpt-oss-interleaved; the converter de-interleaves
+            # them back to the contiguous gate/up blocks that ``w1_ref`` /
+            # ``ref_moe_forward`` use. w2 has no gate/up split, so it stays as-is.
+            w13_weight=_interleave_gate_up_rows(w1_q),
+            w2_weight=w2_q.clone(),
+            w13_weight_scale=_interleave_gate_up_rows(w1_scale),
+            w2_weight_scale=w2_scale.clone(),
+        )
+
     quant_config = make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER,
         w1_scale=w1_scale_kernel,
@@ -1202,6 +1225,7 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
     ("backend", "arch", "activation"),
     [
         ("AITER_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
+        ("AITER_MXFP4_BF16", "gfx950", "RELU2_NO_MUL"),
         ("AITER_MXFP4_MXFP8", "gfx950", "SILU"),
         ("AITER_MXFP4_MXFP4", "gfx950", "SILU"),
         ("AITER_TRITON_MXFP4_BF16", "gfx942", "SWIGLUOAI"),
@@ -1210,6 +1234,7 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
         ("AITER_MXFP4_FP8", "gfx950", "SWIGLUOAI"),
         ("AITER_MXFP4_FP8", "gfx1250", "SWIGLUOAI"),
         ("AITER_TRITON_MXFP4_MXFP4", "gfx1250", "SILU"),
+        ("AITER_TRITON_MXFP4_MXFP8", "gfx1250", "RELU2_NO_MUL"),
     ],
 )
 def test_mxfp4_experts_check_accepts_aiter_deployments(
@@ -1254,10 +1279,170 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
     assert len(rejections) < len(experts_classes), rejections
 
 
+@pytest.mark.skipif(not on_gfx1250(), reason="gfx1250 ROCm only")
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_aiter_triton_mxfp4_mxfp8_reduce_matches_post_gemm2_hook(
+    default_vllm_config, use_expert_map: bool
+):
+    """Without a `post_gemm2_hook`, AiterTritonMxfp4Mxfp8Experts reduces over
+    top-k itself, skipping other ranks' experts, to what a hook reduces from the
+    unweighted rows it is handed instead."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        mxfp4_mxfp8_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
+        AiterTritonMxfp4Mxfp8Experts,
+    )
+
+    _assert_aiter_supported()
+    set_random_seed(0)
+    num_experts, top_k, hidden, inter, num_tokens = 16, 4, 512, 256, 37
+    num_local = num_experts // 2 if use_expert_map else num_experts
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        num_local_experts=num_local,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    layer = torch.nn.Module()
+    for name, n, k in (("w13", inter, hidden), ("w2", hidden, inter)):
+        # Random FP4 codes; E8M0 scales of 2**-4 keep the activations O(1).
+        weight = torch.randint(256, (num_local, n, k // 2), dtype=torch.uint8)
+        scale = torch.full((num_local, n, k // 32), 127 - 4, dtype=torch.uint8)
+        for suffix, t in (("weight", weight), ("weight_scale", scale)):
+            layer.register_parameter(
+                f"{name}_{suffix}", torch.nn.Parameter(t.cuda(), requires_grad=False)
+            )
+    w13, w2, w13_precision, w2_precision, _, _ = (
+        AiterTritonMxfp4Mxfp8Experts.prepare_mxfp4_weights(
+            layer,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            None,
+            None,
+            None,
+        )
+    )
+    experts = AiterTritonMxfp4Mxfp8Experts(
+        moe_config,
+        mxfp4_mxfp8_moe_quant_config(w1_scale=w13_precision, w2_scale=w2_precision),
+    )
+    expert_map = None
+    if use_expert_map:
+        # Every other expert is remote.
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+        expert_map[::2] = torch.arange(num_local, dtype=torch.int32)
+    hidden_states = torch.randn(num_tokens, hidden, dtype=torch.bfloat16).cuda()
+    topk_weights = torch.rand(num_tokens, top_k).cuda()
+    topk_ids = torch.rand(num_tokens, num_experts).argsort(dim=1)[:, :top_k]
+    topk_ids = topk_ids.to(torch.int32).cuda()
+
+    def run() -> torch.Tensor:
+        output = torch.full_like(hidden_states, torch.nan)
+        experts.apply(
+            output=output,
+            hidden_states=hidden_states,
+            w1=w13,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.RELU2_NO_MUL,
+            global_num_experts=num_experts,
+            expert_map=expert_map,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0, device="cuda"),
+            workspace2=torch.empty(0, device="cuda"),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+        return output
+
+    expected = run()
+
+    def reduce_routes(unfinalized, output):
+        idx = unfinalized.expanded_idx_to_permuted_idx.long()
+        rows = unfinalized.gemm2_permuted[idx.clamp(min=0)].float()
+        weights = unfinalized.expert_weights.float() * (idx >= 0)
+        output.copy_((rows * weights.unsqueeze(-1)).sum(dim=1))
+
+    experts.post_gemm2_hook = reduce_routes
+    actual = run()
+
+    assert torch.isfinite(expected).all()
+    assert expected.abs().amax() > 0
+    # The hook sums top_k BF16-rounded rows, the kernel sums FP32 ones: allow
+    # top_k BF16 ulp of the largest output. A misrouted or unweighted route is
+    # off by a row's magnitude.
+    ulp = torch.finfo(torch.bfloat16).eps * expected.abs().max().item()
+    torch.testing.assert_close(actual, expected, atol=top_k * ulp, rtol=0)
+
+
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
-def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
-    """The gfx950 AITER MXFP4 W4A16 MoE path should match the dequantized
-    MXFP4 reference."""
+def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
+    from dataclasses import replace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+        AiterMxfp4Mxfp8Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=8,
+        hidden_dim=8192,
+        intermediate_size=2048,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    supported, reason = AiterMxfp4Experts.is_supported_config(
+        AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert supported, reason
+    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
+        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert not supported
+    assert reason == "this model or layout keeps its AITER activation policy"
+    for moe_config in (
+        replace(config, in_dtype=torch.float16),
+        replace(config, has_bias=True),
+    ):
+        supported, reason = AiterMxfp4Experts.is_supported_config(
+            AiterMxfp4Experts,
+            moe_config,
+            kMxfp4Static,
+            None,
+            moe_config.activation_format,
+        )
+        assert not supported
+        assert reason == "kernel supports ReLU² only with bf16 activations, no bias"
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+@pytest.mark.parametrize(
+    "activation,ref_activation",
+    [("SWIGLUOAI", "swigluoai"), ("RELU2_NO_MUL", "relu2")],
+)
+def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy(activation, ref_activation):
+    """The gfx950 AITER MXFP4 W4A16 MoE path, on weights in the layout its
+    weight preparation produces, should match the dequantized MXFP4
+    reference."""
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterQuantType,
@@ -1273,6 +1458,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
         num_experts=4,
         topk=2,
         seed=11,
+        activation=activation,
     )
     ref_out = ref_moe_forward(
         case.hidden_states,
@@ -1280,7 +1466,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
         case.w2_ref,
         case.topk_weights,
         case.topk_ids,
-        activation="swigluoai",
+        activation=ref_activation,
     )
     out = rocm_aiter_fused_experts(
         hidden_states=case.hidden_states,
@@ -1288,7 +1474,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
         w2=case.w2_kernel,
         topk_weights=case.topk_weights,
         topk_ids=case.topk_ids,
-        activation=MoEActivation.SWIGLUOAI,
+        activation=MoEActivation[activation],
         quant_config=case.quant_config,
         moe_config=case.moe_config,
         quant_type=AiterQuantType.BLOCK_1X32,

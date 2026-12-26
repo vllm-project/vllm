@@ -28,6 +28,12 @@ def parse_expert_id(weight_name: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def get_linear_expert_range(num_experts: int, ep_size: int, ep_rank: int) -> range:
+    base, remainder = divmod(num_experts, ep_size)
+    start = ep_rank * base + min(ep_rank, remainder)
+    return range(start, start + base + (ep_rank < remainder))
+
+
 def compute_local_expert_ids(
     num_experts: int,
     ep_size: int,
@@ -54,11 +60,7 @@ def compute_local_expert_ids(
         return None
 
     if placement == "linear":
-        base = num_experts // ep_size
-        remainder = num_experts % ep_size
-        start = ep_rank * base + min(ep_rank, remainder)
-        local_count = base + (1 if ep_rank < remainder else 0)
-        return set(range(start, start + local_count))
+        return set(get_linear_expert_range(num_experts, ep_size, ep_rank))
     elif placement == "round_robin":
         return set(range(ep_rank, num_experts, ep_size))
     else:

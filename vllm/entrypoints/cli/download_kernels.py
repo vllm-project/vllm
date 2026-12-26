@@ -9,11 +9,12 @@ download or compile at startup. Run it after installing or upgrading vLLM:
 """
 
 import argparse
-import os
 import subprocess
 import sys
 import typing
 from importlib.util import find_spec
+
+import torch
 
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.logger import init_logger
@@ -27,6 +28,13 @@ logger = init_logger(__name__)
 
 
 def _download_flashinfer_kernels(dry_run: bool) -> int:
+    if torch.version.cuda is None:
+        logger.warning(
+            "No kernels to install: PyTorch %s is not a CUDA build. For NVIDIA GPUs, "
+            "recreate the environment with a CUDA `--torch-backend`.",
+            torch.__version__,
+        )
+        return 0
     if find_spec("flashinfer") is None:
         logger.info("FlashInfer is not installed; skipping its kernels.")
         return 0
@@ -43,10 +51,7 @@ def _download_flashinfer_kernels(dry_run: bool) -> int:
         cmd.append("install-cubin-wheel")
     if dry_run:
         cmd.append("--dry-run")
-    # FlashInfer refuses to import while kernels from another FlashInfer version
-    # are installed, which would stop its own CLI from replacing them.
-    env = {**os.environ, "FLASHINFER_DISABLE_VERSION_CHECK": "1"}
-    return subprocess.run(cmd, env=env, check=False).returncode
+    return subprocess.run(cmd, check=False).returncode
 
 
 class DownloadKernelsSubcommand(CLISubcommand):

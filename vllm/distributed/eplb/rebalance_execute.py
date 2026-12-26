@@ -765,6 +765,8 @@ def rearrange_expert_weights_inplace(
             # allocation during profiling.
             for weight, buffer in zip(first_layer_weights, expert_buffer):
                 dummy_recv_buffer = [buffer for _ in range(ep_size)]
+                # Only this EP group: other PP stages may hold a different
+                # number of EPLB models (an MTP drafter is on the last stage).
                 torch.distributed.barrier(group=ep_group)
                 all_gather(
                     dummy_recv_buffer,
@@ -801,6 +803,8 @@ def rearrange_expert_weights_inplace(
             new_indices=new_global_expert_indices_cpu[layer_idx],
             ep_rank=ep_rank,
         )
+
+        communicator.record_buffer_consumed()
 
 
 def _map_old_expert_indices_with_rank_mapping(

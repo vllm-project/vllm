@@ -24,6 +24,7 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -166,8 +167,17 @@ class Phi4SiglipDummyInputsBuilder(
 class Phi4SiglipMultiModalProcessor(
     BaseMultiModalProcessor[Phi4SiglipProcessingInfo],
 ):
-    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
-        return self.dummy_inputs.get_dummy_text(mm_counts)
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # Phi4VisionRProcessor drops image kwargs, so call the image processor.
+        return self.info.ctx.call_hf_processor(
+            self.info.get_hf_processor(**hf_kwargs).image_processor.preprocess,
+            hf_data,
+            hf_kwargs,
+        )
 
     def _get_mm_fields_config(
         self,
@@ -250,6 +260,8 @@ class Phi4ForCausalLMV(
     SupportsEncoderCudaGraph,
     SupportsPP,
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.vision_tower.vision_tower.vision_model.head.": None,
@@ -295,6 +307,7 @@ class Phi4ForCausalLMV(
                 num_hidden_layers_override=num_hidden_layers,
                 require_post_norm=False,
                 prefix=maybe_prefix(prefix, "vision_tower"),
+                input_norm=build_mm_input_norm(vllm_config.model_config),
             )
             self.multi_modal_projector = LlavaMultiModalProjector(
                 vision_hidden_size=vision_hidden_size,
@@ -708,7 +721,9 @@ class Phi4ForCausalLMV(
         )
         values: dict[str, torch.Tensor] = {
             "pixel_values_packed": torch.zeros(
-                (token_budget, patch_dim), device=device, dtype=patch_dtype
+                (token_budget, patch_dim),
+                device=device,
+                dtype=embeddings.input_norm.input_dtype or patch_dtype,
             ),
             "pos_embeds": torch.zeros(
                 (token_budget, embed_dim), device=device, dtype=pos_dtype

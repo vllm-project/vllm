@@ -114,9 +114,6 @@ class TorchCompileWithNoGuardsWrapper:
         self.layerwise_nvtx_tracing_enabled = (
             vllm_config.observability_config.enable_layerwise_nvtx_tracing
         )
-        if mode is None:
-            raise RuntimeError("Compilation mode cannot be NO_COMPILATION")
-
         backend = vllm_config.compilation_config.init_backend(
             vllm_config,
             prefix=compile_prefix,

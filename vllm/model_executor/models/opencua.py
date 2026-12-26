@@ -22,6 +22,7 @@ from transformers.models.qwen2_vl import (
 from transformers.models.qwen2_vl.processing_qwen2_vl import Qwen2VLProcessorKwargs
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -232,7 +233,6 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     )
 
     supports_encoder_tp_data = True
-    supports_mm_device_do_normalize = False
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -248,6 +248,7 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
 
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self.config = config
+        self.model_config = vllm_config.model_config
         self.vllm_config = vllm_config
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
@@ -260,6 +261,7 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
                 vision_config=config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=self.quant_config,
+                input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
 

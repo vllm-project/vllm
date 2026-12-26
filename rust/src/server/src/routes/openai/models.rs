@@ -4,11 +4,11 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::Json;
 use axum::extract::State;
 
 use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject};
 use crate::state::AppState;
+use crate::utils::Json;
 
 // Frontend marker; Python uses "vllm".
 const OWNED_BY: &str = "vllm-frontend-rs";

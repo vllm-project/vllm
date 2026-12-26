@@ -233,4 +233,7 @@ engine checkpoint lifecycle, but differ in what they release and allow:
 
 For a lower-complexity option that retains a live process, see
 [Sleep mode](sleep_mode.md). Sleep mode and initialized snapshots retain
-different amounts of state and have different idle resource costs.
+different amounts of state and have different idle resource costs. For
+multi-GPU (`TP`/`PP`/`EP`) or cross-host replica scaling and crash recovery
+where weights are pulled over RDMA/NVLink from a live serving peer without
+CRIU, see [Peer-to-Peer Weight Loading](peer_weight_loading.md).

@@ -348,6 +348,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
         if attn_metadata is None:
+            self.reserve_profile_memory(output)
             output.zero_()
             return
 

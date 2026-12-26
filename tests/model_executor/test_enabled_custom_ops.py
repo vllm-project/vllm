@@ -116,6 +116,108 @@ def test_enabled_ops(
 
 
 @pytest.mark.parametrize(
+    "module_path",
+    [
+        "vllm.model_executor.custom_op",
+        "vllm.model_executor.hw_agnostic.custom_op",
+    ],
+)
+def test_register_oot_preserves_canonical_name(
+    monkeypatch: pytest.MonkeyPatch, module_path: str
+):
+    """OOT overrides via `register_oot` keep the target op's canonical `name`
+    so `CompilationConfig.custom_ops` (`+op_name`/`-op_name`) still applies."""
+    import importlib
+
+    mod = importlib.import_module(module_path)
+    monkeypatch.setattr(mod, "op_registry", dict(mod.op_registry))
+    monkeypatch.setattr(mod, "op_registry_oot", dict(mod.op_registry_oot))
+
+    @mod.CustomOp.register("test_oot_op")
+    class TestOotOp(mod.CustomOp):
+        pass
+
+    @mod.CustomOp.register("test_other_op")
+    class TestOtherOp(mod.CustomOp):
+        pass
+
+    @TestOotOp.register_oot
+    class SubclassImpl(TestOotOp):
+        pass
+
+    assert mod.op_registry_oot["TestOotOp"] is SubclassImpl
+    assert SubclassImpl.name == "test_oot_op"
+
+    for custom_ops, expected in (
+        (["all", "-test_oot_op"], False),
+        (["none", "+test_oot_op"], True),
+    ):
+        vllm_config = VllmConfig(
+            compilation_config=CompilationConfig(
+                backend="eager", mode=0, custom_ops=custom_ops
+            )
+        )
+        get_cached_compilation_config.cache_clear()
+        with set_current_vllm_config(vllm_config):
+            op = TestOotOp()
+            assert isinstance(op, SubclassImpl)
+            assert op.enabled() is expected
+            recorded = (
+                vllm_config.compilation_config.enabled_custom_ops
+                if expected
+                else vllm_config.compilation_config.disabled_custom_ops
+            )
+            assert "test_oot_op" in recorded
+
+    # Cross-inherited override takes the target op's canonical name.
+    mod.op_registry_oot.pop("TestOotOp")
+
+    @TestOotOp.register_oot()
+    class CrossInheritedImpl(TestOtherOp):
+        pass
+
+    assert CrossInheritedImpl.name == "test_oot_op"
+
+    # Base-class decorator keeps inherited canonical name, or falls back to key.
+    mod.op_registry_oot.pop("TestOotOp")
+
+    @mod.CustomOp.register_oot(name="TestOotOp")
+    class NamedKeySubclassImpl(TestOotOp):
+        pass
+
+    assert NamedKeySubclassImpl.name == "test_oot_op"
+
+    mod.op_registry_oot.pop("TestOotOp")
+
+    @mod.CustomOp.register_oot(name="TestOotOp")
+    class UnrelatedImpl(mod.CustomOp):
+        pass
+
+    assert UnrelatedImpl.name == "TestOotOp"
+
+    # Explicit `name` declared on the replacement class is preserved.
+    mod.op_registry_oot.pop("TestOotOp")
+
+    @TestOotOp.register_oot()
+    class ExplicitNameImpl(TestOotOp):
+        name = "explicit_custom_name"
+
+    assert ExplicitNameImpl.name == "explicit_custom_name"
+
+    # PluggableLayer.register_oot preserves canonical `name` consistently.
+    @mod.PluggableLayer.register("test_oot_layer")
+    class TestOotLayer(mod.PluggableLayer):
+        pass
+
+    @TestOotLayer.register_oot
+    class TestOotLayerImpl(TestOotLayer):
+        pass
+
+    assert mod.op_registry_oot["TestOotLayer"] is TestOotLayerImpl
+    assert TestOotLayerImpl.name == "test_oot_layer"
+
+
+@pytest.mark.parametrize(
     "env", ["all,none", "all,+rms_norm,all", "+rms_norm,-rms_norm"]
 )
 def test_enabled_ops_invalid(env: str):

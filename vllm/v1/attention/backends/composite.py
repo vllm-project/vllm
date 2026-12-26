@@ -366,8 +366,6 @@ def create_composite_attention_backend(
 
     class CompositeAttentionBackend(AttentionBackend):
         forward_includes_kv_cache_update = False
-        general_backend_cls = general_backend
-        causal_backend_cls = causal_backend
 
         @staticmethod
         def get_name():

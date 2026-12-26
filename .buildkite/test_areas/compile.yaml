@@ -57,6 +57,7 @@ steps:
   - tests/compile/passes/test_silu_mul_quant_manual_fusion.py
   - tests/compile/passes/distributed/test_fusion_all_reduce.py
   - tests/compile/fullgraph/test_full_graph.py
+  - tests/fusion/test_quant_activation_contract.py
   commands:
     # b200 runners are limited, so we limit the tests to the minimum set only supported on Blackwell
     - nvidia-smi
@@ -64,6 +65,8 @@ steps:
     - pytest -v -s tests/compile/passes/test_mla_attn_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_fusion.py
     - pytest -v -s tests/compile/passes/test_silu_mul_quant_manual_fusion.py
+    # The rest of this file runs in Quantized Fusions; block-scaled Humming needs SM100+.
+    - pytest -v -s tests/fusion/test_quant_activation_contract.py -k humming
     # this runner has 2 GPUs available even though num_devices=2 is not set
     - pytest -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py
   mirror:
@@ -87,6 +90,7 @@ steps:
       - tests/compile/correctness_e2e/test_attn_quant.py
       - vllm/model_executor/kernels/linear/
       - vllm/model_executor/models/llama.py
+      - vllm/models/muse_glimmer/
       commands:
       - amd-smi
       # MLA static FP8 and distributed AR/RMS are owned by the existing ROCm jobs.
@@ -96,6 +100,7 @@ steps:
         tests/compile/passes/test_silu_mul_quant_fusion.py
         tests/compile/passes/test_silu_mul_quant_manual_fusion.py
       - pytest -v -s tests/compile/correctness_e2e/test_attn_quant.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/compile/passes/test_muse_glimmer_sandwich_norm_fusion.py
 
 - label: ":nvidia: (H200 MIG 35GB) Fusion E2E Quick"
   key: fusion-e2e-quick-h100
@@ -291,6 +296,8 @@ steps:
       depends_on:
       - image-build-amd
       working_dir: /vllm-workspace/
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - csrc/quantization/
       - vllm/compilation/
@@ -300,6 +307,29 @@ steps:
       - tests/compile/fusions_e2e/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/attention/merge_attn_states.cu
+      - csrc/cache_kernels.cu
+      - csrc/cache_kernels_fused.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/dispatch_utils.h
+      - csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu
+      - csrc/fused_qknorm_rope_kernel.cu
+      - csrc/moe/moe_align_sum_kernels.cu
+      - csrc/moe/topk_softmax_kernels.cu
+      - csrc/pos_encoding_kernels.cu
+      - csrc/rocm/dispatch_utils.h
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkq.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/type_convert.cuh
+      - csrc/cuda_view.cu
       commands:
       - export VLLM_TEST_CLEAN_GPU_MEMORY=1
       - >-
@@ -363,6 +393,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - vllm/compilation/
       - vllm/model_executor/
@@ -374,6 +406,19 @@ steps:
       - tests/utils.py
       - tests/conftest.py
       - csrc/quantization/
+      - csrc/core/
+      - csrc/cache_kernels.cu
+      - csrc/concat_mla_q.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/dispatch_utils.h
+      - csrc/rocm/dispatch_utils.h
+      - csrc/rocm/skinny_gemms.cuh
+      - csrc/rocm/skinny_gemms_wvsplitk.cu
+      - csrc/rocm/skinny_gemms_wvsplitkq.cu
+      - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+      - csrc/torch_utils.h
+      - csrc/cuda_view.cu
       commands:
       # Existing MI300 jobs own BF16; TP2 Quick owns the excluded Llama cell.
       - amd-smi

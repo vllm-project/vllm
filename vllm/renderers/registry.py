@@ -29,6 +29,7 @@ _VLLM_RENDERERS = {
     "glm5_next": ("hf", "HfRenderer"),
     "hf": ("hf", "HfRenderer"),
     "inkling": ("inkling", "InklingRenderer"),
+    "intellect4": ("intellect4", "Intellect4Renderer"),
     "hy_v4": ("hy_v4", "HYV4Renderer"),
     "kimi_audio": ("hf", "HfRenderer"),
     "kimi_k3": ("kimi_k3", "KimiK3Renderer"),

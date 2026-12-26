@@ -338,7 +338,6 @@ echo "Using image: ${IMAGE}"
 remove_docker_container() {
   docker rm -f "${container_name}" || true
 }
-trap remove_docker_container EXIT
 
 # --- Single-node job ---
 
@@ -355,10 +354,15 @@ export HF_TOKEN ZE_AFFINITY_MASK
     echo "Image already exists locally, skipping pull"
   else
     echo "Image not found locally, pulling image..."
-    timeout 900 docker pull "${IMAGE}"
+    if ! docker pull "${IMAGE}"; then
+      echo "Docker pull failed; retrying once in 10 seconds..." >&2
+      sleep 10
+      docker pull "${IMAGE}" || exit $?
+    fi
     echo "Pull step completed"
   fi
 
+  trap remove_docker_container EXIT
   docker create \
     --device /dev/dri:/dev/dri \
     --net=host \
@@ -366,6 +370,7 @@ export HF_TOKEN ZE_AFFINITY_MASK
     --privileged \
     -v /dev/dri/by-path:/dev/dri/by-path \
     -v "/data/huggingface:/root/.cache/huggingface" \
+    -v "/data/vllm-assets:/root/.cache/vllm/assets" \
     --entrypoint='' \
     -e HF_TOKEN \
     -e ZE_AFFINITY_MASK \

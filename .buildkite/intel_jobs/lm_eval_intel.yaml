@@ -47,6 +47,7 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/v1/attention/backends/xpu_attn.py
+    - vllm/v1/attention/backends/flex_attention.py
     - vllm/_xpu_ops.py
     - .buildkite/lm-eval-harness/
   commands:

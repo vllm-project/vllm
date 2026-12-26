@@ -103,7 +103,7 @@ async fn wait_for_final_output(
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
-    let ready_timeout = Duration::from_secs(args.ready_timeout_secs);
+    let ready_timeout = Some(Duration::from_secs(args.ready_timeout_secs));
     let output_timeout = Duration::from_secs(args.output_timeout_secs);
     let request_id = unique_request_id();
     let prompt_token_ids = build_prompt_token_ids(args.prompt_repeats);

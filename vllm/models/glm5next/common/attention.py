@@ -38,7 +38,6 @@ from vllm.model_executor.models.deepseek_v2 import (
     yarn_get_mscale,
 )
 from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
-from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
 from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
@@ -50,6 +49,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+if current_platform.is_rocm():
+    from vllm.models.glm5next.amd.ops.kpool_compress import fwht128_quant_fp8
+else:
+    from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
+
 # Shared torch.compile config for the indexer's small-kernel leaves. The MLA
 # indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
 # fusion of the surrounding eager ops; carving each cluster into its own
@@ -60,14 +64,6 @@ _INDEXER_COMPILE = dict(
     backend=current_platform.simple_compile_backend,
     options=maybe_disable_graph_partition(current_platform.simple_compile_backend),
 )
-
-
-@torch.compile(**_INDEXER_COMPILE)
-def _fused_indexer_k_norm(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dim: int, eps: float
-) -> torch.Tensor:
-    # Fuse fp32 cast + layer_norm + cast-back (was 3 kernels) into one.
-    return F.layer_norm(x.float(), (dim,), weight, bias, eps).type_as(x)
 
 
 @torch.compile(**_INDEXER_COMPILE)
@@ -342,9 +338,9 @@ class Indexer(nn.Module):
 
         k, weights = self.wk_weights_proj(hidden_states)
 
-        k = _fused_indexer_k_norm(
-            k, self.k_norm.weight, self.k_norm.bias, self.head_dim, self.k_norm.eps
-        )
+        # Replicated keys must agree across TP ranks. Inductor autotuning can
+        # select different reduction orders, changing near-tie pool selections.
+        k = self.k_norm(k)
 
         if self.rope_dim > 0:
             q_pe, q_nope = torch.split(

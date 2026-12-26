@@ -11,7 +11,11 @@ import torch
 from vllm import SamplingParams
 from vllm.platforms import current_platform
 from vllm.v1.watermarking import GumbelWatermarker
-from vllm.v1.watermarking.spec_decode import watermarked_rejection_sample
+from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
+from vllm.v1.watermarking.spec_decode import (
+    _resolve_watermark_key,
+    watermarked_rejection_sample,
+)
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_sample
@@ -1385,6 +1389,109 @@ def test_verify_rejects_unproposed_drafts():
     assert (num_sampled == K + 1).all()
 
 
+def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
+    torch.manual_seed(0)
+    device = DEVICE
+    num_reqs, K, vocab_size, context_width = 4, 3, 256, 2
+    temperatures = [1.0, 1.0, 1.0, 0.0]
+    watermarker = GumbelWatermarker(key=42, context_width=context_width)
+
+    inputs = _build_rejection_sample_inputs(
+        torch.randn(vocab_size, device=device),
+        torch.randn(vocab_size, device=device),
+        K,
+        temperature=1.0,
+        num_trials=num_reqs,
+    )
+    num_logits = num_reqs * (K + 1)
+    target_logits = torch.randn(num_logits, vocab_size, device=device)
+    original_logits = target_logits.clone()
+    inputs["temperature"] = torch.tensor(temperatures, device=device)
+    draft_sampled = torch.zeros(num_logits, dtype=torch.int64, device=device)
+
+    all_token_ids = torch.zeros(num_reqs, 8, dtype=torch.int32, device=device)
+    all_token_ids[:, :4] = torch.tensor(
+        [100, 101, 10, 11], dtype=torch.int32, device=device
+    )
+    all_token_ids[:, :4] += torch.arange(num_reqs, dtype=torch.int32, device=device)[
+        :, None
+    ]
+    sampler = object.__new__(GPUWatermarkSampler)
+    sampler.watermarker = watermarker
+    sampler.deduplicate_contexts = "none"
+    sampler.use_fp64_gumbel = False
+    sampler.trace_replay_state = None
+    sampler.may_mask_logits = np.zeros(num_reqs, dtype=bool)
+    monkeypatch.setattr(sampler, "apply_sampling_params", lambda logits, *args: logits)
+    sampler.watermarking = SimpleNamespace(
+        np=np.ones(num_reqs, dtype=bool),
+        gpu=torch.ones(num_reqs, dtype=torch.bool, device=device),
+    )
+    sampler.sampling_states = SimpleNamespace(
+        temperature=SimpleNamespace(
+            np=np.array(temperatures, dtype=np.float32), gpu=inputs["temperature"]
+        ),
+        draft_temperature=SimpleNamespace(gpu=inputs["temperature"]),
+        seeds=SimpleNamespace(gpu=inputs["seed"]),
+    )
+    sampler.req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=all_token_ids),
+        prompt_len=SimpleNamespace(gpu=torch.full((num_reqs,), 2, device=device)),
+        total_len=SimpleNamespace(gpu=torch.full((num_reqs,), 4, device=device)),
+    )
+    rejection_sampler = object.__new__(RejectionSampler)
+    rejection_sampler.sampler = sampler
+    rejection_sampler.num_speculative_steps = K
+    rejection_sampler.synthetic_conditional_rates = None
+    rejection_sampler.use_block_verification = False
+    rejection_sampler.fly_window_size = 0
+    rejection_sampler.fly_entropy_threshold = 0.3
+    rejection_sampler.fly_entropy_top_k = 3
+    rejection_sampler.watermark_key = _resolve_watermark_key(watermarker)
+
+    def watermarked_samples() -> torch.Tensor:
+        contexts = sampler._get_contexts(
+            inputs["expanded_idx_mapping"],
+            inputs["expanded_local_pos"],
+            draft_sampled,
+        )
+        return watermarker.sample(target_logits, contexts).token_ids.view(
+            num_reqs, K + 1
+        )
+
+    # Each sample's context includes the drafts before it, so fix the drafts in order.
+    drafts = draft_sampled.view(num_reqs, K + 1)
+    for step in range(K):
+        drafts[:, step + 1] = watermarked_samples()[:, step]
+    expected = watermarked_samples()
+    greedy = target_logits.view(num_reqs, K + 1, vocab_size).argmax(dim=-1)
+    drafts[3, 1:] = greedy[3, :K]
+    drafts[1, 2] = (expected[1, 1] + 1) % vocab_size
+    drafts[2, 1] = (expected[2, 0] + 1) % vocab_size
+    drafts[3, 2] = (greedy[3, 1] + 1) % vocab_size
+
+    processed_logits, sampled, num_sampled = rejection_sampler._verify(
+        target_logits,
+        None,
+        draft_sampled,
+        inputs["pos"],
+        inputs["cu_num_logits"],
+        inputs["idx_mapping"],
+        np.arange(num_reqs),
+        inputs["expanded_idx_mapping"],
+        inputs["expanded_local_pos"],
+        None,
+    )
+
+    assert num_sampled.tolist() == [K + 1, 2, 1, 2]
+    assert sampled[0].tolist() == expected[0].tolist()
+    assert sampled[1, :2].tolist() == expected[1, :2].tolist()
+    assert sampled[2, :1].tolist() == expected[2, :1].tolist()
+    assert sampled[3, :2].tolist() == greedy[3, :2].tolist()
+    assert processed_logits is target_logits
+    assert torch.equal(processed_logits, original_logits)
+
+
 @pytest.mark.parametrize(
     "num_speculative_steps,temperature",
     [
@@ -2026,3 +2133,75 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("nan_mode", ["all", "all_neg_inf", "tail_tile", "from_step1"])
+def test_nan_draft_logits_rejected_and_resampled_from_target(
+    use_block_verification: bool, nan_mode: str
+):
+    """Unscorable draft logits (all-NaN, all--inf, or an all-NaN padded tail
+    tile across multiple 8192-wide stats blocks) are rejected and resampled
+    from the target distribution without mixing unnormalized logits and
+    log-probs."""
+    torch.manual_seed(0)
+    device = DEVICE
+    num_steps = 5
+    num_trials = 64
+    # Exceed VOCAB_BLOCK_SIZE (8192) so tile 1 has valid tokens + -inf padding.
+    vocab_size = 10000
+    tok_tile0, tok_tile1 = 7, 9000
+
+    # Non-degenerate 50/50 target across tile 0 and tile 1 with a large +50
+    # shift to catch any scale mismatch between target_logits and log-probs.
+    target_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    target_logits_1d[tok_tile0] = 50.0
+    target_logits_1d[tok_tile1] = 50.0
+    valid_draft_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    valid_draft_logits_1d[tok_tile0] = 0.0
+    valid_draft_logits_1d[tok_tile1] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d=target_logits_1d,
+        draft_logits_1d=valid_draft_logits_1d,
+        num_speculative_steps=num_steps,
+        temperature=0.6,
+        num_trials=num_trials,
+    )
+    draft_tokens = inputs["draft_sampled"].view(num_trials, num_steps + 1)
+    if nan_mode == "all":
+        inputs["draft_logits"].fill_(float("nan"))
+        draft_tokens[:, 1:] = 0
+    elif nan_mode == "all_neg_inf":
+        inputs["draft_logits"].fill_(float("-inf"))
+        draft_tokens[:, 1:] = 0
+    elif nan_mode == "tail_tile":
+        # Tile 0 (0..8191) stays finite; all valid tokens in tile 1 are NaN.
+        inputs["draft_logits"][:, :, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1:] = tok_tile0
+    else:
+        # Step 0 has p(tok_tile0) = 0.5, q(tok_tile0) = 1.0 so block
+        # verification depends on step 1's residual mass (zeroing it would
+        # drop step-0 acceptance to 0); steps 1..K-1 have tail-tile NaNs.
+        inputs["draft_logits"][:, 0, :].fill_(float("-inf"))
+        inputs["draft_logits"][:, 0, tok_tile0] = 0.0
+        inputs["draft_logits"][:, 1:, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1] = tok_tile0
+        draft_tokens[:, 2:] = 0
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+    )
+    if nan_mode == "from_step1":
+        assert ((num_sampled == 1) | (num_sampled == 2)).all()
+        accepted = num_sampled == 2
+        rejected = num_sampled == 1
+        assert accepted.any() and rejected.any()
+        assert (sampled[accepted, 0] == tok_tile0).all()
+        assert set(sampled[accepted, 1].tolist()) == {tok_tile0, tok_tile1}
+        assert (sampled[rejected, 0] == tok_tile1).all()
+    else:
+        assert num_sampled.tolist() == [1] * num_trials
+        assert set(sampled[:, 0].tolist()) == {tok_tile0, tok_tile1}

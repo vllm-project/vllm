@@ -40,6 +40,7 @@ class LoadConfig:
     - "ipc_cache" will map post-quantized weights from a local weight cache
       daemon via CUDA IPC for fast engine restarts. Launch the daemon with
       `vllm preload` first.
+    - "model_share" copies weights from a peer engine over Mooncake RDMA.
     - "npcache" will load the weights in pytorch format and store a numpy cache
       to speed up the loading.
     - "dummy" will initialize the weights with random values, which is mainly
@@ -65,12 +66,12 @@ class LoadConfig:
     """
     Specifies the loading strategy for safetensors weights.
 
-    - None (default): Uses memory-mapped (lazy) loading. When an NFS
-      filesystem is detected and the total checkpoint size fits within 90%
-      of available RAM, prefetching is enabled automatically.
+    - None (default): Uses memory-mapped (lazy) loading. On NFS, Lustre,
+      and WekaFS, prefetching is enabled automatically when the total
+      checkpoint size fits within 90% of available RAM.
     - "lazy": Weights are memory-mapped from the file. This enables
       on-demand loading and is highly efficient for models on local storage.
-      Unlike the default (None), auto-prefetch on NFS is not performed.
+      Unlike the default (None), automatic prefetching is disabled.
     - "eager": The entire file is read into CPU memory upfront before loading.
       This is recommended for models on network filesystems (e.g., Lustre, NFS)
       as it avoids inefficient random reads, significantly speeding up model

@@ -93,15 +93,23 @@ impl DeveloperRole {
         }
     }
 
-    /// Lower the developer messages in `messages`, borrowing them unchanged
-    /// if there is nothing to lower. The caller's own system messages are left
-    /// to the template.
+    /// Lower the developer messages and tool declarations in `messages`,
+    /// borrowing them unchanged if there is nothing to lower. The caller's own
+    /// system messages are left to the template.
     pub(super) fn lower(self, messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
         let is_developer = |message: &ChatMessage| matches!(message, ChatMessage::Developer { .. });
-        if self == Self::Native || !messages.iter().any(is_developer) {
+        let is_lowered = |message: &ChatMessage| {
+            is_developer(message) || matches!(message, ChatMessage::ToolDeclaration { .. })
+        };
+        if self == Self::Native || !messages.iter().any(is_lowered) {
             return Cow::Borrowed(messages);
         }
 
+        // The template has no form for a tool declaration either: its tools
+        // are listed up front.
+        let messages: Vec<_> =
+            messages.iter().filter_map(ChatMessage::without_declared_tools).collect();
+        let messages: Vec<&ChatMessage> = messages.iter().map(Cow::as_ref).collect();
         let leading_run = messages
             .iter()
             .take_while(|message| {
@@ -113,25 +121,28 @@ impl DeveloperRole {
             .count();
         let (leading, rest) = messages.split_at(leading_run);
         let mut lowered = Vec::with_capacity(messages.len());
-        if leading.iter().any(is_developer) {
+        if leading.iter().copied().any(is_developer) {
             let mut content = ChatContent::Text(String::new());
             for message in leading {
                 if let ChatMessage::System { content: next }
-                | ChatMessage::Developer { content: next, .. } = message
+                | ChatMessage::Developer { content: next } = message
                 {
                     content.append(next.clone());
                 }
             }
             lowered.push(ChatMessage::System { content });
         } else {
-            lowered.extend_from_slice(leading);
+            lowered.extend(leading.iter().copied().cloned());
         }
 
         // Developer content waiting for the next user turn.
         let mut pending: Option<ChatContent> = None;
-        for message in rest {
+        for &message in rest {
             match message {
-                ChatMessage::Developer { content, .. } => match self {
+                // An empty turn could pass for a new user query, for which
+                // templates drop the earlier reasoning.
+                ChatMessage::Developer { content } if content.is_empty() => {}
+                ChatMessage::Developer { content } => match self {
                     Self::LeadingSystem => match &mut pending {
                         Some(pending) => pending.append(content.clone()),
                         None => pending = Some(content.clone()),

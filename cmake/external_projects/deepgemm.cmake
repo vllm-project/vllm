@@ -54,10 +54,12 @@ else()
   # (vllm-project/DeepGEMM#70), the device-only `fast_exp_ftz` fix for
   # the nvcc AOT host pass (vllm-project/DeepGEMM#82), TRT-LLM MXFP4
   # ReLU² weights for the SM100 FP8/FP4 Mega MoE extension
-  # (vllm-project/DeepGEMM#84), and the SM100 Mega MoE BLOCK_M hint
-  # `num_tokens_for_block_m` (vllm-project/DeepGEMM#83).
+  # (vllm-project/DeepGEMM#84), the SM100 Mega MoE BLOCK_M hint
+  # `num_tokens_for_block_m` (vllm-project/DeepGEMM#83), FP8 shared
+  # experts with TRT-LLM routed weights (vllm-project/DeepGEMM#85), and
+  # SM90 BF16 x NVFP4 Mega MoE (vllm-project/DeepGEMM#69).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "b8c3cd61236fc50e2e4718a3ece2ec88235395ab")
+  set(_DEEPGEMM_UPSTREAM_TAG "6ac329befe1ba5916911a7491f9ead8bf1e99041")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
@@ -85,13 +87,8 @@ else()
   message(STATUS "DeepGEMM is available at ${deepgemm_SOURCE_DIR}")
 endif()
 
-# DeepGEMM requires CUDA 12.3+ for SM90, 12.9+ for SM100 (official upstream),
-# and 12.8+ for SM120 / SM12x. CUDA 13+ can use the family-specific SM12x
-# arch; CUDA 12.x builds the arch-specific SM120/SM121 variants.
 cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
-  12.3: 9.0a
-  12.8: 10.0a 12.0a 12.1a
-  12.9: 10.0f # overrides 10.0a
+  12.9: 9.0a 10.0f 12.0a 12.1a
   13.0: 12.0f # overrides 12.0a 12.1a
   13.4: 10.7f
 )

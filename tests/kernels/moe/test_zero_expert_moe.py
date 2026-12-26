@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
@@ -21,6 +22,18 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
     ZeroExpertRouter,
 )
 from vllm.v1.worker.workspace import init_workspace_manager
+
+
+@pytest.fixture(params=["default", "aiter"])
+def moe_backend(request, monkeypatch):
+    if request.param == "aiter":
+        if not is_aiter_found_and_supported():
+            pytest.skip("Requires AITER")
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+        rocm_aiter_ops.refresh_env_variables()
+    yield request.param
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
 
 
 @pytest.fixture
@@ -170,15 +183,15 @@ def test_zero_expert_moe_output_decomposition(zero_expert_moe, num_tokens):
             e_score_correction_bias=layer.routed_experts.e_score_correction_bias,
         ).cuda()
 
-        # Share weights from the zero expert layer.
+        # Share weights from the zero expert layer, which are already processed.
+        plain_layer._quant_method.process_weights_after_loading(
+            plain_layer.routed_experts
+        )
         plain_layer.routed_experts.w13_weight.data.copy_(
             layer.routed_experts.w13_weight.data
         )
         plain_layer.routed_experts.w2_weight.data.copy_(
             layer.routed_experts.w2_weight.data
-        )
-        plain_layer._quant_method.process_weights_after_loading(
-            plain_layer.routed_experts
         )
 
         # Compute routing via the ZeroExpertRouter. This produces masked
@@ -297,3 +310,40 @@ def test_zero_expert_moe_zero_expert_is_identity(zero_expert_moe, num_tokens):
         msg="Zero expert identity output should equal "
         "hidden_states * sum(zero_expert_weights)",
     )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 32])
+def test_zero_expert_slot_keeps_expert_zero(moe_backend, zero_expert_moe, num_tokens):
+    """A token routed to real expert 0 and the zero expert gets both outputs."""
+    layer, vllm_config = zero_expert_moe
+    experts = layer.routed_experts
+
+    hidden_states = torch.randn(
+        num_tokens, experts.hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    # Expert 0 ranks first and the zero expert (index 4) second.
+    router_logits = torch.full((num_tokens, 5), -20.0, device="cuda")
+    router_logits[:, 0] = 1.0
+    router_logits[:, 4] = 0.0
+    weights = router_logits[:, [0, 4]].softmax(-1)
+    only_expert_zero = torch.tensor([1.0, 0.0], device="cuda")
+    topk_ids = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+
+    with torch.no_grad():
+        experts.w13_weight.normal_(0, 0.1)
+        experts.w2_weight.normal_(0, 0.1)
+
+    with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
+        get_forward_context().all_moe_layers = None
+        real_output = layer._quant_method.apply(
+            layer=experts,
+            x=hidden_states,
+            topk_weights=weights * only_expert_zero,
+            topk_ids=topk_ids.repeat(num_tokens, 1),
+            shared_experts=None,
+            shared_experts_input=None,
+        ).clone()
+        output = layer.forward(hidden_states, router_logits)
+
+    expected = real_output.float() + weights[:, 1:] * hidden_states.float()
+    torch.testing.assert_close(output.float(), expected, atol=0.05, rtol=0.02)
