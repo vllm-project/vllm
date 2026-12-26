@@ -165,6 +165,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr = P2PSecondaryTierManager.__new__(P2PSecondaryTierManager)
     mgr.tier_type = "p2p"
     mgr.manager_lock = lock or threading.Lock()
+    mgr._block_size_bytes = 4096
     mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
     mgr._hash_seed = "0"
@@ -2549,7 +2550,7 @@ class TestPollOnce:
             alive=True,
             connected=True,
             loads=[LoadResult(job_id=11, kv_request_id="req-11", success=True)],
-            stores=[StoreResult(job_id=22, success=True)],
+            stores=[StoreResult(job_id=22, success=True, transferred_blocks=3)],
         )
         mgr._sessions[peer_alive] = alive
 
@@ -2592,6 +2593,7 @@ class TestPollOnce:
         ok = {(r.job_id, r.success) for r in finished}
         assert (11, True) in ok  # alive load result
         assert (22, True) in ok  # alive store result
+        assert next(r.transfer_bytes for r in finished if r.job_id == 22) == 3 * 4096
         assert (33, False) in ok  # dead session's pending load
         assert (44, False) in ok  # dead session's pending store
         assert "req-33" in mgr._failed_req_ids
@@ -4175,7 +4177,9 @@ def test_drain_fails_unfetched_stores_and_rejects_late_fetch(drain_peers, bound)
         producer.submit_store(
             _job_metadata(11, [first], [0], _remote_decoder_kv_params())
         )
-        assert list(producer.get_finished_jobs()) == [JobResult(11, True)]
+        assert list(producer.get_finished_jobs()) == [
+            JobResult(11, True, transfer_bytes=1)
+        ]
         assert list(consumer.get_finished_jobs()) == [JobResult(10, True)]
 
     for job_id in (20, 21):
@@ -4275,7 +4279,7 @@ def test_drain_rejects_fetch_arriving_mid_poll(drain_peers, drain_transports):
 
     data.on_poll = peer_traffic
     producer.drain_jobs()
-    assert list(producer.get_finished_jobs()) == [JobResult(2, True)]
+    assert list(producer.get_finished_jobs()) == [JobResult(2, True, transfer_bytes=1)]
     assert sorted(consumer.get_finished_jobs(), key=lambda result: result.job_id) == [
         JobResult(1, True),
         JobResult(3, False),

@@ -1400,7 +1400,7 @@ class TestLookupFlow:
         result = session.poll()
         assert not session.alive
         assert result.loads == [LoadResult(1, "load", True)]
-        expected_stores = [StoreResult(2, True)]
+        expected_stores = [StoreResult(2, True, 1)]
         if partial_fetch:
             expected_stores.append(StoreResult(3, True))
         assert result.stores == expected_stores
@@ -1987,7 +1987,7 @@ class TestServerLookupHandling:
         if completion == "close":
             assert session.close().failed_stores == [1000]
             return
-        assert session.poll().stores == [StoreResult(1000, True)]
+        assert session.poll().stores == [StoreResult(1000, True, 2)]
         assert not session.has_pending_work
         assert not session.poll().stores
 
@@ -2015,8 +2015,8 @@ class TestServerLookupHandling:
         _serve(session, cb)
         assert conn._sent[-1][TransferDoneMsg.KV_REQUEST_ID] == "second"
         assert session.poll().stores == [
-            StoreResult(1000, True),
-            StoreResult(1001, True),
+            StoreResult(1000, True, 1),
+            StoreResult(1001, True, 1),
         ]
 
     def test_all_misses_no_store_job_finish_fires(self):
@@ -2099,8 +2099,8 @@ class TestServerLookupHandling:
         assert (local, remote) == ([7, 8], [20, 21])
         transport._poll_done.append(0)
         assert sorted(session.poll().stores) == [
-            StoreResult(1000, True),
-            StoreResult(1001, True),
+            StoreResult(1000, True, 1),
+            StoreResult(1001, True, 1),
         ]
 
     @pytest.mark.parametrize(
@@ -2332,6 +2332,26 @@ class TestServerFlows:
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [3], job_id=1)
         assert len(transport._transfers) == 1
 
+    def test_partial_fetch_reports_blocks_per_store_job(self):
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        for job_id, keys in enumerate(([b"a", b"b", b"c"], [b"d", b"e"], [b"f"])):
+            session.add_stored_blocks(
+                "req",
+                [OffloadKey(k) for k in keys],
+                [k[0] for k in keys],
+                job_id=job_id,
+            )
+        _fetch(conn, "req", [b"b", b"d", b"a"], [0, 1, 2])
+        session.poll()
+        (tid,) = transport._transfers
+        transport._poll_done.append(tid)
+        assert sorted(session.poll().stores) == [
+            StoreResult(0, True, 2),
+            StoreResult(1, True, 1),
+            StoreResult(2, True, 0),
+        ]
+
     def test_transfer_completion_emits_store_result_and_done(self):
         """Completed transfer reports StoreResult and sends TransferDoneMsg."""
         session, conn, transport = _make_session()
@@ -2350,7 +2370,7 @@ class TestServerFlows:
         tid = next(iter(transport._transfers))
         transport._poll_done.append(tid)
         stores = session.poll().stores
-        assert StoreResult(job_id=1, success=True) in stores
+        assert StoreResult(job_id=1, success=True, transferred_blocks=1) in stores
         assert any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
 
     def test_abort_fetch_replies_with_ack(self):
@@ -2381,7 +2401,7 @@ class TestServerFlows:
             _InflightXfer(
                 kv_request_id="req-1",
                 block_count=1,
-                job_ids={1},
+                blocks_per_job={1: 1},
                 round=_OutboundRequestState(inflight=1),
             ),
         )
@@ -2414,7 +2434,7 @@ class TestServerFlows:
             _InflightXfer(
                 kv_request_id="req-1",
                 block_count=1,
-                job_ids={1},
+                blocks_per_job={1: 1},
                 round=_OutboundRequestState(inflight=1),
             ),
         )
@@ -2455,7 +2475,7 @@ class TestServerFlows:
             _InflightXfer(
                 kv_request_id="req-1",
                 block_count=1,
-                job_ids={1},
+                blocks_per_job={1: 1},
                 round=_OutboundRequestState(inflight=1),
             ),
         )
@@ -2504,7 +2524,7 @@ class TestServerFlows:
             _InflightXfer(
                 kv_request_id="req-1",
                 block_count=1,
-                job_ids={1},
+                blocks_per_job={1: 1},
                 round=_OutboundRequestState(inflight=1),
             ),
         )
@@ -3222,7 +3242,7 @@ class TestFinishRequestServerSide:
         msg = self._last_transfer_done(conn)
         assert msg is not None
         assert msg[TransferDoneMsg.SUCCESS] is True
-        assert StoreResult(job_id=7, success=True) in stores
+        assert StoreResult(job_id=7, success=True, transferred_blocks=1) in stores
         assert _srv_outbound(session, "req-1") is None
 
     @pytest.mark.parametrize(
@@ -3306,7 +3326,7 @@ class TestFinishRequestServerSide:
         # Transfer 1 completes.
         transport._poll_done.append(tid_1)
         stores = session.poll().stores
-        assert StoreResult(job_id=100, success=True) in stores
+        assert StoreResult(job_id=100, success=True, transferred_blocks=1) in stores
         assert session._server._inflight == {}
         assert outbound.remaining == 2
         # Not yet finalized — still 2 blocks demanded.
@@ -3324,7 +3344,7 @@ class TestFinishRequestServerSide:
         # Transfer 2 completes — request now fully satisfied.
         transport._poll_done.append(tid_2)
         stores = session.poll().stores
-        assert StoreResult(job_id=200, success=True) in stores
+        assert StoreResult(job_id=200, success=True, transferred_blocks=2) in stores
         # _finalize_outbound fired — request gone, peer notified with success.
         assert _srv_outbound(session, "req-1") is None
         done = next(m for m in conn._sent if m.get(TYPE_KEY) == TransferDoneMsg.TYPE)
@@ -3410,7 +3430,7 @@ class TestFinishRequestServerSide:
         # Both the k1 success and the deferred k2 failure surface in this poll.
         transport._poll_done.append(tid_1)
         assert session.poll().stores == [
-            StoreResult(job_id=100, success=True),
+            StoreResult(job_id=100, success=True, transferred_blocks=1),
             StoreResult(job_id=200, success=False),
         ]
         # Outbound state cleaned up; peer notified with success=False.
@@ -3488,7 +3508,7 @@ class TestBidirectional:
         stores = result_.stores
 
         assert LoadResult(job_id=200, kv_request_id="req-cli", success=True) in loads
-        assert StoreResult(job_id=100, success=True) in stores
+        assert StoreResult(job_id=100, success=True, transferred_blocks=1) in stores
 
 
 # ---------------------------------------------------------------------------
@@ -4140,7 +4160,7 @@ class TestInflightPerReqInvariant:
                     _InflightXfer(
                         kv_request_id=kv_id,
                         block_count=1,
-                        job_ids={tid},
+                        blocks_per_job={tid: 1},
                         round=_OutboundRequestState(inflight=1),
                     ),
                 )
@@ -4527,7 +4547,7 @@ class TestPeerFaultEscalation:
         stores = session.poll().stores
         assert session.alive
         assert session._server.peer_fault is None
-        assert StoreResult(job_id=1, success=True) in stores
+        assert StoreResult(job_id=1, success=True, transferred_blocks=1) in stores
 
     def test_stalled_transfer_faults_peer_without_releasing(self):
         """A WRITE past the stall timeout faults the peer at once (no drain
@@ -4603,7 +4623,7 @@ def test_drain_stores_keeps_inflight_pins_until_transport_finishes(success):
     assert transport._cancel_calls == []
 
     (transport._poll_done if success else transport._poll_failed).append(tid)
-    assert session.poll().stores == [StoreResult(1, success)]
+    assert session.poll().stores == [StoreResult(1, success, int(success))]
     assert not session.has_pending_work
     assert session.drain_stores().stores == []
     _fetch(conn, "req-1", [b"extra"], [6])
@@ -4665,7 +4685,7 @@ def test_drain_rejects_unfetched_lookup_round_without_timeout():
     _serve(session, parent)
     (tid,) = transport._transfers
     transport._poll_done.append(tid)
-    assert session.poll().stores == [StoreResult(1000, True)]
+    assert session.poll().stores == [StoreResult(1000, True, 1)]
     assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
 
 
