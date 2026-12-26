@@ -60,7 +60,10 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
 from vllm.model_executor.layers.fused_moe.oracle.int8 import (
     Int8MoeBackend,
     Int8MoEKernelOracle,
+    convert_to_int8_moe_kernel_format,
     make_int8_moe_kernel,
+    map_int8_backend,
+    select_int8_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
@@ -90,6 +93,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
     UnquantizedMoEKernelOracle,
+    convert_to_unquantized_kernel_format,
     make_unquantized_moe_kernel,
     map_unquantized_backend,
     select_unquantized_moe_backend,
@@ -104,6 +108,9 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     map_w4a8_int8_backend,
     select_w4a8_int8_moe_backend,
 )
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptFp8MoEMethod,
@@ -116,6 +123,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static,
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
+    kInt8StaticChannelSym,
     kMxfp4Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
@@ -501,13 +509,37 @@ def test_fp8_aiter_env_selection(
     assert select()[0] is expected
 
 
-def _oot_experts(weight_key) -> type[TritonExperts]:
-    """Experts for one weight key, storing w2 (scales) transposed (doubled)."""
+def _oot_experts(
+    weight_key,
+    activation_format: mk.FusedMoEActivationFormat = (
+        mk.FusedMoEActivationFormat.Standard
+    ),
+    *,
+    supports_lora_flag: bool = False,
+    reject_reason: str | None = None,
+) -> type[TritonExperts]:
+    """Experts for one weight key and activation format."""
 
     class OOTExperts(TritonExperts):
         @staticmethod
+        def activation_format() -> mk.FusedMoEActivationFormat:
+            return activation_format
+
+        @staticmethod
+        def supports_lora() -> bool:
+            return supports_lora_flag
+
+        @staticmethod
         def is_supported_config(cls, moe_config, key, act_key, act_format):
-            return key == weight_key, f"supports only {weight_key}"
+            if key != weight_key:
+                return False, f"supports only {weight_key}"
+            if act_format != activation_format:
+                return False, f"supports only {activation_format}"
+            if moe_config.is_lora_enabled and not cls.supports_lora():
+                return False, "does not support LoRA"
+            if reject_reason is not None:
+                return False, reject_reason
+            return True, None
 
         @staticmethod
         def _supports_quant_scheme(key, act_key):
@@ -635,6 +667,280 @@ def test_oot_backend_names_are_accepted_by_config(oot_backends):
     config.kernel_config.moe_backend = "baz"
     with pytest.raises(ValueError, match="Unknown moe_backend='baz'"):
         config.kernel_config.set_platform_defaults(config)
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_oot_backend_multi_class_entry(monkeypatch):
+    """One `--moe-backend` name may map to a priority-ordered sequence of
+    experts classes across layouts and quantization schemes."""
+    fp8_std = _oot_experts(kFp8Static128BlockSym, mk.FusedMoEActivationFormat.Standard)
+    fp8_batched = _oot_experts(
+        kFp8Static128BlockSym, mk.FusedMoEActivationFormat.BatchedExperts
+    )
+    int8_std = _oot_experts(kInt8StaticChannelSym, mk.FusedMoEActivationFormat.Standard)
+    unquant_std = _oot_experts(None, mk.FusedMoEActivationFormat.Standard)
+
+    backends = {
+        "multi": (fp8_std, fp8_batched, int8_std, unquant_std),
+    }
+    monkeypatch.setattr(current_platform, "get_moe_backends", lambda: backends)
+
+    cfg = make_dummy_moe_config()
+    cfg.moe_backend = "multi"
+    assert select_fp8_moe_backend(cfg, kFp8Static128BlockSym, kFp8Dynamic128Sym) == (
+        Fp8MoeBackend.OOT,
+        fp8_std,
+    )
+    assert select_int8_moe_backend(
+        cfg, kInt8StaticChannelSym, kInt8DynamicTokenSym
+    ) == (Int8MoeBackend.OOT, int8_std)
+    assert select_unquantized_moe_backend(cfg) == (
+        UnquantizedMoeBackend.OOT,
+        unquant_std,
+    )
+
+    batched_cfg = make_dummy_moe_config()
+    batched_cfg.moe_parallel_config.dp_size = 2
+    batched_cfg.moe_parallel_config.ep_size = 2
+    batched_cfg.moe_parallel_config.use_ep = True
+    batched_cfg.moe_parallel_config.all2all_backend = "deepep_low_latency"
+    batched_cfg.moe_backend = "multi"
+    assert batched_cfg.activation_format == mk.FusedMoEActivationFormat.BatchedExperts
+    assert select_fp8_moe_backend(
+        batched_cfg, kFp8Static128BlockSym, kFp8Dynamic128Sym
+    ) == (Fp8MoeBackend.OOT, fp8_batched)
+
+    block_cfg = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
+    block_cfg.moe_backend = "multi"
+    assert resolve_fp8_moe_weight_block_shape(
+        block_cfg,
+        [128, 128],
+        kFp8Dynamic128Sym,
+        is_checkpoint_fp8_serialized=True,
+    ) == ([128, 128], None)
+
+    for bad_entry, match in (
+        ([], "registered no experts classes"),
+        ("not_a_sequence_of_classes", "must map to a FusedMoEExperts"),
+        ([object], "invalid experts entry"),
+    ):
+        monkeypatch.setattr(
+            current_platform, "get_moe_backends", lambda entry=bad_entry: {"bad": entry}
+        )
+        with pytest.raises(ValueError, match=match):
+            Fp8MoEKernelOracle.get_oot_backends()
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_int8_oot_backend_selection_and_conversion(monkeypatch):
+    """INT8 oracle selects registered OOT experts, distinguishes unclaimed vs.
+    rejected backends, skips FP8-only backends quietly under `auto`, and
+    passes weights through for `Int8MoeBackend.OOT`."""
+    int8_cls = _oot_experts(kInt8StaticChannelSym)
+    int8_bad_shape = _oot_experts(
+        kInt8StaticChannelSym, reject_reason="hidden dim unsupported"
+    )
+    fp8_cls = _oot_experts(kFp8Static128BlockSym)
+    unquant_cls = _oot_experts(None)
+    backends = {
+        "oot_fp8": fp8_cls,
+        "oot_int8": int8_cls,
+        "multi_bad_int8": [fp8_cls, int8_bad_shape, unquant_cls],
+    }
+    monkeypatch.setattr(current_platform, "get_moe_backends", lambda: backends)
+
+    cfg = make_dummy_moe_config()
+    cfg.moe_backend = "auto"
+    assert select_int8_moe_backend(
+        cfg, kInt8StaticChannelSym, kInt8DynamicTokenSym
+    ) == (Int8MoeBackend.OOT, int8_cls)
+
+    cfg.moe_backend = "oot_int8"
+    assert map_int8_backend("oot_int8") is Int8MoeBackend.OOT
+    assert select_int8_moe_backend(
+        cfg, kInt8StaticChannelSym, kInt8DynamicTokenSym
+    ) == (Int8MoeBackend.OOT, int8_cls)
+
+    # Explicit FP8-only backend must explain that it registers no Int8 class.
+    cfg.moe_backend = "oot_fp8"
+    with pytest.raises(ValueError, match="registers no Int8-capable"):
+        select_int8_moe_backend(cfg, kInt8StaticChannelSym, kInt8DynamicTokenSym)
+    with pytest.raises(ValueError, match="not supported for Int8 MoE"):
+        map_int8_backend("oot_fp8")
+
+    # Multi-class backend with a failing Int8 class must report the Int8 reason,
+    # not the trailing unquantized class's scheme mismatch.
+    cfg.moe_backend = "multi_bad_int8"
+    with pytest.raises(ValueError, match="hidden dim unsupported"):
+        select_int8_moe_backend(cfg, kInt8StaticChannelSym, kInt8DynamicTokenSym)
+
+    # Under `auto`, an FP8-only plugin emits no spurious Int8 warning.
+    monkeypatch.setattr(
+        current_platform, "get_moe_backends", lambda: {"oot_fp8": fp8_cls}
+    )
+    with (
+        patch.object(oracle_base.logger, "warning_once") as warning,
+        patch(
+            "vllm.model_executor.layers.fused_moe.oracle.int8._get_priority_backends",
+            return_value=[],
+        ),
+        pytest.raises(NotImplementedError),
+    ):
+        cfg.moe_backend = "auto"
+        select_int8_moe_backend(cfg, kInt8StaticChannelSym, kInt8DynamicTokenSym)
+    warning.assert_not_called()
+
+    w13, w2 = torch.empty(2, 16, 4), torch.empty(2, 4, 8)
+    assert convert_to_int8_moe_kernel_format(Int8MoeBackend.OOT, w13, w2) == (w13, w2)
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_unquantized_oot_backend_selection_and_legacy_fallback(monkeypatch):
+    """Unquantized oracle picks registered OOT experts, runs setup for them,
+    and preserves legacy `(OOT, None)` without warnings for FP8-only plugins."""
+    fp8_cls = _oot_experts(kFp8Static128BlockSym)
+    unquant_cls = _oot_experts(None)
+    monkeypatch.setattr(current_platform, "is_tpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_out_of_tree", lambda: True)
+
+    # Legacy #68968 FP8-only plugin: both `--moe-backend foo` and `auto` keep
+    # `(OOT, None)` with zero warnings and no kernel setup.
+    monkeypatch.setattr(current_platform, "get_moe_backends", lambda: {"foo": fp8_cls})
+    for backend_name in ("foo", "auto"):
+        cfg = make_dummy_moe_config()
+        cfg.moe_backend = backend_name
+        with patch.object(oracle_base.logger, "warning_once") as warning:
+            assert select_unquantized_moe_backend(cfg) == (
+                UnquantizedMoeBackend.OOT,
+                None,
+            )
+        warning.assert_not_called()
+
+    # CUDA-compatible platform (`is_out_of_tree() == False`) with an FP8-only
+    # backend falls through to in-tree auto unquantized without erroring.
+    monkeypatch.setattr(current_platform, "is_out_of_tree", lambda: False)
+    cfg = make_dummy_moe_config()
+    cfg.moe_backend = "foo"
+    with (
+        patch(
+            "vllm.model_executor.layers.fused_moe.oracle.unquantized."
+            "map_unquantized_backend",
+            side_effect=AssertionError("should not map quantization-only OOT name"),
+        ),
+        patch(
+            "vllm.model_executor.layers.fused_moe.oracle.unquantized."
+            "backend_to_kernel_cls",
+            return_value=[unquant_cls],
+        ),
+    ):
+        backend, selected_cls = select_unquantized_moe_backend(cfg)
+    assert backend is not UnquantizedMoeBackend.OOT
+    assert selected_cls is unquant_cls
+    monkeypatch.setattr(current_platform, "is_out_of_tree", lambda: True)
+
+    # Registered unquantized experts select `(OOT, unquant_cls)` and run setup.
+    monkeypatch.setattr(
+        current_platform,
+        "get_moe_backends",
+        lambda: {"foo": fp8_cls, "oot_unquant": unquant_cls},
+    )
+    assert map_unquantized_backend("oot_unquant") is UnquantizedMoeBackend.OOT
+    with pytest.raises(ValueError, match="not supported for unquantized MoE"):
+        map_unquantized_backend("foo")
+
+    for backend_name in ("auto", "oot_unquant"):
+        cfg = make_dummy_moe_config()
+        cfg.moe_backend = backend_name
+        assert select_unquantized_moe_backend(cfg) == (
+            UnquantizedMoeBackend.OOT,
+            unquant_cls,
+        )
+
+    w13, w2 = torch.empty(2, 16, 4), torch.empty(2, 4, 8)
+    assert convert_to_unquantized_kernel_format(
+        UnquantizedMoeBackend.OOT, make_dummy_moe_config(), w13, w2
+    ) == (w13, w2)
+
+    # UnquantizedFusedMoEMethod skips `_setup_kernel` only when `experts_cls`
+    # is None (legacy OOT), and invokes it when an OOT experts class exists.
+    for experts_cls, expect_setup in ((None, False), (unquant_cls, True)):
+        method = object.__new__(UnquantizedFusedMoEMethod)
+        method.unquantized_backend = UnquantizedMoeBackend.OOT
+        method.experts_cls = experts_cls
+        method.moe = make_dummy_moe_config()
+        method._maybe_pad_weight = lambda w: w
+        setup_called = False
+
+        def _fake_setup(layer, **kwargs):
+            nonlocal setup_called
+            setup_called = True
+
+        method._setup_kernel = _fake_setup
+        layer = SimpleNamespace(
+            w13_weight=torch.nn.Parameter(torch.empty(1, 2, 2)),
+            w2_weight=torch.nn.Parameter(torch.empty(1, 2, 2)),
+        )
+        method.process_weights_after_loading(layer)
+        assert setup_called is expect_setup
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_unquantized_oot_backend_lora_guard(monkeypatch):
+    """MoE LoRA enforces Standard activation layout before selecting any
+    concrete OOT experts class, and respects `supports_lora()`."""
+    fp8_cls = _oot_experts(kFp8Static128BlockSym)
+    unquant_lora = _oot_experts(
+        None, mk.FusedMoEActivationFormat.Standard, supports_lora_flag=True
+    )
+    unquant_no_lora = _oot_experts(
+        None, mk.FusedMoEActivationFormat.Standard, supports_lora_flag=False
+    )
+    unquant_batched_lora = _oot_experts(
+        None, mk.FusedMoEActivationFormat.BatchedExperts, supports_lora_flag=True
+    )
+    monkeypatch.setattr(current_platform, "is_tpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_out_of_tree", lambda: True)
+
+    # Legacy FP8-only OOT plugin keeps `(OOT, None)` unchanged even with LoRA.
+    monkeypatch.setattr(current_platform, "get_moe_backends", lambda: {"foo": fp8_cls})
+    lora_cfg = make_dummy_moe_config()
+    lora_cfg.is_lora_enabled = True
+    lora_cfg.moe_backend = "foo"
+    assert select_unquantized_moe_backend(lora_cfg) == (UnquantizedMoeBackend.OOT, None)
+
+    # Batched layout with LoRA must raise the Punica Standard-layout error even
+    # if a registered OOT class claims batched LoRA support.
+    monkeypatch.setattr(
+        current_platform,
+        "get_moe_backends",
+        lambda: {"batched_oot": unquant_batched_lora},
+    )
+    batched_lora_cfg = make_dummy_moe_config()
+    batched_lora_cfg.is_lora_enabled = True
+    batched_lora_cfg.moe_parallel_config.dp_size = 2
+    batched_lora_cfg.moe_parallel_config.ep_size = 2
+    batched_lora_cfg.moe_parallel_config.use_ep = True
+    batched_lora_cfg.moe_parallel_config.all2all_backend = "deepep_low_latency"
+    batched_lora_cfg.moe_backend = "batched_oot"
+    with pytest.raises(ValueError, match="Standard activation layout"):
+        select_unquantized_moe_backend(batched_lora_cfg)
+
+    # Standard layout selects LoRA-capable OOT experts and rejects non-LoRA ones.
+    monkeypatch.setattr(
+        current_platform,
+        "get_moe_backends",
+        lambda: {"with_lora": unquant_lora, "no_lora": unquant_no_lora},
+    )
+    std_lora_cfg = make_dummy_moe_config()
+    std_lora_cfg.is_lora_enabled = True
+    std_lora_cfg.moe_backend = "with_lora"
+    assert select_unquantized_moe_backend(std_lora_cfg) == (
+        UnquantizedMoeBackend.OOT,
+        unquant_lora,
+    )
+    std_lora_cfg.moe_backend = "no_lora"
+    with pytest.raises(ValueError, match="LoRA"):
+        select_unquantized_moe_backend(std_lora_cfg)
 
 
 _FORMAT = mk.FusedMoEActivationFormat

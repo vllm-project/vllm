@@ -4,6 +4,7 @@
 """Abstract base class for MoE kernel oracles."""
 
 from abc import ABC
+from collections.abc import Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast, get_args
 
@@ -63,6 +64,13 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
 
     # Oracles opt in to platform-registered experts with their own enum member.
     oot_backend: BackendT | None = None
+    # When True, an explicit OOT name with no candidates claiming this oracle's
+    # quant scheme returns `None` instead of raising (e.g. unquantized layers on
+    # a model pinned to a quantization-only OOT backend).
+    fallback_on_unclaimed_oot: ClassVar[bool] = False
+    # When True, `auto` quietly skips OOT backends with no candidates claiming
+    # this oracle's quant scheme instead of probing and logging warnings.
+    skip_unclaimed_oot_in_auto: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -110,8 +118,8 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         raise NotImplementedError
 
     @classmethod
-    def get_oot_backends(cls) -> dict[str, type[mk.FusedMoEExperts]]:
-        """Return platform registrations for an oracle that supports them."""
+    def get_oot_backends(cls) -> dict[str, list[type[mk.FusedMoEExperts]]]:
+        """Return normalized platform registrations for an oracle that supports them."""
         if cls.oot_backend is None:
             return {}
         backends = current_platform.get_moe_backends()
@@ -119,13 +127,68 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             raise ValueError(
                 f"Platform MoE backends use reserved names: {sorted(collisions)}"
             )
-        return backends
+        normalized: dict[str, list[type[mk.FusedMoEExperts]]] = {}
+        for name, entry in backends.items():
+            if isinstance(entry, type):
+                classes: list[Any] = [entry]
+            elif isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
+                classes = list(entry)
+            else:
+                raise ValueError(
+                    f"Platform MoE backend {name!r} must map to a FusedMoEExperts "
+                    "subclass or a sequence of subclasses."
+                )
+            if not classes:
+                raise ValueError(
+                    f"Platform MoE backend {name!r} registered no experts classes."
+                )
+            for experts_cls in classes:
+                if not (
+                    isinstance(experts_cls, type)
+                    and issubclass(experts_cls, mk.FusedMoEExperts)
+                ):
+                    raise ValueError(
+                        f"Platform MoE backend {name!r} contains invalid experts "
+                        f"entry {experts_cls!r}; expected FusedMoEExperts subclass."
+                    )
+            normalized[name] = classes
+        return normalized
+
+    def _filter_oot_by_scheme(
+        self, experts_classes: Sequence[type[mk.FusedMoEExperts]]
+    ) -> list[type[mk.FusedMoEExperts]]:
+        """Return registered classes that claim this oracle's quantization scheme."""
+        return [
+            experts_cls
+            for experts_cls in experts_classes
+            if experts_cls._supports_quant_scheme(
+                self.weight_key,
+                experts_cls.executed_activation_key(
+                    self.weight_key, self.activation_key
+                ),
+            )
+        ]
+
+    def has_eligible_oot_candidates(self) -> bool:
+        """Whether any applicable OOT registration claims this oracle's scheme."""
+        if self.oot_backend is None:
+            return False
+        requested = self.moe_config.moe_backend
+        if requested != "auto" and requested in get_args(InTreeMoEBackend):
+            return False
+        backends = self.get_oot_backends()
+        if requested != "auto":
+            experts_classes = backends.get(requested)
+            return bool(experts_classes and self._filter_oot_by_scheme(experts_classes))
+        return any(self._filter_oot_by_scheme(classes) for classes in backends.values())
 
     def select_oot_backend(self) -> tuple[BackendT, type[mk.FusedMoEExperts]] | None:
         """Select a registered backend, or let the caller try in-tree selection.
 
-        A named registration is required to support the configuration. With
-        `auto`, try registrations in order and warn if all are rejected.
+        A named registration is required to support the configuration unless
+        `fallback_on_unclaimed_oot` permits falling back when the backend
+        registers no class for this oracle's quantization scheme. With `auto`,
+        try registrations in order and warn if all probed backends are rejected.
         """
         backend = self.oot_backend
         if backend is None:
@@ -136,17 +199,34 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
 
         backends = self.get_oot_backends()
         if requested != "auto":
-            experts_cls = backends.get(requested)
-            if experts_cls is None:
+            experts_classes = backends.get(requested)
+            if experts_classes is None:
                 return None
+            eligible = self._filter_oot_by_scheme(experts_classes)
+            if not eligible:
+                if self.fallback_on_unclaimed_oot:
+                    return None
+                raise ValueError(
+                    f"{self.name} MoE backend '{requested}' does not support this "
+                    f"quantization scheme (registers no {self.name}-capable MoE "
+                    f"experts class for weight_key={self.weight_key}, "
+                    f"activation_key={self.activation_key})."
+                )
             return self.return_or_raise(
-                backend, kernel_classes=[experts_cls], backend_name=requested
+                backend, kernel_classes=eligible, backend_name=requested
             )
 
         rejections = []
-        for name, experts_cls in backends.items():
+        for name, experts_classes in backends.items():
+            eligible = self._filter_oot_by_scheme(experts_classes)
+            if not eligible:
+                if self.skip_unclaimed_oot_in_auto:
+                    continue
+                candidates = experts_classes
+            else:
+                candidates = eligible
             kernel_cls, rejected = self.try_backend(
-                backend, [experts_cls], backend_name=name
+                backend, candidates, backend_name=name
             )
             if kernel_cls is not None:
                 logger.debug_once(self.make_log_backend(backend, backend_name=name))

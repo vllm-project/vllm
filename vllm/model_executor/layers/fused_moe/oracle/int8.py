@@ -23,6 +23,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
+    kInt8StaticTensorSym,
 )
 from vllm.model_executor.utils import replace_parameter
 
@@ -30,6 +31,8 @@ logger = init_logger(__name__)
 
 
 class Int8MoeBackend(Enum):
+    # A registered platform backend; the selected experts class carries behavior.
+    OOT = "OOT"
     TRITON = "TRITON"
     HUMMING = "HUMMING"
     CPU = "CPU"
@@ -88,6 +91,26 @@ def backend_to_kernel_cls(
         raise ValueError(f"Unknown Int8 MoE backend: {backend.value}")
 
 
+_INT8_SCHEMES: tuple[tuple[QuantKey, QuantKey | None], ...] = (
+    (kInt8StaticChannelSym, kInt8DynamicTokenSym),
+    (kInt8StaticChannelSym, kInt8StaticTensorSym),
+    (kInt8StaticChannelSym, None),
+    (kInt8StaticTensorSym, kInt8DynamicTokenSym),
+    (kInt8StaticTensorSym, kInt8StaticTensorSym),
+    (kInt8StaticTensorSym, None),
+)
+
+
+def _supports_any_int8_scheme(experts_classes: list[type[mk.FusedMoEExperts]]) -> bool:
+    return any(
+        experts_cls._supports_quant_scheme(
+            wk, experts_cls.executed_activation_key(wk, ak)
+        )
+        for experts_cls in experts_classes
+        for wk, ak in _INT8_SCHEMES
+    )
+
+
 def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
     """Map user's MoEBackend to Int8MoeBackend."""
     mapping = {
@@ -96,9 +119,16 @@ def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
     }
     if backend := mapping.get(runner_backend):
         return backend
+    oot_backends = {
+        name: classes
+        for name, classes in Int8MoEKernelOracle.get_oot_backends().items()
+        if _supports_any_int8_scheme(classes)
+    }
+    if runner_backend in oot_backends:
+        return Int8MoeBackend.OOT
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for Int8 MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {[*mapping, *oot_backends]}."
     )
 
 
@@ -107,6 +137,8 @@ class Int8MoEKernelOracle(MoEKernelOracle[Int8MoeBackend]):
 
     name = "Int8"
     placeholder_backend = Int8MoeBackend.NONE
+    oot_backend = Int8MoeBackend.OOT
+    skip_unclaimed_oot_in_auto = True
 
     def backend_to_kernel_cls(
         self, backend: Int8MoeBackend
@@ -128,9 +160,13 @@ def select_int8_moe_backend(
     if source is not None:
         return source
 
-    AVAILABLE_BACKENDS = _get_priority_backends(config)
-
     oracle = Int8MoEKernelOracle(config, weight_key, activation_key)
+
+    oot_selection = oracle.select_oot_backend()
+    if oot_selection is not None:
+        return oot_selection
+
+    AVAILABLE_BACKENDS = _get_priority_backends(config)
 
     # Handle explicit moe_backend from user.
     runner_backend = config.moe_backend
@@ -256,7 +292,11 @@ def convert_to_int8_moe_kernel_format(
             quant_config=_humming_int8_weight_schema(w13, layer.w13_weight_scale),
         )
         return layer.w13_weight, layer.w2_weight
-    elif int8_backend not in (Int8MoeBackend.TRITON, Int8MoeBackend.CPU):
+    elif int8_backend not in (
+        Int8MoeBackend.TRITON,
+        Int8MoeBackend.CPU,
+        Int8MoeBackend.OOT,
+    ):
         raise ValueError(f"Unsupported Int8 MoE backend: {int8_backend.value}")
 
     return w13, w2
