@@ -52,8 +52,8 @@ def _coerce(raw: str, types: tuple[str, ...]) -> Any:
         if type_name == "string":
             string_seen = True
             continue
-        if string_seen and type_name not in ("object", "array"):
-            # `string` keeps text over scalar casts; object/array still decode JSON.
+        if string_seen and type_name in ("integer", "number", "boolean"):
+            # `string` keeps text over scalar casts; null/object/array still apply.
             continue
         try:
             if type_name == "integer":
