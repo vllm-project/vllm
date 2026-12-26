@@ -6,8 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm.entrypoints.generate.base.protocol import DeltaMessage
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.generate.base.protocol import DeltaMessage, ToolCall
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionNamedFunction,
+    ChatCompletionNamedToolChoiceParam,
+    ChatCompletionRequest,
+    ChatCompletionResponseStreamChoice,
+    ChatMessage,
+)
 from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.engine.registered_adapters import (
     GraniteParserToolAdapter,
@@ -134,6 +140,7 @@ def test_required_stream_owns_history(
     assert [
         (call.index, call.function.name) for call in calls if call.id is not None
     ] == [(0, "get_weather"), (1, "get_weather")]
+    assert all(call.arguments_form == "json" for call in calls)
     for index, args in enumerate(parameters):
         arguments = [
             call.function.arguments or "" for call in calls if call.index == index
@@ -201,6 +208,47 @@ def test_parse_delta_tool_parser_only(tokenizer, request_obj):
         tc.function.arguments for tc in tool_calls if tc.function.arguments
     )
     assert json.loads(tool_args) == {"city": "Dallas"}
+    assert all(
+        tc.arguments_form == "json" for tc in tool_calls if tc.function.arguments
+    )
+    _, _, bulk_calls = parser.parse(MODEL_OUTPUT, request_obj, enable_auto_tools=True)
+    assert bulk_calls is not None
+    assert [tc.arguments_form for tc in bulk_calls] == ["json"]
+
+
+def test_named_tool_argument_form_is_internal(tokenizer, request_obj):
+    parser = make_parser(tokenizer, tool=True)
+    request = request_obj.model_copy(
+        update={
+            "tool_choice": ChatCompletionNamedToolChoiceParam(
+                function=ChatCompletionNamedFunction(name="get_weather")
+            ),
+        }
+    )
+    arguments = '{"city": "Dallas'
+    _, _, calls = parser.parse(arguments, request)
+    assert calls is not None and len(calls) == 1
+    (call,) = calls
+    assert call.arguments_form == "json"
+    message = ChatMessage(role="assistant", tool_calls=[ToolCall(function=call)])
+    assert message.model_dump()["tool_calls"][0]["function"] == {
+        "name": "get_weather",
+        "arguments": arguments,
+    }
+
+    streamed_arguments = []
+    for i, chunk in enumerate(('{"city": ', '"Dallas')):
+        delta = parser.parse_delta(
+            chunk, [], request, prompt_token_ids=[] if i == 0 else None, finished=False
+        )
+        assert delta is not None
+        (tool_call,) = delta.tool_calls
+        assert tool_call.arguments_form == "json"
+        stream_choice = ChatCompletionResponseStreamChoice(index=0, delta=delta)
+        (serialized_call,) = stream_choice.model_dump()["delta"]["tool_calls"]
+        assert "arguments_form" not in serialized_call
+        streamed_arguments.append(serialized_call["function"]["arguments"])
+    assert "".join(streamed_arguments) == arguments
 
 
 def test_parse_delta_reasoning_parser_only(tokenizer, request_obj):

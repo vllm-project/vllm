@@ -183,12 +183,18 @@ def _custom_tool_payload(parsed: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def decode_custom_tool_input(arguments: str) -> str:
-    """Payload of a completed shim call; bare text is passed through."""
+def decode_custom_tool_input(arguments: str, *, json_arguments: bool = False) -> str:
+    """Unwrap custom tool arguments without rewriting a parser's raw text."""
     try:
         payload = _custom_tool_payload(json.loads(arguments))
-    except ValueError:
-        return arguments
+    except ValueError as exc:
+        if not json_arguments or not isinstance(exc, json.JSONDecodeError):
+            return arguments
+
+        # partial_json_parser strips whitespace at EOF, even inside a string
+        if arguments[-1:].isspace() and exc.msg == "Unterminated string starting at":
+            arguments += '"'
+        return decode_custom_tool_input_prefix(arguments)
     return arguments if payload is None else payload
 
 
@@ -332,7 +338,10 @@ def build_response_output_items(
                         type="custom_tool_call",
                         name=call_name.name,
                         namespace=call_name.namespace,
-                        input=decode_custom_tool_input(tool_call.arguments),
+                        input=decode_custom_tool_input(
+                            tool_call.arguments,
+                            json_arguments=tool_call.arguments_form == "json",
+                        ),
                     )
                 )
                 continue
