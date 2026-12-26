@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -36,6 +36,8 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    release_unused_shm_fanout_refs: Callable[[list["Request"]], None] | None = None
+
     @abstractmethod
     def __init__(
         self,
