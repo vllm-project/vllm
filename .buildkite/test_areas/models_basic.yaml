@@ -573,7 +573,9 @@ steps:
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/models/glm5next
+    # amd_specialized_decode/ is run by its MI355 and MI300 steps in
+    # monokernels.yaml.
+    - pytest -v -s tests/models/glm5next --ignore=tests/models/glm5next/amd_specialized_decode
     - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m 'not distributed'
   mirror:
     amd:
@@ -961,7 +963,10 @@ steps:
   commands:
   # decode_backend=latency_specialized is for GB300 (SM103); no CI agent has four of them.
   # B200 runs the kernels and the TP4 boundary, draft norm and logits gather tests.
-  - pytest -v -s tests/models/glm5next -k specialized_decode
+  # -k specialized_decode also matches the AMD directory name; that one is gfx950-only.
+  - >-
+    pytest -v -s tests/models/glm5next -k specialized_decode
+    --ignore=tests/models/glm5next/amd_specialized_decode
 
 # Single-GPU SM80/SM90 DeepSeek-V4.1 decode & quant kernel tests (including
 # persistent CTA kernels sized by SM count) plus host tests importing
