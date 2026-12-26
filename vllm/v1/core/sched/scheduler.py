@@ -59,7 +59,10 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
-from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
+from vllm.v1.core.sched.prefill_utils import (
+    WaitingPrefillEstimator,
+    find_waiting_prefix,
+)
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -925,6 +928,41 @@ class Scheduler(SchedulerInterface):
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
+                # A waiting sibling can reveal the fork before the first cold
+                # prefill passes it. Keep the usual cache publication rules.
+                if (
+                    request.is_prefill_chunk
+                    and self.waiting
+                    and not request.shared_prefix_boundary
+                    and self.policy == SchedulingPolicy.FCFS
+                    and self.kv_cache_config.prefix_cache_retention_interval == 0
+                    and request.prefix_cache_hit_limit is None
+                    and not request.num_output_tokens
+                    and all(
+                        group.manager_cls.supports_shared_prefix_boundary
+                        for group in self.kv_cache_config.kv_cache_groups
+                    )
+                ):
+                    own_checkpoint = 0
+                    if self.mamba_has_prefill_checkpoint_blocks:
+                        own_checkpoint = get_reusable_prefix_length(
+                            request.num_prompt_tokens,
+                            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                            alignment_tokens=(
+                                self.hash_block_size
+                                if self.mamba_partial_cache_hit
+                                else self.block_size
+                            ),
+                        )
+                    request.shared_prefix_boundary = find_waiting_prefix(
+                        request,
+                        itertools.islice(self.waiting, 4),
+                        self.block_size,
+                        self.hash_block_size,
+                        self.prefill_chunk_alignment,
+                        own_checkpoint,
+                        self.mamba_prefill_checkpoint_alignment,
+                    )
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )

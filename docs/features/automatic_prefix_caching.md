@@ -31,6 +31,16 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+### Concurrent requests with a cold prefix
+
+With first-come, first-served scheduling and sparse retention, an ongoing
+chunked prefill can save a Mamba checkpoint where its prompt diverges from
+a waiting prompt. The scheduler checks up to four requests at the front of
+the queue. A matching request can reuse the completed full blocks without
+a separate warmup request. This can add a prefill step to the first request.
+If prefill has already passed the shared boundary when the second request
+arrives, the scheduler does not rewind it.
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
