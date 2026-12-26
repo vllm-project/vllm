@@ -132,6 +132,11 @@ When no backend is specified (the default):
 4. If no backend is compatible, an error is raised listing all backends and
    their incompatibility reasons
 
+Some models change this default. On SM86 GPUs (e.g. RTX 30 series), Muse Glimmer
+uses `TRITON_ATTN` for its sliding-window layers unless a backend or a
+FlashAttention version is set, the KV cache is quantized, or speculative decoding
+or decode context parallelism is enabled.
+
 ## Backend Priority (CUDA)
 
 When no backend is explicitly selected, vLLM chooses the first
