@@ -142,6 +142,23 @@ if current_platform.is_cuda_alike():
         )
 
 
+def _require_nixl_ep() -> None:
+    """Fail with an actionable message when nixl_ep kernels are selected but absent.
+
+    ``use_nixl_ep_kernels`` only reflects the ``--all2all-backend`` value; the
+    kernels live in the optional ``nixl_ep`` package, whose symbols are imported
+    under ``if has_nixl_ep()``. Without this check the first use raises a bare
+    ``NameError: name 'NixlEPPrepareAndFinalize' is not defined`` on every worker.
+    """
+    if not has_nixl_ep():
+        raise RuntimeError(
+            "all2all_backend='nixl_ep' requires the optional `nixl_ep` package, which is "
+            "not installed in this environment. Install the NIXL EP kernels (see "
+            "tools/ep_kernels/README.md) or select a different --all2all-backend "
+            "(e.g. 'deepep_high_throughput', 'mooncake_ep', or 'allgather_reducescatter')."
+        )
+
+
 def get_ep_all2all_manager(
     ep_group: GroupCoordinator | None = None,
 ) -> Any:
@@ -189,6 +206,7 @@ def maybe_roundup_layer_hidden_size(
         )
 
     if moe_parallel_config.use_nixl_ep_kernels:
+        _require_nixl_ep()
         hidden_size = NixlEPPrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size
         )
@@ -533,6 +551,7 @@ def maybe_make_prepare_finalize(
         )
 
     elif moe.use_nixl_ep_kernels:
+        _require_nixl_ep()
         assert quant_config is not None
         global_to_physical = physical_to_global = local_expert_global_ids = None
         if routing_tables is not None:
