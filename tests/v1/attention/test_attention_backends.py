@@ -11,6 +11,7 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from transformers import LlamaConfig
 
+from tests.models.utils import check_logprobs_close
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
@@ -2515,6 +2516,100 @@ def test_rocm_aiter_unified_decode_correctness(
         use_sinks=use_sinks,
         use_cuda_graph=use_cuda_graph,
         num_speculative_tokens=q_len - 1,
+    )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN not in BACKENDS_TO_TEST,
+    reason="aiter unified attention is not available.",
+)
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize(
+    "batch_spec",
+    [
+        pytest.param(
+            BatchSpec(
+                seq_lens=[2100, 3000, 1500, 600, 1300],
+                query_lens=[1, 1, 1, 300, 520],
+            ),
+            id="decodes_first",
+        ),
+        pytest.param(
+            BatchSpec(seq_lens=[2100, 600, 3000, 1300], query_lens=[1, 300, 1, 520]),
+            id="interleaved",
+        ),
+    ],
+)
+def test_rocm_aiter_unified_mixed_batch_correctness(
+    default_vllm_config, batch_spec, kv_cache_dtype
+):
+    """Mixed batches run their leading decodes and the remaining requests as
+    two launches, each bounded by its own longest context. The decodes' contexts
+    are longer than the prefills', and a decode after a prefill stays in the
+    prefill launch."""
+    if kv_cache_dtype == "fp8" and not current_platform.supports_fp8():
+        pytest.skip("FP8 is not supported on this hardware.")
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    _test_backend_correctness(
+        batch_spec,
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN],
+        causal_mask_mod,
+        # Gemma-4's sliding-window attention heads (GQA 4, head size 256).
+        head_layout=(8, 2, 256),
+        kv_cache_dtype=kv_cache_dtype,
+    )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN not in BACKENDS_TO_TEST,
+    reason="aiter unified attention is not available.",
+)
+def test_rocm_aiter_unified_full_cudagraph_mixed_batches(vllm_runner):
+    """FULL CUDA graphs must replay any decode/prefill mix. Capturing 12
+    tokens over 8 requests captures a mixed dummy batch ([1] * 4 + [2] * 4),
+    and a 12-token budget makes chunked prefill mix decodes with prompt chunks."""
+    prompts = [
+        "The capital of France is",
+        "Write a short poem about the sea. The sea",
+        "List three prime numbers greater than one hundred:",
+        "In 1969, the first humans landed on",
+    ]
+    outputs = {}
+    for name, mode_kwargs in (
+        ("eager", dict(enforce_eager=True)),
+        (
+            "full",
+            dict(
+                compilation_config={
+                    "cudagraph_mode": "FULL",
+                    "cudagraph_capture_sizes": [12],
+                }
+            ),
+        ),
+    ):
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            attention_config={"backend": "ROCM_AITER_UNIFIED_ATTN"},
+            max_model_len=512,
+            max_num_seqs=8,
+            max_num_batched_tokens=12,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=0.3,
+            **mode_kwargs,
+        ) as llm:
+            outputs[name] = llm.generate_greedy_logprobs(
+                prompts, max_tokens=16, num_logprobs=5
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs["eager"],
+        outputs_1_lst=outputs["full"],
+        name_0="eager",
+        name_1="full",
     )
 
 
