@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::incremental::DecodeStream;
@@ -93,7 +94,8 @@ pub trait Tokenizer: Send + Sync {
     /// joined in order (byte-level BPE, tiktoken) implement this; a token's
     /// bytes may then hold part of a multi-byte character. Special tokens give
     /// their spelling. `None` for other backends and for IDs without a token.
-    fn token_bytes(&self, _token_id: u32) -> Option<Vec<u8>> {
+    /// Backends with a precomputed byte table return [`Cow::Borrowed`].
+    fn token_bytes(&self, _token_id: u32) -> Option<Cow<'_, [u8]>> {
         None
     }
 
