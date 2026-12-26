@@ -35,7 +35,12 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
@@ -54,6 +59,7 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fwd,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -79,7 +85,22 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
     split_prefill_chunks,
 )
+from vllm.v1.attention.ops.cp_common import symm_mem_available
 from vllm.v1.attention.ops.dcp import MLADCPManager
+from vllm.v1.attention.ops.dcp_shardq.context import (
+    DcpShardQContext,
+    DcpShardQPlanner,
+    make_dcp_shardq_planner,
+    reserve_dcp_shardq,
+)
+from vllm.v1.attention.ops.shardq import (
+    ShardQMetadata,
+    ShardQSplit,
+    allocate_shardq_buffers,
+    build_shardq_split,
+    shard_q,
+    unshard_out,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -88,6 +109,72 @@ logger = init_logger(__name__)
 
 _HEAD_SIZE = 256
 _MAX_NUM_HEADS = 128
+
+
+def _use_dcp_shardq(
+    vllm_config: VllmConfig | None,
+    num_heads: int,
+    dcp_world_size: int,
+    kv_sharing_target_layer_name: str | None,
+) -> bool:
+    if vllm_config is None or dcp_world_size <= 1:
+        return False
+    parallel_config = vllm_config.parallel_config
+    tp_size = parallel_config.tensor_parallel_size
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+    kv_transfer_config = vllm_config.kv_transfer_config
+    decode_instance = (
+        kv_transfer_config is not None and kv_transfer_config.kv_role == "kv_consumer"
+    )
+    return (
+        vllm_config.attention_config.sparse_mla_shard_q
+        and vllm_config.attention_config.hisparse_config is None
+        and kv_sharing_target_layer_name is None
+        and not decode_instance
+        and dcp_world_size == tp_size
+        and num_heads * tp_size <= _MAX_NUM_HEADS
+        and current_platform.is_device_capability_family(100)
+        and symm_mem_available
+        and parallel_config.cp_kv_cache_interleave_size == 1
+        and parallel_config.dcp_comm_backend == "a2a"
+        and parallel_config.prefill_context_parallel_size == 1
+        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+    )
+
+
+def _model_uses_dcp_shardq(vllm_config: VllmConfig) -> bool:
+    """Decide DCP ShardQ once across every SparseMQA layer in the model."""
+    layers = [
+        layer
+        for layer in vllm_config.compilation_config.static_forward_context.values()
+        if isinstance(getattr(layer, "impl", None), SparseMQAImpl)
+    ]
+    return bool(layers) and all(
+        layer.impl.use_shardq and layer.impl.shardq_index_entry_bytes > 0
+        for layer in layers
+    )
+
+
+def _build_shardq_metadata(
+    split: ShardQSplit,
+    token_to_req: torch.Tensor,
+    device: torch.device,
+    gathered_context: DcpShardQContext | None = None,
+) -> tuple[ShardQMetadata, torch.Tensor]:
+    num_decode_tokens = split.num_decode_tokens
+    shardq = ShardQMetadata(
+        num_decode_tokens=num_decode_tokens,
+        num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
+        sequence_parallel=split.sequence_parallel,
+        token_ids=async_tensor_h2d(split.token_ids, device=device),
+        local_token_ids_cpu=split.local_token_ids,
+        rank_offsets=async_tensor_h2d(
+            np.r_[0, np.cumsum(split.num_tokens_per_rank)], device=device
+        ),
+        gathered_context=gathered_context,
+    )
+    shardq_token_to_req = token_to_req[shardq.local_token_ids + num_decode_tokens]
+    return shardq, shardq_token_to_req
 
 
 # Prefill crossover threshold (context rows per query) above which running the
@@ -262,6 +349,12 @@ class SparseMQAMetadata(AttentionMetadata):
     # prefills of long contexts), then those on the workspace.
     num_fp8_tokens: int = 0
     prefill: SparseMQAPrefill | None = None
+    shardq: ShardQMetadata | None = None
+    shardq_token_to_req: torch.Tensor | None = None
+
+    @property
+    def dcp_gathered_context(self) -> DcpShardQContext | None:
+        return None if self.shardq is None else self.shardq.gathered_context
 
 
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
@@ -277,19 +370,46 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.supports_draft_decode_metadata_update = (
+            vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
+        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.token_to_req_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            max_num_batched_tokens,
+            dtype=torch.int32,
+            device=device,
+        )
+        self.arange_buffer = torch.arange(
+            max_num_batched_tokens,
             dtype=torch.int32,
             device=device,
         )
         self.is_fp8 = kv_cache_spec.dtype == torch.uint8
         if self.is_fp8:
-            self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
             self.workspace_rows = _prefill_workspace_rows(vllm_config)
             local_heads = vllm_config.model_config.get_num_attention_heads(
                 vllm_config.parallel_config
             )
             self.rows_per_prefill_query = _rows_per_prefill_query(local_heads)
+
+        layers = vllm_config.compilation_config.static_forward_context
+        self.dcp_shardq: DcpShardQPlanner | None = None
+        if self.dcp_size > 1 and _model_uses_dcp_shardq(vllm_config):
+            self.dcp_shardq = make_dcp_shardq_planner(
+                kv_cache_spec, layers[layer_names[0]], device
+            )
+        self.use_shardq = self.dcp_shardq is not None
+        if self.is_fp8 or self.use_shardq:
+            self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        num_tokens = metadata.num_actual_tokens
+        if num_tokens == 0:
+            return
+        # block_table and slot_mapping view persistent runner buffers updated in
+        # place inside the fused graph; token_to_req views a builder scratch
+        # buffer overwritten by eager build() calls, so restore [0..B-1].
+        metadata.token_to_req[:num_tokens].copy_(self.arange_buffer[:num_tokens])
 
     def build(
         self,
@@ -304,14 +424,34 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         assert (
             self.dcp_size == 1 or common_attn_metadata.dcp_local_seq_lens is not None
         ), f"DCP={self.dcp_size} requires dcp_local_seq_lens"
+        token_to_req = common_attn_metadata.token_to_req_indices(
+            self.token_to_req_buffer
+        )
         metadata = SparseMQAMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=common_attn_metadata.slot_mapping,
-            token_to_req=common_attn_metadata.token_to_req_indices(
-                self.token_to_req_buffer
-            ),
+            token_to_req=token_to_req,
         )
+        if (
+            self.dcp_shardq is not None
+            and (
+                shardq_split := build_shardq_split(
+                    common_attn_metadata, self.vllm_config
+                )
+            )
+            is not None
+        ):
+            gathered_context = self.dcp_shardq(common_attn_metadata, shardq_split)
+            if gathered_context is not None:
+                shardq, shardq_token_to_req = _build_shardq_metadata(
+                    shardq_split, token_to_req, self.device, gathered_context
+                )
+                return replace(
+                    metadata,
+                    shardq=shardq,
+                    shardq_token_to_req=shardq_token_to_req,
+                )
         # The workspace route reads whole contexts, which DCP shards.
         if not self.is_fp8 or self.dcp_size > 1:
             return metadata
@@ -502,6 +642,13 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.num_kv_heads = 1
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.shardq_index_entry_bytes = 0
+        self.use_shardq = _use_dcp_shardq(
+            get_current_vllm_config_or_none(),
+            num_heads,
+            self.dcp_world_size,
+            kv_sharing_target_layer_name,
+        )
         if self.dcp_world_size > 1:
             vllm_config = get_current_vllm_config()
             self.cp_kv_cache_interleave_size = (
@@ -567,12 +714,29 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("SPARSE_MQA supports no fused output quant")
         if attn_metadata is None:
+            if self.use_shardq and _model_uses_dcp_shardq(get_current_vllm_config()):
+                reserve_dcp_shardq(layer, query.device)
             return output.fill_(0)
         num_tokens = attn_metadata.num_actual_tokens
         query, output = query[:num_tokens], output[:num_tokens]
         topk_indices = cast("Any", layer).topk_indices_buffer[:num_tokens]
         page_size = kv_cache.shape[2]
         rows, block_stride_rows = flat_kv_row_view(kv_cache[:, 0], page_size)
+        if attn_metadata.shardq is not None:
+            output.copy_(
+                self._forward_shardq(
+                    layer,
+                    query,
+                    key[:num_tokens],
+                    value[:num_tokens],
+                    kv_cache,
+                    rows,
+                    attn_metadata,
+                    page_size,
+                    block_stride_rows,
+                )
+            )
+            return output
         if self.dcp_world_size > 1:
             output.copy_(
                 self._forward_dcp(
@@ -637,6 +801,77 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 output[chunk.tokens],
             )
         return output
+
+    def _forward_shardq(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        rows: torch.Tensor,
+        attn_metadata: SparseMQAMetadata,
+        page_size: int,
+        block_stride_rows: int,
+    ) -> torch.Tensor:
+        """DCP gathered-context ShardQ prefill path."""
+        shardq = attn_metadata.shardq
+        assert shardq is not None and attn_metadata.shardq_token_to_req is not None
+        gathered_context = shardq.gathered_context
+        assert gathered_context is not None
+        num_decode_tokens = shardq.num_decode_tokens
+        topk_buf = cast("Any", layer).topk_indices_buffer
+
+        mla_view = gathered_context.mla_view(kv_cache[:, 0].view(torch.uint8)).view(
+            kv_cache.dtype
+        )
+        self.do_kv_cache_update(
+            cast("torch.nn.Module", layer),
+            key[num_decode_tokens:],
+            value[num_decode_tokens:],
+            mla_view.unsqueeze(1),
+            gathered_context.slot_mapping,
+        )
+        attn_page_size = gathered_context.block_size
+        attn_rows, attn_block_stride_rows = flat_kv_row_view(mla_view, attn_page_size)
+
+        if query.shape[0] and not query[0].is_contiguous():
+            query = query.contiguous()
+        decode_q, local_q = shard_q(query, shardq)
+
+        decode_out: torch.Tensor | None = None
+        if decode_q.shape[0]:
+            decode_out = self._forward_dcp(
+                decode_q,
+                rows,
+                attn_metadata.token_to_req[:num_decode_tokens],
+                attn_metadata.block_table,
+                topk_buf[:num_decode_tokens],
+                page_size,
+                block_stride_rows,
+            )
+
+        local_topk = topk_buf[num_decode_tokens : num_decode_tokens + local_q.shape[0]]
+        local_indices, local_valid = triton_convert_req_index_to_global_index(
+            attn_metadata.shardq_token_to_req,
+            gathered_context.block_table,
+            local_topk,
+            BLOCK_SIZE=attn_page_size,
+            BLOCK_STRIDE_ROWS=attn_block_stride_rows,
+            NUM_TOPK_TOKENS=local_topk.shape[1],
+            return_valid_counts=True,
+        )
+        local_out = torch.empty_like(local_q)
+        self.kernel(
+            local_q,
+            attn_rows.unsqueeze(1),
+            local_indices.unsqueeze(1),
+            self.scale,
+            None,
+            local_valid,
+            local_out,
+        )
+        return unshard_out(local_out, shardq, decode_out)
 
     def _forward_dcp(
         self,
@@ -787,6 +1022,23 @@ class MistralSparseMQAAttention(nn.Module):
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        if (
+            isinstance(self.attn.impl, SparseMQAImpl)
+            and self.attn.impl.use_shardq
+            and self.indexer is not None
+            and self.indexer.k_cache.dtype == torch.uint8
+        ):
+            model_dtype = cast("torch.dtype", vllm_config.model_config.dtype)
+            allocate_shardq_buffers(
+                vllm_config,
+                self.num_heads,
+                self.head_dim,
+                self.v_head_dim,
+                model_dtype,
+                model_dtype,
+            )
+            self.indexer.k_cache.shardq_layer_name = self.attn.layer_name
+            self.attn.impl.shardq_index_entry_bytes = self.indexer.k_cache.head_dim
 
     def forward(
         self,
