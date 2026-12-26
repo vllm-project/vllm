@@ -3139,3 +3139,469 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+@requires_qsa_kernels
+def test_qwen4_adaptive_verification_and_varlen_cudagraph_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.config import CacheConfig, SchedulerConfig, set_current_vllm_config
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
+    from vllm.models.qwen4_exp.nvidia.qsa import (
+        Qwen4ExpQSABackend,
+        Qwen4ExpQSAHiSparseBackend,
+        Qwen4ExpQSANvidiaMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.short_conv_attn import (
+        PleShortConvAttentionBackend,
+        PleShortConvAttentionMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import KVQuantMode, MambaSpec
+
+    spec_cfg = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=3,
+        enable_adaptive_verification=True,
+    )
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, cache_dtype="fp8_e4m3"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=256,
+            max_model_len=4096,
+            is_encoder_decoder=False,
+        ),
+        speculative_config=spec_cfg,
+    )
+
+    ple_spec = MambaSpec(
+        shapes=((256, 4),),
+        dtypes=(torch.bfloat16,),
+        block_size=64,
+        mamba_type="short_conv",
+    )
+    qsa_fp8_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+    )
+    qsa_nvfp4_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+    )
+    indexer_spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        tokens_per_state=4,
+    )
+
+    assert PleShortConvAttentionBackend.supports_device_cpu_query_lens_mismatch()
+    assert QSAIndexerBackend.supports_device_cpu_query_lens_mismatch()
+    with set_current_vllm_config(vllm_config):
+        assert Qwen4ExpQSABackend.supports_device_cpu_query_lens_mismatch()
+    assert not Qwen4ExpQSAHiSparseBackend.supports_device_cpu_query_lens_mismatch()
+
+    assert (
+        PleShortConvAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(
+            vllm_config, ple_spec
+        )
+        == 4
+    )
+    assert (
+        Qwen4ExpQSANvidiaMetadataBuilder.get_varlen_cudagraph_max_query_len(
+            vllm_config, qsa_fp8_spec
+        )
+        == 4
+    )
+    assert (
+        qsa_hisparse.Qwen4ExpQSAHiSparseMetadataBuilder.get_varlen_cudagraph_max_query_len(
+            vllm_config, qsa_fp8_spec
+        )
+        is None
+    )
+    assert (
+        QSAIndexerMetadataBuilder.get_varlen_cudagraph_max_query_len(
+            vllm_config, indexer_spec
+        )
+        == 4
+    )
+
+    # SM100 NVFP4 PrimTS plans from host query_start_loc_cpu and must opt out.
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    nvfp4_vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, cache_dtype="nvfp4"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=256,
+            max_model_len=4096,
+            is_encoder_decoder=False,
+        ),
+        speculative_config=spec_cfg,
+    )
+    with set_current_vllm_config(nvfp4_vllm_config):
+        assert not Qwen4ExpQSABackend.supports_device_cpu_query_lens_mismatch()
+    assert (
+        Qwen4ExpQSANvidiaMetadataBuilder.get_varlen_cudagraph_max_query_len(
+            nvfp4_vllm_config, qsa_nvfp4_spec
+        )
+        is None
+    )
+
+    # Non-CUDA platforms keep uniform-only QSA indexer decode.
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    assert not QSAIndexerBackend.supports_device_cpu_query_lens_mismatch()
+    assert (
+        QSAIndexerMetadataBuilder.get_varlen_cudagraph_max_query_len(
+            vllm_config, indexer_spec
+        )
+        is None
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize(
+    "query_lens",
+    [
+        [4, 1, 3, 2],
+        [2, 0, 4, 0],
+        [1, 4] + [2, 3] * 16,
+    ],
+    ids=["ragged", "zero-padded", "multi-tile-batch"],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qsa_varlen_decode_selection_correctness(
+    query_lens: list[int], dtype: torch.dtype
+) -> None:
+    from vllm.utils.gpu_sync_debug import _checked_region
+
+    if dtype == torch.float8_e4m3fn and not current_platform.has_device_capability(89):
+        pytest.skip("Native FP8 pointers require sm_89 or newer")
+
+    torch.manual_seed(7)
+    heads, head_dim = 4, 128
+    num_requests = len(query_lens)
+    max_decode_query_len = max(query_lens)
+    rows = sum(query_lens)
+    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16).to(
+        dtype
+    )
+    page_size, pages_per_request, max_sequence_length = (
+        (16, 40, 2560) if num_requests > 32 else (4, 20, 320)
+    )
+    num_pages = num_requests * pages_per_request
+    cache = torch.randn(
+        num_pages,
+        page_size,
+        1,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    ).to(dtype)
+    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32).reshape(
+        num_requests, pages_per_request
+    )
+    query_lens_t = torch.tensor(query_lens, device="cuda", dtype=torch.int32)
+    query_start_loc = torch.zeros(num_requests + 1, device="cuda", dtype=torch.int32)
+    torch.cumsum(query_lens_t, dim=0, out=query_start_loc[1:])
+    token_to_req = torch.repeat_interleave(
+        torch.arange(num_requests, device="cuda", dtype=torch.int32),
+        query_lens_t,
+    )
+    sequence_lengths = torch.tensor(
+        [
+            0 if qlen == 0 else max_sequence_length - 4 * (req % 8)
+            for req, qlen in enumerate(query_lens)
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    query_positions = torch.cat(
+        [
+            torch.arange(
+                length - qlen,
+                length,
+                device="cuda",
+                dtype=torch.int32,
+            )
+            for qlen, length in zip(query_lens, sequence_lengths.tolist())
+            if qlen > 0
+        ]
+    )
+    visible_blocks = torch.minimum(
+        (query_positions + 1) // 4,
+        sequence_lengths.index_select(0, token_to_req.long()) // 4,
+    )
+
+    token_topk, compress_ratio = 2048, 4
+    actual = torch.empty(
+        (rows, token_topk // compress_ratio), device="cuda", dtype=torch.int32
+    )
+    # Warm up Triton compilation once, then assert zero host<->device syncs.
+    qsa_indexer_ops.qsa_select_paged_varlen_decode(
+        q,
+        cache,
+        page_table,
+        query_start_loc,
+        visible_blocks,
+        token_topk,
+        compress_ratio,
+        max_decode_query_len,
+        actual,
+    )
+    actual.fill_(-2)
+    with _checked_region("error"):
+        qsa_indexer_ops.qsa_select_paged_varlen_decode(
+            q,
+            cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            max_decode_query_len,
+            actual,
+        )
+
+    expected = _qsa_select_paged_reference(
+        q,
+        cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        sequence_lengths,
+        token_topk,
+        compress_ratio,
+    )
+
+    if dtype == torch.float8_e4m3fn:
+        rtol = atol = 1e-3 if current_platform.is_device_capability(90) else None
+        logits = _qsa_mqa_paged_reference(
+            q, cache, page_table, token_to_req, visible_blocks
+        )
+        for row in range(rows):
+            selected = actual[row][actual[row] >= 0]
+            wanted = expected[row][expected[row] >= 0]
+            assert selected.numel() == wanted.numel()
+            torch.testing.assert_close(
+                logits[row, selected.long()].sort().values,
+                logits[row, wanted.long()].sort().values,
+                rtol=rtol,
+                atol=atol,
+            )
+        return
+
+    torch.testing.assert_close(actual.sort().values, expected.sort().values)
+
+
+@requires_qsa_kernels
+def test_qsa_indexer_varlen_metadata_and_cudagraph_replay() -> None:
+    """Verify QSAIndexerMetadataBuilder varlen metadata and CUDA graph replay."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for QSA CUDA graph replay test")
+
+    from types import SimpleNamespace
+
+    from vllm.config import CacheConfig, SchedulerConfig
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadataBuilder
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
+
+    torch.manual_seed(2026)
+    device = torch.device("cuda")
+    num_reqs = 4
+    num_tokens = 4
+    max_decode_query_len = 4
+    heads, head_dim = 4, 128
+    page_size, pages_per_request = 4, 200
+    compress_ratio, token_topk = 4, 2048
+    block_topk = token_topk // compress_ratio  # 512: exercises production top-k
+
+    spec_cfg = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=max_decode_query_len - 1,
+        enable_adaptive_verification=True,
+    )
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, cache_dtype="bfloat16"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=num_reqs,
+            max_num_batched_tokens=16,
+            max_model_len=4096,
+            is_encoder_decoder=False,
+        ),
+        speculative_config=spec_cfg,
+    )
+    indexer_spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=head_dim,
+        dtype=torch.bfloat16,
+        tokens_per_state=compress_ratio,
+    )
+    builder = QSAIndexerMetadataBuilder(
+        indexer_spec, ["model.layers.1.self_attn.indexer"], vllm_config, device
+    )
+
+    # Without adaptive verification, uniform speculative decode batches
+    # ([4, 4, 4, 4] and zero-padded [4, 4, 4, 0]) must preserve
+    # is_uniform_decode=True so they keep the uniform kernel, while ragged
+    # eager batches ([4, 1, 4, 1]) switch to is_uniform_decode=False.
+    non_adaptive_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=16, cache_dtype="bfloat16"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=num_reqs,
+            max_num_batched_tokens=16,
+            max_model_len=4096,
+            is_encoder_decoder=False,
+        ),
+        speculative_config=SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=max_decode_query_len - 1,
+            enable_adaptive_verification=False,
+        ),
+    )
+    non_adaptive_builder = QSAIndexerMetadataBuilder(
+        indexer_spec, ["model.layers.1.self_attn.indexer"], non_adaptive_cfg, device
+    )
+
+    num_pages = num_reqs * pages_per_request
+    cache = torch.randn(
+        num_pages, page_size, 1, head_dim, device=device, dtype=torch.bfloat16
+    )
+    page_table = torch.randperm(num_pages, device=device, dtype=torch.int32).reshape(
+        num_reqs, pages_per_request
+    )
+
+    warmup_profiles = qsa_indexer_ops.warmup_qsa_mqa_paged_decode(
+        cache,
+        page_table,
+        num_heads=heads,
+        head_dim=head_dim,
+        max_decode_query_len=max_decode_query_len,
+        max_num_reqs=num_reqs,
+        max_num_batched_tokens=16,
+    )
+    assert len(warmup_profiles) > 0
+
+    q_buf = torch.randn(
+        num_tokens, heads, head_dim, device=device, dtype=torch.bfloat16
+    )
+    query_start_loc_buf = torch.tensor(
+        [0, 1, 2, 3, 4], dtype=torch.int32, device=device
+    )
+    seq_lens_buf = torch.tensor(
+        [2400, 2560, 2720, 2880], dtype=torch.int32, device=device
+    )
+    slot_mapping_buf = torch.arange(num_tokens, dtype=torch.int64, device=device)
+    out_buf = torch.full((num_tokens, block_topk), -2, dtype=torch.int32, device=device)
+
+    common = SimpleNamespace(
+        num_actual_tokens=num_tokens,
+        num_reqs=num_reqs,
+        max_query_len=max_decode_query_len,
+        max_seq_len=2880,
+        query_start_loc=query_start_loc_buf,
+        query_start_loc_cpu=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32),
+        seq_lens=seq_lens_buf,
+        slot_mapping=slot_mapping_buf,
+        block_table_tensor=page_table,
+    )
+    uniform_qsl = torch.tensor([0, 4, 8, 12, 12], dtype=torch.int32, device=device)
+    uniform_common = SimpleNamespace(
+        num_actual_tokens=16,
+        num_reqs=num_reqs,
+        max_query_len=max_decode_query_len,
+        max_seq_len=2880,
+        query_start_loc=uniform_qsl,
+        query_start_loc_cpu=uniform_qsl.cpu(),
+        seq_lens=torch.tensor([2400, 2560, 2720, 0], dtype=torch.int32, device=device),
+        slot_mapping=torch.arange(16, dtype=torch.int64, device=device),
+        block_table_tensor=page_table,
+    )
+    uniform_meta = non_adaptive_builder.build(0, uniform_common)
+    assert uniform_meta.is_uniform_decode
+    assert uniform_meta.decode_query_len == max_decode_query_len
+
+    ragged_qsl = torch.tensor([0, 4, 5, 9, 10], dtype=torch.int32, device=device)
+    ragged_common = SimpleNamespace(
+        num_actual_tokens=10,
+        num_reqs=num_reqs,
+        max_query_len=max_decode_query_len,
+        max_seq_len=2880,
+        query_start_loc=ragged_qsl,
+        query_start_loc_cpu=ragged_qsl.cpu(),
+        seq_lens=seq_lens_buf,
+        slot_mapping=torch.arange(10, dtype=torch.int64, device=device),
+        block_table_tensor=page_table,
+    )
+    ragged_meta = non_adaptive_builder.build(0, ragged_common)
+    assert not ragged_meta.is_uniform_decode
+    assert ragged_meta.decode_query_len == max_decode_query_len
+
+    metadata = builder.build(0, common)
+    assert not metadata.is_uniform_decode
+    assert metadata.decode_query_len == max_decode_query_len
+
+    def step() -> None:
+        builder.update_draft_decode_metadata(metadata)
+        qsa_indexer_ops.qsa_select_paged_varlen_decode(
+            q_buf,
+            cache,
+            metadata.block_table[: metadata.num_decodes],
+            metadata.query_start_loc[: metadata.num_decodes + 1],
+            metadata.visible_blocks[:num_tokens],
+            token_topk,
+            compress_ratio,
+            metadata.decode_query_len,
+            out_buf,
+        )
+
+    # Warm up before CUDA graph capture.
+    step()
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+
+    # Include [0, 2, 3, 3, 3] (qsl[-1]=3 < num_tokens=4) to exercise adaptive
+    # verification trimming drafts on device while replaying a 4-token graph.
+    for replayed_qsl in (
+        [0, 4, 4, 4, 4],
+        [0, 3, 4, 4, 4],
+        [0, 0, 2, 2, 4],
+        [0, 2, 3, 3, 3],
+    ):
+        query_start_loc_buf.copy_(
+            torch.tensor(replayed_qsl, dtype=torch.int32, device=device)
+        )
+        out_buf.fill_(-2)
+        graph.replay()
+        replayed = out_buf.clone()
+
+        eager_out = torch.full_like(out_buf, -3)
+        builder.update_draft_decode_metadata(metadata)
+        qsa_indexer_ops.qsa_select_paged_prefill(
+            q_buf,
+            cache,
+            metadata.block_table[: metadata.num_decodes],
+            metadata.query_start_loc[: metadata.num_decodes + 1],
+            metadata.visible_blocks[:num_tokens],
+            token_topk,
+            compress_ratio,
+            metadata.decode_query_len,
+            eager_out,
+            max_seq_len=2880,
+        )
+        assert torch.equal(
+            torch.sort(replayed, dim=-1).values, torch.sort(eager_out, dim=-1).values
+        )
