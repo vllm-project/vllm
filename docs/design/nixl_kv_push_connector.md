@@ -150,6 +150,21 @@ Both lookups match on the per-dispatch ``transfer_id`` the router sets in the
 ``kv_transfer_params`` of both requests (D sends it in ``PUSH_REG``).
 Request ids can't serve as the key: the router may forward the caller's
 ``X-Request-Id`` to P and D, which repeats on a client retry.
+The ``n`` children of a parallel sampling request share the router's
+``transfer_id``.
+Each child gets its own copy of ``kv_transfer_params`` with ``sampling_index``
+set to ``i``.
+The pairing key is the ``transfer_id`` with ``%`` and ``#`` percent-escaped,
+and child ``i > 0`` appends ``#i``, so no child key equals another router id.
+Child 0 keeps the plain key, so it still pairs with a P that ran ``n = 1``.
+Every D child ``i > 0`` needs a P child ``i``, so the router must send the same
+``n`` to both; otherwise those D children wait like any unpaired registration.
+``NIXL_CONNECTOR_VERSION`` 21 marks this rule, so the compatibility check
+refuses P and D on older versions.
+With ``enforce_handshake_compat`` off that check is skipped, and push mode
+does not support mixed versions.
+The escaping changes the key of any request whose ``transfer_id`` holds ``%``
+or ``#``, and children ``i > 0`` stay unpaired.
 A request without a ``transfer_id`` skips the KV transfer: P frees its
 blocks right away while D prefills locally.
 
