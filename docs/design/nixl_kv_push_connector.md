@@ -183,6 +183,12 @@ handshake (`remote_physical_blocks_per_logical`). This matches the
 pull-mode contract — schedulers ship logical ids, workers expand to
 physical at submission.
 
+NIXL connector version 21 adds push abort notifications. When D has more
+TP ranks than P, D includes ``decode_tp_rank`` in the registration.
+Each P rank accepts the copy from its first matching
+D rank only. This prevents a delayed copy from triggering a WRITE after
+the original registration expired and D released its blocks.
+
 The completion notif sent from P to D after a WRITE is the existing
 `<request_id>:<tp_size>` format used in pull mode (here ``request_id``
 is D's own request id, taken from the registration). D marks the
@@ -321,23 +327,42 @@ D recomputes locally; this does not retry the network READ.
 
 ## Timeouts and watchdogs
 
-Two per-request timers are armed on the scheduler:
+The scheduler tracks registration deadlines and block leases. The P worker
+also bounds the lifetime of unmatched registrations.
 
 * **D-side registration watchdog** — ``_push_registration_deadlines``.
   If a registered request does not see a push completion within
   ``push_registration_timeout`` seconds (defaults to
   ``decoder_kv_blocks_ttl``), ``build_connector_meta`` drops the stale
   registration and the pending entry, logs a warning, and stops trying
-  to resend the registration. The corresponding request remains tracked
-  in ``_reqs_need_recv``; it is the engine's request-level abort path
-  (or the user / proxy timing out the HTTP call) that ultimately fails
-  the request.
+  to resend the registration. This timer alone cannot release D's blocks
+  because a producer may still be writing to them.
 * **P-side block lease** — same ``_kv_lease_duration`` used by pull
   mode. ``request_finished`` sets the expiration in ``_reqs_need_send``
   and ``update_connector_output(finished_sending=...)`` clears it on
   successful WRITE. Stale leases are reaped by ``get_finished`` in the
   base worker, which then enqueues the eviction onto
   ``_evict_finished_inbox`` so the writer also stops self-polling.
+* **P-side unmatched ``PUSH_REG`` eviction** — when a D ``PUSH_REG`` arrives
+  without matching finished blocks, ``NixlPushConnectorWorker`` stashes it in
+  ``_pending_d_registrations`` with a ``push_registration_timeout`` deadline.
+  If the P request aborts before finishing prefill, the scheduler forwards its
+  ``transfer_id`` via ``push_aborted_transfer_ids`` so the writer drops any
+  stashed registration immediately. Late or otherwise orphaned registrations
+  are reaped when their deadline elapses without busy-polling.
+
+When P evicts an unmatched registration or its lease expires before a
+WRITE can start, P sends a ``PUSH_ABORT`` notification with D's request ID
+to each rank it would have written to. This includes leases that expire
+during the reverse handshake and registrations displaced by another
+answer sharing the same ``transfer_id``.
+
+D waits for a completion or an abort from each
+expected producer agent. If any aborted, D reports the receive as both
+``finished_recving`` and ``failed_recving`` so the scheduler can leave
+``WAITING_FOR_REMOTE_KVS`` and apply the configured KV load failure policy.
+Delivery is best effort. A failed handshake or notification
+may still require a request-level timeout or cancellation.
 
 ## Failure handling
 
@@ -347,8 +372,8 @@ Two per-request timers are armed on the scheduler:
   ``_failed_recv_reqs`` so the next ``get_finished`` reports the
   request as a failed recv. Same recv-side accounting as pull mode.
 * **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
-  identical handling: ``_handle_failed_transfer`` marks the recv as
-  failed.
+  D logs the failure and keeps the receive pending because earlier
+  registrations may still trigger WRITEs into the same blocks.
 * **P-side handshake failure (P→D handshake before a WRITE)** — the
   future's done-callback logs ``push_handshake_failed`` and drops the
   request without re-queuing. It deliberately does *not* call
@@ -363,8 +388,7 @@ Two per-request timers are armed on the scheduler:
   entry in ``_recving_metadata`` (P is not the receiver), so the
   helper would put a P-local request id into ``_failed_recv_reqs``
   and trip the assertion in the base worker's ``get_finished``. The
-  outbound WRITE is dropped on the floor; D's lease watchdog handles
-  the missing completion.
+  outbound WRITE has no completion, so the request may require cancellation.
 
 ## Summary
 
@@ -380,7 +404,7 @@ existing NIXL connector:
   ``_reg_send_inbox`` (registrations replayed after their D→P handshake)
   and ``_deferred_push_inbox`` (matched pushes replayed after their P→D
   handshake);
-* one new notification type (`PUSH_REG:<msgpack>`).
+* registration (`PUSH_REG`) and abort (`PUSH_ABORT`) notifications.
 
 Behavior on the engine main thread is otherwise unchanged. The writer
 thread is event-driven and idle when there is no push work.
