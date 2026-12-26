@@ -1406,7 +1406,7 @@ def _max_decode_logits_rows(num_batched_tokens: int) -> int:
 class Gfx942FlyDslDecodeTopKKernel(
     VllmJitKernel["Gfx942FlyDslDecodeTopKKernel.CompileKey"]
 ):
-    """Warm the FlyDSL decode top-k that MI300X/MI325X run for DSA decode.
+    """Warm the FlyDSL decode top-k that MI300X/MI325X/MI308X run for DSA decode.
 
     Full decode graphs build it during capture. Any other decode step picks it
     from the batch's context length, so without warmup the first one at 16K+
@@ -1428,14 +1428,13 @@ class Gfx942FlyDslDecodeTopKKernel(
         width: int,
         max_rows: int,
     ) -> list[CompileKey]:
-        from vllm._aiter_ops import (
-            _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS,
-            rocm_aiter_ops,
-        )
+        from vllm._aiter_ops import rocm_aiter_ops
 
         if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
             return []
-        max_rows = min(max_rows, _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS)
+        # Batches within these bounds can still run on a wider logits buffer.
+        row_bound, seq_len_bound = rocm_aiter_ops.gfx942_dsa_decode_top_k_max_shape()
+        max_rows = min(max_rows, row_bound)
         return [
             self.CompileKey(topk_tokens, width, num_rows)
             for num_rows in sorted({1, max_rows})
@@ -1443,7 +1442,7 @@ class Gfx942FlyDslDecodeTopKKernel(
                 is_prefill=False,
                 compress_ratio=compress_ratio,
                 num_rows=num_rows,
-                max_valid_seq_len=width,
+                max_valid_seq_len=min(width, seq_len_bound),
                 topk_tokens=topk_tokens,
             )
         ]

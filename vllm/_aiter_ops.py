@@ -8,6 +8,7 @@ import importlib
 import itertools
 import logging
 import os
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -2387,11 +2388,17 @@ _GFX950_C4A_AITER_MAX_COMPRESSED_SEQ_LEN = 64 * 1024
 _GFX950_C4A_NATIVE_MAX_ROWS = 256
 _GFX950_DSV4_NATIVE_MAX_COLUMNS = 1024 * 1024
 _GFX950_DSA_AITER_MIN_PREFILL_SEQ_LEN = 32 * 1024
-# gfx942 at 304 CUs is MI300X and MI325X. The DSA decode bounds below were
-# measured on MI325X, so other gfx942 parts keep the in-tree kernel.
-_GFX942_FLYDSL_TOP_K_CU_COUNT = 304
+# gfx942 at 304 CUs is MI300X and MI325X; at 80 CUs it is MI308X. The DSA
+# decode bounds below were measured on MI325X and MI308X, so other gfx942
+# parts keep the in-tree kernel.
 _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN = 16 * 1024
-_GFX942_DSA_FLYDSL_MAX_DECODE_ROWS = 1024
+# CU count -> (most rows, longest row). AITER splits a long row only while the
+# batch leaves it two or more CUs, so on 80 CUs a lone long row among more than
+# 40 rows, or past 256K tokens, can run up to 3x slower than in-tree.
+_GFX942_DSA_FLYDSL_MAX_DECODE_SHAPE = {
+    80: (40, 256 * 1024),
+    304: (1024, sys.maxsize),
+}
 
 
 def _flat_sigmoid_bias_topk_is_profitable(
@@ -3472,17 +3479,24 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     def is_gfx942_dsa_decode_top_k_enabled(cls) -> bool:
-        """MI300X/MI325X (gfx942, 304 CUs) have one tuned AITER indexer top-k:
-        FlyDSL's multi-block kernel, for the uncompressed DSA indexer's
-        decode."""
+        """MI300X/MI325X (304 CUs) and MI308X (80 CUs), all gfx942, have one
+        tuned AITER indexer top-k: FlyDSL's multi-block kernel, for the
+        uncompressed DSA indexer's decode."""
         from vllm.platforms.rocm import get_cdna_version
         from vllm.utils.platform_utils import num_compute_units
 
         return (
             cls._AITER_ENABLED
             and get_cdna_version() == 3
-            and num_compute_units() == _GFX942_FLYDSL_TOP_K_CU_COUNT
+            and num_compute_units() in _GFX942_DSA_FLYDSL_MAX_DECODE_SHAPE
         )
+
+    @staticmethod
+    def gfx942_dsa_decode_top_k_max_shape() -> tuple[int, int]:
+        """Most rows and longest row FlyDSL's decode top-k takes on this gfx942."""
+        from vllm.utils.platform_utils import num_compute_units
+
+        return _GFX942_DSA_FLYDSL_MAX_DECODE_SHAPE[num_compute_units()]
 
     @classmethod
     def is_indexer_top_k_supported(
@@ -3498,14 +3512,18 @@ class rocm_aiter_ops:
         this shape."""
         if cls.is_gfx942_dsa_decode_top_k_enabled():
             # Decode graphs cannot see the context length, so short rows take
-            # FlyDSL too: up to about 2 us slower there, far faster on long rows.
+            # FlyDSL too: up to about 2 us slower there (5 us on 80 CUs),
+            # faster on most long rows.
+            max_rows, max_seq_len = cls.gfx942_dsa_decode_top_k_max_shape()
             return (
                 compress_ratio == 1
                 and not is_prefill
                 and topk_tokens == 2048
-                and num_rows <= _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS
+                and num_rows <= max_rows
                 and max_valid_seq_len is not None
-                and max_valid_seq_len >= _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN
+                and _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN
+                <= max_valid_seq_len
+                <= max_seq_len
             )
 
         if compress_ratio < 1 or not cls.is_indexer_top_k_enabled():
@@ -3566,7 +3584,7 @@ class rocm_aiter_ops:
     ) -> None:
         """Select each row's top-`topk_tokens` logits.
 
-        On MI300X/MI325X, unstable calls without `values` run AITER's FlyDSL
+        On MI300X/MI325X/MI308X, unstable calls without `values` run AITER's FlyDSL
         kernel; callers bound them with `is_indexer_top_k_supported`.
 
         Args:
@@ -3584,7 +3602,8 @@ class rocm_aiter_ops:
         if not stable and values is None and cls.is_gfx942_dsa_decode_top_k_enabled():
             # On gfx942, AITER's top_k_per_row_decode below sends most long-row
             # decode to its one-block kernel, which is slower than in-tree there.
-            # Remove once vLLM pins an AITER with ROCm/aiter#8700.
+            # Remove once vLLM pins an AITER that splits long rows on gfx942 itself;
+            # ROCm/aiter#8700 does so at 304 CUs only.
             from aiter.ops.flydsl.topk.topk_per_row import flydsl_top_k_per_row_decode
 
             flydsl_top_k_per_row_decode(
