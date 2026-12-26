@@ -251,6 +251,17 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
 
+        if (
+            self.early_exit is not None
+            and not dummy_run
+            and input_batch.num_draft_tokens_per_req is None
+        ):
+            # Without drafts to verify, AV did not update this step's stop
+            # parameters. Start from the same defaults as a fresh proposal.
+            self.early_exit.set_stop_params(
+                0.0, self.max_num_reqs * self.num_speculative_steps
+            )
+
         if self.pcp_manager is not None and not dummy_run:
             self.block_tables.gather_block_tables(
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
