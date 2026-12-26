@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -37,9 +37,17 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -49,6 +57,7 @@ from .module_mapping import MultiModelKeys
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -298,13 +307,16 @@ class LlavaNextMultiModalProjector(nn.Module):
         return hidden_states
 
 
+_MAX_FRAMES_PER_VIDEO = 32
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     LlavaNextVideoMultiModalProcessor,
     info=LlavaNextVideoProcessingInfo,
     dummy_inputs=LlavaNextVideoDummyInputsBuilder,
 )
 class LlavaNextVideoForConditionalGeneration(
-    nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP
+    nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -529,3 +541,187 @@ class LlavaNextVideoForConditionalGeneration(
             num_frames * self.tower_tokens_per_frame,
             num_frames * pooled_tokens_per_frame,
         )
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    @property
+    def _tokens_per_frame(self) -> int:
+        return self.pooled_grid_length * self.pooled_grid_length
+
+    @staticmethod
+    def _get_video_pixel_items(
+        pixel_values_videos: torch.Tensor | list[torch.Tensor],
+    ) -> list[torch.Tensor]:
+        if isinstance(pixel_values_videos, torch.Tensor):
+            return list(pixel_values_videos.unbind(0))
+        return list(pixel_values_videos)
+
+    def _stack_video_pixels(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> torch.Tensor:
+        pixel_items = self._get_video_pixel_items(mm_kwargs["pixel_values_videos"])
+        if pixel_items:
+            return torch.cat(pixel_items, dim=0)
+        vision_config = self.config.vision_config
+        image_size = vision_config.image_size
+        return torch.empty(
+            (0, getattr(vision_config, "num_channels", 3), image_size, image_size),
+            device=self.vision_tower.device,
+            dtype=self.input_norm.input_dtype or self.vision_tower.dtype,
+        )
+
+    def get_input_modality(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> str:
+        return "video"
+
+    def get_max_frames_per_video(self) -> int:
+        return _MAX_FRAMES_PER_VIDEO
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.config.text_config.hidden_size
+        if (
+            isinstance(self.vision_tower, StageMissingLayer)
+            or isinstance(self.vision_resampler, StageMissingLayer)
+            or isinstance(self.multi_modal_projector, StageMissingLayer)
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in (
+                self.vision_tower,
+                self.vision_resampler,
+                self.multi_modal_projector,
+            )
+            for p in module.parameters()
+        )
+        # Dynamic FP8 scales mutate state in _record_amax_and_update_scales and
+        # cannot run inside CUDA graphs.
+        has_dynamic_fp8 = any(
+            bool(getattr(module, "_fp8_dynamic_scale", False))
+            for module in self.vision_tower.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["video"],
+            buffer_keys=["pixel_values_videos"],
+            out_hidden_size=out_hidden_size,
+            max_frames_per_video=_MAX_FRAMES_PER_VIDEO,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_frame,
+                ),
+            },
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._tokens_per_frame
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max(min_budget, max_budget))
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        pixel_items = self._get_video_pixel_items(mm_kwargs["pixel_values_videos"])
+        tokens_per_frame = self._tokens_per_frame
+        return [
+            EncoderItemSpec(
+                input_size=int(item.shape[0]),
+                output_tokens=int(item.shape[0]) * tokens_per_frame,
+                path_output_tokens={
+                    "default": int(item.shape[0]) * tokens_per_frame,
+                },
+            )
+            for item in pixel_items
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_items = self._get_video_pixel_items(mm_kwargs["pixel_values_videos"])
+        return {"pixel_values_videos": [pixel_items[i] for i in indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_batch_size, max_frames_per_batch, axis_keys
+        assert path == "default"
+        num_frames = max(token_budget // self._tokens_per_frame, 1)
+        vision_config = self.config.vision_config
+        dummy_pixel_values = torch.zeros(
+            (
+                num_frames,
+                getattr(vision_config, "num_channels", 3),
+                vision_config.image_size,
+                vision_config.image_size,
+            ),
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values_videos": dummy_pixel_values}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch
+        assert path == "default"
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values_videos": self._stack_video_pixels(mm_kwargs)}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert path == "default"
+        embeds = self._video_pixels_to_features(
+            self.vision_tower, values["pixel_values_videos"]
+        )
+        return embeds.flatten(0, 1)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        assert path == "default"
+        embeds = self._video_pixels_to_features(
+            self.vision_tower, self._stack_video_pixels(mm_kwargs)
+        )
+        return embeds.flatten(0, 1)
