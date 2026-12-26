@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import contextlib
 import json
 import signal
 import threading
 from types import SimpleNamespace
 
 import numpy as np
+import pybase64 as base64
 import pytest
 import websockets
 from fastapi import FastAPI
@@ -186,6 +188,101 @@ async def test_realtime_refuses_new_sessions_while_draining():
             }
 
         engine_client.drain_released.set()
+        await (await asyncio.wait_for(serve_task, timeout=10))
+    finally:
+        engine_client.drain_released.set()
+        serve_task.cancel()
+        loop.remove_signal_handler(signal.SIGTERM)
+        loop.remove_signal_handler(signal.SIGINT)
+
+
+class _SlowDecodeEngineClient(_DrainingEngineClient):
+    """Engine stand-in that transcribes an utterance as the samples it heard,
+    but only once the test releases the decode."""
+
+    def __init__(self):
+        super().__init__()
+        self.audio_consumed = asyncio.Event()
+        self.decode_released = asyncio.Event()
+
+    def generate(self, prompt, sampling_params, request_id):
+        async def outputs():
+            heard = [round(float(chunk[0]) * 32768) async for chunk in prompt]
+            self.audio_consumed.set()
+            await self.decode_released.wait()
+            completion = CompletionOutput(
+                index=0,
+                text=str(heard),
+                token_ids=[7],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+            yield RequestOutput(
+                request_id=request_id,
+                prompt=None,
+                prompt_token_ids=[1],
+                prompt_logprobs=None,
+                outputs=[completion],
+                finished=True,
+            )
+
+        return outputs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_realtime_utterance_committed_during_previous_decode():
+    """An utterance sent while the previous one is still decoding is
+    transcribed after it, not silently dropped."""
+    engine_client = _SlowDecodeEngineClient()
+    app = FastAPI()
+    app.include_router(realtime_router)
+    app.state.engine_client = engine_client
+    app.state.openai_serving_realtime = _RealtimeServing(engine_client)
+
+    sock = create_server_socket(("127.0.0.1", 0), reuse_port=False)
+    port = sock.getsockname()[1]
+
+    loop = asyncio.get_running_loop()
+    serve_task = asyncio.create_task(
+        serve_http(app, sock, host="127.0.0.1", port=port, log_level="warning")
+    )
+    try:
+        await _wait_for(lambda: getattr(app.state, "server", None) is not None)
+        await _wait_for(lambda: app.state.server.started)
+
+        async with websockets.connect(f"ws://127.0.0.1:{port}/v1/realtime") as ws:
+            assert (await receive_event(ws))["type"] == "session.created"
+            await send_event(ws, {"type": "session.update", "model": MODEL_NAME})
+            for sample in (1, 2):
+                audio = base64.b64encode(np.array([sample], np.int16).tobytes())
+                await send_event(ws, {"type": "input_audio_buffer.commit"})
+                await send_event(
+                    ws,
+                    {"type": "input_audio_buffer.append", "audio": audio.decode()},
+                )
+                await send_event(
+                    ws, {"type": "input_audio_buffer.commit", "final": True}
+                )
+                if sample == 1:
+                    await _wait_for(engine_client.audio_consumed.is_set)
+
+            # Events are handled in order, so this reply means the second
+            # utterance has reached the server while the first is decoding.
+            await send_event(ws, {"type": "not.an.event"})
+            assert (await receive_event(ws))["code"] == "unknown_event"
+            engine_client.decode_released.set()
+
+            transcripts = []
+            with contextlib.suppress(TimeoutError):
+                while len(transcripts) < 2:
+                    event = await receive_event(ws, timeout=5)
+                    if event["type"] == "transcription.done":
+                        transcripts.append(event["text"])
+            assert transcripts == ["[1]", "[2]"]
+
+        engine_client.drain_released.set()
+        app.state.request_shutdown()
         await (await asyncio.wait_for(serve_task, timeout=10))
     finally:
         engine_client.drain_released.set()

@@ -42,8 +42,12 @@ def _get_websocket_url(server: RemoteOpenAIServer) -> str:
 
 @pytest.fixture
 def mary_had_lamb_audio_chunks() -> list[str]:
+    return _audio_chunks("mary_had_lamb")
+
+
+def _audio_chunks(name: str) -> list[str]:
     """Audio split into ~1 second chunks for streaming."""
-    path = AudioAsset("mary_had_lamb").get_local_path()
+    path = AudioAsset(name).get_local_path()
     audio, _ = load_audio(str(path), sr=16000, mono=True)
 
     # Split into ~0.1 second chunks (1600 samples at 16kHz)
@@ -247,6 +251,46 @@ async def test_empty_commit_does_not_crash_engine(
                 elif event["type"] == "error":
                     pytest.fail(f"Engine error after empty commit: {event}")
             assert done_received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
+async def test_utterance_sent_during_previous_decode_is_transcribed(
+    model_name, mary_had_lamb_audio_chunks
+):
+    """An utterance sent without waiting for the previous transcription is
+    transcribed after it, not dropped."""
+    server_args = ["--enforce-eager", "--max-model-len", "2048"]
+
+    if model_name.startswith("mistralai"):
+        server_args += MISTRAL_FORMAT_ARGS
+
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
+        async with websockets.connect(_get_websocket_url(remote_server)) as ws:
+            event = await receive_event(ws, timeout=30.0)
+            assert event["type"] == "session.created"
+            await send_event(ws, {"type": "session.update", "model": model_name})
+
+            for chunks in (mary_had_lamb_audio_chunks, _audio_chunks("winning_call")):
+                await send_event(ws, {"type": "input_audio_buffer.commit"})
+                for chunk in chunks:
+                    await send_event(
+                        ws, {"type": "input_audio_buffer.append", "audio": chunk}
+                    )
+                await send_event(
+                    ws, {"type": "input_audio_buffer.commit", "final": True}
+                )
+
+            texts: list[str] = []
+            while len(texts) < 2:
+                # (ROCm) Generous timeout for first request (aiter JIT compilation)
+                event = await receive_event(ws, timeout=60.0 if texts else 360.0)
+                assert event["type"] != "error", event
+                if event["type"] == "transcription.done":
+                    texts.append(event["text"])
+
+    assert "Mary had a little lamb" in texts[0]
+    assert "Edgar Martinez" in texts[1]
 
 
 @pytest.mark.asyncio

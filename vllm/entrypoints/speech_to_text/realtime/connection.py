@@ -51,6 +51,7 @@ class RealtimeConnection:
         self.connection_id = f"ws-{uuid4()}"
         self.serving = serving
         self.audio_queue: asyncio.Queue[np.ndarray | None] = asyncio.Queue()
+        self._audio_queue_started = False
         self.generation_task: asyncio.Task | None = None
         self.request_id: str | None = None
 
@@ -170,27 +171,35 @@ class RealtimeConnection:
             # final signals that the audio is finished
             if commit_event.final:
                 self.audio_queue.put_nowait(None)
+                if self._audio_queue_started:
+                    # Audio appended from now on is the next utterance's.
+                    self.audio_queue = asyncio.Queue()
+                    self._audio_queue_started = False
             else:
                 await self.start_generation()
         else:
             await self.send_error(f"Unknown event type: {event_type}", "unknown_event")
 
-    async def audio_stream_generator(self) -> AsyncGenerator[np.ndarray, None]:
+    async def audio_stream_generator(
+        self, audio_queue: asyncio.Queue[np.ndarray | None]
+    ) -> AsyncGenerator[np.ndarray, None]:
         """Generator that yields audio chunks from the queue."""
         while True:
-            audio_chunk = await self.audio_queue.get()
+            audio_chunk = await audio_queue.get()
             if audio_chunk is None:  # Sentinel value to stop
                 break
             yield audio_chunk
 
     async def start_generation(self):
         """Start the transcription generation task."""
-        if self.generation_task is not None and not self.generation_task.done():
-            logger.warning("Generation already in progress, ignoring commit")
+        task = self.generation_task
+        if self._audio_queue_started and task is not None and not task.done():
+            logger.warning("Audio stream already started, ignoring commit")
             return
+        self._audio_queue_started = True
 
         # Create audio stream generator
-        audio_stream = self.audio_stream_generator()
+        audio_stream = self.audio_stream_generator(self.audio_queue)
         input_stream = asyncio.Queue[list[int]]()
 
         # Transform to StreamingInput generator
@@ -201,15 +210,18 @@ class RealtimeConnection:
             request_prompt=self._prompt,
         )
 
-        # Start generation task
+        # Start generation task, after the previous utterance's
         self.generation_task = asyncio.create_task(
-            self._run_generation(streaming_input_gen, input_stream)
+            self._run_generation(
+                streaming_input_gen, input_stream, self.generation_task
+            )
         )
 
     async def _run_generation(
         self,
         streaming_input_gen: AsyncGenerator,
         input_stream: asyncio.Queue[list[int]],
+        previous_task: asyncio.Task | None = None,
     ):
         """Run the generation and stream results back to the client.
 
@@ -219,8 +231,12 @@ class RealtimeConnection:
         3. Streams transcription.delta events as text is generated
         4. Sends final transcription.done event with usage stats
         5. Feeds generated token IDs back to input_stream for next iteration
-        6. Cleans up the audio queue
         """
+        if previous_task is not None:
+            await previous_task
+            if not self._is_connected:
+                return
+
         request_id = f"rt-{self.connection_id}-{uuid4()}"
         self.request_id = request_id
         full_text = ""
@@ -276,10 +292,6 @@ class RealtimeConnection:
             # Send final completion event
             await self.send(TranscriptionDone(text=full_text, usage=usage))
 
-            # Clear queue for next utterance
-            while not self.audio_queue.empty():
-                self.audio_queue.get_nowait()
-
         except Exception as e:
             logger.exception("Error in generation: %s", e)
             # The socket may already be closed; nothing more we can do.
@@ -300,6 +312,7 @@ class RealtimeConnection:
 
     async def cleanup(self):
         """Cleanup resources."""
+        self._is_connected = False
         # Signal audio stream to stop
         self.audio_queue.put_nowait(None)
 
