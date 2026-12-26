@@ -13818,63 +13818,60 @@ async fn completions_echo_stream_decodes_token_id_prompt_chunk() {
     assert_eq!(usage_chunk["usage"]["completion_tokens"], 3);
 }
 
-/// With prompt truncation, a token-ID prompt echoes the text of the tokens
-/// the engine receives, like Python's renderer (vllm-project/vllm#61876).
+/// Left truncation keeps the added BOS in the engine input, but not the echo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn non_stream_completions_echo_reports_the_truncated_prompt() {
-    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::new()),
-        |request| {
-            assert_eq!(
-                decode_prompt_token_ids(request).as_deref(),
-                Some(bytes_to_token_ids(b"world").as_slice())
-            );
-        },
-    )
-    .await;
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "Qwen/Qwen1.5-0.5B-Chat",
-                        "prompt": bytes_to_token_ids(b"hello world"),
-                        "echo": true,
-                        "truncate_prompt_tokens": 5,
-                        "stream": false
-                    })
-                    .to_string(),
-                ))
-                .expect("build request"),
+    for (prompt, expected_ids, expected_text) in [
+        (
+            json!(bytes_to_token_ids(b"hello world")),
+            bytes_to_token_ids(b"world"),
+            "worldhi",
+        ),
+        (
+            json!("hello world"),
+            [vec![FAKE_BOS_TOKEN_ID], bytes_to_token_ids(b"orld")].concat(),
+            "orldhi",
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                assert_eq!(decode_prompt_token_ids(request), Some(expected_ids));
+            },
         )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    engine_task.await.expect("mock engine task");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-
-    assert_eq!(json["choices"][0]["text"], "worldhi");
-    assert_eq!(json["usage"]["prompt_tokens"], 5);
+        .await;
+        let (status, json) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "prompt": prompt,
+                "echo": true,
+                "truncate_prompt_tokens": 5,
+            }),
+        )
+        .await;
+        engine_task.await.expect("mock engine task");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["choices"][0]["text"], expected_text);
+        assert_eq!(json["usage"]["prompt_tokens"], 5);
+    }
 }
 
-/// A truncated token-ID prompt streams the decoded tokens that remain; a
-/// text prompt echoes its text as sent, like Python.
+/// Text and token-ID prompts both echo the tokens left after truncation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn completions_echo_stream_reports_the_truncated_prompt() {
     let cases = [
-        (json!(bytes_to_token_ids(b"hello world")), "hello"),
-        (json!("hello world"), "hello world"),
+        (json!(bytes_to_token_ids(b"hello world")), true, 5, "hello"),
+        (json!("hello world"), false, 5, "hello"),
+        (json!("hello world"), true, 5, "hell"),
+        (json!("hello world"), true, 1, ""),
+        (json!("<bos>hello world"), true, 5, "<bos>hel"),
+        (json!("abcd"), true, 5, "abcd"),
     ];
-    for (prompt, echoed) in cases {
+    for (prompt, add_special_tokens, keep, echoed) in cases {
         let (app, engine_task) = test_app_with_engine_handle().await;
         let response = app
             .clone()
@@ -13888,7 +13885,8 @@ async fn completions_echo_stream_reports_the_truncated_prompt() {
                             "model": "Qwen/Qwen1.5-0.5B-Chat",
                             "prompt": prompt,
                             "echo": true,
-                            "truncate_prompt_tokens": 5,
+                            "add_special_tokens": add_special_tokens,
+                            "truncate_prompt_tokens": keep,
                             "truncation_side": "right",
                             "stream": true
                         })
@@ -13908,6 +13906,57 @@ async fn completions_echo_stream_reports_the_truncated_prompt() {
             serde_json::from_str(sse_data_payloads(&text)[0]).expect("first chunk json");
         assert_eq!(first_chunk["choices"][0]["text"], echoed, "{text}");
     }
+}
+
+/// An inserted BOS counts toward the budget and usage but has no text or
+/// echoed logprob. The first generated token follows the visible text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn truncated_echo_aligns_logprobs_with_visible_tokens() {
+    let ids = [FAKE_BOS_TOKEN_ID, u32::from(b'a'), u32::from(b'b')];
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"truncated-echo-logprobs".to_vec(),
+        move |request_id| {
+            RequestBatchOutputs {
+                outputs: vec![request_output_with_logprobs(
+                    request_id,
+                    vec![u32::from(b'x')],
+                    Some(EngineCoreFinishReason::Length),
+                    None,
+                    Some(sample_logprobs_for_tokens(&[u32::from(b'x')])),
+                    Some(prompt_logprobs_for_tokens(&ids)),
+                )],
+                ..Default::default()
+            }
+            .into()
+        },
+        move |request| {
+            assert_eq!(
+                decode_prompt_token_ids(request).as_deref(),
+                Some(ids.as_slice())
+            )
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(vec!["test-model".into()], chat)));
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/completions",
+        json!({
+            "model": "test-model", "prompt": "abc", "echo": true, "logprobs": 1,
+            "truncate_prompt_tokens": 3, "truncation_side": "right",
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    let choice = &body["choices"][0];
+    assert_eq!(choice["text"], "abx");
+    assert_eq!(choice["logprobs"]["tokens"], json!(["a", "b", "x"]));
+    assert_eq!(choice["logprobs"]["text_offset"], json!([0, 1, 2]));
+    assert_eq!(choice["logprobs"]["token_logprobs"][0], widened(-0.3));
 }
 
 /// Chat echoes the last assistant message, which prompt truncation does not

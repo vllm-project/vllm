@@ -53,11 +53,12 @@ impl PromptTruncation {
     /// `special_tokens_mask`, one entry per token, marks the special tokens the
     /// tokenizer added to a text prompt. As in transformers' truncation, all of
     /// them are kept and only the text is truncated, unless there are more of
-    /// them than the limit. Without a mask, the prompt is sliced as is.
+    /// them than the limit. Keep the mask aligned with the retained IDs so
+    /// callers can reconstruct the visible prompt.
     pub(crate) fn apply(
         self,
         prompt_token_ids: &mut Vec<u32>,
-        special_tokens_mask: Option<&[bool]>,
+        special_tokens_mask: Option<&mut Vec<bool>>,
         max_model_len: u32,
     ) -> Result<()> {
         let max_input_tokens = match self.limit {
@@ -77,11 +78,12 @@ impl PromptTruncation {
             return Ok(());
         }
 
-        let num_added =
-            special_tokens_mask.map_or(0, |mask| mask.iter().filter(|&&added| added).count());
-        if let Some(special_tokens_mask) = special_tokens_mask
-            && num_added > 0
+        let num_added = special_tokens_mask
+            .as_ref()
+            .map_or(0, |mask| mask.iter().filter(|&&added| added).count());
+        if num_added > 0
             && num_added <= max_input_tokens
+            && let Some(mask) = special_tokens_mask
         {
             let num_text = prompt_token_ids.len() - num_added;
             let num_kept_text = max_input_tokens - num_added;
@@ -89,21 +91,28 @@ impl PromptTruncation {
                 TruncationSide::Left => num_text - num_kept_text..num_text,
                 TruncationSide::Right => 0..num_kept_text,
             };
-            let mut mask = special_tokens_mask.iter();
             let mut text_index = 0..;
-            prompt_token_ids.retain(|_| {
-                *mask.next().expect("one mask entry per token")
-                    || kept_text.contains(&text_index.next().unwrap())
-            });
+            let mut write = 0;
+            for read in 0..mask.len() {
+                if mask[read] || kept_text.contains(&text_index.next().unwrap()) {
+                    prompt_token_ids[write] = prompt_token_ids[read];
+                    mask[write] = mask[read];
+                    write += 1;
+                }
+            }
+            prompt_token_ids.truncate(write);
+            mask.truncate(write);
             return Ok(());
         }
 
-        match self.side {
-            TruncationSide::Left => {
-                let start = prompt_token_ids.len() - max_input_tokens;
-                prompt_token_ids.drain(0..start);
-            }
-            TruncationSide::Right => prompt_token_ids.truncate(max_input_tokens),
+        let len = prompt_token_ids.len();
+        let discarded = match self.side {
+            TruncationSide::Left => 0..len - max_input_tokens,
+            TruncationSide::Right => max_input_tokens..len,
+        };
+        prompt_token_ids.drain(discarded.clone());
+        if let Some(mask) = special_tokens_mask {
+            mask.drain(discarded);
         }
         Ok(())
     }
@@ -161,13 +170,17 @@ mod tests {
         // `[CLS] 1 2 3 4 5 [SEP]` with the tokenizer's `[CLS]` and `[SEP]` marked.
         let truncate = |limit, side| {
             let mut prompt = vec![100, 1, 2, 3, 4, 5, 101];
-            let mask = [true, false, false, false, false, false, true];
+            let mut mask = vec![true, false, false, false, false, false, true];
             PromptTruncation {
                 limit: PromptTruncationLimit::Fixed(limit),
                 side,
             }
-            .apply(&mut prompt, Some(&mask), 90)
+            .apply(&mut prompt, Some(&mut mask), 90)
             .unwrap();
+            assert_eq!(
+                mask,
+                prompt.iter().map(|id| matches!(id, 100 | 101)).collect::<Vec<_>>()
+            );
             prompt
         };
         assert_eq!(truncate(4, TruncationSide::Left), vec![100, 4, 5, 101]);

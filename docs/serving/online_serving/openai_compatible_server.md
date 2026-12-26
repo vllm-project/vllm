@@ -189,7 +189,7 @@ BOS) are kept and count toward `truncate_prompt_tokens`, unless there are more o
 them than the limit. Only the text is truncated. Token-ID and multimodal prompts
 are sliced without this exception.
 
-In the Python Completions API, when `echo=true` and `truncate_prompt_tokens` shortens
+In the Completions API, when `echo=true` and `truncate_prompt_tokens` shortens
 a text prompt, with or without an explicit `truncation_side`, the echoed text is
 rebuilt from the retained tokens.
 When the tokenizer provides a special-tokens mask, tokenizer-added special tokens

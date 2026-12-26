@@ -21,8 +21,8 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_text::{
-    DecodedPromptLogprobs, DecodedTextEvent, FinishReason, SampledDelta, TextOutputStream,
-    TextOutputStreamExt as _, TextRequest,
+    DecodedPromptLogprobs, DecodedTextEvent, FinishReason, PromptEcho, SampledDelta,
+    TextOutputStream, TextOutputStreamExt as _, TextRequest,
 };
 
 use self::convert::{PreparedPrompt, ResponseOptions, prepare_completion_request};
@@ -266,7 +266,7 @@ impl ChoiceChunk for CompletionSseChunk {
 
 async fn collect_completion(
     stream: impl TextOutputStream,
-    echo: Option<String>,
+    echo: Option<PromptEcho>,
     tokenizer: DynTokenizer,
     request_id: String,
     response_model: String,
@@ -314,10 +314,11 @@ async fn collect_completion(
     let finish_reason = completion_finish_reason_to_openai(&finish_reason)?.to_string();
 
     let logprobs = if requested_logprobs.is_some() {
-        let echoed_prompt_logprobs = echo
-            .is_some()
-            .then(|| {
+        let (echoed_prompt_logprobs, completion_start) = echo
+            .as_ref()
+            .map(|prompt| {
                 echoed_prompt_logprobs_to_openai(
+                    prompt,
                     collected.prompt_logprobs.as_ref(),
                     &collected.prompt_token_ids,
                     tokenizer.as_ref(),
@@ -325,13 +326,15 @@ async fn collect_completion(
                     return_tokens_as_token_ids,
                 )
             })
-            .transpose()?;
+            .transpose()?
+            .unzip();
         if prompt_only {
             echoed_prompt_logprobs
         } else {
             Some(collected_logprobs_to_openai(
                 &collected,
                 echoed_prompt_logprobs,
+                completion_start.unwrap_or(0),
                 return_tokens_as_token_ids,
             )?)
         }
@@ -353,7 +356,7 @@ async fn collect_completion(
     }
     let text = match &echo {
         None => collected.text,
-        Some(prompt) => format!("{prompt}{}", collected.text),
+        Some(prompt) => format!("{}{}", prompt.text, collected.text),
     };
     let metrics = PerRequestMetrics::from_request(
         enable_per_request_metrics,
@@ -404,7 +407,7 @@ async fn collect_completion(
 #[try_stream]
 async fn completion_chunk_stream(
     stream: impl TextOutputStream,
-    echo: Option<String>,
+    echo: Option<PromptEcho>,
     tokenizer: DynTokenizer,
     request_id: String,
     response_model: String,
@@ -487,11 +490,12 @@ async fn completion_chunk_stream(
                 continuous_usage.set_prompt_tokens(prompt_token_ids.len());
                 if let Some(prompt) = echo.as_ref() {
                     // Like Python, the echoed prompt carries its own logprobs, and
-                    // generated tokens continue from the offsets they report.
+                    // generated tokens start at the end of the echoed text.
                     let logprobs = requested_logprobs
                         .is_some()
                         .then(|| {
                             echoed_prompt_logprobs_to_openai(
+                                prompt,
                                 prompt_logprobs.as_ref(),
                                 &prompt_token_ids,
                                 tokenizer.as_ref(),
@@ -501,11 +505,9 @@ async fn completion_chunk_stream(
                         })
                         .transpose();
                     pending_prompt_chunk = Some(logprobs.map(|logprobs| {
-                        next_text_offset = logprobs
-                            .as_ref()
-                            .and_then(text_end_offset)
-                            .unwrap_or_else(|| text_len(prompt));
-                        let mut chunk = delta_chunk(&envelope, prompt.clone(), logprobs);
+                        let (logprobs, end) = logprobs.unzip();
+                        next_text_offset = end.unwrap_or_else(|| text_len(&prompt.text));
+                        let mut chunk = delta_chunk(&envelope, prompt.text.clone(), logprobs);
                         if return_token_ids && first_chunk {
                             if let Some(choice) = chunk.choices.first_mut() {
                                 choice.prompt_token_ids = Some(prompt_token_ids.to_vec());
@@ -781,7 +783,7 @@ fn stop_reason_to_json(stop_reason: &StopReason) -> Value {
     serde_json::to_value(stop_reason).expect("StopReason must serialize to JSON")
 }
 
-/// Build the echoed prompt's `logprobs`, one entry per prompt token.
+/// Return the visible prompt logprobs and the starting offset of the completion.
 ///
 /// With `return_token_ids` the prompt goes back as `prompt_token_ids` and is
 /// left out of `text`, so it has no entries, like Python; `prompt_logprobs`
@@ -792,27 +794,78 @@ fn stop_reason_to_json(stop_reason: &StopReason) -> Value {
 /// a one-token prompt has no position to score, and a request aborted before
 /// its prefill finished got none.
 fn echoed_prompt_logprobs_to_openai(
+    prompt: &PromptEcho,
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     prompt_token_ids: &[u32],
     tokenizer: &dyn Tokenizer,
     return_token_ids: bool,
     return_tokens_as_token_ids: bool,
-) -> Result<LogProbs, ApiError> {
+) -> Result<(LogProbs, u32), ApiError> {
     if return_token_ids {
-        return Ok(LogProbs::default());
+        return Ok((LogProbs::default(), 0));
     }
-    if let Some(prompt_logprobs) = prompt_logprobs {
-        return decoded_prompt_logprobs_to_openai(prompt_logprobs, 0, return_tokens_as_token_ids);
+    let mask = &prompt.special_tokens_mask;
+    let mut logprobs = match prompt_logprobs {
+        Some(scores) => {
+            decoded_prompt_logprobs_to_openai(scores, mask, return_tokens_as_token_ids)?
+        }
+        None => unscored_prompt_logprobs(
+            prompt_token_ids,
+            mask,
+            tokenizer,
+            return_tokens_as_token_ids,
+        )?,
+    };
+    if return_tokens_as_token_ids {
+        let end = text_end_offset(&logprobs).unwrap_or(0);
+        return Ok((logprobs, end));
+    }
+    let end = text_len(&prompt.text);
+    if mask.is_empty()
+        || logprobs.tokens.iter().flat_map(|piece| piece.bytes()).eq(prompt.text.bytes())
+    {
+        return Ok((logprobs, end));
     }
 
+    // A hidden BOS changes how Metaspace decodes the first visible token.
+    // Keep the scored pieces, but measure offsets in the echoed text.
+    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    let mut offset = 0_u32;
+    let visible = prompt_token_ids
+        .iter()
+        .zip(mask)
+        .filter_map(|(&id, &added)| (!added).then_some(id));
+    for (id, start) in visible.zip(&mut logprobs.text_offset) {
+        *start = offset;
+        let before = decoder.output().len();
+        decoder.push_token(id).map_err(|error| {
+            server_error!(
+                "failed to decode echoed prompt token {id}: {}",
+                error.to_report_string()
+            )
+        })?;
+        offset = offset.saturating_add(text_len(&decoder.output()[before..]));
+    }
+    Ok((logprobs, end))
+}
+
+fn unscored_prompt_logprobs(
+    prompt_token_ids: &[u32],
+    special_tokens_mask: &[bool],
+    tokenizer: &dyn Tokenizer,
+    return_tokens_as_token_ids: bool,
+) -> Result<LogProbs, ApiError> {
     let mut logprobs = LogProbs {
         tokens: Vec::with_capacity(prompt_token_ids.len()),
-        token_logprobs: vec![None; prompt_token_ids.len()],
-        top_logprobs: vec![None; prompt_token_ids.len()],
+        token_logprobs: Vec::with_capacity(prompt_token_ids.len()),
+        top_logprobs: Vec::with_capacity(prompt_token_ids.len()),
         text_offset: Vec::with_capacity(prompt_token_ids.len()),
     };
     let mut text_offset = 0;
-    for &token_id in prompt_token_ids {
+    for (index, &token_id) in prompt_token_ids.iter().enumerate() {
+        if special_tokens_mask.get(index) == Some(&true) {
+            continue;
+        }
         let token = if return_tokens_as_token_ids {
             format!("token_id:{token_id}")
         } else {
@@ -823,6 +876,8 @@ fn echoed_prompt_logprobs_to_openai(
                 )
             })?
         };
+        logprobs.token_logprobs.push(None);
+        logprobs.top_logprobs.push(None);
         logprobs.text_offset.push(text_offset);
         text_offset = text_offset.saturating_add(text_len(&token));
         logprobs.tokens.push(token);
@@ -1465,7 +1520,7 @@ mod tests {
 
         let response = super::collect_completion(
             stream,
-            Some("hello".to_string()),
+            Some("hello".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1528,7 +1583,7 @@ mod tests {
 
         let response = super::collect_completion(
             stream,
-            Some("Hello".to_string()),
+            Some("Hello".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1604,7 +1659,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("hello".to_string()),
+            Some("hello".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1703,7 +1758,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("Hello".to_string()),
+            Some("Hello".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1762,6 +1817,66 @@ mod tests {
         }
     }
 
+    /// Metaspace decodes the first visible token as " a" after BOS, but as
+    /// "a" when the tokenizer-inserted BOS is left out of the echo.
+    #[test]
+    fn truncated_echo_measures_offsets_in_visible_text() {
+        let prompt = super::PromptEcho {
+            text: "ab".into(),
+            special_tokens_mask: vec![true, false, false],
+        };
+        let scores = DecodedPromptLogprobs {
+            first_token_id: 256,
+            first_token: "<bos>".into(),
+            scored_positions: [(97, " a"), (98, "b")]
+                .into_iter()
+                .map(|(id, piece)| DecodedPositionLogprobs {
+                    entries: vec![DecodedTokenLogprob::from_text(id, piece, -0.5, 1)],
+                })
+                .collect(),
+        };
+
+        let (logprobs, end) = super::echoed_prompt_logprobs_to_openai(
+            &prompt,
+            Some(&scores),
+            &[256, 97, 98],
+            test_tokenizer().as_ref(),
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(logprobs.tokens, [" a", "b"]);
+        assert_eq!(logprobs.token_logprobs, [Some(-0.5); 2]);
+        assert_eq!(logprobs.text_offset, [0, 1]);
+        assert_eq!(end, 2);
+    }
+
+    /// The prompt ends partway through a UTF-8 character. Its decoded
+    /// text includes a replacement character that the last score lacks.
+    #[test]
+    fn truncated_echo_counts_incomplete_utf8_at_the_prompt_boundary() {
+        let scores = DecodedPromptLogprobs {
+            first_token_id: 97,
+            first_token: "a".into(),
+            scored_positions: vec![DecodedPositionLogprobs {
+                entries: vec![DecodedTokenLogprob::from_text(0xe4, "", -0.5, 1)],
+            }],
+        };
+        let (logprobs, end) = super::echoed_prompt_logprobs_to_openai(
+            &"a\u{fffd}".into(),
+            Some(&scores),
+            &[97, 0xe4],
+            test_tokenizer().as_ref(),
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(logprobs.text_offset, [0, 1]);
+        assert_eq!(end, 2);
+    }
+
     /// A request aborted before its prefill finished gets no prompt logprobs.
     /// Like Python, the echoed prompt still has one entry per token, each with
     /// a `null` logprob and its own decoding.
@@ -1789,7 +1904,7 @@ mod tests {
 
         let response = collect_completion(
             stream,
-            Some(prompt.to_string()),
+            Some(prompt.into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1841,7 +1956,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("Hi".to_string()),
+            Some("Hi".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1908,7 +2023,7 @@ mod tests {
 
         let response = collect_completion(
             stream,
-            Some(String::new()),
+            Some(Default::default()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1972,7 +2087,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some(String::new()),
+            Some(Default::default()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -2045,7 +2160,7 @@ mod tests {
 
         let response = collect_completion(
             stream,
-            Some(String::new()),
+            Some(Default::default()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -2105,7 +2220,7 @@ mod tests {
 
         let response = super::collect_completion(
             stream,
-            Some(String::new()),
+            Some(Default::default()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -2158,7 +2273,7 @@ mod tests {
 
         let error = collect_completion(
             stream,
-            Some("Hi".to_string()),
+            Some("Hi".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -2263,7 +2378,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("hello".to_string()),
+            Some("hello".into()),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
