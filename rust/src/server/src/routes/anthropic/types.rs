@@ -373,6 +373,13 @@ pub(super) struct MessagesUsage {
     pub(super) cache_read_input_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cache_creation_input_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) output_tokens_details: Option<OutputTokensDetails>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct OutputTokensDetails {
+    pub(super) thinking_tokens: usize,
 }
 
 #[derive(serde::Serialize)]
