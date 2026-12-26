@@ -122,6 +122,7 @@ from vllm.v1.attention.backends.mla.index_group import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
+    _wave_aligned_logits_budget,
 )
 from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
 from vllm.v1.attention.backends.utils import (
@@ -2809,6 +2810,34 @@ def test_split_indexer_prefill_chunks(
         fused_mqa_topk_eligible=fused_mqa_topk_eligible,
     )
     assert out == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "limit", "expected"),
+    [
+        (8320, 504, 312),  # 512K cached + 8K and 128 replay rows on H20.
+        (1152, 1020, 936),  # 256K cached + 1K and 128 replay rows.
+        (700, 504, 504),  # No wave saved.
+        (504, 504, 504),  # One window.
+        (8320, 256, 256),  # One wave would exceed the budget.
+        (8320, 624, 624),
+    ],
+)
+@pytest.mark.parametrize("num_decodes", [0, 7])
+def test_sm90_dense_prefill_preserves_logits_bound(rows, limit, expected, num_decodes):
+    keys = 266240
+    budget = _wave_aligned_logits_budget(rows, keys, limit * keys * 4, 312)
+    chunks = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+        torch.tensor([keys]),
+        torch.tensor([rows]),
+        keys,
+        budget,
+        request_offset=num_decodes,
+    )
+    assert chunks == [
+        (slice(num_decodes, num_decodes + 1), slice(i, min(i + expected, rows)))
+        for i in range(0, rows, expected)
+    ]
 
 
 def test_split_indexer_prefill_chunks_single_request_overflow():

@@ -33,7 +33,7 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     native_next_n_supported,
 )
-from vllm.utils.math_utils import round_down
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -937,6 +937,26 @@ def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) ->
     return max(1, max_logits_bytes // (4 * max(1, max_seqlen_k)))
 
 
+def _wave_aligned_logits_budget(
+    rows: int, keys: int, budget: int, wave_rows: int
+) -> int:
+    """Avoid partial SM90 MQA waves at internal dense prefill boundaries."""
+    if keys == 0 or rows * keys * 4 <= budget:
+        return budget
+
+    limit = dense_logits_rows(keys, budget)
+    aligned = round_down(limit, wave_rows)
+    if not aligned or aligned == limit:
+        return budget
+
+    # Only pay for extra launches if the original plan wastes a whole wave.
+    full, tail = divmod(rows, limit)
+    waves = full * cdiv(limit, wave_rows) + cdiv(tail, wave_rows)
+    if waves <= cdiv(rows, wave_rows):
+        return budget
+    return aligned * keys * 4
+
+
 def _supports_varlen_paged_mqa_logits() -> bool:
     return (
         current_platform.is_cuda()
@@ -1093,6 +1113,25 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
+
+        # The SM90 DeepGEMM FP8 MQA kernel assigns four 32-head rows per SM.
+        self._prefill_wave_rows = 0
+        if (
+            getattr(cfg, "model_type", None) == "deepseek_v41"
+            and getattr(cfg, "index_n_heads", 0) == 32
+            and getattr(cfg, "index_head_dim", 0) == 128
+            and getattr(cfg, "index_topk", 0) == 512
+            and self.compress_ratio == 2
+            and not self.indexer_uses_fp4
+            and self.dcp_world_size == 1
+            and not self.use_pcp
+            and not self.fused_mqa_topk_eligible
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(90)
+            and not envs.VLLM_BATCH_INVARIANT
+            and has_deep_gemm()
+        ):
+            self._prefill_wave_rows = 4 * get_num_sms()
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n
@@ -1660,6 +1699,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
             max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            if self._prefill_wave_rows and split is None and num_prefills == 1:
+                max_logits_bytes = _wave_aligned_logits_budget(
+                    num_prefill_tokens,
+                    compressed_seq_lens_cpu[num_decodes].item(),
+                    max_logits_bytes,
+                    self._prefill_wave_rows,
+                )
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
