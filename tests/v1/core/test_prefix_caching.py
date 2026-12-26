@@ -8256,9 +8256,13 @@ def test_get_new_blocks_evicts_single_dup_and_secondary_hashes(
     assert all(b.block_hash is None and b.ref_cnt == 1 for b in (b1, b2, b3, b4))
     events = pool.take_events()
     if enable_kv_cache_events:
-        removed = [e.block_hashes[0] for e in events]
         expected = [b"single", b"dup", b"dup", b"primary", b"secondary"]
-        assert removed == [maybe_convert_block_hash(BlockHash(h)) for h in expected]
+        assert events == [
+            BlockRemoved(
+                [maybe_convert_block_hash(BlockHash(h))], MEDIUM_GPU, group_idx=0
+            )
+            for h in expected
+        ]
     else:
         assert events == []
 
@@ -8316,8 +8320,7 @@ def test_get_new_blocks_emits_removed_events_in_eviction_order():
     pool.take_events()
 
     assert [b.block_id for b in pool.get_new_blocks(4)] == [1, 2, 3, 4]
-    events = pool.take_events()
-    assert all(isinstance(event, BlockRemoved) for event in events)
-    assert [event.block_hashes for event in events] == [
-        [maybe_convert_block_hash(h)] for h in reversed(request.block_hashes)
+    assert pool.take_events() == [
+        BlockRemoved([maybe_convert_block_hash(h)], MEDIUM_GPU, group_idx=0)
+        for h in reversed(request.block_hashes)
     ]
