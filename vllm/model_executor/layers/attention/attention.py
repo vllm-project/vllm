@@ -41,6 +41,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     AttentionType,
 )
@@ -475,7 +476,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 extra_impl_args.setdefault("block_n", block_n)
 
         impl_cls = self.attn_backend.get_impl_cls()
-        self.impl = impl_cls(  # type: ignore[assignment]  # impl_cls always returns an AttentionImpl subclass
+        assert issubclass(impl_cls, AttentionImpl)
+        self.impl = impl_cls(
             num_heads,
             head_size,
             scale,

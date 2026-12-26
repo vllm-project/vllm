@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
 import inspect
+from typing import Any, TypeVar
 
 import torch
 import torch.nn as nn
@@ -13,16 +14,18 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
+T = TypeVar("T")
+
 # Dictionary of all custom ops (classes, indexed by registered name).
 # To check if an op with a name is enabled, call .enabled() on the class.
 # Examples:
 # - MyOp.enabled()
 # - op_registry["my_op"].enabled()
 op_registry: dict[str, type["CustomOp"] | type["PluggableLayer"]] = {}
-op_registry_oot: dict[str, type["CustomOp"] | type["PluggableLayer"]] = {}
+op_registry_oot: dict[str, type[Any]] = {}
 
 
-def maybe_get_oot_by_class(class_type: type) -> type:
+def maybe_get_oot_by_class(class_type: type[T]) -> type[T]:
     class_name = class_type.__name__
     if class_name in op_registry_oot:
         return op_registry_oot[class_name]

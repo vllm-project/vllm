@@ -5,7 +5,7 @@
 import math
 from dataclasses import dataclass, field, replace
 from shutil import which
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
 
 import numpy as np
 import torch
@@ -924,6 +924,12 @@ def _build_topk_mask(
     return out[:batch_size, :max_q_len]
 
 
+class TopkIndexer(Protocol):
+    """Indexer that owns the shared top-k index buffer."""
+
+    topk_indices_buffer: torch.Tensor | None
+
+
 class SharedTopkIndicesBuffer:
     """Resolves the shared top-k index buffer for sparse MLA implementations.
 
@@ -933,14 +939,14 @@ class SharedTopkIndicesBuffer:
     layers have no indexer and pass the buffer explicitly.
     """
 
-    _indexer: object | None = None
+    _indexer: TopkIndexer | None = None
     _topk_indices_buffer: torch.Tensor | None = None
     # Under DBO, resolve to the calling microbatch's rows of the buffer.
     _ubatch_topk_rows: bool = False
 
     def init_topk_indices_buffer(
         self,
-        indexer: object | None,
+        indexer: TopkIndexer | None,
         topk_indices_buffer: torch.Tensor | None,
     ) -> None:
         self._indexer = indexer
@@ -949,7 +955,7 @@ class SharedTopkIndicesBuffer:
     @property
     def topk_indices_buffer(self) -> torch.Tensor | None:
         if self._indexer is not None:
-            buffer = self._indexer.topk_indices_buffer  # type: ignore[attr-defined]
+            buffer = self._indexer.topk_indices_buffer
         else:
             buffer = self._topk_indices_buffer
         ubatch = dbo_current_ubatch_context() if self._ubatch_topk_rows else None
@@ -996,7 +1002,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         qk_head_dim: int,
         v_head_dim: int,
         kv_b_proj: "ColumnParallelLinear",
-        indexer: object | None = None,
+        indexer: TopkIndexer | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
         index_group_builder: SparseMLAIndexGroupBuilder | None = None,
         q_pad_num_heads: int | None = None,
@@ -1393,24 +1399,23 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             )
         if key_starts is not None:
             dense_mask[:, 0, -1].copy_(key_starts)
-        kwargs = {
-            "q": q,
-            "k": k,
-            "v": v,
-            "cu_seqlens_q": cu_seqlens_q,
-            "cu_seqlens_k": cu_seqlens_k,
-            "max_seqlen_q": max_seqlen_q,
-            "max_seqlen_k": max_seqlen_k,
-            "softmax_scale": self.scale,
-            "return_softmax_lse": return_softmax_lse,
-            "fa_version": 4,
-            "mask_mod": dense_mask_mod if key_starts is None else offset_dense_mask_mod,
-            "aux_tensors": [dense_mask],
-            "aux_tensor_leading_dims": [2],
-            "causal": causal,
-        }
 
-        return flash_attn_varlen_func(**kwargs)
+        return flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=self.scale,
+            return_softmax_lse=return_softmax_lse,
+            fa_version=4,
+            mask_mod=dense_mask_mod if key_starts is None else offset_dense_mask_mod,
+            aux_tensors=[dense_mask],
+            aux_tensor_leading_dims=[2],
+            causal=causal,
+        )
 
     def _compute_context_mha(
         self,

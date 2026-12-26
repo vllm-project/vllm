@@ -296,7 +296,7 @@ class MMEncoderAttention(CustomOp):
         device: torch.device,
     ) -> torch.Tensor | None:
         if (oot_class := maybe_get_oot_by_class(cls)) is not cls:
-            return oot_class.maybe_compute_seq_lens(attn_backend, cu_seqlens, device)  # type: ignore[attr-defined]
+            return oot_class.maybe_compute_seq_lens(attn_backend, cu_seqlens, device)
 
         if attn_backend != AttentionBackendEnum.FLASHINFER:
             return None
@@ -318,7 +318,7 @@ class MMEncoderAttention(CustomOp):
         fp8_padded_hidden_size: int | None = None,
     ) -> torch.Tensor:
         if (oot_class := maybe_get_oot_by_class(cls)) is not cls:
-            return oot_class.maybe_recompute_cu_seqlens(  # type: ignore[attr-defined]
+            return oot_class.maybe_recompute_cu_seqlens(
                 attn_backend,
                 cu_seqlens,
                 hidden_size,
@@ -367,9 +367,7 @@ class MMEncoderAttention(CustomOp):
         *keys: str,
     ) -> dict[str, "EncoderCudaGraphPaddingLogic"]:
         if (oot_class := maybe_get_oot_by_class(cls)) is not cls:
-            return oot_class.get_cu_seqlens_padding_logics(  # type: ignore[attr-defined]
-                attn_backend, *keys
-            )
+            return oot_class.get_cu_seqlens_padding_logics(attn_backend, *keys)
 
         if attn_backend != AttentionBackendEnum.FLASHINFER:
             return {}

@@ -1047,6 +1047,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             attn_metadata.pcp_partitioned,
             pcp_shard_decode_requests=self.pcp_shard_decode_requests,
         )
+        assert slot_mapping is not None
         num_rows = slot_mapping.shape[0]
         out_kv_c_normed[:num_rows].copy_(kv_c_normed)
         out_k_pe[:num_rows].copy_(k_pe)
@@ -1072,15 +1073,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.use_direct_call:
             forward_context: ForwardContext = get_forward_context()
             attn_metadata_raw = forward_context.attn_metadata
-            attn_metadata: MLACommonMetadata
             if isinstance(attn_metadata_raw, dict):
-                attn_metadata = attn_metadata_raw[self.layer_name]  # type: ignore[assignment]
+                attn_metadata = attn_metadata_raw[self.layer_name]
             elif isinstance(attn_metadata_raw, list):
                 # list[dict[str, AttentionMetadata]]: used in speculative decoding
                 # where [0] is the base-model (non-speculative) metadata dict.
-                attn_metadata = attn_metadata_raw[0][self.layer_name]  # type: ignore[assignment]
+                attn_metadata = attn_metadata_raw[0][self.layer_name]
             else:
                 attn_metadata = attn_metadata_raw
+            assert attn_metadata is None or isinstance(attn_metadata, MLACommonMetadata)
             self_kv_cache = self.kv_cache
             slot_mapping = forward_context.slot_mapping
 
@@ -1817,7 +1818,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
         )
-        common_kwargs = dict(
+        spec = MLAAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             max_tp_shards=1,
@@ -1837,10 +1838,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         if self.sliding_window is not None:
             return SlidingWindowManager.layer_config(
-                MLAAttentionSpec(**common_kwargs), sliding_window=self.sliding_window
+                spec, sliding_window=self.sliding_window
             )
-        spec = MLAAttentionSpec(
-            **common_kwargs,
+        spec = replace(
+            spec,
             cache_role=(
                 SparseCacheRole.SPARSE if self.topk_buffer_width is not None else None
             ),
@@ -2109,7 +2110,9 @@ class _DecodeConcatQuantFP8(QuantFP8):
     fusing cat/reshape/quant/view together.
     """
 
-    def _make_forward(quant_fn):  # noqa: N805
+    def _make_forward(  # noqa: N805
+        quant_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    ):
         """Factory to create forward methods that concat before quantization."""
 
         def forward(
@@ -2129,9 +2132,9 @@ class _DecodeConcatQuantFP8(QuantFP8):
 
         return forward
 
-    forward_native = _make_forward(QuantFP8.forward_native)  # type: ignore[arg-type]
-    forward_cuda = _make_forward(QuantFP8.forward_cuda)  # type: ignore[arg-type]
-    forward_hip = _make_forward(QuantFP8.forward_hip)  # type: ignore[arg-type]
+    forward_native = _make_forward(QuantFP8.forward_native)
+    forward_cuda = _make_forward(QuantFP8.forward_cuda)
+    forward_hip = _make_forward(QuantFP8.forward_hip)
 
 
 class MLACommonBackend(AttentionBackend):
@@ -2983,6 +2986,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         Currently, only decode is supported for full cudagraphs with MLA.
         """
         m = common_attn_metadata
+        assert self.reorder_batch_threshold is not None
         assert m.num_reqs <= (m.num_actual_tokens * self.reorder_batch_threshold), (
             "MLA only supports decode-only full CUDAGraph capture. "
             "Make sure all cudagraph capture sizes <= max_num_seq."
@@ -2998,6 +3002,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> M:
+        assert self.reorder_batch_threshold is not None
         num_reqs = common_attn_metadata.num_reqs
         num_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
