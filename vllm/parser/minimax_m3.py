@@ -90,8 +90,11 @@ def _parse_element(text: str, pos: int, depth: int) -> tuple[str, _Element, int]
         if text.startswith(close_tag, marker):
             pos = marker + len(close_tag)
             break
+        # A marker not followed by a tag is literal text.
         if not text.startswith(ELEMENT_START, marker):
-            return None
+            text_parts.append(NAMESPACE)
+            pos = marker + len(NAMESPACE)
+            continue
         child = _parse_element(text, marker, depth + 1)
         if child is None:
             return None
