@@ -18,7 +18,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, ClassVar, Final, Literal, NamedTuple
+from typing import Any, ClassVar, Literal, NamedTuple
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -70,6 +70,7 @@ from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.parser.harmony_utils import (
     extract_function_from_recipient,
     is_function_recipient,
+    parse_mcp_recipient,
 )
 from vllm.entrypoints.openai.responses.protocol import (
     StreamingResponsesResponse,
@@ -89,26 +90,6 @@ from vllm.outputs import CompletionOutput
 from vllm.parser.harmony import Segment
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.utils import random_uuid
-
-TOOL_NAME_TO_MCP_SERVER_LABEL: Final[dict[str, str]] = {
-    "python": "code_interpreter",
-    "container": "container",
-    "browser": "web_search_preview",
-}
-
-
-def _resolve_mcp_name_label(recipient: str) -> tuple[str, str]:
-    """Resolve MCP tool name and server label from a recipient string.
-
-    - `mcp.*` recipients: strip prefix, use the bare name as both
-      name and server_label.
-    - Everything else: use the recipient as the name and look up the
-      server_label in TOOL_NAME_TO_MCP_SERVER_LABEL.
-    """
-    if recipient.startswith("mcp."):
-        name = recipient[len("mcp.") :]
-        return name, name
-    return recipient, TOOL_NAME_TO_MCP_SERVER_LABEL.get(recipient, recipient)
 
 
 @dataclass(slots=True)
@@ -302,7 +283,7 @@ def emit_mcp_delta_events(
     recipient: str,
 ) -> list[StreamingResponsesResponse]:
     """Emit events for MCP tool delta streaming."""
-    name, server_label = _resolve_mcp_name_label(recipient)
+    server_label, name = parse_mcp_recipient(recipient)
     events: list[StreamingResponsesResponse] = []
     if not state.sent_output_item_added:
         state.sent_output_item_added = True
@@ -534,7 +515,7 @@ def emit_mcp_completion_events(
     state: StreamingState,
 ) -> list[StreamingResponsesResponse]:
     """Emit events when an MCP tool call completes."""
-    name, server_label = _resolve_mcp_name_label(recipient)
+    server_label, name = parse_mcp_recipient(recipient)
     events: list[StreamingResponsesResponse] = []
     events.append(
         ResponseMcpCallArgumentsDoneEvent(
