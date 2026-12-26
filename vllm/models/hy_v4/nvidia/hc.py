@@ -8,13 +8,11 @@ channels to one hidden state (`HYV4HCPreLayer`), runs the sub-block, then
 scatters the result back over the channels (`HYV4HCPostLayer`). The final
 `HYV4HCHeadLayer` merges the channels before the model's output norm.
 
-NOTE: Each of the three steps has an optional single-kernel HPC replacement
-(`HpcIHCPre` / `HpcIHCPost` / `HpcIHCHead`). Pre and post fall back to
-in-tree Triton kernels on CUDA when HPC is unavailable, then to the eager path.
-`IHCBoundary` fuses a sub-block's post, the next pre and its RMSNorm into one
-CUDA op; `HYV4DecoderLayer` uses it across layers when it is available. The
-same op also runs a lone post step and the last post with the head and the
-final norm.
+NOTE: Pre and post run in-tree Triton kernels on CUDA when available, else the
+eager path. `IHCBoundary` fuses a sub-block's post, the next pre and its RMSNorm
+into one CUDA op; `HYV4DecoderLayer` uses it across layers when it is
+available. The same op also runs a lone post step and the last post with the
+head and the final norm.
 """
 
 import torch
@@ -22,7 +20,6 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm import _custom_ops as ops
-from vllm.model_executor.layers.hpc import HpcIHCHead, HpcIHCPost, HpcIHCPre
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.hy_v4.nvidia.triton_ihc import (
     triton_ihc_post,
@@ -75,20 +72,6 @@ class HYV4HCPreLayer(nn.Module):
 
         self.reset_parameters(init_std, base_noise_std)
 
-        # Optional single-kernel HPC replacement for the whole forward below.
-        # ``norm_owner`` is left unset: the RMSNorm that follows the pre block
-        # lives in the decoder layer and is not folded in yet.
-        self.hpc_op: HpcIHCPre | None = None
-        if HpcIHCPre.support(hc_mult, hidden_dim):
-            self.hpc_op = HpcIHCPre(
-                hc_mult=hc_mult,
-                hidden_size=hidden_dim,
-                magnitude=magnitude,
-                hc_eps=hc_eps,
-                norm_eps=layernorm_epsilon,
-                fallback_op=self,
-            )
-
     def reset_parameters(self, init_std: float, base_noise_std: float = 0.0) -> None:
         """Initialize the gate scale and per-channel gate bias."""
         del init_std  # hc_fn is initialized by ReplicatedLinear
@@ -112,8 +95,6 @@ class HYV4HCPreLayer(nn.Module):
             gates `[num_tokens, hc]` consumed by `HYV4HCPostLayer`.
 
         """
-        if self.hpc_op is not None:
-            return self.hpc_op(x)
         if triton_ihc_supported(x):
             return triton_ihc_pre(
                 x,
@@ -170,14 +151,6 @@ class HYV4HCPostLayer(nn.Module):
         super().__init__()
         self.config = config
 
-        # Optional single-kernel HPC replacement for the whole forward below.
-        # Only constructed under enable_ihc (see HYV4HCLayer), so hc_mult is
-        # present; getattr keeps this robust if that ever changes.
-        self.hpc_op: HpcIHCPost | None = None
-        hc_mult = getattr(config, "hc_mult", 0)
-        if HpcIHCPost.support(hc_mult, config.hidden_size):
-            self.hpc_op = HpcIHCPost(hc_mult=hc_mult, hidden_size=config.hidden_size)
-
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor
     ) -> torch.Tensor:
@@ -192,8 +165,6 @@ class HYV4HCPostLayer(nn.Module):
             The updated residual channels `[num_tokens, hc, d]`.
 
         """
-        if self.hpc_op is not None:
-            return self.hpc_op(x, residual, post)
         if triton_ihc_supported(x):
             return triton_ihc_post(x, residual, post)
 
@@ -239,21 +210,10 @@ class HYV4HCHeadLayer(nn.Module):
         self.hc_head_base = nn.Parameter(torch.empty(hc_mult, dtype=torch.float32))
         self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32))
         self.packed_gate: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        if ops.hy_v4_ihc_boundary_supported(hc_mult, hidden_size):
+        if ops.ihc_boundary_supported(hc_mult, hidden_size):
             self._pack_gate()
 
         self.reset_parameters(init_std, base_noise_std)
-
-        # Optional single-kernel HPC replacement for the whole forward below.
-        self.hpc_op: HpcIHCHead | None = None
-        if HpcIHCHead.support(hc_mult, hidden_size):
-            self.hpc_op = HpcIHCHead(
-                hc_mult=hc_mult,
-                hidden_size=hidden_size,
-                hc_eps=hc_eps,
-                norm_eps=config.rms_norm_eps,
-                fallback_op=self,
-            )
 
     def reset_parameters(
         self, init_std: float = 6e-3, base_noise_std: float = 0.0
@@ -312,7 +272,7 @@ class HYV4HCHeadLayer(nn.Module):
             )
         ):
             return None
-        _, hidden, _, _ = ops.hy_v4_ihc_boundary(
+        _, hidden, _, _ = ops.ihc_boundary(
             residual.contiguous(),
             x.contiguous(),
             post_gates,
@@ -336,9 +296,6 @@ class HYV4HCHeadLayer(nn.Module):
             The merged hidden state `[num_tokens, d]`.
 
         """
-        if self.hpc_op is not None:
-            return self.hpc_op(x)
-
         shape, x_dtype = x.size(), x.dtype
 
         x = x.flatten(1).float()  # [num_tokens, hc*d]
@@ -384,7 +341,7 @@ class HYV4HCLayer(nn.Module):
                 prefix=f"{prefix}.hc_pre",
             )
             self.hc_post = HYV4HCPostLayer(config)
-        self.fused_post = self.enable_ihc and ops.hy_v4_ihc_boundary_supported(
+        self.fused_post = self.enable_ihc and ops.ihc_boundary_supported(
             config.hc_mult, config.hidden_size
         )
 
@@ -454,7 +411,7 @@ class HYV4HCLayer(nn.Module):
             return self.hc_post(output_with_bias, residual, post_gates)
         # The boundary op's residual output is the post step; its pre is unused.
         pre = self.hc_pre
-        residual, _, _, _ = ops.hy_v4_ihc_boundary(
+        residual, _, _, _ = ops.ihc_boundary(
             residual.contiguous(),
             output_with_bias.contiguous(),
             post_gates,
@@ -487,7 +444,7 @@ class IHCBoundary(nn.Module):
 
     @staticmethod
     def supported(config: PreTrainedConfig) -> bool:
-        return ops.hy_v4_ihc_boundary_supported(config.hc_mult, config.hidden_size)
+        return ops.ihc_boundary_supported(config.hc_mult, config.hidden_size)
 
     def forward(
         self,
@@ -497,7 +454,7 @@ class IHCBoundary(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns `(residual, hidden_states, post_gates)`."""
         pre = self._pre
-        residual, hidden, post_gates, _ = ops.hy_v4_ihc_boundary(
+        residual, hidden, post_gates, _ = ops.ihc_boundary(
             residual.contiguous(),
             None if x is None else x.contiguous(),
             post_gates,

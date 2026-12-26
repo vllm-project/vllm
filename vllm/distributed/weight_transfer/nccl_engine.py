@@ -248,7 +248,12 @@ class NCCLWeightTransferEngine(
         """Finish reloading after all weights have been received."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
         # Release the cached receive buffers and post-load temporaries so memory
         # allocated outside torch (NCCL, other processes on the GPU) can use it.
         torch.accelerator.empty_cache()

@@ -45,9 +45,11 @@ from .attention.plan import (
     WINDOW,
     Dims,
     back_scratch,
+    flag_copy,
     flag_stride,
     front_scratch,
     index_qx_bytes,
+    on_copy,
 )
 from .common.arch import GFX942, k2_ctas
 from .common.mx import clamp_fp8
@@ -67,14 +69,22 @@ from .sources import SOURCES
 from .stages import gemv as stages_gemv
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
-from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
+from .stages.ixp import ixp_prefetch, stage_ixp
+from .stages.moe_shape import (
+    EXPERTS,
+    SORT_NETS,
+    TAG_FREE_TPS,
+    TOPK,
+    MoeBuild,
+    route_shape,
+)
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
 # routed experts and top-k of the DSpark draft's layers, on the tuned paths at
 # TP4 / TP8
 DRAFT_ROUTING = (128, 3)
-# At TP4 the tp4_tuned extras (tag-free peer words, a shorter pre-MoE chain,
+# At TP4 / TP8 the tp4_tuned extras (tag-free peer words, a shorter pre-MoE chain,
 # `MonoBuild.tp4_tuned`) serve steps of up to this many rows (1 - 4 requests
 # with 5 DSpark drafts); wider steps keep the plain tuned build.
 TP4_TUNED_MAX_ROWS = 24
@@ -159,6 +169,11 @@ class MonoBuild:
     # K2's CTAs (K1 and the FFN launch run BLOCKS); 0: this GPU's
     # (`arch.k2_ctas`)
     ctas: int = 0
+    # an index source's indexer projections in K1 (`stages.ixp`, between the
+    # q / kv norms and wq_b): the compressor's kv_score rows and the indexer's
+    # weights_proj rows (0: none); gfx950, plain fp8 KV only
+    ixp_kv: int = 0
+    ixp_w: int = 0
 
     def __post_init__(self):
         if not self.ctas:
@@ -199,14 +214,14 @@ class MonoBuild:
 
     @property
     def tp4_tuned(self) -> bool:
-        """The tuned build of a target compress-ratio-2 layer at TP4, for steps of
+        """The tuned build of a target compress-ratio-2 layer at TP4 / TP8, for steps of
         up to `TP4_TUNED_MAX_ROWS` rows: its FFN seam and MoE all-gathers move
         tag-free words, and the serial chain in front of the MoE is shortened
-        (all bit-exact against the generic code). Other tuned builds at TP4
+        (all bit-exact against the generic code). Other tuned builds at TP4 / TP8
         (ratios 0 and 1, the DSpark draft, wider steps) keep the plain tuned build."""
         return (
             self.tuned
-            and self.tp == 4
+            and self.tp in TAG_FREE_TPS
             and self.tokens <= TP4_TUNED_MAX_ROWS
             and self.ratio == 2
             and (self.experts, self.topk, self.ug_groups, self.swa_width)
@@ -216,8 +231,15 @@ class MonoBuild:
     @property
     def dense_seam(self) -> bool:
         """The FFN seam's peer all-gather moves tag-free words: every layer's K2
-        and the FFN launch at TP4, for steps of up to `TP4_TUNED_MAX_ROWS` rows."""
-        return self.tuned_seam and self.tp == 4 and self.tokens <= TP4_TUNED_MAX_ROWS
+        and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
+        rows. Not gfx942's `fast` build: its attention all-reduce's RS and AG
+        regions sit where the tag-free ones would (`rsag_shift`)."""
+        return (
+            self.tuned_seam
+            and not self.fast
+            and self.tp in TAG_FREE_TPS
+            and self.tokens <= TP4_TUNED_MAX_ROWS
+        )
 
     @property
     def tuned_front(self) -> bool:
@@ -296,6 +318,8 @@ def _symbol_params(key: MonoBuild) -> dict:
         out["w"] = key.swa_width
     if key.plain_fp8_kv:
         out["kv"] = "fp8"
+    if key.ixp_kv or key.ixp_w:
+        out["x"] = f"{key.ixp_kv}w{key.ixp_w}"
     return out
 
 
@@ -436,11 +460,28 @@ def rsag_bytes() -> int:
     return seam.rs_peer_bytes(MAX_TOKENS) + seam.ag_peer_bytes(MAX_TOKENS)
 
 
+def has_err_word(tp: int) -> bool:
+    """A rank's peer buffer has the tag-free waits' sticky error word
+    (`dense_err_offset`): TP4 / TP8 on gfx950. gfx942 runs no tag-free wait
+    (`MonoBuild.tuned` and `dense_seam` are off there) and keeps main's buffer."""
+    return tp in TAG_FREE_TPS and not GFX942
+
+
 def peer_alloc_bytes(tp: int) -> int:
-    """The runner's peer buffer: both parities' tagged halves, then at TP4 each
-    parity's tag-free ATTN and FFN regions (`dense_shift`), or in gfx942's fast
-    build (`arch.k2_ctas`) each parity's RS and AG regions (`rsag_shift`)."""
-    n = 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if tp == 4 else 0)
+    """The runner's peer buffer: both parities' tagged halves, then at TP4 (and
+    TP8 on gfx950) each parity's tag-free ATTN and FFN regions (`dense_shift`),
+    or in gfx942's fast build (`arch.k2_ctas`) each parity's RS and AG regions
+    (`rsag_shift`), then the tag-free waits' sticky error word
+    (`dense_err_offset`, `has_err_word`)."""
+    return dense_err_offset(tp) + (256 if has_err_word(tp) else 0)
+
+
+def dense_err_offset(tp: int) -> int:
+    """Byte offset of the tag-free waits' sticky error word in a rank's
+    peer buffer (past the tag-free and the RS / AG regions;
+    `common.sync.dense_poll`)."""
+    dense = tp == 4 or has_err_word(tp)
+    n = 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if dense else 0)
     return n + (2 * rsag_bytes() if k2_ctas(tp) == FAST_CTAS else 0)
 
 
@@ -846,8 +887,35 @@ def _k1_body(
     if const_expr(_late_gates(key)):
         c["after_wqkv_part"] = late_gates
 
+    ixp = None
+    ixp_pre = None
+    held = {}
+    if const_expr(key.ixp_kv or key.ixp_w):
+        assert key.index and key.plain_fp8_kv and not GFX942
+
+        def ixp_pre():
+            held["w"] = ixp_prefetch(c, key.ixp_kv, key.ixp_w, A["ixp"])
+
+        def ixp():
+            # every token's X8 published (normed stored before it)
+            xcopy = flag_copy(c, bid, flag_stride(2 * s))
+            mb_front.await_flags(c, c["xrdy"], s, lambda u: on_copy(xcopy, 2 * u))
+            stage_ixp(
+                c, s, key.ixp_kv, key.ixp_w, A["ixp"], A["normed_out"],
+                wvs0=held.get("w"),
+            )  # fmt: skip
+            gpu.barrier()
+            stamp(c, 5)
+
     mb_front.run_front(
-        c, fkey, bid, x8_given=True, before_wqkv=seam_slice, after_wqkv=seam_rest
+        c,
+        fkey,
+        bid,
+        x8_given=True,
+        before_wqkv=seam_slice,
+        after_wqkv=seam_rest,
+        before_wqb=ixp,
+        after_wqkv_stage=ixp_pre,
     )
 
 
@@ -915,6 +983,7 @@ def build_mono_k1(key: MonoBuild):
         qr_out: Int64,
         kv_scale: Int64,
         q_scale_inv: Int64,
+        ixp: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -961,6 +1030,7 @@ def build_mono_k1(key: MonoBuild):
             qr_out=qr_out,
             kv_scale=kv_scale,
             q_scale_inv=q_scale_inv,
+            ixp=ixp,
             scratch=scratch,
             tl=tl,
         )
@@ -1013,6 +1083,7 @@ def build_mono_k1(key: MonoBuild):
         qr_out: Int64,
         kv_scale: Int64,
         q_scale_inv: Int64,
+        ixp: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -1059,6 +1130,7 @@ def build_mono_k1(key: MonoBuild):
             qr_out,
             kv_scale,
             q_scale_inv,
+            ixp,
             scratch,
             epoch,
             tl,
@@ -1431,6 +1503,9 @@ def run_ffn(
         # and the MoE's push
         dshift = dense_shift(tp, ep)
         ca["dense_own"] = preg(own + dshift, 0, "attn")
+        # bounded tag-free waits flag this rank's sticky error word
+        start = own - fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
+        ca["dense_err"] = cb["dense_err"] = preg(start, dense_err_offset(tp), "err")
         if const_expr(part is not None):
             ca["dense_peers"] = [preg(b + dshift, 0, "attn") for b in bases]
         if const_expr(key.tp4_tuned and not fuse):
@@ -2226,6 +2301,7 @@ K2K1_ARGS = (
     "qr_out",
     "kv_scale",
     "q_scale_inv",
+    "ixp",
     "tl",
     "res_in",
     "pend",
@@ -2301,6 +2377,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         i=key.index,
         j=nkey.index,
         **_symbol_params(key),
+        **({"nx": f"{nkey.ixp_kv}w{nkey.ixp_w}"} if nkey.ixp_kv or nkey.ixp_w else {}),
     )
     keyed = key_tuple(key, SOURCES) + key_tuple(nkey, SOURCES)
     ffn_off = moe.ffn_offset(s, tp)

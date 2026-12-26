@@ -813,6 +813,10 @@ class OutputProcessor:
                     reqs_to_abort.append(req_id)
                 continue
 
+            if engine_core_output.remaining_prefill_tokens is not None:
+                # Prefill progress only; carries no output.
+                continue
+
             # 1) Compute stats for this iteration.
             self._update_stats_from_output(
                 req_state, engine_core_output, engine_core_timestamp, iteration_stats

@@ -20,8 +20,8 @@ peer's buffer between two barriers (about 15 us a call on 8x A100, median),
 and the others through NCCL's ring, 30 to 170 us a call, each followed by a
 copy from rank-major blocks into the layout the caller wants.
 
-`AllGatherRows` pushes instead, through a Lamport mailbox as the SM80
-all-reduce does (`all_reduce.py`): every slot holds a sentinel, the int32
+`AllGatherRows` pushes instead, through a Lamport mailbox: every slot holds
+a sentinel, the int32
 `INT32_MIN` (FP32 negative zero), until a peer's store replaces it. A call
 gathers `rows` rows of `fragments` 16-byte fragments from every rank into
 `out`, in one of two layouts:
@@ -43,8 +43,8 @@ and nothing is copied afterwards.
 A unit on one rank waits only for the same unit on one peer. Units go to
 CTAs in increasing order, `ctas` apart, with at most one CTA per SM: the
 lowest unfinished unit is then in progress on every rank, so every call
-completes (the argument of `all_reduce.py`, which also needs every kernel
-beside a call to finish without waiting on it).
+completes, provided every kernel beside a call finishes without waiting on
+it.
 
 Each unit keeps the generation (of three) its next call uses, advanced by
 every call that has the unit. All ranks make the same calls with the same row
@@ -82,8 +82,13 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 )
 from vllm.platforms import current_platform
 
-from .all_reduce import FRAGMENT_BYTES, load_fragment, load_u64
-from .codecs import load_s32, store_u32
+from .codecs import load_fragment, load_s32, load_u64, store_u32
+
+# Bytes per fragment (one 16-byte store).
+FRAGMENT_BYTES = 16
+# The most rows a call takes: decode steps of up to 21 requests with five
+# drafts each (B16 is 96 rows).
+MAX_ROWS = 128
 
 # int32 values per fragment.
 WORDS = 4

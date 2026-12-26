@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import next_power_of_2
 
 if current_platform.is_cuda():
     try:
@@ -18,31 +19,17 @@ if current_platform.is_cuda():
 else:
     _flashmla_C_AVAILABLE = False
 
-if current_platform.is_cuda():
-    try:
-        import vllm._flashmla_extension_C  # noqa: F401
-
-        _flashmla_extension_C_AVAILABLE = True
-    except ImportError:
-        _flashmla_extension_C_AVAILABLE = False
-else:
-    _flashmla_extension_C_AVAILABLE = False
-
 
 def _is_flashmla_available() -> tuple[bool, str | None]:
-    if not _flashmla_C_AVAILABLE:
-        missing = "vllm._flashmla_C"
-    elif not _flashmla_extension_C_AVAILABLE:
-        missing = "vllm._flashmla_extension_C"
-    else:
+    if _flashmla_C_AVAILABLE:
         return True, None
 
     return (
         False,
         (
-            f"{missing} could not be loaded. Building FlashMLA from source requires "
-            "CUDA Toolkit 12.9 or newer and a supported GPU architecture in "
-            "TORCH_CUDA_ARCH_LIST."
+            "vllm._flashmla_C could not be loaded. Building FlashMLA from source "
+            "requires CUDA Toolkit 12.9 or newer and a supported GPU architecture "
+            "in TORCH_CUDA_ARCH_LIST."
         ),
     )
 
@@ -71,6 +58,17 @@ def is_flashmla_sparse_supported() -> tuple[bool, str | None]:
             "FlashMLA Sparse is only supported on Hopper and Blackwell DC devices.",
         )
     return True, None
+
+
+def get_sparse_decode_padded_heads(num_heads: int) -> int:
+    """Select the smallest supported query width for FlashMLA FP8 sparse decode."""
+    if num_heads <= 32 and current_platform.is_device_capability(90):
+        return max(8, next_power_of_2(num_heads))
+    if num_heads > 128:
+        raise ValueError(
+            f"FlashMLA sparse decode supports at most 128 heads, got {num_heads}"
+        )
+    return 64 if num_heads <= 64 else 128
 
 
 def _raise_flashmla_unavailable(*_args, **_kwargs):

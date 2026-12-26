@@ -82,6 +82,7 @@ impl<T: TextOutputStream> T {
                         prompt_token_id_logprobs = start_prompt_token_id_logprobs;
                         prompt_token_ids = start_prompt_token_ids;
                     }
+                    DecodedTextEvent::PrefillProgress(_) => {}
                     DecodedTextEvent::TextDelta {
                         decoded,
                         sampled:
@@ -171,6 +172,7 @@ mod tests {
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                     }],
@@ -219,6 +221,7 @@ mod tests {
             Some(DecodedPromptLogprobs {
                 first_token_id: 0,
                 first_token: "o".to_string(),
+                detokenized: true,
                 scored_positions: vec![DecodedPositionLogprobs {
                     entries: vec![DecodedTokenLogprob::from_text(0, "p", -0.1, 1)],
                 }],

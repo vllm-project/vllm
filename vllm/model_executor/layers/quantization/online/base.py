@@ -246,15 +246,35 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
 
+    @classmethod
+    def for_draft_lm_head(cls, spec: QuantSpec) -> "OnlineQuantizationConfig":
+        """Build a fresh config for a draft head, independent of the verifier."""
+        from vllm.platforms import current_platform
+
+        if (
+            spec.weight == kFp8StaticChannelSym
+            and "activation" not in spec.fields_set
+            and current_platform.is_cuda()
+            and not current_platform.supports_fp8()
+        ):
+            spec = QuantSpec(
+                weight=spec.weight, activation=None, hadamard_size=spec.hadamard_size
+            )
+        return cls(QuantizationConfigArgs(lm_head=spec))
+
     @property
-    def unmatched_target_patterns(self) -> list[str]:
+    def unmatched_selections(self) -> list[str]:
         """`quantization_config.targets` patterns that selected no layer, in
-        config order. Only meaningful once every layer of the model is built."""
-        if self.args.targets is None:
-            return []
+        config order, or `lm_head` if that field quantized no layer. Only
+        meaningful once every layer of the model is built."""
+        if self.args.lm_head is not None and all(
+            source != OnlineQuantizationSource.lm_head
+            for source, _, _ in self.quantized_layers.values()
+        ):
+            return ["lm_head"]
         return [
             pattern
-            for pattern in self.args.targets
+            for pattern in self.args.targets or ()
             if pattern not in self.matched_target_patterns
         ]
 

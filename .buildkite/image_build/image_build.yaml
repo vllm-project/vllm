@@ -58,6 +58,10 @@ steps:
           echo FAIL: /etc/group not group-writable
           exit 1
         fi
+        if test -e /vllm-workspace/.git; then
+          echo FAIL: test image contains Git history
+          exit 1
+        fi
         echo non-root invariants OK
       '
     # Exercise nvcc's static runtime and device link without running on a GPU.

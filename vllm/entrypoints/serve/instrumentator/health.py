@@ -30,7 +30,12 @@ async def health(raw_request: Request) -> Response:
         return Response(status_code=200)
     except EngineDeadError as error:
         # Health can observe engine death before the output handler stops.
-        terminate_if_errored(raw_request.app.state.server, client, error=error)
+        terminate_if_errored(
+            raw_request.app.state.server,
+            client,
+            keep_alive_on_engine_death=raw_request.app.state.keep_alive_on_engine_death,
+            error=error,
+        )
         return Response(status_code=503)
 
 

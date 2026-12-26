@@ -27,6 +27,7 @@ import torch
 
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
@@ -336,24 +337,41 @@ def post_load(model, draft: bool) -> None:
     for layer in layers:
         st, ind, comp = layer.akr, layer.indexer, layer.compressor
         if ROUTES.on("wq_b"):
-            st.wq_b = prepared("wq_b", mxfp8_linear(layer.wq_b))
+            refill_derived(st, "wq_b", prepared("wq_b", mxfp8_linear(layer.wq_b)))
         if ROUTES.on("dense_gemm"):
-            st.dense_gemm = prepared("dense_gemm", mxfp8_linear(layer.fused_wqa_wkv))
+            refill_derived(
+                st,
+                "dense_gemm",
+                prepared("dense_gemm", mxfp8_linear(layer.fused_wqa_wkv)),
+            )
             if ind is not None:
-                ind.akr_dense_gemm = prepared("dense_gemm", mxfp8_linear(ind.wq_b))
+                refill_derived(
+                    ind,
+                    "akr_dense_gemm",
+                    prepared("dense_gemm", mxfp8_linear(ind.wq_b)),
+                )
         if ROUTES.on("kv_score") and ind is not None and not layer.use_pcp:
-            wkv = None if comp is None else comp.fused_wkv_wgate.weight.data
-            wb = ind.weights_proj.weight.data
+            comp_mod = (
+                None
+                if comp is None
+                else getattr(comp.fused_wkv_wgate, "base_layer", comp.fused_wkv_wgate)
+            )
+            wb_mod = getattr(ind.weights_proj, "base_layer", ind.weights_proj)
+            wkv = None if comp_mod is None else comp_mod.weight.data
+            wb = wb_mod.weight.data
             if (
                 (wb.shape[1], wb.shape[0]) in bf16_gemm_f32_bf16_shapes()
                 and wb.dtype == torch.bfloat16
                 and (wkv is None or wkv.dtype == wb.dtype)
             ):
                 # kv_score (fp32 columns) and weights_proj (bf16) as one weight
-                st.kv_score = bf16_gemm_f32_bf16_shuffle_weight(wkv, wb)
+                refill_derived(
+                    st, "kv_score", bf16_gemm_f32_bf16_shuffle_weight(wkv, wb)
+                )
                 st.kv_score_n = 0 if wkv is None else wkv.shape[0]
         if comp is not None and comp.akr is not None:
-            comp.akr.wk = compressor_shuffle_wk(ind.wk.weight.data)
+            wk_mod = getattr(ind.wk, "base_layer", ind.wk)
+            refill_derived(comp.akr, "wk", compressor_shuffle_wk(wk_mod.weight.data))
     if layers and ROUTES.on("norm_dual"):
         layer = layers[0]
         warmup_rmsnorm_dual_mxfp8(

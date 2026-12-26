@@ -19,11 +19,16 @@
 //! A call may use either header order, a `json` or `<|constrain|>json` content
 //! type, and the `commentary`, `analysis`, or `final` channel. The user's
 //! answer constraint replaces the free `final` answer: with `auto` it is the
-//! alternative to the calls, without a callable tool it is the only final
-//! message (after no preamble), and a choice that obliges a call ignores it,
-//! as Python does. Harmony's stop tokens `<|return|>` and `<|call|>` end the
-//! final message as the empty end: XGrammar accepts a stop token only where
-//! the grammar may end.
+//! alternative to the calls, and without a callable tool it is the only final
+//! message. A choice that obliges a call keeps it, unlike Python, which
+//! ignores the answer constraint there. Harmony's stop tokens `<|return|>` and
+//! `<|call|>` end the final message as the empty end: XGrammar accepts a stop
+//! token only where the grammar may end.
+//!
+//! The parser returns a recipient-less `commentary` message as visible text,
+//! so under an answer constraint commentary preambles follow the
+//! visible-text contract of
+//! [`UnifiedParser::build_output_grammar`](crate::unified::UnifiedParser::build_output_grammar).
 //!
 //! Python's tag allows at most one `analysis` message and then at most one
 //! `commentary` preamble. Python's own Harmony lowering of a tool-call turn in
@@ -43,7 +48,6 @@ use super::{CHANNEL, END, MESSAGE};
 use crate::output_grammar::{
     self, BuiltOutputGrammar, OutputGrammarContext, normalize_tool_choice,
 };
-use crate::tool::warn_answer_ignored_once;
 
 /// The start of an assistant message the model writes.
 const START_ASSISTANT: &str = "<|start|>assistant";
@@ -60,37 +64,41 @@ pub(super) fn build_output_grammar(
     prompt_ended_message: bool,
 ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
     let calls = normalize_tool_choice(ctx)?;
-    let answer = ctx.answer.map(answer);
-
-    let format = match (calls, answer) {
-        (None, None) => return Ok(None),
-        (None, Some(answer)) => assemble(false, answer),
-        (
-            Some(NormalizedToolChoice {
-                function_tools,
-                choice,
-                ..
-            }),
-            answer,
-        ) => {
-            let calls = function_tools.iter().flat_map(call_tags);
-            match (choice, answer) {
-                (BuilderToolChoice::Auto, None) => {
-                    let free_answers = [JSON_CONSTRAINS[0], JSON_CONSTRAINS[1], ""]
-                        .map(|constrain| final_tag(constrain, Format::any_text()));
-                    assemble(true, Format::or(calls.chain(free_answers).collect()))
-                }
-                (BuilderToolChoice::Auto, Some(answer)) => Format::or(vec![
-                    assemble(true, Format::or(calls.collect())),
-                    assemble(false, answer),
-                ]),
-                (BuilderToolChoice::Required | BuilderToolChoice::Forced, answer) => {
-                    if answer.is_some() {
-                        warn_answer_ignored_once();
+    let format = match (ctx.answer, ctx.commentary) {
+        (Some(answer), None) => constrained(answer, calls),
+        (answer, commentary) => {
+            // Free without an answer constraint, and in the route's format
+            // when it labels commentary apart from the answer.
+            let free_commentary = Format::any_text();
+            let commentary = commentary.unwrap_or(&free_commentary);
+            let content = match (calls, answer.map(self::answer)) {
+                (None, None) => return Ok(None),
+                (None, Some(answer)) => answer,
+                (
+                    Some(NormalizedToolChoice {
+                        function_tools,
+                        choice,
+                        ..
+                    }),
+                    answer,
+                ) => {
+                    let calls = function_tools.iter().flat_map(call_tags);
+                    match (choice, answer) {
+                        (BuilderToolChoice::Auto, None) => {
+                            let free_answers = [JSON_CONSTRAINS[0], JSON_CONSTRAINS[1], ""]
+                                .map(|constrain| final_tag(constrain, Format::any_text()));
+                            Format::or(calls.chain(free_answers).collect())
+                        }
+                        (BuilderToolChoice::Auto, Some(answer)) => {
+                            Format::or(calls.chain([answer]).collect())
+                        }
+                        (BuilderToolChoice::Required | BuilderToolChoice::Forced, _) => {
+                            Format::or(calls.collect())
+                        }
                     }
-                    assemble(true, Format::or(calls.collect()))
                 }
-            }
+            };
+            assemble(commentary, content)
         }
     };
 
@@ -103,26 +111,52 @@ pub(super) fn build_output_grammar(
     Ok(Some(BuiltOutputGrammar::from_token_zero(format)))
 }
 
-/// Any number of `analysis` messages and, if `allow_commentary`, `commentary`
-/// preambles, then `content`. Python's `_assemble_tag`.
-fn assemble(allow_commentary: bool, content: Format) -> Format {
-    let message = |channel: &str| {
-        Format::sequence(vec![
-            Format::tag(
-                format!("{CHANNEL}{channel}{MESSAGE}"),
-                Format::any_text(),
-                END,
-            ),
-            Format::const_string(START_ASSISTANT),
-        ])
-    };
-
-    let messages = if allow_commentary {
-        Format::or(vec![message("analysis"), message("commentary")])
-    } else {
-        message("analysis")
-    };
+/// Any number of `analysis` messages and `commentary` preambles in the format
+/// `commentary`, then `content`. Python's `_assemble_tag`.
+fn assemble(commentary: &Format, content: Format) -> Format {
+    let messages = Format::or(vec![
+        message("analysis", Format::any_text()),
+        message("commentary", commentary.clone()),
+    ]);
     Format::sequence(vec![Format::star(messages), content])
+}
+
+/// The output under the answer constraint `answer` on a route that labels no
+/// commentary, with the calls `calls` allows, if any: any number of
+/// `analysis` messages, then the answer, or at most one `commentary` preamble
+/// holding the answer format among them and then a call.
+fn constrained(answer: &Format, calls: Option<NormalizedToolChoice>) -> Format {
+    let reasoning = || Format::star(message("analysis", Format::any_text()));
+    let answer_output = Format::sequence(vec![reasoning(), self::answer(answer)]);
+    // An `allowed_tools` choice that lists no tool allows no call.
+    let Some(NormalizedToolChoice {
+        function_tools,
+        choice,
+        ..
+    }) = calls.filter(|calls| !calls.function_tools.is_empty())
+    else {
+        return answer_output;
+    };
+    let call_output = Format::sequence(vec![
+        reasoning(),
+        Format::optional(Format::sequence(vec![
+            message("commentary", answer.clone()),
+            reasoning(),
+        ])),
+        Format::or(function_tools.iter().flat_map(call_tags).collect()),
+    ]);
+    match choice {
+        BuilderToolChoice::Auto => Format::or(vec![call_output, answer_output]),
+        BuilderToolChoice::Required | BuilderToolChoice::Forced => call_output,
+    }
+}
+
+/// A message on `channel` holding `content`, then the start of the next one.
+fn message(channel: &str, content: Format) -> Format {
+    Format::sequence(vec![
+        Format::tag(format!("{CHANNEL}{channel}{MESSAGE}"), content, END),
+        Format::const_string(START_ASSISTANT),
+    ])
 }
 
 /// The tags of one call to `tool`, in both header orders, with either JSON

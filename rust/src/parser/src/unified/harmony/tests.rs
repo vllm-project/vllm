@@ -8,7 +8,7 @@ use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
 use vllm_tokenizer::{DecodedText, Tokenizer as _};
 
 use super::{CALL, CHANNEL, CONSTRAIN, END, HarmonyUnifiedParser, MESSAGE, RETURN, START};
-use crate::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
+use crate::unified::{Phase, UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
 
 fn tokenizer() -> TestTokenizer {
     TestTokenizer::new()
@@ -31,7 +31,8 @@ fn test_parser() -> HarmonyUnifiedParser {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Parsed {
     reasoning: String,
-    content: String,
+    /// The visible text, one entry per text event with its phase.
+    text: Vec<(Option<Phase>, String)>,
     /// `(index, name, arguments)` of each call.
     calls: Vec<(usize, String, String)>,
     reasoning_tokens: usize,
@@ -42,7 +43,9 @@ impl Parsed {
         let mut parsed = Self::default();
         for event in &output.events {
             match event {
-                UnifiedParserEvent::Text(piece) => parsed.content.push_str(&piece.text),
+                UnifiedParserEvent::Text { text, phase } => {
+                    parsed.text.push((*phase, text.text.clone()));
+                }
                 UnifiedParserEvent::Reasoning(piece) => {
                     parsed.reasoning.push_str(&piece.text);
                     parsed.reasoning_tokens += piece.attributions.len();
@@ -69,14 +72,16 @@ impl Parsed {
 }
 
 /// Stream `pieces`, attributed as the detokenizer delivers the structural
-/// encoding of their concatenation, then finish.
+/// encoding of their concatenation, each into its own output, then finish.
 fn parse_pieces(
     parser: &mut HarmonyUnifiedParser,
     pieces: Vec<DecodedText>,
 ) -> UnifiedParserOutput {
     let mut output = UnifiedParserOutput::default();
     for piece in pieces {
-        parser.parse_into(piece, &mut output).unwrap();
+        let mut piece_output = UnifiedParserOutput::default();
+        parser.parse_into(piece, &mut piece_output).unwrap();
+        output.append(piece_output);
     }
     output.append(parser.finish().unwrap());
     output
@@ -150,7 +155,14 @@ fn harmony_routes_analysis_and_final() {
         expect![[r#"
             Parsed {
                 reasoning: "Think.",
-                content: "Hi!",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "Hi!",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 6,
             }
@@ -166,7 +178,14 @@ fn harmony_eos_ends_the_open_message() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "hello",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "hello",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 0,
             }
@@ -177,7 +196,7 @@ fn harmony_eos_ends_the_open_message() {
         expect![[r#"
             Parsed {
                 reasoning: "think",
-                content: "",
+                text: [],
                 calls: [],
                 reasoning_tokens: 5,
             }
@@ -200,7 +219,14 @@ fn harmony_commentary_preamble_is_visible_and_its_call_is_not() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "Let me check.",
+                text: [
+                    (
+                        Some(
+                            Commentary,
+                        ),
+                        "Let me check.",
+                    ),
+                ],
                 calls: [
                     (
                         0,
@@ -229,9 +255,59 @@ fn harmony_joins_consecutive_messages_with_newlines() {
         expect![[r#"
             Parsed {
                 reasoning: "first think\nsecond think",
-                content: "first answer\nsecond answer",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "first answer\nsecond answer",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 23,
+            }
+        "#]],
+    );
+}
+
+#[test]
+fn harmony_labels_visible_text_with_its_phase() {
+    // Messages of one phase join until another phase or reasoning comes
+    // between them.
+    check(
+        &[
+            message("<|channel|>commentary", "One.", END),
+            next("<|channel|>commentary", "Two.", END),
+            next("<|channel|>analysis", "Think.", END),
+            next("<|channel|>commentary", "Three.", END),
+            next("<|channel|>final", "Done.", RETURN),
+        ]
+        .concat(),
+        expect![[r#"
+            Parsed {
+                reasoning: "Think.",
+                text: [
+                    (
+                        Some(
+                            Commentary,
+                        ),
+                        "One.\nTwo.",
+                    ),
+                    (
+                        Some(
+                            Commentary,
+                        ),
+                        "Three.",
+                    ),
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "Done.",
+                    ),
+                ],
+                calls: [],
+                reasoning_tokens: 6,
             }
         "#]],
     );
@@ -259,7 +335,20 @@ fn harmony_counts_reasoning_tokens_like_python() {
         expect![[r#"
             Parsed {
                 reasoning: "abc",
-                content: "de\nfg",
+                text: [
+                    (
+                        Some(
+                            Commentary,
+                        ),
+                        "de",
+                    ),
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "fg",
+                    ),
+                ],
                 calls: [
                     (
                         0,
@@ -380,7 +469,7 @@ fn harmony_streams_calls_on_every_channel() {
         expect![[r#"
             Parsed {
                 reasoning: "Need weather.",
-                content: "",
+                text: [],
                 calls: [
                     (
                         0,
@@ -403,13 +492,13 @@ fn harmony_streams_calls_on_every_channel() {
 fn harmony_routes_recipients_like_python() {
     let calls = |header: &str| {
         let parsed = parse_chunks(&[&message(header, "{}", CALL)]);
-        (parsed.content, parsed.calls)
+        (parsed.text, parsed.calls)
     };
     // A recipient outside `functions.` still names the function.
     assert_eq!(
         calls("<|channel|>commentary to=get_weather json"),
         (
-            String::new(),
+            vec![],
             vec![(0, "get_weather".to_string(), "{}".to_string())]
         )
     );
@@ -422,14 +511,16 @@ fn harmony_routes_recipients_like_python() {
         // A message without a channel is dropped.
         "",
     ] {
-        assert_eq!(calls(header), (String::new(), vec![]), "{header:?}");
+        assert_eq!(calls(header), (vec![], vec![]), "{header:?}");
     }
     // A lone content type is not a recipient: `final json` is an answer.
-    assert_eq!(calls("<|channel|>final json"), ("{}".to_string(), vec![]));
-    assert_eq!(
-        calls("<|channel|>final <|constrain|>json"),
-        ("{}".to_string(), vec![])
-    );
+    for header in [
+        "<|channel|>final json",
+        "<|channel|>final <|constrain|>json",
+    ] {
+        let answer = vec![(Some(Phase::FinalAnswer), "{}".to_string())];
+        assert_eq!(calls(header), (answer, vec![]), "{header:?}");
+    }
 }
 
 #[test]
@@ -458,7 +549,7 @@ fn harmony_strips_repeated_channel_markers() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "",
+                text: [],
                 calls: [
                     (
                         0,
@@ -512,7 +603,14 @@ fn harmony_drops_a_header_cut_by_end() {
         expect![[r#"
             Parsed {
                 reasoning: "Need echo.",
-                content: "Done.",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "Done.",
+                    ),
+                ],
                 calls: [
                     (
                         0,
@@ -545,7 +643,7 @@ fn harmony_drops_a_repeated_recipient() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "",
+                text: [],
                 calls: [
                     (
                         0,
@@ -590,7 +688,7 @@ fn harmony_recovers_no_broader_header_shapes() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "",
+                text: [],
                 calls: [
                     (
                         0,
@@ -635,7 +733,14 @@ fn harmony_drops_unparsable_and_foreign_messages() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "kept",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "kept",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 0,
             }
@@ -656,7 +761,14 @@ fn harmony_drops_text_between_messages() {
         expect![[r#"
             Parsed {
                 reasoning: "a",
-                content: "b",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "b",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 1,
             }
@@ -672,7 +784,12 @@ fn harmony_recovers_an_open_header_as_text() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "Hello, plain text.",
+                text: [
+                    (
+                        None,
+                        "Hello, plain text.",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 0,
             }
@@ -691,7 +808,7 @@ fn harmony_drops_a_truncated_later_header() {
         expect![[r#"
             Parsed {
                 reasoning: "a",
-                content: "",
+                text: [],
                 calls: [],
                 reasoning_tokens: 1,
             }
@@ -706,7 +823,7 @@ fn harmony_ends_a_truncated_call_at_eos() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "",
+                text: [],
                 calls: [
                     (
                         0,
@@ -750,7 +867,7 @@ fn harmony_reads_the_prompt_suffix() {
         [
             Parsed {
                 reasoning: "t",
-                content: "",
+                text: [],
                 calls: [
                     (
                         0,
@@ -762,7 +879,14 @@ fn harmony_reads_the_prompt_suffix() {
             },
             Parsed {
                 reasoning: "",
-                content: "a",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "a",
+                    ),
+                ],
                 calls: [],
                 reasoning_tokens: 0,
             },
@@ -795,7 +919,14 @@ fn harmony_reads_a_standalone_recipient() {
         expect![[r#"
             Parsed {
                 reasoning: "",
-                content: "{}",
+                text: [
+                    (
+                        Some(
+                            FinalAnswer,
+                        ),
+                        "{}",
+                    ),
+                ],
                 calls: [
                     (
                         0,
@@ -816,7 +947,10 @@ fn harmony_initialize_resets_the_turn() {
         &mut parser,
         decode_chunks(&tokenizer(), &[&message("<|channel|>final", "a", END)]),
     );
-    assert_eq!(Parsed::of(&first).content, "a");
+    assert_eq!(
+        Parsed::of(&first).text,
+        [(Some(Phase::FinalAnswer), "a".to_string())]
+    );
 
     parser.initialize(&[]).unwrap();
     let second = parse_pieces(
