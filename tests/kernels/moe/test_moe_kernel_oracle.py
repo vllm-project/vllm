@@ -22,6 +22,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -72,8 +73,13 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     Mxfp4MoEKernelOracle,
     backend_to_kernel_cls,
+    convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
+    make_mxfp4_moe_quant_config,
+    mxfp4_round_up_hidden_size_and_intermediate_size,
+    select_deepseek_v4_mxfp4_moe_backend,
+    select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     _BACKEND_NAME_MAP,
@@ -108,7 +114,9 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptFp8MoEMethod,
 )
+from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
@@ -117,6 +125,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
+    kMxfp4Static,
+    kMxfp8Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
 )
@@ -1088,7 +1098,8 @@ _MXFP4_GPT_OSS_CONVERTED_BACKENDS = (
     [
         b
         for b in Mxfp4MoeBackend
-        if b != Mxfp4MoeBackend.NONE and b not in _MXFP4_GPT_OSS_CONVERTED_BACKENDS
+        if b not in (Mxfp4MoeBackend.NONE, Mxfp4MoeBackend.OOT)
+        and b not in _MXFP4_GPT_OSS_CONVERTED_BACKENDS
     ],
     ids=lambda b: b.name,
 )
@@ -1114,3 +1125,197 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+def _mxfp4_oot_experts(executed_key, *, fixed=True) -> type[TritonExperts]:
+    """MXFP4 experts running `executed_key` activations, whatever is requested
+    if `fixed`. Their conversion hooks record their call and return the weights
+    unchanged."""
+
+    class OOTMxfp4Experts(TritonExperts):
+        calls: list[tuple[str, QuantKey | None]] = []
+
+        @staticmethod
+        def is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        ):
+            executed = cls.executed_activation_key(weight_key, activation_key)
+            return (
+                weight_key == kMxfp4Static and executed == executed_key,
+                "unsupported",
+            )
+
+        @staticmethod
+        def executed_activation_key(weight_key, activation_key):
+            return executed_key if fixed else activation_key
+
+        @staticmethod
+        def _supports_quant_scheme(weight_key, activation_key):
+            return weight_key == kMxfp4Static and activation_key == executed_key
+
+        @classmethod
+        def _record(cls, name, args):
+            cls.calls.append((name, args[6]))
+            return args[:6]
+
+        @staticmethod
+        def prepare_mxfp4_weights(layer, *args):
+            return OOTMxfp4Experts._record("generic", args)
+
+        @staticmethod
+        def prepare_gpt_oss_mxfp4_weights(layer, *args):
+            return OOTMxfp4Experts._record("gpt_oss", args)
+
+    return OOTMxfp4Experts
+
+
+@pytest.fixture
+def mxfp4_oot_backends(monkeypatch):
+    """Register W4A16 and W4A4 MXFP4 backends, without in-tree kernels."""
+    backends = {
+        "w4a16": _mxfp4_oot_experts(None),
+        "w4a4": _mxfp4_oot_experts(kMxfp4Dynamic),
+    }
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "get_moe_backends", lambda: backends)
+    return backends
+
+
+@pytest.mark.parametrize(
+    "select", [select_mxfp4_moe_backend, select_deepseek_v4_mxfp4_moe_backend]
+)
+@pytest.mark.parametrize(
+    ("moe_backend", "expected"), [("auto", "w4a16"), ("w4a4", "w4a4")]
+)
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_selects_oot_backend(select, moe_backend, expected, mxfp4_oot_backends):
+    """Both MXFP4 selectors take registered experts, including W4A4 experts
+    for a weight-only request, via their `executed_activation_key`."""
+    config = make_dummy_moe_config()
+    config.moe_backend = moe_backend
+    assert select(config) == (Mxfp4MoeBackend.OOT, mxfp4_oot_backends[expected])
+
+
+def _mxfp4_weights() -> tuple[torch.Tensor, ...]:
+    return tuple(torch.empty(2, 4, dtype=torch.uint8) for _ in range(6))
+
+
+def _convert_generic(experts_cls, *weights):
+    return convert_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.OOT, experts_cls, torch.nn.Module(), *weights
+    )
+
+
+def _convert_gpt_oss(experts_cls, *weights):
+    return convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        Mxfp4MoeBackend.OOT, torch.nn.Module(), *weights, experts_cls=experts_cls
+    )
+
+
+@pytest.mark.parametrize(
+    ("convert", "hook"),
+    [(_convert_generic, "generic"), (_convert_gpt_oss, "gpt_oss")],
+)
+def test_mxfp4_oot_weights_use_experts_hooks(convert, hook, mxfp4_oot_backends):
+    """Both MXFP4 converters hand OOT weights to the selected experts, with
+    the activation quantization those experts run."""
+    experts_cls = mxfp4_oot_backends["w4a4"]
+    weights = _mxfp4_weights()
+    converted = convert(experts_cls, *weights)
+    assert all(a is b for a, b in zip(converted, weights, strict=True))
+    assert experts_cls.calls == [(hook, kMxfp4Dynamic)]
+
+
+def test_mxfp4_oot_sizes_use_experts_hook(mxfp4_oot_backends):
+    """Registered experts pad to the OCP MX block size unless they say how."""
+    experts_cls = mxfp4_oot_backends["w4a16"]
+
+    def round_up_sizes(hidden_size, intermediate_size, activation):
+        return hidden_size + 1, intermediate_size + 2
+
+    assert mxfp4_round_up_hidden_size_and_intermediate_size(
+        Mxfp4MoeBackend.OOT, 2880, 1440, experts_cls=experts_cls
+    ) == (2880, 1440)
+    assert mxfp4_round_up_hidden_size_and_intermediate_size(
+        Mxfp4MoeBackend.OOT, 2890, 1450, experts_cls=experts_cls
+    ) == (2912, 1472)
+    experts_cls.round_up_mxfp4_sizes = staticmethod(round_up_sizes)
+    assert mxfp4_round_up_hidden_size_and_intermediate_size(
+        Mxfp4MoeBackend.OOT, 2880, 1440, experts_cls=experts_cls
+    ) == (2881, 1442)
+
+
+@pytest.mark.parametrize(
+    ("backend", "check"),
+    [
+        ("w4a16", lambda c: c.use_mxfp4_w4a16),
+        ("w4a4", lambda c: c.use_mxfp4_w4a4),
+    ],
+)
+def test_mxfp4_oot_default_quant_config(backend, check, mxfp4_oot_backends):
+    """Without a hook, registered experts get the in-tree quant config for the
+    activations they run."""
+    scale = torch.ones(2, 4, 1, dtype=torch.uint8)
+    config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.OOT, scale, scale, experts_cls=mxfp4_oot_backends[backend]
+    )
+    assert check(config)
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_oot_experts_run_requested_activation(mxfp4_oot_backends):
+    """Experts that run the requested activation see the same one in selection,
+    weight conversion and the quant config."""
+    mxfp4_oot_backends.clear()
+    mxfp4_oot_backends["w4a4"] = _mxfp4_oot_experts(kMxfp4Dynamic, fixed=False)
+    experts_cls = mxfp4_oot_backends["w4a4"]
+    method = Mxfp4OnlineMoEMethod(moe=make_dummy_moe_config())
+    assert method.experts_cls is experts_cls
+
+    weights = _mxfp4_weights()
+    convert_weight_to_mxfp4_moe_kernel_format(
+        method.mxfp4_backend,
+        experts_cls,
+        torch.nn.Module(),
+        *weights,
+        activation_quant_key=method.moe_activation_override,
+        requested_activation_key=method.activation_quant_key,
+    )
+    assert experts_cls.calls == [("generic", kMxfp4Dynamic)]
+    quant_config = make_mxfp4_moe_quant_config(
+        method.mxfp4_backend,
+        *weights[:2],
+        activation_key=method.activation_quant_key,
+        experts_cls=experts_cls,
+    )
+    assert quant_config.use_mxfp4_w4a4
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_online_accepts_oot_w4a8_experts(mxfp4_oot_backends):
+    mxfp4_oot_backends.clear()
+    mxfp4_oot_backends["w4a8"] = _mxfp4_oot_experts(kMxfp8Dynamic)
+    method = Mxfp4OnlineMoEMethod(
+        moe=make_dummy_moe_config(), activation_quant_key=kMxfp8Dynamic
+    )
+    assert method.mxfp4_backend == Mxfp4MoeBackend.OOT
+
+
+def test_mxfp4_oot_quant_config_hook(mxfp4_oot_backends):
+    experts_cls = mxfp4_oot_backends["w4a4"]
+    expected = FusedMoEQuantConfig.make()
+    experts_cls.make_mxfp4_quant_config = staticmethod(
+        lambda layer, **kwargs: expected if kwargs["swiglu_limit"] == 7.0 else None
+    )
+    scale = torch.ones(2, 4, 1, dtype=torch.uint8)
+    assert (
+        make_mxfp4_moe_quant_config(
+            Mxfp4MoeBackend.OOT,
+            scale,
+            scale,
+            swiglu_limit=7.0,
+            experts_cls=experts_cls,
+        )
+        is expected
+    )

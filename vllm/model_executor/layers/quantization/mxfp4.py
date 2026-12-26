@@ -226,7 +226,10 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             moe_parallel_config=moe_parallel_config,
         )
         return mxfp4_round_up_hidden_size_and_intermediate_size(
-            self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+            self.mxfp4_backend,
+            hidden_size,
+            intermediate_size_per_partition,
+            experts_cls=self.experts_cls,
         )
 
     def create_weights(
@@ -389,6 +392,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 _cache_permute_indices=self._cache_permute_indices,
                 activation=self.moe.activation,
                 activation_quant_key=self.activation_key,
+                experts_cls=self.experts_cls,
             )
         )
 
@@ -465,6 +469,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             swiglu_limit=7.0,
             layer=layer,
             moe_config=self.moe,
+            experts_cls=self.experts_cls,
         )
 
     def apply(
@@ -596,7 +601,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 rocm_aiter_ops.get_fused_moe_situv2_activation(),
             )
             return backend, backend_to_kernel_cls(backend)[0]
-        return select_deepseek_v4_mxfp4_moe_backend(moe)
+        return select_deepseek_v4_mxfp4_moe_backend(moe, self.activation_key)
 
     @property
     def supports_eplb(self) -> bool:
@@ -634,6 +639,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             hidden_size,
             intermediate_size_per_partition,
             activation=self.moe.activation,
+            experts_cls=self.experts_cls,
         )
 
     @staticmethod
@@ -963,6 +969,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer=layer,
             moe_config=self.moe,
             activation_key=self.activation_key,
+            experts_cls=self.experts_cls,
         )
 
     def apply(
