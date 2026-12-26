@@ -4,7 +4,7 @@
 
 import math
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -615,6 +615,30 @@ def should_skip_indexer_scoring(
         and getattr(mla_metadata, "num_decode_tokens", -1) == 0
         and not torch.cuda.is_current_stream_capturing()
     )
+
+
+class DeferredCandidateSelection:
+    """The candidate source's decode selection, run on `stream` beside its
+    top-k in FULL CUDA graph steps. The consumers (`SparseMQAIndexer`) create
+    `instance`, so a pipeline stage without them selects inline, and `wait`
+    before reading the candidates."""
+
+    instance: ClassVar["DeferredCandidateSelection | None"] = None
+
+    def __init__(self) -> None:
+        self.stream = torch.cuda.Stream()
+        # The logits the pending selection reads, held until a consumer waits.
+        self.logits: torch.Tensor | None = None
+
+    def begin(self, logits: torch.Tensor) -> torch.cuda.Stream:
+        self.stream.wait_stream(torch.cuda.current_stream())
+        self.logits = logits
+        return self.stream
+
+    def wait(self) -> None:
+        if self.logits is not None:
+            torch.cuda.current_stream().wait_stream(self.stream)
+            self.logits = None
 
 
 @eager_break_during_capture
@@ -1369,20 +1393,28 @@ def sparse_attn_indexer(
             vis = vis[:num_rows]
             decode_candidates = candidate_blocks[:num_rows]
             if candidate_write:
-                _select_candidate_blocks(
-                    logits,
-                    None,
-                    vis,
-                    decode_candidates.shape[1],
-                    candidate_block_size,
-                    decode_candidates,
-                    row_repeat,
-                    score_dtype=(
-                        torch.float32
-                        if topk_backend in ("auto", "cooperative", "persistent")
-                        else None
-                    ),
+                deferred = DeferredCandidateSelection.instance
+                side = (
+                    deferred.begin(logits)
+                    if deferred is not None
+                    and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+                    else None
                 )
+                with torch.cuda.stream(side):
+                    _select_candidate_blocks(
+                        logits,
+                        None,
+                        vis,
+                        decode_candidates.shape[1],
+                        candidate_block_size,
+                        decode_candidates,
+                        row_repeat,
+                        score_dtype=(
+                            torch.float32
+                            if topk_backend in ("auto", "cooperative", "persistent")
+                            else None
+                        ),
+                    )
             else:
                 _apply_candidate_mask(
                     logits,

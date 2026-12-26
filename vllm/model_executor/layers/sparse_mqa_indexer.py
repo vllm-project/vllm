@@ -24,6 +24,7 @@ from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     sparse_mqa_logits_prefill_chunk,
 )
 from vllm.model_executor.layers.sparse_attn_indexer import (
+    DeferredCandidateSelection,
     _gather_workspace_shapes,
     kv_cache_as_quant_view,
 )
@@ -119,7 +120,15 @@ class SparseMQAIndexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
-        self.use_fp4_cache = dsa_indexer_uses_fp4(get_current_vllm_config())
+        vllm_config = get_current_vllm_config()
+        self.use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
+        # Micro-batch threads would share the selection's stream.
+        if (
+            DeferredCandidateSelection.instance is None
+            and not vllm_config.parallel_config.use_ubatching
+            and vllm_config.speculative_config is None
+        ):
+            DeferredCandidateSelection.instance = DeferredCandidateSelection()
         # Set by a caller that has already reset the step's top-k rows.
         self.skip_topk_buffer_clear = False
 
@@ -146,6 +155,8 @@ class SparseMQAIndexer(nn.Module):
         assert isinstance(metadata, DeepseekV41SparseIndexerMetadata), (
             "SparseMQAIndexer needs DeepseekV41SparseIndexerBackend metadata"
         )
+        if DeferredCandidateSelection.instance is not None:
+            DeferredCandidateSelection.instance.wait()
         assert k is None, "the model writes the indexer K cache"
         if self.use_fp4_cache:
             # MXFP4 values go to DeepGEMM as int8 (its packed-FP4 tag).
