@@ -1,6 +1,9 @@
 #include "torch_utils.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 
 #include "core/utils.hpp"
 #include "core/cuda_compat.h"
@@ -143,46 +146,6 @@ __device__ __forceinline__ __nv_bfloat16 warp_max(__nv_bfloat16 v) {
 }
 #endif
 
-template <typename T, typename U>
-__device__ __forceinline__ void cp_async4(T* _smem_ptr, const U* _glob_ptr) {
-#if __CUDACC_VER_MAJOR__ >= 11 && __CUDA_ARCH__ >= 800
-  auto smem_ptr = reinterpret_cast<void*>(_smem_ptr);
-  auto glob_ptr = reinterpret_cast<const void*>(_glob_ptr);
-  const int BYTES = 16;
-  uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile(
-      "{\n"
-      "   cp.async.cg.shared.global [%0], [%1], %2;\n"
-      "}\n" ::"r"(smem),
-      "l"(glob_ptr), "n"(BYTES));
-#else
-  _smem_ptr[0] = _glob_ptr[0];
-#endif
-}
-
-__device__ __forceinline__ void cp_async_fence() {
-#if __CUDACC_VER_MAJOR__ >= 11 && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.commit_group;\n" ::);
-#else
-#endif
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-#if __CUDACC_VER_MAJOR__ >= 11 && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-#else
-#endif
-}
-
-template <>
-__device__ __forceinline__ void cp_async_wait<0>() {
-#if __CUDACC_VER_MAJOR__ >= 11 && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_all;\n" ::);
-#else
-#endif
-}
-
 __device__ __forceinline__ float clip(float v, float mmin, float mmax) {
   return fminf(mmax, fmaxf(v, mmin));
 }
@@ -247,32 +210,129 @@ __device__ __forceinline__ int warp_expert_search(
   }
 }
 
-template <int num_parallel_tokens>
-__device__ __forceinline__ void token_bounds(int32_t n_tokens,
-                                             int32_t worker_id,
-                                             int32_t& n_tokens_lower,
-                                             int32_t& n_tokens_upper) {
-  if (n_tokens < num_parallel_tokens && worker_id < n_tokens) {
-    if (worker_id >= num_parallel_tokens) return;
-    n_tokens_lower = worker_id;
-    n_tokens_upper = worker_id + 1;
+__device__ __forceinline__ void work_bounds(int64_t total_work,
+                                            int64_t num_workers,
+                                            int64_t worker_id,
+                                            int64_t& work_lower,
+                                            int64_t& work_upper) {
+  const int64_t chunk = total_work / num_workers;
+  const int64_t rem = total_work - chunk * num_workers;
+  if (worker_id < rem) {
+    work_lower = worker_id * (chunk + 1);
+    work_upper = work_lower + chunk + 1;
   } else {
-    int32_t chunk_size = n_tokens / num_parallel_tokens;
-    int32_t residual = n_tokens - chunk_size * num_parallel_tokens;
-    auto calc_id = [&](int32_t id) {
-      if (id < residual)
-        return min(n_tokens, id * (chunk_size + 1));
-      else
-        return min(n_tokens, id * chunk_size + residual);
-    };
-    n_tokens_lower = calc_id(worker_id);
-    n_tokens_upper = calc_id(worker_id + 1);
+    work_lower = worker_id * chunk + rem;
+    work_upper = work_lower + chunk;
   }
 }
 
-template <int BLOCK_COUNT, int SMEM_SIZE_BYTES_Y, typename fp8_type,
-          typename scale_t, int THREADS, typename Idx_t, bool CEIL_UE8M0,
-          bool USE_CLAMP, int GROUP_SIZE = 128, int NUM_STAGES = 3>
+#ifndef USE_ROCM
+template <bool CONTIGUOUS_H, typename Idx_t>
+__device__ __forceinline__ void load_silu_mul_group(
+    const __nv_bfloat16* __restrict__ _input, Idx_t in_base, Idx_t H,
+    Idx_t stride_i_h, Idx_t h_offset, uint2& gate_vec, uint2& up_vec) {
+  if constexpr (CONTIGUOUS_H) {
+    const __nv_bfloat16* gate_ptr = _input + in_base + h_offset;
+    const __nv_bfloat16* up_ptr = gate_ptr + H;
+    gate_vec = VLLM_LDG(reinterpret_cast<const uint2*>(gate_ptr));
+    up_vec = VLLM_LDG(reinterpret_cast<const uint2*>(up_ptr));
+  } else {
+    __nv_bfloat16 g_arr[4];
+    __nv_bfloat16 u_arr[4];
+    const __nv_bfloat16* gate_ptr = _input + in_base + h_offset * stride_i_h;
+    const __nv_bfloat16* up_ptr =
+        _input + in_base + (H + h_offset) * stride_i_h;
+  #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      g_arr[k] = VLLM_LDG(gate_ptr + k * stride_i_h);
+      u_arr[k] = VLLM_LDG(up_ptr + k * stride_i_h);
+    }
+    gate_vec = *reinterpret_cast<const uint2*>(g_arr);
+    up_vec = *reinterpret_cast<const uint2*>(u_arr);
+  }
+}
+
+template <typename fp8_type, typename scale_t, typename Idx_t, bool CEIL_UE8M0,
+          bool USE_CLAMP, bool CONTIGUOUS_H>
+__device__ __forceinline__ void quantize_silu_mul_group(
+    uint2 gate_vec, uint2 up_vec, fp8_type* __restrict__ _y_q,
+    scale_t* __restrict__ _y_s, Idx_t yq_base, Idx_t stride_yq_h,
+    Idx_t h_offset, Idx_t expert_id, Idx_t token_offset, int group_id,
+    Idx_t stride_ys_e, Idx_t stride_ys_t, Idx_t stride_ys_g, Idx_t stride_ys_p,
+    int lane_id, float clamp_limit, __nv_bfloat16 fp8_inv,
+    __nv_bfloat16 one_bf16) {
+  static constexpr __nv_bfloat16 fp8_min = get_fp8_min<fp8_type>();
+  static constexpr __nv_bfloat16 fp8_max = get_fp8_max<fp8_type>();
+  static constexpr __nv_bfloat16 EPS = (__nv_bfloat16_raw{.x = 11996});
+
+  __nv_bfloat162 res[2];
+  const __nv_bfloat162* s_gate_comp =
+      reinterpret_cast<const __nv_bfloat162*>(&gate_vec);
+  const __nv_bfloat162* s_up_comp =
+      reinterpret_cast<const __nv_bfloat162*>(&up_vec);
+
+  #pragma unroll
+  for (int32_t k = 0; k < 2; ++k) {
+    auto gate_input = s_gate_comp[k];
+    auto up_input = s_up_comp[k];
+    if constexpr (USE_CLAMP) {
+      const auto upper = __float2bfloat162_rn(clamp_limit);
+      const auto lower = __float2bfloat162_rn(-clamp_limit);
+      gate_input = __hmin2(gate_input, upper);
+      up_input = __hmax2(__hmin2(up_input, upper), lower);
+    }
+    __nv_bfloat162 gate = silu2_v2(__bfloat1622float2(gate_input));
+    res[k] = __hmul2(gate, up_input);
+  }
+
+  auto _y_max2 = __hmax2(__habs2(res[0]), __habs2(res[1]));
+  _y_max2.x = __hmax(__hmax(_y_max2.x, _y_max2.y), EPS);
+
+  __nv_bfloat16 y_s = __hmul(warp_max(_y_max2.x), fp8_inv);
+  if constexpr (CEIL_UE8M0) {
+    y_s = hexp2(hceil(hlog2(y_s)));
+  }
+
+  __nv_bfloat16 inv_y = __hdiv(one_bf16, y_s);
+  auto y_s2 = make_bfloat162(inv_y, inv_y);
+
+  #pragma unroll
+  for (int32_t k = 0; k < 2; ++k) {
+    res[k] = clip(__hmul2(res[k], y_s2), __bfloat162bfloat162(fp8_min),
+                  __bfloat162bfloat162(fp8_max));
+  }
+
+  const __nv_fp8x4_e4m3 packed = __nv_fp8x4_e4m3(res[0], res[1]);
+  if constexpr (CONTIGUOUS_H) {
+    *reinterpret_cast<__nv_fp8x4_e4m3*>(_y_q + yq_base + h_offset) = packed;
+  } else {
+    const fp8_type* packed_elems = reinterpret_cast<const fp8_type*>(&packed);
+    fp8_type* yq_out = _y_q + yq_base + h_offset * stride_yq_h;
+  #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      yq_out[k * stride_yq_h] = packed_elems[k];
+    }
+  }
+
+  if (!lane_id) {
+    if constexpr (std::is_same_v<scale_t, uint8_t>) {
+      const Idx_t pack_id = group_id >> 2;
+      const Idx_t in_pack = group_id & 3;
+      _y_s[expert_id * stride_ys_e + pack_id * stride_ys_p +
+           token_offset * stride_ys_t + in_pack * stride_ys_g] =
+          static_cast<uint8_t>(reinterpret_cast<int16_t&>(y_s) >> 7);
+    } else {
+      static_assert(std::is_same_v<scale_t, float>);
+      _y_s[expert_id * stride_ys_e + token_offset * stride_ys_t +
+           group_id * stride_ys_g] = static_cast<float>(y_s);
+    }
+  }
+}
+#endif
+
+template <typename fp8_type, typename scale_t, int THREADS, typename Idx_t,
+          bool CEIL_UE8M0, bool USE_CLAMP, bool CONTIGUOUS_H,
+          int GROUP_SIZE = 128>
 __global__ void silu_mul_fp8_quant_deep_gemm_kernel(
     const __nv_bfloat16* __restrict__ _input, fp8_type* __restrict__ _y_q,
     scale_t* __restrict__ _y_s, const int32_t* __restrict__ tokens_per_expert,
@@ -286,40 +346,29 @@ __global__ void silu_mul_fp8_quant_deep_gemm_kernel(
 #ifndef USE_ROCM
   static constexpr int NUM_WARPS = THREADS / WARP_SIZE;
 
-  static constexpr int LOAD_STAGE_SIZE = 2 * GROUP_SIZE / 8;
-  static constexpr int LOAD_STAGE_MOD = NUM_STAGES * LOAD_STAGE_SIZE;
+  extern __shared__ __align__(16) int32_t s_expert_offsets[];
 
-  static constexpr int COMPUTE_STAGE_SIZE = 2 * GROUP_SIZE / 4;
-  static constexpr int COMPUTE_STAGE_MOD = COMPUTE_STAGE_SIZE * NUM_STAGES;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 0x1f;
 
-  extern __shared__ __align__(16) __int128_t smem_128[];
-
-  int* s_expert_offsets =
-      reinterpret_cast<int*>(smem_128 + (SMEM_SIZE_BYTES_Y / 16));
-
-  static constexpr __nv_bfloat16 fp8_min = get_fp8_min<fp8_type>();
-  static constexpr __nv_bfloat16 fp8_max = get_fp8_max<fp8_type>();
-  // We assign EPS with it's 16-bit unsigned counterpart to allow constexpr.
-  static constexpr __nv_bfloat16 EPS = (__nv_bfloat16_raw{.x = 11996});
-  int tid = threadIdx.x;
-  int warp_id = tid >> 5;
-  int lane_id = tid & 0x1f;
-
-  int running_sum{};
+  int running_sum = 0;
   if (!warp_id) {
     for (int i = 0; i < E; i += WARP_SIZE) {
-      bool valid = (i + threadIdx.x) < E;
+      const bool valid = (i + lane_id) < E;
       int value =
-          (valid ? tokens_per_expert[i + threadIdx.x * stride_counts_e] : 0) +
+          (valid ? tokens_per_expert[static_cast<Idx_t>(i + lane_id) *
+                                     stride_counts_e]
+                 : 0) +
           (!lane_id ? running_sum : 0);
 
       for (int offset = 1; offset < 32; offset *= 2) {
-        int n = __shfl_up_sync(0xFFFFFFFFu, value, offset);
+        const int n = __shfl_up_sync(0xFFFFFFFFu, value, offset);
         if (lane_id >= offset) value += n;
       }
 
       if (valid) {
-        s_expert_offsets[i + threadIdx.x + 1] = value;
+        s_expert_offsets[i + lane_id + 1] = value;
       }
 
       running_sum = __shfl_sync(0xFFFFFFFFu, value, WARP_SIZE - 1);
@@ -332,233 +381,102 @@ __global__ void silu_mul_fp8_quant_deep_gemm_kernel(
 
   __syncthreads();
 
-  int32_t total_tokens = s_expert_offsets[E];
-
-  const int warp_position_yq = warp_id * (H / NUM_WARPS);
-  const int warp_position_scales = warp_id * (H / (GROUP_SIZE * NUM_WARPS));
-
-  // A single block will handle tokens_per_block tokens.
-  // Each block i iterates over tokens of a slice of n_tokens =
-  // expert_counts[i], with the size of chunk being
-  // (n_tokens / NUM_PARALLEL_TOKENS) + residual, instead of
-  // updiv(n_tokens, NUM_PARALLEL_TOKENS) for better scheduling.
-
-  // Each warp will get space to store its hidden dim for gate and up.
-  __int128_t* s_hidden_load = smem_128 + warp_id * ((2 * 128 / 8) * NUM_STAGES);
-  __int128_t* smem_load_ptr = s_hidden_load + lane_id;
-
-  const __nv_bfloat16 fp8_inv = __hdiv(__float2bfloat16(1.f), fp8_max);
-
-  int32_t compute_pipeline_offset_64 = 0;
-  int32_t load_stage_offset{};
-  const __nv_bfloat16 one_bf16 = __float2bfloat16_rn(1.f);
-
-  __int64_t* smem_compute_ptr = reinterpret_cast<__int64_t*>(smem_128) +
-                                warp_id * (2 * (GROUP_SIZE / 4) * NUM_STAGES) +
-                                lane_id;
-  __int64_t* s_gate64_ptr = smem_compute_ptr;
-  __int64_t* s_up64_ptr = smem_compute_ptr + GROUP_SIZE / 4;
-
-  int tokens_lower, tokens_upper;
-
-  token_bounds<BLOCK_COUNT>(total_tokens, blockIdx.x, tokens_lower,
-                            tokens_upper);
-
-  Idx_t expert_id{}, expert_offset{}, next_expert_offset{};
-  int token_id = tokens_lower;
-  int32_t t_load{};
-
-  if (token_id < tokens_upper) {
-    expert_id = warp_expert_search<int>(lane_id, E, s_expert_offsets, token_id);
-    expert_offset = s_expert_offsets[expert_id];
-    next_expert_offset = s_expert_offsets[expert_id + 1];
-  } else {
-    // This thread block has no work to do.
+  const int32_t total_tokens = s_expert_offsets[E];
+  if (total_tokens == 0) {
     return;
   }
 
-  int t_load_bound = H / (GROUP_SIZE * NUM_WARPS);
+  const int num_groups = static_cast<int>(H / GROUP_SIZE);
+  const int64_t total_work = static_cast<int64_t>(total_tokens) * num_groups;
+  const int64_t num_workers = static_cast<int64_t>(gridDim.x) * NUM_WARPS;
+  // Linear warp mapping preserves per-token L1/cacheline locality and avoids
+  // activating idle tail CTA waves on small/medium decode batches.
+  const int64_t worker_id =
+      static_cast<int64_t>(blockIdx.x) * NUM_WARPS + warp_id;
 
-  Idx_t base_i = ((expert_id * stride_i_e) / 8) +
-                 (token_id - expert_offset) * stride_i_t / 8;
-  const Idx_t gate_warp_offset =
-      warp_id * ((stride_i_h * H) / (8 * NUM_WARPS)) + (lane_id & 0b1111);
-
-  const __int128_t* input_128_ptr =
-      reinterpret_cast<const __int128_t*>(_input) + gate_warp_offset +
-      ((lane_id < 16) ? 0 : ((H * stride_i_h) / 8));
-  __int128_t* load_ptr = const_cast<__int128_t*>(input_128_ptr + base_i);
-
-  auto token_offset = token_id - expert_offset;
-
-  auto load_and_advance_y_pred = [&] {
-    if (t_load < t_load_bound) {
-      // Here we are simply continuing to load data
-      // from the current token.
-      auto smem_load_ptr_staged = smem_load_ptr + load_stage_offset;
-
-      // It is very important that LOAD_STAGE_SIZE is constexpr to avoid
-      // unnecessary ALU ops.
-      load_stage_offset += LOAD_STAGE_SIZE;
-      load_stage_offset %= LOAD_STAGE_MOD;
-
-      cp_async4(smem_load_ptr_staged, load_ptr);
-      load_ptr += GROUP_SIZE / 8;
-      ++t_load;
-    } else if (token_id + 1 < tokens_upper) {
-      // We loaded everything from the current token, let's move on
-      // to the next one, and we checked that we have more tokens to load.
-      ++token_id;
-      t_load = 0;
-      if (token_id >= next_expert_offset) {
-        // We need to find the next expert.
-        do {
-          // This is a loop because it's possible
-          // that some experts are assigned 0 tokens.
-          // NOTE: We are guaranteed that there's at least
-          // one more token left so we don't have to check for
-          // expert_id bounds.
-          ++expert_id;
-          // This skips 1 memory read.
-          expert_offset = next_expert_offset;
-          next_expert_offset = s_expert_offsets[expert_id + 1];
-        } while (next_expert_offset == expert_offset);
-
-        base_i = expert_id * (stride_i_e / 8);
-        token_offset = 0;
-        load_ptr = const_cast<__int128_t*>(input_128_ptr + base_i);
-      } else {
-        // We remain within the same expert, so just
-        // move by H/4 __int128_t (2 * H/8).
-        base_i += stride_yq_t / 4;
-        token_offset++;
-      }
-
-      load_ptr = const_cast<__int128_t*>(input_128_ptr + base_i);
-
-      auto smem_load_ptr_staged = smem_load_ptr + load_stage_offset;
-
-      // It is very important that LOAD_STAGE_SIZE is constexpr to avoid
-      // unnecessary ALU ops.
-      load_stage_offset += LOAD_STAGE_SIZE;
-      load_stage_offset %= LOAD_STAGE_MOD;
-
-      cp_async4(smem_load_ptr_staged, load_ptr);
-      load_ptr += GROUP_SIZE / 8;
-      ++t_load;
-    }
-    // We fence even if there is nothing to load to simplify pipelining.
-    cp_async_fence();
-  };
-
-  // We need to warm-up the pipeline.
-  #pragma unroll
-  for (int i = 0; i < NUM_STAGES - 1; i++) {
-    load_and_advance_y_pred();
+  int64_t wg_lower, wg_upper;
+  work_bounds(total_work, num_workers, worker_id, wg_lower, wg_upper);
+  if (wg_lower >= wg_upper) {
+    return;
   }
 
-  __nv_fp8x4_e4m3* y_q_base_ptr =
-      reinterpret_cast<__nv_fp8x4_e4m3*>(_y_q) + lane_id;
+  static constexpr __nv_bfloat16 fp8_max = get_fp8_max<fp8_type>();
+  const __nv_bfloat16 fp8_inv = __hdiv(__float2bfloat16(1.f), fp8_max);
+  const __nv_bfloat16 one_bf16 = __float2bfloat16_rn(1.f);
 
-  Idx_t scale_group_offset = 0;
-  if constexpr (std::is_same<scale_t, uint8_t>::value) {
-    // packed int32_t format
-    int pack_id = warp_position_scales / 4;
-    int scale_in_pack = warp_position_scales % 4;
-    scale_group_offset = pack_id * stride_ys_p + scale_in_pack * stride_ys_g;
-  } else {
-    scale_group_offset = warp_position_scales * stride_ys_g;
-  }
+  int64_t token_id = wg_lower / num_groups;
+  int group_id = static_cast<int>(wg_lower % num_groups);
+  int expert_id = warp_expert_search<int>(lane_id, static_cast<int>(E),
+                                          s_expert_offsets,
+                                          static_cast<int>(token_id));
+  int expert_offset = s_expert_offsets[expert_id];
+  int next_expert_offset = s_expert_offsets[expert_id + 1];
 
-  scale_t* const y_scale_base_ptr = _y_s + scale_group_offset;
+  const Idx_t lane_h_offset = static_cast<Idx_t>(lane_id) * 4;
 
-  for (auto j = tokens_lower; j < tokens_upper; j++) {
-    int current_group_id = warp_position_scales;  // Running count of which
-                                                  // group is being processed
-    const Idx_t base_ys = expert_id * stride_ys_e;
-    auto y_s_ptr = y_scale_base_ptr + base_ys + token_offset * stride_ys_t;
-    __nv_fp8x4_e4m3* y_q_ptr =
-        y_q_base_ptr + (expert_id * stride_yq_e + token_offset * stride_yq_t +
-                        warp_position_yq * stride_yq_h) /
-                           4;
-    const int COMPUTE_LIMIT = H / (GROUP_SIZE * NUM_WARPS);
+  for (int64_t wg = wg_lower; wg < wg_upper;) {
+    const Idx_t token_offset = token_id - expert_offset;
+    const Idx_t in_base =
+        expert_id * stride_i_e + token_offset * stride_i_t;
+    const Idx_t yq_base =
+        expert_id * stride_yq_e + token_offset * stride_yq_t;
 
-    for (int i = 0; i < COMPUTE_LIMIT; i++) {
-      cp_async_wait<NUM_STAGES - 2>();
-      __syncthreads();
-      load_and_advance_y_pred();
+    if (group_id + 1 < num_groups && wg + 1 < wg_upper) {
+      // Prefetch two consecutive groups of the same token in registers.
+      const Idx_t h0 = static_cast<Idx_t>(group_id) * GROUP_SIZE + lane_h_offset;
+      const Idx_t h1 = h0 + GROUP_SIZE;
+      uint2 g0, u0, g1, u1;
+      load_silu_mul_group<CONTIGUOUS_H>(_input, in_base, H, stride_i_h, h0, g0,
+                                        u0);
+      load_silu_mul_group<CONTIGUOUS_H>(_input, in_base, H, stride_i_h, h1, g1,
+                                        u1);
+      quantize_silu_mul_group<fp8_type, scale_t, Idx_t, CEIL_UE8M0, USE_CLAMP,
+                              CONTIGUOUS_H>(
+          g0, u0, _y_q, _y_s, yq_base, stride_yq_h, h0, expert_id,
+          token_offset, group_id, stride_ys_e, stride_ys_t, stride_ys_g,
+          stride_ys_p, lane_id, clamp_limit, fp8_inv, one_bf16);
+      quantize_silu_mul_group<fp8_type, scale_t, Idx_t, CEIL_UE8M0, USE_CLAMP,
+                              CONTIGUOUS_H>(
+          g1, u1, _y_q, _y_s, yq_base, stride_yq_h, h1, expert_id,
+          token_offset, group_id + 1, stride_ys_e, stride_ys_t, stride_ys_g,
+          stride_ys_p, lane_id, clamp_limit, fp8_inv, one_bf16);
 
-      __int64_t* gate64_ptr = s_gate64_ptr + compute_pipeline_offset_64;
-      __int64_t* up64_ptr = s_up64_ptr + compute_pipeline_offset_64;
-
-      // COMPUTE_STAGE_SIZE/MOD must also be constexpr!
-      compute_pipeline_offset_64 += COMPUTE_STAGE_SIZE;
-      compute_pipeline_offset_64 %= COMPUTE_STAGE_MOD;
-
-      __int64_t gate64 = *gate64_ptr;
-      __int64_t up64 = *up64_ptr;
-
-      // Compute
-      __nv_bfloat162 res[2];
-      __nv_bfloat162* s_up_comp = reinterpret_cast<__nv_bfloat162*>(&up64);
-      __nv_bfloat162* s_gate_comp = reinterpret_cast<__nv_bfloat162*>(&gate64);
-
-  #pragma unroll
-      for (int32_t k = 0; k < 2; ++k) {
-        auto gate_input = s_gate_comp[k];
-        auto up_input = s_up_comp[k];
-        if constexpr (USE_CLAMP) {
-          const auto upper = __float2bfloat162_rn(clamp_limit);
-          const auto lower = __float2bfloat162_rn(-clamp_limit);
-          gate_input = __hmin2(gate_input, upper);
-          up_input = __hmax2(__hmin2(up_input, upper), lower);
+      wg += 2;
+      if (wg < wg_upper) {
+        group_id += 2;
+        if (group_id == num_groups) {
+          group_id = 0;
+          ++token_id;
+          while (token_id >= next_expert_offset) {
+            ++expert_id;
+            expert_offset = next_expert_offset;
+            next_expert_offset = s_expert_offsets[expert_id + 1];
+          }
         }
-        __nv_bfloat162 gate = silu2_v2(__bfloat1622float2(gate_input));
-        res[k] = __hmul2(gate, up_input);
       }
+    } else {
+      const Idx_t h0 = static_cast<Idx_t>(group_id) * GROUP_SIZE + lane_h_offset;
+      uint2 g0, u0;
+      load_silu_mul_group<CONTIGUOUS_H>(_input, in_base, H, stride_i_h, h0, g0,
+                                        u0);
+      quantize_silu_mul_group<fp8_type, scale_t, Idx_t, CEIL_UE8M0, USE_CLAMP,
+                              CONTIGUOUS_H>(
+          g0, u0, _y_q, _y_s, yq_base, stride_yq_h, h0, expert_id,
+          token_offset, group_id, stride_ys_e, stride_ys_t, stride_ys_g,
+          stride_ys_p, lane_id, clamp_limit, fp8_inv, one_bf16);
 
-      auto _y_max2 = __hmax2(__habs2(res[0]), __habs2(res[1]));
-
-      _y_max2.x = __hmax(__hmax(_y_max2.x, _y_max2.y), EPS);
-
-      __nv_bfloat16 y_s = __hmul(warp_max(_y_max2.x), fp8_inv);
-
-      if constexpr (CEIL_UE8M0) {
-        y_s = hexp2(hceil(hlog2(y_s)));
-      }
-
-      __nv_bfloat16 inv_y = __hdiv(one_bf16, y_s);
-
-      auto y_s2 = make_bfloat162(inv_y, inv_y);
-
-  #pragma unroll
-      for (int32_t k = 0; k < 2; ++k) {
-        res[k] = clip(__hmul2(res[k], y_s2), __bfloat162bfloat162(fp8_min),
-                      __bfloat162bfloat162(fp8_max));
-      }
-
-      *y_q_ptr = __nv_fp8x4_e4m3(res[0], res[1]);
-      y_q_ptr += WARP_SIZE * stride_yq_h;
-
-      if (!lane_id) {
-        // Store scales.
-        if constexpr (std::is_same<scale_t, uint8_t>::value) {
-          // Packed UE8M0 format. Remove Mantissa.
-          *y_s_ptr = reinterpret_cast<int16_t&>(y_s) >> 7;
-
-          bool const jump_pack = (current_group_id + 1) % 4 == 0;
-          // Minus 3 because we need to get to the first group in the
-          // next pack.
-          y_s_ptr += jump_pack ? (stride_ys_p - 3) : stride_ys_g;
-
-        } else {
-          // float32 format
-          static_assert(std::is_same<scale_t, float>::value);
-          *y_s_ptr = y_s;
-          y_s_ptr += stride_ys_g;
+      ++wg;
+      if (wg < wg_upper) {
+        ++group_id;
+        if (group_id == num_groups) {
+          group_id = 0;
+          ++token_id;
+          while (token_id >= next_expert_offset) {
+            ++expert_id;
+            expert_offset = next_expert_offset;
+            next_expert_offset = s_expert_offsets[expert_id + 1];
+          }
         }
-
-        current_group_id += 1;
       }
     }
   }
@@ -638,6 +556,10 @@ void persistent_masked_m_silu_mul_quant(
   Idx_t E = input.size(0);
   Idx_t T = input.size(1);
   Idx_t H = input.size(2) / 2;
+  if (E == 0 || T == 0 || H == 0) {
+    return;
+  }
+
   Idx_t stride_i_e = input.stride(0);
   Idx_t stride_i_t = input.stride(1);
   Idx_t stride_i_h = input.stride(2);
@@ -647,57 +569,80 @@ void persistent_masked_m_silu_mul_quant(
 
   Idx_t stride_counts_e = tokens_per_expert.stride(0);
 
-  int const NUM_GROUPS = H / GROUP_SIZE;
+  const int64_t num_groups = H / GROUP_SIZE;
 
-  const cudaStream_t stream = get_current_cuda_stream(input.get_device_index());
+  const int device_index = input.get_device_index();
+  const torch::stable::accelerator::DeviceGuard device_guard(device_index);
+  const cudaStream_t stream = get_current_cuda_stream(device_index);
 
-  // TODO: Get this from cuda_arch ?
-  static constexpr int SILU_V2_BLOCK_COUNT = 132 * 32;
+  static constexpr int THREAD_COUNT = 256;
+  static constexpr int NUM_WARPS = THREAD_COUNT / WARP_SIZE;
 
-  #define KERNEL(BLOCK_COUNT, scale_t, STRIDE_YS_E, STRIDE_YS_T, STRIDE_YS_G, \
-                 STRIDE_YS_P, CEIL_UE8M0, THREAD_COUNT, STAGES)               \
-    static constexpr int NUM_WARPS = THREAD_COUNT / WARP_SIZE;                \
-    int sms = SILU_V2_BLOCK_COUNT;                                            \
-    static constexpr int max_shared_mem_bytes =                               \
-        GROUP_SIZE * 2 * STAGES * NUM_WARPS * 2;                              \
-    dim3 grid(sms), block(THREAD_COUNT);                                      \
-    const torch::stable::accelerator::DeviceGuard device_guard(               \
-        input.get_device_index());                                            \
-    VLLM_STABLE_DISPATCH_BOOL(clamp_limit.has_value(), USE_CLAMP, [&] {       \
-      VLLM_STABLE_DISPATCH_FP8_TYPES(                                         \
-          y_q.scalar_type(), "silu_mul_fp8_quant_deep_gemm_kernel", [&] {     \
-            vllm::silu_mul_fp8_quant_deep_gemm_kernel<                        \
-                BLOCK_COUNT, max_shared_mem_bytes, fp8_t, scale_t,            \
-                THREAD_COUNT, Idx_t, CEIL_UE8M0, USE_CLAMP, GROUP_SIZE,       \
-                STAGES><<<grid, block, max_shared_mem_bytes + (E + 1) * 16,   \
-                          stream>>>(                                          \
-                reinterpret_cast<const __nv_bfloat16*>(                       \
-                    input.const_data_ptr()),                                  \
-                y_q.mutable_data_ptr<fp8_t>(),                                \
-                reinterpret_cast<scale_t*>(y_s.mutable_data_ptr()),           \
-                reinterpret_cast<const int32_t*>(                             \
-                    tokens_per_expert.const_data_ptr()),                      \
-                E, T, H, stride_i_e, stride_i_t, stride_i_h, stride_yq_e,     \
-                stride_yq_t, stride_yq_h, STRIDE_YS_E, STRIDE_YS_T,           \
-                STRIDE_YS_G, STRIDE_YS_P, stride_counts_e,                    \
-                static_cast<float>(clamp_limit.value_or(0.0)));               \
-          });                                                                 \
-    });
+  const cudaDeviceProp* prop = get_device_prop();
+  const int64_t max_blocks_per_sm =
+      std::max<int64_t>(1, prop->maxThreadsPerMultiProcessor / THREAD_COUNT);
+  const int64_t max_blocks_needed =
+      div_ceil<int64_t>(E * T * num_groups, NUM_WARPS);
+  const int64_t grid_blocks = std::min<int64_t>(
+      std::max<int64_t>(1, max_blocks_needed),
+      static_cast<int64_t>(prop->multiProcessorCount) * max_blocks_per_sm);
 
-  #define LAUNCH_ON_H(scale_t, STRIDE_YS_E, STRIDE_YS_T, STRIDE_YS_G,         \
-                      STRIDE_YS_P, CEIL_UE8M0)                                \
-    if (H >= 4096 && (NUM_GROUPS % 8) == 0) {                                 \
-      /* 8 warp config */                                                     \
-      static constexpr int NUM_STAGES = 4;                                    \
-      static constexpr int THREAD_COUNT = 256;                                \
-      KERNEL(SILU_V2_BLOCK_COUNT, scale_t, STRIDE_YS_E, STRIDE_YS_T,          \
-             STRIDE_YS_G, STRIDE_YS_P, CEIL_UE8M0, THREAD_COUNT, NUM_STAGES); \
-    } else {                                                                  \
-      /* 1 warp config */                                                     \
-      static constexpr int THREAD_COUNT = 32;                                 \
-      KERNEL(SILU_V2_BLOCK_COUNT, scale_t, STRIDE_YS_E, STRIDE_YS_T,          \
-             STRIDE_YS_G, STRIDE_YS_P, CEIL_UE8M0, THREAD_COUNT, 2);          \
-    }
+  const size_t smem_bytes = static_cast<size_t>(E + 1) * sizeof(int32_t);
+  const bool contiguous_h =
+      stride_i_h == 1 && stride_yq_h == 1 &&
+      ((stride_i_e | stride_i_t | stride_yq_e | stride_yq_t) & 3) == 0 &&
+      (reinterpret_cast<uintptr_t>(input.const_data_ptr()) & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(y_q.mutable_data_ptr()) & 3) == 0;
+
+  #define LAUNCH_FLAT_KERNEL(scale_t, STRIDE_YS_E, STRIDE_YS_T, STRIDE_YS_G,   \
+                             STRIDE_YS_P, CEIL_UE8M0)                          \
+    do {                                                                       \
+      dim3 grid(static_cast<unsigned int>(grid_blocks));                       \
+      dim3 block(THREAD_COUNT);                                                \
+      VLLM_STABLE_DISPATCH_BOOL(clamp_limit.has_value(), USE_CLAMP, [&] {      \
+        VLLM_STABLE_DISPATCH_BOOL(contiguous_h, CONTIGUOUS_H, [&] {            \
+          VLLM_STABLE_DISPATCH_FP8_TYPES(                                      \
+              y_q.scalar_type(), "silu_mul_fp8_quant_deep_gemm_kernel", [&] {  \
+                auto* kernel_ptr =                                             \
+                    &vllm::silu_mul_fp8_quant_deep_gemm_kernel<                \
+                        fp8_t, scale_t, THREAD_COUNT, Idx_t, CEIL_UE8M0,       \
+                        USE_CLAMP, CONTIGUOUS_H, GROUP_SIZE>;                  \
+                if (smem_bytes > 48 * 1024) {                                  \
+                  static std::atomic<size_t> configured_smem[64]{};            \
+                  if (device_index >= 0 && device_index < 64) {                \
+                    size_t prev = configured_smem[device_index].load(          \
+                        std::memory_order_relaxed);                            \
+                    if (smem_bytes > prev) {                                   \
+                      VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(    \
+                          kernel_ptr, static_cast<int>(smem_bytes));           \
+                      while (                                                  \
+                          smem_bytes > prev &&                                 \
+                          !configured_smem[device_index]                       \
+                               .compare_exchange_weak(                         \
+                                   prev, smem_bytes,                           \
+                                   std::memory_order_relaxed)) {               \
+                      }                                                        \
+                    }                                                          \
+                  } else {                                                     \
+                    VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(      \
+                        kernel_ptr, static_cast<int>(smem_bytes));             \
+                  }                                                            \
+                }                                                              \
+                kernel_ptr<<<grid, block, smem_bytes, stream>>>(               \
+                    reinterpret_cast<const __nv_bfloat16*>(                    \
+                        input.const_data_ptr()),                               \
+                    y_q.mutable_data_ptr<fp8_t>(),                             \
+                    reinterpret_cast<scale_t*>(y_s.mutable_data_ptr()),        \
+                    reinterpret_cast<const int32_t*>(                          \
+                        tokens_per_expert.const_data_ptr()),                   \
+                    E, T, H, stride_i_e, stride_i_t, stride_i_h, stride_yq_e,  \
+                    stride_yq_t, stride_yq_h, STRIDE_YS_E, STRIDE_YS_T,        \
+                    STRIDE_YS_G, STRIDE_YS_P, stride_counts_e,                 \
+                    static_cast<float>(clamp_limit.value_or(0.0)));            \
+              });                                                              \
+        });                                                                    \
+      });                                                                      \
+    } while (0)
 
   Idx_t stride_ys_e = y_s.stride(0);
   Idx_t stride_ys_t = y_s.stride(1);
@@ -705,53 +650,31 @@ void persistent_masked_m_silu_mul_quant(
   Idx_t stride_ys_p = 0;
   if (!cast_scale_ue8m0) {
     STD_TORCH_CHECK(!is_packed_ue8m0);
-    LAUNCH_ON_H(float, stride_ys_e, stride_ys_t, stride_ys_g, stride_ys_p,
-                false);
+    LAUNCH_FLAT_KERNEL(float, stride_ys_e, stride_ys_t, stride_ys_g,
+                       stride_ys_p, false);
     return;
   }
 
   if (!is_packed_ue8m0) {
     // UE8M0 but not packed
-    LAUNCH_ON_H(float, stride_ys_e, stride_ys_t, stride_ys_g, stride_ys_p,
-                true);
+    LAUNCH_FLAT_KERNEL(float, stride_ys_e, stride_ys_t, stride_ys_g,
+                       stride_ys_p, true);
     return;
   }
 
   STD_TORCH_CHECK(cast_scale_ue8m0 && is_packed_ue8m0);
   STD_TORCH_CHECK(y_s.scalar_type() == torch::headeronly::ScalarType::Int);
 
-  // Int32 packed ue8m0 scales tensor.
-  // Let E, T, G be the number to experts, number of tokens and number of groups
-  // respectively. Let, E = 2, T = 4, G = 6, in this case the int32 scales
-  // tensor are of shape [1, 4, 2] and stride [8, 1, 4]. The scales are expected
-  // to be arranged as follows,
-  // [[T0G0-T0G1-T0G2-T0G3, T0G4-T0G5-X-X,],
-  //  [T1G0-T1G1-T1G2-T1G3, T1G4-T1G5-X-X,]
-  //  [T2G0-T2G1-T2G2-T2G3, T2G4-T2G5-X-X,]
-  //  [T3G0-T3G1-T3G2-T3G3, T3G4-T3G5-X-X,]]
-  // where, TxGy is the scale ue8m0 scale value of Token x, Group y.
-  //
-  // In memory (in bytes) the scale values are arranged as,
-  //  [T0G0, T0G1, T0G2, T0G3, T1G0, T1G2, T1G3, T1G4, T2G0, T2G1, T2G3, T2G4,
-  //   T3G0, T3G1, T3G2, T3G3, T0G4, T0G5, X, X, T1G4, T1G5, X, X, T2G4, T2G5,
-  //   X, X, T3G4, T3G5, X, X]
-  //
-  // An Int32 tensor of size [1, 4, 2] and stride [8, 1, 4] can be represented
-  // as an uint8 tensor of shape [1, 2, 4, 4] and stride [32, 16, 4, 1]. In
-  // english, ignoring the Experts dimension, the original int32 tensor is
-  // simply treated as two packed [4, 4] uint8 tensor (or two [4, 1] int32
-  // tensor). The following strides setting reflects this change. Caveat: This
-  // means that the G dimension is no longer contiguous. i.e. Note that to move
-  // from G3 to G4, we need to jump along the packing dimension. The kernel
-  // handles this case.
-
+  // Int32 packed ue8m0 scales tensor: view as uint8 bytes with packing stride
+  // along dim 2 and token stride along dim 1.
   stride_ys_e *= sizeof(int32_t);
-  stride_ys_p = T * sizeof(int32_t);  // Packing dimension
-  stride_ys_t = sizeof(int32_t);
+  stride_ys_p = y_s.stride(2) * sizeof(int32_t);
+  stride_ys_t = y_s.stride(1) * sizeof(int32_t);
   stride_ys_g = 1;
 
-  LAUNCH_ON_H(uint8_t, stride_ys_e, stride_ys_t, stride_ys_g, stride_ys_p,
-              true);
+  LAUNCH_FLAT_KERNEL(uint8_t, stride_ys_e, stride_ys_t, stride_ys_g,
+                     stride_ys_p, true);
+  #undef LAUNCH_FLAT_KERNEL
 
 #endif
 }
