@@ -28,6 +28,10 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts import (
+    expert_mapping_candidates,
+    index_expert_mapping,
+)
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
@@ -1509,6 +1513,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
         else:
             expert_params_mapping = []
+        expert_params_by_id = index_expert_mapping(expert_params_mapping)
         params_dict = dict(self.named_parameters())
 
         # Under the MXFP4 quant interface the routed experts register unpacked
@@ -1565,7 +1570,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                     expert_weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in expert_params_mapping:
+                ) in expert_mapping_candidates(
+                    name, expert_params_mapping, expert_params_by_id
+                ):
                     if expert_weight_name not in name:
                         continue
                     name = name.replace(expert_weight_name, expert_param_name)
