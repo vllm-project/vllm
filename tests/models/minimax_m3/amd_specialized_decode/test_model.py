@@ -514,6 +514,18 @@ def umbp_lookup_dir():
         yield directory
 
 
+def _umbp_logprobs(outputs):
+    (request,) = outputs
+    (sample,) = request.outputs
+    # Both runs ignore EOS and have room for all decode steps.
+    assert sample.logprobs is not None
+    assert len(sample.token_ids) == len(sample.logprobs) == STEPS
+    # Each run must report its own sampled tokens even after the runs diverge.
+    for step, (token_id, row) in enumerate(zip(sample.token_ids, sample.logprobs), 1):
+        assert token_id in row, f"Missing sampled token {token_id} at step {step}"
+    return [(list(sample.token_ids), sample.text, sample.logprobs)]
+
+
 def test_m31_umbp_restore_keeps_whole_layer_decode(
     vllm_runner, monkeypatch, umbp_lookup_dir
 ):
@@ -573,12 +585,8 @@ def test_m31_umbp_restore_keeps_whole_layer_decode(
         assert restored[0].num_cached_tokens == 2304
         assert all(llm.collective_rpc(_whole_layer_decode_active))
         check_logprobs_close(
-            outputs_0_lst=[
-                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in expected
-            ],
-            outputs_1_lst=[
-                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in restored
-            ],
+            outputs_0_lst=_umbp_logprobs(expected),
+            outputs_1_lst=_umbp_logprobs(restored),
             name_0="M3.1 recompute",
             name_1="M3.1 UMBP restore",
             always_check_logprobs=True,
@@ -639,12 +647,8 @@ def test_umbp_restore_keeps_monokernel(vllm_runner, model_dir, umbp_lookup_dir, 
             for steps, failed in llm.collective_rpc(_mono_coverage)
         )
         check_logprobs_close(
-            outputs_0_lst=[
-                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in expected
-            ],
-            outputs_1_lst=[
-                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in restored
-            ],
+            outputs_0_lst=_umbp_logprobs(expected),
+            outputs_1_lst=_umbp_logprobs(restored),
             name_0="GPU prefix hit",
             name_1="UMBP restore",
             always_check_logprobs=True,
