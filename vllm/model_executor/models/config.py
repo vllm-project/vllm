@@ -592,7 +592,9 @@ class Gemma4Config(VerifyAndUpdateConfig):
         Use FA4 for all layers by default, including SM90 with FP8 KV cache, to
         avoid the mixed FA3+FA4 penalty.
         When FA4 is not available, fall back to Triton, or to FlashInfer for a
-        plain Gemma4 with an NVFP4 KV cache, which Triton cannot read.
+        plain Gemma4 with an NVFP4 KV cache, which Triton cannot read, and for a
+        plain Gemma4 on SM8x, where FlashInfer's prefill is faster than Triton on
+        the full-attention layers (see `_prefer_flashinfer_without_fa4`).
         """
         model_config = vllm_config.model_config
         arch_config = model_config.model_arch_config
@@ -635,10 +637,12 @@ class Gemma4Config(VerifyAndUpdateConfig):
             )
         elif vllm_config.attention_config.backend is None:
             backend = AttentionBackendEnum.TRITON_ATTN
-            if (
+            if MODELS_CONFIG_MAP.get(model_config.architecture) in (
+                Gemma4Config,
+                Gemma4ForConditionalGenerationConfig,
+            ) and (
                 vllm_config.cache_config.cache_dtype == "nvfp4"
-                and MODELS_CONFIG_MAP.get(model_config.architecture)
-                in (Gemma4Config, Gemma4ForConditionalGenerationConfig)
+                or Gemma4Config._prefer_flashinfer_without_fa4(vllm_config)
             ):
                 backend = AttentionBackendEnum.FLASHINFER
             vllm_config.attention_config.backend = backend
@@ -648,6 +652,31 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 head_dims,
                 backend.name,
             )
+
+    @staticmethod
+    def _prefer_flashinfer_without_fa4(vllm_config: "VllmConfig") -> bool:
+        """Whether FlashInfer should replace Triton as the no-FA4 default.
+
+        The full-attention layers dominate long-prompt prefill, and FlashInfer's
+        prefill kernel is faster than Triton's there (about 1.9x lower TTFT at
+        240K tokens on A100). Only chosen where FlashInfer can serve everything
+        Triton would: an unquantized KV cache, no decode context parallelism,
+        and no logits soft cap, which its multimodal-prefix prefill lacks.
+        Limited to SM8x, the only family this was measured on.
+        """
+        from vllm.utils.flashinfer import has_flashinfer
+
+        return (
+            not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(80)
+            and vllm_config.cache_config.cache_dtype == "auto"
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and not getattr(
+                vllm_config.model_config.hf_text_config, "attn_logit_softcapping", None
+            )
+            and has_flashinfer()
+        )
 
 
 class Gemma4ForConditionalGenerationConfig(Gemma4Config):
