@@ -951,3 +951,32 @@ def test_pcp_draft_prefill_reuses_the_dp_sync(monkeypatch):
     )
 
     assert speculator._run_multi_step_decode.call_args.args[4] is sync
+
+
+def test_pcp_draft_prefill_graph_replays_the_partition(monkeypatch):
+    """A graph replay ignores its arguments and reads the captured addresses, so
+    they must be those of the partitioned batch."""
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.input_buffers = InputBuffers(2, 4, torch.device("cpu"))
+    speculator.prefill_cudagraph_manager = Mock()
+    run_graph = speculator.prefill_cudagraph_manager.run_pw_graph
+    run_graph.return_value = torch.zeros(4, 3)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=1,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+        max_num_reqs=2,
+        max_num_tokens=4,
+    )
+    speculator.pcp_manager = manager
+
+    # Capture runs without a partitioned batch, replay with one.
+    partition = InputBatch.make_dummy(1, 4, manager.input_buffers)
+    for batch in (None, partition):
+        manager.draft_prefill_batch = batch
+        speculator._run_model(4, None, None, None, CUDAGraphMode.PIECEWISE)
+
+    captured, replayed = (call.args[1] for call in run_graph.call_args_list)
+    for name in ("input_ids", "positions"):
+        assert captured[name].data_ptr() == replayed[name].data_ptr()

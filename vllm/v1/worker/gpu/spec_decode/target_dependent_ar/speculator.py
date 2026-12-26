@@ -293,7 +293,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         is_padding = None
         if self.pcp_manager is not None:
             input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
-                self.input_buffers, num_tokens
+                # Graph replay reads the capture's buffers. Only the draft prefill
+                # is PIECEWISE, and its inputs are partitioned.
+                self.pcp_manager.input_buffers
+                if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+                else self.input_buffers,
+                num_tokens,
             )
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
