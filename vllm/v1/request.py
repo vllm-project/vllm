@@ -77,6 +77,8 @@ class Request:
         priority: int = 0,
         trace_headers: Mapping[str, str] | None = None,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None = None,
+        hash_block_size: int | None = None,
+        num_hash_lookahead_tokens: int = 0,
         resumable: bool = False,
         session_id: str | None = None,
         reasoning_ended: bool | None = None,
@@ -249,6 +251,8 @@ class Request:
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
         self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
+        self._hash_block_size = hash_block_size
+        self._num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.update_block_hashes()
 
         self.has_failed_kv_load = False
@@ -269,6 +273,8 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
         block_hashes: list["BlockHash"] | None = None,
+        hash_block_size: int | None = None,
+        num_hash_lookahead_tokens: int = 0,
     ) -> "Request":
         return cls(
             request_id=request.request_id,
@@ -285,6 +291,8 @@ class Request:
             priority=request.priority,
             trace_headers=request.trace_headers,
             block_hasher=block_hasher,
+            hash_block_size=hash_block_size,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             resumable=request.resumable,
             session_id=request.session_id,
             kv_hints=request.kv_hints,
@@ -305,7 +313,13 @@ class Request:
             self._output_token_ids.extend(token_ids)
             self._all_token_ids.extend(token_ids)
 
-        self.update_block_hashes()
+        if self._block_hasher is not None and (
+            self._hash_block_size is None
+            or len(self._all_token_ids)
+            >= (len(self.block_hashes) + 1) * self._hash_block_size
+            + self._num_hash_lookahead_tokens
+        ):
+            self.update_block_hashes()
 
     def update_block_hashes(self) -> None:
         """Compute block hashes for any new full blocks and append them."""
