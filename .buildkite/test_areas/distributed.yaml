@@ -824,6 +824,7 @@ steps:
     - pytest -v -s tests/v1/attention/test_shardq.py
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
     - pytest -v -s tests/v1/distributed/test_dbo.py
+    - pytest -v -s tests/entrypoints/e2e/serve/test_dbo_failure.py
     # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
   mirror:
