@@ -100,6 +100,7 @@ def _make_runner(
         ),
         adaptive_verification=None,
         speculator=None,
+        attn_groups=[],
         rejection_sampler=None,
         decode_query_len=num_spec_steps + 1,
         is_pooling_model=False,
@@ -108,7 +109,9 @@ def _make_runner(
         max_num_reqs=4,
         max_num_tokens=2048,
         max_model_len=MAX_MODEL_LEN,
-        model_config=SimpleNamespace(get_vocab_size=lambda: 64),
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: 64, hf_text_config=SimpleNamespace()
+        ),
         model_state=SimpleNamespace(max_encoder_len=0),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
         kv_cache_config=KVCacheConfig(
@@ -293,11 +296,22 @@ def test_mixed_warmup_skips_when_ranks_agree_too_few_blocks():
     assert recorder.steps == []
 
 
+def _context_warmup_requests(outputs: list[SchedulerOutput]) -> list[tuple[int, int]]:
+    """(num_computed, num_scheduled) of each request the context step runs."""
+    step = outputs[0]
+    return [
+        (req.num_computed_tokens, step.num_scheduled_tokens[req.req_id])
+        for req in step.scheduled_new_reqs
+    ]
+
+
 def test_context_prefill_warmup_attends_to_the_requested_context():
-    """Full-length requests resume from a prefix hit until their cached
-    context covers the requested tokens, holding what the scheduler would."""
+    """Requests resuming from a prefix hit cover the requested context and,
+    with a short prompt without context, the token budget, each holding what
+    the scheduler would."""
     num_lookahead_tokens = NUM_SPEC_STEPS + 1
     runner = _make_runner([_attention_group()], num_lookahead_tokens)
+    runner.max_num_reqs = 8
     runner.extensible_kv_cache = cache = _StubExtensibleCache(1024)
     recorder = _StepRecorder()
 
@@ -309,15 +323,76 @@ def test_context_prefill_warmup_attends_to_the_requested_context():
     )
 
     _assert_covers_lookahead(recorder.steps, num_lookahead_tokens)
-    # Each request fills the model length, so three cover twice the context.
-    assert len(recorder.steps) == 3
-    assert sum(num_computed for _, num_computed, _ in recorder.steps) >= (
+    *context_steps, prompt_step = recorder.steps
+    assert sum(num_computed for _, num_computed, _ in context_steps) == (
         2 * MAX_MODEL_LEN
     )
     for _, num_computed, num_scheduled in recorder.steps:
         assert num_computed + num_scheduled < MAX_MODEL_LEN
-        assert num_scheduled == runner.decode_query_len + 1
-    assert cache.commits == [1 + 3 * cdiv(MAX_MODEL_LEN, BLOCK_SIZE)]
+    assert prompt_step[1:] == (0, runner.decode_query_len + 1)
+    assert sum(num_scheduled for *_, num_scheduled in recorder.steps) == (
+        runner.max_num_tokens
+    )
+    assert cache.commits == [1 + sum(blocks[0] for blocks, *_ in recorder.steps)]
+
+
+def test_context_prefill_warmup_queries_exceed_the_decode_threshold():
+    """Backends run queries up to their reorder threshold as decodes, which
+    skip up-projecting the context."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.attn_groups = [
+        [
+            SimpleNamespace(
+                metadata_builders=[SimpleNamespace(reorder_batch_threshold=512)]
+            )
+        ]
+    ]
+    outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner, outputs.append, lambda grammar_output: None, MAX_MODEL_LEN
+    )
+
+    requests = _context_warmup_requests(outputs)
+    assert requests[-1] == (0, 513)
+    assert all(num_scheduled > 512 for _, num_scheduled in requests)
+
+
+def test_context_prefill_warmup_keeps_sparse_prefills_within_the_top_k():
+    """Sparse MLA up-projects context only for prefills within its top-k."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.max_num_reqs = 64
+    runner.model_config.hf_text_config.index_topk = 256
+    outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner, outputs.append, lambda grammar_output: None, 2 * MAX_MODEL_LEN
+    )
+
+    requests = _context_warmup_requests(outputs)
+    assert all(sum(request) <= 256 for request in requests)
+    assert sum(num_computed for num_computed, _ in requests) == 2 * MAX_MODEL_LEN
+    assert sum(num_scheduled for _, num_scheduled in requests) == (
+        runner.max_num_tokens
+    )
+
+
+def test_context_prefill_warmup_drops_context_requests_the_cache_cannot_hold():
+    """The prompt without context outlasts context requests the KV cache
+    cannot hold."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.max_num_reqs = 8
+    blocks_per_req = cdiv(MAX_MODEL_LEN - 1, BLOCK_SIZE)
+    runner.extensible_kv_cache = cache = _StubExtensibleCache(2 + 2 * blocks_per_req)
+    outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner, outputs.append, lambda grammar_output: None, 2 * MAX_MODEL_LEN
+    )
+
+    requests = _context_warmup_requests(outputs)
+    assert [num_computed > 0 for num_computed, _ in requests] == [True, True, False]
+    assert cache.commits == [2 + 2 * blocks_per_req]
 
 
 def test_context_prefill_warmup_stays_within_the_context_and_vocabulary():
@@ -331,7 +406,7 @@ def test_context_prefill_warmup_stays_within_the_context_and_vocabulary():
         runner, outputs.append, lambda grammar_output: None, num_context_tokens=100
     )
 
-    (request,) = outputs[0].scheduled_new_reqs
+    request = outputs[0].scheduled_new_reqs[0]
     assert request.num_computed_tokens == 100
     vocab_size = runner.model_config.get_vocab_size()
     assert max(request.prompt_token_ids) < vocab_size < len(request.prompt_token_ids)

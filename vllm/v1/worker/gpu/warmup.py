@@ -491,34 +491,77 @@ def run_context_prefill_warmup(
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     num_context_tokens: int,
 ) -> bool:
-    """Run a prefill step over about `num_context_tokens` of cached context.
+    """Run a full-budget prefill step over about `num_context_tokens` of cached
+    context.
 
     MLA up-projects a prefix cache hit's context chunk by chunk, a transient
-    that no step starting from an empty prefix reaches. The queries are kept
-    short: the full-budget step already measured theirs.
+    that no step starting from an empty prefix reaches. The requests resuming
+    from the context take the token budget, and a short prompt without context
+    makes MLA accumulate the context's attention over every prefill token.
     """
-    query_len = model_runner.decode_query_len + 1
-    # Leave room for a sampled token after the prompt; and no request needs
-    # more context than the step does.
-    context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
-    if model_runner.is_pooling_model or context_len <= 0:
+    if model_runner.is_pooling_model:
+        return False
+    # Backends run queries up to their reorder threshold as decodes, which
+    # read the context without up-projecting it.
+    decode_threshold = max(
+        (
+            builder.reorder_batch_threshold or 1
+            for groups in model_runner.attn_groups
+            + getattr(model_runner.speculator, "attn_groups", [])
+            for group in groups
+            for builder in group.metadata_builders
+        ),
+        default=1,
+    )
+    min_query_len = max(model_runner.decode_query_len, decode_threshold) + 1
+    # Leave room for a sampled token after each prompt. Sparse MLA up-projects
+    # the context only of prefills within its top-k.
+    max_seq_len = model_runner.max_model_len - 1
+    index_topk = getattr(model_runner.model_config.hf_text_config, "index_topk", None)
+    if index_topk is not None:
+        max_seq_len = min(max_seq_len, index_topk)
+    if max_seq_len <= min_query_len:
         return False
 
+    num_draft_slots = _num_draft_slots(model_runner)
+    num_prompts = int(model_runner.max_num_reqs > 1)
+    num_query_tokens = model_runner.max_num_tokens - num_prompts * (
+        min_query_len + num_draft_slots
+    )
+    num_reqs = min(
+        cdiv(num_context_tokens + num_query_tokens, max_seq_len),
+        model_runner.max_num_reqs - num_prompts,
+        num_query_tokens // (min_query_len + num_draft_slots),
+    )
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
     block_count = _warmup_block_counter(model_runner)
-    block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
     blocks = _WarmupBlockIds(model_runner)
-    num_reqs = min(
-        cdiv(num_context_tokens, context_len),
-        _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, query_len),
-        blocks.num_reqs_fitting(block_counts),
-    )
+    while num_reqs > 0:
+        num_tokens = num_query_tokens - num_reqs * num_draft_slots
+        query_lens = [
+            min((num_tokens + i) // num_reqs, max_seq_len - 1) for i in range(num_reqs)
+        ]
+        context_lens = []
+        num_left = num_context_tokens
+        for query_len in query_lens:
+            context_lens.append(min(max_seq_len - query_len, num_left))
+            num_left -= context_lens[-1]
+        query_lens += [min_query_len] * num_prompts
+        context_lens += [0] * num_prompts
+        block_counts = [
+            [block_count(context_len + query_len, g) for g in kv_cache_groups]
+            for context_len, query_len in zip(context_lens, query_lens)
+        ]
+        required_block_counts = [sum(counts) for counts in zip(*block_counts)]
+        if blocks.num_reqs_fitting(required_block_counts) >= 1:
+            break
+        num_reqs -= 1
     if num_reqs < 1:
         return False
-    blocks.ensure(num_reqs, block_counts)
+    blocks.ensure(1, required_block_counts)
 
-    req_ids = [f"_context_warmup_{i}_" for i in range(num_reqs)]
-    token_ids = _warmup_token_ids(model_runner, context_len + query_len)
+    req_ids = [f"_context_warmup_{i}_" for i in range(len(query_lens))]
+    token_ids = _warmup_token_ids(model_runner, max_seq_len)
     sampling_params = SamplingParams(max_tokens=1, temperature=0.0)
     prefill_output = SchedulerOutput.make_empty()
     prefill_output.num_spec_tokens_to_schedule = (
@@ -527,19 +570,21 @@ def run_context_prefill_warmup(
     prefill_output.scheduled_new_reqs = [
         NewRequestData(
             req_id=req_id,
-            prompt_token_ids=token_ids,
+            prompt_token_ids=token_ids[: context_len + query_len],
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            packed_block_ids=blocks.alloc(block_counts),
+            packed_block_ids=blocks.alloc(req_block_counts),
             num_computed_tokens=context_len,
             lora_request=None,
-            prefill_token_ids=token_ids,
+            prefill_token_ids=token_ids[: context_len + query_len],
         )
-        for req_id in req_ids
+        for req_id, context_len, query_len, req_block_counts in zip(
+            req_ids, context_lens, query_lens, block_counts
+        )
     ]
-    prefill_output.num_scheduled_tokens = dict.fromkeys(req_ids, query_len)
-    prefill_output.total_num_scheduled_tokens = num_reqs * query_len
+    prefill_output.num_scheduled_tokens = dict(zip(req_ids, query_lens))
+    prefill_output.total_num_scheduled_tokens = sum(query_lens)
 
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
