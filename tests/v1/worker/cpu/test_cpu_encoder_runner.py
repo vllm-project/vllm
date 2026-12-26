@@ -278,7 +278,7 @@ def test_encoder_only_state_slices_compressed_token_types_for_chunk(
                 "compressed_token_type_ids": compress_token_type_ids([0, 0, 1, 1, 1, 0])
             }
         ),
-        block_ids=(),
+        packed_block_ids=(),
         num_computed_tokens=1,
         lora_request=None,
         prefill_token_ids=tokens,

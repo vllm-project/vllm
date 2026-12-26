@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import functools
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
@@ -95,6 +94,9 @@ class MockModelConfig:
     def get_diff_sampling_param(self):
         return self.diff_sampling_param or {}
 
+    def try_get_generation_config(self):
+        return {}
+
 
 @dataclass(slots=True)
 class MockParallelConfig:
@@ -138,7 +140,7 @@ def _build_serving_tokens(engine: AsyncLLM, **kwargs) -> ServingTokens:
         engine,
         models,
         online_renderer=online_renderer,
-        online_derenderer=MagicMock(spec=OnlineDerenderer),
+        online_derenderer=OnlineDerenderer(online_renderer),
         request_logger=None,
         **kwargs,
     )
@@ -1680,18 +1682,7 @@ def _derender_serving(engine, parser_cls=_StubParser, **kwargs):
     """Serving whose derenderer builds real stream processors around
     `parser_cls`, or plain ones when it is None."""
     serving = _build_serving_tokens(engine, **kwargs)
-    derenderer = serving.online_derenderer
-    derenderer.parser = parser_cls
-    derenderer.enable_auto_tools = False
-    derenderer.renderer = MagicMock()
-    derenderer.model_config = engine.model_config
-    derenderer.include_reasoning_tokens_details = False
-    for method in ("make_stream_processor", "stream_completion_tokens_details"):
-        setattr(
-            derenderer,
-            method,
-            functools.partial(getattr(OnlineDerenderer, method), derenderer),
-        )
+    serving.online_renderer.parser = parser_cls
     return serving
 
 
@@ -1876,7 +1867,7 @@ async def test_stream_derender_usage_sums_reasoning_tokens(include_details):
 
     engine.generate = MagicMock(side_effect=mock_generate)
     serving = _derender_serving(engine, parser_cls=_ThinkingStubParser)
-    serving.online_derenderer.include_reasoning_tokens_details = include_details
+    serving.online_renderer.include_reasoning_tokens_details = include_details
     request = _derender_request(n=2, stream_options=StreamOptions(include_usage=True))
 
     parsed = await _collect_sse(await serving.serve_tokens(request))

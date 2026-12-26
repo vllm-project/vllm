@@ -223,7 +223,6 @@ def test_gemma4_kv_sharing_fast_prefill_split_last_layer(
     """Under fast prefill, the last KV-producing layer only caches K/V for all
     tokens and runs the rest on the logits rows: the logprobs do not change."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     rng = random.Random(SEED)
     # More tokens than max_num_batched_tokens, so that prefills are chunked.
     prompts = [
@@ -255,7 +254,6 @@ def test_gemma4_split_layer_restores_external_prefix(
 ):
     """A layerwise connector can reload the K/V written by the split layer."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setattr(
         "vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight",
         _random_dummy_weights(SEED),

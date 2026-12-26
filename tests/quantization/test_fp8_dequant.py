@@ -32,6 +32,8 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 )
 from vllm.model_executor.model_loader.reload.lifecycle import (
     finish_reload,
+    maybe_rewrap_lora,
+    maybe_unwrap_lora,
     start_reload,
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -431,13 +433,14 @@ def test_glm5next_attn_loader_renames_weight_scale(model_config, lora_wrapped):
 
     model = _MlaModel("block")
     if lora_wrapped:
-        model.qkv_a = from_layer(
+        model.qkv_a = wrapper = from_layer(
             model.qkv_a,
             2,
             LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=torch.bfloat16),
             ["q_a_proj", "kv_a_proj_with_mqa"],
         )
         assert isinstance(model.qkv_a, MergedColumnParallelLinearWithLoRA)
+        maybe_unwrap_lora(model)
     projection = model.qkv_a
     prefix = "layers.3.self_attn"
     params = {
@@ -462,6 +465,9 @@ def test_glm5next_attn_loader_renames_weight_scale(model_config, lora_wrapped):
             param = getattr(projection, leaf)
             param.weight_loader(param, loaded, shard)
     process_weights_after_loading(projection, model_config, _DEVICE)
+    if lora_wrapped:
+        maybe_rewrap_lora(model)
+        assert model.qkv_a is wrapper
     torch.testing.assert_close(
         projection.weight, _mla_expected(checkpoint)["qkv_a"], rtol=0, atol=0
     )
