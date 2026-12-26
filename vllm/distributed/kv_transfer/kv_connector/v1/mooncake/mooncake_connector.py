@@ -230,6 +230,8 @@ class _TransferLayout:
     splits: list[int] = field(default_factory=list)
     layers: dict[str, TransferRegion] = field(default_factory=dict)
     layer_views: dict[str, dict[str, torch.Tensor]] = field(default_factory=dict)
+    # DCP size and KV interleave size; None if the peer does not report them.
+    dcp: tuple[int, int] | None = None
 
     @classmethod
     def from_peer(cls, meta: MooncakeXferMetadata) -> "_TransferLayout":
@@ -249,6 +251,7 @@ class _TransferLayout:
             meta.physical_blocks_per_group,
             layers,
             layer_views,
+            meta.dcp_layout,
         )
 
 
@@ -1877,6 +1880,10 @@ class MooncakeConnectorWorker:
             self.pp_size,
             requires_draft_context_kv=(
                 spec is not None and spec.speculator_config.projects_context_kv
+            ),
+            dcp=(
+                vllm_config.parallel_config.decode_context_parallel_size,
+                vllm_config.parallel_config.cp_kv_cache_interleave_size,
             ),
         )
 
@@ -3507,6 +3514,21 @@ class MooncakeConnectorWorker:
             raise ValueError(
                 "Missing draft context KV. Configure the same drafter on prefill."
             )
+        # A DCP rank holds only its share of a request's tokens, so the blocks of
+        # two ranks pair up only if both sides shard alike.
+        if (
+            producer.dcp is not None
+            and consumer.dcp is not None
+            and max(producer.dcp[0], consumer.dcp[0]) > 1
+            and (producer.tp[0], producer.dcp) != (consumer.tp[0], consumer.dcp)
+        ):
+            raise ValueError(
+                "Prefill and decode need the same TP size, DCP size and KV "
+                "interleave size when either uses decode context parallelism: "
+                f"prefill has {producer.tp[0]}, {producer.dcp[0]} and "
+                f"{producer.dcp[1]}, decode has {consumer.tp[0]}, "
+                f"{consumer.dcp[0]} and {consumer.dcp[1]}."
+            )
         src_splits = producer.splits
         dst_splits = consumer.splits
         partial = self._layerwise or producer.pp_size != consumer.pp_size
@@ -3636,6 +3658,7 @@ class MooncakeConnectorWorker:
                 include_regions and self._layout.requires_draft_context_kv
             ),
             read_lease_timeout_s=read_lease_timeout_s,
+            dcp_layout=self._layout.dcp if include_regions else None,
         )
 
     def _init_layerwise_state(self) -> None:

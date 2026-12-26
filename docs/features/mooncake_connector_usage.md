@@ -170,6 +170,10 @@ region lengths, group layout and TP ratio must describe a cache this decoder can
 address, and a pair that disagrees fails the request with the reason instead of
 transferring bytes neither side can interpret.
 
+With `--decode-context-parallel-size` above 1, both connectors need the same TP
+size, DCP size and `--cp-kv-cache-interleave-size` on P and D. A peer with other
+values fails the request too.
+
 ## HiSparse decoding (experimental)
 
 Keep the prefiller's `MooncakeConnector` configuration above. On the decoder,

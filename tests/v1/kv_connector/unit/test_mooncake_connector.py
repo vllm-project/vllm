@@ -1609,6 +1609,47 @@ def test_request_pcp_rejects_dcp_sharded_cache(kv_role, role):
         MooncakeConnector(config, role, _make_test_kv_cache_config())
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remote_tp_size,remote_dcp,refused",
+    [
+        (4, (4, 16), False),
+        (4, None, False),  # A peer that does not report its DCP layout.
+        (4, (1, 16), True),
+        (4, (2, 16), True),
+        (8, (4, 16), True),
+        (4, (4, 1), True),
+    ],
+)
+def test_request_refuses_a_peer_that_shards_blocks_differently(
+    remote_tp_size, remote_dcp, refused
+):
+    """A DCP rank holds only its share of a request's tokens, so pairing the
+    blocks of two ranks copies other tokens unless both sides shard alike."""
+    config = _make_worker_vllm_config("kv_producer")
+    config.parallel_config.decode_context_parallel_size = 4
+    config.parallel_config.cp_kv_cache_interleave_size = 16
+    with mooncake_register_worker(
+        _make_test_kv_cache_config(), vllm_config=config, tp_size=4
+    ) as (worker, _):
+        try:
+            ours = worker._build_xfer_metadata({}, include_regions=True)
+            assert ours.dcp_layout == (4, 16)
+            peer = msgspec.structs.replace(
+                _xfer_meta([], {}),
+                remote_tp_size=remote_tp_size,
+                dcp_layout=remote_dcp,
+            )
+            for prepare in (worker._prepare_push_plan, worker._prepare_pull_plan):
+                if refused:
+                    with pytest.raises(ValueError, match="need the same TP size"):
+                        prepare(peer)
+                else:
+                    prepare(peer)
+        finally:
+            worker.shutdown()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size,rank", [(0, 0), (-1, 0), (2, -1), (2, 2)])
 async def test_request_rejects_invalid_pcp_before_recording_transfer(size, rank):
