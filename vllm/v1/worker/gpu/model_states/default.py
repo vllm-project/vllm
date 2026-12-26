@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
 from vllm.model_executor.layers.attention import Attention
+from vllm.multimodal.utils import copy_mm_embedding_modality
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -216,9 +217,15 @@ class DefaultModelState(ModelState):
         mm_embeds, is_mm_embed = super().gather_mm_embeddings(
             input_batch, draft_lookahead
         )
-        if self.mm_pruner is not None:
-            # EVS: strip the appended mrope-position channels.
-            mm_embeds = self.mm_pruner.strip(mm_embeds)
+        # Target encoders may pack auxiliary channels (e.g. DeepStack
+        # multi-scale features or EVS mrope positions) after the main
+        # embedding; drafters only consume the first inputs_embeds_size.
+        mm_embeds = [
+            copy_mm_embedding_modality(mm, mm[..., : self.inputs_embeds_size])
+            if mm.shape[-1] > self.inputs_embeds_size
+            else mm
+            for mm in mm_embeds
+        ]
         return mm_embeds, is_mm_embed
 
     def prepare_inputs(
