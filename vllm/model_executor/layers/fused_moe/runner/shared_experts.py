@@ -166,6 +166,33 @@ class SharedExperts(torch.nn.Module):
         self._output_ready_event[self._output_idx].wait(current_stream())
 
     @property
+    def has_output(self) -> bool:
+        """Whether the shared experts already ran (or were enqueued) for the
+        current forward."""
+        return self._output[self._output_idx] is not None
+
+    def forward_in_stages(
+        self, shared_experts_input: torch.Tensor
+    ) -> Callable[[], None]:
+        """Run the shared experts on the current stream in two parts so a
+        caller can place them in two idle windows. Layers that define
+        `forward_gate_up` / `forward_down` stop before the down projection;
+        others run whole now. The returned callable finishes the shared
+        experts and stores their output."""
+        idx = self._output_idx
+        assert self._output[idx] is None
+        layer = self._layer
+        if not hasattr(layer, "forward_gate_up"):
+            self._output[idx] = layer(shared_experts_input)
+            return lambda: None
+        hidden = layer.forward_gate_up(shared_experts_input)
+
+        def finish() -> None:
+            self._output[idx] = layer.forward_down(hidden)
+
+        return finish
+
+    @property
     def _output_idx(self) -> int:
         return dbo_current_ubatch_id() if self.enable_dbo else 0
 
