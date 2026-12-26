@@ -22,9 +22,21 @@ MODELS: list[tuple[str, list[str]]] = [
     ("vllm/multilingual-e5-small", []),
     (
         "Snowflake/snowflake-arctic-embed-m-v1.5",
-        ["--hf_overrides", '{"matryoshka_dimensions":[256]}'],
+        [
+            "--hf_overrides",
+            '{"matryoshka_dimensions":[256]}',
+            "--chat-template",
+            "{% for m in messages %}{{ m.role }}: {{ m.content }} {% endfor %}",
+        ],
     ),
 ]
+
+# The Sentence Transformers `prompts` of the models above
+QUERY_PROMPTS = {
+    "Snowflake/snowflake-arctic-embed-m-v1.5": (
+        "Represent this sentence for searching relevant passages: "
+    ),
+}
 
 
 @pytest.fixture(scope="module", params=MODELS, ids=lambda m: m[0])
@@ -130,6 +142,23 @@ def test_omitted_input_type_accepted(server: RemoteOpenAIServer, model_name: str
     assert resp.status_code == 200
     data = resp.json()
     assert len(data["embeddings"]["float"]) == 1
+
+
+def test_input_type_prepends_prompt(server: RemoteOpenAIServer, model_name: str):
+    """A Sentence Transformers prompt is prepended to the text, even if the
+    server has a chat template."""
+    if model_name not in QUERY_PROMPTS:
+        pytest.skip("The model defines no Sentence Transformers prompts")
+
+    text = "What is the capital of China?"
+    actual = _cohere_embed(server, model_name, texts=[text], input_type="query")
+    expected = _cohere_embed(
+        server, model_name, texts=[QUERY_PROMPTS[model_name] + text]
+    )
+    assert actual["meta"] == expected["meta"]
+    np.testing.assert_allclose(
+        actual["embeddings"]["float"], expected["embeddings"]["float"], rtol=1e-5
+    )
 
 
 def test_v1_v2_parity(server: RemoteOpenAIServer, model_name: str):

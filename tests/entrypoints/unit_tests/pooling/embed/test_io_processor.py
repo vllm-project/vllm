@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for EmbedIOProcessor."""
 
+import json
 from typing import cast, get_args
 
 import pytest
 import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import LlamaConfig, TokenizersBackend
 
 from vllm import PoolingParams
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -29,6 +33,8 @@ from vllm.inputs import mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 
 class TestEmbeddingRequestParsing:
@@ -365,6 +371,74 @@ class TestApplyStPrompt:
         handler = self._make_handler({"passage": ""})
         texts = ["hello"]
         assert handler._apply_task_instruction(texts, "passage") is texts
+
+
+@pytest.mark.parametrize(
+    ("task_instructions", "modality_config", "expected"),
+    [
+        pytest.param(None, None, "search: hello", id="st-prompt"),
+        pytest.param(
+            None,
+            {"text": {}, "message": {}},
+            "system search: user hello",
+            id="st-prompt-with-messages",
+        ),
+        pytest.param(
+            {"query": "search: "},
+            None,
+            "system search: user hello",
+            id="task-instructions",
+        ),
+    ],
+)
+def test_task_instruction_with_chat_template(
+    tmp_path, task_instructions, modality_config, expected
+):
+    """A chat template only gets the instructions that are meant as messages."""
+    LlamaConfig(task_instructions=task_instructions).save_pretrained(tmp_path)
+    for name, config in {
+        "config_sentence_transformers.json": {"prompts": {"query": "search: "}},
+        "sentence_bert_config.json": {"modality_config": modality_config},
+    }.items():
+        (tmp_path / name).write_text(json.dumps(config))
+
+    words = ["[UNK]", "system", "user", "search:", "hello"]
+    backend = Tokenizer(
+        models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        chat_template=(
+            "{% for m in messages %}{{ m.role }} {{ m.content }} {% endfor %}"
+        ),
+    )
+
+    model_config = ModelConfig(
+        model=str(tmp_path), runner="pooling", skip_tokenizer_init=True
+    )
+    renderer = HfRenderer(
+        VllmConfig(model_config=model_config), get_cached_tokenizer(tokenizer)
+    )
+    try:
+        processor = EmbedIOProcessor(renderer.config, renderer, None)
+        request = CohereEmbedRequest(texts=["hello"], input_type="query")
+        ctx = PoolingServeContext(
+            request=request,
+            pooling_params=processor.create_pooling_params(request),
+            model_name="test",
+            request_id="embd-test",
+            lora_request=None,
+            priorities=0,
+            prompt_extras=None,
+        )
+        (render_params,) = processor.get_request_factory_online(ctx)
+        prompt = processor.render(render_params)["prompts"]
+    finally:
+        renderer.shutdown()
+
+    assert prompt["type"] == "token"
+    assert tokenizer.decode(prompt["prompt_token_ids"]) == expected
 
 
 class TestLoadTaskInstructions:
