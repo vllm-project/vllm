@@ -561,6 +561,128 @@ def test_echoed_tool_call_body_not_leaked_to_content(
     assert TOOL_CALL_END not in (content_s or "")
 
 
+def test_repeated_tool_call_without_opening_bracket_not_streamed_as_content(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """The repeated call body may omit the leading "[". Its first token is
+    the just-parsed function name, so the streaming parser must hold it
+    instead of streaming it as assistant content until the second
+    <|tool_call_end|> resolves the echo."""
+    body = '[write_file(path="docs/tool_calling.md", text="hello")]'
+    echoed_body = body[1:]
+    model_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}{echoed_body}{TOOL_CALL_END}"
+
+    content_ns, calls_ns = run_tool_extraction(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        model_output,
+        streaming=False,
+    )
+    assert content_ns in (None, "")
+    assert len(calls_ns) == 1
+    assert calls_ns[0].function.name == "write_file"
+
+    # Split the echo across deltas so part of it arrives before the second
+    # end token (the path that used to leak it as content).
+    reconstructor = run_tool_extraction_streaming(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        [
+            f"{TOOL_CALL_START}{body}{TOOL_CALL_END}",
+            echoed_body[:2],
+            echoed_body[2:],
+            TOOL_CALL_END,
+        ],
+    )
+    assert reconstructor.other_content == ""
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function.name == "write_file"
+    assert reconstructor.tool_calls[0].function.arguments == (
+        '{"path": "docs/tool_calling.md", "text": "hello"}'
+    )
+
+
+def test_repeated_tool_call_prefix_in_same_delta_as_first_end(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """A delta can complete the first call, contain its first end token and
+    start the repeated body. The echo prefix must be judged against the
+    function names parsed from that same delta."""
+    body = "[get_candidate_status(candidate_id='12345')]"
+    echoed_body = body[1:]
+
+    reconstructor = run_tool_extraction_streaming(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        [
+            f"{TOOL_CALL_START}{body}{TOOL_CALL_END}{echoed_body[:2]}",
+            echoed_body[2:],
+            TOOL_CALL_END,
+        ],
+    )
+    assert reconstructor.other_content == ""
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function == SIMPLE_FUNCTION_CALL
+
+
+def test_streaming_post_call_content_with_tool_name_prefix(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Legitimate content after the call may begin with the function name.
+    It is held only while it could still be a call, then released once it
+    diverges from the call syntax."""
+    suffix = "get_candidate_status results: ok."
+    reconstructor = run_tool_extraction_streaming(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        [
+            f"{TOOL_CALL_START}[{SIMPLE_FUNCTION_OUTPUT}]{TOOL_CALL_END}",
+            "get_can",
+            "didate_status ",
+            "results: ok.",
+        ],
+    )
+    assert reconstructor.other_content == suffix
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function == SIMPLE_FUNCTION_CALL
+
+
+def test_streaming_content_after_repeated_tool_call_is_emitted(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Only the echoed call is dropped; genuine content after the second end
+    token still reaches the client."""
+    body = "[get_candidate_status(candidate_id='12345')]"
+    echoed_body = body[1:]
+    suffix = "Checked the candidate status."
+
+    reconstructor = run_tool_extraction_streaming(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        [
+            f"{TOOL_CALL_START}{body}{TOOL_CALL_END}",
+            echoed_body,
+            f"{TOOL_CALL_END}{suffix}",
+        ],
+    )
+    assert reconstructor.other_content == suffix
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function == SIMPLE_FUNCTION_CALL
+
+
+def test_streaming_echo_without_second_end_does_not_leak(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Malformed output that never closes the repeated call must not leak
+    the call name as content, and must not raise."""
+    body = "[get_candidate_status(candidate_id='12345')]"
+    reconstructor = run_tool_extraction_streaming(
+        ToolParserManager.get_tool_parser("lfm2")(lfm2_tokenizer),
+        [
+            f"{TOOL_CALL_START}{body}{TOOL_CALL_END}",
+            body[1:],
+        ],
+    )
+    assert reconstructor.other_content == ""
+    assert len(reconstructor.tool_calls) == 1
+    assert reconstructor.tool_calls[0].function == SIMPLE_FUNCTION_CALL
+
+
 def test_streaming_char_by_char_multi_dict_list(lfm2_tokenizer: TokenizerLike):
     """Stream a tool call containing a list of multiple dicts one
     character at a time. Every prefix lands in some partial-parse state

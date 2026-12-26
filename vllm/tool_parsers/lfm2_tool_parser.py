@@ -76,6 +76,9 @@ class Lfm2ToolParser(ToolParser):
         # call body after the first <|tool_call_end|> while still
         # allowing legitimate post-call prose through.
         self._trailing_emitted: str = ""
+        # Names of tool calls parsed so far, used to recognize an echo of
+        # the call body that omits its leading "[".
+        self._tool_call_names: set[str] = set()
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -119,6 +122,59 @@ class Lfm2ToolParser(ToolParser):
         if last_orphan != -1:
             return raw_after[last_orphan + len(TOOL_CALL_END) :]
         return raw_after
+
+    def _starts_like_tool_call_echo(self, text: str) -> bool:
+        """Whether text may be the beginning of a repeated parsed call.
+
+        LFM2 sometimes repeats a call after <|tool_call_end|> without the
+        leading "[" (for example ``write_file(path=..., text=...)]``).
+        Hold text that is still a prefix of a parsed function name, or
+        that starts with such a name followed by "(" (maybe after
+        whitespace). The latter is the shape of the repeated call body.
+        Ordinary prose that merely starts with the same letters stops
+        matching as soon as it diverges from the name and is then released.
+        """
+        if not text:
+            return False
+        for name in self._tool_call_names:
+            if name.startswith(text):
+                return True
+            if text.startswith(name):
+                rest = text[len(name) :]
+                if rest.lstrip().startswith("(") or not rest.strip():
+                    return True
+        return False
+
+    def _update_trailing_content(self, current_text: str) -> str:
+        """Return newly arrived content after the first end token.
+
+        Hold a possible echo of the call body until it is disambiguated by
+        a second end token or by diverging from the start of a call.
+        """
+        if TOOL_CALL_END not in current_text:
+            return ""
+        end_idx = current_text.find(TOOL_CALL_END) + len(TOOL_CALL_END)
+        full_trailing = current_text[end_idx:]
+        stripped_trailing = self._strip_echo(full_trailing)
+        if stripped_trailing == full_trailing:
+            # No second end token yet — possibly mid-echo.
+            lstripped = full_trailing.lstrip()
+            if (
+                lstripped.startswith("[")
+                or lstripped.startswith("<")
+                or self._starts_like_tool_call_echo(lstripped)
+            ):
+                # Suspect echo; hold off until resolved.
+                final_trailing = self._trailing_emitted
+            else:
+                final_trailing = full_trailing
+        else:
+            final_trailing = stripped_trailing
+        trailing_content = ""
+        if final_trailing.startswith(self._trailing_emitted):
+            trailing_content = final_trailing[len(self._trailing_emitted) :]
+        self._trailing_emitted = final_trailing
+        return trailing_content
 
     @classmethod
     def _extract_tool_call_text(
@@ -275,33 +331,24 @@ class Lfm2ToolParser(ToolParser):
         # Suppress that echo:
         #   - If a second <|tool_call_end|> has appeared, treat
         #     everything through the last one as garbage.
-        #   - If the trailing starts with `[` or `<` (potential echo
-        #     body or another sentinel) and no second end token has
-        #     arrived yet, buffer it instead of emitting.
-        trailing_content = ""
-        if has_end_in_current:
-            end_idx = current_text.find(TOOL_CALL_END) + len(TOOL_CALL_END)
-            full_trailing = current_text[end_idx:]
-            stripped_trailing = self._strip_echo(full_trailing)
-            if stripped_trailing == full_trailing:
-                # No second end token yet — possibly mid-echo.
-                lstripped = full_trailing.lstrip()
-                if lstripped.startswith("[") or lstripped.startswith("<"):
-                    # Suspect echo; hold off until resolved.
-                    final_trailing = self._trailing_emitted
-                else:
-                    final_trailing = full_trailing
-            else:
-                final_trailing = stripped_trailing
-            if final_trailing.startswith(self._trailing_emitted):
-                trailing_content = final_trailing[len(self._trailing_emitted) :]
-            self._trailing_emitted = final_trailing
+        #   - If the trailing starts with `[`, `<` or the name of a
+        #     parsed tool call (potential echo body or another sentinel)
+        #     and no second end token has arrived yet, buffer it instead
+        #     of emitting.
+        trailing_content: str | None = None
+
+        def _trailing() -> str:
+            nonlocal trailing_content
+            if trailing_content is None:
+                trailing_content = self._update_trailing_content(current_text)
+            return trailing_content
 
         # If tools were already parsed in a prior delta, just stream any
         # newly arrived trailing content.
         if has_end_in_current and self.prev_tool_call_arr and has_end_in_previous:
-            if trailing_content:
-                return DeltaMessage(content=trailing_content)
+            new_trailing = _trailing()
+            if new_trailing:
+                return DeltaMessage(content=new_trailing)
             return DeltaMessage(content="")
 
         # Extract the pythonic text between start and end tokens.
@@ -318,7 +365,7 @@ class Lfm2ToolParser(ToolParser):
             chunk, otherwise None. Used on incremental-parse failure paths
             so leading/trailing content is never silently dropped.
             """
-            combined = leading_content + trailing_content
+            combined = leading_content + _trailing()
             return DeltaMessage(content=combined) if combined else None
 
         try:
@@ -369,6 +416,8 @@ class Lfm2ToolParser(ToolParser):
             ):
                 raise UnexpectedAstError("Tool output must be a list of function calls")
             tool_calls = [handle_single_tool(e) for e in parsed.elts]
+            for tool_call in tool_calls:
+                self._tool_call_names.add(tool_call.function.name)
             if kw_renamed:
                 tool_calls = [self._restore_reserved(tc) for tc in tool_calls]
 
@@ -409,7 +458,7 @@ class Lfm2ToolParser(ToolParser):
             if tool_deltas and not self.prev_tool_call_arr:
                 self.prev_tool_call_arr = [{"arguments": {}}]
 
-            combined_content = leading_content + trailing_content
+            combined_content = leading_content + _trailing()
 
             if tool_deltas or combined_content:
                 return DeltaMessage(
