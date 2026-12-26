@@ -127,11 +127,15 @@ class TorchInt4W4A16LinearKernel(MPLinearKernel):
         # torch._weight_int4pack_mm_with_scales_and_zeros expects 2D int8
         # qZeros of shape [K//gs, N].
         if self.config.zero_points:
-            w_zp = getattr(layer, self.w_zp_name).data
-            if w_zp.shape[0] != w_s.shape[0]:
-                w_zp = w_zp.t().contiguous()
-            else:
-                w_zp = w_zp.contiguous()
+            zp_param = getattr(layer, self.w_zp_name)
+            w_zp = zp_param.data
+            zp_output_dim = getattr(zp_param, "output_dim", None)
+            needs_transpose = (
+                zp_output_dim == 0
+                if w_zp.dtype == torch.int32 and zp_output_dim is not None
+                else w_zp.shape[0] != w_s.shape[0]
+            )
+            w_zp = (w_zp.t() if needs_transpose else w_zp).contiguous()
             if w_zp.dtype == torch.int32:
                 w_zp = _unpack_u4_int32_to_int8(w_zp)
             else:
