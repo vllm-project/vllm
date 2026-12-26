@@ -556,7 +556,9 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         return w13, w2, w13_scale, w2_scale
 
     _AITER_QUANT_TYPE: AiterQuantType
-    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = True
+    # If set, apply_router_weight_on_input runs the kernel with unit weights
+    # instead of doweight_stage1, as prepare() already weighted the input.
+    _UNIT_WEIGHTS_ON_INPUT = False
 
     def _extra_fused_moe_kwargs(self) -> dict:
         """Leaf-specific extra kwargs for `rocm_aiter_fused_experts`."""
@@ -679,9 +681,10 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         # TODO(rob): rocm_aiter_fused_experts uses self.quant_config's
         # a_scales for static quantization. Update this to fit better
         # with the interface once all quant integrations are complete.
-        assert self._SUPPORTS_ROUTER_WEIGHT_ON_INPUT or not (
-            apply_router_weight_on_input
-        ), f"{type(self).__name__} does not support apply_router_weight_on_input"
+        if apply_router_weight_on_input and self._UNIT_WEIGHTS_ON_INPUT:
+            _assert_topk1_for_router_weight_on_input(topk_weights)
+            topk_weights = torch.ones_like(topk_weights)
+            apply_router_weight_on_input = False
 
         if expert_tokens_meta is not None:
             num_local_tokens = expert_tokens_meta.expert_num_tokens
@@ -743,7 +746,7 @@ class AiterFp8BlockExperts(AiterExperts):
     activation scale."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_128x128
-    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+    _UNIT_WEIGHTS_ON_INPUT = True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -1104,7 +1107,7 @@ class AiterInt4Experts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
     # The a16wi4 stage 1 ignores doweight_stage1, and stage 2 then scales by
     # an uninitialized weight buffer.
-    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+    _UNIT_WEIGHTS_ON_INPUT = True
 
     @staticmethod
     def _supports_current_device() -> bool:
