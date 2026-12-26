@@ -10,6 +10,7 @@ import textwrap
 from contextlib import nullcontext
 from dataclasses import MISSING, Field, asdict, dataclass, field
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -20,6 +21,7 @@ import pytest
 import torch
 from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
+from transformers import DeepseekV3Config, DeepseekV32Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
 from tests.v1.spec_decode.utils import fake_speculative_config
@@ -2265,23 +2267,39 @@ def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
     )
 
 
-def test_deprecated_dcp_q_replicate(monkeypatch):
-    def q_tp(model_default=False, **kwargs):
-        pc = _parallel_config(
+def _replicated_q_sizes(path, hf_config, **kwargs):
+    hf_config.save_pretrained(path)
+    config = VllmConfig(
+        model_config=ModelConfig(str(path), skip_tokenizer_init=True),
+        parallel_config=_parallel_config(
             tensor_parallel_size=4, decode_context_parallel_size=2, **kwargs
-        )
-        pc.set_dcp_defaults(q_replicate=model_default)
-        return pc.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+        ),
+    )
+    return config.parallel_config.tensor_parallel_group_sizes
 
+
+def test_deprecated_dcp_q_replicate(monkeypatch, tmp_path):
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    assert q_tp(dcp_q_replicate=True) == 2
-    assert q_tp(model_default=True) == 2
-    assert q_tp(model_default=True, dcp_q_replicate=False) == 4
+    model = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
+    sizes = partial(_replicated_q_sizes, tmp_path, model)
+    assert sizes() == {}
+    assert sizes(dcp_q_replicate=True) == {"q_proj": 2}
+    assert sizes(dcp_q_replicate=False) == {"q_proj": 4}
     monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
-    assert q_tp(dcp_q_replicate=True) == 4
+    assert sizes(dcp_q_replicate=True) == {"q_proj": 4}
     monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
-    assert q_tp(dcp_q_replicate=False) == 2
-    assert q_tp(tensor_parallel_group_sizes={"q_proj": 4}) == 4
+    assert sizes(dcp_q_replicate=False) == {"q_proj": 2}
+    assert sizes(tensor_parallel_group_sizes={"q_proj": 4}) == {"q_proj": 4}
+
+
+def test_deprecated_dcp_q_replicate_needs_model_support(monkeypatch, tmp_path):
+    """The variable has no effect on models that never replicated queries."""
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    gemma = Gemma2Config(architectures=["Gemma2ForCausalLM"], num_key_value_heads=1)
+    assert _replicated_q_sizes(tmp_path / "gemma", gemma) == {}
+    v32 = DeepseekV32Config(architectures=["DeepseekV32ForCausalLM"])
+    expected = {"q_proj": 2} if current_platform.is_cuda() else {}
+    assert _replicated_q_sizes(tmp_path / "v32", v32) == expected
 
 
 @pytest.mark.parametrize("model_dcp,indexer_dcp", [(1, 4), (4, 1)])

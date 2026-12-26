@@ -1022,6 +1022,12 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             ParallelGroup.ATTENTION
         ).prefill_context_parallel_size
         indexer_parallel_config = parallel_config.for_group(ParallelGroup.INDEXER)
+        if (
+            parallel_config.prefill_context_parallel_size == 1
+            and min(dcp_size, qp_size) > 1
+            and not dcp_size == qp_size == parallel_config.tensor_parallel_size
+        ):
+            raise ValueError("With DCP, pcp.attention and dcp must both equal tp.")
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.
@@ -1040,7 +1046,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 or (
                     self.supports_dcp_shardq
                     and not decode_instance
-                    and dcp_size == qp_size == parallel_config.tensor_parallel_size
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
                     and current_platform.is_cuda()

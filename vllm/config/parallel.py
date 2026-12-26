@@ -900,7 +900,6 @@ class ParallelConfig:
             )
 
         replicated_q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
-        self._apply_deprecated_dcp_q_replicate(replicated_q_tp)
         if (q_tp := tp_groups.get(q_proj, tp)) not in (tp, replicated_q_tp):
             raise ValueError(f"tp.q_proj={q_tp} must be {tp} or {replicated_q_tp}.")
 
@@ -924,19 +923,32 @@ class ParallelConfig:
                     "FlashInfer >= 0.7.6."
                 )
 
-    def _apply_deprecated_dcp_q_replicate(self, replicated_q_tp: int) -> None:
+    def apply_deprecated_dcp_q_replicate(self, model: "ModelConfig") -> None:
+        """Set `-tp.q_proj` from `dcp_q_replicate` in models that support it."""
         replicate = self.dcp_q_replicate
         if envs.is_set("VLLM_DCP_Q_REPLICATE"):
             replicate = envs.VLLM_DCP_Q_REPLICATE
         if replicate is None:
             return
-        tp = self.tensor_parallel_size
-        q_tp = replicated_q_tp if replicate else tp
         logger.warning_once(
             "--dcp-q-replicate and VLLM_DCP_Q_REPLICATE are deprecated and "
-            "will be removed in v0.38.0. Use -tp.q_proj %d instead.",
-            q_tp,
+            "will be removed in v0.38.0. Use -tp.q_proj instead."
         )
+        supported = {
+            "deepseek_v2",
+            "deepseek_v3",
+            "dots3_note",
+            "glm4_moe_lite",
+            "kimi_k2",
+            "longcat_flash",
+        }
+        if current_platform.is_cuda():
+            supported |= {"deepseek_v32", "glm_moe_dsa"}
+        if not model.use_mla or model.hf_text_config.model_type not in supported:
+            return
+        q_tp = self.tensor_parallel_size
+        if replicate and self.prefill_context_parallel_size == 1:
+            q_tp //= self.decode_context_parallel_size
         self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
 
     def for_group(self, group: ParallelGroup | None) -> GroupParallelConfig:
