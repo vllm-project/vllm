@@ -57,6 +57,17 @@ MEDIUM_STORAGE = "STORAGE"
 
 
 class BlockStored(KVCacheEvent):
+    """Event emitted when a contiguous run of KV blocks is stored.
+
+    A single cache update can emit multiple `BlockStored` events when skipped
+    blocks (e.g. masked sliding-window or null blocks) split the stored blocks
+    into separate runs. Each event's `token_ids` (and optional `extra_keys` /
+    `lookahead_token_ids`) covers only the blocks listed in `block_hashes`.
+    `parent_block_hash` is the hash of the immediately preceding logical block
+    in the sequence, which may be a block that this KV cache group never stored
+    (for example, a skipped block before a gap).
+    """
+
     block_hashes: list[ExternalBlockHash]
     parent_block_hash: ExternalBlockHash | None
     token_ids: list[int]
