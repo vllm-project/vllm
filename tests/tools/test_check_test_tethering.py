@@ -115,6 +115,22 @@ def test_pytest_path_arguments(command, test_file, expected):
             False,
         ),
         ("pytest -v -s kernels --ignore-glob '*_tp.py'", "kernels/test_a.py", True),
+        # Pytest prunes matching directories before descending into them.
+        (
+            "pytest kernels --ignore-glob='kernels/*_only'",
+            "kernels/cuda_only/moe/test_ops.py",
+            False,
+        ),
+        (
+            "pytest kernels --ignore-glob='kernels/*_only'",
+            "kernels/cuda_only_extra/moe/test_ops.py",
+            True,
+        ),
+        (
+            "pytest kernels kernels/cuda_only --ignore-glob='kernels/*_only'",
+            "kernels/cuda_only/moe/test_ops.py",
+            True,
+        ),
         # A node-id deselect leaves the file collected; a bare-path one does not.
         (
             "pytest -v -s kernels --deselect kernels/test_a.py::test_one",
