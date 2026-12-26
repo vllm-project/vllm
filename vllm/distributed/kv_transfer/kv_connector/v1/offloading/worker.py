@@ -106,6 +106,8 @@ class OffloadingConnectorWorker:
         self._load_submit_error: BaseException | None = None
         self._load_submit_lock = threading.Lock()
         self._worker_lock = threading.Lock()
+        self._store_lock = threading.Lock()
+        self._load_submit_ready = threading.Event()
         self._load_submit_queue: queue.SimpleQueue[
             OffloadingConnectorMetadata | None
         ] = queue.SimpleQueue()
@@ -261,12 +263,12 @@ class OffloadingConnectorWorker:
             # Loads may still be reading chunks that stores reuse after a reset.
             flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
-                with self._worker_lock:
+                with self._worker_lock, self._store_lock:
                     self.worker.make_compute_wait(flushed_loads)
             for job in flushed:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
-                with self._worker_lock:
+                with self._worker_lock, self._store_lock:
                     self.worker.make_compute_wait(remaining)
 
             for job in unflushed_deferred:
@@ -278,7 +280,7 @@ class OffloadingConnectorWorker:
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
-        with self._worker_lock:
+        with self._store_lock:
             submitted = self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec)
         if not submitted:
             with self._load_submit_lock:
@@ -299,19 +301,34 @@ class OffloadingConnectorWorker:
         thread = self._load_submit_thread
         if thread is not None and thread.is_alive():
             return
-        self._load_submit_thread = threading.Thread(
-            target=self._load_submit_loop, name="kv-load-submit", daemon=True
-        )
-        self._load_submit_thread.start()
-
-    def _load_submit_loop(self) -> None:
         device_index = (
             torch.accelerator.current_device_index()
             if torch.cuda.is_available()
             else None
         )
-        if device_index is not None:
-            torch.accelerator.set_device_index(device_index)
+        self._load_submit_ready.clear()
+        self._load_submit_thread = threading.Thread(
+            target=self._load_submit_loop,
+            args=(device_index,),
+            name="kv-load-submit",
+            daemon=True,
+        )
+        self._load_submit_thread.start()
+        self._load_submit_ready.wait()
+        self._raise_load_submit_error()
+
+    def _load_submit_loop(self, device_index: int | None) -> None:
+        setup_failed = False
+        try:
+            if device_index is not None:
+                torch.accelerator.set_device_index(device_index)
+        except BaseException as error:
+            self._load_submit_error = error
+            setup_failed = True
+        finally:
+            self._load_submit_ready.set()
+        if setup_failed:
+            return
         while True:
             metadata = self._load_submit_queue.get()
             if metadata is None:
@@ -381,7 +398,7 @@ class OffloadingConnectorWorker:
                 req_id = self._finish_failed_load(job_id, load)
                 self._rejected_loads[req_id] = load
         if sync_job_ids:
-            with self._worker_lock:
+            with self._worker_lock, self._store_lock:
                 self.worker.wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
@@ -426,9 +443,13 @@ class OffloadingConnectorWorker:
             self._rejected_loads.clear()
         if not self._worker_lock.acquire(blocking=False):
             return set(), finished_recving
+        if not self._store_lock.acquire(blocking=False):
+            self._worker_lock.release()
+            return set(), finished_recving
         try:
             transfer_results = self.worker.get_finished()
         finally:
+            self._store_lock.release()
             self._worker_lock.release()
         for transfer_result in transfer_results:
             job_id = transfer_result.job_id
@@ -513,12 +534,14 @@ class OffloadingConnectorWorker:
     def shutdown(self) -> None:
         try:
             self._wait_for_load_submit()
-            self._stop_load_submit_thread()
         finally:
-            self._unsubmitted_store_jobs.clear()
-            self._load_jobs.clear()
-            self._load_error_block_ids.clear()
-            self._failed_recving.clear()
-            self._connector_worker_meta = OffloadingWorkerMetadata()
-            if self.worker is not None:
-                self.worker.shutdown()
+            try:
+                self._stop_load_submit_thread()
+            finally:
+                self._unsubmitted_store_jobs.clear()
+                self._load_jobs.clear()
+                self._load_error_block_ids.clear()
+                self._failed_recving.clear()
+                self._connector_worker_meta = OffloadingWorkerMetadata()
+                if self.worker is not None:
+                    self.worker.shutdown()
