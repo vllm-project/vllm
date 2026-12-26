@@ -956,6 +956,33 @@ def test_sparse_plan_in_tensors_past_the_int32_range(shape, box, indices, expect
     assert dst.flatten().nonzero().flatten().tolist() == expected
 
 
+def test_sparse_scatter_fused_path_falls_back_on_cpu():
+    from vllm.model_executor.kernels.sparse_scatter import scatter_full_box
+
+    dst = torch.zeros(8, dtype=torch.float32)
+    indices = torch.tensor([1, 6], dtype=torch.int32)
+    values = torch.tensor([2.0, 7.0])
+
+    assert not scatter_full_box(dst, indices, values, 0)
+    dst.index_copy_(0, indices.long(), values)
+    assert torch.equal(dst, torch.tensor([0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 7.0, 0.0]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_sparse_scatter_fused_path_matches_index_copy():
+    from vllm.model_executor.kernels.sparse_scatter import scatter_full_box
+
+    dst = torch.zeros(1025, device="cuda", dtype=torch.bfloat16)
+    expected = dst.clone()
+    indices = torch.tensor([1, 6, 1024], device="cuda", dtype=torch.int32)
+    values = torch.tensor([2.0, 7.0, 9.0], device="cuda", dtype=torch.float32)
+
+    expected.index_copy_(0, indices.long(), values.to(expected.dtype))
+    assert scatter_full_box(dst, indices, values, 0)
+    torch.accelerator.synchronize()
+    assert torch.equal(dst, expected)
+
+
 @pytest.mark.parametrize(
     ("case", "refusal"),
     [

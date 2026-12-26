@@ -33,6 +33,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.sparse_scatter import (
+    scatter_full_box,
+    scatter_partial_box_1d,
+    scatter_partial_box_2d,
+)
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
     load_checkpoint_weight_patches,
@@ -255,6 +260,20 @@ class SparsePlan:
 
     def __init__(self, plan: LoadPlan):
         self._flat: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+        self._fused_calls = 0
+        self._fused_elements = 0
+        self._index_copy_calls = 0
+        self._index_copy_elements = 0
+        self._loader_fallbacks = 0
+        self._loader_fallback_elements = 0
+        self._fused_skip_calls: defaultdict[str, int] = defaultdict(int)
+        self._fused_skip_elements: defaultdict[str, int] = defaultdict(int)
+        self._partial_box_nd_shape_calls: defaultdict[tuple[int, ...], int] = (
+            defaultdict(int)
+        )
+        self._partial_box_nd_shape_elements: defaultdict[tuple[int, ...], int] = (
+            defaultdict(int)
+        )
         # None: fallback; []: not needed on this rank; non-empty: (geometry, offset)
         self._writes: dict[str, list[tuple[tuple, int]] | None] = {}
         for name, entry in plan.entries.items():
@@ -282,6 +301,16 @@ class SparsePlan:
     ) -> None:
         """Apply validated sparse patches in order: direct names by scatter,
         fallbacks through `load_checkpoint_weight_patches`, unneeded skipped."""
+        self._fused_calls = 0
+        self._fused_elements = 0
+        self._index_copy_calls = 0
+        self._index_copy_elements = 0
+        self._loader_fallbacks = 0
+        self._loader_fallback_elements = 0
+        self._fused_skip_calls.clear()
+        self._fused_skip_elements.clear()
+        self._partial_box_nd_shape_calls.clear()
+        self._partial_box_nd_shape_elements.clear()
         groups: dict[tuple, list] = {}
         fallbacks: list[CheckpointWeightPatch] = []
         names: set[str] = set()
@@ -301,6 +330,39 @@ class SparsePlan:
                     (offset, patch.indices, patch.values)
                 )
         self._flush(model, groups, fallbacks)
+        logger.info(
+            "sparse scatter stats: fused=%d calls/%d elements, "
+            "index_copy=%d calls/%d elements, loader_fallback=%d/%d elements",
+            self._fused_calls,
+            self._fused_elements,
+            self._index_copy_calls,
+            self._index_copy_elements,
+            self._loader_fallbacks,
+            self._loader_fallback_elements,
+        )
+        if self._fused_skip_calls:
+            logger.info(
+                "sparse scatter fused skips: calls=%s, elements=%s",
+                dict(self._fused_skip_calls),
+                dict(self._fused_skip_elements),
+            )
+        if self._partial_box_nd_shape_elements:
+            top_shapes = sorted(
+                self._partial_box_nd_shape_elements.items(),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:10]
+            logger.info(
+                "sparse scatter partial-box ND top shapes: %s",
+                [
+                    {
+                        "shape": shape,
+                        "calls": self._partial_box_nd_shape_calls[shape],
+                        "elements": elements,
+                    }
+                    for shape, elements in top_shapes
+                ],
+            )
 
     def _flush(self, model, groups, fallbacks) -> None:
         for geometry, writes in groups.items():
@@ -317,6 +379,10 @@ class SparsePlan:
             self._scatter(geometry, chunk)
         groups.clear()
         if fallbacks:
+            self._loader_fallbacks += len(fallbacks)
+            self._loader_fallback_elements += sum(
+                patch.values.numel() for patch in fallbacks
+            )
             load_checkpoint_weight_patches(
                 model, fallbacks, validate_unique_indices=False
             )
@@ -326,7 +392,7 @@ class SparsePlan:
         key, shape, box, dst_shape, dst_stride = geometry
         if len(writes) == 1:
             offset: int | torch.Tensor = writes[0][0]
-            index = writes[0][1].long()  # bounds may pass 2**31
+            index = writes[0][1]
             values = writes[0][2]
         else:
             index = torch.cat([i for _, i, _ in writes]).long()
@@ -336,7 +402,33 @@ class SparsePlan:
                 torch.tensor([len(i) for _, i, _ in writes], device=index.device),
                 output_size=len(index),
             )
-        if box != tuple((0, n) for n in shape):  # keep what lands in the box
+        full_box = box == tuple((0, n) for n in shape)
+        if full_box and dst_stride != (1,):
+            self._fused_skip_calls["strided_destination"] += 1
+            self._fused_skip_elements["strided_destination"] += index.numel()
+        if (
+            not full_box
+            and len(shape) == 1
+            and dst_stride == (1,)
+            and scatter_partial_box_1d(self._flat[key], index, values, offset, box[0])
+        ):
+            self._fused_calls += 1
+            self._fused_elements += index.numel()
+            return
+        if (
+            not full_box
+            and len(shape) == 2
+            and dst_stride == (1,)
+            and scatter_partial_box_2d(
+                self._flat[key], index, values, offset, shape, box
+            )
+        ):
+            self._fused_calls += 1
+            self._fused_elements += index.numel()
+            return
+        if not full_box:
+            index = index.long()  # bounds may pass 2**31
+        if not full_box:  # keep what lands in the box
             coords = _unravel(index, shape)
             inside = [
                 (c >= a) & (c < b)
@@ -351,9 +443,39 @@ class SparsePlan:
             values = values[keep]
             if isinstance(offset, torch.Tensor):
                 offset = offset[keep]
+        if (
+            full_box
+            and dst_stride == (1,)
+            and scatter_full_box(self._flat[key], index, values, offset)
+        ):
+            self._fused_calls += 1
+            self._fused_elements += index.numel()
+            return
+        if full_box and dst_stride == (1,):
+            self._fused_skip_calls["kernel_unavailable"] += 1
+            self._fused_skip_elements["kernel_unavailable"] += index.numel()
+        elif not full_box:
+            if len(shape) != 2:
+                ndim = len(shape)
+                reason = f"partial_box_ndim_{ndim}"
+                self._partial_box_nd_shape_calls[shape] += 1
+                self._partial_box_nd_shape_elements[shape] += index.numel()
+            elif dst_stride != (1,):
+                reason = "partial_box_strided"
+            elif not self._flat[key].is_contiguous():
+                reason = "partial_box_noncontiguous_destination"
+            elif isinstance(offset, torch.Tensor) and not offset.is_contiguous():
+                reason = "partial_box_noncontiguous_offset"
+            else:
+                reason = "partial_box_kernel_rejected"
+            self._fused_skip_calls[reason] += 1
+            self._fused_skip_elements[reason] += index.numel()
+        index = index.long()  # bounds may pass 2**31
         for c, s in zip(_unravel(index, dst_shape), dst_stride):
             offset = (c * s if s != 1 else c) + offset
         flat = self._flat[key]
+        self._index_copy_calls += 1
+        self._index_copy_elements += index.numel()
         flat.index_copy_(0, offset, values.to(flat.dtype))
 
 
