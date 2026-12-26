@@ -7345,3 +7345,20 @@ def test_shared_mla_keys_isolate_incompatible_layouts(
         if base.token_dbs[g].store_layout.key_for(0, h)
         != other.token_dbs[g].store_layout.key_for(0, h)
     } == changed_groups
+
+
+@pytest.mark.parametrize(
+    ("rank", "stage_rank", "expected"),
+    [
+        (0, None, 0),
+        (3, None, 1),  # [PP, TP] layout, TP=2
+        # One stage per instance: worker ranks are stage-local.
+        (0, 2, 2),
+        (1, 1, 1),
+    ],
+)
+def test_resolve_store_pp_rank(rank, stage_rank, expected):
+    parallel_config = SimpleNamespace(
+        rank=rank, pipeline_parallel_size=3, pipeline_stage_rank=stage_rank
+    )
+    assert worker.resolve_store_pp_rank(parallel_config, ranks_per_stage=2) == expected
