@@ -368,7 +368,7 @@ class FlexibleArgumentParser(ArgumentParser):
                     "using `vllm serve`. i.e. `vllm serve <model> --<arg> <value>`."
                 )
 
-        if "--config" in args:
+        if any(arg == "--config" or arg.startswith("--config=") for arg in args):
             args = self._pull_args_from_config(args)
 
         def repl(match: re.Match) -> str:
@@ -548,15 +548,29 @@ class FlexibleArgumentParser(ArgumentParser):
         parsed by super().
 
         """
-        assert args.count("--config") <= 1, "More than one config file specified!"
+        config_indices = [
+            i
+            for i, arg in enumerate(args)
+            if arg == "--config" or arg.startswith("--config=")
+        ]
+        assert len(config_indices) <= 1, "More than one config file specified!"
 
-        index = args.index("--config")
-        if index == len(args) - 1:
-            raise ValueError(
-                "No config file specified! Please check your command-line arguments."
-            )
-
-        file_path = args[index + 1]
+        index = config_indices[0]
+        config_arg = args[index]
+        if config_arg.startswith("--config="):
+            file_path = config_arg.split("=", 1)[1]
+            if not file_path:
+                raise ValueError(
+                    "No config file specified! Please check your command-line arguments."
+                )
+            consumed = 1
+        else:
+            if index == len(args) - 1:
+                raise ValueError(
+                    "No config file specified! Please check your command-line arguments."
+                )
+            file_path = args[index + 1]
+            consumed = 2
 
         config_args = self.load_config_file(file_path)
 
@@ -568,7 +582,7 @@ class FlexibleArgumentParser(ArgumentParser):
         # of cli > config > defaults
         if args[0].startswith("-"):
             # No sub command (e.g., api_server entry point)
-            args = config_args + args[0:index] + args[index + 2 :]
+            args = config_args + args[0:index] + args[index + consumed :]
         elif args[0] == "serve" or args[:2] == ["snapshot", "create"]:
             model_index = 1 if args[0] == "serve" else 2
             model_in_cli = len(args) > model_index and not args[model_index].startswith(
@@ -588,7 +602,7 @@ class FlexibleArgumentParser(ArgumentParser):
                     args[: model_index + 1]
                     + config_args
                     + args[model_index + 1 : index]
-                    + args[index + 2 :]
+                    + args[index + consumed :]
                 )
             else:
                 # No model in CLI, use config if available
@@ -596,10 +610,10 @@ class FlexibleArgumentParser(ArgumentParser):
                     args[:model_index]
                     + config_args
                     + args[model_index:index]
-                    + args[index + 2 :]
+                    + args[index + consumed :]
                 )
         else:
-            args = [args[0]] + config_args + args[1:index] + args[index + 2 :]
+            args = [args[0]] + config_args + args[1:index] + args[index + consumed :]
 
         return args
 
