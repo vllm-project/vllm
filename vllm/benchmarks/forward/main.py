@@ -92,7 +92,9 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
     )
     parser.add_argument("--iters", type=int, default=20, help="Replays per sample.")
     parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--output-json", help="Write results to this file.")
+    parser.add_argument(
+        "--output-json", help="Write results to this file, after every case."
+    )
     parser.add_argument(
         "--profile-dir",
         help="After timing, trace a few replays of each case and write "
@@ -327,6 +329,7 @@ def main(args: argparse.Namespace) -> None:
                     case.name,
                     latency["sample_spread_pct"],
                 )
-    if world.rank == 0 and args.output_json:
-        with open(args.output_json, "w") as f:
-            json.dump(results, f, indent=2)
+            # Rewritten after every case: a failed or stopped run keeps finished cases.
+            if args.output_json:
+                with open(args.output_json, "w") as f:
+                    json.dump(results, f, indent=2)
