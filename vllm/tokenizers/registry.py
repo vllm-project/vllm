@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, assert_never, cast
 
 import huggingface_hub
+from tokenizers import Tokenizer
+from transformers.utils.hub import cached_file
 from typing_extensions import TypeVar
 
 from vllm import envs
@@ -286,6 +288,26 @@ def get_tokenizer(
         # config that get_config just loaded successfully so a concurrent Hub
         # cache refresh cannot invalidate the file between the two reads.
         kwargs.setdefault("config", config)
+
+        # Preserve Kanana-V's custom multimodal methods and its serialized BPE.
+        if (
+            model_type == "kanana-1.5-v"
+            and trust_remote_code
+            and kwargs.get("tokenizer_object") is None
+        ):
+            tokenizer_file = cached_file(
+                tokenizer_name,
+                "tokenizer.json",
+                revision=revision,
+                cache_dir=download_dir,
+                token=kwargs.get("token"),
+                subfolder=kwargs.get("subfolder", ""),
+                local_files_only=kwargs.get("local_files_only", False),
+                force_download=kwargs.get("force_download", False),
+                _raise_exceptions_for_missing_entries=False,
+            )
+            if tokenizer_file is not None:
+                kwargs["tokenizer_object"] = Tokenizer.from_file(tokenizer_file)
 
     tokenizer = tokenizer_cls_.from_pretrained(tokenizer_name, *args, **kwargs)
     # Report the Hub ID rather than the local snapshot it was loaded from
