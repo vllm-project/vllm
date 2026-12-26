@@ -1480,10 +1480,6 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 device=positions.device,
             )
 
-        # NOTE: Keep .clone() until fix in
-        # https://github.com/vllm-project/vllm/pull/22282
-        hidden_states = self_decoder_hidden_states.clone()
-
         num_padded = logits_indices_padded.size(0)
         self.positions[:num_padded].copy_(positions[logits_indices_padded])
         self.hidden_states[:num_padded].copy_(
@@ -1520,11 +1516,17 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         if num_logits_indices is not None:
             assert num_logits_indices > 0
+            selected_hidden_states = self.norm(cross_hidden_states[:num_logits_indices])
+            hidden_states = torch.zeros(
+                (batch_size, selected_hidden_states.size(-1)),
+                dtype=selected_hidden_states.dtype,
+                device=selected_hidden_states.device,
+            )
             hidden_states[logits_indices_padded[:num_logits_indices]] = (
-                cross_hidden_states[:num_logits_indices]
+                selected_hidden_states
             )
         else:
-            hidden_states = cross_hidden_states
+            hidden_states = self.norm(cross_hidden_states)
 
         return hidden_states
 
@@ -1538,15 +1540,13 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if self.fast_prefill_enabled:
-            hidden_states = self.fast_prefill_forward(
+            return self.fast_prefill_forward(
                 input_ids,
                 positions,
                 inputs_embeds,
                 per_layer_inputs,
                 **kwargs,
             )
-            hidden_states = self.norm(hidden_states)
-            return hidden_states
 
         # Normal (non-fast-prefill) path with PP support
         if get_pp_group().is_first_rank:
