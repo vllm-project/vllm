@@ -17,7 +17,8 @@ source .venv/bin/activate
 uv pip install -r requirements/lint.txt
 pre-commit install
 
-# Editable install with precompiled artifacts:
+# Editable install with precompiled artifacts (without an NVIDIA driver, `auto`
+# installs for CPU; pass a CUDA backend such as `cu132` to target GPUs):
 VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
 
 # Precompiled FlashInfer kernels; rerun whenever the FlashInfer version changes:
@@ -35,7 +36,7 @@ For C/C++ or CUDA changes, follow the [incremental compilation workflow](increme
 ## Tests
 
 ```bash
-# Install test dependencies (use cuda.in on non-x86_64):
+# Install test dependencies:
 uv pip install -r requirements/test/cuda.in
 
 # Run a specific test file:

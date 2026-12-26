@@ -75,7 +75,7 @@ indicatif = "0.18.4"
 itertools = "0.14.0"
 json5 = "1.3.8"
 libc = "0.2.177"
-llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "1ca0bd4993d1f38e59f220ebb217e7d548e76d89", default-features = false }
+llm-multimodal = { version = "2.1.0", default-features = false }
 memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"

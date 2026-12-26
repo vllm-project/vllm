@@ -69,7 +69,7 @@ def test_pooling_chat_uses_explicit_template_config(renderer: HfRenderer):
     )
     processor = PoolingIOProcessor(renderer.config, renderer, config)
 
-    request = ChatRequestOptionsMixin(chat_template="")
+    request = ChatRequestOptionsMixin()
     params = processor._resolve_chat_params(request.build_chat_params())
 
     assert params.chat_template == "pooling"
