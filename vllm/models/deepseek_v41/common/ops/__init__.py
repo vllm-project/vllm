@@ -26,6 +26,7 @@ from .cache_utils import (
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
     quantize_and_insert_k_cache,
+    remap_packed_sparse_indices,
 )
 from .indexer_k_store import indexer_k_norm_rope_store
 
@@ -39,4 +40,5 @@ __all__ = [
     "fused_inv_rope_fp8_quant",
     "indexer_k_norm_rope_store",
     "quantize_and_insert_k_cache",
+    "remap_packed_sparse_indices",
 ]
