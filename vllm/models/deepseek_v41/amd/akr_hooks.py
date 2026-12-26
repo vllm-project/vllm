@@ -49,7 +49,7 @@ def run_post_load(model: torch.nn.Module) -> None:
         (akr_mla.post_load, ("sparse_mla", "wo_a", "wo_b")),
         (akr_experts.post_load, ("fused_ep8",)),
         (akr_mhc.post_load, akr_mhc.MHC_ROUTES),
-        (akr_draft.post_load, ("lm_head", "main_proj")),
+        (akr_draft.post_load, ("lm_head", "draft_lm_head", "main_proj")),
         (akr_sample.post_load, ("markov",)),
     )
     # allocate fp32 unless a kernel asks for another dtype explicitly
