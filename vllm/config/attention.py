@@ -172,8 +172,9 @@ class AttentionConfig:
     DSA, Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an
     `fp8_ds_mla` KV cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both
     gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
-    DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
-    all-gathers the top-k back, with its attention sharded by head."""
+    DeepSeek-V4.1 and GLM-5.3-Flash on ROCm instead run a query-parallel
+    indexer: only the indexer prefill is split this way and the top-k
+    all-gathered back, with attention sharded by head."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded

@@ -1489,10 +1489,12 @@ def exchange_shardq_topk(
     prefill_metadata: DeepseekV32IndexerPrefillMetadata,
     topk_buffer: torch.Tensor,
     width: int,
+    num_ids: int = 0,
 ) -> None:
     """Each TP rank scored only its ShardQ slice of the prefill tokens, written
     compactly after the decode rows; for layers with `gather_shardq_topk`,
-    gather every rank's rows back into token order."""
+    gather every rank's rows back into token order. `num_ids` bounds the ids
+    written, `0` if unknown."""
     split = prefill_metadata.shardq_split
     if split is None or not _gathers_shardq_topk(k_cache_prefix):
         return
@@ -1500,7 +1502,13 @@ def exchange_shardq_topk(
     sizes = split.num_tokens_per_rank.tolist()
     group = get_tp_group()
     local = topk_buffer[start : start + sizes[group.rank_in_group], :width]
-    gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
+    # Halve the exchange where the ids and the -1 sentinel fit; RCCL has no
+    # int16.
+    narrow = 0 < num_ids <= torch.iinfo(torch.int16).max
+    send = local.to(torch.int16).view(torch.float16) if narrow else local.contiguous()
+    gathered = group.all_gatherv(send, dim=0, sizes=sizes)
+    if narrow:
+        gathered = gathered.view(torch.int16).to(topk_buffer.dtype)
     if (rows := prefill_metadata.shardq_rows) is None:
         rows = async_tensor_h2d(split.token_ids + start, device=topk_buffer.device)
         prefill_metadata.shardq_rows = rows
