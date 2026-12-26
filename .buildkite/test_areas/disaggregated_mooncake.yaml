@@ -19,6 +19,7 @@ steps:
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/v1/mooncake/
     - tests/v1/kv_connector/mooncake_integration/
+    - examples/disaggregated/mooncake_connector/
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
     - bash tests/v1/kv_connector/mooncake_integration/config_sweep_accuracy_test.sh

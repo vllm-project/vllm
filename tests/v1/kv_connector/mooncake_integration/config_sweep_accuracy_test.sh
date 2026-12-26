@@ -9,14 +9,17 @@ IMPORT_CANARY="tests/v1/kv_connector/mooncake_integration/test_mooncake_imports.
 echo "=== Running Mooncake import canary ==="
 python3 -m pytest -s -x "${IMPORT_CANARY}"
 
-# Symmetric TP configurations (default model: Qwen/Qwen3-0.6B).
-tp_configs=(
-  "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=1"
-  "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2"
-  "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=1 SLEEP_WAKE=1"
+# Keep the deterministic cold probes separate from the GSM8K configurations.
+tp1="GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=1"
+accuracy="TRANSFER_ONLY=0 MOONCAKE_MODE=request"
+configs=(
+  "$tp1 TRANSFER_ONLY=1 MOONCAKE_MODE=request"
+  "$tp1 TRANSFER_ONLY=1 MOONCAKE_MODE=layerwise"
+  "$tp1 TRANSFER_ONLY=1 MOONCAKE_MODE=pull"
+  "$tp1 $accuracy"
+  "GPU_MEMORY_UTILIZATION=0.6 PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2 $accuracy"
+  "$tp1 $accuracy SLEEP_WAKE=1"
 )
-
-configs=("${tp_configs[@]}")
 
 run_tests() {
   local label=$1
