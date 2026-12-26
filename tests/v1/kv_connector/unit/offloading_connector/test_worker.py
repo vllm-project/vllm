@@ -1198,7 +1198,10 @@ def test_preemption_non_writer_acks_in_handle_preemptions():
     assert wmeta is not None and wmeta.completed_jobs == {80: 1}
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_xpu()),
+    reason="Requires CUDA or XPU",
+)
 def test_preemption_store_runs_async_and_fences_on_later_reuse():
     """Flushed urgent stores fence compute before overwrite, and background
     preemption stores submitted in handle_preemptions() preserve source bytes
@@ -1254,7 +1257,10 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         worker.shutdown()
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_xpu()),
+    reason="Requires CUDA or XPU",
+)
 def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
     """A pre-reset deferred store must not overwrite a post-reset flushed store
     that reuses the same CPU chunk."""
@@ -1297,7 +1303,10 @@ def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
         worker.shutdown()
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_xpu()),
+    reason="Requires CUDA or XPU",
+)
 def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
     """A fresh store makes compute wait without blocking the host."""
     from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec

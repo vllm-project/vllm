@@ -239,15 +239,18 @@ steps:
     REPO: "vllm-ci-test-repo"
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
-    - vllm/
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
     - vllm/v1/kv_offload/
-    - tests/v1/kv_offload/
+    - tests/v1/kv_connector/unit/offloading_connector/
     - tests/v1/kv_connector/unit/test_offloading_connector.py
+    - tests/v1/kv_offload/
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s tests/v1/kv_offload &&
+      pytest -v -s tests/v1/kv_connector/unit/offloading_connector &&
       pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py'
   retry:
     automatic:
