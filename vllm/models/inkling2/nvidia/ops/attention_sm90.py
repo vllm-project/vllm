@@ -16,6 +16,7 @@ holds for every replay of a CUDA graph.
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -262,6 +263,20 @@ def _block_m(max_query_len: int, group: int) -> int:
     return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
 
 
+def _tiles(
+    max_query_len: int, group: int, max_block_m: int = 128
+) -> tuple[int, int, int]:
+    """`(BLOCK_M, BLOCK_N, num_warps)` for the batch's longest query."""
+    block_m = min(_block_m(max_query_len, group), max_block_m)
+    if envs.VLLM_BATCH_INVARIANT:
+        # The key tile sets a row's softmax order (row tiles and warps do
+        # not): keep decode's 128 keys whatever query shares the launch.
+        block_m = min(block_m, 64)
+        return block_m, 128, 8 if block_m == 64 else 4
+    block_n = 64 if block_m >= 128 else 128 if block_m <= 32 else 64
+    return block_m, block_n, 8 if block_m >= 128 else 4
+
+
 def rel_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
@@ -313,17 +328,20 @@ def rel_attention(
     sinks = q if sinks is None else sinks
     if lse is None:
         lse = out
-    block_m = _block_m(max_query_len, group)
-    num_stages = 2
-    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+    software_e4m3 = (
+        key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8()
+    )
+    if software_e4m3:
         # SM8x: software E4M3 decode at 2^-8 (K rescaled here, V in the
         # kernel). Its extra registers spill at BLOCK_M 128, and at 64 with
         # two stages.
         key_cache = key_cache.view(torch.uint8)
         value_cache = value_cache.view(torch.uint8)
         softmax_scale *= 256.0
-        block_m = min(block_m, 64)
-        num_stages = 1 if block_m == 64 else 2
+    block_m, block_n, num_warps = _tiles(
+        max_query_len, group, max_block_m=64 if software_e4m3 else 128
+    )
+    num_stages = 1 if software_e4m3 and block_m == 64 else 2
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -373,7 +391,7 @@ def rel_attention(
         DRAFT=draft,
         MODE=mode,
         BLOCK_M=block_m,
-        BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
-        num_warps=8 if block_m >= 128 else 4,
+        BLOCK_N=block_n,
+        num_warps=num_warps,
         num_stages=num_stages,
     )
