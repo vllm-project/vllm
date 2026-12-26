@@ -80,9 +80,6 @@ its configured endpoint: IPC when every engine it connects to runs on its node,
 and TCP on each engine's own node otherwise (under
 `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes).
 `Control.GetKvEventSources` lists the stream as a source with transport `grpc`.
-For [layout discovery](../../docs/features/automatic_prefix_caching.md#discovering-the-prefix-layout-over-grpc),
-match each `kv_routing_capabilities_json` entry to its ZMQ source by rank and
-publisher topic. Use an explicit layout for missing or unsupported reports.
 
 The stream carries live batches only, from the next one the engine publishes;
 the frontend keeps no history and does not replay. As with a ZMQ subscriber, a

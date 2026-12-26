@@ -487,10 +487,9 @@ reset waits at most 60 seconds.
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
 - `lookup_timeout_s` (float): Maximum wait for a prefix lookup, including executor queue time. Default: `1.0` seconds.
 - `lookup_rpc_port` (int): Custom port for the ZMQ lookup RPC socket. Default: `0`.
-- Set `advertise_store_lookup_layout` to `true` in `kv_connector_extra_config` to enable
-  [gRPC discovery](automatic_prefix_caching.md#discovering-the-prefix-layout-over-grpc) with a static Master (`host:port`).
-  Leave `MC_MS_AUTO_DISC` unset. Enable this only on a trusted network.
-  gRPC clients can see the Master address, tenant ID and object key prefixes.
+- `advertise_store_lookup_layout` (bool) defaults to `false`. Enable only with a static
+  Master (`host:port`) on a trusted network. This shares the Master address, tenant ID
+  and object key prefixes with gRPC clients.
 - `custom_mem_pool` (str): Optional Mooncake allocator for the GPU KV cache.
   `"NVLINK"` is used in the [EGM deployment example](#standalone-egm-over-nvlink);
   `"BAREX"` selects the BAR-exposed allocator. Unset by default. Both are

@@ -119,21 +119,6 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
-## Discovering the prefix layout over gRPC
-
-To let a KV-aware router discover the layout, start the [Rust frontend](../usage/security.md#grpc-interface)
-on a trusted network with a fresh event topic for each worker start.
-
-```bash
-VLLM_USE_RUST_FRONTEND=1 VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0 \
-vllm serve "$MODEL" --grpc-port 50051 --enable-prefix-caching \
-  --prefix-caching-hash-algo sha256_cbor \
-  --kv-events-config "{\"enable_kv_cache_events\":true,\"topic\":\"$(uuidgen)\",\"replay_endpoint\":\"tcp://*:5558\"}"
-```
-
-Point the router at `grpc://<worker-host>:50051`. If `Control.GetKvEventSources`
-returns no layout, configure it manually.
-
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:
