@@ -110,7 +110,15 @@ class ThinkingBudgetState:
             self.thinking_token_budget.copy_to_uva()
             self._budget_dirty = False
 
-    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> None:
+    def apply(
+        self,
+        logits: torch.Tensor,
+        ctx: LogitsContext,
+        vocab_start: int = 0,
+        vocab_size: int | None = None,
+    ) -> None:
+        """Forces the end marker where the budget is spent. `logits` may hold
+        only the vocabulary columns [vocab_start, vocab_start + vocab_size)."""
         idx_mapping_np = ctx.idx_mapping_np
         if not self.enabled or not np.any(self.use_thinking_budget[idx_mapping_np]):
             return
@@ -130,6 +138,8 @@ class ThinkingBudgetState:
             self.reasoning_start_token_ids,
             self.natural_reasoning_end_token_ids,
             self.reasoning_end_token_ids,
+            vocab_start,
+            vocab_size,
         )
 
 
@@ -266,6 +276,9 @@ def _thinking_budget_kernel(
     reasoning_start_token_ids_ptr,
     natural_reasoning_end_token_ids_ptr,
     reasoning_end_token_ids_ptr,
+    vocab_start,
+    vocab_size,
+    force_value,
     START_LEN: tl.constexpr,
     NATURAL_END_LEN: tl.constexpr,
     END_LEN: tl.constexpr,
@@ -361,8 +374,9 @@ def _thinking_budget_kernel(
             if prefix_match:
                 end_prefix_len = prefix_len
 
-    force_token_id = tl.load(reasoning_end_token_ids_ptr + end_prefix_len)
-    tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
+    col = tl.load(reasoning_end_token_ids_ptr + end_prefix_len) - vocab_start
+    if (col >= 0) & (col < vocab_size):
+        tl.store(logits_ptr + token_idx * logits_stride + col, force_value)
 
 
 def apply_thinking_budget(
@@ -380,6 +394,8 @@ def apply_thinking_budget(
     reasoning_start_token_ids: torch.Tensor,
     natural_reasoning_end_token_ids: torch.Tensor,
     reasoning_end_token_ids: torch.Tensor,
+    vocab_start: int = 0,
+    vocab_size: int | None = None,
 ) -> None:
     num_tokens = logits.shape[0]
     start_len = reasoning_start_token_ids.shape[0]
@@ -418,6 +434,10 @@ def apply_thinking_budget(
         reasoning_start_token_ids,
         natural_reasoning_end_token_ids,
         reasoning_end_token_ids,
+        vocab_start,
+        logits.shape[-1] if vocab_size is None else vocab_size,
+        # Finite in the logits' dtype (FP16 logits of vocab-sharded verification).
+        min(1.0e9, torch.finfo(logits.dtype).max),
         START_LEN=start_len,
         NATURAL_END_LEN=natural_end_len,
         END_LEN=end_len,

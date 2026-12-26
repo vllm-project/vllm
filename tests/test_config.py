@@ -2039,6 +2039,96 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
         VllmConfig._validate_batch_sharded_sampling(config)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "speculative_overrides", "message"),
+    [
+        ({"tensor_parallel_size": 1}, {}, "tensor_parallel_size is 1"),
+        (
+            {"enable_batch_sharded_sampling": True},
+            {},
+            "batch-sharded sampling is enabled",
+        ),
+        (
+            {"prefill_context_parallel_size": 2},
+            {},
+            "prefill context parallelism is enabled",
+        ),
+        ({}, {"rejection_sample_method": "fly"}, "FLy .* is configured"),
+        (
+            {},
+            {
+                "rejection_sample_method": "synthetic",
+                "synthetic_acceptance_rates": [0.5, 0.5, 0.5],
+                "fly_window_size": 1,
+            },
+            "FLy .* is configured",
+        ),
+        (
+            {},
+            {"enable_adaptive_verification": True},
+            "adaptive verification is enabled",
+        ),
+        ({"use_fp64_gumbel": True}, {}, "use_fp64_gumbel is set"),
+        ({"enable_trace_replay": True}, {}, "enable_trace_replay is set"),
+        (
+            {
+                "return_sampling_mask": True,
+                "logprobs_mode": "processed_logprobs",
+            },
+            {},
+            "return_sampling_mask is set",
+        ),
+        (
+            {"enable_lora": True, "enable_lora_embedding_modules": True},
+            {},
+            "incompatible with lm_head LoRA",
+        ),
+    ],
+)
+def test_vocab_sharded_verification_refusals(
+    monkeypatch, overrides, speculative_overrides, message
+):
+    """Every configuration the sharded verifier cannot serve is refused when
+    the config is built, naming the blocker."""
+    from vllm.engine.arg_utils import EngineArgs
+
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    kwargs = {
+        "model": "Qwen/Qwen3-0.6B",
+        "tensor_parallel_size": 2,
+        "speculative_config": {
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "vocab_sharded_verification": True,
+            **speculative_overrides,
+        },
+        **overrides,
+    }
+    with pytest.raises(ValueError, match=message):
+        EngineArgs(**kwargs).create_engine_config()
+
+
+def test_vocab_sharded_verification_refuses_watermarking(monkeypatch):
+    """Watermarked speculative decoding is only served by drafters that need
+    their own checkpoints, so the config is built first and watermarked after."""
+    from vllm.config.watermarking import WatermarkConfig
+    from vllm.engine.arg_utils import EngineArgs
+
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    config = EngineArgs(
+        model="Qwen/Qwen3-0.6B",
+        tensor_parallel_size=2,
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "vocab_sharded_verification": True,
+        },
+    ).create_engine_config()
+    config.watermark_config = WatermarkConfig(key=1)
+    with pytest.raises(ValueError, match="watermarking is configured"):
+        config._validate_vocab_sharded_verification()
+
+
 @pytest.mark.parametrize("target_modules", [None, ["o_proj"]])
 def test_batch_sharded_sampling_allows_lora_without_lm_head_target(target_modules):
     lora_config = LoRAConfig(
