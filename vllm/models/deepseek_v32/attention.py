@@ -655,6 +655,8 @@ class DeepseekV32Attention(MLAAttention):
         if num_actual == 0:
             output.zero_()
             return
+        if self.hisparse_cache is not None:
+            self.hisparse_cache.finish_kv_update()
 
         if not sequence_parallel and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
