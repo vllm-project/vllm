@@ -6,6 +6,7 @@ This is similar in concept to the `asyncio` module.
 """
 
 import asyncio
+import concurrent.futures
 import contextlib
 from asyncio import FIRST_COMPLETED, AbstractEventLoop, Future, Task
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -39,6 +40,35 @@ def make_async(
         loop = asyncio.get_event_loop()
         p_func = partial(func, *args, **kwargs)
         return loop.run_in_executor(executor=executor, func=p_func)
+
+    return _async_wrapper
+
+
+def make_async_with_cleanup(
+    func: Callable[P, T],
+    executor: ThreadPoolExecutor,
+    on_abandoned: Callable[[T], None],
+) -> Callable[P, Awaitable[T]]:
+    """Like `make_async`, but clean up after a cancelled caller.
+
+    Cancelling the caller cannot stop a function that already runs. In that case,
+    `on_abandoned` gets the result that the caller never receives. If the function
+    is still running, this happens before the same thread starts its next one.
+    """
+
+    def _on_done(future: concurrent.futures.Future[T]) -> None:
+        if not future.cancelled() and future.exception() is None:
+            on_abandoned(future.result())
+
+    async def _wait(future: concurrent.futures.Future[T]) -> T:
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.add_done_callback(_on_done)
+            raise
+
+    def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Awaitable[T]:
+        return _wait(executor.submit(func, *args, **kwargs))
 
     return _async_wrapper
 
