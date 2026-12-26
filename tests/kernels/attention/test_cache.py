@@ -1043,7 +1043,7 @@ def _fill_mla_cache(cache: torch.Tensor, kv_cache_dtype: str):
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS_MLA)
 @pytest.mark.parametrize("block_size", BLOCK_SIZES_MLA)
 @pytest.mark.parametrize("num_blocks", NUM_BLOCKS_MLA)
-@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dtype", [*DTYPES, torch.float16])
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", CUDA_DEVICES)
 @pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
@@ -1205,7 +1205,6 @@ def test_concat_and_cache_mla_grouped(
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS_MLA)
 @pytest.mark.parametrize("block_size", BLOCK_SIZES_MLA)
 @pytest.mark.parametrize("num_blocks", NUM_BLOCKS_MLA)
-@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", CUDA_DEVICES)
 @torch.inference_mode()
@@ -1215,14 +1214,12 @@ def test_concat_and_cache_ds_mla(
     num_tokens: int,
     block_size: int,
     num_blocks: int,
-    dtype: torch.dtype,
     seed: int,
     device: str,
 ) -> None:
-    if dtype.itemsize != 2:
-        pytest.skip("ds_mla only supports 16-bit input")
     if kv_lora_rank != 512:
         pytest.skip("fp8_ds_mla requires kv_lora_rank == 512")
+    dtype = torch.bfloat16
     kv_cache_dtype = "fp8_ds_mla"
     set_random_seed(seed)
     torch.set_default_device(device)
@@ -1387,6 +1384,31 @@ def test_concat_and_cache_ds_mla_nope(
                 torch.zeros(1, dtype=torch.int32, device=device),
                 1,
             )
+
+
+@pytest.mark.parametrize("entry_size,pe_dim", [(528, 0), (656, 0), (656, 64)])
+@pytest.mark.parametrize(
+    "kv_dtype,pe_dtype",
+    [
+        (torch.float16, torch.bfloat16),
+        (torch.bfloat16, torch.float16),
+        (torch.float16, torch.float16),
+    ],
+    ids=str,
+)
+def test_concat_and_cache_ds_mla_rejects_fp16(
+    entry_size: int, pe_dim: int, kv_dtype: torch.dtype, pe_dtype: torch.dtype
+) -> None:
+    with torch.device("cuda"):
+        kv_c = torch.ones(1, 512, dtype=kv_dtype)
+        k_pe = torch.ones(1, pe_dim, dtype=pe_dtype)
+        storage = torch.full((1, 2, entry_size + 16), 0xFF, dtype=torch.uint8)
+        cache = storage[..., :entry_size]
+        with pytest.raises(RuntimeError, match="bfloat16"):
+            ops.concat_and_cache_mla(
+                kv_c, k_pe, cache, torch.tensor([0]), "fp8_ds_mla", torch.tensor(1.0)
+            )
+        assert (storage == 0xFF).all()
 
 
 # Bytes per token for the nvfp4_ds_mla cache layout (see flashmla_sparse.py).
