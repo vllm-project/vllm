@@ -9,16 +9,23 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import (
+    as_pipeline_stage,
+    as_single_stage,
+    make_stage_configs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
     _RankContext,
     _verify_tiling,
+    canonical_row,
     derive_canonical_mappings,
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -39,13 +46,13 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
-    # block_size=4, head_dim=64, int8
+def _full_spec(num_kv_heads: int = 2, head_size: int = 64, **kwargs) -> AttentionSpec:
+    # block_size=4, int8
     return TritonAttentionBackend.customize_spec(
         AttentionSpec(
             block_size=4,
             num_kv_heads=num_kv_heads,
-            head_size=64,
+            head_size=head_size,
             dtype=torch.int8,
             **kwargs,
         )
@@ -544,12 +551,14 @@ def test_fail_closed_cases():
 
 
 def test_opaque_fallback_places_page_whole():
-    mapping = _opaque_fallback_mapping(1024, 4, 2)
+    mapping = _opaque_fallback_mapping(1024, _ctx(2, tp=4))
     assert mapping.canonical_page_size_bytes == 4096
     assert not mapping.parallelism_agnostic
     assert _triples(mapping.runs) == [(0, 2048, 1024)]
     assert mapping.num_writers == 1
-    _verify_tiling("opaque", [_opaque_fallback_mapping(1024, 4, r) for r in range(4)])
+    _verify_tiling(
+        "opaque", [_opaque_fallback_mapping(1024, _ctx(r, tp=4)) for r in range(4)]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -563,17 +572,18 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config.parallel_config.decode_context_parallel_size = dcp
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.cp_kv_cache_interleave_size = interleave
+    config.parallel_config.pipeline_parallel_size = pp
     config.parallel_config.world_size = pp * tp * pcp
     config.parallel_config.rank = 0
     config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
     return config
 
 
-def _kv_cache_config(groups):
-    config = MagicMock()
-    config.kv_cache_groups = groups
-    config.num_blocks = NUM_BLOCKS
-    return config
+def _kv_cache_config(groups) -> KVCacheConfig:
+    config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    return as_single_stage(config)
 
 
 def test_derive_mixed_model_with_dcp():
@@ -611,9 +621,105 @@ def test_derive_refuses_foreign_worker_groups():
     attn_spec = _full_spec()
     kv_cache_config = _kv_cache_config([make_kv_cache_group(["attn"], attn_spec)])
     kv_caches = {"attn": _split_nhd_cache(attn_spec)}
-    assert (
-        derive_canonical_mappings(
-            _vllm_config(tp=2, pp=2, total_kv_heads=4), kv_cache_config, kv_caches
-        )
-        == {}
+    config = _vllm_config(tp=2, pp=2, total_kv_heads=4)
+    # An external launcher's workers include its data-parallel replicas.
+    config.parallel_config.world_size *= 2
+    assert derive_canonical_mappings(config, kv_cache_config, kv_caches) == {}
+
+
+@pytest.mark.parametrize(
+    "tp,dcp,total_heads,kept",
+    [(4, 1, 8, True), (4, 1, 2, False), (4, 2, 1, False)],
+    ids=["sharded", "replicated", "dcp"],
+)
+def test_unrecognized_layout_needs_its_slot_size(tp, dcp, total_heads, kept):
+    """A certified layer whose page layout is not recognized falls back to one
+    opaque page per rank. Its slot is sized for the certified page, so the
+    layer keeps a mapping only when the opaque page has that size; otherwise
+    it has none and the canonical layout refuses to start."""
+    spec = _full_spec(num_kv_heads=max(1, total_heads // tp))
+    groups = [make_kv_cache_group(["attn"], spec)]
+    config = _vllm_config(tp=tp, dcp=dcp, total_kv_heads=total_heads)
+    cache = torch.zeros(
+        2 * NUM_BLOCKS,
+        2,
+        spec.block_size // 2,
+        spec.num_kv_heads,
+        spec.head_size,
+        dtype=torch.int8,
     )
+    mappings = derive_canonical_mappings(
+        config, _kv_cache_config(groups), {"attn": cache}
+    )
+    assert ("attn" in mappings) is kept
+    if kept:
+        assert not mappings["attn"].parallelism_agnostic
+        assert (mappings["attn"].canonical_page_size_bytes,) == canonical_row(
+            config, groups
+        )
+
+
+@pytest.mark.parametrize("total_heads", [1, 2], ids=["replicated", "sharded"])
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
+    """Under every PP x TP topology, a layer's canonical page lies in the slot
+    of its position in its group, and the ranks of its stage store and load it
+    as the same bytes. A chunk holds one group, so the second group's smaller
+    pages share the first group's slots."""
+    group_layers = (("a0", "a1", "a2"), ("b0", "b1"))
+    head_sizes = (64, 32)
+    layers = sum(group_layers, ())
+    stage_layers = {1: [set(layers)], 2: [{"a0", "b0", "a1"}, {"a2", "b1"}]}
+
+    def model_groups(tp: int):
+        heads = max(1, total_heads // tp)
+        return [
+            make_kv_cache_group(list(names), _full_spec(heads, size))
+            for names, size in zip(group_layers, head_sizes)
+        ]
+
+    def page(name: str, heads) -> bytes:
+        """`_reference_page`, distinct for each layer."""
+        size = head_sizes[0 if name in group_layers[0] else 1]
+        reference = _reference_page(form, range(4), heads, size)
+        return bytes((value + 17 * layers.index(name)) % 256 for value in reference)
+
+    single_rank = _vllm_config(total_kv_heads=total_heads)
+    largest_page = len(page("a0", range(total_heads)))
+    assert canonical_row(single_rank, model_groups(1)) == (largest_page,) * 3
+
+    for pp, tp in ((1, 1), (1, 2), (2, 1), (2, 2)):
+        global_groups = model_groups(tp)
+        model = KVCacheConfig(
+            num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=global_groups
+        )
+        stages = make_stage_configs(
+            as_pipeline_stage(model, global_groups, stage_layers[pp])
+        )
+        local_heads = max(1, total_heads // tp)
+        stored: dict[str, list] = {name: [] for name in layers}
+        for rank in range(pp * tp):
+            config = _vllm_config(tp=tp, pp=pp, total_kv_heads=total_heads)
+            config.parallel_config.rank = rank
+            kv_cache_config = stages[rank // tp]
+            caches = {
+                name: CACHE_BUILDERS[form](spec)
+                for group in kv_cache_config.kv_cache_groups
+                for name, spec in group.kv_cache_specs.items()
+            }
+            mappings = derive_canonical_mappings(config, kv_cache_config, caches)
+            assert mappings.keys() == caches.keys()
+            shard = rank % tp // max(1, tp // total_heads)
+            heads = range(shard * local_heads, (shard + 1) * local_heads)
+            for name, mapping in mappings.items():
+                local = page(name, heads)
+                assert _load_one(mapping, page(name, range(total_heads))) == local
+                stored[name].append((mapping, local))
+        for names in group_layers:
+            for slot, name in enumerate(names):
+                mappings, pages = zip(*stored[name])
+                canonical = page(name, range(total_heads))
+                assert {mapping.slot for mapping in mappings} == {slot}
+                assert _store_all(mappings, pages, len(canonical)) == canonical, (
+                    f"PP{pp} x TP{tp}: {name}"
+                )

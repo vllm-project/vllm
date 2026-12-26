@@ -59,9 +59,11 @@ def test_direct_descriptors(device_to_cpu: bool) -> None:
     np.testing.assert_array_equal(sizes, [PAGE, PAGE])
 
 
+@pytest.mark.parametrize("slot", [0, 1])
 @pytest.mark.parametrize("device_to_cpu", [True, False])
-def test_canonical_descriptors(device_to_cpu: bool) -> None:
-    """A canonical page maps two local fragments onto two canonical fragments."""
+def test_canonical_descriptors(device_to_cpu: bool, slot: int) -> None:
+    """A canonical page maps two local fragments onto two canonical fragments
+    in the rows of its slot."""
     mapping = CanonicalPageMapping(
         canonical_page_size_bytes=0x20,
         local_page_size_bytes=0x40,
@@ -78,17 +80,21 @@ def test_canonical_descriptors(device_to_cpu: bool) -> None:
         num_writers=1,
         writer_index=0,
         parallelism_agnostic=True,
+        slot=slot,
     )
     ref = CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=0x40, mapping=mapping)
-    rows = TensorRows(base=0x1000, stride=0x40, size=0x40, num_rows=4)
-    planner = CopyPlanner([rows], 1, [[ref]], device_to_cpu, canonical_layout=True)
+    rows = [
+        TensorRows(base=base, stride=0x40, size=0x40, num_rows=4)
+        for base in (0x1000, 0x5000)
+    ]
+    planner = CopyPlanner(rows, 1, [[ref]], device_to_cpu, canonical_layout=True)
 
     src, dst, sizes = _plan(
         planner, _device_ptrs(0x2000, size=0x40), CPULoadStoreSpec([0])
     )
 
     local = np.array([0x2000, 0x2020], dtype=np.uint64)
-    canonical = np.array([0x1000, 0x1010], dtype=np.uint64)
+    canonical = rows[slot].base + np.array([0, 0x10], dtype=np.uint64)
     expected_src, expected_dst = (
         (local, canonical) if device_to_cpu else (canonical, local)
     )
