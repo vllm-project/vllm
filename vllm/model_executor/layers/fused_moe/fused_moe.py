@@ -116,6 +116,8 @@ def fused_moe_kernel_gptq_awq(
     # int4_w4a16 only.
     USE_TD: tl.constexpr = False,
     use_shuffle_w4a16: tl.constexpr = False,
+    USE_RDNA_AWQ_FAST_PATH: tl.constexpr = False,
+    USE_A32: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -189,6 +191,96 @@ def fused_moe_kernel_gptq_awq(
             BLOCK_SIZE_N,
             compute_type,
         )
+        return
+
+    if (
+        USE_RDNA_AWQ_FAST_PATH
+        and use_int4_w4a16
+        and has_zp
+        and not use_shuffle_w4a16
+        and not USE_TD
+        and block_k_diviable
+        and group_size == BLOCK_SIZE_K
+        and stride_ak == 1
+        and (compute_type == tl.float16 or compute_type == tl.bfloat16)
+    ):
+        # Fast path: one quantization group per K iteration. Scale / zero-point
+        # are [BN] vector loads and weights are loaded as contiguous nibble
+        # pairs along K (low nibble = even k, high nibble = odd k).
+        offs_n32 = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+        offs_kh = tl.arange(0, BLOCK_SIZE_K // 2).to(tl.int64)
+        # A is contiguous along K (stride_ak == 1): when USE_A32 is True
+        # (BLOCK_SIZE_M >= 32 and even stride_am, resolved at launch time),
+        # read it as int32 words holding (even, odd) 16-bit pairs.
+        a_row = a_ptr + (offs_token[:, None] // top_k * stride_am)
+        a_e_ptrs = a_row + (offs_kh[None, :] * 2) * stride_ak
+        a_o_ptrs = a_e_ptrs + stride_ak
+        a32_ptrs = (
+            a_ptr.to(tl.pointer_type(tl.int32))
+            + (offs_token[:, None] // top_k * (stride_am // 2))
+            + offs_kh[None, :]
+        )
+        b_base = b_ptr + off_experts * stride_be
+        b_ptrs = b_base + offs_kh[:, None] * stride_bk + offs_n32[None, :] * stride_bn
+        s_ptrs = b_scale_ptr + off_experts * stride_bse + offs_n32 * stride_bsn
+        z_ptrs = b_zp_ptr + off_experts * stride_bze + (offs_n32 // 2) * stride_bzn
+        z_shift = (offs_n32 % 2) * 4
+        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        for k in range(0, K // BLOCK_SIZE_K):
+            if USE_A32:
+                a_w = tl.load(a32_ptrs, mask=token_mask[:, None], other=0)
+                a_e_i = (a_w & 0xFFFF).to(tl.int16)
+                a_o_i = (a_w >> 16).to(tl.int16)
+                if compute_type == tl.float16:
+                    a_e = a_e_i.to(tl.float16, bitcast=True)
+                    a_o = a_o_i.to(tl.float16, bitcast=True)
+                else:
+                    a_e = a_e_i.to(tl.bfloat16, bitcast=True)
+                    a_o = a_o_i.to(tl.bfloat16, bitcast=True)
+            else:
+                a_e = tl.load(a_e_ptrs, mask=token_mask[:, None], other=0.0)
+                a_o = tl.load(a_o_ptrs, mask=token_mask[:, None], other=0.0)
+            bq = tl.load(b_ptrs)
+            sc = tl.load(s_ptrs + k * stride_bsk).to(tl.float32)
+            zp = tl.load(z_ptrs + k * stride_bzk)
+            zp = ((zp >> z_shift) & 0xF).to(tl.float32)
+            # Scale / zero-point are constant over the group (= this K block),
+            # so factor them out of the weight tile:
+            #   sum_k a_k (q_k - zp) sc = sc * (sum_k a_k q_k - zp * sum_k a_k)
+            if compute_type == tl.float16:
+                MAGIC: tl.constexpr = 0x6400
+                MVAL: tl.constexpr = 1024.0
+                bq16 = bq.to(tl.int16)
+                lo = ((bq16 & 0xF) | MAGIC).to(tl.float16, bitcast=True)
+                hi = ((bq16 >> 4) | MAGIC).to(tl.float16, bitcast=True)
+            else:
+                MAGIC: tl.constexpr = 0x4300
+                MVAL: tl.constexpr = 128.0
+                bq16 = bq.to(tl.int16)
+                lo = ((bq16 & 0xF) | MAGIC).to(tl.bfloat16, bitcast=True)
+                hi = ((bq16 >> 4) | MAGIC).to(tl.bfloat16, bitcast=True)
+            zp = zp + MVAL
+            t = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            t = tl.dot(a_e, lo, acc=t)
+            t = tl.dot(a_o, hi, acc=t)
+            asum = tl.sum(a_e.to(tl.float32) + a_o.to(tl.float32), 1)
+            acc += (t - asum[:, None] * zp[None, :]) * sc[None, :]
+            if USE_A32:
+                a32_ptrs += BLOCK_SIZE_K // 2
+            else:
+                a_e_ptrs += BLOCK_SIZE_K * stride_ak
+                a_o_ptrs += BLOCK_SIZE_K * stride_ak
+            b_ptrs += (BLOCK_SIZE_K // 2) * stride_bk
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token, mask=token_mask, other=0
+            )
+            acc = acc * moe_weight[:, None]
+        acc = acc.to(compute_type)
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+        c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+        c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+        tl.store(c_ptrs, acc, mask=c_mask)
         return
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
@@ -888,6 +980,25 @@ def invoke_fused_moe_wna16_triton_kernel(
     if use_td:
         set_triton_allocator(A.device)
 
+    use_rdna_awq_fast_path = False
+    if (
+        use_int4_w4a16
+        and B_zp is not None
+        and not use_td
+        and block_shape[1] >= 64  # slower than the generic path with 32
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx11, on_gfx12x
+
+        # On gfx11 the fast path is several times slower than the generic one with
+        # tiles of more than 16 rows.
+        use_rdna_awq_fast_path = on_gfx12x() or (
+            on_gfx11() and config["BLOCK_SIZE_M"] <= 16
+        )
+    use_a32 = (
+        use_rdna_awq_fast_path and config["BLOCK_SIZE_M"] >= 32 and A.stride(0) % 2 == 0
+    )
+
     fused_moe_kernel_gptq_awq[grid](
         A,
         B,
@@ -924,6 +1035,8 @@ def invoke_fused_moe_wna16_triton_kernel(
         use_int4_w4a16=use_int4_w4a16,
         use_int8_w8a16=use_int8_w8a16,
         USE_TD=use_td,
+        USE_RDNA_AWQ_FAST_PATH=use_rdna_awq_fast_path,
+        USE_A32=use_a32,
         **config,
     )
 
@@ -1632,6 +1745,7 @@ def get_default_config(
     topk: int,
     dtype: str | None,
     block_shape: list[int] | None = None,
+    has_zp: bool = False,
 ) -> dict[str, int]:
     if envs.VLLM_BATCH_INVARIANT:
         return get_batch_invariant_moe_config(E, N, K, dtype, block_shape)
@@ -1691,6 +1805,40 @@ def get_default_config(
             config = {"BLOCK_SIZE_M": 32, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
         else:
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
+        if (
+            not use_moe_wna16_cuda
+            and dtype == "int4_w4a16"
+            and has_zp
+            and block_shape[1] in (64, 128)
+            and K % block_shape[1] == 0
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import on_gfx11, on_gfx12x
+
+            if on_gfx12x():
+                # One quantization group per K iteration (fast path in the
+                # kernel); tiles tuned per batch regime on gfx12.
+                config["BLOCK_SIZE_K"] = block_shape[1]
+                config["num_warps"] = 4
+                config["num_stages"] = 1
+                if M <= 40:
+                    config["BLOCK_SIZE_N"] = 128
+                elif M < 2048:
+                    config["BLOCK_SIZE_M"] = 16
+                    config["BLOCK_SIZE_N"] = 256
+                else:
+                    config["BLOCK_SIZE_M"] = 32
+                    config["BLOCK_SIZE_N"] = 128
+                    config["num_stages"] = 2
+            elif on_gfx11() and M < 2048:
+                # One quantization group per K iteration (fast path in the
+                # kernel). It only pays off with 16-row tiles on gfx11, and no
+                # longer beats the generic tiles for larger batches.
+                config["BLOCK_SIZE_M"] = min(16, config["BLOCK_SIZE_M"])
+                config["BLOCK_SIZE_N"] = 64 if M <= 40 else 128
+                config["BLOCK_SIZE_K"] = block_shape[1]
+                config["num_warps"] = 4
+                config["num_stages"] = 1
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
         # Tile sizes scale with batch: small batches are memory-bound
@@ -1793,11 +1941,15 @@ def try_get_optimal_moe_config(
     dtype: str | None,
     M: int,
     block_shape: list[int] | None = None,
+    has_zp: bool = False,
 ) -> dict[str, int]:
     config = _get_configured_moe_config(w2_shape, dtype, M, block_shape)
     if config is None:
         E, N = _moe_config_shape(w2_shape, dtype)
-        config = get_default_config(M, E, N, w1_shape[2], top_k, dtype, block_shape)
+        K = w1_shape[2] * 2 if dtype == "int4_w4a16" else w1_shape[2]
+        config = get_default_config(
+            M, E, N, K, top_k, dtype, block_shape, has_zp=has_zp
+        )
     return config
 
 
@@ -2107,6 +2259,7 @@ def fused_experts_impl(
         top_k_num,
         config_dtype,
         block_shape=block_shape,
+        has_zp=w1_zp is not None,
     )
 
     config = get_config_func(M)

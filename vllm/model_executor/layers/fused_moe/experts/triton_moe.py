@@ -941,6 +941,7 @@ class TritonWNA16Experts(TritonExperts):
             self.quant_config.config_name(hidden_states.dtype),
             num_tokens,
             block_shape=self.block_shape,
+            has_zp=self.quant_config.w1_zp is not None,
         )
 
         if hidden_states.dtype == torch.bfloat16:
