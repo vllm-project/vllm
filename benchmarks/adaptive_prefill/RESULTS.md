@@ -256,3 +256,32 @@ pass.
 
 Still not run: `markdownlint-cli2` (needs Node.js, not installed in this
 sandbox) remains unverified.
+
+## An open, unresolved calibration bug (reviewer-reported), December 2026
+
+@lkhun9311's review comment on commit `5a7f5b9` is confirmed real: the
+mixed-step bootstrap in `complete()` solves `step_ms = device_ms -
+decode_ms*decode_reqs - token_ms*units` using `token_ms`'s own unverified
+default. Algebraically, a later sample at the *same* `units` reproduces
+exactly that stale `token_ms` guess as its "measured" residual, regardless
+of `decode_reqs`. Since `calibration_cap` pins `units` to a constant while
+active, three such repeats satisfy the `>= 3` threshold without a real
+measurement, and `calibration_cap` lifts on faith. Repro (5ms fixed, 4
+decodes at 1ms, true per-token cost 0.1ms, default `token_ms=0.02`): grant
+jumps from 128 to 1037 tokens the step the cap lifts, a ~113ms step against
+a 40ms target.
+
+A fix that blocks same-`units` samples from counting as evidence closes this
+hole (unit-tested), but real-GPU benchmarking showed it trades a worse
+problem for it: a single dominant long request hits the same capped grant
+every step while it prefills - the common case - so with that fix
+`calibration_cap` never lifts for it at all. Measured: `long_ttft_p95_ms`
+went from this file's documented ~88ms steady-state to 670-1688ms across
+repeated warm runs, because a 4096-token prompt now needs 32 capped steps
+instead of ramping up after calibration. That regression is worse than the
+bug, so it was reverted rather than landed. The real fix likely needs the
+calibration probe to vary its grant size across a request's first couple of
+admissions, enabling a genuine two-point slope fit the way the isolated-
+sample path already does (lines ~313-321) - a bigger change to the
+estimator than this session judged safe to land unreviewed. Left open,
+reported to the reviewer with the full reproduction.
