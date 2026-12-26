@@ -76,6 +76,10 @@ class BaseFuser(ABC):
         it stacks weights)."""
         return {}
 
+    def shards_uniformly(self, prefix: str, tp_plan: dict[str, Style]) -> bool:
+        """Whether the fused projections are either all sharded or all replicated."""
+        return True
+
 
 def shard_merged(
     prefix: str,
@@ -87,9 +91,10 @@ def shard_merged(
 
     Only if its consumer expects a sharded input: the detected `closing_name`, which
     is made rowwise, or the one the plan pairs with `names` if it makes them all
-    colwise. Otherwise the linear is replicated."""
+    `colwise` or `unit_colwise`. Otherwise the linear is replicated."""
     return closing_name is not None or all(
-        get_tp_style(tp_plan or {}, maybe_prefix(prefix, name)) == "colwise"
+        get_tp_style(tp_plan or {}, maybe_prefix(prefix, name))
+        in ("colwise", "unit_colwise")
         for name in names
     )
 
@@ -173,6 +178,11 @@ class StackedFuser(RewriteFuser):
     def merged_name(self) -> str:
         """Attribute name of the merged module created by `update_attrs`."""
 
+    @property
+    def closing_name(self) -> str | None:
+        """The projection consuming the merged one, made rowwise if detected."""
+        return None
+
     def info(self, name: str) -> str:
         sources = " + ".join(shard for shard, _ in self.shards)
         return (
@@ -203,6 +213,13 @@ class StackedFuser(RewriteFuser):
         """`{merged_name: [projection names]}` so quantization can unpack the
         fused layer into its per-shard configs."""
         return {self.merged_name: [name for name, _ in self.shards]}
+
+    def shards_uniformly(self, prefix: str, tp_plan: dict[str, Style]) -> bool:
+        sharded = {
+            shard_merged(prefix, [name], self.closing_name, tp_plan)
+            for name, _ in self.shards
+        }
+        return len(sharded) < 2
 
     def _unguarded_calls(
         self, funcdef: ast.FunctionDef, names: Iterable[str]

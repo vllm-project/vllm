@@ -793,6 +793,10 @@ class Base(
                 new_module = replace_layernorm_class(child_module)
             elif child_module_fusers := fusers[child_module]:
                 for fuser in child_module_fusers:
+                    if self.tp_group.world_size > 1 and not fuser.shards_uniformly(
+                        qual_name, tp_plan
+                    ):
+                        continue
                     register_fusion(fuser, qual_name, child_module)
                     new_module = fuser.fuse(
                         new_module, qual_name, self.vllm_config, tp_plan=tp_plan
