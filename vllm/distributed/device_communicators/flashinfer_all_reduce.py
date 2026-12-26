@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
-from vllm.config.compilation import PassConfig
+from vllm.config.compilation import PassConfig, fi_ar_backend_max_size
 from vllm.distributed.device_communicators.all_reduce_utils import (
     FI_MNNVL_ALLREDUCE_MAX_SIZE_MB,
 )
@@ -106,8 +106,18 @@ def _create_workspace(
     hidden_dim: int,
     dtype: torch.dtype,
     group: ProcessGroup,
+    min_token_num: int = 0,
+    fusion_size_explicit: bool = False,
 ):
-    """Create a flashinfer allreduce workspace, returning None on failure."""
+    """Create a flashinfer allreduce workspace, returning None on failure.
+
+    A trtllm workspace is sized for the fusion sizes it runs (unless the fusion
+    pass says the fusion size was set explicitly), but never below
+    `min_token_num`, the tuned standalone all-reduce request."""
+    max_size = fi_ar_backend_max_size(world_size, backend)
+    if max_size is not None and not fusion_size_explicit:
+        max_token_num = min(max_token_num, max_size // (hidden_dim * dtype.itemsize))
+    max_token_num = max(max_token_num, min_token_num)
     comm_backend = TorchDistBackend(group=group)
     rng_state = random.getstate()
     try:
@@ -223,13 +233,15 @@ def get_fi_ar_workspace(
     hidden_dim: int,
     dtype: torch.dtype,
     group: ProcessGroup,
+    fusion_size_explicit: bool = False,
 ):
     """Return the allreduce workspace for this row size, initializing if needed.
 
     Shared by AllReduceFusionPass and FlashInferAllReduce. Backend is controlled by
     VLLM_FLASHINFER_ALLREDUCE_BACKEND env var. With `auto` this prefers mnnvl and
     falls back to trtllm only on single-node topologies where mnnvl multicast is
-    unavailable.
+    unavailable. Only the fusion pass sets `fusion_size_explicit`, when
+    `fi_allreduce_fusion_max_size_mb` is set.
     """
     row_bytes = hidden_dim * dtype.itemsize
     if row_bytes in _fi_ar_workspaces:
@@ -246,14 +258,16 @@ def get_fi_ar_workspace(
             "'trtllm' backend. Please use 'mnnvl' backend instead."
         )
 
+    min_token_num = 0
     if (
         envs.VLLM_ALLREDUCE_USE_FLASHINFER
         and (max_size := _get_tuned_standalone_max_size(world_size, backend, group))
         is not None
     ):
-        max_token_num = max(max_token_num, max_size // row_bytes)
+        min_token_num = max_size // row_bytes
 
     args = (world_size, rank, max_token_num, hidden_dim, dtype, group)
+    args += (min_token_num, fusion_size_explicit)
     workspace = _create_workspace(backend, *args)
     if workspace is None and allow_trtllm_fallback and backend != "trtllm":
         logger.warning_once(
@@ -388,6 +402,8 @@ class FlashInferAllReduce:
             if tuned_max_size is not None
             else int(default_max_size_mb * MiB)
         )
+        # The tuned standalone size also holds on the trtllm fallback, as on main.
+        self.uses_tuned_max_size = tuned_max_size is not None
         self.disabled = False
 
     def max_num_tokens(self, hidden_dim: int, dtype: torch.dtype) -> int:
@@ -438,6 +454,13 @@ class FlashInferAllReduce:
         if workspace is None or input_tensor.nbytes > self.max_workspace_size:
             return False
 
+        backend_max_size = fi_ar_backend_max_size(self.world_size, workspace.backend)
+        if (
+            not self.uses_tuned_max_size
+            and backend_max_size is not None
+            and input_tensor.nbytes > backend_max_size
+        ):
+            return False
         # The size bound above uses the full allocation budget, but mnnvl's
         # Lamport buffers rotate through three slots, so only ~1/3 is usable per
         # call. Asking the workspace directly to reject sizes the kernel can't fit.

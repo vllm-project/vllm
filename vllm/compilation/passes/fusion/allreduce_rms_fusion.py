@@ -17,6 +17,7 @@ from vllm.compilation.passes.fusion.rms_quant_fusion import (
     _rms_input_weight_dtype_match,
 )
 from vllm.config import VllmConfig
+from vllm.config.compilation import fi_ar_backend_max_size
 from vllm.config.utils import Range
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import (
@@ -986,13 +987,8 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
         self.max_token_num = min(
             self.max_token_num, config.scheduler_config.max_num_batched_tokens
         )
-        logger.debug_once(
-            f"Flashinfer max size: {max_size // (1024 * 1024)} MB,"
-            "Maximal number of tokens used by "
-            f"Flashinfer Allreduce Fusion: {self.max_token_num}",
-            scope="global",
-        )
 
+        explicit = self.pass_config.fi_allreduce_fusion_max_size_mb is not None
         workspace = get_fi_ar_workspace(
             world_size=self.tp_size,
             rank=rank,
@@ -1000,6 +996,7 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             hidden_dim=self.workspace_hidden_dim,
             dtype=self.model_dtype,
             group=self.group,
+            fusion_size_explicit=explicit,
         )
         if workspace is None:
             logger.warning_once(
@@ -1007,6 +1004,25 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 "Flashinfer allreduce-norm fusion will be disabled."
             )
             return
+
+        # A trtllm workspace (explicit, or the auto fallback when mnnvl has no
+        # multicast) is created for less; sizes above it run unfused.
+        backend_max_size = (
+            None
+            if explicit
+            else fi_ar_backend_max_size(self.tp_size, workspace.backend)
+        )
+        if backend_max_size is not None:
+            bytes_per_token = self.workspace_hidden_dim * element_size
+            self.max_token_num = min(
+                self.max_token_num, backend_max_size // bytes_per_token
+            )
+        logger.debug_once(
+            f"Flashinfer max size: {max_size // (1024 * 1024)} MB,"
+            "Maximal number of tokens used by "
+            f"Flashinfer Allreduce Fusion: {self.max_token_num}",
+            scope="global",
+        )
 
         self.allreduce_params = FlashInferFusedAllReduceParams(
             world_size=self.tp_size,

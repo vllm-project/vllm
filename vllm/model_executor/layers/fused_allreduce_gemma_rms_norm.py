@@ -102,6 +102,11 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
     )
     if workspace is None:
         return False, 0
+    from vllm.config.compilation import fi_ar_backend_max_size
+
+    backend_max_size = fi_ar_backend_max_size(tp_size, workspace.backend)
+    if backend_max_size is not None and hidden_states.nbytes > backend_max_size:
+        return False, 0
     # The token-count bound above uses the whole workspace budget, but a backend
     # may use only a fraction of it per call (mnnvl rotates through three Lamport
     # buffers). Ask the workspace so we don't admit tensors that the kernel will
