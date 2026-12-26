@@ -423,8 +423,9 @@ def test_cdna4_block_m(num_rows, num_experts, expected):
         (0, 16384, None),  # not CDNA at all
     ],
 )
+@pytest.mark.parametrize("ep_size", [1, 4])
 def test_constrain_cdna_tiles_sets_the_kernel_flags(
-    monkeypatch, cdna_version, num_rows, expected
+    monkeypatch, cdna_version, num_rows, expected, ep_size
 ):
     """The gate has to land in the opt-flag store the matmul reads, minted values."""
     import vllm.platforms.rocm as rocm_platform
@@ -434,7 +435,9 @@ def test_constrain_cdna_tiles_sets_the_kernel_flags(
 
     monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna_version)
     opt_flags.reset_opt_flags_constraints()
-    gpt_oss_moe._constrain_cdna_tiles(num_rows, 32)
+    if cdna_version == 3:  # 1 of ep_size rows is local, the others are skipped
+        num_rows *= ep_size
+    gpt_oss_moe._constrain_cdna_tiles(num_rows, 32, 32 * ep_size)
     constraints = opt_flags._get_opt_flags_constraints()
 
     if expected is None:
@@ -576,13 +579,17 @@ def test_routing_data_from_sparse_topk_parity(n_tokens, n_experts, topk):
 
 @pytest.mark.parametrize("n_tokens", [1, 33, 4099])
 @pytest.mark.parametrize("n_experts,topk", [(128, 4), (256, 6)])
-def test_make_routing_data_tk38_matches_reference(n_tokens, n_experts, topk):
+@pytest.mark.parametrize("skip_non_local", [False, True])
+def test_make_routing_data_tk38_matches_reference(
+    n_tokens, n_experts, topk, skip_non_local, monkeypatch
+):
     from vllm.model_executor.layers.fused_moe.experts import (
         gpt_oss_triton_kernels_moe as gptoss_moe,
     )
 
     if gptoss_moe.triton_kernels_version != "3.8":
         pytest.skip("requires triton_kernels 3.8")
+    monkeypatch.setattr(gptoss_moe, "_TK38_SCATTER_COMBINE", skip_non_local)
 
     torch.manual_seed(0)
     topk_ids = torch.stack(
@@ -596,8 +603,10 @@ def test_make_routing_data_tk38_matches_reference(n_tokens, n_experts, topk):
     )
 
     flat = topk_ids.reshape(-1).to(torch.int64)
-    order = torch.argsort(flat.clamp(min=0), stable=True)
-    counts = torch.bincount(flat.clamp(min=0), minlength=n_experts).to(torch.int32)
+    non_local = n_experts if skip_non_local else 0
+    keys = torch.where(flat < 0, non_local, flat)
+    order = torch.argsort(keys, stable=True)
+    counts = torch.bincount(keys, minlength=n_experts)[:n_experts].to(torch.int32)
     weights = topk_weights.reshape(-1) * (flat >= 0).to(torch.float32)
 
     assert torch.equal(routing.ragged.slice_sizes, counts)
@@ -608,12 +617,13 @@ def test_make_routing_data_tk38_matches_reference(n_tokens, n_experts, topk):
     assert routing.n_valid == flat.numel()
 
 
-requires_rdna_scatter_combine = pytest.mark.skipif(
-    not _TK38_SCATTER_COMBINE, reason="scatter + topk-sum combine is RDNA-only"
+requires_scatter_combine = pytest.mark.skipif(
+    not _TK38_SCATTER_COMBINE,
+    reason="scatter + topk-sum combine is RDNA and gfx942 only",
 )
 
 
-@requires_rdna_scatter_combine
+@requires_scatter_combine
 @pytest.mark.parametrize("num_token", [1, 33, 512])
 @pytest.mark.parametrize("use_expert_map", [False, True])
 def test_tk38_scatter_combine_matches_index_add(
@@ -663,7 +673,7 @@ def test_tk38_scatter_combine_matches_index_add(
     torch.testing.assert_close(out_scatter, out_index_add, atol=1e-2, rtol=1e-2)
 
 
-@requires_rdna_scatter_combine
+@requires_scatter_combine
 def test_masked_moe_sum_without_topk_ids():
     torch.manual_seed(0)
     M, topk, K = 37, 4, 2880

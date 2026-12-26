@@ -95,9 +95,8 @@ def _constrain_sm12x_block_m(num_rows: int, num_experts: int) -> None:
 
 # gfx942 has no FP4 instructions, so the mxfp4 matmul upcasts inside the kernel and
 # the default tiles are slow. Use a small tile for decode-sized batches and a
-# block_m=64 tile above that. Tiles and the 512-row switch were swept on MI325X
-# with gpt-oss-20b and -120b (M * top_k rows, i.e. 128 tokens at top-4).
-_GFX942_DECODE_MAX_ROWS = 512
+# block_m=64 tile above 16 rows per expert (128 tokens at top-4 on gpt-oss-20b).
+_GFX942_DECODE_MAX_ROWS_PER_EXPERT = 16
 _GFX942_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
 _GFX942_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 128, "num_warps": 8}
 
@@ -114,11 +113,12 @@ def _cdna4_block_m(num_rows: int, num_experts: int) -> int:
     return min(triton.next_power_of_2(per_expert), _GFX950_MAX_BLOCK_M)
 
 
-def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
+def _constrain_cdna_tiles(
+    num_rows: int, num_experts: int, global_num_experts: int
+) -> None:
     """Pin the matmul tiles for the following calls on CDNA (triton_kernels 3.8).
 
-    Rows and experts are both per rank: expert parallel remaps non-local slots onto
-    local expert 0 (`make_routing_data`), so a rank still carries `num_rows` rows.
+    `num_rows` counts non-local slots too; gfx942 skips those (`make_routing_data`).
     """
     from vllm.platforms.rocm import get_cdna_version
 
@@ -126,7 +126,7 @@ def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
     if cdna_version == 3:  # gfx942
         update_opt_flags_constraints(
             _GFX942_DECODE_TILES
-            if num_rows <= _GFX942_DECODE_MAX_ROWS
+            if num_rows <= _GFX942_DECODE_MAX_ROWS_PER_EXPERT * global_num_experts
             else _GFX942_BATCH_TILES
         )
     elif cdna_version == 4:  # gfx950
@@ -520,7 +520,7 @@ def _patch_legacy_routing_for_nonpow2_topk() -> None:
 
 triton_kernels_version = get_triton_kernels_version()
 
-# tk 3.8: combine via w2 scatter + topk sum instead of index_add (RDNA only).
+# tk 3.8: skip non-local rows, combine via w2 scatter + topk sum (RDNA and gfx942).
 _TK38_SCATTER_COMBINE = False
 
 if triton_kernels_version is not None:
@@ -534,9 +534,11 @@ if triton_kernels_version is not None:
             )
             from triton_kernels.tensor import make_ragged_tensor_metadata
 
-            from vllm.platforms.rocm import on_gfx950, on_rdna
+            from vllm.platforms.rocm import on_gfx942, on_gfx950, on_rdna
 
-            _TK38_SCATTER_COMBINE = current_platform.is_rocm() and on_rdna()
+            _TK38_SCATTER_COMBINE = current_platform.is_rocm() and (
+                on_rdna() or on_gfx942()
+            )
 
             if on_gfx950():
                 # block_n=64/block_k=256 fit gfx950's 160KB LDS + the CDNA4
@@ -674,6 +676,7 @@ def triton_kernel_moe_forward(
     routing_replay_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sm_first = not renormalize
+    topk_ids: torch.Tensor | None = None
 
     # When no expert map is provided (no EP), call the fused `routing()`
     # kernel directly. It combines softmax, topk, bitmatrix packing, and
@@ -693,7 +696,6 @@ def triton_kernel_moe_forward(
             gating_output, topk, sm_first=sm_first
         )
         effective_expert_map = None
-        effective_global_num_experts = global_num_experts
     else:
         from triton_kernels.topk import topk as topk_fn
 
@@ -722,7 +724,6 @@ def triton_kernel_moe_forward(
             )
             # expert_map already applied; pass None downstream.
             effective_expert_map = None
-            effective_global_num_experts = local_num_experts
         else:
             if is_sparse_topk:
                 # v3.6+ topk returns a SparseMatrix whose construction already
@@ -741,7 +742,6 @@ def triton_kernel_moe_forward(
                 )
 
             effective_expert_map = None
-            effective_global_num_experts = global_num_experts
 
     output = torch.empty_like(hidden_states)
     effective_quant_config = (
@@ -760,8 +760,9 @@ def triton_kernel_moe_forward(
         activation=activation,
         quant_config=effective_quant_config,
         apply_router_weight_on_input=apply_router_weight_on_input,
-        global_num_experts=effective_global_num_experts,
+        global_num_experts=global_num_experts,
         expert_map=effective_expert_map,
+        topk_ids=topk_ids,
     )
 
 
@@ -784,18 +785,22 @@ def triton_kernel_fused_experts(
     expert_map: torch.Tensor | None = None,
     intermediate_cache: torch.Tensor | None = None,
     a1q_scale: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Triton implementation of fused expert computation using OAI kernels."""
     assert activation == MoEActivation.SWIGLUOAI, (
         "Only SWIGLUOAI activation is supported"
     )
 
+    if global_num_experts == -1:
+        global_num_experts = w1.shape[0]
+
     if triton_kernels_version == "3.8":
         # 3.8 has no in-kernel topk-reduce, so the two matmuls are followed by
         # an external combine.
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
-        _constrain_cdna_tiles(M * topk, w1.shape[0])
+        _constrain_cdna_tiles(M * topk, w1.shape[0], global_num_experts)
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -833,7 +838,7 @@ def triton_kernel_fused_experts(
         )
         out = output_tensor.view(M, K)
         if _TK38_SCATTER_COMBINE:
-            masked_moe_sum(y.view(M, topk, K), None, out)
+            masked_moe_sum(y.view(M, topk, K), topk_ids, out)
             return out
         acc = torch.zeros((M, K), dtype=torch.float32, device=hidden_states.device)
         acc.index_add_(0, gather_tok.to(torch.int64), y.to(torch.float32))
@@ -854,9 +859,6 @@ def triton_kernel_fused_experts(
     batch_dim = 1
     M, K = hidden_states.shape[-2:]
     E, _, N = w1.shape
-
-    if global_num_experts == -1:
-        global_num_experts = E
 
     if intermediate_cache is None:
         intermediate_cache = torch.empty(
@@ -941,7 +943,11 @@ def make_routing_data(
         _, topk = topk_ids.shape
         flat_ids = topk_ids.reshape(-1)
         # -1 (non-local) slots go to expert 0 with zero weight.
-        keys = flat_ids.clamp(min=0)
+        keys = (
+            flat_ids.clamp(min=0)
+            if not _TK38_SCATTER_COMBINE
+            else torch.where(flat_ids < 0, num_local_experts, flat_ids)
+        )
         sorted_keys, order = torch.sort(keys, stable=True)
         experts = torch.arange(
             num_local_experts + 1, dtype=keys.dtype, device=keys.device
@@ -1277,10 +1283,11 @@ class OAITritonExperts(BaseOAITritonExperts):
             activation=activation,
             quant_config=self.quant_config,
             apply_router_weight_on_input=False,
-            global_num_experts=local_num_experts,
+            global_num_experts=global_num_experts,
             expert_map=None,  # applied already
             intermediate_cache=workspace2,
             a1q_scale=a1q_scale,
+            topk_ids=topk_ids,
         )
 
 
@@ -1439,7 +1446,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             # no in-kernel scatter+reduce); combine via external index_add.
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
-            _constrain_cdna_tiles(M * topk, w1.shape[0])
+            _constrain_cdna_tiles(M * topk, w1.shape[0], global_num_experts)
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
@@ -1482,7 +1489,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 a_ragged,
                 None,
                 None,
-                None,
+                routing_data.scatter_indx,
                 quant_config.w2_precision,
                 gammas=None if apply_router_weight_on_input else gammas,
             )
@@ -1492,10 +1499,12 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 # the ragged rows there via the same expert-sort permutation
                 # (flat idx = token*topk + slot = argsort(flat_e)), apply, then
                 # gather the LoRA-updated rows back to ragged order for the combine.
-                flat_e = topk_ids.reshape(-1).to(torch.int64).clamp(min=0)
-                order = torch.argsort(flat_e, stable=True)
-                down_tt = down.new_zeros((M * topk, K))
-                down_tt[order] = down
+                down_tt = down
+                if not _TK38_SCATTER_COMBINE:
+                    flat_e = topk_ids.reshape(-1).to(torch.int64).clamp(min=0)
+                    order = torch.argsort(flat_e, stable=True)
+                    down_tt = down.new_zeros((M * topk, K))
+                    down_tt[order] = down
                 self.apply_w2_lora(
                     lora_context,
                     y=down_tt.view(M, topk, K),
@@ -1508,8 +1517,12 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                     num_tokens=M,
                     top_k_num=topk,
                 )
-                down = down_tt[order]
+                if not _TK38_SCATTER_COMBINE:
+                    down = down_tt[order]
 
+            if _TK38_SCATTER_COMBINE:
+                masked_moe_sum(down.view(M, topk, K), topk_ids, output.view(M, K))
+                return
             acc = torch.zeros((M, K), dtype=torch.float32, device=hidden_states.device)
             acc.index_add_(0, gather_tok.to(torch.int64), down.to(torch.float32))
             output.view(M, K).copy_(acc.to(output.dtype))
