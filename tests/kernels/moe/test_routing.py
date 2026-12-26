@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import subprocess
+import sys
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
@@ -39,6 +41,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MoE
 from vllm.model_executor.models.llama4 import Llama4MoE
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 DEVICE = current_platform.device_type
@@ -1171,3 +1174,127 @@ def test_eplb_map_num_unpadded_tokens(
 
     exp_load = torch.tensor(expected_load, dtype=torch.int32, device=DEVICE)
     torch.testing.assert_close(load, exp_load)
+
+
+def test_eplb_cute_lazy_import():
+    code = """
+import sys
+from vllm.model_executor.layers.fused_moe.router import base_router
+assert "vllm.model_executor.layers.fused_moe.router.eplb_cute" not in sys.modules
+assert "cutlass" not in sys.modules
+from vllm.model_executor.layers.fused_moe.router import eplb_cute
+assert "cutlass" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_eplb_cute_cpu_fallback():
+    from vllm.model_executor.layers.fused_moe.router import eplb_cute
+
+    with torch.device("cpu"):
+        ids = torch.zeros((2, 8), dtype=torch.int32)
+        mapping = torch.arange(256)[:, None]
+        load = torch.zeros(256, dtype=torch.int32)
+        record = torch.tensor(True)
+
+    dispatch = eplb_cute.try_cute_map_and_record
+    with patch.object(eplb_cute, "has_cutedsl", return_value=False) as probe:
+        assert dispatch(ids, mapping, load, record, None) is None
+        # Simulate CUDA eligibility using only CPU storage.
+        with (
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(current_platform, "is_cuda", return_value=True),
+        ):
+            assert dispatch(ids.long(), mapping, load, record, None) is None
+            assert dispatch(ids, mapping, load.repeat(2), record, None) is None
+            assert dispatch(ids, mapping.repeat(1, 2), load, record, None) is None
+            with patch.object(torch.compiler, "is_compiling", return_value=True):
+                assert dispatch(ids, mapping, load, record, None) is None
+            probe.assert_not_called()
+
+            assert dispatch(ids, mapping, load, record, None) is None
+            probe.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "experts,top_k,physical,use_cute",
+    [
+        (256, 6, 256, True),
+        (384, 6, 384, True),
+        (256, 8, 256, True),
+        (384, 8, 384, True),
+        (256, 8, 512, False),
+        (128, 8, 128, False),
+        (256, 4, 256, False),
+    ],
+)
+def test_eplb_cute_map_and_record(experts, top_k, physical, use_cute):
+    """A single graph must pick up changes to the record flag, map and valid rows."""
+    if not current_platform.is_cuda() or not has_cutedsl():
+        pytest.skip("Requires CUDA and CuTe DSL")
+
+    from vllm.model_executor.layers.fused_moe.router import eplb_cute
+
+    ids = torch.arange(129 * top_k, dtype=torch.int32, device=DEVICE)
+    ids = ids.view(-1, top_k) % experts
+    ids[:, 0] = 7
+    ids[0, 0], ids[1, 0] = -1, experts
+    l2p = torch.arange(experts, device=DEVICE)[:, None]
+    replicas = torch.ones_like(l2p[:, 0])
+    load = torch.ones(physical, dtype=torch.int32, device=DEVICE)
+    record = torch.tensor(False, device=DEVICE)
+    limit = torch.tensor(0, dtype=torch.int32, device=DEVICE)
+    args = (ids, load, l2p, replicas, record, limit)
+    eplb_map_to_physical_and_record(*args)
+    graph = torch.cuda.CUDAGraph()
+    with patch.object(
+        eplb_cute, "map_and_record", wraps=eplb_cute.map_and_record
+    ) as spy:
+        with torch.cuda.graph(graph):
+            out = eplb_map_to_physical_and_record(*args)
+        assert spy.call_count == int(use_cute)
+
+        # int64 IDs must always use stock Triton.
+        spy.reset_mock()
+        expected_load = torch.ones_like(load)
+        for enabled, rows in [(True, 117), (False, 129), (True, 0), (True, 129)]:
+            record.fill_(enabled)
+            limit.fill_(rows)
+            l2p.copy_(l2p.roll(1, 0))
+            l2p[1, 0], l2p[2, 0] = -1, physical
+            graph.replay()
+            expected = eplb_map_to_physical_and_record(
+                ids.long(), expected_load, l2p, replicas, record, limit
+            )
+            torch.testing.assert_close(out, expected.int())
+            torch.testing.assert_close(load, expected_load)
+        spy.assert_not_called()
+
+
+def test_eplb_cute_fullgraph():
+    if not current_platform.is_cuda() or not has_cutedsl():
+        pytest.skip("Requires CUDA and CuTe DSL")
+
+    state = setup_eplb_state(True, 256)
+    assert state is not None
+    state.logical_to_physical_map = torch.arange(255, -1, -1, device=DEVICE)[:, None]
+    router = FusedTopKRouter(top_k=8, global_num_experts=256, eplb_state=state)
+    hidden = torch.zeros(4, 128, device=DEVICE)
+    logits = torch.arange(256, device=DEVICE, dtype=torch.float32).repeat(4, 1) / 256
+    compiled_router = torch.compile(
+        router.select_experts, backend="eager", fullgraph=True
+    )
+    weights, ids = router.select_experts(hidden, logits)
+    torch.testing.assert_close(compiled_router(hidden, logits), (weights, ids))
+
+    compiled_map = torch.compile(
+        eplb_map_to_physical_and_record, backend="eager", fullgraph=True
+    )
+    out = compiled_map(
+        ids,
+        state.expert_load_view,
+        state.logical_to_physical_map,
+        state.logical_replica_count,
+        state.should_record_tensor,
+    )
+    torch.testing.assert_close(out, 255 - ids)
