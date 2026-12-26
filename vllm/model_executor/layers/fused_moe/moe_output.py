@@ -55,7 +55,7 @@ def route_major_moe_output(
     return UnfinalizedMoEOutput(
         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
         expert_weights=topk_weights,
-        expanded_idx_to_permuted_idx=permuted_idx.masked_fill(
+        expanded_idx_to_permuted_idx=permuted_idx.masked_fill_(
             _skipped_routes(topk_ids, expert_map), -1
         ),
         route_major=True,
