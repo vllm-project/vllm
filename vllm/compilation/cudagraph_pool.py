@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from vllm.config import VllmConfig
+from vllm.device_allocator import get_mem_allocator_instance
 from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
 from vllm.platforms import current_platform
 
@@ -28,11 +29,10 @@ def capture_outside_cumem_pool() -> Generator[None]:
 def capture_pool(
     pool: tuple[int, int] | None, vllm_config: VllmConfig
 ) -> Generator[tuple[int, int] | None]:
-    """Yield the pool to capture into, the cuMem graph pool when sleep offloads
-    graph memory, and point NCCL's graph allocator at it."""
+    """Yield the pool to capture into, the sleep-mode graph pool when sleep
+    offloads graph memory, and point NCCL's graph allocator at it."""
     if vllm_config.use_cumem_cudagraph_pool and not _outside_cumem.get():
-        allocator = vllm_config.sleep_mode_backend.graph_pool_allocator()
-        with allocator.cudagraph_pool() as cumem_pool:
+        with get_mem_allocator_instance().cudagraph_pool() as cumem_pool:
             set_graph_pool_id(cumem_pool)
             yield cumem_pool
     else:

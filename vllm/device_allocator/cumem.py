@@ -85,11 +85,11 @@ class CuMemAllocator:
     have empty memory (zeroed on ROCm).
 
     The `_create_and_map`, `_unmap_and_release`, `_create_cpu_backup`,
-    `_release_cpu_backup`, `_copy`, `_get_pluggable_allocator`, and
-    `_use_memory_pool_with_allocator` methods are subclass hooks for
-    out-of-tree device allocators. Their names and signatures form the
-    subclassing contract; renaming them or changing their signatures is
-    a breaking change.
+    `_release_cpu_backup`, `_copy`, `_get_pluggable_allocator`,
+    `_use_memory_pool_with_allocator`, and `_create_graph_pool` methods are
+    subclass hooks for out-of-tree device allocators. Their names and
+    signatures form the subclassing contract; renaming them or changing their
+    signatures is a breaking change.
 
     Why it needs to be a singleton?
     When allocated tensors are garbage collected, PyTorch will call
@@ -516,15 +516,19 @@ class CuMemAllocator:
                     self._python_free_callback(allocation["address"])
                 )
 
-    def _create_graph_pool(self) -> tuple[object, object]:
-        """Return the device graph pool and its allocator lifetime guard."""
+    def _create_graph_pool(self) -> tuple[Any, Any]:
+        """Return `(mem_pool, allocator_guard)` for graph capture.
+
+        `mem_pool` must expose `.id`, and `allocator_guard` is retained until
+        `release_pools()` tears down `mem_pool`.
+        """
         allocator = self._get_pluggable_allocator()
         return torch.cuda.memory.MemPool(allocator._allocator), allocator
 
     @contextmanager
     def cudagraph_pool(self) -> Generator[tuple[int, int]]:
         """Tag CUDA graph capture allocations and yield the graph pool id."""
-        if "cudagraph" not in self.allocator_and_pools:
+        if not self.allocator_and_pools.get("cudagraph"):
             self.allocator_and_pools["cudagraph"] = [self._create_graph_pool()]
         old_tag = self.current_tag
         self.current_tag = "cudagraph"
