@@ -22,7 +22,7 @@ import queue
 import signal
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from queue import Empty
 from typing import Any, Optional
@@ -449,14 +449,18 @@ class AsyncOperationManager:
             # Step2: Read data in batches
             offsets = [idx * self._bytes_per_page for idx in page_indices]
             read_futures = []
-            for i in range(0, len(offsets), DEFAULT_MAX_IO_ENTRIES):
-                batch_offsets = offsets[i : i + DEFAULT_MAX_IO_ENTRIES]
-                batch_buffers = buffers[i : i + DEFAULT_MAX_IO_ENTRIES]
-                client = self._connector._clients[self._connector._ac.next()]
-                read_future = self._io_executor.submit(
-                    client.batch_read, batch_offsets, batch_buffers
-                )
-                read_futures.append(read_future)
+            try:
+                for i in range(0, len(offsets), DEFAULT_MAX_IO_ENTRIES):
+                    batch_offsets = offsets[i : i + DEFAULT_MAX_IO_ENTRIES]
+                    batch_buffers = buffers[i : i + DEFAULT_MAX_IO_ENTRIES]
+                    client = self._connector._clients[self._connector._ac.next()]
+                    read_future = self._io_executor.submit(
+                        client.batch_read, batch_offsets, batch_buffers
+                    )
+                    read_futures.append(read_future)
+            finally:
+                # Wait for every submitted batch before buffers can be freed.
+                wait(read_futures)
 
             # Check read results
             read_success = all(
