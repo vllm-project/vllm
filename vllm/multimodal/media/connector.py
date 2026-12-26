@@ -211,6 +211,7 @@ class MediaConnector:
         allowed_media_domains: list[str] | None = None,
         decoded_budget: MediaDecodedBudget | None = None,
         download_budget: MediaRequestDownloadBudget | None = None,
+        defer_image_decode: bool = False,
     ) -> None:
         """Args:
         media_io_kwargs: Additional args passed to process media
@@ -221,6 +222,8 @@ class MediaConnector:
         allowed_local_media_path: A local directory to load media files from.
         allowed_media_domains: If set, only media URLs that belong to this
                                domain can be used for multi-modal inputs.
+        defer_image_decode: Let `fetch_image_async` return images whose pixels
+                            are yet to be decoded by `decode_image`.
 
         """
         super().__init__()
@@ -229,6 +232,7 @@ class MediaConnector:
             media_io_kwargs if media_io_kwargs else {}
         )
         self.connection = connection
+        self.defer_image_decode = defer_image_decode
 
         if allowed_local_media_path:
             allowed_local_media_path_ = Path(allowed_local_media_path).resolve()
@@ -281,11 +285,15 @@ class MediaConnector:
                     media_cache,
                 )
 
-    def _image_io(self, image_mode: str | None = "RGB") -> ImageMediaIO:
-        return ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {})),
-            decoded_budget=self.decoded_budget,
-        )
+    def _image_io(
+        self, image_mode: str | None = "RGB", *, defer_decode: bool = False
+    ) -> ImageMediaIO:
+        kwargs: dict[str, Any] = {
+            "image_mode": image_mode,
+            **self.media_io_kwargs.get("image", {}),
+            "defer_decode": defer_decode,
+        }
+        return ImageMediaIO(**kwargs, decoded_budget=self.decoded_budget)
 
     def _get_cached_bytes(self, url: str) -> bytes | None:
         """Return cached bytes for a URL, or None if not cached/expired."""
@@ -618,7 +626,7 @@ class MediaConnector:
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = self._image_io(image_mode)
+        image_io = self._image_io(image_mode, defer_decode=self.defer_image_decode)
 
         try:
             return await self.load_from_url_async(

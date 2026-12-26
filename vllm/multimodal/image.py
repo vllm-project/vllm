@@ -143,6 +143,21 @@ def _is_16_bit_png(image: Image.Image, data: bytes) -> bool:
     return image.format == "PNG" and data[24] == 16
 
 
+def png_chunks_after_pixels(data: bytes) -> set[bytes]:
+    """The kinds of chunks that Pillow only parses when loading the image, so
+    their metadata is not in `image.info` before that."""
+    kinds = set[bytes]()
+    pos, seen_idat = 8, False
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, pos)
+        if kind == b"IDAT":
+            seen_idat = True
+        elif seen_idat:
+            kinds.add(kind)
+        pos += length + 12
+    return kinds
+
+
 def _orientation_visible_to_torchcodec(image: Image.Image, data: bytes) -> bool:
     # torchcodec only reads the EXIF orientation from the first APP1 segment of
     # JPEGs and from eXIf chunks before the pixel data of PNGs. Pillow also
@@ -160,16 +175,9 @@ def _orientation_visible_to_torchcodec(image: Image.Image, data: bytes) -> bool:
             return False
         if "Raw profile type exif" in image.info:
             return False
-        # Pillow only parses the chunks after IDAT when loading the image, so
-        # they are not in `image.info` yet. Text chunks may hold XMP or EXIF.
-        pos, seen_idat = 8, False
-        while pos + 8 <= len(data):
-            length, kind = struct.unpack_from(">I4s", data, pos)
-            if kind == b"IDAT":
-                seen_idat = True
-            elif seen_idat and kind in (b"eXIf", b"tEXt", b"zTXt", b"iTXt"):
-                return False
-            pos += length + 12
+        # Text chunks may hold XMP or EXIF.
+        if png_chunks_after_pixels(data) & {b"eXIf", b"tEXt", b"zTXt", b"iTXt"}:
+            return False
     return True
 
 

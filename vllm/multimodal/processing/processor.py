@@ -19,6 +19,7 @@ from typing import (
 )
 
 import torch
+from PIL import Image
 from transformers.feature_extraction_utils import BatchFeature
 from typing_extensions import TypeVar
 
@@ -43,6 +44,7 @@ from ..inputs import (
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+from ..media.image import decode_image
 from ..parse import MultiModalDataItems, MultiModalUUIDItems, VideoProcessorItems
 from .context import BaseProcessingInfo, TimingContext, profiling_media
 from .dummy_inputs import BaseDummyInputsBuilder, MultiModalDummyOptions
@@ -1545,6 +1547,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 if data is None:
                     mm_missing_idxs_without_data.setdefault(modality, []).append(idx)
                 else:
+                    if isinstance(data, Image.Image):
+                        # A cache hit may have been evicted before it was decoded.
+                        decode_image(data)
                     missing_modality_data.append(data)
 
             mm_missing_data[modality] = missing_modality_data

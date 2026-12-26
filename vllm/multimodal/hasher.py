@@ -71,7 +71,8 @@ def _get_hasher_factory(
 
 def _get_image_id_bytes(image: Image.Image) -> bytes | None:
     try:
-        exif = image.getexif()
+        # `PngImageFile.getexif` would decode an image that is not decoded yet.
+        exif = Image.Image.getexif(image)
         image_id = exif.get(Image.ExifTags.Base.ImageID)
         if isinstance(image_id, uuid.UUID):
             return image_id.bytes

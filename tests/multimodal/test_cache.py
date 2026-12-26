@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing as mp
 import threading
 from contextlib import suppress
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 import torch
-from PIL import Image
+from PIL import Image, ImageFile
 
 from vllm import PoolingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
@@ -44,9 +45,12 @@ from vllm.multimodal.inputs import (
     MultiModalSharedField,
     PlaceholderRange,
 )
+from vllm.multimodal.media import MediaConnector
 from vllm.multimodal.processing import PromptInsertion
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers import renderer_from_config
+from vllm.renderers.params import ChatParams
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.async_utils import make_async
 from vllm.utils.mem_constants import GiB_bytes, MiB_bytes
@@ -1690,3 +1694,156 @@ def test_receiver_serves_trailing_data_none_copy_after_request_inserts():
 
     served = p1.get_and_update_features(features)
     assert [f.data for f in served] == [item_k, item_b, item_c, item_k]
+
+
+def _image_url(seed: int, image_format: str = "PNG") -> str:
+    pixels = np.random.default_rng(seed).integers(0, 256, (56, 56, 3), np.uint8)
+    return encode_image_url(Image.fromarray(pixels), format=image_format)
+
+
+async def _render_images(
+    renderer, *urls: str, uuid: str | None = None, mm_processor_kwargs=None
+):
+    content = [
+        {"type": "image_url", "image_url": {"url": url}, "uuid": uuid} for url in urls
+    ]
+    _, (engine_input,) = await renderer.render_chat_async(
+        [[{"role": "user", "content": content}]],
+        ChatParams(
+            chat_template="{% for part in messages[0].content %}<|vision_start|>"
+            "<|image_pad|><|vision_end|>{% endfor %}",
+            mm_processor_kwargs=mm_processor_kwargs,
+        ),
+    )
+    return engine_input
+
+
+@pytest.fixture
+def decode_threads(monkeypatch):
+    """The thread that decoded each image."""
+    threads = []
+    load = ImageFile.ImageFile.load
+
+    def record_load(image):
+        if image.tile:
+            threads.append(threading.current_thread())
+        return load(image)
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", record_load)
+    return threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_format", ["JPEG", "PNG"])
+async def test_only_uncached_images_are_decoded(
+    mm_cache_renderer, decode_threads, image_format
+):
+    renderer, _ = mm_cache_renderer
+    mm_thread = renderer._mm_executor.submit(threading.current_thread).result()
+    first, second, third = (_image_url(seed, image_format) for seed in range(3))
+
+    missed = await _render_images(renderer, first, second)
+    assert len(decode_threads) == 2
+    decode_threads.clear()
+
+    hit = await _render_images(renderer, first, second)
+    assert decode_threads == []
+    assert hit["mm_hashes"] == missed["mm_hashes"]
+    assert hit["prompt_token_ids"] == missed["prompt_token_ids"]
+
+    await _render_images(renderer, first, third)
+    assert len(decode_threads) == 1
+    # Decoding there would serialize it across requests.
+    assert mm_thread not in decode_threads
+
+
+@pytest.mark.asyncio
+async def test_images_next_to_video_are_decoded_off_mm_thread(
+    mm_cache_renderer, decode_threads
+):
+    """Other modalities can bypass the cache, which then needs every image."""
+    renderer, _ = mm_cache_renderer
+    mm_thread = renderer._mm_executor.submit(threading.current_thread).result()
+    url = _image_url(0)
+    await _render_images(renderer, url)
+    decode_threads.clear()
+
+    connector = MediaConnector(defer_image_decode=True)
+    await renderer.render_cmpl_async(
+        [
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>"
+                "<|vision_start|><|video_pad|><|vision_end|>",
+                "multi_modal_data": {
+                    "image": [await connector.fetch_image_async(url)],
+                    "video": np.zeros((4, 56, 56, 3), np.uint8),
+                },
+            }
+        ]
+    )
+    assert len(decode_threads) == 1
+    assert mm_thread not in decode_threads
+
+
+@pytest.mark.asyncio
+async def test_image_invalidated_after_lookup_is_decoded(mm_cache_renderer):
+    """The lookup hits, but the entry is dropped before the image is processed."""
+    renderer, _ = mm_cache_renderer
+    url, truncated = _image_url(0, "JPEG"), _image_url(1, "JPEG")[:-400]
+    missed = await _render_images(renderer, url, uuid="image")
+    (mm_hash,) = missed["mm_hashes"]["image"]
+
+    renderer.queue_mm_cache_invalidations([mm_hash])
+    invalidated = await _render_images(renderer, url, uuid="image")
+    assert invalidated["mm_kwargs"] == missed["mm_kwargs"]
+
+    renderer.queue_mm_cache_invalidations([mm_hash])
+    with pytest.raises(ValueError, match="Failed to load image"):
+        await _render_images(renderer, truncated, uuid="image")
+
+
+@pytest.mark.asyncio
+async def test_lookup_keeps_cache_key_of_processor_that_drops_kwargs(
+    monkeypatch, mm_cache_renderer
+):
+    """Like NanoNemotronVL, which ignores `use_audio_in_video` for images."""
+    renderer, _ = mm_cache_renderer
+    processor = renderer.get_mm_processor()
+    apply = processor.apply
+    monkeypatch.setattr(
+        processor,
+        "apply",
+        lambda inputs, ctx: apply(replace(inputs, hf_processor_mm_kwargs={}), ctx),
+    )
+    url = _image_url(0)
+    plain = await _render_images(renderer, url)
+    dropped = await _render_images(
+        renderer, url, mm_processor_kwargs={"use_audio_in_video": True}
+    )
+    assert dropped["mm_hashes"] == plain["mm_hashes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_gb", [0, 1])
+async def test_uncached_images_are_decoded_in_parallel(monkeypatch, cache_gb):
+    model_config = ModelConfig(
+        model="hf-internal-testing/tiny-random-Qwen2VLForConditionalGeneration",
+        max_model_len=2048,
+        mm_processor_cache_gb=cache_gb,
+    )
+    renderer = renderer_from_config(VllmConfig(model_config=model_config))
+    # Each decode waits for the other one to start.
+    barrier = threading.Barrier(2, timeout=10)
+    load = ImageFile.ImageFile.load
+
+    def meet_and_load(image):
+        if image.tile:
+            barrier.wait()
+        return load(image)
+
+    monkeypatch.setattr(ImageFile.ImageFile, "load", meet_and_load)
+    try:
+        await _render_images(renderer, _image_url(0), _image_url(1))
+    finally:
+        renderer.shutdown()
+    assert not barrier.broken
