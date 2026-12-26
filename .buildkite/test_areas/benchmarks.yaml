@@ -12,6 +12,7 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/
   - tests/benchmarks/
+  - benchmarks/kv_offload/benchmark_trace_replay.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/benchmarks/
