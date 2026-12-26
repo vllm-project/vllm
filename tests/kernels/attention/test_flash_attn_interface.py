@@ -7,6 +7,7 @@ import sys
 from importlib.metadata import distribution
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 from unittest.mock import Mock
 
 import pytest
@@ -57,9 +58,18 @@ def test_fa4_descale_layout(
     q = torch.empty(batch_size, 4, 128, dtype=dtype, device="cpu")
     kv = torch.empty(batch_size, num_kv_heads, 128, dtype=dtype, device="cpu")
     out = torch.empty_like(q, dtype=torch.bfloat16)
+
+    class _TensorwiseScales(NamedTuple):
+        q: torch.Tensor | None = None
+        k: torch.Tensor | None = None
+        v: torch.Tensor | None = None
+
     fwd = Mock(return_value=(out, None, None, None, None))
     cute_interface = ModuleType("vllm.vllm_flash_attn.cute.interface")
     monkeypatch.setattr(cute_interface, "_flash_attn_fwd", fwd, raising=False)
+    monkeypatch.setattr(
+        cute_interface, "TensorwiseScales", _TensorwiseScales, raising=False
+    )
     monkeypatch.setitem(sys.modules, cute_interface.__name__, cute_interface)
     cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32, device="cpu")
 
@@ -76,11 +86,17 @@ def test_fa4_descale_layout(
     )
 
     fwd.assert_called_once()
-    for name, original in descales.items():
-        actual = fwd.call_args.kwargs[name]
-        if dtype == torch.bfloat16 or original is None:
-            assert actual is None
-        else:
+    scales = fwd.call_args.kwargs["scales"]
+    for name in descales:
+        assert name not in fwd.call_args.kwargs
+    if dtype == torch.bfloat16 or layout == "none":
+        assert scales is None
+    else:
+        assert isinstance(scales, _TensorwiseScales)
+        for field, name in (("q", "q_descale"), ("k", "k_descale"), ("v", "v_descale")):
+            original = descales[name]
+            actual = getattr(scales, field)
+            assert original is not None and actual is not None
             assert actual.stride(1) == 1
             torch.testing.assert_close(actual, original, rtol=0, atol=0)
             if original.stride(1) == 1:
