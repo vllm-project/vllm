@@ -1010,25 +1010,41 @@ class KVCacheManager:
         self,
         request_id: str,
         num_computed_tokens: int,
+        *,
+        mask_skipped_blocks: bool = False,
     ) -> tuple[list[int], ...]:
-        """Get block ids covering the request's computed tokens."""
+        """Get block ids covering the request's computed tokens.
+
+        When `mask_skipped_blocks` is True, replace leading whole blocks
+        skipped by each group's manager with `0` (the null block id), without
+        mutating the request's live blocks.
+        """
         block_ids = self.get_block_ids(request_id)
         clipped_block_ids: list[list[int]] = []
         for group, manager, ids in zip(
             self.kv_cache_config.kv_cache_groups,
             self.coordinator.single_type_managers,
             block_ids,
+            strict=True,
         ):
             is_attention = all(
                 isinstance(spec, AttentionSpec)
                 for spec in group.kv_cache_specs.values()
             )
-            if not is_attention or issubclass(group.manager_cls, CrossAttentionManager):
-                clipped_block_ids.append(ids)
-                continue
-
-            num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
-            clipped_block_ids.append(ids[:num_valid_blocks])
+            if is_attention and not issubclass(
+                group.manager_cls, CrossAttentionManager
+            ):
+                num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
+                ids = ids[:num_valid_blocks]
+            if mask_skipped_blocks:
+                num_skipped_blocks = min(
+                    max(0, manager.get_num_skipped_tokens(num_computed_tokens))
+                    // manager.block_size,
+                    len(ids),
+                )
+                if num_skipped_blocks:
+                    ids = [0] * num_skipped_blocks + ids[num_skipped_blocks:]
+            clipped_block_ids.append(ids)
         return tuple(clipped_block_ids)
 
     def get_block_ids_from_token(

@@ -8295,3 +8295,34 @@ def test_kv_cache_manager_encapsulation_helpers():
     ]
     assert free_final.index(fa_bid) < free_final.index(mamba_bid)
     assert manager.get_num_free_blocks() == initial_free
+
+
+def test_get_block_ids_for_computed_tokens_mask_skipped_blocks():
+    block_size = 16
+    kv_cache_config = make_kv_cache_config_three_types(block_size, num_blocks=32)
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    req = make_request("r0", list(range(64)), block_size, sha256)
+    assert manager.allocate_slots(req, 32) is not None
+    req.num_computed_tokens = 32
+    assert manager.allocate_slots(req, 32) is not None
+
+    raw = manager.get_block_ids_for_computed_tokens(req.request_id, 64)
+    assert tuple(len(g) for g in raw) == (4, 4, 4)
+    assert all(raw[0]) and all(raw[1]) and raw[2][1] != 0 and raw[2][3] != 0
+
+    assert manager.get_block_ids_for_computed_tokens(
+        req.request_id, 64, mask_skipped_blocks=True
+    ) == (raw[0], [0, 0, *raw[1][2:]], [0, 0, 0, raw[2][3]])
+    assert manager.get_block_ids_for_computed_tokens(
+        req.request_id, 48, mask_skipped_blocks=True
+    ) == (raw[0][:3], [0, *raw[1][1:3]], [0, 0, *raw[2][2:]])
+    assert manager.get_block_ids_for_computed_tokens(
+        req.request_id, 0, mask_skipped_blocks=True
+    ) == ([], [], raw[2])
+    # Masking must not mutate live blocks retained by the manager.
+    assert manager.get_block_ids(req.request_id) == raw

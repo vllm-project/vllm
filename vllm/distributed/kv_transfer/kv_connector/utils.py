@@ -1185,7 +1185,6 @@ class ForwardAnchoredSends:
             if scheduler_output.kv_checksum_scheduled is not None
             else None
         )
-        managers = kv_cache_manager.coordinator.single_type_managers
         armed: list[tuple[Request, tuple[list[int], ...]]] = []
         for req_id, req in list(self._pending.items()):
             num_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
@@ -1197,24 +1196,10 @@ class ForwardAnchoredSends:
             del self._pending[req_id]
             if checksum_reqs is not None and req_id in checksum_reqs:
                 continue
-            block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(
-                req_id, req.num_prompt_tokens
-            )
-            prompt_blocks = tuple(
-                (
-                    # Mirror remove_skipped_blocks(): pad with NULL_BLOCK_ID (0)
-                    # to preserve block-count parity with the consumer.
-                    [0] * n_skip + blocks[n_skip:]
-                    if (
-                        n_skip := min(
-                            max(0, mgr.get_num_skipped_tokens(req.num_prompt_tokens))
-                            // mgr.block_size,
-                            len(blocks),
-                        )
-                    )
-                    else blocks
-                )
-                for blocks, mgr in zip(block_ids, managers, strict=True)
+            prompt_blocks = kv_cache_manager.get_block_ids_for_computed_tokens(
+                req_id,
+                req.num_prompt_tokens,
+                mask_skipped_blocks=True,
             )
             if not any(prompt_blocks):
                 continue
