@@ -979,6 +979,20 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_time_to_first_token, per_engine_labelvalues
         )
 
+        self.histogram_kv_fetch_by_stage: dict[str, dict[int, Histogram]] = {}
+        if self.gauge_kv_fetch_by_stage:
+            kv_fetch_duration = self._histogram_cls(
+                name="vllm:kv_fetch_stage_duration_seconds",
+                documentation="Time spent in each completed async KV load stage.",
+                buckets=time_to_first_token_buckets,
+                labelnames=labelnames + ["stage"],
+            )
+            for stage in self.gauge_kv_fetch_by_stage:
+                self.histogram_kv_fetch_by_stage[stage] = {
+                    idx: kv_fetch_duration.labels(*values, stage)
+                    for idx, values in per_engine_labelvalues.items()
+                }
+
         histogram_inter_token_latency = self._histogram_cls(
             name="vllm:inter_token_latency_seconds",
             documentation="Histogram of inter-token latency in seconds.",
@@ -1207,6 +1221,8 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 gauges[engine_idx].set(
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
                 )
+                for seconds in scheduler_stats.kv_fetch_stage_durations.get(stage, ()):
+                    self.histogram_kv_fetch_by_stage[stage][engine_idx].observe(seconds)
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
 
             self.counter_prefix_cache_queries[engine_idx].inc(

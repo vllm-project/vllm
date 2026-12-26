@@ -236,6 +236,8 @@ class SchedulerStats:
     num_preempted_reqs: int = 0
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
+    # Seconds spent in each async KV load stage completed since the last update.
+    kv_fetch_stage_durations: dict[str, list[float]] = field(default_factory=dict)
 
     # These are used for internal DP load-balancing.
     step_counter: int = 0

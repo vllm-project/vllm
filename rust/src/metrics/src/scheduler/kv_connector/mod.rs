@@ -398,6 +398,7 @@ mod tests {
             0,
             SchedulerSeriesConfig {
                 kv_connectors: &kv_connectors,
+                is_kv_consumer: false,
                 kv_cache_metrics: false,
             },
         );
@@ -461,6 +462,7 @@ mod tests {
             0,
             SchedulerSeriesConfig {
                 kv_connectors: &kv_connectors,
+                is_kv_consumer: false,
                 kv_cache_metrics: false,
             },
         );
