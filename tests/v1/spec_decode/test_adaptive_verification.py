@@ -471,7 +471,7 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     brings its whole KV, a draft only one more query row. The fit recovers the
     token-count curve and the per-KV-token cost the timings were built from."""
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
-    manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
+    manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=512)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
     curves: dict[str, Any] = {}
@@ -505,10 +505,10 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
     # Each size runs on the fewest requests that carry it, at two contexts.
     assert {(b["num_tokens"], b["num_reqs"]) for b in batches} == {
         (8, 1),
-        (1024, 64),
-        (1536, 64),
-        (2048, 64),
-        (4096, 64),
+        (1024, 128),
+        (1536, 192),
+        (2048, 256),
+        (4096, 512),
     }
     assert len({b["context_len"] for b in batches}) == 2
     # Tail beyond the last capture size: 1.5x then doubling to the max.
@@ -518,10 +518,9 @@ def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
         [dense_ms(size) for size in sizes]
     )
     assert curves["kv"] == pytest.approx(kv_ms)
-    # Eager batches must not contribute to the draft curve: keyed by request
-    # count they would land inside the captured range and, once made monotonic,
-    # smear that eager cost across every larger request count.
-    assert curves["draft"] == [(1, 1.0), (64, 1.0)]
+    # Eager batches must not contribute to the draft curve, which prices
+    # captured graphs.
+    assert curves["draft"] == [(1, 1.0), (128, 1.0)]
 
 
 def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
@@ -540,6 +539,28 @@ def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
     manager.kv_cost_ms_per_token = 2.5
     manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget[2] == 4
+
+
+@pytest.mark.parametrize(
+    ("max_num_reqs", "expected"),
+    [
+        # Decode steps reach the token budget: profile up to it.
+        (512, [8, 1024, 1536, 2048, 4096]),
+        # Larger steps also carry prefill: stop at the largest decode step.
+        (160, [8, 1024, 1280]),
+        # Every decode step replays a captured graph: no tail.
+        (64, [8, 1024]),
+    ],
+)
+def test_profiled_batches_stop_at_the_largest_decode_step(max_num_reqs, expected):
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.req_states = SimpleNamespace(
+        max_num_batched_tokens=4096, max_num_reqs=max_num_reqs
+    )
+    manager.num_speculative_steps = 7
+    manager.num_bonus_tokens = 1
+    sizes = {batch["num_tokens"] for batch in manager.batches_to_profile([8, 1024])}
+    assert sorted(sizes) == expected
 
 
 def test_compact_batch_preserves_totals_and_bounds():

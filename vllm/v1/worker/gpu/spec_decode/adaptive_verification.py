@@ -453,38 +453,55 @@ class AdaptiveVerificationManager:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
+    @property
+    def max_profile_tokens(self) -> int:
+        """Largest step to profile: the largest decode step. Larger steps also
+        carry prefill tokens, so their costs are extrapolated instead."""
+        return min(
+            self.req_states.max_num_batched_tokens,
+            self.req_states.max_num_reqs
+            * (self.num_speculative_steps + self.num_bonus_tokens),
+        )
+
+    def batch_to_profile(
+        self, num_tokens: int, context_len: int | None = None
+    ) -> dict[str, int]:
+        """Dummy-run kwargs for one profiled step."""
+        if context_len is None:
+            context_len = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+        # The fewest requests that carry num_tokens, as when a decode batch
+        # verifies every draft: more requests would fold their KV reads into
+        # the per-token cost.
+        query_len = 1 + self.num_speculative_steps
+        return {
+            "num_tokens": num_tokens,
+            "num_reqs": min(-(-num_tokens // query_len), self.req_states.max_num_reqs),
+            "context_len": context_len,
+        }
+
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
 
         Run these inside StepTimingCollector.collect(), then hand the block's
         timings to set_initial_cost_curves."""
-        max_num_tokens = self.req_states.max_num_batched_tokens
+        max_num_tokens = self.max_profile_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
-        # Also profile beyond the capture limit: real steps run there
-        # (piecewise/eager) and linear extrapolation badly underestimates
-        # them. These runs double as JIT warmup for the piecewise shapes.
+        # Also profile decode steps beyond the capture limit: they run
+        # piecewise/eager, and extrapolating the graph costs underestimates them.
         tail_sizes: set[int] = set()
-        if size:
+        if 0 < size < max_num_tokens:
             tail_sizes.add(min(size + size // 2, max_num_tokens))
             while size < max_num_tokens:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
-        # The fewest requests that carry num_tokens, as when a decode batch
-        # verifies every draft: more requests would fold their KV reads into
-        # the per-token cost. Two context lengths separate the two costs.
+        # Two context lengths separate the KV-read cost from the per-token cost.
         long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
         contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
-        query_len = 1 + self.num_speculative_steps
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
             for context_len in contexts:
                 for _ in range(_PROFILE_REPLAYS):
-                    yield {
-                        "num_tokens": num_tokens,
-                        "num_reqs": num_reqs,
-                        "context_len": context_len,
-                    }
+                    yield self.batch_to_profile(num_tokens, context_len)
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
         def median_curve(
