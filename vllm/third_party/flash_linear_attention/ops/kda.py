@@ -9,6 +9,8 @@
 # ruff: noqa: E501
 
 
+import functools
+
 import torch
 import torch.nn as nn
 
@@ -453,6 +455,11 @@ def rms_norm_gated(
     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
 
 
+@functools.cache
+def _has_fused_rms_norm_gated() -> bool:
+    return hasattr(torch.ops._C, "fused_rms_norm_gated")
+
+
 @CustomOp.register("fused_rms_norm_gated")
 class FusedRMSNormGated(CustomOp):
     def __init__(
@@ -536,6 +543,33 @@ class FusedRMSNormGated(CustomOp):
         prenorm: bool = False,
         residual_in_fp32: bool = False,
     ) -> torch.Tensor:
+        weight = self.weight
+        if (
+            residual is None
+            and not prenorm
+            and self.bias is None
+            and not torch.compiler.is_compiling()
+            and _has_fused_rms_norm_gated()
+            and x.is_contiguous()
+            and x.shape[-1] == g.shape[-1]
+            and x.numel() == g.numel()
+            and x.dtype == g.dtype
+            and (weight is None or weight.dtype == x.dtype)
+        ):
+            # The SYCL kernel takes a row-strided gate of the input's shape.
+            # Like the Triton kernel it normalizes `x` in place, unless the
+            # gate shares its storage.
+            x_rows = x.view(g.shape)
+            if x.untyped_storage().data_ptr() == g.untyped_storage().data_ptr():
+                out = torch.empty_like(x_rows)
+                torch.ops._C.fused_rms_norm_gated(
+                    out, x_rows, g, weight, self.eps, self.activation
+                )
+                return out.view(x.shape)
+            torch.ops._C.fused_rms_norm_gated(
+                x_rows, x_rows, g, weight, self.eps, self.activation
+            )
+            return x
         return self.forward_cuda(
             x,
             g,

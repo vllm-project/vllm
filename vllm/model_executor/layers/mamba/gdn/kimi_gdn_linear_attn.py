@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from einops import rearrange
@@ -343,6 +343,43 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment("triton")
 
+    def _get_kda_ops(
+        self,
+    ) -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+        """Return `(chunk_kda_with_fused_gate, fused_recurrent_kda,
+        fused_recurrent_kda_packed_decode)`.
+
+        Platform subclasses may override this to supply their own kernels with
+        the same signatures.
+        """
+        # Vendor-specific KDA kernels: AMD/ROCm and NVIDIA keep their own copies
+        # under kimi_k3/{amd,nvidia}/ops so each can diverge independently.
+        # These copies may have different signatures for Kimi-K3, but they agree
+        # on the arguments used here.
+        if TYPE_CHECKING:
+            from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
+                chunk_kda_with_fused_gate,
+                fused_recurrent_kda,
+                fused_recurrent_kda_packed_decode,
+            )
+        elif current_platform.is_rocm():
+            from vllm.models.kimi_k3.amd.ops.third_party.kda import (  # type: ignore[assignment]
+                chunk_kda_with_fused_gate,
+                fused_recurrent_kda,
+                fused_recurrent_kda_packed_decode,
+            )
+        else:
+            from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
+                chunk_kda_with_fused_gate,
+                fused_recurrent_kda,
+                fused_recurrent_kda_packed_decode,
+            )
+        return (
+            chunk_kda_with_fused_gate,
+            fused_recurrent_kda,
+            fused_recurrent_kda_packed_decode,
+        )
+
     def rearrange_mixed_qkv(
         self, mixed_qkv: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -419,28 +456,11 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         if attn_metadata_raw is None:
             return
 
-        # Vendor-specific KDA kernels: AMD/ROCm and NVIDIA keep their own copies
-        # under kimi_k3/{amd,nvidia}/ops so each can diverge independently.
-        # These copies may have different signatures for Kimi-K3, but they agree
-        # on the arguments used here.
-        if TYPE_CHECKING:
-            from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
-                chunk_kda_with_fused_gate,
-                fused_recurrent_kda,
-                fused_recurrent_kda_packed_decode,
-            )
-        elif current_platform.is_rocm():
-            from vllm.models.kimi_k3.amd.ops.third_party.kda import (  # type: ignore[assignment]
-                chunk_kda_with_fused_gate,
-                fused_recurrent_kda,
-                fused_recurrent_kda_packed_decode,
-            )
-        else:
-            from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
-                chunk_kda_with_fused_gate,
-                fused_recurrent_kda,
-                fused_recurrent_kda_packed_decode,
-            )
+        (
+            chunk_kda_with_fused_gate,
+            fused_recurrent_kda,
+            fused_recurrent_kda_packed_decode,
+        ) = self._get_kda_ops()
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
