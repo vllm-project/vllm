@@ -22,7 +22,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_uva_available
@@ -42,6 +41,7 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostMemoryEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
 )
+from .ops.sequence_parallel import is_hc_sp_sharded, sp_combine
 
 logger = init_logger(__name__)
 
@@ -647,10 +647,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         output_dtype = embeddings.dtype
         if is_fp8(embeddings):
             embeddings = embeddings.view(torch.int8)
-        if self.use_reduce_scatter:
-            embeddings = sp_reduce_scatter(embeddings)
-        else:
-            embeddings = sp_shard(embeddings)
+        embeddings = sp_combine(embeddings, self.use_reduce_scatter, is_hc_sp_sharded())
         return embeddings.view(output_dtype)
 
     def forward(
