@@ -425,17 +425,19 @@ usual. A misspelled store name or a store that cannot be configured fails
 daemon startup immediately; at runtime, store operations are best-effort and
 never block warmup.
 
-Compiled caches travel the same way. After warmup a daemon bundles the cache
-roots the deployment sets through `FLASHINFER_CUBIN_DIR` and
-`FLASHINFER_WORKSPACE_BASE`, plus `TRITON_CACHE_DIR` on ROCm, and publishes the
-bundle under a key derived from its configuration, cache roots, rank, device
-and PyTorch version, plus the Triton and AITER versions when the Triton root
-is set. A later daemon with the same key installs the bundle before model
-loading, with no source daemon online. A root whose variable is unset is not
-shared. The first bundle published under a key stays until the store drops it.
-Two daemons that publish the same key at once can both advertise their own
-bundle; a D2D target of the one that lost fails the checksum and compiles
-locally.
+Compiled caches travel the same way. After warmup a daemon or `model_share`
+source engine bundles the cache roots the deployment sets through
+`FLASHINFER_CUBIN_DIR`, `FLASHINFER_WORKSPACE_BASE`, and `TRITON_CACHE_DIR`,
+plus `DG_JIT_CACHE_DIR` and `TILELANG_CACHE_DIR` on CUDA (taking the first
+writable directory when `os.pathsep`-delimited paths are configured), and
+publishes the bundle under a key derived from its configuration, cache roots,
+rank, device and PyTorch version, plus the relevant toolchain versions for
+each enabled root. A later daemon or peer engine with the same key installs
+the bundle before model loading, with no source online. A root whose variable
+is unset is not shared. The first bundle published under a key stays until the
+store drops it. Two daemons that publish the same key at once can both
+advertise their own bundle; a D2D target of the one that lost fails the
+checksum and compiles locally.
 
 On ROCm, the daemon also runs the AITER GEMM warmup before bundling when
 `enable_rocm_aiter_gemm_warmup` (off by default) and `TRITON_CACHE_DIR` are

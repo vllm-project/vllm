@@ -2815,6 +2815,8 @@ def _set_compile_cache_dir(monkeypatch, path: Path) -> None:
     monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(path))
     monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    monkeypatch.delenv("DG_JIT_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TILELANG_CACHE_DIR", raising=False)
 
 
 class _MemoryArtifactStore:
