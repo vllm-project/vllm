@@ -342,6 +342,7 @@ def _trtllm_prefill_attn_kvfp8_dequant(
     block_tables_prefill_ptr,
     block_table_stride,
     mock_kv_cache_ptr,
+    mock_block_table_ptr,
     k_scale_ptr,
     v_scale_ptr,
     src_stride_page,
@@ -354,12 +355,26 @@ def _trtllm_prefill_attn_kvfp8_dequant(
     HEAD_STRIDE: tl.constexpr,
     HEAD_SIZE: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
+    SHARE_PAGES: tl.constexpr,
 ):
     batch_idx = tl.program_id(0).to(tl.int64)
     mock_block_table_idx = tl.program_id(1).to(tl.int64)
     orig_page_num = tl.load(
         block_tables_prefill_ptr + batch_idx * block_table_stride + mock_block_table_idx
     ).to(tl.int64)
+    mock_page_idx = batch_idx * block_table_stride + mock_block_table_idx + 1
+    if SHARE_PAGES:
+        # Only alias equal, positive physical pages in the same column.
+        # Row 0 always writes its own slot. No cross-CTA synchronization
+        # is needed since attention consumes the table after kernel exit.
+        first_page = tl.load(block_tables_prefill_ptr + mock_block_table_idx)
+        alias = (batch_idx > 0) & (orig_page_num > 0) & (first_page == orig_page_num)
+        tl.store(
+            mock_block_table_ptr + (mock_page_idx - 1),
+            tl.where(alias, mock_block_table_idx + 1, mock_page_idx),
+        )
+        if alias:
+            return
     if orig_page_num <= 0:
         return
     dequant_dtype = mock_kv_cache_ptr.dtype.element_ty
@@ -367,7 +382,6 @@ def _trtllm_prefill_attn_kvfp8_dequant(
     k_scale_val = tl.load(k_scale_ptr)
     v_scale_val = tl.load(v_scale_ptr)
 
-    mock_page_idx = batch_idx * block_table_stride + mock_block_table_idx + 1
     logical_offsets = tl.arange(0, HEAD_STRIDE)
     block_offsets = logical_offsets // HEAD_SIZE
     head_size_offsets = logical_offsets % HEAD_SIZE
@@ -416,6 +430,8 @@ def trtllm_prefill_attn_kvfp8_dequant(
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
     dequant_dtype: torch.dtype,
+    *,
+    share_pages: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch_size, num_of_page_per_token = block_tables_prefill.shape
     s = kv_cache.shape
@@ -433,19 +449,26 @@ def trtllm_prefill_attn_kvfp8_dequant(
     new_s = (batch_size * num_of_page_per_token + 1, s[1], s[2], s[3], s[4])
     # mock kv cache contains just the pages needed by this prefill
     mock_kv_cache = torch.empty(new_s, dtype=dequant_dtype, device=kv_cache.device)
-    # we simply sequentially index the pages needed by this prefill
-    mock_block_table = torch.arange(
-        start=1,
-        end=batch_size * num_of_page_per_token + 1,
-        dtype=torch.int32,
-        device=block_tables_prefill.device,
-    ).reshape(batch_size, num_of_page_per_token)
+    if share_pages:
+        mock_block_table = torch.empty(
+            (batch_size, num_of_page_per_token),
+            dtype=torch.int32,
+            device=block_tables_prefill.device,
+        )
+    else:
+        mock_block_table = torch.arange(
+            start=1,
+            end=batch_size * num_of_page_per_token + 1,
+            dtype=torch.int32,
+            device=block_tables_prefill.device,
+        ).reshape(batch_size, num_of_page_per_token)
     grid = (batch_size, num_of_page_per_token)
     _trtllm_prefill_attn_kvfp8_dequant[grid](
         kv_cache,
         block_tables_prefill,
         num_of_page_per_token,
         mock_kv_cache,
+        mock_block_table,
         k_scale,
         v_scale,
         strides[0],
@@ -458,6 +481,7 @@ def trtllm_prefill_attn_kvfp8_dequant(
         head_stride,
         head_size,
         num_kv_heads,
+        share_pages,
     )
     return mock_kv_cache, mock_block_table
 
@@ -3056,6 +3080,7 @@ class FlashInferImpl(AttentionImpl):
                         layer._k_scale,
                         layer._v_scale,
                         attn_metadata.q_data_type_prefill,
+                        share_pages=block_tables_prefill.shape[0] > 1,
                     )
                     # The dequant applied k/v scales; a BF16 query has no
                     # q_scale and no fused output quant.
