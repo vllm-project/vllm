@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashMLA sparse backend for HY V4 (NVIDIA): BF16 decode rows on SM100 run on
-FlashInfer's trtllm-gen sparse MLA kernel.
+FlashInfer's trtllm-gen sparse MLA kernel, and DFly's adaptive verification decodes
+requests of different lengths.
 
 The subclass intentionally keeps the inherited `get_name()`
 (`"FLASHMLA_SPARSE"`). Several shared code paths key off that exact string —
@@ -14,18 +15,41 @@ import math
 
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseBackend,
     FlashMLASparseImpl,
     FlashMLASparseMetadata,
+    FlashMLASparseMetadataBuilder,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
 
+class HYV4FlashMLASparseMetadataBuilder(FlashMLASparseMetadataBuilder):
+    require_uniform_decodes = False
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        return max_decode_query_len(vllm_config)
+
+
 class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
+    def _compute_fp8_mixed_batch(
+        self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
+    ) -> bool:
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.enable_adaptive_verification:
+            # The separate FP8 decode path reshapes queries using uniform lengths.
+            return True
+        return super()._compute_fp8_mixed_batch(num_heads, vllm_config, sliding_window)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         # FlashMLA's BF16 sparse kernel is a prefill kernel (one CTA per query
@@ -180,6 +204,18 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
 class HYV4FlashMLASparseBackend(FlashMLASparseBackend):
     """Keeps the parent's name on purpose, see the module docstring."""
+
+    @staticmethod
+    def get_builder_cls():
+        config = get_current_vllm_config_or_none()
+        if (
+            config is not None
+            and config.speculative_config is not None
+            and config.speculative_config.method == "dfly"
+            and config.speculative_config.enable_adaptive_verification
+        ):
+            return HYV4FlashMLASparseMetadataBuilder
+        return FlashMLASparseMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[HYV4FlashMLASparseImpl]:

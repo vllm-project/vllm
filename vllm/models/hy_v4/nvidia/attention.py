@@ -10,7 +10,8 @@ output gating when the hpc package is installed, `VLLM_ENABLE_HPC_OPS=1`
 and the elementwise/dtype/alignment constraints hold.
 
 The per-head learnable sink is applied by the sparse MLA backend; `.flashmla_sparse`
-adds HY V4's SM100 decode path to `FLASHMLA_SPARSE`.
+adds HY V4's SM100 decode path and DFly's variable-length decodes to
+`FLASHMLA_SPARSE`.
 """
 
 import regex as re

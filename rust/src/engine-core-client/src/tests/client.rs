@@ -3298,14 +3298,18 @@ async fn serve_readiness_engine(
                 paused = false;
                 utility_result_value(())
             }
-            "collective_rpc" => {
-                match array[3][0].as_str().expect("worker method") {
-                    "start_weight_update" => updating_weights = true,
-                    "finish_weight_update" => updating_weights = false,
-                    method => panic!("unexpected worker method {method}"),
+            "collective_rpc" => match array[3][0].as_str().expect("worker method") {
+                "staging_status" => utility_result_value([(true, None::<String>)]),
+                "start_weight_update" => {
+                    updating_weights = true;
+                    utility_result_value([()])
                 }
-                utility_result_value([()])
-            }
+                "finish_weight_update" => {
+                    updating_weights = false;
+                    utility_result_value([()])
+                }
+                method => panic!("unexpected worker method {method}"),
+            },
             method => panic!("unexpected utility call {method}"),
         };
         send_outputs(
@@ -4698,6 +4702,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         base_model_name: Some("base-model".to_string()),
         load_inplace: true,
         is_3d_lora_weight: true,
+        lora_version: Some("step-1".to_string()),
     };
     let decoded_lora_request: EngineCoreRequest =
         rmp_serde::from_slice(&lora_request_bytes).unwrap();
@@ -4725,6 +4730,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             base_model_name: None,
             load_inplace: true,
             is_3d_lora_weight: false,
+            lora_version: None,
         },
     );
 }

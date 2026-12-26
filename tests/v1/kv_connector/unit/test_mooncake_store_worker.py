@@ -6671,7 +6671,7 @@ def test_topology_embedded_cpu_only(tmp_path, monkeypatch):
 
 def _create_store_client_for_tenant_test(consumer):
     if consumer == "ec":
-        from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
+        from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (  # noqa: E501
             create_mooncake_embedding_store_client,
         )
 
