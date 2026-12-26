@@ -1021,6 +1021,11 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
 
+    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
+        assert self.connector_worker is not None
+        assert isinstance(kv_connector_metadata, MooncakeConnectorMetadata)
+        self.connector_worker.handle_preemptions(kv_connector_metadata)
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, MooncakeConnectorMetadata)
@@ -1613,9 +1618,6 @@ class MooncakeConnectorScheduler:
     def _build_layerwise_meta(
         self, meta: MooncakeConnectorMetadata, scheduler_output: SchedulerOutput
     ) -> None:
-        if scheduler_output.preempted_req_ids:
-            # Reject before dispatch: a reset can also reuse D's destination.
-            raise RuntimeError("Layerwise preemption recovery is not supported")
         meta.aborted_reqs = self._aborted_layerwise_reqs
         self._aborted_layerwise_reqs = {}
         meta.finished_req_ids = set(scheduler_output.finished_req_ids)
@@ -3726,6 +3728,24 @@ class MooncakeConnectorWorker:
             if state.req_id in finished and not state.inference_finished
         }
 
+    def handle_preemptions(self, metadata: MooncakeConnectorMetadata) -> None:
+        if (
+            not metadata.preempted_req_ids
+            or not self._layerwise
+            or not self.is_kv_producer
+        ):
+            return
+        preempted = {
+            transfer_id
+            for transfer_id, state in self.requests_to_send.items()
+            if state.req_id in metadata.preempted_req_ids
+        }
+        if preempted:
+            # Sends still read these blocks, which this step may reuse. D keeps
+            # its destination until the request-level ACK, so the retry resends
+            # every layer after _start_layerwise_step() resets the progress.
+            self._finish_pending_send(drain_transfer_ids=preempted)
+
     def _start_layerwise_step(self, metadata: MooncakeConnectorMetadata) -> None:
         aborted = self._aborted_transfer_ids(metadata)
         if aborted:
@@ -3734,7 +3754,7 @@ class MooncakeConnectorWorker:
                     state.cancel_ack.set()
             # The scheduler retains aborted sources until finished_sending.
             # Drain before notifying D or allowing either side to release blocks.
-            self._finish_pending_send(aborted_transfer_ids=aborted)
+            self._finish_pending_send(drain_transfer_ids=aborted)
         # SendTask retains immutable block tables and its readiness event.
         # Normal prefill can advance while those source blocks remain retained.
         self._finish_pending_send()
@@ -3744,9 +3764,10 @@ class MooncakeConnectorWorker:
         ids = tuple(request.transfer_id for request in metadata.requests)
         cached_prefix_available = False
         # Reset preempted progress before applying this step's prefill metadata.
-        for existing_state in self.requests_to_send.values():
-            if existing_state.req_id in metadata.preempted_req_ids:
-                existing_state.mark_preempted()
+        if metadata.preempted_req_ids:
+            for existing_state in self.requests_to_send.values():
+                if existing_state.req_id in metadata.preempted_req_ids:
+                    existing_state.mark_preempted()
         for request in metadata.requests:
             state = self.requests_to_send.get(request.transfer_id)
             if state is None:
@@ -4001,14 +4022,14 @@ class MooncakeConnectorWorker:
         return result
 
     def _finish_pending_send(
-        self, *, wait: bool = False, aborted_transfer_ids: set[str] | None = None
+        self, *, wait: bool = False, drain_transfer_ids: set[str] | None = None
     ) -> None:
         pending = []
         for tasks, future in self._pending_sends:
-            aborted = aborted_transfer_ids is not None and any(
-                task.transfer_id in aborted_transfer_ids for task in tasks
+            drain = drain_transfer_ids is not None and any(
+                task.transfer_id in drain_transfer_ids for task in tasks
             )
-            if not wait and not aborted and not future.done():
+            if not wait and not drain and not future.done():
                 pending.append((tasks, future))
                 continue
             try:
