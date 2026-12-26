@@ -16,6 +16,7 @@ from transformers import GPT2Config, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import SingletonPrompt, TokensPrompt
@@ -875,6 +876,46 @@ class TestMaxTokensNotReservation:
             prompts, request.build_tok_params(model_config)
         )
         assert len(results[0]["prompt_token_ids"]) == 99
+
+    @pytest.mark.parametrize("prompt_len", [100, 200])
+    @pytest.mark.parametrize("token_prompt", [False, True])
+    def test_auto_truncation_leaves_room_for_echo_only_completion(
+        self, prompt_len: int, token_prompt: bool
+    ):
+        """Echo-only completions (max_tokens=0) still reserve one output token."""
+        model_config = MockModelConfig(max_model_len=100)
+        renderer = _build_renderer(model_config)
+        prompt = list(range(prompt_len)) if token_prompt else "x" * prompt_len
+        request = CompletionRequest(
+            prompt=prompt,
+            echo=True,
+            max_tokens=0,
+            truncate_prompt_tokens=-1,
+        )
+        tok_params = request.build_tok_params(model_config)
+        assert tok_params.max_output_tokens == 1
+        prompts = renderer.render_prompts(_preprocess_prompt(model_config, prompt))
+        results = renderer.tokenize_prompts(prompts, tok_params)
+        assert len(results[0]["prompt_token_ids"]) == 99
+
+    def test_completion_tok_params_preserves_non_echo_and_beam_search(self):
+        """Non-echo and beam-search requests with max_tokens=0 keep zero budget."""
+        model_config = MockModelConfig(max_model_len=100)
+        non_echo = CompletionRequest(
+            prompt="hi",
+            echo=False,
+            max_tokens=0,
+            truncate_prompt_tokens=-1,
+        )
+        beam_echo = CompletionRequest(
+            prompt="hi",
+            echo=True,
+            max_tokens=0,
+            use_beam_search=True,
+            truncate_prompt_tokens=-1,
+        )
+        assert non_echo.build_tok_params(model_config).max_output_tokens == 0
+        assert beam_echo.build_tok_params(model_config).max_output_tokens == 0
 
     @pytest.mark.parametrize(
         "get_default_tok_params",
