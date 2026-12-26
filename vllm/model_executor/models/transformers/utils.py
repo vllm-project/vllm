@@ -120,6 +120,14 @@ Style = Literal[
 ]
 
 
+def get_tp_style(tp_plan: dict[str, Style], name: str) -> Style:
+    """The tensor parallel style of the linear `name` in `tp_plan`.
+
+    Linears the plan doesn't cover are replicated: some weight loaders expect all
+    linear layers to inherit `LinearBase`, so they are not left as `nn.Linear`."""
+    return next((s for p, s in tp_plan.items() if re.match(p, name)), "replicate")
+
+
 def replace_linear_class(
     linear: nn.Linear,
     style: Style = "replicate",
@@ -484,7 +492,7 @@ class _PreambleDone(Exception):
 
 @torch.no_grad()
 def decoder_mutates_inputs_embeds(
-    model: nn.Module, first_layer: nn.Module, hidden_size: int, uses_mrope: bool
+    model: nn.Module, first_layer: nn.Module, hidden_size: int, mrope_num_dims: int
 ) -> bool:
     """Whether `model`'s pre-layer code modifies `inputs_embeds` in place.
 
@@ -496,8 +504,8 @@ def decoder_mutates_inputs_embeds(
 
     inputs_embeds = torch.zeros(1, 1, hidden_size)
     position_ids = torch.zeros(1, 1, dtype=torch.long)
-    if uses_mrope:
-        position_ids = position_ids.expand(3, 1, 1)
+    if mrope_num_dims:
+        position_ids = position_ids.expand(mrope_num_dims, 1, 1)
     handle = first_layer.register_forward_pre_hook(stop)
     try:
         model(

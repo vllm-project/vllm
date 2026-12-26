@@ -18,6 +18,9 @@ from tests.v1.kv_connector.rocm_pd_accuracy_utils import _REVISIONS, QWEN_MODEL
 from tests.v1.kv_connector.umbp_test_utils import mori_has_umbp, standalone_server
 from vllm import SamplingParams, TokensPrompt
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
+    UMBPStoreConnectorWorker,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
@@ -35,10 +38,12 @@ def umbp_llm(vllm_runner, socket_dir, tmp_path, monkeypatch, request):
     """Qwen3 on batch-invariant kernels, storing its prefixes through UMBP.
 
     `request.param` holds connector options, plus `runner` for `vllm_runner`
-    overrides and `standalone` to store through a `umbp_standalone_server`.
+    overrides, `transfer` for `KVTransferConfig` overrides and `standalone` to
+    store through a `umbp_standalone_server`.
     """
     options = {"capacity_bytes": 1 << 30, **getattr(request, "param", {})}
     runner_kwargs = {"enforce_eager": True, **options.pop("runner", {})}
+    transfer_kwargs = options.pop("transfer", {})
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with contextlib.ExitStack() as stack:
@@ -64,6 +69,7 @@ def umbp_llm(vllm_runner, socket_dir, tmp_path, monkeypatch, request):
                     kv_connector="UMBPStoreConnector",
                     kv_role="kv_both",
                     kv_connector_extra_config={**pool_config, **options},
+                    **transfer_kwargs,
                 ),
                 **runner_kwargs,
             )
@@ -287,30 +293,100 @@ def test_synchronous_restore_survives_block_zeroing(umbp_llm):
     _assert_same_outputs(computed, restored)
 
 
+@pytest.fixture
+def lost_pool_loads(monkeypatch):
+    """Append to the returned list to empty the pool right before the next
+    load, as an eviction between a lookup hit and its load does."""
+    pending: list[bool] = []
+    start_load_kv = UMBPStoreConnectorWorker.start_load_kv
+
+    def lose_pool_then_load(self, forward_context, metadata):
+        if pending and any(metadata.load_requests.values()):
+            pending.clear()
+            assert self.runtime.clear()
+        start_load_kv(self, forward_context, metadata)
+
+    monkeypatch.setattr(UMBPStoreConnectorWorker, "start_load_kv", lose_pool_then_load)
+    # The worker has to run in this process for the patch to reach it.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    return pending
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    "umbp_llm",
+    [
+        pytest.param(
+            {
+                "load_async": False,
+                "transfer": {"kv_load_failure_policy": policy},
+                "runner": {"async_scheduling": async_scheduling},
+            },
+            id=f"{policy}-{'async' if async_scheduling else 'sync'}_scheduling",
+        )
+        for policy in ("recompute", "fail")
+        for async_scheduling in (True, False)
+    ],
+    indirect=True,
+)
+def test_failed_synchronous_load_follows_failure_policy(lost_pool_loads, umbp_llm):
+    """A synchronous load fills blocks of a request that is already running.
+    When it fails, `recompute` must reproduce the cold run and `fail` must end
+    the request with an error; neither may decode from the unfilled blocks.
+    """
+    prompt = _prompt(0, 8 * BLOCK_SIZE + 7)
+    computed = umbp_llm.generate(prompt, PARAMS, use_tqdm=False)
+    _reset_gpu_prefix_cache(umbp_llm)
+
+    lost_pool_loads.append(True)
+    recovered = umbp_llm.generate(prompt, PARAMS, use_tqdm=False)
+
+    assert not lost_pool_loads, "the prompt was not restored through a load"
+    transfer_config = umbp_llm.llm_engine.vllm_config.kv_transfer_config
+    if transfer_config.kv_load_failure_policy == "fail":
+        assert recovered[0].outputs[0].finish_reason == "error"
+        assert not recovered[0].outputs[0].token_ids
+    else:
+        _assert_same_outputs(computed, recovered)
+
+
 HYBRID_MODEL = "ibm-granite/granite-4.0-h-350m"
 HYBRID_REVISION = "3b17b717b8f2f5d305b0a92c1491e239aeda19c8"
 
 
 @pytest.fixture
-def umbp_hybrid_llm(vllm_runner, socket_dir):
-    with vllm_runner(
-        HYBRID_MODEL,
-        revision=HYBRID_REVISION,
-        enforce_eager=True,
-        max_model_len=2048,
-        enable_chunked_prefill=True,
-        enable_prefix_caching=True,
-        disable_log_stats=False,
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="UMBPStoreConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={
-                "mode": "embedded",
-                "capacity_bytes": 1 << 30,
-                "lookup_dir": socket_dir,
-            },
-        ),
-    ) as runner:
+def umbp_hybrid_llm(vllm_runner, socket_dir, tmp_path, request):
+    options = {"capacity_bytes": 1 << 30, **getattr(request, "param", {})}
+    prefix_match_unit = options.pop("prefix_match_unit", None)
+    with contextlib.ExitStack() as stack:
+        if options.pop("standalone", False):
+            server = stack.enter_context(
+                standalone_server(tmp_path, socket_dir, options.pop("capacity_bytes"))
+            )
+            pool_config = {
+                "mode": "standalone",
+                "endpoint": server.address,
+                "startup_timeout_ms": 60000,
+            }
+        else:
+            pool_config = {"mode": "embedded", "lookup_dir": socket_dir}
+        runner = stack.enter_context(
+            vllm_runner(
+                HYBRID_MODEL,
+                revision=HYBRID_REVISION,
+                enforce_eager=True,
+                max_model_len=2048,
+                enable_chunked_prefill=True,
+                enable_prefix_caching=True,
+                prefix_match_unit=prefix_match_unit,
+                disable_log_stats=False,
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="UMBPStoreConnector",
+                    kv_role="kv_both",
+                    kv_connector_extra_config={**pool_config, **options},
+                ),
+            )
+        )
         yield runner.llm
 
 
@@ -366,3 +442,35 @@ def test_lazy_offload_restores_reused_blocks(umbp_llm):
 
     assert _external_tokens(umbp_llm) - before == 3 * 4 * BLOCK_SIZE
     _assert_same_outputs(computed, restored)
+
+
+_UNIT16 = {"prefix_match_unit": 16, "enable_partial_hash_hits": True}
+
+
+@pytest.mark.parametrize(
+    "umbp_hybrid_llm",
+    [
+        pytest.param(_UNIT16, id="embedded"),
+        pytest.param({**_UNIT16, "standalone": True}, id="standalone"),
+    ],
+    indirect=True,
+)
+def test_hybrid_restores_a_boundary_inside_an_attention_block(umbp_hybrid_llm):
+    """A Mamba checkpoint inside an attention block restores like a GPU hit.
+
+    Mamba hybrids have no batch-invariant kernels, so the reference is a local
+    prefix hit rather than a cold run.
+    """
+    llm = umbp_hybrid_llm
+    block_size = llm.llm_engine.vllm_config.cache_config.block_size
+    prompt = _prompt(0, 2 * block_size + 40)
+    llm.generate(prompt, PARAMS, use_tqdm=False)
+    local_hit = llm.generate(prompt, PARAMS, use_tqdm=False)
+    assert local_hit[0].num_cached_tokens == 2 * block_size + 32
+    _reset_gpu_prefix_cache(llm)
+
+    before = _external_tokens(llm)
+    restored = llm.generate(prompt, PARAMS, use_tqdm=False)
+
+    assert _external_tokens(llm) - before == 2 * block_size + 32
+    _assert_same_outputs(local_hit, restored)

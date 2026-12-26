@@ -11,6 +11,9 @@ checkpoint is downloaded.
 
 CI sets `VLLM_TRITON_FORCE_FIRST_CONFIG=1`: Triton autotuning picks configs per
 process by timing, so two engines could otherwise run different kernels.
+Inductor does the same for the reductions of functions compiled with
+`torch.compile` (Cohere's norms), so this module puts Inductor in its
+deterministic mode, which picks one config without timing.
 """
 
 import contextlib
@@ -24,6 +27,7 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
+import torch._inductor.config as inductor_config
 
 from vllm import ModelRegistry, SamplingParams
 from vllm.config.load import LoadConfig
@@ -33,7 +37,7 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.platforms import current_platform
 
-from ..utils import multi_gpu_test
+from ..utils import _SPAWN_CHILD_ENV, multi_gpu_test
 from .registry import (
     _TEXT_GENERATION_EXAMPLE_MODELS,
     HF_EXAMPLE_MODELS,
@@ -62,7 +66,7 @@ MINIMAL_PP_ARCH_LIST = [
 # test once the fix lands.
 KNOWN_PP_DEFECTS: dict[str, str] = {
     "Glm5NextForCausalLM": "Declares PP without implementing it; fixed by #57121",
-    "LongcatFlashNgramForCausalLM": "Later stages build n-gram embeddings; see #66290",
+    "NemotronLabsDiffusionModel": "Diffusion mode rejects PP; see #52015",
 }
 # Decoders that modify their input before the layers, run with the Transformers
 # modeling backend
@@ -90,7 +94,8 @@ SPLIT_KV_SHARING: dict[str, tuple[int, str]] = {
     "Gemma4ForCausalLM": (4, "3,1"),
 }
 
-# Sparse MLA backends need Hopper or newer, as in test_initialization.py.
+# Sparse MLA backends need Hopper or newer, as in test_initialization.py, or
+# AITER on ROCm.
 SPARSE_MLA_ARCHS = (
     "DeepseekV32ForCausalLM",
     "Glm5NextForCausalLM",
@@ -102,8 +107,29 @@ SPARSE_MLA_ARCHS = (
 CUDA_SM90_ARCHS = {
     "InklingForCausalLM": "Inkling's FA4 attention (SM8x support: #55078)",
 }
+# Architectures whose model raises on ROCm.
+CUDA_ONLY_ARCHS = {"HYV4FlashForCausalLM": "HYV4 Flash requires NVIDIA CUDA"}
 
-ModelRegistry.fill_model_info_cache()
+
+def _sparse_mla_supported() -> bool:
+    if current_platform.is_rocm():
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        # Without AITER the ROCm sparse attention indexer either raises
+        # (gfx942) or reads back to the host (gfx950).
+        return rocm_aiter_ops.is_enabled()
+    return current_platform.has_device_capability(90)
+
+
+# `TORCHINDUCTOR_DETERMINISTIC=1` alone does not last: Dynamo resets the setting
+# after the first compiled frame (pytorch/pytorch#198563). A forced value
+# survives. The workers import this module (`LoaderInWorkers`), so it applies
+# to every process that runs the model.
+inductor_config._config["deterministic"].env_value_force = True
+
+# A spawned test child reads the cache its pytest parent filled.
+if os.environ.get(_SPAWN_CHILD_ENV) != "1":
+    ModelRegistry.fill_model_info_cache()
 # Examples that need remote code are left out until a CI run shows their status.
 PP_ARCHS = sorted(
     arch
@@ -177,6 +203,10 @@ def _hf_overrides(hf_config, *, arch: str, info: _HfExamplesInfo, num_layers: in
         exist_overrides={**info.hf_overrides, **MOE_ON_EVERY_STAGE.get(arch, {})},
         num_hidden_layers=num_layers,
     )
+    if arch == "EkaV1ForCausalLM":
+        # EKA-1 needs one hybrid_override_pattern slot per layer.
+        pattern = hf_config.hybrid_override_pattern
+        hf_config.hybrid_override_pattern = (pattern * num_layers)[:num_layers]
     if arch not in hf_config.architectures:
         # The example of some text-only classes is a multimodal checkpoint; build
         # the class under test from its text config.
@@ -291,8 +321,9 @@ def _marks(arch: str) -> list[pytest.MarkDecorator]:
     if arch in SPARSE_MLA_ARCHS:
         marks.append(
             pytest.mark.skipif(
-                not current_platform.has_device_capability(90),
-                reason="Sparse MLA needs compute capability 9.0 or newer",
+                not _sparse_mla_supported(),
+                reason="Sparse MLA needs compute capability 9.0 or newer, "
+                "or AITER on ROCm",
             )
         )
     if arch in CUDA_SM90_ARCHS:
@@ -302,6 +333,10 @@ def _marks(arch: str) -> list[pytest.MarkDecorator]:
                 and not current_platform.has_device_capability(90),
                 reason=f"{CUDA_SM90_ARCHS[arch]} needs compute capability 9.0 or newer",
             )
+        )
+    if arch in CUDA_ONLY_ARCHS:
+        marks.append(
+            pytest.mark.skipif(current_platform.is_rocm(), reason=CUDA_ONLY_ARCHS[arch])
         )
     return marks
 
@@ -396,3 +431,126 @@ def test_pp_rejects_split_kv_sharing(vllm_runner, monkeypatch, arch: str):
         output = captured.read().decode("utf-8", errors="replace")
     # The engine error does not carry the cause; the workers log it.
     assert "Specified KV sharing target layer" in output
+
+
+def _ernie_vl_pp_overrides(hf_config):
+    num_layers = NUM_LAYERS[2]
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="Ernie4_5_VLMoeForConditionalGeneration",
+        num_hidden_layers=num_layers,
+        exist_overrides={
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "moe_num_experts": [4, 4],
+            "moe_k": 2,
+            "moe_intermediate_size": [256, 256],
+            "moe_num_shared_experts": 1,
+            "moe_layer_start_index": [1, 1],
+            "moe_layer_end_index": [num_layers - 1, num_layers - 1],
+            "max_position_embeddings": 4096,
+            "tie_word_embeddings": True,
+        },
+    )
+    # ERNIE's vision tower reads depth, not num_hidden_layers.
+    if (vision_config := getattr(hf_config, "vision_config", None)) is not None:
+        vision_config.depth = 1
+    return hf_config
+
+
+@pytest.mark.timeout(CASE_TIMEOUT_S)
+@multi_gpu_test(num_gpus=2)
+def test_ernie_vl_pp_preserves_visual_routing(vllm_runner, image_assets):
+    """A later stage must keep the visual mask, then clear it for text input."""
+    arch = "Ernie4_5_VLMoeForConditionalGeneration"
+    info = HF_EXAMPLE_MODELS.get_hf_info(arch)
+    prompts = [
+        {
+            "prompt": (
+                "<|begin_of_sentence|>User: Describe the image."
+                "Picture 1:<|IMAGE_START|><|image@placeholder|><|IMAGE_END|>\n"
+                "Assistant: <think></think>"
+            ),
+            "multi_modal_data": {"image": image_assets[0].pil_image},
+        },
+        {
+            "prompt": (
+                "<|begin_of_sentence|>User: What is two plus three?\n"
+                "Assistant: <think></think>"
+            ),
+        },
+    ]
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=4,
+        ignore_eos=True,
+        prompt_logprobs=0,
+        logprobs=0,
+        detokenize=False,
+    )
+    results = {}
+    for pp_size in (1, 2):
+        with vllm_runner(
+            info.default,
+            revision=info.revision,
+            trust_remote_code=info.trust_remote_code,
+            dtype="bfloat16",
+            load_format=LOAD_FORMAT,
+            hf_overrides=_ernie_vl_pp_overrides,
+            worker_extension_cls=f"{__name__}.LoaderInWorkers",
+            pipeline_parallel_size=pp_size,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            max_model_len=4096,
+            max_num_batched_tokens=4096,
+            max_num_seqs=1,
+            enable_chunked_prefill=False,
+            enable_flashinfer_autotune=False,
+            enable_prefix_caching=False,
+            limit_mm_per_prompt={"image": 1},
+        ) as vllm_model:
+            llm = vllm_model.llm
+            model_config = llm.llm_engine.model_config
+            assert model_config.architecture == arch
+            patch_id = model_config.hf_config.im_patch_id
+            records = []
+            for index, prompt in enumerate(prompts):
+                (output,) = llm.generate([prompt], params, use_tqdm=False)
+                (completion,) = output.outputs
+                token_ids = output.prompt_token_ids
+                assert len(output.prompt_logprobs) == len(token_ids)
+                assert len(completion.logprobs) == len(completion.token_ids) == 4
+                if index == 0:
+                    assert token_ids.count(patch_id) > 1
+                records.append(
+                    {
+                        "prompt_tokens": token_ids,
+                        "prompt_logprobs": [
+                            lp[tok].logprob
+                            for tok, lp in zip(
+                                token_ids[1:], output.prompt_logprobs[1:]
+                            )
+                        ],
+                        "tokens": list(completion.token_ids),
+                        "logprobs": [
+                            lp[tok].logprob
+                            for tok, lp in zip(
+                                completion.token_ids, completion.logprobs
+                            )
+                        ],
+                    }
+                )
+            results[pp_size] = records
+    assert all(
+        math.isfinite(value)
+        for records in results.values()
+        for record in records
+        for key in ("prompt_logprobs", "logprobs")
+        for value in record[key]
+    )
+    assert results[1] == results[2], (
+        "ERNIE-VL PP=2 logprobs differ by up to "
+        f"{_max_logprob_diff(results[1], results[2])}"
+    )

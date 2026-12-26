@@ -5,11 +5,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
+from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -45,7 +46,12 @@ class DefaultModelState(ModelState):
         self.prompt_embeds_state: PromptEmbedsState | None = None
         if self.model_config.enable_prompt_embeds:
             self.prompt_embeds_state = PromptEmbedsState(
-                self.max_num_reqs, self.inputs_embeds_size, self.dtype, self.device
+                self.max_num_reqs,
+                self.inputs_embeds_size,
+                self.dtype,
+                self.device,
+                free_after_prefill=vllm_config.kv_transfer_config is None
+                or vllm_config.kv_transfer_config.kv_load_failure_policy == "fail",
             )
             if not self.supports_mm_inputs:
                 # Persistent buffer analogous to encoder_runner.inputs_embeds.
@@ -73,27 +79,40 @@ class DefaultModelState(ModelState):
             and uses_multimodal_pruning(self.model_config, model)
         )
 
-        # Per-request bidirectional MM ranges. Not kept in the encoder cache:
+        # Per-request bidirectional spans. Not kept in the encoder cache:
         # only the first PP rank has one, but every rank builds attn metadata.
         self.mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
+        self.mm_prefix_clamp_sliding_window: bool | None = None
         if (
             self.model_config.supports_multimodal_inputs
             and self.model_config.is_mm_prefix_lm
         ):
             self.mm_prefix_ranges = {}
+            self.mm_prefix_clamp_sliding_window = any(
+                layer.mm_prefix_clamp_sliding_window
+                for layer in get_layers_from_vllm_config(
+                    vllm_config, Attention
+                ).values()
+            )
+
+    def get_mm_prefix_ranges(
+        self, new_req_data: NewRequestData
+    ) -> list[tuple[int, int]]:
+        sliding_window = (
+            None
+            if self.mm_prefix_clamp_sliding_window
+            else self.model_config.get_sliding_window()
+        )
+        return compute_mm_prefix_ranges(
+            new_req_data.mm_features,
+            sliding_window=sliding_window,
+        )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.mm_prefix_ranges is not None:
-            hf_text_config = self.model_config.hf_text_config
-            self.mm_prefix_ranges[new_req_data.req_id] = compute_mm_prefix_ranges(
-                [new_req_data.mm_features],
-                sliding_window=self.model_config.get_sliding_window(),
-                clamp_sliding_window=getattr(
-                    self.model, "mm_prefix_clamp_sliding_window", False
-                )
-                or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
-                span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
-            )[0]
+            self.mm_prefix_ranges[new_req_data.req_id] = self.get_mm_prefix_ranges(
+                new_req_data
+            )
         if self.rope_state is not None:
             # `prompt_embeds` is a passthrough modality with no grid info, but
             # M-RoPE assumes per-feature grids. Filter it out.
@@ -154,13 +173,21 @@ class DefaultModelState(ModelState):
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> torch.Tensor:
+        if self.supports_mm_inputs:
+            self.execute_mm_encoder(scheduled_encoder_inputs)
+
+        if input_batch.num_tokens == 0:
+            # Idle PCP ranks still run the padded forward, but embedding an
+            # empty token batch can launch an invalid TP all-reduce kernel.
+            return self.dummy_inputs_embeds(
+                input_batch.num_tokens_after_padding
+            ).zero_()
+
         # Use unpadded input_ids to match is_mm_embed size (num_tokens).
         # input_batch.input_ids may be padded for CUDA graphs.
         input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
 
         if self.supports_mm_inputs:
-            self.execute_mm_encoder(scheduled_encoder_inputs)
-
             mm_embeds, is_mm_embed = super().gather_mm_embeddings(input_batch)
             if self.mm_pruner is not None and mm_embeds:
                 # EVS: recompute mrope positions for pruned media.
@@ -279,6 +306,7 @@ class DefaultModelState(ModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
+            pcp_partitioned=input_batch.pcp is not None,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,

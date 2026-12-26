@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: WeVisOne-VL-4B
+  slug: wevisone-vl-4b
+  provider: Hunyuan (Tencent)
+  description: Tencent WeChat Vision's Qwen3-VL-based model for grounding, detection, counting, pointing, OCR and visual question answering.
+  date_added: 2026-10-22
+  date_updated: 2026-12-09
+  tasks: [multimodal]
+  related_recipes: ["Qwen/Qwen3-VL-4B-Instruct"]
+  default_hardware: rtx_4090
+  hardware: {rtx_4090: verified}
+model:
+  model_id: tencent/WeVisOne-VL-4B
+  min_vllm_version: "0.35.0"
+  architecture: dense
+  parameter_count: "4B"
+  active_parameters: "4B"
+  context_length: 262144
+  docker_image: vllm/vllm-openai:v0.35.0
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 12
+    description: BF16 checkpoint from Hugging Face.
+  modelscope:
+    hub: modelscope
+    model_id: tencent-community/WeVisOne-VL-4B
+    label: BF16 · ModelScope
+    precision: bf16
+    vram_minimum_gb: 12
+    description: BF16 checkpoint from ModelScope.
+compatible_strategies: [single_node_tp]
+hardware_overrides:
+  rtx_4090:
+    extra_args: ["--max-model-len", "8192"]
+guide: |
+  ## Overview
+
+  WeVisOne-VL-4B serves image questions and structured localization through the
+  standard vLLM chat endpoint. The verified deployment used a staged
+  ModelScope checkpoint on one RTX 4090 with an 8,192-token context limit.
+  An image question returned the correct color, shape and bounding box.
+
+  ## Prerequisites
+
+  One RTX 4090 (24 GB) and vLLM 0.35.0 or later. The deployment was tested
+  with the v0.35.0 container. The 4090 profile limits context to 8,192 tokens
+  to reproduce that deployment.
+
+  ## Client Usage
+
+  This example uses the Hugging Face model ID. For ModelScope, set the
+  request's model to `tencent-community/WeVisOne-VL-4B`. The command
+  builder's cURL example uses the selected variant's ID. If you set a
+  served-model alias, use that alias in requests.
+
+  ```bash
+  curl -fsS http://localhost:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{
+      "model": "tencent/WeVisOne-VL-4B",
+      "temperature": 0,
+      "repetition_penalty": 1.05,
+      "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://huggingface.co/spaces/hugging-apps/wevisone-vl-4b/resolve/main/examples/dogs.jpg"}},
+        {"type": "text", "text": "Describe the dogs in this image."}
+      ]}]
+    }'
+  ```
+
+  Read the result in `choices[0].message.content`. Replace the question in
+  the text part with one of the following instructions.
+
+  | Task | Output | Example instruction |
+  | --- | --- | --- |
+  | Grounding | Boxes for a referring expression | `Locate the instances that match the following description: Boys holding a microphone.` |
+  | Dense detection | Boxes for multiple categories | `Locate all the instances that match the following description: sofa. pillow. lamp.` |
+  | Counting (boxes) | Count with boxes | `How many white chess pieces in the image? Please count them with boxes.` |
+  | Counting (points) | Count with points | `How many white chess pieces in the image?` |
+  | Pointing | Locations as points | `point to: dogs` |
+  | OCR (all text) | Words and boxes | `detect all the word in the box format` |
+  | OCR (locate text) | Boxes for a given string | `Locate the following text in the image: COFFEE` |
+  | Caption / VQA | Free-form text | `What are the dogs doing?` |
+  | Segmentation | Binary mask via the upstream pixel decoder | `Locate the instances that match the following description and provide the alpha mattes: the person holding a parasol.` |
+  | Matting | Alpha matte via the upstream pixel decoder | `Locate the instances that match the following description and provide the alpha mattes: the person in the foreground.` |
+
+  Box coordinates appear as four text tokens, `<x1><y1><x2><y2>`,
+  normalized to 0–1000. Multiply x values by image width / 1000 and y
+  values by height / 1000 to recover pixels. An absent target can return
+  `None`. For pixel-level outputs the model emits an `<OBJ>` token after
+  each box. Use the upstream inference package for segmentation or matting:
+  it runs the pixel decoder to turn the model's features into a mask or
+  alpha matte. The plain chat endpoint returns text.
+
+  ## References
+
+  - [Hugging Face model card](https://huggingface.co/tencent/WeVisOne-VL-4B) and [ModelScope checkpoint](https://modelscope.cn/models/tencent-community/WeVisOne-VL-4B)
+  - [Inference code](https://github.com/Tencent/WeVisOne-VL) and [task prompts](https://github.com/Tencent/WeVisOne-VL/blob/HEAD/wevisone_vl/prompts.py)
+  - [Paper](https://huggingface.co/papers/2610.31329) and [project page](https://tencent.github.io/WeVisOne-VL)
+  - [Interactive demo](https://huggingface.co/spaces/hugging-apps/wevisone-vl-4b) and [2B checkpoint](https://huggingface.co/tencent/WeVisOne-VL-2B)
+  - [vLLM PR #24727: Qwen3-VL architecture support](https://github.com/vllm-project/vllm/pull/24727) and [WeVisOne-VL-4B architecture configuration](https://huggingface.co/tencent/WeVisOne-VL-4B/blob/main/config.json)

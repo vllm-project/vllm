@@ -31,10 +31,10 @@ import random
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import aiohttp
 import msgspec
@@ -42,6 +42,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
+from starlette.types import Receive, Scope, Send
 
 ###############################################################################
 # FastAPI app & global state
@@ -319,6 +320,9 @@ class EPDProxyConfig:
     probe_timeout: float = 2.0
     fail_threshold: int = 3
     evicted_ttl: float = 900.0
+    # A configured marker opts that model and modality into independent expansion.
+    media_fanout_token_ids: dict[str, int] = field(default_factory=dict)
+    enable_per_video_kwargs_slicing: bool = False
 
 
 @dataclass
@@ -385,6 +389,7 @@ class EPDProxy:
 
 
 app = FastAPI()
+app.state.enable_per_video_kwargs_slicing = False
 encode_session: aiohttp.ClientSession | None = None
 prefill_session: aiohttp.ClientSession | None = None
 decode_session: aiohttp.ClientSession | None = None
@@ -399,7 +404,14 @@ encoder_rr_lock = asyncio.Lock()
 ###############################################################################
 
 
-MM_TYPES = {"image_url", "audio_url", "input_audio", "video_url"}
+MEDIA_MODALITIES = {
+    "image_url": "image",
+    "audio_url": "audio",
+    "input_audio": "audio",
+    "video_url": "video",
+}
+MM_TYPES = MEDIA_MODALITIES.keys()
+EPD_VIDEO_PARTITION_KEY = "_epd_video_partition"
 
 # The embeds content type each MM item is rewritten to once the encoder has
 # published its embedding out of band.
@@ -409,6 +421,13 @@ EMBEDS_TYPES = {
     "input_audio": "audio_embeds",
     "video_url": "video_embeds",
 }
+
+# Processor kwargs whose list value applies element-wise to a request's videos
+# in order (Qwen3-VL `fps`/`num_frames`). A child
+# request that carries a subset of the videos must carry the matching subset
+# of the list, or the encoder samples every child with the first element and
+# publishes under a hash the consumer never looks up.
+PER_VIDEO_MM_KWARGS = ("fps", "num_frames")
 
 
 def encoder_rr_assignment(
@@ -423,6 +442,27 @@ def encoder_rr_assignment(
     urls = [e_urls[(start + i) % len(e_urls)] for i in range(count)]
     next_start = (start + count) % len(e_urls)
     return urls, next_start
+
+
+async def _encoder_groups(
+    items: list[dict], e_urls: list[str]
+) -> list[tuple[str, list[int]]]:
+    global encoder_rr_idx
+    async with encoder_rr_lock:
+        urls, encoder_rr_idx = encoder_rr_assignment(e_urls, encoder_rr_idx, len(items))
+    groups: list[tuple[str, list[int]]] = []
+    image_groups: dict[str, list[int]] = {}
+    for idx, (item, url) in enumerate(zip(items, urls, strict=True)):
+        indices = image_groups.get(url) if item["type"] == "image_url" else None
+        if indices is None or (
+            ENCODER_MAX_BATCH_SIZE and len(indices) >= ENCODER_MAX_BATCH_SIZE
+        ):
+            indices = []
+            if item["type"] == "image_url":
+                image_groups[url] = indices
+            groups.append((url, indices))
+        indices.append(idx)
+    return groups
 
 
 def validate_ec_consumer_routing(
@@ -468,6 +508,16 @@ def content_uuid(item: dict) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _loads_audio_from_video(mm_kwargs: Any) -> bool:
+    """Resolve the request setting with the same precedence as the renderer."""
+    if not isinstance(mm_kwargs, dict):
+        return False
+    load_audio = mm_kwargs.get("load_audio_from_video")
+    if load_audio is None:
+        load_audio = mm_kwargs.get("use_audio_in_video")
+    return bool(load_audio)
+
+
 def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict:
     """Replace each media item with a metadata-only reference for the decoder.
 
@@ -478,14 +528,12 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
     Their modalities, cache keys and placeholder metadata come from the encoder.
     """
     mm_items = extract_mm_items(req_data)
+    load_audio = _loads_audio_from_video(req_data.get("mm_processor_kwargs"))
     # Audio processors may consume placeholders from other modalities too.
     # Keep the whole request raw if any item cannot be rewritten safely.
     raw_audio_request = any(
         item["type"] in {"audio_url", "input_audio"}
-        or (
-            item["type"] == "video_url"
-            and (req_data.get("mm_processor_kwargs") or {}).get("use_audio_in_video")
-        )
+        or (item["type"] == "video_url" and load_audio)
         for item in mm_items
     ) and any(
         not item_meta.get(i) or any(not feature["metadata"] for feature in item_meta[i])
@@ -555,7 +603,9 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
     return rewritten_request
 
 
-def extract_mm_items(request_data: dict) -> list[dict]:
+def extract_mm_items(
+    request_data: dict, *, include_video_embeds: bool = False
+) -> list[dict]:
     """Return *all* image/audio/video items that appear anywhere in `messages`.
 
     Each returned dict looks like:
@@ -568,9 +618,78 @@ def extract_mm_items(request_data: dict) -> list[dict]:
             continue
 
         for item in content:
-            if item.get("type") in MM_TYPES:
+            item_type = item.get("type")
+            if item_type in MM_TYPES or (
+                include_video_embeds and item_type == "video_embeds"
+            ):
                 items.append(item)
     return items
+
+
+def _per_video_list_options(
+    mm_kwargs: dict[str, Any],
+) -> list[tuple[dict[str, Any], str, list[Any]]]:
+    """Resolve active per-video lists without modifying the request."""
+    scoped = mm_kwargs.get("videos_kwargs")
+    options = []
+    for key in PER_VIDEO_MM_KWARGS:
+        scope = scoped if isinstance(scoped, dict) and key in scoped else mm_kwargs
+        value = scope.get(key)
+        if isinstance(value, list):
+            options.append((scope, key, value))
+    return options
+
+
+def _validate_per_video_kwargs(mm_kwargs: Any, num_videos: int) -> None:
+    if not isinstance(mm_kwargs, dict) or not num_videos:
+        return
+    load_audio = _loads_audio_from_video(mm_kwargs)
+    for scope, key, value in _per_video_list_options(mm_kwargs):
+        if load_audio and scope is mm_kwargs:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Move mm_processor_kwargs.{key} to "
+                    f"mm_processor_kwargs.videos_kwargs.{key} when slicing "
+                    "per-video lists for videos with audio."
+                ),
+            )
+        if len(value) < num_videos:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"mm_processor_kwargs: {key} needs at least {num_videos}"
+                    " entries, one per video."
+                ),
+            )
+
+
+def _video_positions(req_data: dict) -> tuple[dict[int, int], int]:
+    """Map fan-out item indices to video positions in the parent request."""
+    positions: dict[int, int] = {}
+    num_videos = item_index = 0
+    for item in extract_mm_items(req_data, include_video_embeds=True):
+        item_type = item["type"]
+        if item_type == "video_url":
+            positions[item_index] = num_videos
+        if item_type in ("video_url", "video_embeds"):
+            num_videos += 1
+        if item_type != "video_embeds":
+            item_index += 1
+    return positions, num_videos
+
+
+def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
+    mm_kwargs = req_data.get("mm_processor_kwargs")
+    if isinstance(mm_kwargs, dict) and EPD_VIDEO_PARTITION_KEY in mm_kwargs:
+        raise HTTPException(400, f"{EPD_VIDEO_PARTITION_KEY} is reserved by EPD")
+    if enable_slicing:
+        video_positions, num_videos = _video_positions(req_data)
+        if video_positions:
+            _validate_per_video_kwargs(mm_kwargs, num_videos)
+
+
+EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
 
 
 async def fanout_encoder_primer(
@@ -578,7 +697,9 @@ async def fanout_encoder_primer(
     e_urls: list[str],
     req_id: str,
     consumer_zmq: str | None = None,
-) -> tuple[dict[int, list[dict]], dict[str, Any]]:
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
+) -> EncoderResult:
     """1. Group images by encoder, retaining per-item round-robin assignment.
     2. Send them concurrently to the encode cluster.
     3. Raise if any of them fails.
@@ -600,6 +721,15 @@ async def fanout_encoder_primer(
         return {}, {}  # nothing to do
 
     logger.info("[%s] got %d multimodal items...", req_id, len(mm_items))
+    mm_kwargs = orig_request.get("mm_processor_kwargs")
+    load_audio = _loads_audio_from_video(mm_kwargs)
+
+    video_positions: dict[int, int] = {}
+    num_videos = 0
+    if enable_per_video_kwargs_slicing:
+        video_positions, num_videos = _video_positions(orig_request)
+        if video_positions:
+            _validate_per_video_kwargs(mm_kwargs, num_videos)
 
     tasks = []
     item_uuids: dict[int, str] = {}
@@ -611,26 +741,7 @@ async def fanout_encoder_primer(
     # Round-robin over encode servers to distribute load a bit. The cursor
     # persists across requests so fan-out doesn't restart at e_urls[0] every
     # time (which would hot-spot the first encoder for single-item requests).
-    global encoder_rr_idx
-    async with encoder_rr_lock:
-        url_cycle, encoder_rr_idx = encoder_rr_assignment(
-            e_urls, encoder_rr_idx, len(mm_items)
-        )
-
-    groups: list[tuple[str, list[int]]] = []
-    image_groups: dict[str, list[int]] = {}
-    for idx, (item, target_url) in enumerate(zip(mm_items, url_cycle)):
-        if item["type"] == "image_url":
-            indices = image_groups.get(target_url)
-            if indices is None or (
-                ENCODER_MAX_BATCH_SIZE and len(indices) >= ENCODER_MAX_BATCH_SIZE
-            ):
-                indices = []
-                image_groups[target_url] = indices
-                groups.append((target_url, indices))
-            indices.append(idx)
-        else:
-            groups.append((target_url, [idx]))
+    groups = await _encoder_groups(mm_items, e_urls)
 
     for target_url, indices in groups:
         # Derive a *child* request id:  <parent>:<index>:<random-short>
@@ -647,14 +758,7 @@ async def fanout_encoder_primer(
             item_uuid = None if NO_REWRITE else (item.get("uuid") or content_uuid(item))
             if item_uuid is not None:
                 item_uuids[idx] = item_uuid
-            num_features = 1 + int(
-                item["type"] == "video_url"
-                and bool(
-                    (orig_request.get("mm_processor_kwargs") or {}).get(
-                        "use_audio_in_video"
-                    )
-                )
-            )
+            num_features = 1 + int(item["type"] == "video_url" and load_audio)
             item_transfer_ids[idx] = [uuid.uuid4().hex for _ in range(num_features)]
             content.append(item if item_uuid is None else {**item, "uuid": item_uuid})
 
@@ -670,8 +774,14 @@ async def fanout_encoder_primer(
             # once the prompt is encoded and its embeddings are published.
             "stream": False,
         }
+        if "mm_processor_kwargs" in orig_request:
+            encoder_req["mm_processor_kwargs"] = mm_kwargs
+        if indices[0] in video_positions and isinstance(mm_kwargs, dict) and mm_kwargs:
+            encoder_req["mm_processor_kwargs"] = {
+                **mm_kwargs,
+                EPD_VIDEO_PARTITION_KEY: [video_positions[indices[0]], num_videos],
+            }
         for key in (
-            "mm_processor_kwargs",
             "media_io_kwargs",
             "priority",
             "session_id",
@@ -839,14 +949,20 @@ async def maybe_prefill(
     if p_url:
         logger.info("[%s] Processing through prefill: %s", req_id, p_url)
 
-        prefill_response = await process_prefill_stage(req_data, p_url, req_id, dp_rank)
-        # for nixl connector to facilitate kv transfer...
-        prefill_response_json = msgspec.json.decode(await prefill_response.read())
-        kv_transfer_params = prefill_response_json.get("kv_transfer_params", {})
+        kv_transfer_params = await process_prefill_stage(
+            req_data, p_url, req_id, dp_rank
+        )
         if kv_transfer_params:
             return {**req_data, "kv_transfer_params": kv_transfer_params}
 
     return req_data
+
+
+async def read_upstream_error(response: aiohttp.ClientResponse) -> str:
+    try:
+        return await response.text()
+    except (aiohttp.ClientError, TimeoutError, UnicodeError):
+        return "<unable to read upstream error body>"
 
 
 async def process_prefill_stage(
@@ -878,29 +994,28 @@ async def process_prefill_stage(
     if dp_rank is not None:
         headers["X-data-parallel-rank"] = str(dp_rank)
     try:
-        prefill_response = await prefill_session.post(
+        async with prefill_session.post(
             f"{p_url}/v1/chat/completions",
             data=msgspec.json.encode(prefill_request),
             headers=headers,
-        )
-        prefill_response.raise_for_status()
-
-        if prefill_response.status != 200:
-            error_text = await prefill_response.text()
-            logger.error(
-                "[%s] Prefill request failed with status %d: %s",
-                req_id,
-                prefill_response.status,
-                error_text,
-            )
-            raise HTTPException(
-                status_code=prefill_response.status,
-                detail={"error": "Prefill request failed", "message": error_text},
-            )
-        logger.info("[%s] Prefill request completed successfully", req_id)
-
-        return prefill_response
-
+        ) as response:
+            if response.status != 200:
+                detail = await read_upstream_error(response)
+                logger.error(
+                    "[%s] Prefill request failed with status %d: %s",
+                    req_id,
+                    response.status,
+                    detail,
+                )
+                raise HTTPException(
+                    status_code=response.status,
+                    detail={"error": "Prefill request failed", "message": detail},
+                )
+            body = msgspec.json.decode(await response.read())
+            logger.info("[%s] Prefill request completed successfully", req_id)
+            return body.get("kv_transfer_params", {})
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Prefill processing failed: %s", str(e))
         raise HTTPException(
@@ -1004,6 +1119,8 @@ async def prepare_for_decode(
     p_url: str,
     consumer_zmq: str | None,
     prefill_dp_rank: int | None = None,
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
 ) -> tuple[dict, float, float]:
     """Encode, rewrite and prefill, returning the body to send to decode.
 
@@ -1012,8 +1129,13 @@ async def prepare_for_decode(
     """
     _t0 = time.perf_counter()
     item_meta, ec_params = await fanout_encoder_primer(
-        req_data, e_urls, req_id, consumer_zmq
+        req_data,
+        e_urls,
+        req_id,
+        consumer_zmq,
+        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
     )
+    encode_s = time.perf_counter() - _t0
     _t1 = time.perf_counter()
     prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
@@ -1025,7 +1147,7 @@ async def prepare_for_decode(
         prepared = {**prepared, "ec_transfer_params": handles}
     _t2 = time.perf_counter()
     prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
-    return prepared, _t1 - _t0, _t2 - _t1
+    return prepared, encode_s, _t2 - _t1
 
 
 async def forward_non_stream(
@@ -1037,12 +1159,20 @@ async def forward_non_stream(
     consumer_zmq: str | None,
     dp_rank: int | None = None,
     prefill_dp_rank: int | None = None,
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
 ) -> Response:
     try:
         for attempt in range(DECODE_RETRIES + 1):
             _t0 = time.perf_counter()
             prepared, encode_s, rewrite_s = await prepare_for_decode(
-                req_data, req_id, e_urls, p_url, consumer_zmq, prefill_dp_rank
+                req_data,
+                req_id,
+                e_urls,
+                p_url,
+                consumer_zmq,
+                prefill_dp_rank,
+                enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
             )
             _t2 = time.perf_counter()
 
@@ -1057,7 +1187,7 @@ async def forward_non_stream(
                 headers=headers,
             ) as resp:
                 if resp.status >= 400:
-                    detail = await resp.text()
+                    detail = await read_upstream_error(resp)
                     # 500 is the decoder's retryable internal error, which
                     # includes an encoder embedding it could not obtain. Redoing
                     # the encode publishes the item again.
@@ -1108,6 +1238,85 @@ async def forward_non_stream(
         raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
 
 
+class DecodeStreamingResponse(StreamingResponse):
+    def __init__(
+        self,
+        upstream: AsyncIterator[bytes],
+        cleanup: AsyncExitStack,
+        first_chunk: bytes = b"",
+    ):
+        self._cleanup = cleanup
+
+        async def replay() -> AsyncIterator[bytes]:
+            if first_chunk:
+                yield first_chunk
+            async for chunk in upstream:
+                yield chunk
+
+        super().__init__(replay(), media_type="text/event-stream")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The upstream is already open, including if the first send fails.
+        async with self._cleanup:
+            await super().__call__(scope, receive, send)
+
+
+_T = TypeVar("_T")
+
+
+async def _wait_for_upstream(request: Request, work: Awaitable[_T]) -> _T | None:
+    async def wait_for_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    upstream_task = asyncio.ensure_future(work)
+    disconnect_task = asyncio.create_task(wait_for_disconnect())
+    tasks = (upstream_task, disconnect_task)
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if disconnect_task.done():
+            disconnect_task.result()
+            return None
+        return upstream_task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def start_streaming(
+    request: Request,
+    req_data: dict,
+    req_id: str,
+    e_urls: list[str],
+    p_url: str,
+    d_url: str,
+    consumer_zmq: str | None,
+    dp_rank: int | None = None,
+    prefill_dp_rank: int | None = None,
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
+) -> Response:
+    # Check for upstream failures before sending SSE headers.
+    async with AsyncExitStack() as stack:
+        upstream = forward_stream(
+            req_data,
+            req_id,
+            e_urls,
+            p_url,
+            d_url,
+            consumer_zmq,
+            dp_rank,
+            prefill_dp_rank,
+            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+        )
+        await stack.enter_async_context(aclosing(upstream))
+        first_chunk = await _wait_for_upstream(request, anext(upstream, b""))
+        if first_chunk is None:
+            return Response(status_code=499)
+        return DecodeStreamingResponse(upstream, stack.pop_all(), first_chunk)
+
+
 async def forward_stream(
     req_data: dict,
     req_id: str,
@@ -1117,12 +1326,20 @@ async def forward_stream(
     consumer_zmq: str | None,
     dp_rank: int | None = None,
     prefill_dp_rank: int | None = None,
-) -> AsyncIterator[bytes]:
+    *,
+    enable_per_video_kwargs_slicing: bool = False,
+) -> AsyncGenerator[bytes, None]:
     try:
         for attempt in range(DECODE_RETRIES + 1):
             _t0 = time.perf_counter()
             prepared, encode_s, rewrite_s = await prepare_for_decode(
-                req_data, req_id, e_urls, p_url, consumer_zmq, prefill_dp_rank
+                req_data,
+                req_id,
+                e_urls,
+                p_url,
+                consumer_zmq,
+                prefill_dp_rank,
+                enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
             )
             _t2 = time.perf_counter()
 
@@ -1137,20 +1354,19 @@ async def forward_stream(
                 data=msgspec.json.encode(prepared),
                 headers=headers,
             ) as resp:
-                # Retry only before the first chunk: once anything reached the
-                # client the response cannot be replaced.
-                if resp.status == 500 and attempt < DECODE_RETRIES:
-                    detail = await resp.text()
-                    logger.warning(
-                        "[%s] Decode returned 500 before streaming, re-encoding "
-                        "and retrying (attempt %d/%d): %s",
-                        req_id,
-                        attempt + 1,
-                        DECODE_RETRIES,
-                        detail[:200],
-                    )
-                    continue
-                resp.raise_for_status()
+                if resp.status >= 400:
+                    detail = await read_upstream_error(resp)
+                    if resp.status == 500 and attempt < DECODE_RETRIES:
+                        logger.warning(
+                            "[%s] Decode returned 500 before streaming, re-encoding "
+                            "and retrying (attempt %d/%d): %s",
+                            req_id,
+                            attempt + 1,
+                            DECODE_RETRIES,
+                            detail[:200],
+                        )
+                        continue
+                    raise HTTPException(status_code=resp.status, detail=detail)
                 async for chunk in resp.content.iter_any():
                     if chunk:
                         if _first is None:
@@ -1185,12 +1401,429 @@ async def forward_stream(
 # Public routes
 ###############################################################################
 
+GENERATE_PATH = "/inference/v1/generate"
+GENERATE_MEDIA_OPTIONS = ("mm_processor_kwargs", "media_io_kwargs")
+
+
+async def _read_generate_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError as err:
+        raise HTTPException(400, "Invalid Generate JSON") from err
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected a Generate request object")
+    parts = body.get("content_parts")
+    if parts is not None and (
+        not isinstance(parts, list)
+        or any(
+            not isinstance(part, dict)
+            or not isinstance(part.get("type"), str)
+            or part.get("type") not in MM_TYPES
+            for part in parts
+        )
+    ):
+        raise HTTPException(400, "Invalid Generate content_parts")
+    ids = body.get("token_ids")
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(type(t) is not int or t < 0 for t in ids)
+    ):
+        raise HTTPException(400, "Expected a nonempty list of token IDs")
+    if body.get("return_prompt_features") or body.get("encode_media_fragment"):
+        raise HTTPException(400, "Encoder response options are for direct worker calls")
+    return body
+
+
+async def _generate_stage(
+    session: aiohttp.ClientSession,
+    url: str,
+    body: dict,
+    headers: dict[str, str],
+) -> dict | None:
+    async with session.post(url + GENERATE_PATH, json=body, headers=headers) as resp:
+        if resp.status == 501 and body.get("encode_media_fragment"):
+            error = (await resp.json()).get("error", {})
+            if error.get("type") == "MediaFragmentUnsupported":
+                return None
+        if resp.status != 200:
+            if 400 <= resp.status < 500:
+                raise HTTPException(resp.status, (await resp.text())[:512])
+            raise HTTPException(502, "A Generate worker failed")
+        result = await resp.json()
+        if (
+            body.get("encode_media_fragment")
+            and result.get("media_fragment") is not True
+        ):
+            return None  # A worker without fragment support.
+        return result
+
+
+def _splice_media_fragments(
+    token_ids: list[int],
+    offsets: list[int],
+    fragments: list[tuple[list[int], str | None, dict]],
+) -> tuple[list[int], dict, list[str]] | None:
+    # Key by source occurrence, not hash. Only image batches need partitioning.
+    patches = {}
+    for indices, prefix, response in fragments:
+        features = response["features"]
+        ids = response["prompt_token_ids"]
+        spans = features["mm_placeholders"]
+        # Engine feature indices are sorted by offset, stably across modalities.
+        items = sorted(
+            (
+                (m, span, mm_hash, metadata)
+                for m, ranges in spans.items()
+                for span, mm_hash, metadata in zip(
+                    ranges,
+                    features["mm_hashes"][m],
+                    features["mm_metadata"][m],
+                    strict=True,
+                )
+            ),
+            key=lambda item: item[1]["offset"],
+        )
+        if not items or any(
+            meta is None
+            or not 0 <= span["offset"] < span["offset"] + span["length"] <= len(ids)
+            for _, span, _, meta in items
+        ):
+            raise ValueError("Invalid encoder fragment spans")
+        if len(indices) == 1:
+            patches[indices[0]] = (ids, 0, prefix, list(enumerate(items)))
+            continue
+        if set(spans) != {"image"} or len(items) != len(indices):
+            return None
+        start = 0
+        for local_idx, (idx, item) in enumerate(zip(indices, items, strict=True)):
+            span = item[1]
+            if span["offset"] != start:
+                return None
+            end = start + span["length"]
+            patches[idx] = (ids[start:end], start, prefix, [(local_idx, item)])
+            start = end
+        if start != len(ids):
+            return None
+
+    result_ids: list[int] = []
+    result_spans: dict[str, list[dict]] = {}
+    result_hashes: dict[str, list[str]] = {}
+    result_metadata: dict[str, list[str]] = {}
+    transfers: dict[str, list[tuple[int, str]]] = {}
+    start = 0
+    for idx, offset in enumerate(offsets):
+        ids, fragment_start, prefix, indexed_items = patches[idx]
+        result_ids.extend(token_ids[start:offset])
+        for local_idx, (modality, span, mm_hash, item) in indexed_items:
+            new_offset = len(result_ids) + span["offset"] - fragment_start
+            result_spans.setdefault(modality, []).append({**span, "offset": new_offset})
+            result_hashes.setdefault(modality, []).append(mm_hash)
+            result_metadata.setdefault(modality, []).append(item)
+            if prefix is not None:
+                transfers.setdefault(modality, []).append(
+                    (new_offset, f"{prefix}:{local_idx}")
+                )
+        result_ids.extend(ids)
+        start = offset + 1
+    result_ids.extend(token_ids[start:])
+    transfer_ids = [
+        tid
+        for _, tid in sorted(
+            (entry for m in result_spans for entry in transfers.get(m, ())),
+            key=lambda entry: entry[0],
+        )
+    ]
+    return (
+        result_ids,
+        {
+            "mm_placeholders": result_spans,
+            "mm_hashes": result_hashes,
+            "mm_metadata": result_metadata,
+        },
+        transfer_ids,
+    )
+
+
+def _cancel_mooncake_pushes(consumer_zmq: str, transfer_ids: list[str]) -> None:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.control import (
+        ControlClient,
+        make_cancel_request,
+    )
+
+    with closing(ControlClient(timeout_ms=1000)) as client:
+        for shard in client.discover_shards(consumer_zmq) or ():
+            for transfer_id in transfer_ids:
+                try:
+                    client.request(shard, make_cancel_request(transfer_id))
+                except Exception:
+                    logger.warning(
+                        "Could not cancel unused EC transfer %s",
+                        transfer_id,
+                        exc_info=True,
+                    )
+
+
+def _generate_transfer_ids(prefix: str | None, response: dict) -> list[str]:
+    if prefix is None:
+        return []
+    spans = response["features"]["mm_placeholders"]
+    return [f"{prefix}:{i}" for i in range(sum(map(len, spans.values())))]
+
+
+async def _encode_generate(
+    body: dict, route: _Route, markers: dict[str, int], request_id: str
+) -> dict:
+    parts = body["content_parts"]
+    token_ids = body["token_ids"]
+    modality = MEDIA_MODALITIES[parts[0]["type"]]
+    marker = markers.get(modality)
+    offsets = [i for i, token in enumerate(token_ids) if token == marker]
+    fan_out = (
+        len(parts) > 1
+        and len(offsets) == len(parts)
+        and all(MEDIA_MODALITIES[part["type"]] == modality for part in parts)
+    )
+
+    async def encode(url: str, indices: list[int], fragment: bool):
+        transfer_prefix = None
+        encoder_body = {
+            "model": body.get("model"),
+            "token_ids": [marker] * len(indices) if fragment else token_ids,
+            "content_parts": [parts[i] for i in indices],
+            "sampling_params": {"max_tokens": 1},
+            "return_prompt_features": True,
+        }
+        if fragment:
+            encoder_body["encode_media_fragment"] = modality
+        for key in ("priority", "cache_salt", *GENERATE_MEDIA_OPTIONS):
+            if key in body:
+                encoder_body[key] = body[key]
+        if route.consumer_zmq:
+            transfer_prefix = uuid.uuid4().hex
+            encoder_body["ec_transfer_params"] = {
+                "consumer_zmq": route.consumer_zmq,
+                "transfer_id_prefix": transfer_prefix,
+            }
+        response = await _generate_stage(
+            encode_session,
+            url,
+            encoder_body,
+            {"X-Request-Id": f"{request_id}:e:{uuid.uuid4().hex}"},
+        )
+        return indices, transfer_prefix, response
+
+    groups = await _encoder_groups(parts if fan_out else parts[:1], route.encoder_urls)
+    stitched = None
+    if fan_out and len({url for url, _ in groups}) > 1:
+        results = await asyncio.gather(
+            *(encode(url, indices, True) for url, indices in groups),
+            return_exceptions=True,
+        )
+        successful: list[tuple[list[int], str | None, dict]] = []
+        for result in results:
+            if not isinstance(result, BaseException):
+                indices, prefix, data = result
+                if data is not None:
+                    successful.append((indices, prefix, data))
+        try:
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            if len(successful) == len(groups):
+                stitched = _splice_media_fragments(token_ids, offsets, successful)
+        except (AttributeError, ValueError, TypeError, LookupError) as err:
+            raise HTTPException(502, "Invalid Generate media fragments") from err
+        finally:
+            if stitched is None and route.consumer_zmq:
+                unused_ids = []
+                for _, prefix, data in successful:
+                    # A malformed reply may not identify any published features.
+                    with suppress(AttributeError, ValueError, TypeError, LookupError):
+                        unused_ids.extend(_generate_transfer_ids(prefix, data))
+                if unused_ids:
+                    try:
+                        await asyncio.to_thread(
+                            _cancel_mooncake_pushes, route.consumer_zmq, unused_ids
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Could not cancel unused EC pushes", exc_info=True
+                        )
+    if stitched is None:
+        indices, prefix, response = await encode(
+            groups[0][0], list(range(len(parts))), False
+        )
+        assert response is not None  # The full prompt does not use fragment mode.
+        successful = [(indices, prefix, response)]
+        token_ids, features = response["prompt_token_ids"], response["features"]
+        transfer_ids = _generate_transfer_ids(prefix, response)
+    else:
+        token_ids, features, transfer_ids = stitched
+
+    params: dict[str, Any] = {}
+    for _, _, response in successful:
+        reported = response.get("ec_transfer_params") or {}
+        if not reported:
+            raise HTTPException(
+                502, "The encoder did not return EC transfer parameters"
+            )
+        for mm_hash, value in reported.items():
+            existing = params.setdefault(mm_hash, value)
+            if (
+                isinstance(value, dict)
+                and "peer_host" in value
+                and (not isinstance(existing, dict) or "peer_host" not in existing)
+            ):
+                params[mm_hash] = value
+    if route.consumer_zmq:
+        params["ec_items"] = [{"transfer_id": tid} for tid in transfer_ids]
+    prepared = {**body, "token_ids": token_ids, "features": features}
+    prepared.pop("content_parts")
+    for key in GENERATE_MEDIA_OPTIONS:
+        prepared.pop(key, None)
+    return {**prepared, "ec_transfer_params": params}
+
+
+async def _prepare_generate(
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    consumer_headers: dict[str, str],
+) -> dict:
+    consumer_body = body
+    if body.get("content_parts"):
+        if body.get("features") is not None:
+            raise HTTPException(400, "EPD proxy requires raw content_parts or features")
+        handoff = await _encode_generate(body, route, markers, request_id)
+        ec_params = handoff["ec_transfer_params"]
+        needs_raw_media = any(
+            isinstance(item, dict) and item.get("unavailable")
+            for item in ec_params.values()
+        )
+        consumer_body = (
+            {**body, "ec_transfer_params": ec_params}
+            if NO_REWRITE or needs_raw_media
+            else handoff
+        )
+        body = handoff
+    if route.prefill:
+        response = await _generate_stage(
+            prefill_session,
+            route.prefill.url,
+            {
+                **consumer_body,
+                "stream": False,
+                "stream_options": None,
+                "output_mode": "tokens",
+                "sampling_params": {"max_tokens": 1, "detokenize": False},
+                "kv_transfer_params": {
+                    "do_remote_decode": True,
+                    "do_remote_prefill": False,
+                },
+            },
+            consumer_headers,
+        )
+        kv_params = response.get("kv_transfer_params")
+        if (kv_params or {}).get("do_remote_prefill") is not True:
+            raise HTTPException(502, "The prefill worker did not return KV parameters")
+        body = {**body, "kv_transfer_params": kv_params}
+        body.pop("ec_transfer_params", None)
+        return body
+    return consumer_body
+
+
+async def _generate_upstream(
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    stack: AsyncExitStack,
+) -> Response | aiohttp.ClientResponse:
+    headers = {"X-Request-Id": request_id}
+    consumer_headers = dict(headers)
+    if route.dp_rank is not None:
+        consumer_headers["X-data-parallel-rank"] = str(route.dp_rank)
+
+    # A retry needs fresh EC/KV handles; the original media or text prompt
+    # can be replayed, but externally provided features may have expired.
+    external_handoff = (
+        body.get("features") is not None
+        or body.get("ec_transfer_params")
+        or body.get("kv_transfer_params")
+    )
+    retries = 0 if external_handoff else DECODE_RETRIES
+    for attempt in range(retries + 1):
+        prepared = await _prepare_generate(
+            body, route, markers, request_id, consumer_headers
+        )
+        upstream = await decode_session.post(
+            route.decode.url + GENERATE_PATH,
+            json=prepared,
+            headers=headers if route.prefill else consumer_headers,
+        )
+        if body.get("stream") and upstream.status == 200:
+            return await stack.enter_async_context(upstream)
+        async with upstream:
+            content = await upstream.read()
+        if upstream.status != 500 or attempt == retries:
+            return Response(content, upstream.status, media_type="application/json")
+        logger.warning(
+            "[%s] Generate decode failed before streaming; retrying", request_id
+        )
+    raise AssertionError("Generate decode exhausted retries without a response")
+
+
+async def _forward_generate(
+    request: Request,
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+) -> Response:
+    async with AsyncExitStack() as stack:
+        work = _generate_upstream(body, route, markers, request_id, stack)
+        upstream = (
+            await _wait_for_upstream(request, work)
+            if body.get("stream")
+            else await work
+        )
+        if upstream is None:
+            return Response(status_code=499)
+        if isinstance(upstream, Response):
+            return upstream
+        return DecodeStreamingResponse(upstream.content.iter_any(), stack.pop_all())
+
+
+@app.post(GENERATE_PATH)
+async def generate(request: Request):
+    body = await _read_generate_body(request)
+    req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+    p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
+    index = random.randrange(len(app.state.d_urls))
+    dp_size = app.state.ec_consumer_dp_size
+    rank = next(app.state.replica_counter) % dp_size if dp_size > 1 else None
+    ec_index = index * dp_size + (rank or 0)
+    route = _Route(
+        encoder_urls=app.state.e_urls,
+        prefill=InstanceRecord(InstanceRole.PREFILL, p_url) if p_url else None,
+        decode=InstanceRecord(InstanceRole.DECODE, app.state.d_urls[index]),
+        consumer_zmq=app.state.d_ec_urls[ec_index] if app.state.d_ec_urls else None,
+        dp_rank=rank,
+    )
+    return await _forward_generate(
+        request, body, route, app.state.media_fanout_token_ids, req_id
+    )
+
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     try:
         req_data = msgspec.json.decode(await request.body())
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+        enable_slicing = app.state.enable_per_video_kwargs_slicing
+        _validate_proxy_request(req_data, enable_slicing)
 
         e_urls = app.state.e_urls  # we want the full list for fan-out
         p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
@@ -1208,14 +1841,26 @@ async def chat_completions(request: Request):
         is_streaming = req_data.get("stream", False)
 
         if is_streaming:
-            return StreamingResponse(
-                forward_stream(
-                    req_data, req_id, e_urls, p_url, d_url, consumer_zmq, dp_rank
-                ),
-                media_type="text/event-stream",
+            return await start_streaming(
+                request,
+                req_data,
+                req_id,
+                e_urls,
+                p_url,
+                d_url,
+                consumer_zmq,
+                dp_rank,
+                enable_per_video_kwargs_slicing=enable_slicing,
             )
         return await forward_non_stream(
-            req_data, req_id, e_urls, p_url, d_url, consumer_zmq, dp_rank
+            req_data,
+            req_id,
+            e_urls,
+            p_url,
+            d_url,
+            consumer_zmq,
+            dp_rank,
+            enable_per_video_kwargs_slicing=enable_slicing,
         )
 
     except HTTPException:
@@ -1417,6 +2062,8 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
     async def chat_completions(request: Request):
         req_data = msgspec.json.decode(await request.body())
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+        enable_slicing = config.enable_per_video_kwargs_slicing
+        _validate_proxy_request(req_data, enable_slicing)
         route = proxy.route(len(extract_mm_items(req_data)))
         args = (
             req_data,
@@ -1431,10 +2078,26 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
             "prefill_dp_rank": route.dp_rank if route.prefill is not None else None,
         }
         if req_data.get("stream", False):
-            return StreamingResponse(
-                forward_stream(*args, **ranks), media_type="text/event-stream"
+            return await start_streaming(
+                request,
+                *args,
+                **ranks,
+                enable_per_video_kwargs_slicing=enable_slicing,
             )
-        return await forward_non_stream(*args, **ranks)
+        return await forward_non_stream(
+            *args,
+            **ranks,
+            enable_per_video_kwargs_slicing=enable_slicing,
+        )
+
+    @app.post(GENERATE_PATH)
+    async def generate(request: Request):
+        body = await _read_generate_body(request)
+        req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+        route = proxy.route(len(body.get("content_parts") or ()))
+        return await _forward_generate(
+            request, body, route, config.media_fanout_token_ids, req_id
+        )
 
     @app.get("/v1/models")
     async def list_models():
@@ -1493,6 +2156,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
+    for modality in ("image", "audio", "video"):
+        parser.add_argument(
+            f"--{modality}-fanout-token-id",
+            type=int,
+            help=(
+                f"Opt into Generate fan-out for {modality} using this unexpanded "
+                "marker ID. The served model must expand these items independently."
+            ),
+        )
     parser.add_argument(
         "--dynamic-registration",
         action="store_true",
@@ -1514,6 +2186,17 @@ if __name__ == "__main__":
         "--no-rewrite",
         action="store_true",
         help="Forward images to the decoder unchanged (for stage-timing A/B).",
+    )
+    parser.add_argument(
+        "--enable-per-video-kwargs-slicing",
+        action="store_true",
+        help=(
+            "Opt in to processor-side slicing of request-level per-video kwargs. "
+            "Requests without overrides follow the existing trust policy. Only enable "
+            "with updated encoders and compatible consumer hashing. "
+            "For videos with audio, put "
+            "per-video lists in mm_processor_kwargs.videos_kwargs. Off by default."
+        ),
     )
     parser.add_argument(
         "--encode-servers-urls",
@@ -1565,6 +2248,12 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    media_fanout_token_ids = {
+        modality: marker
+        for modality in ("image", "audio", "video")
+        if (marker := getattr(args, f"{modality}_fanout_token_id")) is not None
+    }
+    app.state.media_fanout_token_ids = media_fanout_token_ids
     if args.fail_threshold < 1:
         parser.error("--fail-threshold must be at least 1")
     if args.log_requests:
@@ -1590,6 +2279,8 @@ if __name__ == "__main__":
                 probe_timeout=args.probe_timeout,
                 fail_threshold=args.fail_threshold,
                 evicted_ttl=args.evicted_ttl,
+                media_fanout_token_ids=media_fanout_token_ids,
+                enable_per_video_kwargs_slicing=args.enable_per_video_kwargs_slicing,
             )
         )
         if args.log_requests:
@@ -1600,6 +2291,7 @@ if __name__ == "__main__":
                 "Static routing requires --encode-servers-urls "
                 "and --decode-servers-urls"
             )
+        app.state.enable_per_video_kwargs_slicing = args.enable_per_video_kwargs_slicing
         app.state.e_urls = [
             u.strip() for u in args.encode_servers_urls.split(",") if u.strip()
         ]

@@ -189,6 +189,7 @@ class WorkerLoRAManager:
 
             # Validate classification-head weights.
             self._adapter_manager._validate_classification_head_lora(lora)
+            self._adapter_manager.warn_disabled_embedding_modules(lora)
 
         except FileNotFoundError as e:
             # FileNotFoundError should be raised if both
@@ -205,7 +206,7 @@ class WorkerLoRAManager:
         return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
-        if lora_request.lora_int_id in self.list_adapters():
+        if self._adapter_manager.has_adapter(lora_request.lora_int_id):
             return False
         if isinstance(self._cached_dummy_lora, LoRAModel):
             dummy_lora = self._cached_dummy_lora.clone(lora_request.lora_int_id)
@@ -254,7 +255,7 @@ class WorkerLoRAManager:
             self.add_adapter(models_map[adapter_id])
 
     def add_adapter(self, adapter_request: Any) -> bool:
-        if adapter_request.adapter_id in self.list_adapters():
+        if self._adapter_manager.has_adapter(adapter_request.adapter_id):
             return False
         # One-time per adapter
         with gpu_sync_allowed():
@@ -324,9 +325,8 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         # the single-threaded core engine loop.
 
         with gpu_sync_allowed():
-            if (
-                lora_request.lora_int_id not in self.list_adapters()
-                or lora_request.load_inplace
+            if lora_request.load_inplace or not self._adapter_manager.has_adapter(
+                lora_request.lora_int_id
             ):
                 # Load the new adapter first to ensure it is actually valid, before
                 # evicting any existing adapters.

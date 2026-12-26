@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -266,3 +268,138 @@ def test_lightning_attention_reference(
 
     assert ref_output.shape == (batch_size, num_heads, seq_len, head_size)
     assert ref_kv_cache.shape == actual_kv_cache.shape
+
+
+@torch.inference_mode()
+def test_bailing_prefill_exports_state_at_checkpoint():
+    """A checkpoint holds the state of the prefill stopped at its offset.
+
+    One offset is on the kernel's 256-token block grid and one is not. A decode
+    leads the batch, and nothing else in the cache changes, including the null
+    block of a row whose checkpoint block was not reserved.
+    """
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
+        jit_linear_forward_prefix,
+        linear_attention_prefill_and_mix,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    torch.set_default_device(DEVICE)
+    set_random_seed(0)
+    heads, dim = 4, 64
+    slope = 0.1 * torch.arange(1, heads + 1, dtype=torch.float32)
+    initial = 0.01 * torch.randn(8, heads, dim, dim)
+    kv_cache = initial.clone()
+
+    def run(qkv, num_decodes, prefill_lens, slots, checkpoint=None):
+        kv_cache.copy_(initial)
+        lens = [1] * num_decodes + prefill_lens
+        metadata = SimpleNamespace(
+            num_decodes=num_decodes,
+            num_prefills=len(prefill_lens),
+            num_decode_tokens=num_decodes,
+            query_start_loc=torch.tensor([0, *lens]).cumsum(0),
+            state_indices_tensor_p=torch.tensor(slots[num_decodes:]),
+            checkpoint=checkpoint,
+        )
+        q, k, v = qkv
+        out = linear_attention_prefill_and_mix(
+            q,
+            k,
+            v,
+            kv_cache,
+            torch.tensor(slots),
+            metadata,
+            slope,
+            256,
+            decode_fn=lambda q, *_: q.new_zeros(num_decodes, heads * dim),
+            prefix_fn=jit_linear_forward_prefix,
+        )
+        return out[num_decodes:], kv_cache.clone()
+
+    prefill_lens, offsets = [600, 300, 400], [512, 100, 256]
+    slots, ckpt_slots = [1, 2, 3, 4], [5, 6, NULL_BLOCK_ID]
+    qkv = [0.1 * torch.randn(1 + sum(prefill_lens), heads, dim) for _ in range(3)]
+    checkpoint = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor(offsets, dtype=torch.int32),
+        state_indices=torch.tensor(ckpt_slots, dtype=torch.int32),
+        offsets=offsets,
+    )
+    out, without_checkpoint = run(qkv, 1, prefill_lens, slots)
+    out_ckpt, with_checkpoint = run(qkv, 1, prefill_lens, slots, checkpoint)
+
+    starts = [1 + sum(prefill_lens[:i]) for i in range(len(prefill_lens))]
+    for start, offset, slot, ckpt_slot in zip(starts, offsets, slots[1:], ckpt_slots):
+        if ckpt_slot == NULL_BLOCK_ID:
+            continue
+        part = [x[start : start + offset] for x in qkv]
+        _, stopped = run(part, 0, [offset], [slot])
+        torch.testing.assert_close(
+            with_checkpoint[ckpt_slot], stopped[slot], rtol=0, atol=0
+        )
+        with_checkpoint[ckpt_slot] = without_checkpoint[ckpt_slot]
+    torch.testing.assert_close(with_checkpoint, without_checkpoint)
+
+    # Splitting changes the kernel's tiling, so the outputs differ by its
+    # rounding; the split must be no less accurate than the single pass.
+    ref = []
+    for start, n, slot in zip(starts, prefill_lens, slots[1:]):
+        q, k, v = (x[start : start + n].transpose(0, 1)[None].double() for x in qkv)
+        out_ref, _ = reference_lightning_attention(
+            q, k, v, slope.double(), 256, initial[slot][None].double()
+        )
+        ref.append(out_ref[0].transpose(0, 1).reshape(n, -1))
+    error = lambda o: (o.double() - torch.cat(ref)).abs().max()
+    assert error(out_ckpt) <= 2 * error(out)
+
+
+@pytest.mark.parametrize("seq_len", [1, 63, 64, 65, 255, 256, 257, 300, 512, 769])
+@pytest.mark.parametrize("with_history", [False, True])
+@torch.inference_mode()
+def test_lightning_attention_prefill_decay(seq_len, with_history):
+    """Prefill must decay prior state once before attending to each token."""
+    from vllm.model_executor.layers.lightning_attn import lightning_attention
+
+    set_random_seed(42)
+    shape = (2, 4, seq_len, 64)
+    q, k, v = [
+        torch.nn.functional.silu(torch.randn(shape, device=DEVICE)) for _ in range(3)
+    ]
+    slopes = torch.tensor([0.0, 0.01, 0.5, 0.917], device=DEVICE)
+    history = torch.randn(2, 4, 64, 64, device=DEVICE) if with_history else None
+    original_history = history.clone() if history is not None else None
+
+    # Evaluate the causal recurrence in closed form, in double precision.
+    q64, k64, v64 = [x.double() for x in (q, k, v)]
+    positions = torch.arange(seq_len, device=DEVICE)
+    distance = positions[:, None] - positions[None, :]
+    weights = torch.exp(-slopes.double()[:, None, None] * distance.clamp(min=0))
+    weights = weights * (distance >= 0)
+    expected = ((q64 @ k64.transpose(-1, -2)) * weights) @ v64
+    decay = torch.exp(-slopes.double()[:, None, None] * (positions[:, None] + 1))
+    if history is not None:
+        expected += (q64 @ history.double()) * decay
+    final_weights = torch.exp(-slopes.double()[:, None] * positions.flip(0))
+    expected_state = (k64.transpose(-1, -2) * final_weights[:, None, :]) @ v64
+    if history is not None:
+        expected_state += torch.exp(-slopes.double()[:, None, None] * seq_len) * history
+
+    output, states = lightning_attention(q, k, v, slopes, kv_history=history)
+
+    # Allow TF32 rounding, while keeping errors relative to each head's scale.
+    output_scale = expected.square().mean(dim=(-2, -1), keepdim=True).sqrt()
+    state_scale = expected_state.square().mean(dim=(-2, -1), keepdim=True).sqrt()
+    torch.testing.assert_close(
+        output.double() / output_scale, expected / output_scale, atol=0.03, rtol=0.01
+    )
+    torch.testing.assert_close(
+        states[:, :, -1].double() / state_scale,
+        expected_state / state_scale,
+        atol=0.03,
+        rtol=0.01,
+    )
+    if history is not None:
+        torch.testing.assert_close(history, original_history, atol=0, rtol=0)

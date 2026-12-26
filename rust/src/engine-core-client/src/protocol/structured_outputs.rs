@@ -34,7 +34,7 @@ impl StructuredOutputBackend {
     /// Reject a constraint this backend cannot compile, or would accept but
     /// enforce only in part, as Python's request validation for the backend
     /// does.
-    fn check_supported(self, constraint: &StructuredOutputConstraint) -> Result<()> {
+    pub fn check_supported(self, constraint: &StructuredOutputConstraint) -> Result<()> {
         use StructuredOutputBackend::*;
         use StructuredOutputConstraint::*;
 
@@ -181,7 +181,15 @@ impl StructuredOutputsParams {
                 })?;
                 nesting::check_json_schema(&schema)
             }
-            StructuredOutputConstraint::Json(schema) => nesting::check_json_schema(schema),
+            StructuredOutputConstraint::Json(schema) => {
+                if !schema.is_object() {
+                    return Err(Error::InvalidStructuredOutputsParams {
+                        message: "structured_outputs.json must be a JSON object or a string"
+                            .to_string(),
+                    });
+                }
+                nesting::check_json_schema(schema)
+            }
             StructuredOutputConstraint::Choice(choice) if choice.is_empty() => {
                 Err(Error::InvalidStructuredOutputsParams {
                     message: "structured_outputs.choice cannot be empty".to_string(),
@@ -440,6 +448,36 @@ mod tests {
             .validate()
             .unwrap_err();
         assert!(error.to_string().contains("Invalid JSON grammar specification."));
+    }
+
+    #[test]
+    fn validate_rejects_non_object_json_schemas() {
+        for schema in [
+            serde_json::json!(true),
+            serde_json::json!([true]),
+            serde_json::json!(1),
+        ] {
+            let error = serde_json::from_value::<StructuredOutputsParams>(
+                serde_json::json!({"json": schema}),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("must be a JSON object or a string"),
+                "{schema}: {error}"
+            );
+        }
+        for schema in [
+            serde_json::json!(true),
+            serde_json::json!([true]),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let error = StructuredOutputsParams::json(schema.clone()).validate().unwrap_err();
+            assert!(
+                error.to_string().contains("must be a JSON object or a string"),
+                "{schema}: {error}"
+            );
+        }
     }
 
     #[test]
