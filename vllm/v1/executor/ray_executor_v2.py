@@ -249,6 +249,8 @@ class RayExecutorV2(MultiprocExecutor):
 
     uses_ray: bool = True
     supports_pp: bool = True
+    # Releasing the weights is validated with local executors only.
+    supports_checkpoint_release_weights: bool = False
 
     def __init__(self, vllm_config: VllmConfig):
         super().__init__(vllm_config)

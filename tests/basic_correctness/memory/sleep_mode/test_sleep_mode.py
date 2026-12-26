@@ -11,11 +11,14 @@ import torch
 import vllm.device_allocator.cumem as cumem
 import vllm.envs as envs
 from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.config import WeightTransferConfig
 from vllm.device_allocator import get_mem_allocator_instance
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine import CheckpointState
 from vllm.v1.engine.core_client import SyncMPClient
+from vllm.v1.executor.abstract import Executor
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -478,6 +481,129 @@ def test_deep_sleep_async(gpu_memory_cleared):
         assert output.outputs[0].text == output2.outputs[0].text
 
     asyncio.run(test())
+
+
+def _weights_released(worker) -> bool:
+    """Whether the worker released its weights as level 2 sleep does."""
+    allocator = get_mem_allocator_instance()
+    data = allocator.pointer_to_data.values()
+    weights = [d for d in data if d.tag == "weights"]
+    # Level 1 keeps a host copy of every allocation. Level 2 keeps one only
+    # for an allocation that also holds other tensors.
+    return all(d.is_asleep for d in weights) and any(
+        d.cpu_backup_tensor is None for d in weights
+    )
+
+
+@create_new_process_for_each_test()
+def test_checkpoint_release_weights(monkeypatch, gpu_memory_cleared):
+    """With `checkpoint_release_weights`, preparing for a process checkpoint
+    releases the weights without a host copy, and restoring brings the same
+    weights back through the model loader. A second cycle does the same."""
+    # Needed for collective_rpc to run a function on the worker.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    async def test():
+        engine_args = AsyncEngineArgs(
+            # The weights of a tiny model share their allocations with other
+            # tensors, so level 2 sleep would keep a host copy of all of them.
+            model="Qwen/Qwen3-0.6B",
+            enable_sleep_mode=True,
+            checkpoint_release_weights=True,
+        )
+        llm = AsyncLLMEngine.from_engine_args(engine_args)
+        prompt = "How are you?"
+        sampling_params = SamplingParams(temperature=0, max_tokens=10)
+
+        async def generate(request_id: str) -> str:
+            outputs = llm.generate(prompt, sampling_params, request_id=request_id)
+            async for output in outputs:  # noqa: B007
+                pass
+            return output.outputs[0].text
+
+        expected = await generate("before")
+        checksums = await llm.collective_rpc("compute_weight_checksums")
+        for cycle in range(2):
+            # Only a reload brings the weights back from here.
+            await llm.collective_rpc("reset_weights")
+            assert await llm.checkpoint_prepare() is None
+            async with asyncio.timeout(60):
+                while True:
+                    state, error = await llm.checkpoint_state()
+                    assert state != CheckpointState.FAILED, error
+                    if state == CheckpointState.PREPARED:
+                        break
+                    await asyncio.sleep(0.1)
+            assert all(await llm.collective_rpc(_weights_released))
+
+            await llm.checkpoint_restore()
+            assert await llm.collective_rpc("compute_weight_checksums") == checksums
+            assert await generate(f"after-{cycle}") == expected
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize(
+    ("unsupported", "message"),
+    [
+        ({"data_parallel_size": 2}, "does not support data parallel"),
+        (
+            {"weight_transfer_config": WeightTransferConfig(backend="nccl")},
+            "does not support weight transfer",
+        ),
+        ({"load_format": "dummy"}, "does not support the dummy load format"),
+        (
+            {
+                "speculative_config": {
+                    "method": "draft_model",
+                    "model": "vllm/tiny-random-LlamaForCausalLM",
+                    "num_speculative_tokens": 3,
+                }
+            },
+            "requires 'draft.\\*' in sleep_preserve_parameter_names",
+        ),
+    ],
+    ids=["data-parallel", "weight-transfer", "dummy-load-format", "draft-model"],
+)
+def test_checkpoint_release_weights_rejects_unsupported_config(
+    unsupported: dict, message: str
+):
+    """`checkpoint_release_weights` is rejected at startup with data parallel,
+    and with weights that reloading through the model loader would not bring
+    back."""
+    engine_args = AsyncEngineArgs(
+        model="vllm/tiny-random-LlamaForCausalLM",
+        enable_sleep_mode=True,
+        checkpoint_release_weights=True,
+        **unsupported,
+    )
+    with pytest.raises(ValueError, match=message):
+        engine_args.create_engine_config()
+
+
+class _CustomExecutor(Executor):
+    """An executor that does not opt in to releasing the weights."""
+
+    def _init_executor(self) -> None:
+        raise AssertionError("rejected before it starts workers")
+
+    def collective_rpc(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def check_health(self) -> None:
+        raise NotImplementedError
+
+
+def test_checkpoint_release_weights_rejects_executor_without_support():
+    """With `checkpoint_release_weights`, an executor that does not opt in to
+    releasing the weights is rejected before it starts workers."""
+    vllm_config = AsyncEngineArgs(
+        model="vllm/tiny-random-LlamaForCausalLM",
+        enable_sleep_mode=True,
+        checkpoint_release_weights=True,
+    ).create_engine_config()
+    with pytest.raises(ValueError, match="does not support checkpoint_release_weights"):
+        _CustomExecutor(vllm_config)
 
 
 def _load_weights(worker) -> None:

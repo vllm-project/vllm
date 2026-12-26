@@ -62,6 +62,8 @@ class Executor(ABC):
 
     uses_ray: bool = False  # whether the executor uses Ray for orchestration.
     supports_pp: bool = False  # whether the executor supports PP
+    # whether preparing for a process checkpoint can release the weights
+    supports_checkpoint_release_weights: bool = False
 
     @staticmethod
     def get_class(vllm_config: VllmConfig) -> type["Executor"]:
@@ -120,6 +122,13 @@ class Executor(ABC):
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        if (
+            self.model_config.checkpoint_release_weights
+            and not self.supports_checkpoint_release_weights
+        ):
+            raise ValueError(
+                f"{type(self).__name__} does not support checkpoint_release_weights"
+            )
         self._init_executor()
         self.sleeping_tags: set[str] = set()
         self.kv_output_aggregator: KVOutputAggregator | None = None

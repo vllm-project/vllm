@@ -1509,6 +1509,38 @@ class VllmConfig:
                 "VLLM_RELOAD_MODE=auto or layerwise."
             )
 
+    def _verify_checkpoint_release_weights_compat(self) -> None:
+        """Reject configurations that are not validated with it, or whose
+        weights a checkpoint restore would not bring back: it reloads them
+        through the model loader, as at startup."""
+        model_config = self.model_config
+        if model_config is None or not model_config.checkpoint_release_weights:
+            return
+        if self.parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "checkpoint_release_weights does not support data parallel"
+            )
+        if self.weight_transfer_config is not None:
+            raise ValueError(
+                "checkpoint_release_weights does not support weight transfer"
+            )
+        if self.load_config.load_format == "dummy":
+            raise ValueError(
+                "checkpoint_release_weights does not support the dummy load format"
+            )
+        # Level 2 sleep discards the draft weights, and the reload restores
+        # only the target. Without a draft model, its config is the target's.
+        spec = self.speculative_config
+        if (
+            spec is not None
+            and spec.draft_model_config is not spec.target_model_config
+            and "draft.*" not in model_config.sleep_preserve_parameter_names
+        ):
+            raise ValueError(
+                "checkpoint_release_weights with a draft model requires "
+                "'draft.*' in sleep_preserve_parameter_names"
+            )
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
         if (
@@ -1955,6 +1987,7 @@ class VllmConfig:
                 self.model_config, self.load_config
             )
         self._verify_direct_reload_compat()
+        self._verify_checkpoint_release_weights_compat()
 
         # "dummy" reads no weights at all, and the sharded formats read a vLLM
         # state dict, which stores tied word embeddings under the lm_head only.
