@@ -11,7 +11,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
+from vllm.distributed.weight_transfer.base import ParamMeta
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
@@ -39,10 +41,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
+    finish_reload,
     initialize_layerwise_reload,
+    load_planned,
+    plan_loads,
     record_metadata_for_reloading,
+    start_reload,
 )
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.models.ergo.configs import ErgoConfig
 from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoEExperts
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _import_deep_gemm, is_deep_gemm_supported
@@ -457,6 +465,12 @@ class _MegaMoEModel(torch.nn.Module):
             )
 
 
+def _load_plan(model, weights):
+    return plan_loads(
+        model, [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights.items()]
+    )
+
+
 @requires_sm90_mega_moe_on_sm90
 @pytest.mark.parametrize(
     "weight_format",
@@ -476,15 +490,6 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
     """Every routed-expert name is direct in a load plan, and updates through
     the plan or through `load_weights` in another order end where a cold
     start on the new checkpoint does, at the same addresses."""
-    from vllm.distributed.weight_transfer.base import ParamMeta
-    from vllm.model_executor.model_loader.reload import (
-        finish_reload,
-        load_planned,
-        plan_loads,
-        start_reload,
-    )
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     model_config = SimpleNamespace(
         word_embeddings_untied_by_checkpoint=False, quantization=None
@@ -517,9 +522,7 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
     ptrs = {name: t.data_ptr() for name, t in tensors(model).items()}
     weights = checkpoint(model, seed=1)
     start_reload(model)
-    plan = plan_loads(
-        model, [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights.items()]
-    )
+    plan = _load_plan(model, weights)
     assert {n: e.reason for n, e in plan.entries.items() if e.writes is None} == {}
     load_planned(model, plan, weights.items())
     finish_reload(model, model_config, device)
@@ -980,6 +983,214 @@ def test_deep_gemm_mega_moe_rejects_unsupported_activation():
         )
     with pytest.raises(ValueError, match="SiTU takes no clamp"):
         MegaMoEActivation("situ", clamp=10.0)
+
+
+def test_deep_gemm_mega_moe_sm90_relu2_post_expert_norm_guards():
+    common = dict(
+        num_experts=2,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=256,
+        intermediate_size=256,
+    )
+    relu2 = MegaMoEActivation("relu2")
+    fp4 = dict(common, weight_format=MEGA_MOE_MXFP4_SM90, activation=relu2)
+    fp8 = dict(common, weight_format=MEGA_MOE_FP8_BLOCK_SM90)
+    experts = _make_experts(
+        **fp4, post_expert_norm_eps=1e-12, shared_experts=_shared_mlp(256, 256)
+    )
+    assert not experts.has_fused_shared_experts
+    for eps in (0.0, -1e-6, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="post_expert_norm_eps"):
+            _make_experts(**fp4, post_expert_norm_eps=eps)
+    with pytest.raises(NotImplementedError, match="relu2"):
+        _make_experts(**fp8, activation=relu2)
+    with pytest.raises(NotImplementedError, match="post-expert norm"):
+        _make_experts(**fp8, post_expert_norm_eps=1e-12)
+
+
+def _ergo_layer(tp_size=1, *, dummy=False):
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+    from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoE
+
+    cfg = VllmConfig()
+    if dummy:
+        cfg.load_config.load_format = "dummy"
+    cfg.quant_config = Mxfp4Config()
+    cfg.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    cfg.scheduler_config.max_num_batched_tokens = 32
+    cfg.parallel_config.enable_expert_parallel = True
+    cfg.parallel_config.tensor_parallel_size = tp_size
+    if tp_size == 1:
+        cfg.parallel_config.enable_eplb = True
+        cfg.parallel_config.eplb_config.num_redundant_experts = 1
+    config = ErgoConfig(
+        hidden_size=512,
+        moe_intermediate_size=256,
+        shared_intermediate_size=512,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    return ErgoMegaMoE(cfg, config, prefix="model.layers.0.ffn")
+
+
+@pytest.mark.skipif(not has_sm90_mega_moe, reason="SM90 MegaMoE buffer sizes")
+def test_ergo_mega_moe_sm90_replicated_buffer_sizing(dist_init):
+    from vllm.model_executor.warmup import deep_gemm_warmup
+
+    moe = _ergo_layer(tp_size=8)
+    # T=7 stays replicated, larger steps have at most 32 / 8 rows per rank.
+    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(moe)
+    sizes = deep_gemm_warmup._get_fp8_fp4_mega_moe_m_values(moe, 32)
+    assert sizes[-1] == moe.experts.max_num_tokens == 7
+
+
+_NORM = "experts.routed_experts.expert_output_norm_scale"
+
+
+def _ergo_checkpoint(seed):
+    g = torch.Generator().manual_seed(seed)
+    ckpt = {_NORM: 1 + 0.1 * torch.randn(2, 512, generator=g)}
+    for name, n, k in (("up_proj", 256, 512), ("down_proj", 512, 256)):
+        codes = torch.randint(0, 256, (2, n, k // 2), dtype=torch.uint8, generator=g)
+        scales = torch.randint(
+            118, 126, (2, n, k // 32), dtype=torch.uint8, generator=g
+        )
+        # Exponent spans above 11 need clamping except in zero groups.
+        scales[0, 3, :2] = torch.tensor([135, 110])
+        codes[0, 9].zero_()
+        codes[1, 5, :16].zero_()
+        scales[1, 5, 0] = 80
+        ckpt[name] = codes
+        ckpt[name + "_scale"] = scales
+    return ckpt
+
+
+@pytest.mark.skipif(not has_sm90_mega_moe, reason="SM90 FP4 weight transforms")
+def test_ergo_sm90_fp4_reload_matches_cold_start(dist_init, monkeypatch, tmp_path):
+    from tests.model_executor.model_loader.test_reload_lifecycle import _Outer
+    from vllm.model_executor.model_loader.reload.direct import track_loaded_params
+    from vllm.model_executor.utils import weights_already_processed
+
+    ErgoConfig(architectures=["ErgoForCausalLM"]).save_pretrained(tmp_path)
+    cfg = ModelConfig(model=str(tmp_path), quantization="mxfp4")
+    device = torch.device("cpu")
+    old, new, retry = map(_ergo_checkpoint, range(3))
+
+    def cold(ckpt, model=None):
+        if model is None:
+            model = _ergo_layer(dummy=ckpt is None)
+        record_metadata_for_reloading(model)
+        track_loaded_params(model)
+        if ckpt is None:
+            DummyModelLoader(LoadConfig()).load_weights(model, cfg)
+        else:
+            model.load_weights(ckpt.items())
+        process_weights_after_loading(model, cfg, device)
+        return model
+
+    def update(ckpt, *, planned=False, plan=None):
+        start_reload(model)
+        if planned:
+            plan = _load_plan(model, ckpt)
+            assert plan.get_dest("up_proj")
+        if plan is not None:
+            load_planned(model, plan, ckpt.items())
+        else:
+            model.load_weights(ckpt.items())
+        finish_reload(model, cfg, device)
+        return plan
+
+    def check(ckpt):
+        ref = cold(ckpt).experts
+        for n, p in model.experts.named_parameters():
+            assert p.data_ptr() == ptrs[n]
+            assert torch.equal(p, getattr(ref, n)), n
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    model = cold(old)
+    ptrs = {n: p.data_ptr() for n, p in model.experts.named_parameters()}
+
+    def pair(name):
+        physical = [0, 1, 0]
+        return (
+            old[name][physical].view(torch.int8),
+            old[name + "_scale"][physical].view(torch.int32),
+        )
+
+    l1, l2 = _import_deep_gemm().transform_weights_for_mega_moe(
+        pair("up_proj"), pair("down_proj"), activation="relu2", arch_major=9
+    )
+    _assert_mega_moe_layout(model.experts, (*l1, *l2))
+
+    cached = _ergo_layer()
+    cached.experts.load_state_dict(model.experts.state_dict())
+    with weights_already_processed():
+        process_weights_after_loading(cached, cfg, device)
+    process_weights_after_loading(cached, cfg, device)
+    for p, q in zip(cached.experts.parameters(), model.experts.parameters()):
+        assert torch.equal(p, q)
+
+    up = {n: t for n, t in new.items() if n.startswith("up")}
+    cfg.sleep_preserve_parameter_names = ["experts.w2_weight*"]
+    up_and_norm = up | {_NORM: new[_NORM]}
+    plan = update(up_and_norm, planned=True)
+    check(old | up_and_norm)
+    update({n: retry[n] for n in up_and_norm}, plan=plan)
+    check(retry | {n: t for n, t in old.items() if n.startswith("down")})
+    with pytest.raises(ValueError, match="together"):
+        update(up_and_norm | {"down_proj": new["down_proj"]})
+    cfg.sleep_preserve_parameter_names = []
+    update(old)
+    truncated = new.copy()
+    truncated["down_proj.weight"] = truncated.pop("down_proj")[:1]
+    with pytest.raises(ValueError, match="experts"):
+        update(truncated)
+    # The coarser scale grid needs a loader fallback alongside planned copies.
+    mixed = dict(new, up_proj_scale=new["up_proj_scale"][:, ::2].contiguous())
+    assert update(mixed, planned=True).get_dest("up_proj_scale") is None
+    check(mixed)
+
+    model = cold(None)
+    ptrs = {n: p.data_ptr() for n, p in model.experts.named_parameters()}
+    with pytest.raises(ValueError, match="missing"):
+        update(up, planned=True)
+    update(retry, planned=True)
+    check(retry)
+    with pytest.raises(RuntimeError, match="did not load"):
+        update(up)
+
+    outer = _Outer()
+    outer.language_model = _ergo_layer()
+    outer.experts = cold(old).experts
+    model = cold({f"language_model.{n}": t for n, t in old.items()}, outer)
+    with pytest.raises(ValueError, match="w13_weight"):
+        update({f"language_model.{n}": t for n, t in new.items()})
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+    partial = _ergo_layer()
+    # Writing expert 0 twice fills both replicas but leaves expert 1 untouched.
+    list(partial.experts.load_weights([("0.w1.weight", old["up_proj"][0])] * 2))
+    with pytest.raises(ValueError, match="w13_weight"):
+        cold({n: t for n, t in old.items() if n != "up_proj"}, partial)
+    no_norm = {n: t for n, t in new.items() if n != _NORM}
+    for incomplete in ({}, no_norm):
+        with pytest.raises(ValueError, match="post_expert_norm_scale"):
+            cold(incomplete)
+    model = cold(old)
+    ptrs = {n: p.data_ptr() for n, p in model.experts.named_parameters()}
+    update(retry)
+    update({})
+    check(retry)
+    for partial in (no_norm, {_NORM: new[_NORM]}):
+        model = cold(old)
+        live = list(model.experts.parameters())
+        before = [p.clone() for p in live]
+        with pytest.raises(ValueError, match="missing"):
+            update(partial)
+        for param, expected in zip(live, before):
+            assert torch.equal(param, expected)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1869,35 +2080,32 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
 
 
 @pytest.mark.skipif(
-    not (is_sm100 and is_deep_gemm_supported()),
-    reason="DeepGEMM MegaMoE with ReLU² needs SM100",
+    not (has_sm90_mega_moe or (is_sm100 and is_deep_gemm_supported())),
+    reason="DeepGEMM MegaMoE with ReLU² needs SM100 or SM90 with ReLU² DeepGEMM",
 )
-@pytest.mark.parametrize("fuse_shared", [False, True])
+@pytest.mark.parametrize("fuse_shared", [False] if is_sm90 else [False, True])
 def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
     dist_init, fuse_shared
 ):
-    """Ergo's MXFP8 ReLU² experts: each route RMS-normalized with its expert's
-    scale before the weighted sum; the fused BF16 shared expert runs on the
-    BF16 input with its own norm scale and weight 1."""
-    fmt, eps = MEGA_MOE_MXFP8, 1e-6
+    """Normalize each route before weighting it. The shared expert has weight 1."""
+    fmt, eps = MEGA_MOE_MXFP4_SM90 if is_sm90 else MEGA_MOE_MXFP8, 1e-6
     shared_inter = 2 * INTER
     torch.manual_seed(0)
     device = torch.device("cuda")
-    vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
-        compilation_config=SimpleNamespace(static_forward_context={}),
-    )
+    vllm_config = VllmConfig()
+    vllm_config.scheduler_config.max_num_batched_tokens = NUM_TOKENS
+    use_ergo = fuse_shared or is_sm90
     shared_kwargs = (
         {
             "shared_intermediate_size": shared_inter,
-            "shared_spec": MEGA_MOE_BF16.routed,
+            "shared_spec": None if is_sm90 else MEGA_MOE_BF16.routed,
             "prequantized": True,
         }
-        if fuse_shared
+        if use_ergo
         else {}
     )
     with torch.device(device):
-        experts = (ErgoMegaMoEExperts if fuse_shared else DeepGemmMegaMoEExperts)(
+        experts = (ErgoMegaMoEExperts if use_ergo else DeepGemmMegaMoEExperts)(
             vllm_config,
             num_experts=NUM_EXPERTS,
             num_local_experts=NUM_EXPERTS,
@@ -1939,6 +2147,8 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
     norm_scale = 1 + 0.1 * torch.randn(NUM_EXPERTS, HIDDEN, device=device)
     param = experts.post_expert_norm_scale
     param.weight_loader(param, norm_scale)
+    if is_sm90:
+        experts.quant_method.process_weights_after_loading(experts)
     if fuse_shared:
         shared_w1 = randn(shared_inter, HIDDEN, fan_in=HIDDEN)
         shared_w2 = randn(HIDDEN, shared_inter, fan_in=shared_inter)

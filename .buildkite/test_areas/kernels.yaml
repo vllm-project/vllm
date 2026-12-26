@@ -890,7 +890,9 @@ steps:
   - vllm/utils/deep_gemm.py
   - vllm/model_executor/layers/fused_moe
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/model_loader/reload/
   - vllm/model_executor/warmup/deep_gemm_warmup.py
+  - vllm/models/ergo/nvidia/
   - tests/kernels/quantization/test_block_fp8.py
   - tests/kernels/moe/test_deepgemm.py
   - tests/kernels/moe/test_batched_deepgemm.py
@@ -908,7 +910,7 @@ steps:
     - pytest -v -s tests/kernels/attention/test_deepgemm_attention.py
     - pytest -v -s tests/quantization/test_cutlass_w4a16.py
     - pytest -v -s tests/model_executor/test_deep_gemm_warmup.py
-    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k sm90_matches_reference
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py
   mirror:
     amd:
       automatic_shard: true
@@ -1488,10 +1490,16 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/distributed/device_communicators/
   - vllm/config
+  - cmake/external_projects/deepgemm.cmake
+  - vllm/models/ergo/nvidia/
+  - vllm/models/common/ops/sequence_parallel.py
+  - vllm/utils/deep_gemm.py
+  - tests/models/ergo/test_mega_moe.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer
     - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[2]'
+    - pytest -v -s tests/models/ergo/test_mega_moe.py -k sm90
   mirror:
     amd:
       label: ":amd: (MI355) FusedMoE Layer Kernels (2 GPUs)"

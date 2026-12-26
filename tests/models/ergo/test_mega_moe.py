@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo on DeepGEMM MegaMoE through the engine, against DeepGEMM FusedMoE on
-the same online MXFP8 experts, on a tiny random checkpoint: the prompt
-logprobs of both, each position conditioned on the same prompt."""
+"""Compare Ergo MegaMoE with Humming on SM90 and DeepGEMM FusedMoE on SM100."""
 
 import asyncio
 import functools
 import json
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -75,32 +71,19 @@ SAMPLING_PARAMS = SamplingParams(
     output_kind=RequestOutputKind.FINAL_ONLY,
 )
 
-_RELU2_MEGA_MOE_PROBE = """
-from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import is_deep_gemm_supported
-if not (
-    current_platform.is_device_capability_family(100) and is_deep_gemm_supported()
-):
-    raise SystemExit(1)
-"""
+
+def _require_relu2_mega_moe(sm: int) -> None:
+    from vllm.utils.deep_gemm import is_deep_gemm_supported
+
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(sm)
+        and is_deep_gemm_supported()
+    ):
+        pytest.skip(f"Needs SM{sm} and DeepGEMM MegaMoE")
 
 
-@functools.cache
-def _has_relu2_mega_moe() -> bool:
-    """Probed in a subprocess, so this process keeps no CUDA context."""
-    if not current_platform.is_cuda():
-        return False
-    probe = subprocess.run([sys.executable, "-c", _RELU2_MEGA_MOE_PROBE])
-    return probe.returncode == 0
-
-
-pytestmark = pytest.mark.skipif(
-    not _has_relu2_mega_moe(),
-    reason="Needs SM100 and DeepGEMM MegaMoE",
-)
-
-
-def _write_checkpoint(path: Path) -> list[list[int]]:
+def _write_checkpoint(path: Path, *, mxfp4: bool = False) -> list[list[int]]:
     """A random checkpoint in the released layout; returns the prompts."""
     g = torch.Generator().manual_seed(0)
     hidden, num_experts = CONFIG["hidden_size"], CONFIG["num_experts"]
@@ -116,6 +99,17 @@ def _write_checkpoint(path: Path) -> list[list[int]]:
 
     def norm(*shape):
         return 1 + 0.1 * torch.randn(*shape, generator=g)
+
+    def fp4(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
+        codes = torch.randint(
+            0, 256, (num_experts, rows, cols // 2), dtype=torch.uint8, generator=g
+        )
+        scales = torch.randint(
+            119, 123, (num_experts, rows, cols // 32), dtype=torch.uint8, generator=g
+        )
+        # A span above 11 forces SM90 exponent clamping.
+        scales[0, 0, 0], scales[0, 0, 1] = 123, 110
+        return codes, scales
 
     state = {
         "tok_embeddings.weight": torch.randn(CONFIG["vocab_size"], hidden, generator=g),
@@ -146,17 +140,24 @@ def _write_checkpoint(path: Path) -> list[list[int]]:
             CONFIG["shared_intermediate_size"],
         )
         f = p + "feed_forward."
+        state[f + "gate_kernel"] = w(hidden, num_experts).float()
+        state[f + "router_bias"] = 0.1 * torch.randn(num_experts, generator=g)
+        if mxfp4:
+            state[f + "up_proj"], state[f + "up_proj_scale"] = fp4(inner, hidden)
+            state[f + "down_proj"], state[f + "down_proj_scale"] = fp4(hidden, inner)
+        else:
+            state[f + "up_proj"] = w(num_experts, hidden, inner)
+            state[f + "down_proj"] = w(num_experts, inner, hidden)
         state |= {
-            f + "gate_kernel": w(hidden, num_experts).float(),
-            f + "router_bias": 0.1 * torch.randn(num_experts, generator=g),
-            f + "up_proj": w(num_experts, hidden, inner),
-            f + "down_proj": w(num_experts, inner, hidden),
             f + "expert_output_norm.scale": norm(num_experts, hidden),
             f + "shared_up_proj": w(hidden, shared),
             f + "shared_down_proj": w(shared, hidden),
             f + "shared_expert_output_norm.scale": norm(hidden),
         }
-    (path / "config.json").write_text(json.dumps(CONFIG))
+    cfg = CONFIG.copy()
+    if mxfp4:
+        cfg["quantization_config"] = {"quant_method": "mxfp4"}
+    (path / "config.json").write_text(json.dumps(cfg))
     save_file(state, str(path / "model.safetensors"))
     return [
         torch.randint(2, CONFIG["vocab_size"], (n,), generator=g).tolist()
@@ -164,14 +165,13 @@ def _write_checkpoint(path: Path) -> list[list[int]]:
     ]
 
 
-def _mega_moe_layout(model) -> tuple[bool, list[bool]]:
-    """Whether the residual stream is token-sharded, and per MoE layer whether
-    it runs one MegaMoE launch with the shared expert fused."""
+def _mega_moe_layout(model, *, fused=True) -> tuple[bool, list[bool]]:
     from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoE
 
     return model.model.sequence_parallel, [
         isinstance(m.feed_forward, ErgoMegaMoE)
-        and m.feed_forward.experts.has_fused_shared_experts
+        and m.feed_forward.experts.has_fused_shared_experts == fused
+        and (fused or m.feed_forward.shared_expert is not None)
         for m in model.model.layers[CONFIG["num_dense_blocks"] :]
     ]
 
@@ -249,7 +249,7 @@ def _assert_close(
     mean_gap: float = MEAN_GAP,
 ) -> None:
     gap = (actual - expected).abs()
-    print(f"prompt logprob gap: mean {gap.mean():.4f}, max {gap.max():.4f}")
+    print(f"logprob gap: mean {gap.mean():.4f}, max {gap.max():.4f}")
     assert gap.mean() <= mean_gap and gap.max() <= max_gap, gap
 
 
@@ -296,6 +296,7 @@ def test_mega_moe_matches_deep_gemm_experts(
     """MegaMoE with the fused BF16 or online MXFP8 shared expert, and under TP
     the token-sharded residual stream, scores prompts like DeepGEMM FusedMoE on
     the same MXFP8 experts."""
+    _require_relu2_mega_moe(100)
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     prompts = [TokensPrompt(prompt_token_ids=p) for p in _write_checkpoint(tmp_path)]
@@ -328,6 +329,7 @@ def test_gemm_rs_fuses_wo(vllm_runner, tmp_path: Path, monkeypatch):
     """Under TP with `VLLM_ENABLE_GEMM_RS=1`, attention's `wo` runs fused with
     the reduce-scatter on steps of at least 768 rows and matches the unfused
     projection."""
+    _require_relu2_mega_moe(100)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     # In-process engine core: all prompts are queued before the first step.
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -416,6 +418,7 @@ def _dp_prompt_logprobs(
 def test_mega_moe_dp_tp_eplb_matches_deep_gemm_experts(tmp_path: Path, monkeypatch):
     """DP2 x TP2 EP4 with EPLB replicas and idle DP ranks: MegaMoE with the
     token-sharded residual scores prompts like DeepGEMM FusedMoE."""
+    _require_relu2_mega_moe(100)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     prompts = _write_checkpoint(tmp_path)
     _assert_close(
@@ -424,3 +427,59 @@ def test_mega_moe_dp_tp_eplb_matches_deep_gemm_experts(tmp_path: Path, monkeypat
             for backend in ("deep_gemm", "deep_gemm_mega_moe")
         )
     )
+
+
+@pytest.mark.parametrize(
+    "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
+)
+@_spawned
+def test_sm90_mxfp4_mega_moe_matches_reference(
+    vllm_runner, tmp_path: Path, monkeypatch, tp_size
+):
+    _require_relu2_mega_moe(90)
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    prompts = [
+        TokensPrompt(prompt_token_ids=p)
+        for p in _write_checkpoint(tmp_path, mxfp4=True)
+    ]
+    base_args = ENGINE_ARGS | {"quantization": None, "quantization_config": None}
+    decode_tokens = prompts[2]["prompt_token_ids"]
+    decode_params = SamplingParams(
+        max_tokens=len(decode_tokens),
+        logprobs=0,
+        trace_decode_token_ids=decode_tokens,
+        detokenize=False,
+        output_kind=RequestOutputKind.FINAL_ONLY,
+    )
+
+    def run(backend):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=tp_size,
+            enable_expert_parallel=True,
+            moe_backend=backend,
+            enable_trace_replay=True,
+            # Padding a single decode to four tokens would enable SP at TP2.
+            compilation_config={
+                "prefill_cudagraph_capture_token_sizes": [1, 4],
+                "decode_cudagraph_capture_request_sizes": [1, 4],
+            },
+            **base_args,
+        ) as llm:
+            mega_moe = backend == "deep_gemm_mega_moe"
+            expected = (mega_moe and tp_size > 1, [mega_moe] * 3)
+            layouts = llm.llm.apply_model(
+                functools.partial(_mega_moe_layout, fused=False)
+            )
+            assert all(layout == expected for layout in layouts), layouts
+            prefill = _prompt_logprobs(llm.llm.generate(prompts, SAMPLING_PARAMS))
+            dec = llm.llm.generate([prompts[0]], decode_params)[0].outputs[0]
+            assert dec.logprobs is not None
+            return prefill, torch.tensor(
+                [dec.logprobs[i][tok].logprob for i, tok in enumerate(decode_tokens)]
+            )
+
+    ref_prompt, ref_decode = run("humming")
+    prompt, decode = run("deep_gemm_mega_moe")
+    _assert_close(ref_prompt, prompt, max_gap=2.0, mean_gap=0.15)
+    _assert_close(ref_decode, decode, mean_gap=0.15)

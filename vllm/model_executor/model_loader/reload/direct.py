@@ -190,14 +190,21 @@ def _check_update_complete(
     Returns the ids of the parameters a partial update sent and left out."""
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
-    if loaded is None or required is None:  # the model does not report loads
+    if loaded is None:
+        return set(), set()
+    params = dict(model.named_parameters(remove_duplicate=False))
+    covered = {params.get(n, n) for n in loaded}
+    # Planned copies bypass loaders. Report actual writes before adding exemptions.
+    for module in model._ckpt_modules.values():
+        if (prepare := getattr(module, "prepare_direct_reload", None)) is not None:
+            local = module.named_parameters(recurse=False, remove_duplicate=False)
+            prepare({n for n, p in local if p in covered}, required == set())
+    if required is None:
         return set(), set()
     if not required:  # dummy start: the first update sets what is required
         model._required_params = loaded
         return set(), set()
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
-    params = dict(model.named_parameters(remove_duplicate=False))
-    covered = {params.get(n, n) for n in loaded}
     # A drafter can adopt the target's embeddings and head after cold start.
     # Only a checkpoint tensor with a known, different owner is exempt.
     covered.update(
