@@ -363,6 +363,29 @@ steps:
   commands:
   - pytest -v -s tests/models/inkling2
 
+- label: ":amd: (Strix Halo) Inkling 2"
+  key: inkling2-unit-tests-strix-halo
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  # The GPU tests use the model allowlist as a skip condition.
+  - >-
+    python -c "from vllm.platforms.rocm import on_gfx1151;
+    from vllm.models.inkling2.amd import is_supported_rocm_arch;
+    assert on_gfx1151() and is_supported_rocm_arch()"
+  - pytest -v -s tests/models/inkling2
+
 # Disabled until the gguf installation is locked.
 # - label: ":nvidia: (B200) Flint"
 #   key: flint-unit-tests-b200

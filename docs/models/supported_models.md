@@ -816,7 +816,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
     (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
     (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with
-    NVFP4 or MXFP8 routed experts. Inkling 2 Small is validated at
+    NVFP4 or MXFP8 routed experts. On Strix Halo (gfx1151), Inkling 2 Mini is
+    validated for text and image inputs on one GPU with bf16 activations and
+    bf16 KV cache. Inkling 2 Small is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.
