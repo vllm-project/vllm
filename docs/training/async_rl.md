@@ -44,7 +44,8 @@ prefill instances, as a load may wait for a prefill that a paused instance no lo
 
 `clear_cache=True` also resets a configured KV connector's cache. To clear only the local caches,
 pause with `clear_cache=False`, then call
-`reset_prefix_cache(reset_running_requests=True, reset_connector=False)`. Block hashes do not cover
+`reset_prefix_cache(reset_running_requests=True, reset_connector=False)`, which fails while a KV load
+is in flight. `sleep(level=1, mode="keep", reset_connector=False)` waits for it. Block hashes do not cover
 the weights, so keep the connector's cache only if the weights do not change, or give requests a
 `cache_salt` per weight version.
 
