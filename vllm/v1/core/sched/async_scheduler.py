@@ -14,6 +14,12 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.parallel_config.pipeline_parallel_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        kv_cfg = self.vllm_config.kv_transfer_config
+        self._is_pure_kv_producer = (
+            self.requires_kv_delivery
+            and kv_cfg is not None
+            and not kv_cfg.is_kv_consumer
+        )
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
@@ -26,6 +32,7 @@ class AsyncScheduler(Scheduler):
         structured_output_spec_decode = (
             scheduler_output.has_structured_output_spec_decode
         )
+        finishing_kv_producer = False
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
             if request.is_prefill_chunk:
@@ -54,9 +61,24 @@ class AsyncScheduler(Scheduler):
             # scheduled for decode (for PP microbatching).
             request.next_decode_eligible_step = self.current_step + self.decode_stagger
 
+            if (
+                self.requires_kv_delivery
+                and not finishing_kv_producer
+                and self._needs_no_more_steps(request)
+                and (
+                    self._is_pure_kv_producer
+                    or bool(
+                        request.kv_transfer_params
+                        and request.kv_transfer_params.get("do_remote_decode")
+                    )
+                )
+            ):
+                finishing_kv_producer = True
+
         scheduler_output.pending_structured_output_tokens = (
             pending_structured_output_tokens
         )
         scheduler_output.has_structured_output_spec_decode = (
             structured_output_spec_decode
         )
+        scheduler_output.has_finishing_kv_producer_req = finishing_kv_producer
