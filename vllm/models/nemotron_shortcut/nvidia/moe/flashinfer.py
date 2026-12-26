@@ -500,6 +500,8 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
     the result is rounded.
     """
 
+    kept_constants = (*FlashInferCuteDSLExperts.kept_constants, "clamp_limit")
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
