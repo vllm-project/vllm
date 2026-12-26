@@ -17,8 +17,9 @@ the all-gather, `verify`, the runner's draft counts and `post_update`. Here:
 The word (greedy rows and plain temperature rows; top-p rows take the stock
 path)::
 
-    bits 49..63  tag of the launch (1..0x7fff, host counter; a word of an
-                 earlier launch never carries the current tag, nothing is cleared)
+    bits 49..63  tag of the launch (1..0x7fff, host counter; consumed words
+                 are cleared, so a row left inactive for a full tag period
+                 cannot match a later launch's tag)
     bits 17..48  order key of the candidate's fp32 value (larger value = larger
                  key; -0 counted as +0): the logit for a greedy row, the Gumbel
                  score `logit / T + noise` (vLLM's noise) for a temperature row
@@ -33,8 +34,8 @@ decomposes over shards.
 All programs of both kernels run once per launch on every rank in the same
 order; a rank cannot write the next launch's words before every peer read this
 launch's, because the next forward needs a collective with every rank. The poll
-is bounded: a launch that never gets its words sets `error` and gives garbage
-ids, so the GPU cannot hang forever.
+is bounded: a launch that never gets its words sets `error` and returns token
+0 for that row, so the GPU cannot hang forever or emit an out-of-range id.
 
 The mailbox protocol is the one of `draft_head.py`.
 """
@@ -45,6 +46,10 @@ import torch
 import torch.distributed as dist
 
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+from vllm.models.deepseek_v41.amd.mono.common.waits import (
+    WAIT_ERR_LM_HEAD_POLL,
+    wait_error_name,
+)
 from vllm.models.deepseek_v41.amd.mono.draft_head import MAX_PEERS, push_to_peers
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
@@ -256,6 +261,7 @@ def _final_kernel(
     NUM_DRAFT: tl.constexpr,
     DBLOCK: tl.constexpr,
     MAX_POLLS: tl.constexpr,
+    ERR_CODE: tl.constexpr,
 ):
     req = tl.program_id(0)
     req_state = tl.load(idx_mapping_ptr + req).to(tl.int64)
@@ -311,9 +317,17 @@ def _final_kernel(
         pending = tl.sum((((got >> 49) & 0x7FFF) != tag64).to(tl.int32))
         polls += 1
     if pending > 0:
-        tl.store(err_ptr, 1)
+        tl.store(err_ptr, ERR_CODE)
+    # Clear the consumed words so a row that is inactive for a full tag period
+    # cannot leave an old word with the next period's tag in the mailbox.
+    tl.store(at, 0, mask=mk)
+    # A row whose words never arrived must not use stale or zero payloads as a
+    # token id: return token 0 for that row so verify/POST stay in range.
+    bad_row = (~qm) | (
+        tl.sum((((got >> 49) & 0x7FFF) != tag64).to(tl.int32), axis=1) > 0
+    )
     win = tl.max(got & ((1 << 49) - 1), axis=1)
-    pick = 0x1FFFF - (win & 0x1FFFF)
+    pick = tl.where(bad_row, 0, 0x1FFFF - (win & 0x1FFFF))
 
     # ---- verify the drafts (as _verify_kernel), and post_update's work
     if POST:
@@ -412,7 +426,20 @@ class MergedHead:
             if self.group is not None:
                 dist.barrier(group=self.group)
         if not compile_only:
+            if kernel is _final_kernel:
+                self.error.zero_()
             kernel[grid](*args, **kwargs)
+            if kernel is _final_kernel:
+                self.check_error()
+
+    def check_error(self) -> None:
+        """Report a timed-out mailbox poll asynchronously; no host wait."""
+        torch._assert_async(
+            self.error[0] == 0,
+            "DSv4.1 mono fused LM head: "
+            f"{wait_error_name(WAIT_ERR_LM_HEAD_POLL)} timed out "
+            f"(error code {WAIT_ERR_LM_HEAD_POLL})",
+        )
 
     def next_tag(self) -> int:
         self.tag = self.tag % _TAG_MASK + 1
@@ -528,6 +555,7 @@ class MergedHead:
                 NUM_DRAFT=num_draft,
                 DBLOCK=triton.next_power_of_2(num_draft),
                 MAX_POLLS=_MAX_POLLS,
+                ERR_CODE=WAIT_ERR_LM_HEAD_POLL,
                 num_warps=1,
             ),
             compile_only,
