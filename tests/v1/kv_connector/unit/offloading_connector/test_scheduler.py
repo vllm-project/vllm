@@ -12555,17 +12555,29 @@ def _make_backfill_request(
     return request
 
 
-def _commit_except_missing_boundary(missing_group: int, missing_hash: bytes):
+def _commit_after_lookup(missing_group: int, missing_hash: bytes):
+    """Manager doubles that, like a tier holding keys only a peer reports,
+    commit nothing their lookup has not found first."""
+    found: set[OffloadKey] = set()
+
+    def lookup(keys, req_context, **kwargs):
+        results = []
+        for key in keys:
+            missing = (
+                get_offload_group_idx(key) == missing_group
+                and get_offload_block_hash(key) == missing_hash
+            )
+            if not missing:
+                found.add(key)
+            results.append(LookupResult.MISS if missing else LookupResult.HIT)
+        return results
+
     def commit_hits(keys, positions, req_context):
-        if any(
-            get_offload_group_idx(key) == missing_group
-            and get_offload_block_hash(key) == missing_hash
-            for key in keys
-        ):
+        if not found.issuperset(keys):
             return None
         return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
 
-    return commit_hits
+    return lookup, commit_hits
 
 
 @pytest.mark.cpu_test
@@ -12576,16 +12588,15 @@ def test_hybrid_backfill_returns_deepest_fully_backed_boundary():
     req_status = scheduler._req_status["req"]
     # Boundary 3 (48 tokens) is missing its recurrent chunk; boundary 2
     # (32 tokens) is fully backed.
-    _as_mock(
-        scheduler.manager.commit_hits
-    ).side_effect = _commit_except_missing_boundary(1, b"h11")
+    lookup, commit_hits = _commit_after_lookup(1, b"h11")
+    _as_mock(scheduler.manager.lookup).side_effect = lookup
+    _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
 
     assert scheduler.get_hybrid_backfill_tokens(request, 48) == (16, 16)
     assert req_status.num_locally_computed_tokens == 16
     assert req_status.num_offload_hit_tokens == 16
     assert req_status.load_sources
     assert req_status.committed_plan is not None
-    assert req_status.committed_plan.inputs.num_computed_tokens == 16
     assert all(
         group_state.num_hit_chunks == 2 for group_state in req_status.group_states
     )
@@ -12606,22 +12617,40 @@ def test_hybrid_backfill_misses_when_no_boundary_is_fully_backed():
 
 
 @pytest.mark.cpu_test
-def test_hybrid_backfill_defers_while_boundary_is_pending():
+def test_hybrid_backfill_keeps_pending_boundary_until_readable():
+    """A boundary still being promoted keeps its plan: the next lookup commits
+    it again rather than releasing it, which would drop the queued promotion.
+    """
     scheduler = _make_partial_tail_scheduler()
     request = _make_backfill_request(scheduler)
     req_status = scheduler._req_status["req"]
-    _as_mock(scheduler.manager.commit_hits).return_value = CommittedHits(
-        {}, readable=False
-    )
+    _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
+    commits: list[tuple] = []
+    readable = False
 
+    def commit_hits(keys, positions, req_context):
+        commits.append(tuple(keys))
+        return CommittedHits(
+            dict.fromkeys(keys, CacheHitSource.HOST), readable=readable
+        )
+
+    _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
+
+    assert scheduler.get_num_new_matched_tokens(request, 48)[0] == 0
     assert scheduler.get_hybrid_backfill_tokens(request, 48) is None
-    assert req_status.num_locally_computed_tokens == 0
-    assert req_status.load_sources == {}
-    assert req_status.committed_plan is None
-    # The pending plan is released so the next attempt can re-commit.
-    assert _as_mock(scheduler.manager.commit_hits).call_args_list[-1] == call(
-        (), (), req_status.make_req_context()
-    )
+    plan = req_status.committed_plan
+    assert plan is not None
+    assert req_status.num_locally_computed_tokens == 48
+    scheduler._release_step()
+
+    commits.clear()
+    assert scheduler.get_num_new_matched_tokens(request, 48) == (None, False)
+    assert commits == [plan.keys]
+    scheduler._release_step()
+
+    readable = True
+    assert scheduler.get_num_new_matched_tokens(request, 48)[0] == 0
+    assert scheduler.get_hybrid_backfill_tokens(request, 48) == (32, 16)
 
 
 @pytest.mark.cpu_test

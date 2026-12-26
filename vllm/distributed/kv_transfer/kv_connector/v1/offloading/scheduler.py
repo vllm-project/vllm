@@ -2077,13 +2077,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> tuple[int, int] | None:
         """Find the deepest fully-backed boundary at or below a divergent hit.
 
-        Walks chunk boundaries downwards from `num_computed_tokens` and
-        commits the per-group chunk set of the deepest boundary the tiers can
-        serve. Returns `(num_local, num_external)` so the scheduler keeps the
-        local prefix below that boundary and loads just the boundary chunk,
-        which restores the lagging recurrent state. Returns `(0, 0)` when no
-        boundary is fully backed, or `None` when a boundary is committed but
-        not readable yet and the caller should retry on a later step.
+        Looks up every chunk boundary below `num_computed_tokens` in one
+        manager call and commits the per-group chunk set of the deepest one
+        the tiers hold. Returns `(num_local, num_external)` so the scheduler
+        keeps the local prefix below that boundary and loads just the boundary
+        chunk, which restores the lagging recurrent state. Returns `(0, 0)`
+        when no boundary is fully backed, or `None` while the lookup or the
+        committed boundary is pending; the plan then waits under this step's
+        inputs, so the next `get_num_new_matched_tokens()` commits it again.
 
         Must be called after `get_num_new_matched_tokens()`, which refreshes
         the per-group offload keys and releases any previous load plan.
@@ -2101,51 +2102,52 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return (0, 0)
 
         tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
-        top_boundary = num_computed_tokens // tokens_per_chunk
-        if top_boundary < 1:
-            return (0, 0)
-
+        num_boundaries = min(
+            num_computed_tokens // tokens_per_chunk,
+            *(len(group_state.offload_keys) for group_state in req_status.group_states),
+        )
         original_local = req_status.num_locally_computed_tokens
-        original_hit_tokens = req_status.num_offload_hit_tokens
+        inputs = req_status.load_plan_inputs(req_status.last_max_num_new_tokens)
         req_context = req_status.make_req_context()
         self._release_plan(req_status)
         self._report_request_keys(req_status)
-        for boundary in range(top_boundary, 0, -1):
-            if any(
-                len(group_state.offload_keys) < boundary
-                for group_state in req_status.group_states
-            ):
-                continue
-            num_cached = boundary * tokens_per_chunk
-            num_local = num_cached - tokens_per_chunk
-            req_status.num_locally_computed_tokens = num_local
-            batch = self._keys_to_commit(req_status, num_cached)
-            if not batch.keys:
+        candidates: list[tuple[int, KeyBatch]] = []
+        for boundary in range(num_boundaries, 0, -1):
+            req_status.num_locally_computed_tokens = (boundary - 1) * tokens_per_chunk
+            batch = self._keys_to_commit(req_status, boundary * tokens_per_chunk)
+            if batch.keys:
+                candidates.append((boundary, batch))
+        req_status.num_locally_computed_tokens = original_local
+
+        results: dict[OffloadKey, LookupResult] = {}
+        _ensure_results(
+            self.manager,
+            results,
+            (key for _, batch in candidates for key in batch.keys),
+            req_context,
+        )
+        for boundary, batch in candidates:
+            statuses = {results[key] for key in batch.keys}
+            if LookupResult.RETRY in statuses:
+                return None
+            if LookupResult.MISS in statuses:
                 continue
             committed = self.manager.commit_hits(
                 batch.keys, batch.positions, req_context
             )
             if committed is None:
                 continue
-            if not committed.readable:
-                # Do not load a boundary whose chunks are still being
-                # promoted; release the plan and let the scheduler retry.
-                self.manager.commit_hits((), (), req_context)
-                req_status.num_locally_computed_tokens = original_local
-                req_status.num_offload_hit_tokens = original_hit_tokens
-                return None
             req_status.load_sources = dict(committed.sources)
             req_status.committed_plan = CommittedLoadPlan(
-                tuple(batch.keys),
-                tuple(batch.positions),
-                req_status.load_plan_inputs(req_status.last_max_num_new_tokens),
+                tuple(batch.keys), tuple(batch.positions), inputs
             )
-            req_status.num_offload_hit_tokens = num_cached - num_local
-            req_status.update_num_hit_chunks(num_cached)
-            return (num_local, num_cached - num_local)
-
-        req_status.num_locally_computed_tokens = original_local
-        req_status.num_offload_hit_tokens = original_hit_tokens
+            if LookupResult.HIT_PENDING in statuses or not committed.readable:
+                return None
+            num_local = (boundary - 1) * tokens_per_chunk
+            req_status.num_locally_computed_tokens = num_local
+            req_status.num_offload_hit_tokens = tokens_per_chunk
+            req_status.update_num_hit_chunks(boundary * tokens_per_chunk)
+            return (num_local, tokens_per_chunk)
         return (0, 0)
 
     def update_state_after_alloc(
