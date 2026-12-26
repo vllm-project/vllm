@@ -178,7 +178,7 @@ MODELS = [
     ),
     OffloadingModelConfig(
         id="offloading-qwen3.5-35b",
-        model="Qwen/Qwen3.5-35B-A3B",
+        model="Qwen/Qwen3.5-35B-A3B-FP8",
         connector="OffloadingConnector",
         accuracy_threshold=0.75,
         extra_server_args=[
@@ -239,7 +239,7 @@ MODELS = [
     ),
     OffloadingModelConfig(
         id="simple-qwen3.5-35b",
-        model="Qwen/Qwen3.5-35B-A3B",
+        model="Qwen/Qwen3.5-35B-A3B-FP8",
         connector="SimpleCPUOffloadConnector",
         accuracy_threshold=0.75,
         extra_server_args=[
