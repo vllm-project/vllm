@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
-from collections.abc import Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from typing import Annotated, Any, Literal
 
 import torch
@@ -31,6 +31,7 @@ from vllm.model_executor.models.gemma3n_audio_utils import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.whisper import ISO639_1_SUPPORTED_LANGS
+from vllm.model_executor.utils import refill_derived
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -61,6 +62,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsTranscription
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -526,6 +528,19 @@ class Gemma3nMultimodalEmbedder(nn.Module):
             eps=self.eps,
             has_weight=False,
         )
+        self.hard_embeds: torch.Tensor
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        # The embedding of every token id in this modality's vocabulary. It
+        # depends only on the weights, so it is built when they are loaded or
+        # updated rather than on every step.
+        hard_ids = torch.arange(
+            self.vocab_offset,
+            self.vocab_offset + self.vocab_size,
+            device=self.embedding.weight.device,
+        )
+        refill_derived(self, "hard_embeds", self(input_ids=hard_ids))
 
     def forward(
         self,
@@ -792,6 +807,33 @@ class Gemma3nForConditionalGeneration(
                 self.per_layer_embeddings, device=device
             )
         return self.per_layer_embeddings
+
+    def _embed_text_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        embed_input_ids: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        is_multimodal: torch.Tensor | None,
+    ) -> torch.Tensor:
+        inputs_embeds = super()._embed_text_input_ids(
+            input_ids, embed_input_ids, is_multimodal=is_multimodal
+        )
+        # Tokens in the vision and audio vocabularies, such as <end_of_image>
+        # and <end_of_audio>, are embedded by their own embedder rather than
+        # the text table, as in Transformers. Soft tokens are overwritten by
+        # the encoder outputs afterwards.
+        for embedder in (self.embed_vision, self.embed_audio):
+            if isinstance(embedder, StageMissingLayer):
+                continue
+            offset, size = embedder.vocab_offset, embedder.vocab_size
+            is_hard = (input_ids >= offset) & (input_ids < offset + size)
+            hard_embeds = embedder.hard_embeds[
+                (input_ids - offset).clamp(0, size - 1)
+            ].to(inputs_embeds.dtype)
+            inputs_embeds = torch.where(
+                is_hard.unsqueeze(-1), hard_embeds, inputs_embeds
+            )
+        return inputs_embeds
 
     def embed_input_ids(
         self,
