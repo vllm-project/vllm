@@ -128,6 +128,10 @@ class BailingMoeV3TextConfig(PreTrainedConfig):
         architectures: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
+        if num_attention_heads <= 0:
+            raise ValueError(
+                f"num_attention_heads must be positive, got {num_attention_heads}"
+            )
         kwargs.pop("model_type", None)
         if architectures is None:
             architectures = ["BailingMoeV3ForCausalLM"]
