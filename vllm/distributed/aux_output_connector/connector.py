@@ -688,24 +688,21 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             params = request.sampling_params
             assert params is not None
             salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
-            start = params.aux_output_start
+            start, end = aux_output_window(params) or (params.aux_output_start, None)
             if start is None:
                 start = self._emit_start(request)
-            start, end = aux_output_window(params) or (start, None)
             state = _ObjectRequest(request, salt_dir, start, emit_end=end)
             self._requests[request.request_id] = state
         if state.running:
             return
         state.running = state.in_worker = True
+        start = request.num_computed_tokens
         if state.emit_end is None:
-            state.start = state.written = round_up(
-                request.num_computed_tokens, self._object_size
-            )
+            start = round_up(start, self._object_size)
         else:
-            state.start = state.written = max(
-                state.prompt_start, request.num_computed_tokens
-            )
-            state.listing.clear()
+            start = max(start, state.prompt_start)
+        state.start = state.written = start
+        state.listing.clear()
         self._runs.append(request.request_id)
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
@@ -793,7 +790,6 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return request.num_computed_tokens - in_flight
 
     def max_cache_hit(self, request: Request) -> int:
-        assert request.sampling_params is not None
         window = aux_output_window(request.sampling_params)
         if window is None:
             limit = self._before_dropped(request)
@@ -806,7 +802,6 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
-        assert request.sampling_params is not None
         if aux_output_window(request.sampling_params) is not None:
             return num_external if num_hit <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size

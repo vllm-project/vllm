@@ -110,7 +110,6 @@ class _ObjectRun:
     extra_metadata: dict[str, str] = field(default_factory=dict)
     window_start: int = 0
     window_end: int | None = None
-    closed: bool = False
 
     def add(
         self,
@@ -121,8 +120,6 @@ class _ObjectRun:
         row_start: int = 0,
         num_rows: int | None = None,
     ) -> None:
-        if self.closed:
-            return
         if extra_metadata:
             self.extra_metadata.update(extra_metadata)
         num_rows = len(fields["token_ids"]) if num_rows is None else num_rows
@@ -210,10 +207,7 @@ class _ObjectRun:
             evicted = self.blocks.pop(block)
             if recyclable is not None and self.array_pool is not None:
                 recyclable.extend(evicted.values())
-        if self.window_end is not None and any(
-            end >= self.window_end for _, _, end in ready
-        ):
-            self.closed = True
+        if self.window_end is not None and ready[-1][2] >= self.window_end:
             self.blocks.clear()
         return objects
 
@@ -904,11 +898,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         for i, request_id in enumerate(input_batch.req_ids):
             lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
             if (window := self._capture_windows.get(request_id)) is not None:
-                if window[0] == window[1]:
-                    continue
                 upper = int(input_batch.num_computed_tokens_np[i])
-                # CPU positions include at most the unresolved draft rejections.
-                # Keep their union on every rank without reading GPU acceptance state.
+                # Unresolved draft rejections can lower the position by the slack.
                 lower = max(0, upper - self._position_slack)
                 lo, hi = lo + max(0, window[0] - upper), min(hi, lo + window[1] - lower)
             if lo < hi:
@@ -941,31 +932,20 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 if pending.routed_experts is not None:
                     arrays["routed_experts"] = pending.routed_experts
                 arrays.update(pending.field_arrays)
-                slices = pending.copy_slices or ()
-                slice_index, offset = 0, 0
+                # The batch row of each captured one, if only some were.
+                captured = None
+                if spans := pending.copy_slices:
+                    captured = np.concatenate(
+                        [np.arange(s.start, s.stop) for s in spans]
+                    )
                 for request_id, token_start, _, _, kept in pending.kept_slices():
                     run = pending.runs[request_id]
                     selected, row_start = kept, 0
-                    if slices:
-                        selected = slice(0, 0)
-                        while (
-                            slice_index < len(slices)
-                            and slices[slice_index].stop <= kept.start
-                        ):
-                            span = slices[slice_index]
-                            offset += span.stop - span.start
-                            slice_index += 1
-                        if slice_index < len(slices):
-                            span = slices[slice_index]
-                            lo, hi = (
-                                max(span.start, kept.start),
-                                min(span.stop, kept.stop),
-                            )
-                            if lo < hi:
-                                selected = slice(
-                                    offset + lo - span.start, offset + hi - span.start
-                                )
-                                row_start = lo - kept.start
+                    if captured is not None:
+                        lo = int(np.searchsorted(captured, kept.start))
+                        hi = int(np.searchsorted(captured, kept.stop))
+                        selected = slice(lo, hi)
+                        row_start = int(captured[lo]) - kept.start if lo < hi else 0
                     run.add(
                         token_start,
                         {name: rows[selected] for name, rows in arrays.items()},

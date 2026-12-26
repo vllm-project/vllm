@@ -24,10 +24,10 @@ def check_object_request_n(vllm_config: VllmConfig, params: SamplingParams) -> N
         raise _unsupported("n > 1", "n")
 
 
-def aux_output_window(params: SamplingParams) -> tuple[int, int] | None:
+def aux_output_window(params: SamplingParams | None) -> tuple[int, int] | None:
     """The finite window a request collects, in private objects. Without an end
     a request writes every span, and its start only trims the listing."""
-    if params.aux_output_end is None:
+    if params is None or params.aux_output_end is None:
         return None
     return params.aux_output_start or 0, params.aux_output_end
 

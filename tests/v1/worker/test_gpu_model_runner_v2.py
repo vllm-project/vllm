@@ -846,7 +846,13 @@ def test_aux_output_window_through_llm(
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     # A one-token match in the alternating prompt proposes 1 after 2, which
     # the target rejects. Repeated generated 2s also supply accepted drafts.
-    sampling_kwargs = {"allowed_token_ids": [2]} if speculative else {}
+    sampling = partial(
+        SamplingParams,
+        max_tokens=8,
+        ignore_eos=True,
+        temperature=0,
+        allowed_token_ids=[2] if speculative else None,
+    )
     prompt_tokens = [2, 1] * 20 if speculative else [1] * 40
     with vllm_runner(
         "Qwen/Qwen3-0.6B",
@@ -877,15 +883,7 @@ def test_aux_output_window_through_llm(
         ),
     ) as runner:
         prompt = {"prompt_token_ids": prompt_tokens, "cache_salt": "trajectory"}
-        full = runner.llm.generate(
-            prompt,
-            SamplingParams(
-                max_tokens=8,
-                **sampling_kwargs,
-                ignore_eos=True,
-                temperature=0,
-            ),
-        )[0].outputs[0]
+        full = runner.llm.generate(prompt, sampling())[0].outputs[0]
         runner.llm.llm_engine.step()
         store = DictObjectStore.created[-1]
         assert full.aux_objects is not None
@@ -897,29 +895,9 @@ def test_aux_output_window_through_llm(
         outputs = runner.llm.generate(
             [prompt, prompt, prompt],
             [
-                SamplingParams(
-                    max_tokens=8,
-                    **sampling_kwargs,
-                    ignore_eos=True,
-                    temperature=0,
-                    aux_output_start=7,
-                    aux_output_end=19,
-                ),
-                SamplingParams(
-                    max_tokens=8,
-                    **sampling_kwargs,
-                    ignore_eos=True,
-                    temperature=0,
-                    aux_output_start=39,
-                    aux_output_end=43,
-                ),
-                SamplingParams(
-                    max_tokens=8,
-                    ignore_eos=True,
-                    temperature=0,
-                    aux_output_end=0,
-                    **sampling_kwargs,
-                ),
+                sampling(aux_output_start=7, aux_output_end=19),
+                sampling(aux_output_start=39, aux_output_end=43),
+                sampling(aux_output_end=0),
             ],
         )
         runner.llm.llm_engine.step()
@@ -947,13 +925,7 @@ def test_aux_output_window_through_llm(
         def collect(salt, start=None):
             output = runner.llm.generate(
                 {"prompt_token_ids": prompt_tokens, "cache_salt": salt},
-                SamplingParams(
-                    max_tokens=8,
-                    **sampling_kwargs,
-                    ignore_eos=True,
-                    temperature=0,
-                    aux_output_start=start,
-                ),
+                sampling(aux_output_start=start),
             )[0]
             runner.llm.llm_engine.step()
             completion = output.outputs[0]

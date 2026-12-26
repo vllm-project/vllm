@@ -4,8 +4,7 @@
 
 Each entry in `FIELD_BINDERS` is a callable binder (plain `FieldBinder` or
 `FieldSpec`) that returns a `FieldSnapshot` yielding `{array_name: tensor}`
-GPU rows `[num_rows, ...]` and optional object metadata. Compact snapshots keep
-only `row_slices`; existing binders may still return full-batch tensors. Setting
+GPU rows `[num_rows, ...]` and optional object metadata. Setting
 `tp_collective=True` on a `FieldSpec` runs its snapshot in lockstep on every
 TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
 """
@@ -31,6 +30,7 @@ class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
     hidden_states: torch.Tensor | None = None
+    # The rows to snapshot; None for all of them.
     row_slices: list[slice] | None = None
 
 
@@ -66,7 +66,6 @@ def snapshot_field_tensor(
 ) -> tuple[torch.Tensor, dict[str, str]]:
     """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
 
-    When `row_slices` is set, copies only those rows into a compact tensor.
     NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
     int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
     restoration by `read_aux_tensors(_batch)`.
