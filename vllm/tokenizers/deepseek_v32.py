@@ -33,8 +33,11 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 thinking_mode = "chat"
             conversation = kwargs.get("conversation", messages)
             messages = conversation.copy()
-            if tools is not None and len(tools) > 0:
-                messages.insert(0, {"role": "system"})
+            if tools:
+                if messages and messages[0].get("role") == "system":
+                    messages[0] = copy.copy(messages[0])
+                else:
+                    messages.insert(0, {"role": "system"})
                 messages[0]["tools"] = tools  # type: ignore[typeddict-unknown-key]
 
             # Historical reasoning content is dropped when a new user message
