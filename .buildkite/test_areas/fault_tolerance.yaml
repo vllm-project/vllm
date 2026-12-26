@@ -22,6 +22,7 @@ steps:
 # No AMD mirror: test_fault_tolerance_e2e requires CUDA-only nixl_ep (ROCm MoRI baseline stays on fault-tolerance-e2e-4xh100).
 - label: ":nvidia: (H100) Fault Tolerance E2E (2 GPUs)"
   key: fault-tolerance-e2e-2xh100
+  gpu_memory_gib: 36
   optional: true
   automatic_shard: true
   timeout_in_minutes: 25

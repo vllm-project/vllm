@@ -4,6 +4,7 @@ depends_on:
 steps:
 - label: ":nvidia: (H100) V1 Attention"
   key: v1-attention-h100-mi300
+  gpu_memory_gib: 10
   automatic_shard: true
   timeout_in_minutes: 85
   device: h100
