@@ -1534,3 +1534,35 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+@pytest.mark.parametrize(
+    ("before", "between", "after"),
+    [
+        ("", "", "Done."),
+        ("Checking. ", "", "Done."),
+        ("", "And also. ", ""),
+        ("Checking. ", "And also. ", "Done."),
+    ],
+)
+def test_non_streaming_keeps_text_around_tool_calls(
+    parser, mock_tokenizer, mock_request, before, between, after
+):
+    call = (
+        "<tool_call>\n<function=get_weather>\n"
+        "<parameter=city>Tokyo</parameter>\n</function>\n</tool_call>"
+    )
+    text = before + call + between + call + after
+
+    _, content, tool_calls = parser.parse(text, mock_request)
+    extracted = parser.extract_tool_calls(text, mock_request)
+    streaming_parser = ParserEngine(
+        mock_tokenizer, parser_engine_config=qwen3_config(thinking=False)
+    )
+    streamed = simulate_tool_streaming(streaming_parser, mock_request, list(text))
+
+    assert [tool_call.name for tool_call in tool_calls] == ["get_weather"] * 2
+    expected = (before + between + after).strip()
+    assert content == expected
+    assert extracted.content == expected
+    assert collect_content(streamed).strip() == expected
