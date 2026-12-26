@@ -19,6 +19,7 @@ and the top-k weighted reduction run in PyTorch between/after the two GEMMs.
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.mxfp8_emulation_moe import (
     Mxfp8TritonExpertsBase,
 )
@@ -351,6 +352,30 @@ class Mxfp8NativeTritonExperts(Mxfp8TritonExpertsBase):
     @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_rocm() and current_platform.supports_mx()
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        # `fused_moe_mxfp8_native` only computes
+        # `gate * sigmoid(alpha * gate) * (up + beta)` on packed `[gate; up]`.
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        )
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        # Both GEMMs tile K by 128.
+        for name, dim in (
+            ("hidden", moe_config.hidden_dim),
+            ("intermediate", moe_config.intermediate_size_per_partition),
+        ):
+            if dim % 128 != 0:
+                return False, f"kernel needs {name} size % 128 == 0, got {dim}"
+        return Mxfp8TritonExpertsBase.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     def apply(
         self,
