@@ -19,7 +19,15 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from . import rocm_device_memory
-from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
+from .interface import (
+    TURBOQUANT_LAYOUT_REASON,
+    DeviceCapability,
+    Platform,
+    PlatformEnum,
+    in_wsl,
+    shares_layout_with_turboquant,
+    uses_turboquant,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -35,7 +43,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _KV_CACHE_DTYPE_REASON = "kv_cache_dtype not supported"
-_TURBOQUANT_LAYOUT_REASON = "no KV cache layout in common with TURBOQUANT"
 _ULTRAQUANT_LAYOUT_REASON = "no KV cache layout in common with ULTRAQUANT"
 
 try:
@@ -554,14 +561,6 @@ def _get_backend_priorities(
     return backends
 
 
-def _uses_turboquant(vllm_config: "VllmConfig | None") -> bool:
-    """Whether the run's KV cache dtype is one of the turboquant_* presets."""
-    cache_config = getattr(vllm_config, "cache_config", None)
-    return cache_config is not None and str(cache_config.cache_dtype).startswith(
-        "turboquant_"
-    )
-
-
 def _uses_ultraquant(vllm_config: "VllmConfig | None") -> bool:
     """Whether the run's KV cache dtype is the UltraQuant 4-bit format."""
     cache_config = getattr(vllm_config, "cache_config", None)
@@ -570,28 +569,10 @@ def _uses_ultraquant(vllm_config: "VllmConfig | None") -> bool:
     )
 
 
-def _shares_layout_with_turboquant(backend_class: type["AttentionBackend"]) -> bool:
-    """Whether this backend reads a KV cache layout TURBOQUANT reads too.
-
-    A turboquant_* run keeps its boundary layers at the native dtype (see
-    TurboQuantConfig.get_boundary_skip_layers), so those layers pick a backend of
-    their own while every other layer picks TURBOQUANT. One layout has to serve
-    the whole worker, and get_supported_kv_cache_layouts() turns an empty
-    intersection into a hard error at engine startup.
-    """
-    layouts = backend_class.supported_kv_cache_layouts()
-    turboquant_layouts = (
-        AttentionBackendEnum.TURBOQUANT.get_class().supported_kv_cache_layouts()
-    )
-    if layouts is None or turboquant_layouts is None:
-        return True
-    return not set(layouts).isdisjoint(turboquant_layouts)
-
-
 def _shares_layout_with_ultraquant(backend_class: type["AttentionBackend"]) -> bool:
     """Whether this backend reads a KV cache layout ULTRAQUANT reads too.
 
-    Same constraint as _shares_layout_with_turboquant: an ultraquant_4bit run
+    Same constraint as shares_layout_with_turboquant: an ultraquant_4bit run
     keeps its boundary layers at the native dtype, and one layout has to serve
     the whole worker.
     """
@@ -620,9 +601,9 @@ def _get_invalid_reasons(
     if (
         not invalid_reasons
         and is_turboquant_run
-        and not _shares_layout_with_turboquant(backend_class)
+        and not shares_layout_with_turboquant(backend_class)
     ):
-        invalid_reasons = [_TURBOQUANT_LAYOUT_REASON]
+        invalid_reasons = [TURBOQUANT_LAYOUT_REASON]
     if (
         not invalid_reasons
         and is_ultraquant_run
@@ -759,7 +740,7 @@ class RocmPlatform(Platform):
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.ROCM_ATTN,
             )
-        is_turboquant_run = _uses_turboquant(vllm_config)
+        is_turboquant_run = uses_turboquant(vllm_config)
         is_ultraquant_run = _uses_ultraquant(vllm_config)
         for priority, backend in enumerate(backend_priorities):
             try:
@@ -795,7 +776,7 @@ class RocmPlatform(Platform):
             from vllm.config import get_current_vllm_config_or_none
 
             vllm_config = get_current_vllm_config_or_none()
-            is_turboquant_run = _uses_turboquant(vllm_config)
+            is_turboquant_run = uses_turboquant(vllm_config)
             is_ultraquant_run = _uses_ultraquant(vllm_config)
             try:
                 sel_invalid_reasons = _get_invalid_reasons(
@@ -826,7 +807,7 @@ class RocmPlatform(Platform):
                 is_turboquant_run or layer_is_turboquant or is_ultraquant_run
             ) and sel_invalid_reasons in (
                 [_KV_CACHE_DTYPE_REASON],
-                [_TURBOQUANT_LAYOUT_REASON],
+                [TURBOQUANT_LAYOUT_REASON],
                 [_ULTRAQUANT_LAYOUT_REASON],
             )
             if not is_packed_kv_fallback:

@@ -1031,7 +1031,7 @@ def test_turboquant_run_does_not_mask_unsupported_selected_backend(
 
 
 def test_turboquant_layout_check_respects_backend_override():
-    from vllm.platforms.rocm import _shares_layout_with_turboquant
+    from vllm.platforms.interface import shares_layout_with_turboquant
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     boundary_backend = MagicMock()
@@ -1044,7 +1044,7 @@ def test_turboquant_layout_check_respects_backend_override():
         "get_class",
         return_value=turboquant_override,
     ) as get_turboquant_class:
-        assert _shares_layout_with_turboquant(boundary_backend)
+        assert shares_layout_with_turboquant(boundary_backend)
     get_turboquant_class.assert_called_once_with()
 
 

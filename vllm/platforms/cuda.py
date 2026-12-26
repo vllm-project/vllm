@@ -26,7 +26,15 @@ from vllm.utils.import_utils import import_pynvml
 from vllm.utils.platform_utils import cuda_get_device_properties
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
+from .interface import (
+    TURBOQUANT_LAYOUT_REASON,
+    DeviceCapability,
+    Platform,
+    PlatformEnum,
+    in_wsl,
+    shares_layout_with_turboquant,
+    uses_turboquant,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -424,6 +432,10 @@ class CudaPlatformBase(Platform):
             head_size=attn_selector_config.head_size,
             use_mm_prefix=attn_selector_config.use_mm_prefix,
         )
+        # Keep lazy: vllm.config imports current_platform during initialization.
+        from vllm.config import get_current_vllm_config_or_none
+
+        is_turboquant_run = uses_turboquant(get_current_vllm_config_or_none())
         for priority, backend in enumerate(backend_priorities):
             try:
                 backend_class = _get_attn_backend_class(backend)
@@ -431,6 +443,12 @@ class CudaPlatformBase(Platform):
                     device_capability=device_capability,
                     **attn_selector_config._asdict(),
                 )
+                if (
+                    not invalid_reasons_i
+                    and is_turboquant_run
+                    and not shares_layout_with_turboquant(backend_class)
+                ):
+                    invalid_reasons_i = [TURBOQUANT_LAYOUT_REASON]
             except (ImportError, OSError) as e:
                 logger.debug(
                     "Attention backend %s is unavailable", backend.name, exc_info=True

@@ -6,6 +6,7 @@ from argparse import ArgumentError
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import Annotated, Literal
+from unittest.mock import patch
 
 import pytest
 from pydantic import Field
@@ -32,6 +33,8 @@ from vllm.engine.arg_utils import (
     optional_type,
     parse_type,
 )
+from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
@@ -710,6 +713,43 @@ def test_attention_config():
     engine_args = EngineArgs.from_cli_args(args)
     with pytest.raises(ValueError, match="mutually exclusive"):
         engine_args.create_engine_config()
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "capability", "cache_dtype", "requested", "expected"),
+    [
+        (True, (8, 0), "turboquant_k8v4", None, 2),
+        (True, (9, 0), "turboquant_k8v4", None, 2),
+        (True, (9, 0), "turboquant_k8v4", 4, 2),
+        (True, (12, 0), "turboquant_k8v4", None, 2),
+        # None lets get_flash_attn_version() pick the platform default, FA4.
+        (True, (10, 0), "turboquant_k8v4", None, None),
+        (True, (10, 0), "turboquant_4bit_nc", 4, 4),
+        (True, (10, 0), "turboquant_k8v4", 2, 2),
+        (True, (10, 0), "ultraquant_4bit", None, 2),
+        # ROCm gfx103x also reports major version 10.
+        (False, (10, 3), "turboquant_k8v4", None, 2),
+    ],
+)
+def test_turboquant_flash_attn_version(
+    is_cuda, capability, cache_dtype, requested, expected
+):
+    engine_args = EngineArgs(
+        model="facebook/opt-125m",
+        kv_cache_dtype=cache_dtype,
+        attention_config=AttentionConfig(flash_attn_version=requested),
+    )
+    platform_cls = type(current_platform)
+    with (
+        patch.object(platform_cls, "is_cuda", return_value=is_cuda),
+        patch.object(
+            platform_cls,
+            "get_device_capability",
+            return_value=DeviceCapability(*capability),
+        ),
+    ):
+        vllm_config = engine_args.create_engine_config()
+    assert vllm_config.attention_config.flash_attn_version == expected
 
 
 @pytest.mark.skip_global_cleanup

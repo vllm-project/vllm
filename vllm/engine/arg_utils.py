@@ -2926,12 +2926,19 @@ class EngineArgs:
                 "specified; defaulting to TRITON_ATTN."
             )
 
-        # TurboQuant requires FlashAttention 2 — FA3 boundary layers assert
-        # FlashAttentionImpl which fails with TurboQuantAttentionImpl.
-        # UltraQuant subclasses that impl, so it inherits the same limit.
-        if uses_packed_kv_backend and (
-            attention_config.flash_attn_version is None
-            or attention_config.flash_attn_version >= 3
+        # The FA2 build has no SM100 code, so TurboQuant keeps the FA4 default there.
+        uses_fa4 = (
+            resolved_cache_dtype.startswith("turboquant_")
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        )
+        if (
+            uses_packed_kv_backend
+            and not uses_fa4
+            and (
+                attention_config.flash_attn_version is None
+                or attention_config.flash_attn_version >= 3
+            )
         ):
             logger.warning(
                 "%s is not yet compatible with FlashAttention >= 3. "

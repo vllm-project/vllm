@@ -13,10 +13,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm.config import CacheConfig, VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
 from vllm.platforms.cuda import CudaPlatform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
 pytestmark = pytest.mark.skipif(
@@ -144,3 +147,46 @@ def test_selected_backend_probe_failure_raises_value_error_with_cause():
             num_heads=32,
         )
     assert excinfo.value.__cause__ is exc
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (12, 0)])
+@pytest.mark.parametrize("cache_dtype", ["turboquant_k8v4", "turboquant_4bit_nc"])
+def test_turboquant_boundary_layers_share_a_layout(capability, cache_dtype):
+    """Native-dtype boundary layers must share a KV layout with TURBOQUANT."""
+    vllm_config = VllmConfig(cache_config=CacheConfig(cache_dtype=cache_dtype))
+
+    def resolve(kv_cache_dtype):
+        path = CudaPlatform.get_attn_backend_cls(
+            selected_backend=None,
+            attn_selector_config=SELECTOR_CONFIG._replace(
+                head_size=128, kv_cache_dtype=kv_cache_dtype
+            ),
+            num_heads=32,
+        )
+        return resolve_obj_by_qualname(path)
+
+    with (
+        patch.object(
+            CudaPlatform,
+            "get_device_capability",
+            return_value=DeviceCapability(*capability),
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        quantized_backend = resolve(cache_dtype)
+        assert quantized_backend is AttentionBackendEnum.TURBOQUANT.get_class()
+        # Raises when the intersection is empty, which is the startup failure.
+        assert get_supported_kv_cache_layouts([resolve("auto"), quantized_backend])
+
+
+@pytest.mark.parametrize("cache_dtype", ["turboquant_k8v4", "turboquant_4bit_nc"])
+def test_turboquant_starts_with_automatic_backend_selection(vllm_runner, cache_dtype):
+    """The engine starts and answers when boundary layers pick their own backend."""
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        kv_cache_dtype=cache_dtype,
+        max_model_len=1024,
+        enforce_eager=True,
+    ) as llm:
+        outputs = llm.generate_greedy(["The capital of France is"], max_tokens=8)
+    assert "Paris" in outputs[0][1]
