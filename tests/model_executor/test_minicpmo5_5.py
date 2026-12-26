@@ -57,42 +57,38 @@ def test_minicpmo_audio_prompt(model_id):
     )
 
 
-def test_minicpmo5_5_chat_template():
-    """Structured media must render the same markers as the processor."""
-    from vllm.config import ModelConfig
-    from vllm.renderers.hf import (
-        resolve_chat_template_content_format,
-        safe_apply_chat_template,
-    )
-    from vllm.tokenizers.registry import cached_tokenizer_from_config
+def test_minicpmo5_5_chat_video():
+    """Render video inline without passing a video part to the HF template."""
+    from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+    from vllm.multimodal.utils import encode_video_url
+    from vllm.renderers.params import ChatParams
+    from vllm.renderers.registry import renderer_from_config
 
-    config = ModelConfig(
-        model=maybe_model_redirect("openbmb/MiniCPM-o-5_5"), trust_remote_code=True
+    model = ModelConfig(
+        model=maybe_model_redirect("openbmb/MiniCPM-o-5_5"),
+        trust_remote_code=True,
+        enforce_eager=True,
     )
-    tokenizer = cached_tokenizer_from_config(config)
-    content_format = resolve_chat_template_content_format(
-        None, None, "auto", tokenizer, model_config=config
-    )
-    assert content_format == "openai"
-    content = [
-        {"type": "audio"},
-        {"type": "text", "text": "Compare"},
-        {"type": "image"},
-        {"type": "video"},
-    ]
-    prompt = safe_apply_chat_template(
-        config,
-        tokenizer,
-        [{"role": "user", "content": content}],
-        tokenize=False,
-        add_generation_prompt=True,
-        use_tts_template=True,
-    )
-    assert prompt == (
-        "<|im_start|>user\n(<audio>./</audio>)\nCompare\n"
-        "<|image_pad|>\n<|video_pad|><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n<|tts_bos|>"
-    )
+    config = VllmConfig(model_config=model, device_config=DeviceConfig(device="cpu"))
+    renderer = renderer_from_config(config)
+    url = encode_video_url(np.zeros((3, 224, 224, 3), dtype=np.uint8))
+    try:
+        _, prompt = renderer.render_messages(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Before"},
+                        {"type": "video_url", "video_url": {"url": url}},
+                        {"type": "text", "text": "After"},
+                    ],
+                }
+            ],
+            ChatParams(chat_template_kwargs={"tokenize": False}),
+        )
+        assert "Before\n<|video_pad|>\nAfter" in prompt["prompt"]
+    finally:
+        renderer.shutdown()
 
 
 def test_minicpmo5_5_weight_mapping():

@@ -51,12 +51,6 @@ _MODEL_TYPE_TO_CHAT_TEMPLATE_FALLBACK: dict[str, ChatTemplatePath] = {
 # the model two.
 _MODEL_TYPES_OVERRIDING_TOKENIZER_CHAT_TEMPLATE = {"siglip", "siglip2", "shieldgemma2"}
 
-# MiniCPM-o versions share a model type. Only 5.5 uses the V4.7 visual
-# placeholders in vLLM, while its HF template rejects structured video.
-_ARCHITECTURE_TO_CHAT_TEMPLATE_OVERRIDE = {
-    "MiniCPMO5_5": CHAT_TEMPLATES_DIR / "template_minicpmo5_5.jinja",
-}
-
 
 def register_chat_template_fallback_path(
     model_type: str,
@@ -90,8 +84,6 @@ def get_chat_template_fallback_path(
 def get_chat_template_override_path(
     model_type: str,
     tokenizer_name_or_path: str,
-    *,
-    architecture: str | None = None,
 ) -> Path | None:
     """Return the predefined template that replaces the tokenizer's own.
 
@@ -102,11 +94,6 @@ def get_chat_template_override_path(
     SigLIP2 checkpoints drop the Gemma template upstream:
     https://huggingface.co/google/siglip2-base-patch16-224/discussions/23
     """
-    if architecture is not None:
-        override = _ARCHITECTURE_TO_CHAT_TEMPLATE_OVERRIDE.get(architecture)
-        if override is not None:
-            return override
-
     if model_type not in _MODEL_TYPES_OVERRIDING_TOKENIZER_CHAT_TEMPLATE:
         return None
 

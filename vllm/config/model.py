@@ -116,6 +116,7 @@ TokenizerMode = Literal[
     "glm5_next",
     "alpamayo2_super",
     "hy_v4",
+    "minicpmo5_5",
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
@@ -200,6 +201,7 @@ class ModelConfig:
       trajectory and special tokens added; selected automatically for
       `nvidia/Alpamayo2-Super`.
     - "hy_v4" uses the HF tokenizer with HYV4 VL chat rendering.
+    - "minicpmo5_5" uses the HF tokenizer with MiniCPM-o 5.5 chat rendering.
     - "mistral" will always use the tokenizer from `mistral_common`.
     - "deepseek_v32" will always use the tokenizer from `deepseek_v32`.
     - "deepseek_v4" will always use the tokenizer from `deepseek_v4`.
@@ -842,6 +844,8 @@ class ModelConfig:
                 self.tokenizer_mode = "qwen4"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
+            elif arch == "MiniCPMO5_5":
+                self.tokenizer_mode = "minicpmo5_5"
             elif arch == "DeepseekV32ForCausalLM":
                 self.tokenizer_mode = "deepseek_v32"
             elif arch in (
