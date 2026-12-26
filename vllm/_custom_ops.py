@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -2438,6 +2439,149 @@ def ihc_boundary(
         post_out,
         (q, s) if fp8_out else None,
     )
+
+
+# Cold-L2 and Warm-L2 crossover against TileLang on SM12x (H=5120, hc_mult=4):
+# - >=128 SMs (e.g. 188-SM RTX PRO 6000, 170-SM RTX 5090): 160 Phase-1 CTAs fit
+#   in a single wave and beat TileLang through 128 tokens.
+# - <128 SMs (e.g. 48-SM DGX Spark GB10 sm_121): 160 CTAs span 3+ waves, so
+#   TileLang's split-K Tensor-Core GEMM wins past _FUSED_POST_PRE_MAX_TOKENS=32.
+DSV41_MHC_SM120_LARGE_SM_THRESHOLD = 128
+DSV41_MHC_SM120_MAX_TOKENS_LARGE = 128
+DSV41_MHC_SM120_MAX_TOKENS_SMALL = 32
+
+
+@cache
+def _cuda_sm_count(device_index: int) -> int:
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+def dsv41_mhc_shifted_post_pre_sm120_max_tokens(
+    device_index: int | None = None,
+) -> int:
+    idx = 0 if device_index is None else device_index
+    if _cuda_sm_count(idx) >= DSV41_MHC_SM120_LARGE_SM_THRESHOLD:
+        return DSV41_MHC_SM120_MAX_TOKENS_LARGE
+    return DSV41_MHC_SM120_MAX_TOKENS_SMALL
+
+
+def dsv41_mhc_shifted_post_pre_sm120_supported(
+    num_tokens: int,
+    hc_mult: int,
+    hidden_size: int,
+    device_index: int | None = None,
+) -> bool:
+    return (
+        0 <= num_tokens <= dsv41_mhc_shifted_post_pre_sm120_max_tokens(device_index)
+        and hc_mult == 4
+        and hidden_size >= 64
+        and hidden_size % 64 == 0
+        and hasattr(torch.ops._C, "dsv41_mhc_shifted_post_pre_sm120")
+    )
+
+
+def dsv41_mhc_shifted_post_pre_sm120(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    capture_aux: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return torch.ops._C.dsv41_mhc_shifted_post_pre_sm120(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        capture_aux,
+    )
+
+
+if hasattr(torch.ops, "_C") and hasattr(
+    torch.ops._C, "dsv41_mhc_shifted_post_pre_sm120"
+):
+
+    @register_fake("_C::dsv41_mhc_shifted_post_pre_sm120")
+    def _dsv41_mhc_shifted_post_pre_sm120_fake(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_layer_mix: torch.Tensor,
+        comb_res_mix: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        pre_mix: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 1e-6,
+        capture_aux: bool = False,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        del (
+            x,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+        )
+        n, hc, h = residual.shape
+        return (
+            residual.new_empty((n, hc, h)),
+            residual.new_empty((n, hc, 1), dtype=torch.float32),
+            residual.new_empty((n, hc, hc), dtype=torch.float32),
+            residual.new_empty((n, h)),
+            residual.new_empty((n, hc), dtype=torch.float32),
+            residual.new_empty((n if capture_aux else 0, h)),
+        )
 
 
 def topk_softmax(

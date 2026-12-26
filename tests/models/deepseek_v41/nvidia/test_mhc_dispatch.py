@@ -47,3 +47,97 @@ def test_supports_mhc_all_reduce(monkeypatch, value, tp, multicast, expected):
         ),
     )
     assert mhc.supports_mhc_all_reduce(config) == expected
+
+
+@pytest.mark.parametrize(
+    (
+        "value",
+        "sm_count",
+        "num_tokens",
+        "hc_mult",
+        "hidden_size",
+        "op_present",
+        "expect_sm120",
+    ),
+    [
+        # Large-SM SM120 (>=128 SMs, e.g. 188-SM RTX PRO 6000) takes native up to 128.
+        (120, 188, 1, 4, 5120, True, True),
+        (120, 188, 6, 4, 5120, True, True),
+        (120, 188, 128, 4, 5120, True, True),
+        (120, 188, 129, 4, 5120, True, False),
+        (120, 128, 64, 4, 5120, True, True),
+        # Small-SM SM12x (<128 SMs, e.g. 48-SM GB10 sm_121) caps native at 32 tokens.
+        (121, 48, 32, 4, 5120, True, True),
+        (121, 48, 33, 4, 5120, True, False),
+        (120, 127, 33, 4, 5120, True, False),
+        # Non-64-aligned hidden sizes and non-4 stream counts fall back cleanly.
+        (120, 188, 4, 4, 5136, True, False),
+        (120, 188, 4, 2, 5120, True, False),
+        # Without the compiled SM120 _C symbol or on non-SM120 GPUs, keep TileLang.
+        (120, 188, 4, 4, 5120, False, False),
+        (90, 132, 4, 4, 5120, True, False),
+        (100, 148, 4, 4, 5120, True, False),
+    ],
+)
+def test_mhc_shifted_post_pre_sm120_dispatch(
+    monkeypatch,
+    value,
+    sm_count,
+    num_tokens,
+    hc_mult,
+    hidden_size,
+    op_present,
+    expect_sm120,
+):
+    """SM12x decode/small-batch boundaries route to the native C++ kernel."""
+    import torch
+
+    monkeypatch.setattr(
+        mhc,
+        "current_platform",
+        SimpleNamespace(
+            is_device_capability=lambda c: c == value,
+            is_device_capability_family=lambda f: f == value // 10 * 10,
+        ),
+    )
+    monkeypatch.setattr(mhc, "can_use_mega_mhc", lambda *args: False)
+    monkeypatch.setattr(mhc.ops, "_cuda_sm_count", lambda _idx: sm_count)
+    fake_c = (
+        SimpleNamespace(dsv41_mhc_shifted_post_pre_sm120=lambda *args: "sm120_op")
+        if op_present
+        else SimpleNamespace()
+    )
+    monkeypatch.setattr(torch.ops, "_C", fake_c)
+
+    called = []
+    monkeypatch.setattr(
+        mhc.ops,
+        "dsv41_mhc_shifted_post_pre_sm120",
+        lambda *args, **kwargs: called.append("sm120") or ("sm120",),
+    )
+    monkeypatch.setattr(
+        mhc,
+        "mhc_fused_post_pre_delayed_tilelang",
+        lambda *args, **kwargs: called.append("tilelang") or ("tilelang",),
+    )
+
+    x = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+    residual = torch.empty((num_tokens, hc_mult, hidden_size), dtype=torch.bfloat16)
+    dummy = torch.empty((1,), dtype=torch.float32)
+    out = mhc.mhc_shifted_post_pre(
+        x,
+        residual,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        1e-6,
+        1e-4,
+        1e-6,
+        2.0,
+        20,
+    )
+    expected_tag = "sm120" if expect_sm120 else "tilelang"
+    assert called == [expected_tag]
+    assert out == (expected_tag,)
