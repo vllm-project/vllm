@@ -98,6 +98,27 @@ steps:
   commands:
     - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
     - pytest -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq
+  mirror:
+    amd:
+      label: ":amd: (MI355) ShardQ Metadata"
+      dind: false
+      device: mi355_2
+      num_devices: 2
+      timeout_in_minutes: 10
+      depends_on:
+      - image-build-amd
+      working_dir: "/vllm-workspace/"
+      source_file_dependencies:
+      - vllm/config/attention.py
+      - vllm/model_executor/layers/attention/
+      - vllm/v1/attention/
+      - vllm/v1/hisparse/
+      - vllm/platforms/rocm.py
+      - vllm/_aiter_ops.py
+      - tests/v1/attention/test_shardq.py
+      commands:
+      # The DCP ShardQ step of the parent runs TRT-LLM kernels only.
+      - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200

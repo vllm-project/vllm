@@ -564,12 +564,29 @@ def test_indexer_build_survives_next_build(monkeypatch):
 def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.model_executor.layers.linear import ColumnParallelLinear
-    from vllm.v1.attention.backends.mla.flashmla_sparse import (
-        FlashMLASparseBackend,
-        FlashMLASparseMetadata,
-    )
     from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    rocm = current_platform.is_rocm()
+    if rocm:
+        from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+            ROCMAiterMLASparseBackend as backend,
+        )
+        from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+            ROCMAiterMLASparseMetadata,
+        )
+
+        # ROCm turns ShardQ off from AITER's 16-head tile up.
+        num_heads = 8 * world
+    else:
+        from vllm.v1.attention.backends.mla.flashmla_sparse import (
+            FlashMLASparseBackend as backend,
+        )
+        from vllm.v1.attention.backends.mla.flashmla_sparse import (
+            FlashMLASparseMetadata,
+        )
+
+        num_heads = 32
 
     torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
@@ -583,7 +600,9 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
         block_size=64,
         dtype="bfloat16",
     )
-    config.cache_config.cache_dtype = "fp8_ds_mla"
+    # ROCm HiSparse rejects fp8_ds_mla, so its ShardQ runs AITER's Triton
+    # sparse MLA on a bfloat16 cache.
+    config.cache_config.cache_dtype = "auto" if rocm and hisparse else "fp8_ds_mla"
     config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
     ] = world
@@ -593,10 +612,12 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
         )
     config.model_config = ModelConfig(
         model="deepseek-ai/DeepSeek-V3.2",
-        hf_overrides={"num_attention_heads": 32},
+        hf_overrides={"num_attention_heads": num_heads},
         dtype="bfloat16",
         max_model_len=4096,
     )
+    # ROCm's default 4096 mean-context floor declines this short batch.
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     with set_current_vllm_config(config):
         init_test_distributed_environment(world, 1, rank, rendezvous, local_rank=rank)
@@ -615,17 +636,19 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                 prefix = f"layer_{enabled}"
                 with torch.device(device):
                     layer = MLAAttention(
-                        num_heads=32 // world,
+                        num_heads=num_heads // world,
                         scale=192**-0.5,
                         qk_nope_head_dim=128,
                         qk_rope_head_dim=64,
                         v_head_dim=128,
                         q_lora_rank=1536,
                         kv_lora_rank=512,
-                        kv_b_proj=ColumnParallelLinear(512, 32 * 256, bias=False),
+                        kv_b_proj=ColumnParallelLinear(
+                            512, num_heads * 256, bias=False
+                        ),
                         cache_config=config.cache_config,
                         prefix=prefix,
-                        attn_backend=FlashMLASparseBackend,
+                        attn_backend=backend,
                         use_sparse=True,
                         shardq_eligible=enabled,
                         topk_indices_buffer=torch.empty(
@@ -635,22 +658,42 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                 assert layer.use_shardq == layer.impl.use_shardq == enabled
                 # The second layer enables ShardQ for both.
                 layer_names.append(prefix)
-                builder = FlashMLASparseBackend.get_builder_cls()(
+                builder = backend.get_builder_cls()(
                     layer.get_kv_cache_config(config).spec,
                     layer_names,
                     config,
                     device,
                 )
                 assert (layer.parallel_group is ParallelGroup.ATTENTION) == enabled
+                if rocm:
+                    assert layer.impl.use_hisparse == hisparse
                 metadata = builder.build(0, common)
                 assert (metadata.prefill_batch is not None) == enabled
                 assert metadata.prefill is not None
+                # ROCm decodes only single-token queries, so the 64-query
+                # request stays a prefill longer than the top-k.
                 expected = (
                     SparseMLAPrefillRoute.SPARSE_MQA
-                    if enabled or hisparse
+                    if enabled or hisparse or rocm
                     else SparseMLAPrefillRoute.DENSE_MHA
                 )
                 assert metadata.prefill.route is expected, metadata.prefill.route
+                if rocm and enabled:
+                    # The ROCm builder narrows the paged KV fields to this
+                    # rank's ShardQ tokens.
+                    assert isinstance(metadata, ROCMAiterMLASparseMetadata)
+                    split = metadata.prefill_batch
+                    rows = split.exchange.local_token_ids + split.num_decode_tokens
+                    local = split.attn_metadata
+                    assert isinstance(local, ROCMAiterMLASparseMetadata)
+                    assert 0 < local.num_actual_tokens == rows.numel()
+                    local_indptr = local.paged_kv_indptr
+                    full_indptr = metadata.paged_kv_indptr
+                    assert local_indptr is not None and full_indptr is not None
+                    assert int(local_indptr[0]) == 0
+                    torch.testing.assert_close(
+                        local_indptr.diff(), full_indptr.diff()[rows], atol=0, rtol=0
+                    )
 
             if hisparse:
                 mixed = create_common_attn_metadata(
@@ -663,22 +706,13 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                     arange_block_indices=True,
                 )
                 mixed_metadata = builder.build(0, mixed)
-                assert isinstance(mixed_metadata, FlashMLASparseMetadata)
                 assert mixed_metadata.num_decodes == 1
                 assert mixed_metadata.num_decode_tokens == 1
                 prefill_batch = mixed_metadata.prefill_batch
                 assert (
                     prefill_batch is not None and prefill_batch.num_decode_tokens == 1
                 )
-                fp8_metadata = mixed_metadata.fp8_extra_metadata
-                assert isinstance(
-                    fp8_metadata,
-                    FlashMLASparseMetadata.FP8SeparatePrefillDecode,
-                )
-                assert fp8_metadata.is_shardq_local is False
-
                 local = prefill_batch.attn_metadata
-                assert isinstance(local, FlashMLASparseMetadata)
                 assert local.num_decodes == 0
                 assert local.num_decode_tokens == 0
                 assert local.prefill is not None
@@ -696,6 +730,16 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                     rtol=0,
                 )
 
+            if hisparse and not rocm:
+                assert isinstance(mixed_metadata, FlashMLASparseMetadata)
+                fp8_metadata = mixed_metadata.fp8_extra_metadata
+                assert isinstance(
+                    fp8_metadata,
+                    FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+                )
+                assert fp8_metadata.is_shardq_local is False
+
+                assert isinstance(local, FlashMLASparseMetadata)
                 local_fp8 = local.fp8_extra_metadata
                 assert isinstance(
                     local_fp8,
@@ -734,16 +778,29 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
 
 
 @pytest.mark.parametrize("hisparse", [False, True])
-def test_builder_selects_mqa_after_shardq_split(hisparse):
+def test_builder_selects_mqa_after_shardq_split(monkeypatch, hisparse):
     """Select the MQA route only after resolving the split and HiSparse."""
     world = 2
-    if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
-        pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
-    from vllm.v1.attention.ops import flashmla
+    if torch.accelerator.device_count() < world:
+        pytest.skip("requires two GPUs")
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import get_cdna_version
 
-    supported, reason = flashmla.is_flashmla_sparse_supported()
-    if not supported:
-        pytest.skip(reason)
+        if hisparse:
+            if get_cdna_version() != 4:
+                pytest.skip("ROCm HiSparse requires gfx950")
+            monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+            monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
+        elif get_cdna_version() not in (3, 4):
+            pytest.skip("fp8_ds_mla sparse MLA requires gfx942 or gfx950")
+    elif current_platform.is_cuda():
+        from vllm.v1.attention.ops import flashmla
+
+        supported, reason = flashmla.is_flashmla_sparse_supported()
+        if not supported:
+            pytest.skip(reason)
+    else:
+        pytest.skip("requires FlashMLA or ROCM_AITER_MLA_SPARSE")
     mp.spawn(
         _check_builder_attention_pcp_route,
         args=(world, uuid4().hex, hisparse),

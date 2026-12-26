@@ -54,6 +54,14 @@ class ECConnectorRole(enum.Enum):
     WORKER = 1
 
 
+class ECLookupResult(enum.Enum):
+    """Availability of an encoder embedding after a GPU cache miss."""
+
+    MISS = enum.auto()
+    HIT = enum.auto()
+    HIT_PENDING = enum.auto()
+
+
 class ECConnectorMetadata(ABC):  # noqa: B024
     """Abstract Metadata used to communicate between the
     Scheduler ECConnector and Worker ECConnector.
@@ -265,6 +273,10 @@ class ECConnectorBase(ABC):
     # Scheduler-side methods
     # ==============================
 
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        """Notify the scheduler-side connector whether core collects stats."""
+        return None
+
     def on_new_request(self, request: "Request") -> None:
         """Notify the connector after a new request is queued."""
         return
@@ -299,6 +311,20 @@ class ECConnectorBase(ABC):
 
         """
         pass
+
+    def lookup_cache_item(self, identifier: str) -> ECLookupResult:
+        """Tell the scheduler how to handle a GPU encoder cache miss.
+
+        - `HIT` means the connector can load the embedding.
+        - `MISS` allows local encoding if the input data is available.
+        - `HIT_PENDING` means the embedding exists but is not yet readable.
+          Schedule only the tokens before this input and retry on a later step.
+
+        Connectors that only report hits and misses can use `has_cache_item`.
+        """
+        if self.has_cache_item(identifier):
+            return ECLookupResult.HIT
+        return ECLookupResult.MISS
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int
@@ -354,6 +380,10 @@ class ECConnectorBase(ABC):
         The Scheduler fails these; re-issuing the request re-runs the encode.
         """
         return set()
+
+    def take_evictable_items(self) -> Iterable[str]:
+        """Cached items to evict in this step unless a request references them."""
+        return ()
 
     def update_state_after_free(self, request: "Request", index: int):
         """Notify the connector that an encoder cache entry was released."""

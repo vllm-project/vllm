@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     ForwardAnchoredSends,
     TransferTopology,
     byte_view,
+    clip_ssm_state_blocks,
     coalesce_byte_ranges,
     contiguous_byte_ranges,
     deserialize_layer_meta_tensors,
@@ -551,12 +552,9 @@ def _build_state_block_slice(
     null_block: int,
     num_speculative_blocks: int = 0,
 ) -> _BlockSlice:
-    """Pair resident states, excluding speculative scratch and placeholders."""
+    """D already excluded its scratch slots. Drop P's before compacting nulls."""
     if num_speculative_blocks:
-        if min(len(source), len(destination)) <= num_speculative_blocks:
-            raise ValueError("Producer/consumer is missing a recurrent state slot")
         source = source[:-num_speculative_blocks]
-        destination = destination[:-num_speculative_blocks]
     src = tuple(block for block in source if block != null_block)
     dst = tuple(block for block in destination if block != null_block)
     if len(src) < len(dst):
@@ -1174,7 +1172,6 @@ class MooncakeConnectorScheduler:
             kv_cache_config,
             enabled=self.is_kv_producer
             and not self._layerwise
-            and not self._has_mamba
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
         )
@@ -1194,23 +1191,30 @@ class MooncakeConnectorScheduler:
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
 
-    def get_sw_clipped_blocks(
+    def get_exchange_clipped_blocks(
         self,
         block_ids: tuple[list[int], ...] | list[list[int]],
     ) -> list[list[int]]:
-        """Clip per-group block IDs to sliding window size."""
+        """Clip sliding windows and keep only the running state on layerwise D."""
         if len(block_ids) == 0:
             return []
         if len(block_ids) == len(self.kv_cache_config.transfer_group_ids):
             selected = list(block_ids)
         else:
             selected = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
-        if len(selected) == 0 or not self._is_hma_required:
+        clip_ssm = self._layerwise and self._has_mamba
+        if not self._is_hma_required and not clip_ssm:
             return selected
-        return [
-            blocks[-self.blocks_per_sw[i] :] if self.blocks_per_sw[i] > 0 else blocks
-            for i, blocks in enumerate(selected)
-        ]
+        for i, blocks in enumerate(selected):
+            if self._is_hma_required and (n_sw := self.blocks_per_sw[i]):
+                selected[i] = blocks[-n_sw:]
+            elif clip_ssm:
+                params = self.kv_cache_config.transfer_groups[i].manager_config.params
+                if isinstance(params, MambaManager.Params):
+                    selected[i] = clip_ssm_state_blocks(
+                        blocks, params.num_speculative_blocks
+                    )
+        return selected
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
@@ -1431,8 +1435,7 @@ class MooncakeConnectorScheduler:
                     if num_external_tokens > 0
                     else ()
                 )
-                local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
-                # Get unhashed blocks to pull from remote.
+                local_block_ids = self.get_exchange_clipped_blocks(unhashed_block_ids)
                 self._reqs_need_recv[request.request_id] = (
                     request,
                     local_block_ids,
@@ -1521,7 +1524,7 @@ class MooncakeConnectorScheduler:
                 assert req.kv_transfer_params is not None
                 meta.reqs_to_arm[req.request_id] = (
                     req.kv_transfer_params["transfer_id"],
-                    self.get_sw_clipped_blocks(prompt_blocks),
+                    self.get_exchange_clipped_blocks(prompt_blocks),
                 )
             meta.reqs_to_commit, self._reqs_to_commit = self._reqs_to_commit, set()
             meta.reqs_not_processed = self._reqs_not_processed
@@ -1604,7 +1607,7 @@ class MooncakeConnectorScheduler:
                 request,
                 list(self.kv_cache_config.select_transfer_block_ids(block_ids))
                 if self._layerwise
-                else self.get_sw_clipped_blocks(block_ids),
+                else self.get_exchange_clipped_blocks(block_ids),
             )
 
         return delay_free_blocks, None
@@ -3918,7 +3921,11 @@ class MooncakeConnectorWorker:
         group = self.kv_cache_config.transfer_groups[
             self.get_group_from_layer_name(kv_cache_name)
         ]
-        policy = (group.manager_cls.__name__, group.manager_config.params)
+        params = group.manager_config.params
+        if isinstance(params, MambaManager.Params):
+            # Scratch slots are local to each peer and never transferred.
+            params = replace(params, num_speculative_blocks=0)
+        policy = (group.manager_cls.__name__, params)
         if issubclass(group.manager_cls, CircularBufferManager):
             assert isinstance(spec, AttentionSpec)
             return repr(
