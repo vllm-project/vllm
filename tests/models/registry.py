@@ -596,6 +596,10 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "EssentialAI/rnj-1-instruct",
         is_available_online=False,
     ),
+    "SageNCPForCausalLM": _HfExamplesInfo(
+        "internlm/Sage-NCP-Preview-9B-Base",
+        max_model_len=8192,
+    ),
     "SarvamMoEForCausalLM": _HfExamplesInfo(
         "sarvamai/sarvam-30b",
         max_model_len=4096,
@@ -1494,6 +1498,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         trust_remote_code=True,
     ),
     "RForConditionalGeneration": _HfExamplesInfo("vllm/R-4B", trust_remote_code=True),
+    "SageNCPVLForConditionalGeneration": _HfExamplesInfo(
+        "internlm/Sage-NCP-Preview-9B-VL",
+        max_model_len=8192,
+        is_available_online=False,
+    ),
     "SkyworkR1VChatModel": _HfExamplesInfo(
         "Skywork/Skywork-R1V-38B",
         trust_remote_code=True,

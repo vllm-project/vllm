@@ -128,6 +128,10 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.concept_clock_utils import (
+    get_concept_phase_for_dispatch,
+    one_phase,
+)
 from vllm.v1.worker.gpu.cp_utils import (
     check_attention_cp_compatibility,
     prepare_dcp_local_seq_lens,
@@ -393,6 +397,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # LoRA-related workers.
         self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
+        self.concept_stride = self.model_config.concept_stride
         self.lora_capture_cases = [0]
         if self.lora_config:
             self.lora_capture_cases = get_lora_capture_cases(
@@ -963,6 +968,86 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
         )
+
+    def _dispatch_phase(
+        self, scheduler_output: "SchedulerOutput", dummy_run: bool
+    ) -> int | None:
+        """Compute the shared concept-clock phase of the current step."""
+        if self.concept_stride is None:
+            return None
+        if dummy_run:
+            # Warm-up and CUDA graph capture synthesize batches the scheduler
+            # never produced, so they are not bound by its one-phase-per-step
+            # rule; capture at the chunk-opening phase instead of rejecting
+            # the mixed phases such a batch necessarily contains.
+            return get_concept_phase_for_dispatch(self.concept_stride, None, True)
+        counts = []
+        for req_id, tokens in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is not None:
+                counts.append(
+                    (tokens, int(self.req_states.num_computed_tokens_np[index]))
+                )
+        try:
+            shared = one_phase(
+                (count for tokens, count in counts if tokens == 1),
+                self.concept_stride,
+            )
+        except ValueError as exc:
+            # The scheduler keeps every decoding request of a step on one
+            # concept-clock phase, so this cannot happen for a scheduled step.
+            # Warm-up paths (kernel_warmup and friends) build batches directly
+            # in the request state, bypassing the scheduler, and those rows do
+            # sit at different computed-token counts. Refusing to run would
+            # kill engine start, so fall back to the dispatch phase and say so
+            # loudly: if this ever fires on real traffic it is a scheduler bug.
+            logger.warning_once(
+                "concept-clock phases disagree in one step (%s); this is "
+                "expected only for warm-up batches, which the scheduler never "
+                "produced",
+                exc,
+            )
+            shared = None
+        if shared is not None:
+            return shared
+        return get_concept_phase_for_dispatch(
+            self.concept_stride, counts[0][1] if counts else None, dummy_run
+        )
+
+    def _carries_a_prompt(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Return True if this concept-clock step contains any prefill request."""
+        if self.concept_stride is None:
+            return False
+        for req_id, tokens in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is None:
+                continue
+            if tokens > 1 or self.req_states.num_computed_tokens_np[index] == 0:
+                return True
+        return False
+
+    def _decode_pads_past_its_graphs(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Return True if padding a pure decode batch would exceed max_num_reqs."""
+        if self.concept_stride is None:
+            return False
+        tokens = 0
+        for req_id, carried in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is None:
+                continue
+            if carried != 1 or self.req_states.num_computed_tokens_np[index] == 0:
+                return False
+            tokens += carried
+        if not tokens:
+            return False
+        sizes = (
+            self.compilation_config.decode_cudagraph_capture_request_sizes
+            or self.compilation_config.cudagraph_capture_sizes
+            or []
+        )
+        wider = [n for n in sizes if n >= tokens]
+        width = min(wider) if wider else tokens
+        return width != tokens and width > self.max_num_reqs
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
@@ -2026,6 +2111,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        concept_phase = self._dispatch_phase(scheduler_output, dummy_run)
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2034,8 +2121,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=(
+                is_profile
+                or skip_compiled
+                or self._carries_a_prompt(scheduler_output)
+                or self._decode_pads_past_its_graphs(scheduler_output)
+            ),
             num_active_loras=num_active_loras,
+            concept_phase=concept_phase,
             parallel_config=self.parallel_config,
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
@@ -2311,9 +2404,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
+                concept_phase=batch_desc.concept_phase,
                 num_active_loras=batch_desc.num_active_loras,
             )
-
             with set_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -2322,6 +2415,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_tokens_across_dp=dp_sync_state
                 and dp_sync_state.num_tokens_across_dp,
                 batch_descriptor=batch_descriptor,
+                concept_phase=concept_phase,
                 ubatch_slices=ubatch_slices,
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,

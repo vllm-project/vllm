@@ -239,6 +239,7 @@ def dispatch_cg_and_sync_dp(
     max_query_len: int | None = None,
     need_eager: bool = False,
     num_active_loras: int = 0,
+    concept_phase: int | None = None,
     parallel_config: ParallelConfig | None = None,
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
@@ -262,6 +263,7 @@ def dispatch_cg_and_sync_dp(
             place when a sync is reused, since that one is agreed across ranks.
         dp_size: Data-parallel world size. 1 skips all cross-rank work.
         dp_rank: This rank's index in the DP group.
+        concept_phase: Concept-clock phase for dual-clock models, or None.
         max_query_len: Upper bound on per-request query length, for selecting
             varlen decode graphs. None, as for a batch that is not decode-graph
             eligible, keeps the batch out of graphs that constrain it. Reusing a
@@ -312,6 +314,7 @@ def dispatch_cg_and_sync_dp(
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
+            concept_phase=concept_phase,
         )
 
     if dp_size == 1:

@@ -7,6 +7,7 @@ from pydantic import Field
 
 from vllm import envs
 from vllm.config import utils as config_utils
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -1400,6 +1401,74 @@ class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
         model_config.pooler_config.seq_pooling_type = pooling_type
 
 
+class SageNCPModelConfig(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        """Validate and configure dual-clock constraints for Sage-NCP."""
+        model_config = vllm_config.model_config
+        if vllm_config.speculative_config is not None:
+            raise ValueError(
+                f"{model_config.architecture} does not support speculative "
+                "decoding because drafted tokens span multiple concept phases"
+            )
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_prefix_caching:
+            # Both KV cache groups of this model use the padded 768-token block,
+            # so without a finer matching unit a prefix-cache hit could only land
+            # every 768 tokens. 64 divides that block, is a multiple of
+            # `concept_stride`, and so lets hits land inside a block while still
+            # falling on a concept-chunk boundary. It changes matching
+            # granularity only, not how often recurrent states are stored.
+            cache_config.prefix_match_unit = 64
+        scheduler_config = vllm_config.scheduler_config
+        saturating_tokens = min(4096, model_config.max_model_len)
+        if scheduler_config.max_num_batched_tokens < saturating_tokens:
+            scheduler_config.max_num_batched_tokens = saturating_tokens
+            logger.info(
+                "max_num_batched_tokens raised to %d for %s",
+                scheduler_config.max_num_batched_tokens,
+                model_config.architecture,
+            )
+
+        compilation_config = vllm_config.compilation_config
+        if not model_config.enforce_eager:
+            mode = compilation_config.cudagraph_mode
+            # `cudagraph_mode` is a RuntimeDefault sentinel until something sets
+            # it, and the sentinel is not a CUDAGraphMode: treat it as unset,
+            # the way the rest of this module does.
+            if mode is None or config_utils.is_runtime_default(mode):
+                compilation_config.cudagraph_mode = (
+                    CUDAGraphMode.FULL_DECODE_ONLY
+                    if vllm_config.optimization_level >= 2
+                    else CUDAGraphMode.NONE
+                )
+            else:
+                compilation_config.cudagraph_mode = mode.without_piecewise()
+            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE and all(
+                getattr(compilation_config, name) is None
+                for name in (
+                    "cudagraph_capture_sizes",
+                    "max_cudagraph_capture_size",
+                    "prefill_cudagraph_capture_token_sizes",
+                    "max_prefill_cudagraph_capture_tokens",
+                    "decode_cudagraph_capture_request_sizes",
+                    "max_decode_cudagraph_capture_requests",
+                )
+            ):
+                limit = min(scheduler_config.max_num_seqs, 512)
+                widths = sorted(
+                    {w for w in [1, 2, 4] + list(range(8, limit + 1, 8)) if w <= limit}
+                    | {max(1, limit)}
+                )
+                compilation_config.decode_cudagraph_capture_request_sizes = widths
+                compilation_config.max_decode_cudagraph_capture_requests = widths[-1]
+                logger.info(
+                    "cudagraph capture widths for %s end at %d",
+                    model_config.architecture,
+                    widths[-1],
+                )
+
+
 class MambaModelConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
@@ -2407,6 +2476,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Clef2ForJointSchema": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
+    "SageNCPForCausalLM": SageNCPModelConfig,
+    "SageNCPVLForConditionalGeneration": SageNCPModelConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
