@@ -377,6 +377,12 @@ def pad_tp_shard_to_weight_blocks(
     return True
 
 
+# Global --moe-backend values that only target non-FP8 quantized MoE layers
+# (e.g. NVFP4 on Blackwell). Mixed-quantization checkpoints containing both
+# NVFP4 and FP8 MoE layers fall back to auto-selection for their FP8 layers.
+_NON_FP8_MOE_BACKENDS: tuple[str, ...] = ("flashinfer_cutedsl",)
+
+
 def resolve_fp8_moe_weight_block_shape(
     config: FusedMoEConfig,
     weight_block_size: list[int],
@@ -390,7 +396,7 @@ def resolve_fp8_moe_weight_block_shape(
     # not even be an FP8 one (the target's), must not choose its layout.
     if (
         is_checkpoint_fp8_serialized
-        and config.moe_backend != "auto"
+        and config.moe_backend not in ("auto", *_NON_FP8_MOE_BACKENDS)
         and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
     ):
         backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
@@ -476,6 +482,13 @@ def select_fp8_moe_backend(
 
     # Handle explicit in-tree moe_backend from user.
     runner_backend = config.moe_backend
+    if runner_backend in _NON_FP8_MOE_BACKENDS:
+        logger.info_once(
+            "moe_backend='%s' is not an FP8 MoE backend; auto-selecting FP8 "
+            "MoE backend for FP8 layers.",
+            runner_backend,
+        )
+        runner_backend = "auto"
     if runner_backend != "auto":
         requested_backend = map_fp8_backend(runner_backend)
         # For batched activation format, use batched variants if available.
