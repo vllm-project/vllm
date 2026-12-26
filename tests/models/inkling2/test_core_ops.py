@@ -11,7 +11,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import vllm.models.inkling2.nvidia.ops.sconv as sconv_ops
 from tests.models.inkling2.test_attention import shear_rel_logits
 from vllm.models.inkling2 import (
     attention_prologue,
@@ -21,7 +20,6 @@ from vllm.models.inkling2 import (
     short_conv,
 )
 from vllm.models.inkling2.amd import is_supported_rocm_arch
-from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 from vllm.platforms import current_platform
 
 _cuda_sm12x = (
@@ -29,15 +27,27 @@ _cuda_sm12x = (
 )
 
 _is_rocm = current_platform.is_rocm()
+_is_xpu = current_platform.is_xpu()
+
+# The platform's conv kernels: under `xpu/` on XPU.
+if _is_xpu:
+    import vllm.models.inkling2.xpu.ops.sconv as sconv_ops
+    from vllm.models.inkling2.xpu.ops.conv_mix import conv_mix
+else:
+    import vllm.models.inkling2.nvidia.ops.sconv as sconv_ops
+    from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or (_is_rocm and not is_supported_rocm_arch()),
-    reason="needs CUDA, gfx942, gfx950 or RDNA4",
+    not (torch.cuda.is_available() or _is_xpu)
+    or (_is_rocm and not is_supported_rocm_arch()),
+    reason="needs CUDA, gfx942, gfx950, RDNA4 or an Intel GPU",
 )
 
-DEVICE = "cuda"
+DEVICE = current_platform.device_type
 # The looped model's modules of this platform's implementation.
-_LOOP_PACKAGE = "vllm.models.inkling2." + ("amd" if _is_rocm else "nvidia")
+_LOOP_PACKAGE = "vllm.models.inkling2." + (
+    "amd" if _is_rocm else "xpu" if _is_xpu else "nvidia"
+)
 
 
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32])
@@ -71,8 +81,9 @@ def test_loop_norm_preserves_stacked_reference_and_graph(tokens, broadcast):
     out = pair_rms_norm(dest, message)
     torch.testing.assert_close(out, reference(), atol=0, rtol=0)
     if tokens:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graphs = torch.xpu if _is_xpu else torch.cuda
+        graph = torch.xpu.XPUGraph() if _is_xpu else torch.cuda.CUDAGraph()
+        with graphs.graph(graph):
             out = pair_rms_norm(dest, message)
         for _ in range(3):
             source.copy_(torch.randn_like(source))
@@ -496,8 +507,7 @@ def test_short_conv_and_conv_mix_skip_null_block_writes():
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="conv_mix is a CUDA op (ROCm runs short_conv, then attn_res)",
+    _is_rocm, reason="conv_mix is not a ROCm op (ROCm runs short_conv, then attn_res)"
 )
 @pytest.mark.parametrize(
     "num_stack,num_q,with_last,with_residual",
@@ -661,7 +671,7 @@ def test_attention_prologue_writes_clipped_k_and_normed_v(dynamic, split, monkey
     assert (cache[..., : 2 * dim] != 0).any(-1).sum() == num_tokens * heads
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm stores BF16 KV only")
+@pytest.mark.skipif(_is_rocm or _is_xpu, reason="ROCm and XPU store BF16 KV only")
 @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
 def test_attention_prologue_stores_low_precision_kv_without_touching_padding(
     cache_dtype,
