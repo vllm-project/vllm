@@ -48,6 +48,7 @@ def _make_connector(
 
     backend.get_transfer_results.side_effect = get_transfer_results
     backend.get_block_ids_with_load_errors.return_value = set()
+    backend.get_load_failure_reports.return_value = []
     backend.get_kv_connector_stats.return_value = None
     backend.get_kv_connector_kv_cache_events.return_value = None
     backend.build_connector_worker_meta.return_value = None

@@ -41,7 +41,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, KVLoadFailureReport
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -592,6 +592,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             agg_block_ids |= c.get_block_ids_with_load_errors()
         return agg_block_ids
+
+    def get_load_failure_reports(self) -> list[KVLoadFailureReport]:
+        """Aggregate the children's structured load-failure reports.
+
+        Only the chosen child reports for a request it is actually
+        loading, but an unselected or misbehaving child's report is
+        preserved rather than filtered here: attribution and identity
+        are the scheduler's judgment, not the wrapper's. A child whose
+        getter raises propagates: an exception here means the child's
+        failure state is unknown, and reporting a partial or empty
+        list would read as healthy evidence the scheduler cannot
+        distinguish from "no failures".
+        """
+        evidence: list[KVLoadFailureReport] = []
+        for c in self._connectors:
+            evidence.extend(c.get_load_failure_reports())
+        return evidence
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
         """Set xPU-specific copy ops for all sub-connectors."""
