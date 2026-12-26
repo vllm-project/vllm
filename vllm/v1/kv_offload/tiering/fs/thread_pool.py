@@ -52,7 +52,8 @@ class JobState(Generic[_JobIdT]):
         self._success = True
         self._start_time = inf
         self._finish_time = -inf
-        self._lock = threading.Lock()
+        # Single-task jobs complete from one worker thread and need no lock.
+        self._lock = threading.Lock() if n_tasks > 1 else None
 
     @property
     def job_id(self) -> _JobIdT:
@@ -64,6 +65,12 @@ class JobState(Generic[_JobIdT]):
     def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
         """Returns if job completed."""
         assert finish_time >= start_time
+        if self._lock is None:
+            self._completed = 1
+            self._success = success
+            self._start_time = start_time
+            self._finish_time = finish_time
+            return True
         with self._lock:
             self._completed += 1
             self._success = self._success and success

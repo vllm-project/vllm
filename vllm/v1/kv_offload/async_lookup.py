@@ -166,21 +166,30 @@ class AsyncLookupManager(ABC):
 
         """
         if self._need_to_drain:
-            self.drain_results()
+            if not self._pending_results.empty():
+                self.drain_results()
             self._need_to_drain = False
         req_id = req_context.req_id
+        req_keys = self._req_keys.get(req_id)
+        if req_keys is None:
+            req_keys = set()
+            self._req_keys[req_id] = req_keys
+        lookup_state = self._lookup_state
+        lookup_batch = self._lookup_batch
         results: list[bool | None] = []
-        req_keys = self._req_keys.setdefault(req_id, set())
         for key in keys:
-            state = self._lookup_state.get(key)
+            state = lookup_state.get(key)
             if state is None:
-                state = LookupState(generation=self._next_generation)
-                self._next_generation += 1
-                self._lookup_state[key] = state
-                self._lookup_batch.append((key, req_context, state.generation))
-            state.request_ids.add(req_id)
+                gen = self._next_generation
+                self._next_generation = gen + 1
+                state = LookupState(generation=gen, request_ids={req_id})
+                lookup_state[key] = state
+                lookup_batch.append((key, req_context, gen))
+                results.append(None)
+            else:
+                state.request_ids.add(req_id)
+                results.append(state.result)
             req_keys.add(key)
-            results.append(state.result)
         return results
 
     def flush(self) -> None:
@@ -192,8 +201,11 @@ class AsyncLookupManager(ABC):
         step's drain_results(). Also drains completed lookups when there
         are no new keys to submit.
         """
-        self.drain_results()
+        if not self._pending_results.empty():
+            self.drain_results()
         self._need_to_drain = True
+        if not self._lookup_batch:
+            return
         batch = self._lookup_batch
         self._lookup_batch = []
         in_flight_batch = []
