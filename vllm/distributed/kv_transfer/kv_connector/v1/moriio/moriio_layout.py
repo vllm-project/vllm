@@ -465,6 +465,60 @@ def validate_transfer_block_ids(
             raise ValueError(f"{side} block id {invalid} is outside [0, {num_blocks})")
 
 
+BlockTransferOffsets = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def plan_block_transfer_offsets(
+    geometry: LayerTransferGeometry,
+    element_size: int,
+    local_block_ids: list[int],
+    remote_block_ids: list[int],
+    remote_num_blocks: int,
+) -> BlockTransferOffsets:
+    """Merged (local, remote, size) byte offsets of whole-block copies,
+    relative to the layer's region, so layers of one geometry can share them."""
+    validate_transfer_block_ids(
+        local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
+    )
+    block_bytes = element_size * geometry.block_stride
+    local = np.asarray(local_block_ids, dtype=np.int64) * block_bytes
+    remote = (
+        np.asarray(remote_block_ids[: len(local_block_ids)], dtype=np.int64)
+        * block_bytes
+    )
+    if geometry.transfers_per_block == 2:
+        assert geometry.local_kv_stride is not None
+        assert geometry.remote_kv_stride is not None
+        local = np.stack(
+            (local, local + element_size * geometry.local_kv_stride), axis=1
+        ).ravel()
+        remote = np.stack(
+            (remote, remote + element_size * geometry.remote_kv_stride), axis=1
+        ).ravel()
+    sizes = np.full(len(local), geometry.block_len, dtype=np.int64)
+    return _merge_contiguous_offset_arrays(local, remote, sizes)
+
+
+def _merge_contiguous_offset_arrays(
+    local: np.ndarray, remote: np.ndarray, sizes: np.ndarray
+) -> BlockTransferOffsets:
+    if len(local) == 0:
+        return local, remote, sizes
+    order = np.argsort(local, kind="stable")
+    local, remote, sizes = local[order], remote[order], sizes[order]
+    breaks = (
+        np.flatnonzero((np.diff(local) != sizes[:-1]) | (np.diff(remote) != sizes[:-1]))
+        + 1
+    )
+    starts = np.concatenate(([0], breaks))
+    ends = np.append(breaks, len(local))
+    return (
+        local[starts],
+        remote[starts],
+        local[ends - 1] + sizes[ends - 1] - local[starts],
+    )
+
+
 def compute_block_transfer_offsets(
     layer_name: str,
     kv_cache: torch.Tensor,
@@ -472,41 +526,18 @@ def compute_block_transfer_offsets(
     local_block_ids: list[int],
     remote_block_ids: list[int],
     remote_num_blocks: int,
-    merge_fn: Callable[
-        [list[int], list[int], list[int]], tuple[list[int], list[int], list[int]]
-    ] = merge_contiguous_offsets,
 ) -> tuple[list[int], list[int], list[int]]:
     geometry = get_layer_transfer_geometry(
         layer_name, kv_cache, layer_to_spec, remote_num_blocks
     )
-    validate_transfer_block_ids(
-        local_block_ids, remote_block_ids, geometry.num_blocks, remote_num_blocks
+    local, remote, sizes = plan_block_transfer_offsets(
+        geometry,
+        kv_cache.element_size(),
+        local_block_ids,
+        remote_block_ids,
+        remote_num_blocks,
     )
-    element_size = kv_cache.element_size()
-    transfer_size_byte = geometry.block_len
-    per_block = geometry.transfers_per_block
-    total = len(local_block_ids) * per_block
-    offset_local = [0] * total
-    offset_remote = [0] * total
-    sizes = [transfer_size_byte] * total
-
-    w = 0
-    for lb, rb in zip(local_block_ids, remote_block_ids):
-        offset_local[w] = element_size * (lb * geometry.block_stride)
-        offset_remote[w] = element_size * (rb * geometry.block_stride)
-        w += 1
-        if per_block == 2:
-            assert geometry.local_kv_stride is not None
-            assert geometry.remote_kv_stride is not None
-            offset_local[w] = element_size * (
-                geometry.local_kv_stride + lb * geometry.block_stride
-            )
-            offset_remote[w] = element_size * (
-                geometry.remote_kv_stride + rb * geometry.block_stride
-            )
-            w += 1
-
-    return merge_fn(offset_local, offset_remote, sizes)
+    return local.tolist(), remote.tolist(), sizes.tolist()
 
 
 @cache
