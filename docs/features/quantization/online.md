@@ -165,6 +165,16 @@ MoE checkpoints where you can opt into e.g. FP8 activations:
 vllm serve openai/gpt-oss-20b --quantization-config.moe.activation mxfp8
 ```
 
+On ROCm gfx950, the AITER MegaMoE experts of DeepSeek-V4 and V4.1
+(`--moe-backend aiter_mega_moe`) run MXFP8 activations by default; `mxfp4`
+selects MXFP4 activations (A4W4) for the target model, and other values are
+rejected at startup. A speculative draft (MTP or DSpark) keeps MXFP8:
+
+```bash
+vllm serve <deepseek-v4.1-model> --moe-backend aiter_mega_moe \
+    --quantization-config.moe.activation mxfp4
+```
+
 Combine with `--moe-backend` to pin a specific kernel family.
 
 For MXFP4 linear layers on RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects
