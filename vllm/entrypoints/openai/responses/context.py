@@ -643,6 +643,8 @@ class ParsableContext(ConversationContext):
 
 
 class HarmonyContext(ConversationContext):
+    prompt_size_limit_reached = False
+
     def __init__(
         self,
         messages: list,
