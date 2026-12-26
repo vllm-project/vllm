@@ -337,6 +337,254 @@ def test_placeholder_draft_is_rejected(with_draft_probs: bool):
     assert out.tolist() == [[5, vocab - 1, PLACEHOLDER], [3, PLACEHOLDER, PLACEHOLDER]]
 
 
+@pytest.mark.parametrize("layout", ["poisoned_tail", "sliced", "empty", "full"])
+def test_sample_recovered_tokens_narrow_draft_probs(layout: str):
+    """Narrow draft_probs (W < V) must match zero-padded [T, V] bit-for-bit."""
+    a, b, c = 64, 65, 66
+    vocab_size = 4096
+    draft_vocab_size = (
+        0 if layout == "empty" else (vocab_size if layout == "full" else 66)
+    )
+    num_reqs = 32
+    gamma = 2
+    num_tokens = num_reqs * gamma
+
+    p_row = torch.zeros(vocab_size, dtype=torch.float32)
+    p_row[a], p_row[b], p_row[c] = 0.5, 0.3, 0.2
+    target_probs = p_row.repeat(num_tokens, 1).contiguous()
+
+    q_row = torch.zeros(draft_vocab_size, dtype=torch.float32)
+    if draft_vocab_size > b:
+        q_row[a], q_row[b] = 0.3, 0.7
+
+    padded_dp = torch.zeros(num_tokens, vocab_size, dtype=torch.float32)
+    if draft_vocab_size > 0:
+        padded_dp[:, :draft_vocab_size] = q_row
+
+    if layout == "poisoned_tail":
+        # Store contiguous [T, W] at the start of a -1.0f-filled buffer so any
+        # out-of-bounds read produces deterministic stray tokens.
+        buf = torch.full(
+            (num_tokens * vocab_size + vocab_size,), -1.0, dtype=torch.float32
+        )
+        buf[: num_tokens * draft_vocab_size] = q_row.repeat(num_tokens)
+        draft_probs = buf[: num_tokens * draft_vocab_size].view(
+            num_tokens, draft_vocab_size
+        )
+    elif layout == "sliced":
+        # Non-contiguous row stride with -1.0f immediately past column W.
+        backing = torch.full((num_tokens, vocab_size), -1.0, dtype=torch.float32)
+        backing[:, :draft_vocab_size] = q_row
+        draft_probs = backing[:, :draft_vocab_size]
+    elif layout == "empty":
+        draft_probs = torch.empty((num_tokens, 0), dtype=torch.float32)
+    else:
+        draft_probs = padded_dp.clone()
+
+    cu = torch.arange(gamma, num_tokens + 1, gamma, dtype=torch.int64)
+    g = torch.Generator().manual_seed(0)
+    draft_ids = torch.full((num_tokens,), a, dtype=torch.int64)
+    inv_q = (
+        torch.empty((num_reqs, vocab_size), dtype=torch.float32)
+        .exponential_(1.0, generator=g)
+        .reciprocal_()
+    )
+
+    out_padded = torch.full((num_tokens,), PLACEHOLDER, dtype=torch.int64)
+    out_actual = torch.full((num_tokens,), PLACEHOLDER, dtype=torch.int64)
+    torch.ops._C.sample_recovered_tokens_kernel_impl(
+        out_padded, cu, draft_ids, padded_dp, target_probs, inv_q, vocab_size, False
+    )
+    torch.ops._C.sample_recovered_tokens_kernel_impl(
+        out_actual, cu, draft_ids, draft_probs, target_probs, inv_q, vocab_size, False
+    )
+
+    assert torch.equal(out_actual, out_padded)
+    assert set(out_actual.tolist()).issubset({a, b, c})
+
+
+def test_sample_recovered_tokens_no_draft_probs():
+    """no_draft_probs=True masks only draft_id and ignores draft_probs."""
+    vocab_size = 128
+    cu = torch.tensor([2], dtype=torch.int64)
+    draft_ids = torch.tensor([10, 20], dtype=torch.int64)
+    target_probs = torch.zeros((2, vocab_size), dtype=torch.float32)
+    target_probs[0, 10] = 0.9
+    target_probs[0, 11] = 0.1
+    target_probs[1, 20] = 0.8
+    target_probs[1, 25] = 0.2
+    inv_q = torch.ones((1, vocab_size), dtype=torch.float32)
+    out = torch.full((2,), PLACEHOLDER, dtype=torch.int64)
+
+    torch.ops._C.sample_recovered_tokens_kernel_impl(
+        out, cu, draft_ids, None, target_probs, inv_q, vocab_size, True
+    )
+    assert out.tolist() == [11, 25]
+
+
+@pytest.mark.parametrize("draft_vocab_size", [0, 66])
+def test_rejection_random_sample_narrow_draft_probs(draft_vocab_size: int):
+    """Out-of-draft-vocab and out-of-target-vocab draft_ids must be rejected
+    without reading past draft_probs or target_probs."""
+    a, b, c = 64, 65, 66
+    vocab_size = 128
+    num_reqs = 3
+    gamma = 2
+    num_tokens = num_reqs * gamma
+
+    target_probs = torch.zeros((num_tokens, vocab_size), dtype=torch.float32)
+    target_probs[:, a] = 0.5
+    target_probs[:, b] = 0.3
+    target_probs[:, c] = 0.2
+
+    # Put +0.1f in column 0 and in the poisoned tail past [T, W] so any OOB
+    # read at draft_id=66 yields p/q = 0.2/0.1 = 2.0 >= 0.5 (false accept).
+    padded_dp = torch.zeros((num_tokens, vocab_size), dtype=torch.float32)
+    if draft_vocab_size > 0:
+        q_row = torch.zeros(draft_vocab_size, dtype=torch.float32)
+        q_row[0] = 0.1
+        q_row[a] = 0.3
+        q_row[b] = 0.6
+        padded_dp[:, :draft_vocab_size] = q_row
+        buf = torch.full(
+            (num_tokens * vocab_size + vocab_size,), 0.1, dtype=torch.float32
+        )
+        buf[: num_tokens * draft_vocab_size] = q_row.repeat(num_tokens)
+        draft_probs = buf[: num_tokens * draft_vocab_size].view(
+            num_tokens, draft_vocab_size
+        )
+    else:
+        draft_probs = torch.empty((num_tokens, 0), dtype=torch.float32)
+
+    # Req 0: in-range draft `a`, then `c == 66` (>= draft_vocab_size -> reject).
+    # Req 1: out-of-target-vocab `vocab_size` (-> reject without OOB read).
+    # Req 2: in-range `a` and `b` with uniform=0.4 -> both accepted if W > b.
+    draft_ids = torch.tensor([a, c, vocab_size, a, a, b], dtype=torch.int64)
+    cu = torch.tensor([2, 4, 6], dtype=torch.int64)
+    recovered = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int64)
+    bonus = torch.tensor([[10], [11], [12]], dtype=torch.int64)
+    uniform = torch.tensor([0.5, 0.5, 0.5, 0.5, 0.4, 0.4], dtype=torch.float32)
+
+    out_narrow = torch.full((num_reqs, gamma + 1), PLACEHOLDER, dtype=torch.int64)
+    out_padded = torch.full((num_reqs, gamma + 1), PLACEHOLDER, dtype=torch.int64)
+
+    torch.ops._C.rejection_random_sample_kernel_impl(
+        out_narrow,
+        cu,
+        draft_ids,
+        draft_probs,
+        target_probs,
+        bonus,
+        recovered,
+        uniform,
+        None,
+        gamma,
+        vocab_size,
+        False,
+    )
+    torch.ops._C.rejection_random_sample_kernel_impl(
+        out_padded,
+        cu,
+        draft_ids,
+        padded_dp,
+        target_probs,
+        bonus,
+        recovered,
+        uniform,
+        None,
+        gamma,
+        vocab_size,
+        False,
+    )
+
+    assert torch.equal(out_narrow, out_padded)
+    if draft_vocab_size == 66:
+        assert out_narrow.tolist() == [
+            [a, 2, PLACEHOLDER],
+            [3, PLACEHOLDER, PLACEHOLDER],
+            [a, b, 12],
+        ]
+    else:
+        assert out_narrow.tolist() == [
+            [1, PLACEHOLDER, PLACEHOLDER],
+            [3, PLACEHOLDER, PLACEHOLDER],
+            [5, PLACEHOLDER, PLACEHOLDER],
+        ]
+
+
+def test_spec_decode_draft_probs_validation():
+    """Verify shape and contiguity checks on draft_probs and vocab_size."""
+    vocab_size = 16
+    cu = torch.tensor([2], dtype=torch.int64)
+    draft_ids = torch.tensor([0, 1], dtype=torch.int64)
+    target_probs = torch.zeros((2, vocab_size), dtype=torch.float32)
+    inv_q = torch.ones((1, vocab_size), dtype=torch.float32)
+    out_rec = torch.empty((2,), dtype=torch.int64)
+    out_rej = torch.empty((1, 3), dtype=torch.int64)
+    bonus = torch.tensor([[0]], dtype=torch.int64)
+    recovered = torch.tensor([0, 0], dtype=torch.int64)
+    uniform = torch.full((2,), 0.5, dtype=torch.float32)
+
+    # Missing draft_probs when no_draft_probs=False
+    with pytest.raises(RuntimeError, match="draft_probs must be provided"):
+        torch.ops._C.sample_recovered_tokens_kernel_impl(
+            out_rec, cu, draft_ids, None, target_probs, inv_q, vocab_size, False
+        )
+    with pytest.raises(RuntimeError, match="draft_probs must be provided"):
+        torch.ops._C.rejection_random_sample_kernel_impl(
+            out_rej,
+            cu,
+            draft_ids,
+            None,
+            target_probs,
+            bonus,
+            recovered,
+            uniform,
+            None,
+            2,
+            vocab_size,
+            False,
+        )
+
+    # Row count mismatch
+    bad_rows = torch.zeros((3, 8), dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="same number of rows"):
+        torch.ops._C.sample_recovered_tokens_kernel_impl(
+            out_rec, cu, draft_ids, bad_rows, target_probs, inv_q, vocab_size, False
+        )
+
+    # Non-contiguous last dimension
+    strided = torch.zeros((2, 16), dtype=torch.float32)[:, ::2]
+    with pytest.raises(RuntimeError, match="contiguous in the last dimension"):
+        torch.ops._C.rejection_random_sample_kernel_impl(
+            out_rej,
+            cu,
+            draft_ids,
+            strided,
+            target_probs,
+            bonus,
+            recovered,
+            uniform,
+            None,
+            2,
+            vocab_size,
+            False,
+        )
+
+    # vocab_size exceeding target_probs width
+    with pytest.raises(RuntimeError, match="vocab_size"):
+        torch.ops._C.sample_recovered_tokens_kernel_impl(
+            out_rec,
+            cu,
+            draft_ids,
+            torch.zeros((2, 8)),
+            target_probs,
+            inv_q,
+            vocab_size + 1,
+            False,
+        )
+
+
 def _bits(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous().view(torch.int32)
 
