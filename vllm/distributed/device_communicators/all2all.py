@@ -860,6 +860,11 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
 
         if extra_payload_bytes_per_token < 0:
             raise ValueError("extra_payload_bytes_per_token must be non-negative")
+        vllm_config = get_current_vllm_config()
+        # MoE LoRA sends each token's int32 LoRA id as an extra payload, which
+        # only the fence protocol carries.
+        lora = vllm_config.lora_config is not None
+        extra_payload_bytes_per_token += 4 if lora else 0
         params = MoEEpCommParams(
             num_experts=num_experts,
             top_k=top_k,
@@ -909,8 +914,9 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
             device=torch.accelerator.current_device_index(),
             process_group=self.cpu_group,
         )
-        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
+        timeout_s = vllm_config.parallel_config.all2all_timeout_seconds
         config = NVLinkOneSidedConfig(
+            sync_protocol="fence" if lora else "auto",
             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
             use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
             comm_backend=CustomCommunicator(self.cpu_group),

@@ -249,9 +249,16 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 )
             moe_config = self.moe_config
             all2all_backend = moe_config.moe_parallel_config.all2all_backend
-            assert all2all_backend == "allgather_reducescatter", (
+            assert all2all_backend in (
+                "allgather_reducescatter",
+                "flashinfer_all2allv",
+                "flashinfer_nvlink_two_sided",
+                "flashinfer_nvlink_one_sided",
+            ), (
                 "Fused MoE LoRA with EP currently only supports "
-                f"all2all_backend='allgather_reducescatter', got '{all2all_backend}'."
+                "all2all_backend='allgather_reducescatter', "
+                "'flashinfer_nvlink_two_sided' or 'flashinfer_nvlink_one_sided', "
+                f"got '{all2all_backend}'."
             )
             assert not moe_config.moe_parallel_config.is_sequence_parallel
 
