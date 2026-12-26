@@ -53,7 +53,11 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import (
+    KVConnectorOutput,
+    KVLoadAttestation,
+    KVLoadFailureReport,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -128,6 +132,13 @@ class KVConnectorTransferResults:
     # request from scratch, without loading it again, or fails it, per
     # kv_load_failure_policy.
     failed_sync_recving: set[str] = field(default_factory=set)
+    # req_id -> the transfer-attempt generation the worker's actual receive
+    # writer completed, emitted alongside the legacy `finished_recving` set.
+    # Only connectors that opt into `supports_attempt_terminal_identity`
+    # populate it; an absent entry for an opted-in attempt is ambiguous and
+    # the scheduler fails closed. Appended last: positional construction of
+    # the legacy fields is unchanged.
+    finished_recving_generations: dict[str, int] = field(default_factory=dict)
 
 
 class SupportsHMA(ABC):
@@ -551,6 +562,24 @@ class KVConnectorBase_V1(ABC):
             finished_recving=set(finished_recving or ()),
         )
 
+    @property
+    def supports_attempt_terminal_identity(self) -> bool:
+        """Whether this connector echoes the attempt generation on terminal
+        receive records.
+
+        The scheduler assigns a globally monotonic transfer generation when
+        it admits an external-KV load attempt and delivers it through
+        `note_transfer_attempt`. A connector that opts in captures that
+        identity at dispatch, carries it to the worker performing the
+        transfer, and reports it in `KVConnectorTransferResults.
+        finished_recving_generations` only when the actual writer completes.
+        The scheduler then matches terminal records to the specific attempt
+        they settle instead of trusting a request-id-only event. The default
+        is False so legacy connectors keep their existing ID-only behavior
+        for ordinary transfers.
+        """
+        return False
+
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the set of block IDs that failed to load.
 
@@ -570,6 +599,50 @@ class KVConnectorBase_V1(ABC):
 
         """
         return set()
+
+    def get_load_failure_reports(self) -> list[KVLoadFailureReport]:
+        """Get structured reports for KV regions that failed to load.
+
+        Reports are the connector-side input of the hole-repair policy
+        (`kv_load_failure_policy="repair"`): each report names one failed
+        region with its rollback boundary and restoration target. The
+        timing contract matches get_block_ids_with_load_errors(): sync
+        loading failures are reported in the forward pass in which they
+        are detected, and a report implies no in-flight reads remain for
+        the region.
+
+        Returns:
+            List of failure reports. Empty for connectors that do not
+            support hole repair.
+
+        """
+        return []
+
+    def get_load_attestations(self) -> list[KVLoadAttestation]:
+        """Get positive per-rank attestations of completed load attempts.
+
+        Attestations are the completeness half of the hole-repair
+        policy's evidence contract: failure reports are negative
+        evidence (a rank that loaded everything successfully reports
+        nothing), so a silent rank is indistinguishable from a healthy
+        one without this positive statement. A conforming
+        repair-policy connector produces one TERMINAL
+        KVLoadAttestation per rank per load attempt -- including
+        attempts that loaded everything successfully -- carrying the
+        attempt's transfer generation, the rank's complete expected
+        object set, its completion accounting, and the integrity
+        certification it actually applied. The timing contract is
+        identical to get_load_failure_reports(): sync loads attest in
+        the forward pass of the transfer, async loads attest no later
+        than the pass in which the request is returned by
+        get_transfer_results().
+
+        Returns:
+            List of attestations. Empty for connectors that do not
+            implement the attestation contract.
+
+        """
+        return []
 
     def shutdown(self):
         """Shutdown the connector. This is called when the worker process
@@ -778,6 +851,37 @@ class KVConnectorBase_V1(ABC):
         `get_block_ids_with_load_errors` contract.
         """
         raise NotImplementedError
+
+    def note_transfer_attempt(
+        self, request: "Request", transfer_generation: int
+    ) -> None:
+        """Notify the connector that a new external-KV load attempt was
+        scheduled for the request, together with its transfer identity.
+
+        Called at the moment the scheduler admits the request with
+        external computed tokens -- the moment the load attempt is
+        initiated (sync loads run in this step; async loads start now
+        and finish later). Connectors participating in the hole-repair
+        policy must capture the generation, carry it through their
+        broadcast transfer metadata, and echo it in every
+        KVLoadFailureReport and KVLoadAttestation the attempt produces:
+        the scheduler rejects evidence whose identity does not match
+        the request's latest scheduled attempt, which is what
+        distinguishes a late duplicate of a consumed attempt from a
+        genuine new failure.
+
+        The default implementation ignores the notification: connectors
+        that do not implement the repair policy are unaffected.
+
+        Args:
+            request (Request): the request whose external-KV load is
+                being initiated.
+            transfer_generation (int): the globally unique identity of
+                this load attempt (monotonic for the scheduler's
+                lifetime; never reused, across request-ID reuse too).
+
+        """
+        return
 
     @abstractmethod
     def build_connector_meta(
