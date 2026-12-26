@@ -29,6 +29,7 @@ from vllm.connections import (
     MediaFetchDeadlineExceededError,
     MediaRequestDownloadBudget,
     MediaRequestDownloadSizeExceededError,
+    _is_dns_error,
     _is_retryable,
     extract_http_status_code,
     global_http_connection,
@@ -110,16 +111,19 @@ def _wrap_media_fetch_error(
     HTTP error responses (4xx/5xx), malformed URLs, and exceeded media fetch
     deadlines or size limits produce a 422 Unprocessable Entity error.
 
-    Transient errors (5xx, DNS failures, connection errors, socket timeouts)
-    are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
-    they reach this function the retries are exhausted, so they are also
-    converted to 422: the media host named by the request could not be
-    reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
+    Transient errors (5xx, connection errors, socket timeouts, temporary DNS
+    failures such as `EAI_AGAIN`) are retried inside
+    `HTTPConnection.get_bytes`/`async_get_bytes`. When they reach this function
+    the retries are exhausted, so they are also converted to 422: the media
+    host named by the request could not be reached. Permanent DNS resolution
+    failures (e.g. NXDOMAIN) are not retried -- an unresolvable host will not
+    resolve on the next attempt either -- but they are converted to 422 as
+    well. Local resource exhaustion (e.g. EMFILE) is returned as-is.
 
     Returns:
         VLLMUnprocessableEntityError for HTTP error responses, invalid URLs,
-            exceeded deadlines/size limits, and transient errors whose retries
-            are exhausted
+            exceeded deadlines/size limits, and unreachable hosts (permanent
+            DNS failures or exhausted retries)
         Original exception for local resource exhaustion or other exceptions
 
     """
@@ -133,7 +137,7 @@ def _wrap_media_fetch_error(
             value=url,
         )
 
-    if _is_retryable(exc) and not _is_local_resource_error(exc):
+    if (_is_retryable(exc) or _is_dns_error(exc)) and not _is_local_resource_error(exc):
         return VLLMUnprocessableEntityError(
             f"Failed to fetch media from URL: {_unreachable_reason(exc)}",
             parameter=request_field,
