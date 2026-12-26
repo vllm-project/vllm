@@ -674,12 +674,15 @@ class AnthropicServingMessages(OpenAIServingChat):
                     continue
                 item_type = item.get("type")
                 if item_type == "text":
-                    text_parts.append(item.get("text", ""))
+                    text = item.get("text")
+                    if isinstance(text, str):
+                        text_parts.append(text)
                 elif item_type == "image":
-                    source = item.get("source", {})
-                    url = cls._convert_image_source_to_url(source)
-                    if url:
-                        tool_image_urls.append(url)
+                    source = item.get("source")
+                    if isinstance(source, dict):
+                        url = cls._convert_image_source_to_url(source)
+                        if url:
+                            tool_image_urls.append(url)
                 elif item_type == "tool_reference":
                     ref_name = item.get("tool_name") or item.get("name")
                     if ref_name:

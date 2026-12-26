@@ -450,6 +450,37 @@ class TestToolResultContent:
         assert len(tool_msg) == 1
         assert tool_msg[0]["content"] == ""
 
+    @pytest.mark.parametrize(
+        ("items", "expected"),
+        [
+            (
+                [{"type": "text", "text": None}, {"type": "text", "text": "kept"}],
+                "kept",
+            ),
+            (
+                [{"type": "image", "source": None}, {"type": "text", "text": "kept"}],
+                "kept",
+            ),
+            ([{"type": "text", "text": None}, {"type": "image", "source": None}], ""),
+        ],
+        ids=["null-text", "null-source", "only-null-items"],
+    )
+    def test_tool_result_with_null_text_or_source(self, items, expected):
+        """Explicit null fields in tool_result items are skipped, not a 500."""
+        request = self._make_tool_result_request(items)
+        result = _convert(request)
+
+        tool_msg = [m for m in result.messages if m["role"] == "tool"]
+        assert len(tool_msg) == 1
+        assert tool_msg[0]["content"] == expected
+
+        user_follow_ups = [
+            m
+            for m in result.messages
+            if m["role"] == "user" and isinstance(m.get("content"), list)
+        ]
+        assert len(user_follow_ups) == 0
+
     def test_tool_result_no_follow_up_when_no_images(self):
         """Ensure no extra user message is added when there are no images."""
         request = self._make_tool_result_request(
