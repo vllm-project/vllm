@@ -8,7 +8,14 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
 from vllm.exceptions import VLLMValidationError
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, SamplingType
+
+
+def test_tiny_default_temperature_is_greedy():
+    request = ChatCompletionRequest(messages=[{"role": "user", "content": "Describe."}])
+    params = request.to_sampling_params(100, {"temperature": 1e-6})
+    assert params.sampling_type == SamplingType.GREEDY
+    assert params.temperature == 0.0
 
 
 # Unit tests for n parameter in ChatCompletionRequest.to_sampling_params()

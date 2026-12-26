@@ -312,8 +312,8 @@ class SamplingParams(
     while values < 1 encourage the model to repeat tokens."""
     temperature: float = 1.0
     """Controls the randomness of the sampling. Lower values make the model
-    more deterministic, while higher values make the model more random. Zero
-    means greedy sampling."""
+    more deterministic, while higher values make the model more random. Zero,
+    or a positive value below 1e-5 when `n == 1`, means greedy sampling."""
     watermarking: bool | None = None
     """Whether to apply the engine's configured watermark to this request.
     `None` defaults to enabled."""
@@ -573,7 +573,9 @@ class SamplingParams(
         )
 
     def __post_init__(self) -> None:
-        if 0 < self.temperature < _MAX_TEMP:
+        if 0 < self.temperature < _SAMPLING_EPS and self.n == 1:
+            self.temperature = 0.0
+        elif 0 < self.temperature < _MAX_TEMP:
             logger.warning(
                 "temperature %s is less than %s, which may cause numerical "
                 "errors nan or inf in tensors. We have maxed it out to %s.",
