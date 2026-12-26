@@ -1093,6 +1093,18 @@ def test_apply_token_matches_avoids_repeated_searches(num_items):
     assert prompt.index_calls.total() <= num_items + 1
 
 
+def test_apply_token_matches_skips_exhausted_alternatives():
+    prompt = _CountingList([1] * 8)
+    updates = {
+        "image": [
+            [PromptReplacement("image", [t], [i]).resolve(i) for t in (9, 1)]
+            for i in range(len(prompt))
+        ]
+    }
+    assert apply_token_matches(prompt, updates) == (list(range(8)), {"image": [1] * 8})
+    assert prompt.index_calls[9] <= 1
+
+
 @pytest.mark.parametrize("extra", [0, 13])
 def test_apply_token_matches_overlapping_targets(extra):
     # Shortest at the same start, FIFO for ties. Longer matches must be
@@ -1489,7 +1501,7 @@ def test_text_fallback_finds_match_overlapping_rejected_one(replace_special):
     if replace_special:
         targets.append([7])
 
-    new_token_ids, _ = processor._apply_prompt_updates(
+    new_token_ids, placeholders = processor._apply_prompt_updates(
         [7, *spelled, *spelled, 1000],  # "<s><s><s>food", only the first is special
         {
             "image": [
@@ -1500,6 +1512,9 @@ def test_text_fallback_finds_match_overlapping_rejected_one(replace_special):
     )
 
     assert new_token_ids == [202 if replace_special else 7, 200, 201, ord("d")]
+    assert [p.start_idx for p in placeholders["image"]] == (
+        [1, 2, 0] if replace_special else [1, 2]
+    )
 
 
 def test_text_fallback_keeps_untouched_token_ids():
