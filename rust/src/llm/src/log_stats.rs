@@ -9,9 +9,9 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info};
 use vllm_engine_core_client::protocol::stats::KvFetchReqsByStage;
 use vllm_metrics::{
-    CachingMetrics, EngineLabels, F64Gauge, KvFetchStageLabels, METRICS, PromptTokenSourceLabels,
-    SchedulerLogStatsAccumulator, SchedulerLogStatsInterval, U64Counter, U64Gauge,
-    WaitingReasonLabels,
+    CachingMetrics, EngineLabels, F64Gauge, KvFetchStageLabels, METRICS, NixlStats,
+    PromptTokenSourceLabels, SchedulerLogStatsAccumulator, SchedulerLogStatsInterval, U64Counter,
+    U64Gauge, WaitingReasonLabels,
 };
 
 use crate::request_metrics::RequestSuccessCounters;
@@ -206,6 +206,8 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
     interval.tick().await;
 
     let mut prev = read_counters(&engines);
+    // Start collecting for the first interval.
+    drain_scheduler_log_stats(&engines);
     let mut last_log_time = Instant::now();
     let mut last_prompt_throughput: f64 = 0.0;
     let mut last_generation_throughput: f64 = 0.0;
@@ -347,6 +349,10 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             )
             .unwrap();
             log_stats_line!("{msg}");
+        }
+
+        if let Some(summary) = raw_log_stats.nixl.as_ref().and_then(NixlStats::log_summary) {
+            log_stats_line!("KV Transfer metrics: {summary}");
         }
 
         // `--cudagraph-metrics` summaries are not logged here; the vllm:cudagraph_*
@@ -563,7 +569,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use expect_test::expect;
-    use vllm_metrics::{BaseCacheStats, FinishedReasonLabels, PrefixCacheStats};
+    use vllm_metrics::{BaseCacheStats, FinishedReasonLabels, KvConnectorStats, PrefixCacheStats};
 
     use super::*;
 
@@ -610,11 +616,16 @@ mod tests {
                     },
                     ..Default::default()
                 };
-                METRICS
-                    .scheduler
-                    .resolve_handles(model_name, engine, Default::default())
-                    .prefix_cache
-                    .record(&cache_stats(4), Some(&cache_stats(2)));
+                let handles =
+                    METRICS.scheduler.resolve_handles(model_name, engine, Default::default());
+                handles.prefix_cache.record(&cache_stats(4), Some(&cache_stats(2)));
+                handles.log_stats.observe_kv_connector(&KvConnectorStats::Nixl(NixlStats {
+                    transfer_duration: vec![0.01],
+                    post_duration: vec![0.001],
+                    bytes_transferred: vec![1 << 20],
+                    num_descriptors: vec![4],
+                    ..Default::default()
+                }));
                 METRICS.mm_cache.resolve(model_name, engine).record(4, 3);
             }
             for engine in &engines {
@@ -650,10 +661,12 @@ mod tests {
     async fn stats_lines_are_worded_like_python() {
         expect![[r#"
             Engine 003: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            KV Transfer metrics: Num successful transfers=1, Avg xfer time (ms)=10.0, P90 xfer time (ms)=10.0, Avg post time (ms)=1.0, P90 post time (ms)=1.0, Avg MB per transfer=1.0, Throughput (MB/s)=100.0, Avg number of descriptors=4.0, Num failed transfers=0, Num KV expired reqs=0, Num notifs after expiry=0, Num declined expired reads=0
             Engine 003: MFU: 2.0 TF/s/device 0.0 GB/s/device
             Engine 003: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-one-engine", &[3]).await);
         expect![[r#"
             2 Engines Aggregated: Avg prompt throughput: 200.0 tokens/s, Avg generation throughput: 41.0 tokens/s, Running: 4 reqs, Waiting: 2 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            KV Transfer metrics: Num successful transfers=2, Avg xfer time (ms)=10.0, P90 xfer time (ms)=10.0, Avg post time (ms)=1.0, P90 post time (ms)=1.0, Avg MB per transfer=1.0, Throughput (MB/s)=100.0, Avg number of descriptors=4.0, Num failed transfers=0, Num KV expired reqs=0, Num notifs after expiry=0, Num declined expired reads=0
             2 Engines Aggregated: MFU: 2.0 TF/s/device 0.0 GB/s/device
             2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-two-engines", &[0, 1]).await);
     }
@@ -696,6 +709,7 @@ mod tests {
         let raw_log_stats = SchedulerLogStatsInterval {
             spec_draft_tokens_per_pos: vec![4, 4, 2],
             spec_accepted_tokens_per_pos: vec![4, 2, 1],
+            ..Default::default()
         };
         let prev = CounterSnapshot {
             spec_decode_num_drafts: 10,
