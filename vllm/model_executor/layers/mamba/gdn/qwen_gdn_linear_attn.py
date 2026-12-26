@@ -1211,8 +1211,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> str | None:
         if beta_scale != 1.0:
             return "does not support scaled beta (linear_allow_neg_eigval)"
-        if vllm_config.num_speculative_tokens + 1 > 8:
-            return "verifies at most 8 tokens per step (num_speculative_tokens <= 7)"
+        if vllm_config.num_speculative_tokens + 1 > 16:
+            return "verifies at most 16 tokens per step (num_speculative_tokens <= 15)"
         if vllm_config.mamba_config.backend != MambaBackendEnum.TRITON:
             return "requires --mamba-backend triton"
         if vllm_config.mamba_config.enable_stochastic_rounding:

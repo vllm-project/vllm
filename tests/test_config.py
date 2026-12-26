@@ -274,7 +274,7 @@ def test_flashinfer_replayssm_validates_config(
     ("buffer_len", "stochastic_rounding", "pp_size", "error"),
     [
         (16, False, 1, None),
-        (3, False, 1, "--replayssm-buffer-len >= 1 \\+ num_speculative_tokens"),
+        (15, False, 1, "--replayssm-buffer-len >= 1 \\+ num_speculative_tokens"),
         (16, True, 1, "does not support --enable-mamba-cache-stochastic-rounding"),
         (16, False, 2, "pipeline_parallel_size=1"),
     ],
@@ -289,7 +289,7 @@ def test_triton_replayssm_spec_decode_validates_config(
             enable_prefix_caching=True,
             replayssm_buffer_len=buffer_len,
         ),
-        num_speculative_tokens=3,
+        num_speculative_tokens=15,
         model_config=SimpleNamespace(
             supports_replayssm=True,
             architecture="NemotronHForCausalLM",
@@ -323,7 +323,9 @@ def test_triton_replayssm_spec_decode_validates_config(
     [
         (0, MambaBackendEnum.TRITON, False, 32, 1.0, None),
         (3, MambaBackendEnum.TRITON, False, 16, 1.0, None),
-        (8, MambaBackendEnum.TRITON, False, 16, 1.0, "at most 8 tokens"),
+        (8, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (15, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (16, MambaBackendEnum.TRITON, False, 32, 1.0, "at most 16 tokens"),
         (0, MambaBackendEnum.FLASHINFER, False, 16, 1.0, "--mamba-backend triton"),
         (0, MambaBackendEnum.TRITON, True, 16, 1.0, "stochastic-rounding"),
         (0, MambaBackendEnum.TRITON, False, 64, 1.0, "--replayssm-buffer-len <= 32"),
@@ -332,6 +334,8 @@ def test_triton_replayssm_spec_decode_validates_config(
     ids=[
         "stp",
         "spec",
+        "eight-drafts",
+        "fifteen-drafts",
         "spec-window",
         "flashinfer",
         "stochastic-rounding",
