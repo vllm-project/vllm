@@ -264,15 +264,30 @@ fn chat_top_logprob_entries(
     position: &DecodedPositionLogprobs,
     top_logprobs: i32,
 ) -> impl Iterator<Item = &DecodedTokenLogprob> {
-    let limit = if top_logprobs == -1 {
-        position.entries.len()
+    // `-1` (also what `logprob_token_ids` asks for) keeps every candidate.
+    let (limit, max_rank) = if top_logprobs == -1 {
+        (position.entries.len(), u32::MAX)
     } else {
-        usize::try_from(top_logprobs).unwrap_or(0)
+        (
+            usize::try_from(top_logprobs).unwrap_or(0),
+            u32::try_from(top_logprobs).unwrap_or(0),
+        )
     };
 
     // The engine row is the sampled token followed by the top-k or requested
     // tokens, so the sampled token may repeat. Keep each token's first entry.
-    position.entries.iter().unique_by(|entry| entry.token_id).take(limit)
+    // As on OpenAI, list only the `top_logprobs` most likely tokens, in the
+    // engine order as the Python frontend does. A sampled token that is also
+    // a candidate counts by its candidate rank, since ties raise its vocab rank.
+    let ranked = move |token_id| {
+        (position.entries.iter()).any(|entry| entry.token_id == token_id && entry.rank <= max_rank)
+    };
+    position
+        .entries
+        .iter()
+        .unique_by(|entry| entry.token_id)
+        .filter(move |entry| ranked(entry.token_id))
+        .take(limit)
 }
 
 pub fn clamp_logprob(logprob: f32) -> f64 {
@@ -463,6 +478,39 @@ mod tests {
         };
         assert_eq!(top_tokens(2), ["A", "B"]);
         assert_eq!(top_tokens(-1), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn chat_top_logprobs_keep_only_candidates_ranked_within_top_logprobs() {
+        // The engine rows for `top_logprobs = 2`: the sampled token, then ranks 1 and 2.
+        let top_tokens = |sampled: (u32, &str, f32, u32), top_logprobs| {
+            let logprobs = DecodedLogprobs {
+                positions: vec![DecodedPositionLogprobs {
+                    entries: vec![
+                        DecodedTokenLogprob::from_text(sampled.0, sampled.1, sampled.2, sampled.3),
+                        DecodedTokenLogprob::from_text(1, "A", -0.1, 1),
+                        DecodedTokenLogprob::from_text(2, "B", -1.0, 2),
+                    ],
+                }],
+            };
+            let chat_logprobs =
+                decoded_logprobs_to_openai_chat(&logprobs, top_logprobs, false).unwrap();
+            chat_logprobs.content.unwrap()[0]
+                .top_logprobs
+                .iter()
+                .map(|entry| entry.token.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Sampled `C` ranks 3rd, outside the top 2, so it is not listed.
+        assert_eq!(top_tokens((3, "C", -2.0, 3), 2), ["A", "B"]);
+        // `-1` (also what `logprob_token_ids` asks for) keeps every candidate.
+        assert_eq!(top_tokens((3, "C", -2.0, 3), -1), ["C", "A", "B"]);
+        // Sampled `B` ranks 2nd: it stays first, in the engine order Python keeps.
+        assert_eq!(top_tokens((2, "B", -1.0, 2), 2), ["B", "A"]);
+        // Sampled `B` is the rank-2 candidate but ties with the 3rd token, so its
+        // vocab rank is 3: it still stays first, as in Python.
+        assert_eq!(top_tokens((2, "B", -1.0, 3), 2), ["B", "A"]);
     }
 
     #[test]
