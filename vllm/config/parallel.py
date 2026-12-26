@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
+EPLBPolicyOption = Literal["default", "lpt_2d"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -222,7 +222,10 @@ class EPLBConfig:
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
-    ("default" on built-in platforms). Validated by the platform.
+    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
+    balances the expert load of decode steps and of prefill-carrying steps as
+    two objectives and, once a layer is close to balanced, moves only a few
+    replicas per rearrangement.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -309,9 +312,9 @@ class ParallelConfig:
     """Configuration for the distributed execution."""
 
     pipeline_parallel_size: int = Field(default=1, ge=1)
-    """Number of pipeline parallel groups."""
+    """Number of pipeline stages per model replica. Set to 1 to disable PP."""
     tensor_parallel_size: int = Field(default=1, ge=1)
-    """Number of tensor parallel groups."""
+    """Number of ranks in each tensor parallel group."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -520,12 +523,14 @@ class ParallelConfig:
         str | DistributedExecutorBackend | type[Executor] | None
     ) = None
     """
-    Backend to use for distributed model workers, either "ray" or "mp"
-    (multiprocessing). If the product of pipeline_parallel_size and tensor_parallel_size
-    is less than or equal to the number of GPUs available, "mp" will be used to
-    keep processing on a single host. Otherwise, an error will be raised. To use "mp"
-    you must also set nnodes, and to use "ray" you must manually set
-    distributed_executor_backend to "ray".
+    Backend for model workers. A single GPU worker defaults to `uni`. For multiple
+    GPU workers, vLLM applies the following rules in order when the backend is unset.
+
+    - On CUDA with `nnodes > 1`, use multiprocessing (`mp`).
+    - On CUDA with `nnodes=1`, raise an error if the requested world size exceeds
+      the local GPU count. To use a Ray cluster, explicitly select `ray`.
+    - Use `ray` inside a Ray placement group or when `data_parallel_backend` is `ray`.
+    - Otherwise, use `mp`.
 
     Note:
         [TPU](https://docs.vllm.ai/projects/tpu/en/latest/) platform only supports Ray
@@ -609,6 +614,9 @@ class ParallelConfig:
     at platform/topology boundaries such as NVML, NIC affinity, P2P
     checks, and final CUDA device selection when needed. When None,
     logical IDs map to visible device IDs in order."""
+    assigned_visible_device_ids: list[int] | None = None
+    """Visible device ordinal of each entry in `assigned_physical_gpu_ids`, or
+    None if unknown. MIG devices can share a physical ID, but not an ordinal."""
 
     distributed_timeout_seconds: int | None = None
     """Timeout in seconds for distributed operations (e.g., init_process_group).
@@ -1350,6 +1358,7 @@ class ParallelConfig:
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
+            "assigned_visible_device_ids",
         }
 
         return get_compile_factors(self, ignored_factors)

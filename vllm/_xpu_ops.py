@@ -3,7 +3,7 @@
 
 import functools
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm_xpu_kernels.flash_attn_interface import flash_attn_varlen_func
@@ -12,9 +12,60 @@ from vllm_xpu_kernels.rotary import apply_rotary_emb
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import mayiuse_deepklox
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+_DEEPKLOX_AVAILABLE = mayiuse_deepklox()
+if _DEEPKLOX_AVAILABLE:
+    from deepklox import flash_mla_sparse_fwd as _deepklox_flash_mla_sparse_fwd
+    from deepklox import flash_mla_with_kvcache as _deepklox_flash_mla_with_kvcache
+    from deepklox import fp8_fp4_mqa_logits as _deepklox_fp8_fp4_mqa_logits
+    from deepklox import (
+        fp8_fp4_paged_mqa_logits as _deepklox_fp8_fp4_paged_mqa_logits,
+    )
+    from deepklox import (
+        fp8_fp4_paged_sparse_mqa_logits as _deepklox_paged_sparse_mqa_logits,
+    )
+    from deepklox import fp8_fp4_sparse_mqa_logits as _deepklox_sparse_mqa_logits
+    from deepklox import (
+        fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert as _deepklox_qnorm_rope_kv_insert,  # noqa: E501
+    )
+    from deepklox import (
+        get_paged_sparse_mqa_logits_metadata as _deepklox_paged_sparse_mqa_meta,
+    )
+    from deepklox import (
+        get_sparse_mqa_logits_metadata as _deepklox_sparse_mqa_meta,
+    )
+    from deepklox import hc_head_fused as _hc_head_fused
+    from deepklox import mhc_fused_post_pre as _mhc_fused_post_pre
+    from deepklox import (
+        mhc_fused_post_pre_delayed as _mhc_fused_post_pre_delayed,
+    )
+    from deepklox import mhc_post as _mhc_post
+    from deepklox import mhc_pre as _mhc_pre
+    from deepklox import mhc_pre_delayed as _mhc_pre_delayed
+else:
+    _hc_head_fused = torch.ops._xpu_C.hc_head_fused
+    _mhc_fused_post_pre = torch.ops._xpu_C.mhc_fused_post_pre
+    _mhc_post = torch.ops._xpu_C.mhc_post
+    _mhc_pre = torch.ops._xpu_C.mhc_pre
+    _mhc_pre_delayed = None  # type: ignore[assignment]
+    _mhc_fused_post_pre_delayed = None  # type: ignore[assignment]
+    _deepklox_flash_mla_sparse_fwd = None  # type: ignore[assignment]
+    _deepklox_flash_mla_with_kvcache = None  # type: ignore[assignment]
+    _deepklox_fp8_fp4_mqa_logits = None  # type: ignore[assignment]
+    _deepklox_fp8_fp4_paged_mqa_logits = None  # type: ignore[assignment]
+    _deepklox_qnorm_rope_kv_insert = None  # type: ignore[assignment]
+    _deepklox_paged_sparse_mqa_logits = None  # type: ignore[assignment]
+    _deepklox_sparse_mqa_logits = None  # type: ignore[assignment]
+    _deepklox_paged_sparse_mqa_meta = None  # type: ignore[assignment]
+    _deepklox_sparse_mqa_meta = None  # type: ignore[assignment]
+
+# Only DeepKLOX's MHC kernels accept norm_weight/norm_eps; the
+# vllm-xpu-kernels fallback does not.
+MHC_FUSED_NORM_SUPPORTED = _DEEPKLOX_AVAILABLE
 
 if TYPE_CHECKING:
 
@@ -696,6 +747,28 @@ def _xpu_fused_input_norm_fake(
 _OPS_REGISTERED = False
 
 
+def _multimodal_rotary_embedding_impl(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+    mrope_section: list[int],
+    mrope_interleaved: bool,
+) -> None:
+    torch.ops._xpu_C.multimodal_rotary_embedding(
+        positions,
+        query,
+        key,
+        head_size,
+        cos_sin_cache,
+        is_neox,
+        mrope_section,
+        mrope_interleaved,
+    )
+
+
 class xpu_ops:
     @staticmethod
     @functools.cache
@@ -858,6 +931,499 @@ class xpu_ops:
         return None
 
     @staticmethod
+    def mhc_pre(
+        residual: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
+        fn_split: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        args: tuple[Any, ...] = (
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+        )
+        if fn_split is not None:
+            args += (norm_weight, norm_eps, fn_split)
+        elif norm_weight is not None and MHC_FUSED_NORM_SUPPORTED:
+            args += (norm_weight, norm_eps)
+        return _mhc_pre(*args)
+
+    @staticmethod
+    def mhc_pre_delayed(  # unref: ignore[unused-method]
+        residual: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        pre_mix: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert _mhc_pre_delayed is not None
+        return _mhc_pre_delayed(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+        )
+
+    @staticmethod
+    def mhc_fused_post_pre_delayed(  # unref: ignore[unused-method]
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_layer_mix: torch.Tensor,
+        comb_res_mix: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        pre_mix: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert _mhc_fused_post_pre_delayed is not None
+        return _mhc_fused_post_pre_delayed(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+        )
+
+    @staticmethod
+    def mhc_post(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_layer_mix: torch.Tensor,
+        comb_res_mix: torch.Tensor,
+    ) -> torch.Tensor:
+        return _mhc_post(x, residual, post_layer_mix, comb_res_mix)
+
+    @staticmethod
+    def hc_head_fused(
+        hs_flat: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_norm_eps: float,
+        hc_eps: float,
+    ) -> torch.Tensor:
+        num_tokens, _, hidden_size = hs_flat.shape
+        out = torch.empty(
+            num_tokens,
+            hidden_size,
+            dtype=torch.bfloat16,
+            device=hs_flat.device,
+        )
+        _hc_head_fused(hs_flat, hc_fn, hc_scale, hc_base, out, rms_norm_eps, hc_eps)
+        return out
+
+    @staticmethod
+    def mhc_fused_post_pre(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_layer_mix: torch.Tensor,
+        comb_res_mix: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult_value: float,
+        sinkhorn_repeat: int,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
+        fn_split: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        args: tuple[Any, ...] = (
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+        )
+        if fn_split is not None:
+            args += (norm_weight, norm_eps, fn_split)
+        elif norm_weight is not None and MHC_FUSED_NORM_SUPPORTED:
+            args += (norm_weight, norm_eps)
+        return _mhc_fused_post_pre(*args)
+
+    @staticmethod
+    def fp8_fp4_mqa_logits(
+        q: torch.Tensor,
+        q_scale: torch.Tensor | None,
+        k: torch.Tensor,
+        k_scale: torch.Tensor,
+        weights: torch.Tensor,
+        cu_seqlen_ks: torch.Tensor,
+        cu_seqlen_ke: torch.Tensor,
+        clean_logits: bool = True,
+    ) -> torch.Tensor:
+        assert _deepklox_fp8_fp4_mqa_logits is not None
+        return _deepklox_fp8_fp4_mqa_logits(
+            (q, q_scale),
+            (k, k_scale),
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            clean_logits=clean_logits,
+        )
+
+    @staticmethod
+    def fp8_fp4_paged_mqa_logits(
+        q: torch.Tensor,
+        q_scale: torch.Tensor | None,
+        kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        schedule_metadata: torch.Tensor | None,
+        max_model_len: int,
+        clean_logits: bool = True,
+    ) -> torch.Tensor:
+        assert _deepklox_fp8_fp4_paged_mqa_logits is not None
+        return _deepklox_fp8_fp4_paged_mqa_logits(
+            (q, q_scale),
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            schedule_metadata,
+            max_model_len=max_model_len,
+            clean_logits=clean_logits,
+        )
+
+    @staticmethod
+    def has_deepklox_sparse_mqa_logits() -> bool:
+        return _DEEPKLOX_AVAILABLE
+
+    @staticmethod
+    def get_sparse_mqa_logits_metadata(
+        cu_seqlen_ks: torch.Tensor,
+        cu_seqlen_ke: torch.Tensor,
+        num_kv_tokens: int,
+        sparse_block_indices: torch.Tensor,
+        qk_dtype: torch.dtype,
+        sparse_block_kv: int,
+        use_unaligned_ks: bool = False,
+    ) -> torch.Tensor:
+        assert _deepklox_sparse_mqa_meta is not None
+        return _deepklox_sparse_mqa_meta(
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            num_kv_tokens,
+            sparse_block_indices,
+            qk_dtype,
+            sparse_block_kv,
+            use_unaligned_ks,
+        )
+
+    @staticmethod
+    def fp8_fp4_sparse_mqa_logits(
+        q: torch.Tensor,
+        q_scale: torch.Tensor,
+        k: torch.Tensor,
+        k_scale: torch.Tensor,
+        weights: torch.Tensor,
+        metadata: torch.Tensor,
+        num_sparse_blocks: int,
+        sparse_block_kv: int,
+        use_unaligned_ks: bool = False,
+    ) -> torch.Tensor:
+        assert _deepklox_sparse_mqa_logits is not None
+        return _deepklox_sparse_mqa_logits(
+            (q, q_scale),
+            (k, k_scale),
+            weights,
+            metadata,
+            num_sparse_blocks,
+            sparse_block_kv,
+            use_unaligned_ks,
+        )
+
+    @staticmethod
+    def get_paged_sparse_mqa_logits_metadata(
+        context_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        indices: torch.Tensor,
+        page_kv: int,
+        sparse_block_indices: torch.Tensor,
+        qk_dtype: torch.dtype,
+        sparse_block_kv: int,
+    ) -> torch.Tensor:
+        assert _deepklox_paged_sparse_mqa_meta is not None
+        return _deepklox_paged_sparse_mqa_meta(
+            context_lens,
+            block_tables,
+            indices,
+            page_kv,
+            sparse_block_indices,
+            qk_dtype,
+            sparse_block_kv,
+        )
+
+    @staticmethod
+    def fp8_fp4_paged_sparse_mqa_logits(
+        q: torch.Tensor,
+        q_scale: torch.Tensor,
+        kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        metadata: torch.Tensor,
+        num_sparse_blocks: int,
+        sparse_block_kv: int,
+    ) -> torch.Tensor:
+        assert _deepklox_paged_sparse_mqa_logits is not None
+        return _deepklox_paged_sparse_mqa_logits(
+            (q, q_scale),
+            kv_cache,
+            weights,
+            metadata,
+            num_sparse_blocks,
+            sparse_block_kv,
+        )
+
+    @staticmethod
+    def sparse_mla_decode(  # unref: ignore[unused-method]
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        extra_kv_cache: torch.Tensor | None,
+        swa_only: bool,
+        indices: torch.Tensor,
+        topk_length: torch.Tensor | None,
+        extra_indices: torch.Tensor | None,
+        extra_topk_length: torch.Tensor | None,
+        head_dim: int,
+        nope_head_dim: int,
+        rope_head_dim: int,
+        attn_sink: float | torch.Tensor | None,
+        softmax_scale: float,
+        output: torch.Tensor,
+    ) -> None:
+        if _DEEPKLOX_AVAILABLE:
+            assert _deepklox_flash_mla_with_kvcache is not None
+            kv_cache_4d = kv_cache.unsqueeze(-2).view(torch.float8_e4m3fn)
+            extra_kv_cache_4d = (
+                extra_kv_cache.unsqueeze(-2).view(torch.float8_e4m3fn)
+                if extra_kv_cache is not None
+                else None
+            )
+            q_4d = q.unsqueeze(1)
+            out_4d = output.unsqueeze(1)
+            _deepklox_flash_mla_with_kvcache(
+                q=q_4d,
+                k_cache=kv_cache_4d,
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=head_dim,
+                tile_scheduler_metadata=None,
+                is_fp8_kvcache=True,
+                indices=indices,
+                topk_length=topk_length,
+                softmax_scale=softmax_scale,
+                attn_sink=attn_sink,
+                extra_k_cache=extra_kv_cache_4d if not swa_only else None,
+                extra_indices_in_kvcache=extra_indices if not swa_only else None,
+                extra_topk_length=extra_topk_length if not swa_only else None,
+                out=out_4d,
+            )
+        else:
+            from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
+                xpu_sparse_decode_fp8 as _xpu_sparse_decode_fp8,
+            )
+
+            _xpu_sparse_decode_fp8(
+                q=q,
+                kv_cache=extra_kv_cache,
+                swa_kv_cache=kv_cache,
+                swa_only=swa_only,
+                topk_indices=extra_indices,
+                topk_lens=extra_topk_length,
+                swa_indices=indices,
+                swa_lens=topk_length,
+                attn_sink=attn_sink,
+                softmax_scale=softmax_scale,
+                head_dim=head_dim,
+                nope_head_dim=nope_head_dim,
+                rope_head_dim=rope_head_dim,
+                out=output,
+            )
+
+    @staticmethod
+    def sparse_mla_prefill(  # unref: ignore[unused-method]
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        sm_scale: float,
+        d_v: int,
+        attn_sink: torch.Tensor | None = None,
+        topk_length: torch.Tensor | None = None,
+        return_softmax_lse: bool = True,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if _DEEPKLOX_AVAILABLE:
+            assert _deepklox_flash_mla_sparse_fwd is not None
+            out, _, _ = _deepklox_flash_mla_sparse_fwd(
+                q=q,
+                kv=kv,
+                indices=indices,
+                sm_scale=sm_scale,
+                d_v=d_v,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+                return_softmax_lse=return_softmax_lse,
+                out=output,
+            )
+        else:
+            from vllm.v1.attention.ops.xpu_mla_sparse import (
+                triton_bf16_mla_sparse_interface as _triton_bf16_mla_sparse_interface,
+            )
+
+            out, _, _ = _triton_bf16_mla_sparse_interface(
+                q=q,
+                kv=kv,
+                indices=indices,
+                sm_scale=sm_scale,
+                d_v=d_v,
+                block_dpe=q.shape[-1] - d_v,
+                attn_sink=attn_sink,
+            )
+            if output is not None:
+                output.copy_(out)
+                out = output
+        return out
+
+    @staticmethod
+    def deepseek_qnorm_rope_kv_insert(  # unref: ignore[unused-method]
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        eps: float,
+        block_size: int,
+        kv_cache_dtype: str = "fp8_ds_mla",
+    ) -> None:
+        torch.ops._xpu_C.deepseek_qnorm_rope_kv_insert(
+            q,
+            kv,
+            kv_cache,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            eps,
+            block_size,
+            kv_cache_dtype,
+        )
+
+    @staticmethod
+    def has_qnorm_rope_kv_quant_insert() -> bool:  # unref: ignore[unused-method]
+        return _DEEPKLOX_AVAILABLE
+
+    @staticmethod
+    def qnorm_rope_kv_quant_insert(  # unref: ignore[unused-method]
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        q_head_padded: int,
+        eps: float,
+        block_size: int,
+        apply_q_norm: bool = True,
+        kv_mxfp8: bool = False,
+        apply_q_rope: bool = True,
+        is_q_interleaved: bool = False,
+    ) -> torch.Tensor:
+        assert _deepklox_qnorm_rope_kv_insert is not None
+        return _deepklox_qnorm_rope_kv_insert(
+            q,
+            kv,
+            kv_cache,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            q_head_padded,
+            eps,
+            block_size,
+            apply_q_norm,
+            kv_mxfp8,
+            apply_q_rope,
+            is_q_interleaved,
+        )
+
+    @staticmethod
+    def deepseek_inv_rope_fp8_quant(  # unref: ignore[unused-method]
+        attn_output: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        n_groups: int,
+        heads_per_group: int,
+        nope_dim: int,
+        rope_dim: int,
+        use_mxfp8: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.ops._xpu_C.deepseek_inv_rope_fp8_quant(
+            attn_output,
+            positions,
+            cos_sin_cache,
+            n_groups=n_groups,
+            heads_per_group=heads_per_group,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            use_mxfp8=use_mxfp8,
+        )
+
+    @staticmethod
     def register_ops_once() -> None:
         global _OPS_REGISTERED
         if not _OPS_REGISTERED:
@@ -977,6 +1543,12 @@ class xpu_ops:
                 op_name="xpu_fused_input_norm",
                 op_func=_xpu_fused_input_norm_impl,
                 fake_impl=_xpu_fused_input_norm_fake,
+            )
+
+            direct_register_custom_op(
+                op_name="xpu_multimodal_rotary_embedding",
+                op_func=_multimodal_rotary_embedding_impl,
+                mutates_args=["query", "key"],
             )
 
             _OPS_REGISTERED = True

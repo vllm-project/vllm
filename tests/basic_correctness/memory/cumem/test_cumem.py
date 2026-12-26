@@ -159,12 +159,16 @@ def test_python_error():
         allocator.wake_up()
 
 
-@pytest.mark.parametrize("alloc_error", [0, 1], ids=["pinned", "alloc-fails"])
+@pytest.mark.parametrize(
+    "alloc_error,mlock_result,host_page_tables",
+    [(0, 0, True), (0, -1, True), (1, 0, True), (0, -1, False)],
+    ids=["pinned", "mlock-fails", "alloc-fails", "no-ats"],
+)
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.skipif(
     current_platform.is_xpu(), reason="Requires CUDA host allocation APIs"
 )
-def test_basic_cumem(alloc_error, monkeypatch):
+def test_basic_cumem(alloc_error, mlock_result, host_page_tables, monkeypatch):
     # some tensors from default memory pool
     shape = (1024, 1024)
     x = torch.empty(shape, device=DEVICE_TYPE)
@@ -213,7 +217,20 @@ def test_basic_cumem(alloc_error, monkeypatch):
     monkeypatch.setattr(
         cumem.logger, "warning_once", lambda msg, *args: warnings.append(msg % args)
     )
+    locked = []
+
+    def record_mlock(ptr, size):
+        locked.append(ptr)
+        return mlock_result
+
+    monkeypatch.setattr(cumem, "_libc_mlock", lambda: record_mlock)
+    monkeypatch.setattr(
+        cumem.CuMemAllocator,
+        "_uses_host_page_tables",
+        staticmethod(lambda device: host_page_tables),
+    )
     pinned = PIN_MEMORY and not alloc_error
+    lock = pinned and host_page_tables
     backup_ptrs = None
     for _ in range(3):
         host_before = host_cache_bytes()
@@ -263,8 +280,11 @@ def test_basic_cumem(alloc_error, monkeypatch):
     assert backup_ptrs is not None
     released = [*backup_ptrs.values(), *data_ptrs(temp_backups).values()]
     assert sorted(freed) == (sorted(released) if pinned else [])
-    assert bool(warnings) == (PIN_MEMORY and bool(alloc_error))
-    assert all("pageable" in warning for warning in warnings)
+    # Each backup is locked once, when created, and only with host page tables.
+    assert sorted(locked) == (sorted(released) if lock else [])
+    assert bool(warnings) == bool(PIN_MEMORY and alloc_error or lock and mlock_result)
+    expected_warning = "pageable" if alloc_error else "mlock"
+    assert all(expected_warning in warning for warning in warnings)
 
 
 @pytest.mark.parametrize("full_sleep", [0, 1, 2], ids=["kv-only", "sleep-1", "sleep-2"])
@@ -750,3 +770,91 @@ def test_cudagraph_pool_sleep(level):
     weight.fill_(2.0)  # Level 2 discards weights; emulate the reload.
     held[0].replay()
     assert torch.equal(held[1], torch.full_like(x, 5.0))
+
+
+def _patch_wake_copy_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    allocator: cumem.CuMemAllocator | XpuMemAllocator,
+    fail_on_call: int = 2,
+) -> tuple[list[int], str]:
+    calls = [0]
+    if isinstance(allocator, cumem.CuMemAllocator):
+        real_copy = cumem.libcudart.cudaMemcpy
+
+        def flaky_copy(dst, src, count):
+            calls[0] += 1
+            # NULL dst triggers a real non-sticky cudart/HIP error.
+            return real_copy(0 if calls[0] == fail_on_call else dst, src, count)
+
+        monkeypatch.setattr(cumem.libcudart, "cudaMemcpy", flaky_copy)
+        return calls, "CUDART error"
+
+    import vllm.device_allocator.xpumem as xpumem
+
+    real_xpu_copy = xpumem._xpu_memcpy_sync
+
+    def flaky_xpu_copy(*args):
+        calls[0] += 1
+        if calls[0] == fail_on_call:
+            raise RuntimeError("injected xpu copy failure")
+        return real_xpu_copy(*args)
+
+    monkeypatch.setattr(xpumem, "_xpu_memcpy_sync", flaky_xpu_copy)
+    return calls, "injected xpu copy failure"
+
+
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+def test_wake_up_retries_host_backup_after_copy_failure():
+    """Failed wake_up retries only the failed copy, clears non-sticky runtime
+    errors, and preserves host backup if sleep() runs before retrying."""
+    allocator = _get_allocator()
+    expected1 = torch.arange(1024, dtype=torch.int32, device=DEVICE_TYPE)
+    expected2 = expected1 + 1
+    # Two pools guarantee two distinct VMM allocations across CUDA/ROCm/XPU.
+    with allocator.use_memory_pool(tag="weights"):
+        w1 = expected1.clone()
+    with allocator.use_memory_pool(tag="weights"):
+        w2 = expected2.clone()
+
+    allocator.sleep(offload_tags=("weights",))
+    data1 = allocator.pointer_to_data[w1.data_ptr()]
+    data2 = allocator.pointer_to_data[w2.data_ptr()]
+    assert data1 is not data2
+    backup1, backup2 = data1.cpu_backup_tensor, data2.cpu_backup_tensor
+    assert backup1 is not None and backup2 is not None
+    assert data1.is_asleep and data2.is_asleep
+
+    # Case 1: fail -> retry wake_up skips w1, restores w2, leaves runtime clean.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        calls, error_match = _patch_wake_copy_failure(monkeypatch, allocator)
+        with pytest.raises(RuntimeError, match=error_match):
+            allocator.wake_up()
+
+        assert calls[0] == 2
+        assert not data1.is_asleep and not data2.is_asleep
+        assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+
+        allocator.wake_up()
+        assert calls[0] == 3
+        assert not data1.is_asleep and not data2.is_asleep
+        assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
+        assert torch.equal(w2 + 1, expected2 + 1)
+
+    # Case 2: fail -> overwrite un-restored device memory -> sleep -> wake_up
+    # preserves the reusable host backup without overwriting it from device memory.
+    allocator.sleep(offload_tags=("weights",))
+    assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _, error_match = _patch_wake_copy_failure(monkeypatch, allocator)
+        with pytest.raises(RuntimeError, match=error_match):
+            allocator.wake_up()
+
+    w2.fill_(-1)
+    torch.accelerator.synchronize()
+    allocator.sleep(offload_tags=("weights",))
+    assert data1.is_asleep and data2.is_asleep
+    assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+
+    allocator.wake_up()
+    assert not data1.is_asleep and not data2.is_asleep
+    assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
