@@ -1145,6 +1145,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._checkpoint_exporter = MambaPrefillCheckpointExporter(
                 state_len=self.conv_kernel_size - 1
             )
+        self._topopin_exact_mode = os.getenv("TOPOPIN_EXACT_MODE", "")
+        if self._topopin_exact_mode and (
+            self._topopin_exact_mode not in ("original", "prepared")
+            or not vllm_config.model_config.enforce_eager
+            or not envs.VLLM_BATCH_INVARIANT
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability(90)
+            or self.tp_size != 1 or self.beta_scale != 1.0
+            or self.num_spec or self.cache_config.use_replayssm
+            or self.gdn_prefill_backend != "triton"
+        ):
+            raise RuntimeError("unsupported strict TopoPin configuration")
         # Decodes must take the same kernels with or without prefills alongside.
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
@@ -2407,6 +2419,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
+
+        if self._topopin_exact_mode:
+            from vllm.third_party.flash_linear_attention.ops.topopin_exact_adapter import forward
+            conv_state, ssm_state = self.kv_cache[:2]
+            if not is_conv_state_dim_first():
+                conv_state = conv_state.transpose(-1, -2)
+            return forward(self, attn_metadata, mixed_qkv, a, b, core_attn_out, conv_state, ssm_state)
 
         if (
             (self.use_replayssm or self.enable_packed_recurrent_decode)
