@@ -760,17 +760,28 @@ impl PendingChatChunk {
         });
     }
 
-    /// Append one incremental tool-call arguments update to the buffered delta.
+    /// Append one incremental tool-call arguments update to the buffered delta,
+    /// merging it into any entry already buffered for `index`: clients expect
+    /// each index at most once per chunk.
     fn push_tool_call_arguments(&mut self, index: u32, delta: String) {
-        self.delta.tool_calls.get_or_insert_with(Vec::new).push(ToolCallDelta {
-            index,
-            id: None,
-            tool_type: None,
-            function: Some(FunctionCallDelta {
-                name: None,
-                arguments: Some(delta),
-            }),
-        });
+        let tool_calls = self.delta.tool_calls.get_or_insert_with(Vec::new);
+        if let Some(function) = tool_calls
+            .iter_mut()
+            .find(|call| call.index == index)
+            .and_then(|call| call.function.as_mut())
+        {
+            append_delta_text(&mut function.arguments, delta);
+        } else {
+            tool_calls.push(ToolCallDelta {
+                index,
+                id: None,
+                tool_type: None,
+                function: Some(FunctionCallDelta {
+                    name: None,
+                    arguments: Some(delta),
+                }),
+            });
+        }
     }
 
     /// Finalize the currently buffered SSE chunk, if it contains either a
@@ -1722,6 +1733,85 @@ mod tests {
         assert_eq!(
             chunks[2].choices[0].delta.tool_calls.as_ref().unwrap()[0].id,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn chunk_stream_merges_tool_call_deltas_of_one_update_by_index() {
+        let start = |index, id: &str| {
+            Ok(ChatEvent::ToolCallStart {
+                index,
+                id: id.to_string(),
+                name: "get_weather".to_string(),
+            })
+        };
+        let arguments = |index, delta: &str| {
+            Ok(ChatEvent::ToolCallArgumentsDelta {
+                index,
+                delta: delta.to_string(),
+            })
+        };
+        let stream = stream::iter(vec![
+            start(0, "call_1"),
+            arguments(0, r#"{"city":"#),
+            arguments(0, r#""Paris"}"#),
+            start(1, "call_2"),
+            arguments(1, "{}"),
+            Ok(ChatEvent::LogprobsDelta {
+                logprobs: None,
+                token_ids: vec![1],
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: done_usage(1, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            false,
+            ResponseOptions {
+                include_continuous_usage: true,
+                include_reasoning: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+
+        assert_eq!(
+            serde_json::to_value(&chunks[0].choices[0].delta.tool_calls).unwrap(),
+            json!([
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": r#"{"city":"Paris"}"#},
+                },
+                {
+                    "index": 1,
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                },
+            ])
         );
     }
 
