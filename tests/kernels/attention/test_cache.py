@@ -852,6 +852,45 @@ def test_reshape_and_cache_flash_fp8_codes(dtype: torch.dtype, head_size: int) -
     assert (caches.short() - expected.short()).abs().max() <= 1
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("paged_layout", ["flash", "flash_unaligned", "x16"])
+@torch.inference_mode()
+def test_fp8_cache_writes_saturate(dtype: torch.dtype, paged_layout: str) -> None:
+    """K / V beyond the fp8 range are stored as the largest finite value: one NaN
+    in the cache would reach every later token of the request."""
+    device = CUDA_DEVICES[0]
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
+    head_size = 45 if paged_layout == "flash_unaligned" else 64
+    # Around the rounding border of the maximum, far beyond it, and infinite.
+    peaks = fp8_max * torch.tensor([0.5, 1.0, 1.03, 1.05, 1.5, 100.0, torch.inf])
+    key = peaks.repeat(10)[:head_size].to(device, dtype).expand(3, 2, -1).clone()
+    key[:, 1].neg_()
+    key[1] = 1  # in-range rows and neighbors keep their values
+    value = key.flip(-1).contiguous()
+    k_scale, v_scale = (torch.tensor([s], device=device) for s in (1.0, 0.5))
+    slots = torch.tensor([0, 7, 17], device=device)
+    if paged_layout == "x16":
+        shapes = (2, 2, head_size // 16, 16, 16), (2, 2, head_size, 16)
+        write = ops.reshape_and_cache
+    else:
+        shapes = ((2, 16, 2, head_size),) * 2
+        write = ops.reshape_and_cache_flash
+    key_cache, value_cache = (
+        torch.zeros(shape, dtype=torch.uint8, device=device) for shape in shapes
+    )
+
+    write(key, value, key_cache, value_cache, slots, "fp8", k_scale, v_scale)
+
+    if paged_layout == "x16":
+        key_cache = key_cache.permute(0, 3, 1, 2, 4).flatten(3)
+        value_cache = value_cache.permute(0, 3, 1, 2)
+    for cache, x, scale in ((key_cache, key, k_scale), (value_cache, value, v_scale)):
+        stored = cache.flatten(0, 1)[slots].contiguous().view(fp8_dtype)
+        expected = (x.float() / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+        torch.testing.assert_close(stored.float(), expected.float(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)
 @pytest.mark.parametrize("num_mappings", NUM_MAPPINGS)
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
