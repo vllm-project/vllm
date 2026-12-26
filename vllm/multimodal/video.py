@@ -427,11 +427,21 @@ class Qwen3VLVideoBackend(VideoBackend):
             return list(range(num_frames))
         ts = np.asarray(source.frame_timestamps, dtype=np.float64)
         targets = np.linspace(ts[0], ts[-1], num_frames)
-        right = np.clip(np.searchsorted(ts, targets), 1, len(ts) - 1)
-        left = right - 1
-        choose_left = np.abs(targets - ts[left]) <= np.abs(ts[right] - targets)
-        indices = np.where(choose_left, left, right)
-        return np.unique(indices).astype(int).tolist()
+        indices: list[int] = []
+        for i, target in enumerate(targets):
+            # Leave enough source frames for the remaining targets so the
+            # sampled indices stay strictly increasing.
+            last = len(ts) - num_frames + i
+            start = indices[-1] + 1 if indices else 0
+            pos = int(np.searchsorted(ts, target))
+            if pos <= start:
+                index = start
+            elif pos > last:
+                index = last
+            else:
+                index = pos - 1 if target - ts[pos - 1] <= ts[pos] - target else pos
+            indices.append(index)
+        return indices
 
     @classmethod
     def create_hf_metadata(
