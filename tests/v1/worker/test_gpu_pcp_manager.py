@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
@@ -61,7 +62,7 @@ def _make_capture_manager(block_table: torch.Tensor):
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
         block_tables=block_tables,
     )
@@ -143,16 +144,25 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
 
 
 @pytest.mark.parametrize("pcp_size,max_reqs,rows", [(2, 3, 6), (4, 5, 10), (8, 7, 14)])
-def test_input_buffers_are_exposed_for_cudagraph_capture(pcp_size, max_reqs, rows):
-    manager = PCPManager(
-        pcp_world_size=pcp_size,
-        pcp_rank=0,
-        device=torch.device("cpu"),
-        shard_decode_requests=False,
-        max_num_reqs=max_reqs,
-        max_num_tokens=8,
+def test_input_buffers_are_exposed_for_cudagraph_capture(
+    pcp_size, max_reqs, rows, monkeypatch
+):
+    from transformers import DeepseekV3Config
+
+    config = create_test_vllm_config(
+        DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
+    )
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    config.scheduler_config.max_num_seqs = max_reqs
+    config.scheduler_config.max_num_batched_tokens = 8
+    monkeypatch.setattr(
+        pcp_manager_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    manager = pcp_manager_module.maybe_build_pcp_manager(
+        config, torch.device("cpu"), supports_mm_inputs=False
     )
 
+    assert manager is not None
     assert manager.input_buffers is manager._input_buffers
     assert manager.input_buffers.seq_lens.shape == (rows,)
     assert manager.input_buffers.query_start_loc.shape == (rows + 1,)
@@ -168,7 +178,7 @@ def test_sync_drafts_writes_logits_to_request_slots(monkeypatch):
         pcp_rank=1,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
     )
     root_tokens = torch.tensor([[11, 12, 13]])
@@ -259,7 +269,7 @@ def test_partition_padding_is_derived_from_batch_descriptor(
         pcp_rank=0,
         device=device,
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
     )
     global_batch = _make_global_decode_batch(
@@ -344,7 +354,7 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
         moe_gathers_tokens=moe_gathers_tokens,
     )
@@ -439,7 +449,7 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
         pcp_rank=pcp_rank,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
     )
     dummy = InputBatch.make_dummy(
@@ -479,7 +489,7 @@ def test_dummy_prefill_positions_preserve_seq_lens(monkeypatch, pcp_rank):
         pcp_rank=pcp_rank,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=32,
     )
     dummy = InputBatch.make_dummy(
@@ -512,7 +522,7 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
     )
     dummy = InputBatch.make_dummy(
@@ -980,7 +990,7 @@ def test_partition_defers_dcp_metadata_to_post_partition_batch():
         pcp_rank=0,
         device=device,
         shard_decode_requests=False,
-        max_num_reqs=4,
+        max_num_local_reqs=8,
         max_num_tokens=8,
         dcp_world_size=2,
         dcp_rank=0,
@@ -1045,7 +1055,7 @@ def test_moe_padding_matches_pcp_all_gather(monkeypatch):
             pcp_rank=pcp_rank,
             device=device,
             shard_decode_requests=True,
-            max_num_reqs=4,
+            max_num_local_reqs=8,
             max_num_tokens=8,
             moe_gathers_tokens=True,
         )

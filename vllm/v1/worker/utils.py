@@ -317,11 +317,9 @@ class AttentionGroup:
             if builder_cls.requires_block_table_width:
                 builder_kwargs["block_table_width"] = width
         if self.kernel_block_size is not None:
-            pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             self.kernel_block_table = torch.zeros(
                 num_metadata_builders,
-                get_max_num_local_attn_rows(max_num_seqs, pcp_size),
+                get_max_num_local_attn_rows(vllm_config),
                 width,
                 dtype=torch.int32,
                 device=device,

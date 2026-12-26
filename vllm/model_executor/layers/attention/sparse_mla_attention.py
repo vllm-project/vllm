@@ -367,9 +367,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
-        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         self._context_lens_cpu = torch.empty(
-            get_max_num_local_attn_rows(max_num_seqs, self.pcp_world_size),
+            get_max_num_local_attn_rows(vllm_config),
             dtype=torch.int32,
             device="cpu",
             pin_memory=PIN_MEMORY,

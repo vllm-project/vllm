@@ -337,7 +337,7 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
             pcp_rank=rank,
             device=DEVICE,
             shard_decode_requests=True,
-            max_num_reqs=16,
+            max_num_local_reqs=32,
             max_num_tokens=1024,
         )
         batch = manager.partition_batch(

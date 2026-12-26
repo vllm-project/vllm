@@ -255,7 +255,7 @@ class DeepseekV41ModelState(DefaultModelState):
     ):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        max_local_reqs = get_max_num_local_attn_rows(self.max_num_reqs, self.pcp_size)
+        max_local_reqs = get_max_num_local_attn_rows(vllm_config)
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         if depth > 0:

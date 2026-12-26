@@ -270,13 +270,14 @@ def test_capture_prepare_order_for_warmed_and_skipped_descs(
 
 def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
     num_reqs = 32
+    num_local_reqs = num_reqs * 2
     num_tokens = 56
     pcp_world_size = 2
     input_buffers = InputBuffers(num_reqs, num_tokens, torch.device("cpu"))
 
     pcp_block_tables = SimpleNamespace(
         num_kv_cache_groups=1,
-        input_block_tables=(torch.zeros(num_reqs * 2, 1, dtype=torch.int32),),
+        input_block_tables=(torch.zeros(num_local_reqs, 1, dtype=torch.int32),),
         cp_interleave=1,
     )
     pcp_manager = PCPManager(
@@ -284,7 +285,7 @@ def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
         pcp_rank=0,
         device=torch.device("cpu"),
         shard_decode_requests=False,
-        max_num_reqs=num_reqs,
+        max_num_local_reqs=num_local_reqs,
         max_num_tokens=num_tokens,
         block_tables=pcp_block_tables,
     )

@@ -15,24 +15,26 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 
 def _warmup_block_sizes(
-    *, max_num_seqs: int, max_num_batched_tokens: int, pcp_size: int
+    *, max_num_seqs: int, max_num_batched_tokens: int, pcp_size: int | None
 ) -> set[int]:
     vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
         ),
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp_size,
-        ),
     )
+    if pcp_size is not None:
+        vllm_config.parallel_config = SimpleNamespace(
+            prefill_context_parallel_size=pcp_size
+        )
     kernel = ComputePrefillMetadataKernel()
     return {key.block_size for key in kernel.get_warmup_keys(vllm_config)}
 
 
-def test_prefill_metadata_warmup_without_pcp():
+@pytest.mark.parametrize("pcp_size", [None, 1])
+def test_prefill_metadata_warmup_without_pcp(pcp_size):
     assert _warmup_block_sizes(
-        max_num_seqs=16, max_num_batched_tokens=8192, pcp_size=1
+        max_num_seqs=16, max_num_batched_tokens=8192, pcp_size=pcp_size
     ) == {1, 2, 4, 8, 16}
 
 
