@@ -12,10 +12,9 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 # in `tl.constexpr(...)`.
 _TL_RAND_MIN = tl.constexpr(4.6566127342e-10)
 
-# Offset salt keeping the draft's Gumbel noise disjoint from the target's.
-# Verification is a probability-ratio test, not a Gumbel coupling, so a proposal
-# and the residual it is resampled from must not share a noise vector.
+# Probability-ratio verification needs independent proposal and residual draws.
 # Positions are int64 and never approach 2**30, so the streams cannot collide.
+# Shared Gumbel sampling skips this salt and verifies by matching target tokens.
 _DRAFT_NOISE_SALT = tl.constexpr(1 << 30)
 
 
@@ -316,6 +315,7 @@ def _gumbel_sample_kernel(
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    noise_token_ids_ptr=None,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -332,9 +332,14 @@ def _gumbel_sample_kernel(
         logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     logits = logits.to(tl.float32)
 
+    # Key the noise by target ID, but keep local indices until the final
+    # reduction so ties are resolved in draft vocabulary order.
+    keys = block
+    if noise_token_ids_ptr is not None:
+        keys = tl.load(noise_token_ids_ptr + block, mask=mask, other=0).to(tl.int32)
     value, idx = gumbel_block_argmax(
         logits,
-        block,
+        keys,
         mask,
         token_idx,
         expanded_idx_mapping_ptr,
@@ -368,6 +373,7 @@ def _gumbel_combine_kernel(
     sampled_ptr,
     num_blocks,
     PADDED_NUM_BLOCKS: tl.constexpr,
+    output_token_ids_ptr=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.arange(0, PADDED_NUM_BLOCKS)
@@ -387,6 +393,8 @@ def _gumbel_combine_kernel(
             tl.where(mask & (values == maximum), block, PADDED_NUM_BLOCKS), axis=0
         )
     sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
+    if output_token_ids_ptr is not None:
+        sampled = tl.load(output_token_ids_ptr + sampled)
     tl.store(sampled_ptr + row, sampled)
 
 
@@ -404,13 +412,19 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    noise_token_ids: torch.Tensor | None = None,  # [vocab_size]
 ) -> torch.Tensor:
+    """Use noise_token_ids, when provided, for both Gumbel draws and output IDs."""
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     num_tokens, vocab_size = logits.shape
+    if noise_token_ids is not None:
+        assert logits_cache is None
+        assert noise_token_ids.shape == (vocab_size,)
+        assert noise_token_ids.is_contiguous()
     # With a bias, the kernel caches the biased logits it samples from.
     assert bias is None or logits_cache_source is None
     if logits_cache is not None:
@@ -475,6 +489,7 @@ def gumbel_sample(
         USE_FP64=use_fp64,
         PER_TOKEN_COL=per_token_col,
         HAS_BIAS=bias is not None,
+        noise_token_ids_ptr=noise_token_ids,
     )
     sampled = logits.new_empty(num_tokens, dtype=torch.int64)
     _gumbel_combine_kernel[(num_tokens,)](
@@ -485,5 +500,6 @@ def gumbel_sample(
         sampled,
         num_blocks,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+        output_token_ids_ptr=noise_token_ids,
     )
     return sampled

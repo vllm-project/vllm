@@ -3288,9 +3288,7 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
-def test_dflash_allows_async_scheduling(tmp_path: Path):
-    """DFlash must stay async-schedulable: it was the only parallel-drafting
-    method excluded from the allowlist."""
+def _dflash2_speculative_config(tmp_path: Path, **kwargs) -> SpeculativeConfig:
     from transformers import LlamaConfig
 
     common = dict(
@@ -3332,20 +3330,37 @@ def test_dflash_allows_async_scheduling(tmp_path: Path):
     model_config = ModelConfig(
         model=str(target_path), tokenizer_mode="skip", max_model_len=2048
     )
-    speculative_config = SpeculativeConfig(
+    return SpeculativeConfig(
         method="dflash",
         model=str(draft_path),
         num_speculative_tokens=3,
         target_model_config=model_config,
         target_parallel_config=parallel_config,
+        **kwargs,
     )
+
+
+def test_shared_gumbel_noise_rejects_dflash2(tmp_path: Path):
+    with pytest.raises(
+        ValueError,
+        match="DFlash2SpeculatorConfig does not support use_shared_gumbel_noise",
+    ):
+        _dflash2_speculative_config(
+            tmp_path, draft_sample_method="use_shared_gumbel_noise"
+        )
+
+
+def test_dflash_allows_async_scheduling(tmp_path: Path):
+    """DFlash must stay async-schedulable: it was the only parallel-drafting
+    method excluded from the allowlist."""
+    speculative_config = _dflash2_speculative_config(tmp_path)
     cfg = VllmConfig(
-        model_config=model_config,
+        model_config=speculative_config.target_model_config,
         scheduler_config=SchedulerConfig(
             max_model_len=2048,
             is_encoder_decoder=False,
         ),
-        parallel_config=parallel_config,
+        parallel_config=speculative_config.target_parallel_config,
         speculative_config=speculative_config,
     )
 
@@ -6025,6 +6040,18 @@ def test_gemma4_assistant_needs_no_hash_lookahead(model_type):
 
     assert isinstance(speculative_config.speculator_config, Gemma4MTPSpeculatorConfig)
     assert speculative_config.speculator_config.num_hash_lookahead_tokens == 0
+
+
+def test_shared_gumbel_noise_rejects_non_model_drafts():
+    with pytest.raises(
+        ValueError,
+        match="NgramSpeculatorConfig does not support use_shared_gumbel_noise",
+    ):
+        SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=3,
+            draft_sample_method="use_shared_gumbel_noise",
+        )
 
 
 def test_draft_sample_method_gumbel_is_rejected():

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 class CohereDSparkSpeculatorConfig(DSparkSpeculatorConfig):
     speculator_class = "vllm.model_executor.models.cohere_dspark.CohereDSparkSpeculator"
+    supports_shared_gumbel_noise = False
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:

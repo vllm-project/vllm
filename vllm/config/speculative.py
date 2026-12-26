@@ -127,7 +127,7 @@ SpeculativeMethod = Literal[
     "double_forward",
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
-DraftSampleMethod = Literal["greedy", "probabilistic"]
+DraftSampleMethod = Literal["greedy", "probabilistic", "use_shared_gumbel_noise"]
 
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
@@ -622,9 +622,10 @@ class SpeculativeConfig:
     config from the target model."""
 
     rejection_sample_method: RejectionSampleMethod = "standard"
-    """The rejection sampling method to use. 'standard' uses probabilistic
-    rejection sampling (with or without cached draft logits, controlled by
-    draft_sample_method). 'synthetic' accepts draft tokens with a decaying
+    """The rejection sampling method to use. 'standard' uses sample-and-match
+    for 'use_shared_gumbel_noise' and probabilistic rejection sampling for
+    other draft methods.
+    'synthetic' accepts draft tokens with a decaying
     probability calibrated to synthetic_acceptance_rate. 'block' uses block
     verification (Sun et al.), which jointly verifies the draft tokens as a
     block instead of one at a time. 'fly' applies FLy's lossy, entropy-gated
@@ -727,16 +728,19 @@ class SpeculativeConfig:
     sampling. 'probabilistic' samples stochastically from the draft
     distribution and uses the full draft logits for the probability ratio test
     during rejection sampling. This comes at the cost of additional GPU memory
-    usage."""
+    usage. With 'use_shared_gumbel_noise', DFlash or DSpark reuses the target's
+    Gumbel draws and verifies by matching target samples without retaining
+    draft logits."""
 
     draft_temperature_scale: float | None = Field(
         default=None, ge=0, allow_inf_nan=False
     )
     """Scale each request's target temperature for draft proposals:
     `T_draft = draft_temperature_scale * T_target`. Unset preserves existing
-    behavior: greedy drafts use argmax and probabilistic drafts inherit the
-    target temperature. Positive scales require draft_sample_method='probabilistic';
-    zero selects greedy drafting without caching draft logits. Positive resolved
+    behavior: greedy drafts use argmax and stochastic drafts inherit the
+    target temperature. Positive scales require 'probabilistic' or
+    'use_shared_gumbel_noise'.
+    Zero selects greedy drafting without caching draft logits. Positive resolved
     draft temperatures have a minimum of 0.01, matching regular temperatures.
     Only valid for model-based speculators. Target sampling parameters are
     unchanged."""
@@ -1533,19 +1537,20 @@ class SpeculativeConfig:
 
     def __post_init__(self):
         if self.draft_temperature_scale == 0.0:
-            if self.draft_sample_method == "probabilistic":
+            if self.draft_sample_method != "greedy":
                 logger.info(
                     "draft_temperature_scale=0 selects greedy drafting; "
-                    "overriding draft_sample_method='probabilistic'."
+                    "overriding draft_sample_method=%r.",
+                    self.draft_sample_method,
                 )
             self.draft_sample_method = "greedy"
         elif (
             self.draft_temperature_scale is not None
-            and self.draft_sample_method != "probabilistic"
+            and self.draft_sample_method == "greedy"
         ):
             raise ValueError(
                 "A positive draft_temperature_scale requires "
-                "draft_sample_method='probabilistic'."
+                "draft_sample_method='probabilistic' or 'use_shared_gumbel_noise'."
             )
 
         # Note: "method" is a new parameter that helps to extend the
@@ -1600,6 +1605,22 @@ class SpeculativeConfig:
         config_cls.configure(self)
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
+
+        if self.use_shared_gumbel_noise:
+            if not config_cls.supports_shared_gumbel_noise:
+                raise ValueError(
+                    f"{config_cls.__name__} does not support use_shared_gumbel_noise."
+                )
+            if self.rejection_sample_method != "standard":
+                raise ValueError(
+                    "use_shared_gumbel_noise requires "
+                    "rejection_sample_method='standard'."
+                )
+            if self.use_local_argmax_reduction:
+                raise ValueError(
+                    "use_shared_gumbel_noise does not support "
+                    "use_local_argmax_reduction."
+                )
 
         for option in _METHOD_SPECIFIC_OPTIONS:
             if (
@@ -1672,6 +1693,11 @@ class SpeculativeConfig:
                 )
 
         return self
+
+    @property
+    def use_shared_gumbel_noise(self) -> bool:
+        """Whether the drafter and target share Gumbel draws."""
+        return self.draft_sample_method == "use_shared_gumbel_noise"
 
     @property
     def speculator_config(self) -> SpeculatorConfig:
