@@ -502,6 +502,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval ReplaySSM"
   key: lm-eval-replayssm-2xb200
+  gpu_memory_gib: 44
   automatic_shard: true
   timeout_in_minutes: 60
   device: b200-k8s
@@ -1166,6 +1167,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-b200-default
+  gpu_memory_gib: 44
   automatic_shard: true
   optional: true
   timeout_in_minutes: 50
@@ -1205,6 +1207,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-b200-act
+  gpu_memory_gib: 44
   automatic_shard: true
   optional: true
   timeout_in_minutes: 50
