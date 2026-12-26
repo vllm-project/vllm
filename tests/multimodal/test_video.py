@@ -363,7 +363,7 @@ def test_pynvvideocodec_backend_accounts_raw_decoded_frames(
     )
 
     loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
-    frames, metadata = loader.load_bytes(b"fake video", num_frames=4)
+    frames, metadata = loader.load_bytes(b"fake video", num_frames=4, hw_decoders=2)
 
     assert frames.shape == (4, 20, 10, 3)
     assert pool.acquired == [3 * 4 * 20 * 10 * 3]
@@ -442,6 +442,7 @@ def test_pynvvideocodec_codec_uses_dynamic_sampling_strategy(
         fps=2,
         max_duration=1,
         backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
+        hw_decoders=2,
     )
 
     assert frames.shape == (2, 20, 10, 3)
@@ -739,13 +740,25 @@ def test_pynvvideocodec_rejects_unsupported_decoder_caps():
         )
 
 
-def test_pynvvideocodec_uses_bounded_orientation_envelope_by_default():
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [
+        (1920, 1080, (1920, 1080)),
+        (1080, 1920, (1080, 1920)),
+        (1280, 720, (1920, 1080)),
+        (2160, 1080, None),
+        (3840, 2160, None),
+    ],
+)
+def test_pynvvideocodec_default_bounds_accept_either_orientation(
+    width: int, height: int, expected: tuple[int, int] | None
+):
     class FakeDemuxer:
         def Width(self):
-            return 1920
+            return width
 
         def Height(self):
-            return 1080
+            return height
 
         def GetNvCodecId(self):
             return "h264"
@@ -772,47 +785,18 @@ def test_pynvvideocodec_uses_bounded_orientation_envelope_by_default():
                 "mb_num_max": 262144,
             }
 
-    assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        b"valid.mp4", FakeNvc
-    ) == (1920, 1920)
-
-
-def test_pynvvideocodec_default_orientation_envelope_respects_decoder_caps():
-    class FakeDemuxer:
-        def Width(self):
-            return 4096
-
-        def Height(self):
-            return 2160
-
-        def GetNvCodecId(self):
-            return "h264"
-
-        def ChromaFormat(self):
-            return "420"
-
-        def BitDepth(self):
-            return 8
-
-    class FakeNvc:
-        @staticmethod
-        def CreateDemuxer(read):
-            return FakeDemuxer()
-
-        @staticmethod
-        def GetDecoderCaps(device_index, codec, chroma_format, bit_depth):
-            return {
-                "supported": 1,
-                "width_min": 48,
-                "width_max": 4096,
-                "height_min": 16,
-                "height_max": 4096,
-                "mb_num_max": 40000,
-            }
-
-    assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        b"valid.mp4", FakeNvc
-    ) == (4096, 2160)
+    if expected is None:
+        with pytest.raises(ValueError, match="raise max_width and max_height"):
+            PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
+                b"valid.mp4", FakeNvc
+            )
+    else:
+        assert (
+            PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
+                b"valid.mp4", FakeNvc
+            )
+            == expected
+        )
 
 
 def test_pynvvideocodec_validates_configured_decoder_bounds():
@@ -857,7 +841,7 @@ def test_pynvvideocodec_validates_configured_decoder_bounds():
 
     with pytest.raises(
         ValueError,
-        match=r"^Invalid or unsupported video file\.$",
+        match="raise max_width and max_height",
     ):
         PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
             b"valid.mp4",
@@ -959,7 +943,7 @@ def test_pynvvideocodec_caches_decoder_caps_per_stream_format():
     for source in (b"a.mp4", b"b.mp4", b"c-hevc.mp4", b"d-hevc.mp4"):
         assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
             source, FakeNvc
-        ) == (1280, 1280)
+        ) == (1920, 1080)
     assert calls == ["h264", "hevc"]
     cache_size = _get_decoder_caps.cache_info().maxsize
     assert cache_size == PYNVVIDEOCODEC_DECODER_CAPS_CACHE_SIZE
@@ -1300,7 +1284,8 @@ def test_pynvvideocodec_decodes_frames_in_bounded_batches(
         staticmethod(fake_torch_stream_context),
     )
 
-    frame_idx = list(range(PYNVVIDEOCODEC_DECODE_BATCH_SIZE * 2 + 1))
+    batch = PYNVVIDEOCODEC_DECODE_BATCH_SIZE
+    frame_idx = list(range(batch * 2 + 1))
     frames = PyNvVideoCodecVideoBackendMixin._decode_to_pinned_host(
         "video.mp4",
         frame_idx,
@@ -1309,10 +1294,10 @@ def test_pynvvideocodec_decodes_frames_in_bounded_batches(
         max_height=4096,
     )
 
-    assert [len(indices) for indices in requested_indices] == [32, 32, 1]
+    assert [len(indices) for indices in requested_indices] == [batch, batch, 1]
     assert slot.stream.sync_count == 3
-    assert frames.shape == (65, 2, 4, 3)
-    np.testing.assert_array_equal(frames[:, 0, 0, 0], np.arange(65))
+    assert frames.shape == (len(frame_idx), 2, 4, 3)
+    np.testing.assert_array_equal(frames[:, 0, 0, 0], np.arange(len(frame_idx)))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
