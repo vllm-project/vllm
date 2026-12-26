@@ -27,6 +27,28 @@ static constexpr int max_thread_n = 256;
 static constexpr int tile_size = 16;
 static constexpr int max_par = 16;
 
+// Bytes for 16-bit activations, NVFP4 weights and group-16 FP8 scales.
+constexpr int nvfp4_shared_mem_size(int m_blocks, int n_blocks, int k_blocks,
+                                    bool m_block_size_8, int stages) {
+  const int m = m_block_size_8 ? 8 : 16 * m_blocks;
+  const int n = 16 * n_blocks;
+  const int k = 16 * k_blocks;
+  const int a_size = stages * m * k * 2;
+  const int b_size = stages * k * n / 2;
+  const int red_size = (n + 8) * (16 * m_blocks) * 2;
+  const int scales_size = stages * (k / 16) * n;
+  const int bias_size = n * 2;
+  const int b_red_min = b_size < red_size ? b_size : red_size;
+  const int b_red_max = b_size > red_size ? b_size : red_size;
+  const int b_red_bias =
+      b_red_max > b_red_min + bias_size ? b_red_max : b_red_min + bias_size;
+  return a_size + scales_size + b_red_bias;
+}
+
+constexpr int nvfp4_output_partial_shared_mem = 101376;
+static_assert(nvfp4_output_partial_shared_mem >=
+              nvfp4_shared_mem_size(4, 16, 4, false, 4));
+
 // Repack params
 static constexpr int repack_stages = 8;
 
