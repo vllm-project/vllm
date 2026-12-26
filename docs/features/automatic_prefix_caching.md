@@ -137,6 +137,13 @@ checkpoint groups alongside full attention. Refresh the layout when a worker
 restarts. If any engine lacks a supported layout, the RPC still returns
 event sources. Use an explicit layout in that case.
 
+For speculative decoding the layout distinguishes draft tokens from hash
+lookahead. A prefill worker can skip draft verification and still use the
+decoder's hash lookahead. With Mooncake P/D, use the advertised prefill
+backoff and checkpoint alignment to compute the effective prompt length.
+Consumers that cannot interpret a reported policy should skip automatic
+matching for that worker.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:

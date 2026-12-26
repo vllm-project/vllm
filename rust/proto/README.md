@@ -37,10 +37,19 @@ block size in tokens and applicable window or checkpoint policy.
 
 The initial report requires prefix caching, full-width event hashes, and
 a named ZMQ publisher with replay. If any local engine lacks a supported
-policy, such as speculative decoding or a custom scheduler, the frontend
-omits the field. Consumers should use an explicit layout for absent or
+policy, such as a custom scheduler, the frontend omits the field.
+Consumers should use an explicit layout for absent or
 unknown versions. Connector-specific storage keys and shard mappings
 require separate configuration.
+
+Use `hash_lookahead_tokens` to bound prefix reuse. `speculative_tokens`
+reports scheduled drafts. A producer with `prefill_skip_draft_verification`
+schedules none, but reports the configured draft count if its hashes
+still require lookahead. Do not subtract draft blocks again.
+For Mooncake P/D, apply `prefill_backoff.min_tokens` and any
+`checkpoint_alignment_tokens` before estimating the prefill hit.
+`DFlashSlidingWindowSpec` requires a window anchored at the request end.
+Reject that layout if the consumer only supports ordinary sliding windows.
 
 ## Rust crate
 
