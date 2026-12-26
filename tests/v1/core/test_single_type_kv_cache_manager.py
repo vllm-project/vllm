@@ -24,6 +24,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
     RSWAManager,
+    SinkFullAttentionManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
 )
@@ -1360,3 +1361,112 @@ def test_null_block_is_never_pooled():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+@pytest.mark.parametrize("num_sink_blocks", [1, 3])
+@pytest.mark.parametrize("enable_caching", [False, True])
+def test_sink_full_attention_reserves_sink_blocks(
+    num_sink_blocks: int, enable_caching: bool
+):
+    block_size = 16
+    num_gpu_blocks = 10
+    spec = SinkFullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float32,
+        ),
+        sink_len=num_sink_blocks * block_size,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=num_gpu_blocks,
+        enable_caching=enable_caching,
+        hash_block_size=block_size,
+    )
+    manager = SinkFullAttentionManager(
+        new_kv_cache_group(["layer"], spec),
+        block_pool=block_pool,
+        enable_caching=enable_caching,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+    )
+
+    reserved_ids = set(range(1, num_sink_blocks + 1))
+    expected_free = num_gpu_blocks - 1 - num_sink_blocks
+
+    req1_blocks = manager.allocate_new_blocks(
+        "req-1", num_tokens=2 * block_size, num_tokens_main_model=2 * block_size
+    )
+    assert [b.block_id for b in req1_blocks] == [
+        num_sink_blocks + 1,
+        num_sink_blocks + 2,
+    ]
+    assert block_pool.get_num_free_blocks() == expected_free - 2
+    manager.free("req-1")
+    assert block_pool.get_num_free_blocks() == expected_free
+
+    # Exhaust every remaining free block and confirm sink blocks are never reused.
+    req2_blocks = manager.allocate_new_blocks(
+        "req-2",
+        num_tokens=expected_free * block_size,
+        num_tokens_main_model=expected_free * block_size,
+    )
+    assert block_pool.get_num_free_blocks() == 0
+    assert reserved_ids.isdisjoint({b.block_id for b in req2_blocks})
+    manager.free("req-2")
+    assert block_pool.get_num_free_blocks() == expected_free
+
+
+@pytest.mark.parametrize("num_sink_groups", [1, 2])
+def test_sink_full_attention_reset_prefix_cache_and_usage(num_sink_groups: int):
+    block_size = 16
+    num_sink_blocks = 2
+    num_gpu_blocks = 10
+    spec = SinkFullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float32,
+        ),
+        sink_len=num_sink_blocks * block_size,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=num_gpu_blocks,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    managers = [
+        SinkFullAttentionManager(
+            new_kv_cache_group([f"layer_{i}"], spec),
+            block_pool=block_pool,
+            enable_caching=True,
+            kv_cache_group_id=i,
+            scheduler_block_size=block_size,
+        )
+        for i in range(num_sink_groups)
+    ]
+
+    expected_free = num_gpu_blocks - 1 - num_sink_blocks
+    assert block_pool.get_num_free_blocks() == expected_free
+    assert block_pool.get_usage() == 0.0
+
+    # Reset must be refused while any request holds blocks.
+    req_blocks = managers[0].allocate_new_blocks(
+        "req-1", num_tokens=2 * block_size, num_tokens_main_model=2 * block_size
+    )
+    assert block_pool.get_usage() == pytest.approx(2 / expected_free)
+    assert not block_pool.reset_prefix_cache()
+
+    # After freeing all requests, usage returns to 0 and reset succeeds.
+    managers[0].free("req-1")
+    assert block_pool.get_usage() == 0.0
+    assert block_pool.reset_prefix_cache()
+
+    # Sink blocks stay reserved after reset.
+    post_reset_blocks = managers[-1].allocate_new_blocks(
+        "req-2", num_tokens=2 * block_size, num_tokens_main_model=2 * block_size
+    )
+    reserved_ids = set(range(1, num_sink_blocks + 1))
+    assert reserved_ids.isdisjoint({b.block_id for b in req_blocks + post_reset_blocks})

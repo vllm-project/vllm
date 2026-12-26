@@ -170,6 +170,11 @@ class BlockPool:
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
 
+        # Permanently reserved block IDs (excluding null_block), e.g. for
+        # static attention sinks. Removed from free_block_queue so they are
+        # never allocated or evicted.
+        self.reserved_block_ids: set[int] = set()
+
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
 
@@ -177,6 +182,26 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    def reserve_blocks(self, block_ids: Iterable[int]) -> None:
+        """Permanently remove specific physical block IDs from the free queue.
+
+        Idempotent: already-reserved block IDs are skipped so multiple KV cache
+        groups sharing a pool can reserve overlapping ranges safely.
+        """
+        for block_id in block_ids:
+            if block_id in self.reserved_block_ids:
+                continue
+            assert 0 <= block_id < self.num_gpu_blocks, (
+                f"Invalid block_id {block_id} for pool of size {self.num_gpu_blocks}."
+            )
+            block = self.blocks[block_id]
+            assert not block.is_null, "Cannot reserve null_block."
+            assert block.ref_cnt == 0 and block.block_hash is None, (
+                f"Cannot reserve block {block_id} that is in use or cached."
+            )
+            self.free_block_queue.remove(block)
+            self.reserved_block_ids.add(block_id)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -904,12 +929,13 @@ class BlockPool:
             False otherwise.
 
         """
+        num_reserved_blocks = 1 + len(self.reserved_block_ids)
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
+        if num_used_blocks != num_reserved_blocks:
             logger.warning(
                 "Failed to reset prefix cache because some "
                 "blocks (%d) are not freed yet",
-                num_used_blocks - 1,
+                num_used_blocks - num_reserved_blocks,
             )
             return False
 
@@ -964,10 +990,10 @@ class BlockPool:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        # Subtract 1 to account for null block.
-        total_gpu_blocks = self.num_gpu_blocks - 1
-        if not total_gpu_blocks:
-            return 0
+        # Subtract 1 for null_block plus any permanently reserved blocks.
+        total_gpu_blocks = self.num_gpu_blocks - 1 - len(self.reserved_block_ids)
+        if total_gpu_blocks <= 0:
+            return 0.0
         return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)
 
     def take_events(self) -> list[KVCacheEvent]:
