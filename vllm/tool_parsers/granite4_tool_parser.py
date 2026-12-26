@@ -254,3 +254,11 @@ class Granite4ToolParser(ToolParser):
         except Exception:
             logger.exception("Error trying to handle streaming tool call.")
         return None
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        pending = self.look_ahead
+        self.look_ahead = ""
+        # A complete opener can be followed by unfinished tool arguments.
+        if pending and self.tc_start[:-1].startswith(pending):
+            return DeltaMessage(content=pending)
+        return None
