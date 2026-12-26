@@ -152,7 +152,7 @@ class TestAdaptivePrefill(unittest.TestCase):
         self.assertEqual(c.token_ms, 0.01)
         c.commit(2, b, {"d": 1}, {}, 1, 0)
         c.complete(2, 1)
-        self.assertAlmostEqual(c.scale, 0.72)
+        self.assertAlmostEqual(c.scale, 0.8)
 
     def test_invalid_or_absent_timing_releases_reservation(self):
         for value in (None, float("nan"), float("inf"), 0, -1):

@@ -30,6 +30,7 @@ class PrefillBudget:
     escape_priority_ids: frozenset[str] = frozenset()
     drain_only: bool = False
     drain_grant_tokens: int = 0
+    calibration_cap: int | None = None
     used_ms: float = field(default=0.0, init=False)
     _costs: dict[str, float] = field(default_factory=dict, init=False)
     _escape_request: str | None = field(default=None, init=False)
@@ -63,7 +64,17 @@ class PrefillBudget:
             # A long running prompt must leave admission room for other prompts.
             # Permit one token when a fair share is smaller than a token's cost.
             available = min(available, max(unit_ms, self.request_limit_ms))
-        return min(tokens, self.max_tokens, int(available / unit_ms))
+        grant = min(tokens, self.max_tokens, int(available / unit_ms))
+        if self.calibration_cap is not None and request_id not in self._costs:
+            # token_ms is still the caller's unverified bootstrap value, not
+            # a real measurement (see AdaptivePrefillController.complete()).
+            # Sizing a first chunk off it can admit far more device work than
+            # this hardware actually finishes within the soft target, which
+            # then costs many steps of scale/credit backoff to recover from.
+            # Cap only the request's first grant under this budget so the
+            # very first real sample stays small and informative.
+            grant = min(grant, self.calibration_cap)
+        return grant
 
     def admit(self, request_id: str, tokens: int, context: int) -> None:
         cost = tokens * self.token_ms * (1.0 + context / 8192)
@@ -243,6 +254,11 @@ class AdaptivePrefillController:
             ),
             drain_only=drain_only,
             drain_grant_tokens=drain_grant_tokens,
+            calibration_cap=(
+                _SCALED_DRAIN_PROBE_TOKENS
+                if len(self._prefill_costs) < 3
+                else None
+            ),
         )
 
     def commit(
@@ -288,7 +304,7 @@ class AdaptivePrefillController:
         if device_ms > self.target_ms:
             self.scale = max(0.1, self.scale * 0.7)
         elif device_ms < self.target_ms * 0.8:
-            self.scale = min(1.0, self.scale + 0.02)
+            self.scale = min(1.0, self.scale + 0.1)
         if step.units:
             if not step.decode_reqs:
                 if self._has_step_baseline:

@@ -116,6 +116,16 @@ async def run(args):
             warmup = await request(client, args, 1000000 + i, "short", 0)
             if warmup["error"]:
                 raise RuntimeError("Warmup failed: " + warmup["error"])
+        # A short-only warmup never exercises a long, multi-step prefill, so
+        # a feedback-driven controller (e.g. --adaptive-prefill) starts the
+        # timed portion with its bootstrap cost estimate uncalibrated by any
+        # real device timing for that request shape. Warm it up with the
+        # workload's own long shape too, so both arms start from a
+        # comparably warm state.
+        for i in range(args.warmup_long_requests):
+            warmup = await request(client, args, 2000000 + i, "long", 0)
+            if warmup["error"]:
+                raise RuntimeError("Warmup failed: " + warmup["error"])
         start = time.perf_counter()
         deadline = asyncio.get_running_loop().time() + args.timeout
         jobs = [
@@ -199,6 +209,7 @@ def parser():
         ("long-requests", 4),
         ("short-requests", 32),
         ("warmup-requests", 3),
+        ("warmup-long-requests", 1),
         ("vocab-size", 10000),
         ("seed", 62574),
     ):
