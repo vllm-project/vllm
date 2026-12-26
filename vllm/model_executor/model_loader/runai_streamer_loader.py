@@ -4,7 +4,7 @@ import json
 import os
 import posixpath
 import tempfile
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,11 +12,12 @@ import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
-from vllm.distributed import get_world_group, in_single_pp_stage
+from vllm.distributed import get_ep_group, get_world_group, in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.ep_weight_filter import compute_local_expert_ids
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -118,6 +119,126 @@ def _filter_remote_weights(
             )
             return files
     return kept or files
+
+
+def _get_ep_weight_filter(model: nn.Module) -> Callable[[str], bool] | None:
+    """Build a filter only for a model that declares its checkpoint mapping."""
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return None
+    parallel = config.parallel_config
+    if (
+        not parallel.enable_ep_weight_filter
+        or not parallel.enable_expert_parallel
+        or parallel.enable_eplb
+        or parallel.enable_elastic_ep
+    ):
+        return None
+
+    # Subclasses can remap expert IDs, so each concrete model must opt in.
+    if "get_runai_ep_weight_mapper" not in type(model).__dict__:
+        return None
+    mapper = model.get_runai_ep_weight_mapper()
+    if mapper is None or mapper.weights_transforms:
+        return None
+
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+    try:
+        ep_group = get_ep_group()
+    except AssertionError:
+        return None
+    ep_size, ep_rank = ep_group.world_size, ep_group.rank_in_group
+    if ep_size <= 1:
+        return None
+
+    nonlocal_weights: set[str] = set()
+    for name, layer in model.named_modules():
+        if type(layer) is not RoutedExperts:
+            continue
+        # The module path is relative to this model. The runtime layer name
+        # can also include a namespace such as "draft_model".
+        prefix = name.removesuffix(".routed_experts")
+        if (
+            prefix == name
+            or not prefix.endswith(".experts")
+            or f"{prefix}.".count("experts.") != 1
+            or (
+                layer.layer_name != prefix
+                and not layer.layer_name.endswith(f".{prefix}")
+            )
+        ):
+            continue
+        moe = layer.moe_config
+        placement = layer.expert_map_manager
+        num_experts = moe.num_logical_experts
+        expert_map = placement.expert_map
+        if (
+            not placement.use_ep
+            or (placement.ep_size, placement.ep_rank) != (ep_size, ep_rank)
+            or moe.moe_parallel_config.enable_eplb
+            or num_experts <= 0
+            or moe.num_experts != num_experts
+            or placement.num_fused_shared_experts
+            or placement.placement_strategy not in ("linear", "round_robin")
+            or expert_map is None
+            or expert_map.shape != (num_experts,)
+            or expert_map.device.type == "meta"
+            or (layer.quant_config and layer.quant_config.get_name() == "gpt_oss_mxfp4")
+        ):
+            continue
+
+        local_ids = compute_local_expert_ids(
+            num_experts, ep_size, ep_rank, placement.placement_strategy
+        )
+        if local_ids is None or local_ids != {
+            idx for idx, slot in enumerate(expert_map.tolist()) if slot != -1
+        }:
+            continue
+        parent = prefix.removesuffix("experts")
+        for _, checkpoint_prefix, expert_id, _ in layer.get_expert_mapping():
+            if expert_id not in local_ids:
+                for suffix in ("weight", "weight_packed"):
+                    nonlocal_weights.add(f"{parent}{checkpoint_prefix}{suffix}")
+    if not nonlocal_weights:
+        return None
+
+    def should_skip(name: str) -> bool:
+        return (
+            name.endswith((".weight", ".weight_packed"))
+            and ".experts." in name
+            and mapper.map_name(name) in nonlocal_weights
+        )
+
+    return should_skip
+
+
+def _load_filtered_weights(
+    model: nn.Module,
+    weights: Iterator[tuple[str, torch.Tensor]],
+    should_skip: Callable[[str], bool],
+) -> None:
+    started = False
+    skipped = 0
+
+    def local_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
+        nonlocal started, skipped
+        started = True
+        for name, tensor in weights:
+            if should_skip(name):
+                skipped += 1
+            else:
+                yield name, tensor
+
+    model.load_weights(local_weights())
+    if started:
+        # Finish an active stream even if the model stopped consuming it.
+        # A model that ignores the iterator must not start a RunAI stream.
+        for _ in weights:
+            pass
+        logger.info(
+            "RunAI EP weight filter: skipped %d non-local expert weights", skipped
+        )
 
 
 class RunaiModelStreamerLoader(BaseModelLoader):
@@ -281,4 +402,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into a model."""
-        model.load_weights(self.get_all_weights(model_config, model))
+        weights = self.get_all_weights(model_config, model)
+        if (should_skip := _get_ep_weight_filter(model)) is None:
+            model.load_weights(weights)
+        else:
+            _load_filtered_weights(model, weights, should_skip)

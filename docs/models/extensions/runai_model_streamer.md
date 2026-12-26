@@ -65,6 +65,17 @@ Models without a selection rule keep all files. Distributed streaming with
 pipeline parallelism also retains the full file list. This optimization does
 not change `runai_streamer_sharded`.
 
+With `--enable-ep-weight-filter` and expert parallelism, `runai_streamer`
+skips passing non-local per-expert `.weight` and `.weight_packed` tensors to
+the model during initial loading when the model opts in and its layer
+placement can be verified. Mixtral opts in for its standard checkpoint weight
+mapping, including the `gate_proj`, `up_proj`, and `down_proj` aliases.
+Quantization scales and fused expert tensors are retained. Models with
+unverified checkpoint mappings, EPLB, and elastic EP use the unfiltered path.
+The filter leaves RunAI's shard selection, stream, and tensor ownership
+unchanged, including distributed streaming; it does not reduce storage reads,
+GPU transfers, or streamer copies.
+
 ## Tunable parameters
 
 You can tune parameters using `--model-loader-extra-config`:
