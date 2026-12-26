@@ -367,6 +367,7 @@ class INCWNA16MoEScheme:
         } and check_moe_marlin_supports_layer(
             layer,
             group_size,
+            allow_tile_padding=True,
         )
 
         if use_marlin:
@@ -407,12 +408,10 @@ class INCWNA16MoEScheme:
         group_size = self.layer_config.group_size
         assert isinstance(group_size, int), "WNA16 only supports integer group_size."
 
-        use_marlin = self.layer_config.bits in (
-            4,
-            8,
-        ) and check_moe_marlin_supports_layer(
+        use_marlin = self.layer_config.bits == 4 and check_moe_marlin_supports_layer(
             layer,
             group_size,
+            allow_tile_padding=True,
         )
 
         if use_marlin:

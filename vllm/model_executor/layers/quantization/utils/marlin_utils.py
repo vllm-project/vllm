@@ -375,7 +375,9 @@ def check_moe_marlin_supports_config(
 
     if allow_tile_padding:
         supports_shape = hidden_size % 128 == 0 and (
-            group_size <= 0 or intermediate_size_per_partition % group_size == 0
+            intermediate_size_per_partition % group_size == 0
+            if group_size > 0
+            else intermediate_size_per_partition % 16 == 0
         )
     else:
         supports_shape = (
