@@ -328,6 +328,59 @@ class TestHYV3EndTokenInsideArgValue:
         assert len(tc) == 1 and tc[0]["name"] == "get_weather"
         assert json.loads(tc[0]["arguments"]) == self._expected(end_token)
 
+    def test_streaming_end_tokens_in_value_before_another_call(
+        self, hy_v3_tool_parser, mock_request
+    ):
+        # A value quoting the end token and the tool_calls end token back to
+        # back must not be mistaken for the end of the whole output: the
+        # finish check in extract_tool_calls_streaming searched the whole
+        # text, so the following call was emitted with a corrupted name.
+        end_token = hy_v3_tool_parser.tool_call_end_token
+        calls_end_token = hy_v3_tool_parser.tool_calls_end_token
+        deltas = [
+            "<tool_calls>",
+            "<tool_call>write_note<tool_sep>",
+            "<arg_key>text</arg_key>",
+            f"<arg_value>It ends with {end_token}",
+            f"{calls_end_token} like this.</arg_value>",
+            "</tool_call>",
+            "<tool_call>write_file<tool_sep>",
+            "<arg_key>path</arg_key>",
+            "<arg_value>/tmp/x</arg_value>",
+            "</tool_call>",
+            "</tool_calls>",
+        ]
+        results = _simulate_streaming(hy_v3_tool_parser, deltas, mock_request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 2
+        assert tc[0]["name"] == "write_note"
+        assert json.loads(tc[0]["arguments"]) == {
+            "text": f"It ends with {end_token}{calls_end_token} like this."
+        }
+        assert tc[1]["name"] == "write_file"
+        assert json.loads(tc[1]["arguments"]) == {"path": "/tmp/x"}
+
+    def test_streaming_tool_calls_start_token_in_value_one_delta(
+        self, hy_v3_tool_parser, mock_request
+    ):
+        # The tool_calls start token quoted inside an argument value must not
+        # be treated as a new block opening: when the whole output arrives in
+        # one delta, splitting the delta on every occurrence discarded the
+        # call itself.
+        start_token = hy_v3_tool_parser.tool_calls_start_token
+        out = (
+            "<tool_calls><tool_call>get_weather<tool_sep>"
+            "<arg_key>city</arg_key>"
+            f"<arg_value>Docs mention {start_token} here</arg_value>"
+            "</tool_call></tool_calls>"
+        )
+        results = _simulate_streaming(hy_v3_tool_parser, [out], mock_request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 1 and tc[0]["name"] == "get_weather"
+        assert json.loads(tc[0]["arguments"]) == {
+            "city": f"Docs mention {start_token} here"
+        }
+
 
 def _malformed_properties_request(properties) -> ChatCompletionRequest:
     request = Mock(spec=ChatCompletionRequest)
