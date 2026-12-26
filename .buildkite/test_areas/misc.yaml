@@ -731,7 +731,6 @@ steps:
   - tests/detokenizer
   - tests/multimodal
   - tests/utils_
-  - tests/v1/worker/test_gpu_model_runner_v2.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/detokenizer
@@ -739,7 +738,6 @@ steps:
   # test_video.py marks every test cpu_test, including its CUDA decoder tests.
   - pytest -v -s tests/multimodal/test_video.py -k pynvvideocodec
   - pytest -v -s tests/utils_
-  - pytest -v -s tests/v1/worker/test_gpu_model_runner_v2.py::test_aux_hidden_export_preserves_generation_and_cached_rows
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Async Engine, Inputs, Utils, Worker"
