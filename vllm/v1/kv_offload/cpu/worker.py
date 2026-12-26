@@ -659,6 +659,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         the rest. A backend that runs transfers out of submission order
         cannot rely on this.
         """
+        # A store fence may run while a load submit mutates this handler.
+        # Membership is a dict lookup; scanning `_transfers` is not.
+        if not any(job_id in self._job_transfers for job_id in job_ids):
+            return
         if self._fatal is not None:
             for transfer in reversed(self._transfers):
                 if transfer.job_id in job_ids:

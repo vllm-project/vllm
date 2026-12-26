@@ -613,6 +613,81 @@ def test_deferred_store_does_not_wait_for_a_slow_load_submit():
         worker.shutdown()
 
 
+def test_store_flush_does_not_wait_for_an_unrelated_load_submit():
+    """A store-only flush must fence that store without joining submit_load."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_submit(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _blocked_submit
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+
+    finished = threading.Event()
+
+    def _flush_store() -> None:
+        worker.handle_preemptions(_store_metadata(51, jobs_to_flush={51}))
+        finished.set()
+
+    thread = threading.Thread(target=_flush_store, daemon=True)
+    thread.start()
+    try:
+        assert finished.wait(timeout=1)
+        thread.join(timeout=1)
+        worker.worker.submit_store.assert_called_once()
+        worker.worker.make_compute_wait.assert_called_once_with({51})
+    finally:
+        release.set()
+        worker.shutdown()
+
+
+def test_load_flush_waits_until_that_load_is_submitted():
+    """A flush that names a load must wait until that load is submitted."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_submit(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _blocked_submit
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+
+    finished = threading.Event()
+
+    def _flush_load() -> None:
+        metadata = _empty_metadata()
+        metadata.jobs_to_flush = {11}
+        worker.handle_preemptions(metadata)
+        finished.set()
+
+    thread = threading.Thread(target=_flush_load, daemon=True)
+    thread.start()
+    try:
+        assert not finished.wait(timeout=0.3)
+        release.set()
+        assert finished.wait(timeout=2)
+        thread.join(timeout=1)
+        worker.worker.make_compute_wait.assert_called_once_with({11})
+    finally:
+        release.set()
+        worker.shutdown()
+
+
 def test_shutdown_stops_the_submit_thread_if_the_submit_wait_fails():
     """Shutdown must stop the submit thread even when the submit wait rethrows."""
     worker, _ = _make_worker(
