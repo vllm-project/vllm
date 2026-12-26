@@ -85,21 +85,27 @@ seven tokens. The target retains ownership of its caches. Explicitly set
 
 ```bash
 vllm serve Qwen/Qwen4-35B-A3B \
-  --language-model-only --enforce-eager --no-enable-prefix-caching \
+  --language-model-only --no-enable-prefix-caching \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --no-async-scheduling --max-num-seqs 1 \
   --speculative-config '{
     "method": "dflash",
     "model": "tencent/Qwen4-35B-A3B-DSpine2-b8",
     "num_speculative_tokens": 7,
-    "draft_sample_method": "greedy",
     "enable_adaptive_verification": false
   }'
 ```
 
 Use Model Runner V2, text inputs, BF16 target KV on CUDA and matching target
-and draft tensor parallel sizes. Keep pipeline, context and data parallel
-sizes at one. Set the request temperature to zero for greedy comparisons.
-The eager implementation reconstructs the target embedding and output
+and draft tensor parallel sizes. Keep pipeline and context parallel sizes at one.
+For MooncakeConnectorV2 pull, set `dspine2_replay_tokens` to 3 on both
+services. Use ngram with seven proposals on prefill and DSpine2 on decode.
+Use TP1 with one or two decode replicas, or symmetric TP2 with PP1 and DP1.
+For TP2 declare `tp_size: 2` for both `prefill` and `decode` in the connector
+extra config. Set the request temperature to zero for greedy comparisons.
+The target can replay decode graphs while the drafter runs eagerly.
+Use `--enforce-eager` to disable target graphs as well.
+The drafter reconstructs the target embedding and output
 matrices on each tensor parallel rank. Allow approximately 1.9 GiB per rank
 for these two matrices when using sharded target weights.
 

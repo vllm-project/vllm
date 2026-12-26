@@ -272,6 +272,41 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
         check_dspine_lm_head(SimpleNamespace(quant_method=object()))
 
 
+@pytest.mark.parametrize("target_eager", [False, True])
+def test_dspine2_preserves_target_execution_mode(target_eager):
+    from vllm.config.compilation import CUDAGraphMode
+
+    spec = SimpleNamespace(
+        draft_tensor_parallel_size=2,
+        enable_adaptive_verification=False,
+        draft_early_exit=False,
+        uses_dynamic_speculative_decoding=lambda: False,
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            tensor_parallel_size=2,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
+        scheduler_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enforce_eager=target_eager),
+        lora_config=None,
+    )
+    DSpine2SpeculatorConfig(spec).verify_and_update_config(config)
+    assert config.model_config.enforce_eager is target_eager
+    assert spec.enforce_eager
+    mode = CUDAGraphMode.NONE if target_eager else CUDAGraphMode.FULL_DECODE_ONLY
+    worker = object.__new__(DSpine2Speculator)
+    worker.init_cudagraph_manager(mode)
+    worker.capture()
+
+
 @pytest.mark.parametrize(
     "pp, dp, reason",
     [
@@ -300,11 +335,12 @@ def test_dspine2_needs_local_target_state(pp, dp, reason):
         DSpine2SpeculatorConfig(SimpleNamespace()).verify_and_update_config(config)
 
 
-def test_dspine2_mooncake_decode_replays_local_suffix():
+@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 2), (2, 1)])
+def test_dspine2_mooncake_decode_replays_local_suffix(tp, dp):
     from vllm.config.kv_transfer import KVTransferConfig
 
     spec = SimpleNamespace(
-        draft_tensor_parallel_size=1,
+        draft_tensor_parallel_size=tp,
         enable_adaptive_verification=False,
         draft_early_exit=False,
         uses_dynamic_speculative_decoding=lambda: False,
@@ -314,8 +350,8 @@ def test_dspine2_mooncake_decode_replays_local_suffix():
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
-            data_parallel_size=2,
-            tensor_parallel_size=1,
+            data_parallel_size=dp,
+            tensor_parallel_size=tp,
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
         ),
@@ -326,14 +362,19 @@ def test_dspine2_mooncake_decode_replays_local_suffix():
         ),
         cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         scheduler_config=SimpleNamespace(),
-        model_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enforce_eager=False),
         lora_config=None,
     )
     dspine = DSpine2SpeculatorConfig(spec)
     dspine.verify_and_update_config(config)
-    assert config.model_config.enforce_eager
+    assert not config.model_config.enforce_eager
+    assert spec.enforce_eager
     assert not config.cache_config.enable_prefix_caching
     assert not config.scheduler_config.async_scheduling
+    config.parallel_config.data_parallel_size = 2 if tp == 2 else 3
+    with pytest.raises(NotImplementedError, match="data_parallel_size"):
+        dspine.verify_and_update_config(config)
+    config.parallel_config.data_parallel_size = dp
     config.kv_transfer_config.kv_connector_extra_config["use_layerwise"] = True
     with pytest.raises(NotImplementedError, match="pull"):
         dspine.verify_and_update_config(config)

@@ -316,11 +316,8 @@ class DSpine2Speculator(DraftModelSpeculator):
             self._kv_group_by_qsa_lid[lid] = gid
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        if cudagraph_mode != CUDAGraphMode.NONE:
-            raise NotImplementedError(
-                "Qwen4 DSpine2 first version supports eager execution only; "
-                f"got cudagraph_mode={cudagraph_mode}."
-            )
+        # MRV2 passes the target mode here. Drafting stays eager after replay.
+        return
 
     def capture(self) -> None:
         return
