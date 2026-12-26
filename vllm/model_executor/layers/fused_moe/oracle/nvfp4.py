@@ -394,7 +394,7 @@ def convert_to_nvfp4_moe_kernel_format(
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
     # These backends do not read the checkpoint's activation scales, or (MoE-EP on
-    # SM107) refuse uncalibrated ones on all ranks together.
+    # SM107) refuse non-finite ones on all ranks together.
     if not use_a16 and nvfp4_backend not in (
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.HUMMING,

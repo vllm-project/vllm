@@ -1057,7 +1057,10 @@ def _nvfp4_routed_experts() -> RoutedExperts:
 
 
 def _convert_nvfp4_activation_scales(
-    backend: NvFp4MoeBackend, a13_scale: list[list[float]], a2_scale: list[float]
+    backend: NvFp4MoeBackend,
+    a13_scale: list[list[float]],
+    a2_scale: list[float],
+    use_a16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The activation scales `backend` gets, converted with zero weights."""
     fp8 = torch.float8_e4m3fn
@@ -1078,6 +1081,7 @@ def _convert_nvfp4_activation_scales(
             w2_scale_2=torch.ones(4),
             a2_scale=torch.tensor(a2_scale),
             is_act_and_mul=True,
+            use_a16=use_a16,
         )
     return out[3].cpu(), out[7].cpu()
 
@@ -1126,12 +1130,21 @@ def test_nvfp4_uncalibrated_activation_scales_are_refused(
         )
 
 
-def test_nvfp4_activation_scales_a_backend_does_not_read_are_not_refused(
-    default_vllm_config, monkeypatch
+@pytest.mark.parametrize(
+    "backend,use_a16",
+    [
+        (NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, False),
+        (NvFp4MoeBackend.B12X, True),
+    ],
+)
+def test_nvfp4_moe_ep_and_w4a16_activation_scales_are_left_alone(
+    default_vllm_config, monkeypatch, backend, use_a16
 ):
+    if backend == NvFp4MoeBackend.B12X and not current_platform.is_cuda():
+        pytest.skip("the block-scale swizzle needs CUDA")
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
     a13, a2 = _convert_nvfp4_activation_scales(
-        NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, [[nan, nan]] * 4, [nan] * 4
+        backend, [[nan, nan]] * 4, [nan] * 4, use_a16
     )
     assert bool(a13.isnan().all() and a2.isnan().all())
 
