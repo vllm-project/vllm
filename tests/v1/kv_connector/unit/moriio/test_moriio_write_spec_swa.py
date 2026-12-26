@@ -29,6 +29,14 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from ..utils import (
+    create_model_runner_output,
+    create_request,
+    create_scheduler,
+    create_vllm_config,
+    make_kv_cache_config,
+)
+
 moriio_connector = importlib.import_module(
     "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector"
 )
@@ -405,3 +413,47 @@ def test_write_load_backoff_off(kv_role, case):
         config,
     )
     assert scheduler._write_load_backoff == 0
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("n", [46, 47, 48, 63])
+def test_write_prefill_holds_every_block_it_sends(n, mode):
+    """The decode computes the last prompt token, whose window starts one
+    position before that of the next token. With 16-token blocks and a window
+    of 32, the finished prefill released that block at n = 47 and 63, although
+    the write can still be waiting for the decode's allocation."""
+    vllm_config = create_vllm_config(
+        kv_connector="MoRIIOConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"read_mode": False, "host_ip": "127.0.0.1"},
+        disable_hybrid_kv_cache_manager=False,
+    )
+    vllm_config.cache_config.prefix_caching_mode = mode
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=100,
+        kv_cache_config=make_kv_cache_config(16, swa_enabled=True, sw_size=32),
+    )
+    try:
+        request = create_request(num_tokens=n, do_remote_decode=True)
+        request.kv_transfer_params.update(
+            transfer_id="t",
+            remote_engine_id="",
+            remote_block_ids=[],
+            remote_host="127.0.0.1",
+            remote_handshake_port=6001,
+            remote_notify_port=6002,
+        )
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        connector_metadata = output.kv_connector_metadata
+        assert isinstance(connector_metadata, moriio_common.MoRIIOConnectorMetadata)
+        (meta,) = connector_metadata.reqs_to_save.values()
+        scheduler.update_from_output(output, create_model_runner_output([request]))
+        assert request.is_finished()
+        held = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        for sent_ids, held_ids in zip(meta.local_block_ids, held, strict=True):
+            assert set(sent_ids) <= set(held_ids)
+    finally:
+        scheduler.shutdown()

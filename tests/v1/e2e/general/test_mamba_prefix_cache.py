@@ -1096,3 +1096,71 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         del engine
         torch.accelerator.empty_cache()
         cleanup_dist_env_and_memory()
+
+
+def test_snapshot_mode_matches_block_mode(vllm_runner, monkeypatch):
+    """Multi-turn sessions of a hybrid model through `LLM`. With room for every
+    session, snapshot mode hits and generates exactly like block mode. With a
+    quarter less room it evicts, still hits, keeps outputs close to a run
+    without prefix caching, and releases all request references."""
+    from tests.models.utils import check_logprobs_close
+    from tests.v1.core.prefix_cache.snapshot_cache_utils import check_cache
+
+    # In-process engine, so the test can check the snapshot index.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    params = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
+    turns, prompts = [], [[] for _ in range(4)]
+    for turn in range(3):
+        prompts = [
+            p + [1000 + 100 * s + turn] * (1200 if turn == 0 else 400) + [7] * 32
+            for s, p in enumerate(prompts)
+        ]
+        turns.append(prompts)
+
+    def run(**kwargs):
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B",
+            max_model_len=4096,
+            enforce_eager=True,
+            gpu_memory_utilization=0.4,
+            **kwargs,
+        ) as runner:
+            llm = runner.get_llm()
+            results = [
+                (
+                    (
+                        list(o.outputs[0].token_ids),
+                        o.outputs[0].text,
+                        o.outputs[0].logprobs,
+                    ),
+                    o.num_cached_tokens,
+                )
+                for prompts in turns
+                for o in llm.generate(
+                    [TokensPrompt(prompt_token_ids=p) for p in prompts],
+                    params,
+                    use_tqdm=False,
+                )
+            ]
+            manager = llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_manager
+            if cache := manager.snapshot_cache:
+                check_cache(cache, quiescent=True)
+                assert all(b.is_null or b.ref_cnt == 0 for b in cache.pools[0].blocks)
+                results.append(sum(b.cache_ref_cnt > 0 for b in cache.pools[0].blocks))
+            return results
+
+    reference = run(enable_prefix_caching=False)
+    block = run(enable_prefix_caching=True, prefix_caching_mode="block")
+    *snapshot, num_cached = run(enable_prefix_caching=True)
+    ids = lambda results: [(out[0], hit) for out, hit in results]  # noqa: E731
+    assert ids(snapshot) == ids(block) and sum(hit for _, hit in snapshot) > 0
+    *pressure, _ = run(
+        enable_prefix_caching=True, num_gpu_blocks_override=num_cached * 3 // 4
+    )
+    assert 0 < sum(hit for _, hit in pressure) < sum(hit for _, hit in snapshot)
+    check_logprobs_close(
+        outputs_0_lst=[out for out, _ in reference],
+        outputs_1_lst=[out for out, _ in pressure],
+        name_0="no_prefix_caching",
+        name_1="snapshot_under_pressure",
+    )

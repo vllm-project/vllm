@@ -163,6 +163,11 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
+    # Snapshots that hold it, or 1 for a cached drafter block, independent of active
+    # requests.
+    cache_ref_cnt: int = field(default=0, kw_only=True, compare=False)
+    # When it last went idle, in a pool with drafter blocks: see `SnapshotCache`.
+    idle_since: int = field(default=0, repr=False, compare=False, kw_only=True)
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True
@@ -282,7 +287,8 @@ class FreeKVCacheBlockQueue:
         #
         # The implementation guaranteed that the fake head and tail
         # are NEVER got popped, so we could safely assume each real blocks
-        # in the queue has prev and next blocks.
+        # in the queue has prev and next blocks. Compare with the tail to stop:
+        # snapshot mode links it to the idle cached blocks.
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
         # First block inserted via append/append_n (the cached/evict-last tail).
@@ -529,19 +535,7 @@ class FreeKVCacheBlockQueue:
             A list of free blocks.
 
         """
-        ret = []
-        if self.fake_free_list_head.next_free_block is None:
-            raise RuntimeError(
-                "next_free_block of fake_free_list_head should always exist"
-            )
-        # Start from the first block
-        curr_block: KVCacheBlock = self.fake_free_list_head.next_free_block
-        # As long as next_free_block is available, we haven't reached to
-        # the fake tail yet.
-        while curr_block.next_free_block is not None:
-            ret.append(curr_block)
-            curr_block = curr_block.next_free_block
-        return ret
+        return list(self.iter_blocks_after(None))
 
     def iter_blocks_after(
         self,

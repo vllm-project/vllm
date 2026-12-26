@@ -304,6 +304,10 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             self.scheduler_manager.bind_kv_cache_manager(kv_cache_manager)
 
+    def on_new_request(self, request: "Request") -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.on_new_request(request)
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",

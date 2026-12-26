@@ -275,16 +275,40 @@ the GPU pool, long before the host pool fills. With
 caching and splits the budget between the HiSparse host pool and the indexer
 tier so that both hold the same tokens.
 
+On models with recurrent layers there is no such tier, and the host pool gets the
+whole budget. The tier would not store the recurrent states, and without the state
+at its end a prefix cannot be resumed. A hit then needs the prefix's indexer KV and
+states in the GPU pool, and an explicit `OffloadingConnector` loads nothing.
+
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
 runs with prefix caching but without an `OffloadingConnector` or
-`MooncakeStoreConnector`.
+`MooncakeStoreConnector`, except on models with recurrent layers.
 
 The two prefix sources can have different hit lengths. When the HiSparse host
 prefix extends beyond the device indexer prefix, the scheduler asks
 `OffloadingConnector` to restore only the missing indexer suffix, capped at the
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share.
+
+## Snapshot prefix caching
+
+On models with recurrent layers, HiSparse uses
+[snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode) by
+default, within the
+[limits of KV connectors](../features/automatic_prefix_caching.md#supported-setups).
+A snapshot then spans both pools: main KV in the host pool, indexer KV and recurrent
+states in the GPU pool:
+
+- A snapshot appears when every host page up to its position is published, by any
+  request: a new state need not wait if others computed the same prefix. Until
+  then its state is leased, and after the request is freed its indexer KV too.
+- Blocks of an evicted snapshot stay cached until their pool reuses them. A state
+  whose host KV was evicted serves again once that KV is recomputed and published.
+- The pools are reset together or not at all.
+
+Without recurrent layers, with sliding-window groups, or with a DFlash-family
+drafter, HiSparse uses block mode.
 
 ## Write-back transaction
 
@@ -397,6 +421,7 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | `HiSparseConnector` | `KVConnectorBase_V1`, `SupportsHMA` | scheduler/worker metadata and lifecycle boundary |
 | `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once host-synced |
 | `HiSparseDeviceManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
+| `HiSparseSnapshotCoordinator` | `SnapshotKVCacheCoordinator` | commits a snapshot once its host pages are published |
 | `HiSparseHotManager` | `SingleTypeKVCacheManager` | allocates a request's hot buffer once it must read from host |
 | `PagedCacheView` | immutable data object | shared device/hot HMA tensor binding |
 | `HiSparseConnectorWorker` | connector-owned worker component | worker-wide transfer scheduling |

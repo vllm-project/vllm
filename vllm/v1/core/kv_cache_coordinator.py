@@ -5,6 +5,8 @@ from collections.abc import Sequence
 from itertools import chain
 from operator import itemgetter
 
+from vllm.config.cache import PrefixCachingMode
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -29,6 +31,8 @@ from vllm.v1.kv_cache_interface import (
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def _validate_prefix_cache_retention_interval(
@@ -373,7 +377,7 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+        self, request: Request, computed_blocks: tuple[Sequence[KVCacheBlock], ...]
     ) -> None:
         for group_idx, group_blocks in enumerate(computed_blocks):
             if group_blocks:
@@ -941,6 +945,10 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         """
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
+        # With hash lookahead, the last blocks may not have a hash yet.
+        max_cache_hit_length = min(
+            max_cache_hit_length, len(block_hashes) * self.hash_block_size
+        )
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
@@ -978,7 +986,27 @@ def get_kv_cache_coordinator(
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
     allow_partial_hash_hits: bool = True,
+    prefix_caching_mode: PrefixCachingMode = "block",
 ) -> KVCacheCoordinator:
+    coordinator_cls: type[HybridKVCacheCoordinator] = HybridKVCacheCoordinator
+    if enable_caching and prefix_caching_mode == "snapshot":
+        from vllm.v1.core.snapshot_kv_cache_coordinator import (
+            SnapshotKVCacheCoordinator,
+            snapshot_layout_error,
+        )
+
+        groups = kv_cache_config.kv_cache_groups
+        if reason := snapshot_layout_error(groups):
+            logger.warning_once(
+                "Using block prefix caching: snapshots do not support %s yet.", reason
+            )
+        else:
+            logger.info_once("Using snapshot prefix caching.")
+            coordinator_cls = SnapshotKVCacheCoordinator
+            if any(group.host_resident for group in groups):
+                from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
+
+                coordinator_cls = HiSparseSnapshotCoordinator
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,
@@ -991,7 +1019,10 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    if len(kv_cache_config.kv_cache_groups) == 1:
+    if (
+        len(kv_cache_config.kv_cache_groups) == 1
+        and coordinator_cls is HybridKVCacheCoordinator
+    ):
         return UnitaryKVCacheCoordinator(
             kv_cache_config,
             max_model_len,
@@ -1004,7 +1035,7 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    return HybridKVCacheCoordinator(
+    return coordinator_cls(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,

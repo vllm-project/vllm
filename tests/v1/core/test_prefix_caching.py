@@ -84,7 +84,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    mamba_layer,
+    new_kv_cache_group,
+    new_mamba_layer,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -622,6 +627,23 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     connector.bind_kv_cache_manager(manager)
     assert num_local == 0
     assert connector._max_loadable_tokens(resumed, num_local) == 0
+
+
+def test_hisparse_indexer_offload_never_resumes_past_recurrent_states():
+    """Attention KV can be reused at any shorter length. A state cannot, and
+    the indexer tier does not restore states."""
+    config = make_hisparse_kv_cache_config(32, 16)
+    layer = new_mamba_layer(enable_prefix_caching=True, block_size=HISPARSE_BLOCK_SIZE)
+    config.kv_cache_groups.append(new_kv_cache_group(["mamba"], layer))
+    connector = object.__new__(OffloadingConnector)
+    connector._kv_cache_config = config
+    connector.connector_scheduler = None
+    manager = MagicMock()
+    # Every other group covers 48 tokens, but the state is only at 48.
+    manager.get_num_cached_tokens_per_group.return_value = (48, 0, 0, 0, 48)
+    connector.bind_kv_cache_manager(manager)
+    request = make_request("0", list(range(64)), HISPARSE_BLOCK_SIZE, sha256)
+    assert connector._max_loadable_tokens(request, 0) == 0
 
 
 @pytest.mark.parametrize("nested", [False, True])

@@ -206,6 +206,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if not self._bounding_group_ids:
             return None
+        if self._kv_cache_config.has_mamba_layers:
+            # A recurrent state covers only its own position, not the shorter
+            # prefix a load can end at, and this tier does not store states.
+            return 0
         assert self._kv_cache_manager is not None
         per_group_hits = self._kv_cache_manager.get_num_cached_tokens_per_group(request)
         bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)

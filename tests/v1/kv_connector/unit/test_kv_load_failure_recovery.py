@@ -675,6 +675,7 @@ def _multi_group_sync_load_scheduler(policy: str, *requests: Request) -> Schedul
     for request in requests:
         scheduler.add_request(request=request)
     scheduler.connector = _HMAMockConnector()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = (0, 1)
     scheduler.connector.get_external_cache_hit_sources.side_effect = (
         create_mock_connector().get_external_cache_hit_sources.side_effect
     )
@@ -887,9 +888,9 @@ def test_sync_load_failure_of_a_request_preempted_before_its_output(policy: str)
 
     scheduler_output = scheduler.schedule()
     loaded = scheduler.kv_cache_manager.get_block_ids(failed.request_id)
+    assert _cached(scheduler, loaded)
     scheduler.running.remove(failed)
     scheduler._preempt_request(failed, time.monotonic())
-    assert _cached(scheduler, loaded)
 
     scheduler.update_from_output(
         scheduler_output,

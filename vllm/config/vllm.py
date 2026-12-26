@@ -1361,6 +1361,11 @@ class VllmConfig:
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
 
+    def _can_offload_indexer(self) -> bool:
+        """An indexer offload tier does not store recurrent states, and without them
+        its prefixes cannot be resumed."""
+        return self.model_config is None or not self.model_config.is_hybrid
+
     def _build_hisparse_kv_transfer_config(self) -> None:
         """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`, with
         an indexer offload tier sharing the budget under prefix caching, next
@@ -1402,7 +1407,7 @@ class VllmConfig:
                 },
             }
         ]
-        if self.cache_config.enable_prefix_caching:
+        if self.cache_config.enable_prefix_caching and self._can_offload_indexer():
             connectors.append(
                 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
             )
@@ -1558,6 +1563,28 @@ class VllmConfig:
             "routes KV allocations through CuMemAllocator's pool, where "
             "expandable_segments is automatically disabled)."
         )
+
+    def _verify_prefix_caching_mode(self) -> None:
+        """Resolve connector support before the layout is known."""
+        cache = self.cache_config
+        if cache.prefix_caching_mode == "block" or not cache.enable_prefix_caching:
+            return
+        transfer = self.kv_transfer_config
+        spec = self.speculative_config
+        if (
+            transfer is None
+            or not transfer.kv_connector
+            or spec is None
+            # Loads leave holes in the window of a drafter that projects its context KV.
+            or not spec.speculator_config.projects_context_kv
+        ):
+            return
+        logger.warning_once(
+            "Using block prefix caching: snapshots do not support this drafter "
+            "with %s yet.",
+            transfer.kv_connector,
+        )
+        cache.prefix_caching_mode = "block"
 
     def _verify_sampling_replay_config(self) -> None:
         model_config = self.model_config
@@ -2580,6 +2607,7 @@ class VllmConfig:
         if (
             self.attention_config.hisparse_config is not None
             and self.cache_config.enable_prefix_caching
+            and self._can_offload_indexer()
             and self.kv_transfer_config is not None
             and not self.kv_transfer_config.has_connector("OffloadingConnector")
             and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
@@ -2696,6 +2724,7 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
+        self._verify_prefix_caching_mode()
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")

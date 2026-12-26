@@ -3,9 +3,9 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
 
+SnapshotStorage = Literal["prefix", "window", "checkpoint", "tail"]
+
 
 class SingleTypeKVCacheManager(ABC):
     """An abstract base class for a manager that handle the kv cache management
@@ -54,6 +56,10 @@ class SingleTypeKVCacheManager(ABC):
         """The manager's allocation parameters; managers without any inherit
         this empty set. Subclasses must stay frozen dataclasses so configs
         hash and compare by value."""
+
+    # How snapshot mode stores this group's data; subclasses opt in.
+    snapshot_storage: ClassVar[SnapshotStorage | None] = None
+    on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
 
     # Whether the worker computes a per-token slot mapping for the group. Groups
     # that address their pages themselves (raw storage, ring buffers) take none.
@@ -78,6 +84,14 @@ class SingleTypeKVCacheManager(ABC):
     def layer_config(cls, spec: KVCacheSpec, **params: Any) -> KVCacheLayerConfig:
         """A layer whose KV cache this manager allocates with `Params(**params)`."""
         return KVCacheLayerConfig(cls.config(**params), spec)
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
+    ) -> int:
+        """How far back from a hit this group needs cached context to resume.
+        Zero means the remaining prefill provides all of it."""
+        return hit_length
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -256,11 +270,11 @@ class SingleTypeKVCacheManager(ABC):
         # block table is not append-only (interior states are
         # nulled/freed and speculative blocks relocate in place), so a
         # connector cannot resolve its state blocks positionally. Record
-        # (request, group, block, exact token boundary) for each committed
+        # (request, group, block, exact token boundary, key) for each committed
         # boundary state so a connector can offload the right block under the
         # right hash. Populated only by mamba.
         self._pending_boundary_state_offloads: list[
-            tuple[str, int, KVCacheBlock, int]
+            tuple[str, int, KVCacheBlock, int, BlockHashWithGroupId | None]
         ] = []
 
     @classmethod
@@ -616,7 +630,9 @@ class SingleTypeKVCacheManager(ABC):
         """
         pending = self._pending_boundary_state_offloads
         self._pending_boundary_state_offloads = []
-        return pending
+        # A state offered after the last step can be recycled and reused in this
+        # one. Its block then has another key.
+        return [entry[:4] for entry in pending if entry[2].block_hash == entry[4]]
 
     def finalize_partial_tail_offload(
         self,
@@ -905,6 +921,8 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
+    snapshot_storage = "prefix"
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @classmethod
@@ -1098,6 +1116,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    snapshot_storage: ClassVar[SnapshotStorage | None] = "window"
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1119,6 +1139,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         writes its KV in one launch and reads it in a later one. A state one
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
+    ) -> int:
+        return cls.sliding_window_reach(config)
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1253,6 +1279,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
 
     def new_step_starts(self) -> None:
+        super().new_step_starts()
         self.cached_block_ids_this_step.clear()
 
     @classmethod
@@ -1582,6 +1609,8 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
     activations.
     """
 
+    snapshot_storage = "window"
+
     @classmethod
     def _max_boundary_blocks(
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
@@ -1687,6 +1716,16 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     `[L - sliding_window + 1, h)`: the drafter reads only past the last target
     token, and everything from `h` on is recomputed.
     """
+
+    snapshot_storage = "tail"
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
+    ) -> int:
+        # The drafter first reads its window after the remaining prefill.
+        reach = cls.sliding_window_reach(config)
+        return max(0, reach - (num_request_tokens - hit_length))
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
@@ -1909,9 +1948,18 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
+    snapshot_storage = "window"
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
+    ) -> int:
+        assert isinstance(config.params, ChunkedLocalAttentionManager.Params)
+        return hit_length % config.params.attention_chunk_size
 
     @classmethod
     def max_admission_blocks(
@@ -2084,6 +2132,8 @@ class MambaManager(SingleTypeKVCacheManager):
         Interior prefill checkpoints are exported to detached blocks outside
         `req_to_blocks` so `req_to_blocks[i]` never aliases another block's state.
     """
+
+    snapshot_storage = "checkpoint"
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
@@ -2576,10 +2626,13 @@ class MambaManager(SingleTypeKVCacheManager):
                 + int(has_partial_hit)
                 + int(checkpoint_position > 0)
             )
-            num_evictable_computed_blocks = self._get_num_evictable_blocks(
-                new_computed_blocks
-            )
-            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
+            # A Mamba hit is null padding followed by at most one state.
+            # Only that state can leave the free queue when touched.
+            if new_computed_blocks:
+                state = new_computed_blocks[-1]
+                if not state.is_null and state.ref_cnt == 0:
+                    num_new_blocks += 1
+            return num_new_blocks + num_external_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -2672,6 +2725,9 @@ class MambaManager(SingleTypeKVCacheManager):
                     # overwrites source_block.
                     assert req_blocks[block_idx] is source_block
                     self.block_pool.move_block_hashes(source_block, cow_block)
+                    if self.on_checkpoint is not None:
+                        # HiSparse leases the state, now in `cow_block`.
+                        self._record_tip(request_id, cow_block)
                     self._pending_cow_copies.append((source_block, cow_block))
                     source_block.ref_cnt += 1
                     producer_tail = self._producer_partial_tail_reqs.pop(
@@ -2689,6 +2745,7 @@ class MambaManager(SingleTypeKVCacheManager):
                                 self.kv_cache_group_id,
                                 cow_block,
                                 boundary_tokens,
+                                cow_block.block_hash,
                             )
                         )
                 else:
@@ -2829,9 +2886,15 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 pending_ckpt := self._pending_prefill_checkpoints.pop(request_id, None)
             ) is not None:
-                self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
+                self.block_pool.evict_blocks({pending_ckpt[1].block_id})
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
+    ) -> int:
+        return 1
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2844,7 +2907,13 @@ class MambaManager(SingleTypeKVCacheManager):
         assert block.block_hash is not None and block.block_hash_num_tokens is not None
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
-            (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
+            (
+                request_id,
+                self.kv_cache_group_id,
+                block,
+                block.block_hash_num_tokens,
+                block.block_hash,
+            )
         )
 
     def cache_blocks(
@@ -2895,12 +2964,19 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state."""
-        if self.keep_decode_resume_state:
+        # A preempted prefill resumes at the end of its last chunk.
+        preempted = (
+            self.on_checkpoint is not None
+            and request.status == RequestStatus.PREEMPTED
+            and request.num_processed_tokens < request.num_prompt_tokens
+            and request.num_processed_tokens % self.scheduler_block_size == 0
+        )
+        if self.keep_decode_resume_state or preempted:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
                 request.request_id,
                 max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                request.num_prompt_tokens,
+                0 if preempted else request.num_prompt_tokens,
             )
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size
@@ -2927,11 +3003,24 @@ class MambaManager(SingleTypeKVCacheManager):
         """Cache the held latest decode-crossed boundary state and deprioritize
         superseded states."""
         self.cache_retained_blocks(request)
-        if self.enable_caching:
+        if self.on_checkpoint is not None:
+            # An earlier eviction may have dropped the cache's last hold on
+            # the completed boundary while the request still owned it.
+            end = round_down(request.num_processed_tokens, self.scheduler_block_size)
+            table = self.req_to_blocks.get(request.request_id, ())
+            i = end // self.block_size - 1
+            if 0 <= i < len(table) and table[i].block_hash_num_tokens == end:
+                self._record_tip(request.request_id, table[i])
+        elif self.enable_caching:
             self._deprioritize_superseded_state(request)
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
+            return
+        if self.on_checkpoint is not None:
+            self.on_checkpoint(
+                request_id, self.kv_cache_group_id, block.block_hash_num_tokens, block
+            )
             return
         prev = self._req_tip.get(request_id)
         if prev is None or block.block_hash_num_tokens > prev[0]:
@@ -3051,7 +3140,10 @@ class MambaManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
-        if partial_hash is not None:
+        if partial_hash is not None and (
+            self.on_checkpoint is None
+            or block_idx >= self.num_cached_block.get(request.request_id, 0)
+        ):
             self._record_tip(request.request_id, source_block)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
@@ -3158,6 +3250,7 @@ class HiSparseHostManager(FullAttentionManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
+    snapshot_storage = "prefix"
 
     coordinator: "HiSparseCoordinator | None" = None
     # The host tier keeps prefixes the device groups have already lost.

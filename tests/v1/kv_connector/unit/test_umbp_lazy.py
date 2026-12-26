@@ -468,6 +468,8 @@ def test_lazy_offload_rescans_after_pinning_the_window(lazy_scheduler):
 def test_lazy_offload_does_not_store_running_requests(lazy_scheduler, lazy):
     """Eager mode stores each prefill chunk; lazy mode waits for the free queue."""
     scheduler, pool = lazy_scheduler(lazy_offload=lazy)
+    # The lazy scan can then still store what a snapshot cache evicted.
+    assert pool.keep_evicted_keys == lazy
     request = _request("r", 3)
     blocks = pool.get_new_blocks(3)
     scheduler.update_state_after_alloc(request, KVCacheBlocks((blocks[:1],)), 0)

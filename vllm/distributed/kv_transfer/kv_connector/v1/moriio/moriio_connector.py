@@ -352,6 +352,13 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_transfer_polling(self) -> bool:
         return True
 
+    @property
+    def num_receiver_computed_tokens(self) -> int:
+        sched = self.connector_scheduler
+        if sched is None or not sched.is_producer:
+            return 0
+        return sched._write_load_backoff
+
     def __init__(
         self,
         vllm_config: VllmConfig,

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from itertools import groupby, islice
 from operator import attrgetter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -33,8 +35,12 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.request import Request
 
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
+
 logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
+EvictedKeys = tuple[BlockHashWithGroupId, tuple[BlockHashWithGroupId, ...], int | None]
 
 
 class BlockHashToBlockMap:
@@ -69,6 +75,27 @@ class BlockHashToBlockMap:
         """Gets any block with the given block hash key."""
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
+
+    def get_held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
+        """Gets the block with the given key that a snapshot holds."""
+        block = self.get_one_block(key)
+        if block is None or block.cache_ref_cnt:
+            return block
+        copies = map(self._blocks.__getitem__, self._dup_ids.get(key, ()))
+        return next((copy for copy in copies if copy.cache_ref_cnt), None)
+
+    def get_used_copies(self) -> dict[int, KVCacheBlock]:
+        """Gets, by ID of each idle block that a snapshot holds, a block with the
+        same main key that a request uses."""
+        copies = {}
+        for key, ids in self._dup_ids.items():
+            blocks = [self._blocks[block_id] for block_id in ids]
+            if used := next((b for b in blocks if b.ref_cnt), None):
+                for b in blocks:
+                    # Under its other keys, a block can differ in its later tokens.
+                    if b.cache_ref_cnt and not b.ref_cnt and b.block_hash == key:
+                        copies[b.block_id] = used
+        return copies
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
@@ -178,6 +205,34 @@ class BlockPool:
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
+        self.prefix_cache: SnapshotCache | None = None
+        # Evicts from the prefix cache until so many blocks can be allocated.
+        self.make_room: Callable[[BlockPool, int], None] | None = None
+        # Idle blocks the prefix cache holds, stored ones first, then as they went idle:
+        # counted as free, linked through the free-queue slots.
+        self.cached_idle_queue = FreeKVCacheBlockQueue([])
+        # Set by connectors that read block keys to store them: remember the keys
+        # (primary, secondary) and tokens of evicted blocks until they are reused.
+        # They serve no hits.
+        self.keep_evicted_keys = False
+        self.evicted_keys: dict[int, EvictedKeys] = {}
+        # Per key, the `BlockRemoved` events to emit once its last copy goes.
+        self._deferred_removals: Counter[BlockHashWithGroupId] = Counter()
+
+    def block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
+        """Every prefix-cache key of `block`."""
+        if block.block_hash is None:
+            return []
+        extra = self.cached_block_hashes_by_block.get(block.block_id, ())
+        return [block.block_hash, *extra]
+
+    def get_cached_block_for_group(
+        self, block_hash: BlockHash, group_id: int
+    ) -> KVCacheBlock | None:
+        """Look up one group without building a multi-group block table."""
+        key = make_block_hash_with_group_id(block_hash, group_id)
+        return self.cached_block_hash_to_block.get_one_block(key)
+
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
@@ -208,7 +263,8 @@ class BlockPool:
 
     def new_step_starts(self) -> None:
         """Mark all blocks cached in prior steps as materialized on device."""
-        self._unmaterialized_block_ids.clear()
+        # A new set: the scheduler keeps the old one while its step is in flight.
+        self._unmaterialized_block_ids = set()
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
         """Whether `block` was newly cached in the current step and does not
@@ -259,16 +315,40 @@ class BlockPool:
             return
         new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
         assert block_mask is None or len(block_mask) == len(new_full_blocks)
+        if self.prefix_cache is not None and self.enable_kv_cache_events:
+            # Report each range without gaps in an event of its own.
+            stored = [
+                not blk.is_null and (block_mask is None or block_mask[i])
+                for i, blk in enumerate(new_full_blocks)
+            ]
+            if not all(stored):
+                end = num_cached_blocks
+                for is_stored, run in groupby(stored):
+                    start, end = end, end + len(list(run))
+                    if not is_stored:
+                        continue
+                    self.cache_full_blocks(
+                        request,
+                        blocks,
+                        start,
+                        end,
+                        block_size,
+                        kv_cache_group_id,
+                        materialized=materialized,
+                    )
+                return
         block_hashes = resolve_block_hashes(
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
+        new_block_hashes = block_hashes[num_cached_blocks:num_full_blocks]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+        cache = self.prefix_cache
+        is_draft = cache is not None and kv_cache_group_id in cache.layout.tail_groups
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix caching.
@@ -287,13 +367,14 @@ class BlockPool:
                     blk.block_hash_num_tokens is not None
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
-                removed_hashes = self._remove_cached_block_hashes(blk)
+                removed_hashes = self._remove_cached_block_hashes(blk, rekey=True)
                 self._emit_block_removed_events(removed_hashes)
-            self._insert_block_hash(
-                block_hash_with_group_id,
-                blk,
-                num_tokens=num_hash_tokens,
-            )
+            # Both a fresh block and a promoted tail now have no primary key.
+            blk.set_block_hash(block_hash_with_group_id, num_hash_tokens)
+            self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
+            if is_draft:
+                # No snapshot holds it.
+                blk.cache_ref_cnt = 1
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
             if new_hashes is not None:
@@ -403,6 +484,7 @@ class BlockPool:
         num_cached_blocks: int,
         block_size: int,
         kv_cache_group_id: int,
+        start_block: int = 0,
     ) -> None:
         """Generate BlockStored events for blocks reused from prefix cache.
 
@@ -415,6 +497,7 @@ class BlockPool:
             num_cached_blocks: Number of blocks that were cache hits.
             block_size: Number of tokens per block.
             kv_cache_group_id: The KV cache group ID.
+            start_block: First reused block after any skipped prefix.
 
         """
         if not self.enable_kv_cache_events or num_cached_blocks == 0:
@@ -431,7 +514,7 @@ class BlockPool:
             [] if self.num_hash_lookahead_tokens else None
         )
         curr_mm_idx = 0
-        for i in range(num_cached_blocks):
+        for i in range(start_block, start_block + num_cached_blocks):
             block_start = i * block_size
             block_end = block_start + block_size
             cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
@@ -447,11 +530,11 @@ class BlockPool:
         if not cached_hashes:
             return
 
-        # Prefix-cache hits always form a contiguous prefix starting at block 0,
-        # so the first (and thus the whole group's) parent block hash is None.
         parent_block_hash: ExternalBlockHash | None = None
-        start_token_idx = 0
-        end_token_idx = num_cached_blocks * block_size
+        if start_block:
+            parent_block_hash = maybe_convert_block_hash(block_hashes[start_block - 1])
+        start_token_idx = start_block * block_size
+        end_token_idx = start_token_idx + num_cached_blocks * block_size
 
         logger.debug(
             "EmitCachedBlock event: block_size=%d, "
@@ -542,7 +625,7 @@ class BlockPool:
             and block.block_hash_num_tokens is not None
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
-            removed_hashes = self._remove_cached_block_hashes(block)
+            removed_hashes = self._remove_cached_block_hashes(block, rekey=True)
             self._emit_block_removed_events(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
@@ -625,10 +708,24 @@ class BlockPool:
     def _remove_cached_block_hashes(
         self,
         block: KVCacheBlock,
+        rekey: bool = False,
     ) -> list[BlockHashWithGroupId]:
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
             return []
+
+        cache = self.prefix_cache
+        if rekey and block.cache_ref_cnt and cache is not None:
+            if get_group_id(block.block_hash) in cache.layout.kv_group_ids:
+                # Attention KV stays valid at the earlier boundaries of a block
+                # that grows. Keep those as secondary keys under the new primary.
+                aliases = self.cached_block_hashes_by_block.setdefault(
+                    block.block_id, set()
+                )
+                aliases.add(block.block_hash)
+                block.reset_hash()
+                return []
+            cache.invalidate(self, {block.block_id})
 
         block_hashes = [block.block_hash]
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
@@ -649,6 +746,15 @@ class BlockPool:
     ) -> None:
         if not self.enable_kv_cache_events:
             return
+        if self.prefix_cache is not None:
+            # A router must not drop a key until its last copy is gone.
+            self._deferred_removals.update(block_hashes)
+            block_hashes = [
+                key
+                for key in block_hashes
+                if self.cached_block_hash_to_block.get_one_block(key) is None
+                for _ in range(self._deferred_removals.pop(key))
+            ]
         for block_hash in block_hashes:
             self.kv_event_queue.append(
                 BlockRemoved(
@@ -693,6 +799,9 @@ class BlockPool:
         """
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
+        if src_block.cache_ref_cnt:
+            assert self.prefix_cache is not None
+            self.prefix_cache.rehome(src_block, dst_block)
         num_tokens = src_block.block_hash_num_tokens
         moved_hashes = self._remove_cached_block_hashes(src_block)
         for block_hash in moved_hashes:
@@ -715,11 +824,17 @@ class BlockPool:
         """
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+        if num_blocks > self.free_block_queue.num_free_blocks:
+            assert self.make_room is not None
+            self.make_room(self, num_blocks)
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
+        if self.evicted_keys:
+            for block in ret:
+                self.evicted_keys.pop(block.block_id, None)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -747,6 +862,46 @@ class BlockPool:
         if len(ret) > 1:
             ret.sort(key=_GET_BLOCK_ID)
         return ret
+
+    def release_cache_held(
+        self, blocks: list[KVCacheBlock], keep_keys: bool = False
+    ) -> None:
+        """Return idle blocks that the prefix cache no longer holds."""
+        for block in blocks:
+            assert not block.ref_cnt and not block.cache_ref_cnt
+            self.cached_idle_queue.remove(block)
+        if keep_keys:
+            self.free_block_queue.append_n(blocks)
+            return
+        for block in blocks:
+            if self.keep_evicted_keys and block.block_hash is not None:
+                aliases = self.cached_block_hashes_by_block.get(block.block_id, ())
+                self.evicted_keys[block.block_id] = (
+                    block.block_hash,
+                    tuple(aliases),
+                    block.block_hash_num_tokens,
+                )
+            self._maybe_evict_cached_block(block)
+        if self.keep_evicted_keys:
+            # A store has until they are reused to copy them.
+            self.free_block_queue.append_n(blocks)
+        else:
+            self.free_block_queue.prepend_n(blocks)
+
+    def iter_idle_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
+        """Offer up to limit idle blocks, starting with reusable slots."""
+        free = self.free_block_queue
+        yield from islice(free.iter_blocks_after(None), limit)
+        remaining = min(
+            limit - free.num_free_blocks, self.cached_idle_queue.num_free_blocks
+        )
+        if remaining > 0 and self.prefix_cache is not None:
+            yield from self.prefix_cache.iter_eviction_candidates(remaining, self)
+
+    def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
+        """The idle blocks the prefix cache holds, stored ones first, then in the
+        order they went idle."""
+        return self.cached_idle_queue.iter_blocks_after(None)
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -778,16 +933,23 @@ class BlockPool:
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted
         after uncached blocks but before normal LRU-cached blocks, in FIFO
-        order.
+        order. Those that a snapshot holds go to the front of the idle queue.
 
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
         """
         moved: list[KVCacheBlock] = []
+        held: list[KVCacheBlock] = []
         for block in blocks:
-            if block.ref_cnt == 0 and block.prev_free_block is not None:
+            if block.ref_cnt or block.prev_free_block is None:
+                continue
+            if block.cache_ref_cnt:
+                self.cached_idle_queue.remove(block)
+                held.append(block)
+            else:
                 self.free_block_queue.remove(block)
                 moved.append(block)
+        self.cached_idle_queue.prepend_n(held)
         self.free_block_queue.insert_before_cached(moved)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
@@ -828,7 +990,10 @@ class BlockPool:
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
             if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
+                if block.cache_ref_cnt:
+                    self.cached_idle_queue.remove(block)
+                else:
+                    self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -847,6 +1012,7 @@ class BlockPool:
 
         """
         # Identify blocks with hash (LRU cache) and without it (never match APC)
+        held = []
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
@@ -860,6 +1026,9 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
+                if block.cache_ref_cnt:
+                    held.append(block)
+                    continue
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
@@ -867,6 +1036,9 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        self.cached_idle_queue.append_n(held)
+        if self.prefix_cache is not None and self.prefix_cache.layout.tail_groups:
+            self.prefix_cache.note_idle(self, held)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
@@ -885,6 +1057,7 @@ class BlockPool:
             block_ids: Set of block IDs to evict from cache.
 
         """
+        lost: set[int] = set()
         for block_id in block_ids:
             assert block_id < len(self.blocks), (
                 f"Invalid block_id {block_id} >= {len(self.blocks)}. "
@@ -892,7 +1065,12 @@ class BlockPool:
                 f"only report block IDs that were allocated by the scheduler."
             )
             block = self.blocks[block_id]
-            self._maybe_evict_cached_block(block)
+            self.evicted_keys.pop(block_id, None)
+            if self._maybe_evict_cached_block(block) and block.cache_ref_cnt:
+                lost.add(block_id)
+        if lost:
+            assert self.prefix_cache is not None
+            self.prefix_cache.invalidate(self, lost, keep_keys=True)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -926,7 +1104,14 @@ class BlockPool:
         # Remove all hashes from all blocks.
         for block in self.blocks:
             block.reset_hash()
+            block.cache_ref_cnt = 0
         self.free_block_queue.reset_cached_head()
+        if self.prefix_cache is not None:
+            self.prefix_cache.clear()
+            self.evicted_keys.clear()
+            self._deferred_removals.clear()
+            idle = self.cached_idle_queue
+            self.free_block_queue.prepend_n(idle.popleft_n(idle.num_free_blocks))
 
         if self.metrics_collector:
             self.metrics_collector.reset()
@@ -945,7 +1130,15 @@ class BlockPool:
             The number of free blocks.
 
         """
-        return self.free_block_queue.num_free_blocks
+        return (
+            self.free_block_queue.num_free_blocks
+            + self.cached_idle_queue.num_free_blocks
+        )
+
+    def num_missing_blocks(self, num_blocks: int) -> int:
+        """How many blocks the prefix cache must release before `num_blocks`
+        can be allocated. Not positive when the pool has enough."""
+        return num_blocks - self.free_block_queue.num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

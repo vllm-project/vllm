@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -5041,9 +5042,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
@@ -5883,6 +5882,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.status = RequestStatus.RUNNING
     request.num_computed_tokens = request.num_tokens
 
+    scheduler.new_block_ids = deque()
     scheduler.perf_metrics = None
     scheduler.prefill_hold = None
     scheduler.connector = None
@@ -9451,12 +9451,12 @@ def test_ec_connector_waits_for_embeddings_in_prefix_replay(
         ec_role="ec_consumer",
     )
     scheduler.prefix_replay_tokens = replay_tokens
-    scheduler.prefix_replay_group_ids = (0,)
+    scheduler.prefix_replay_group_ids = (1,)
     if not local_hit:
         connector = scheduler.connector
         assert connector is not None
         connector.get_loaded_kv_cache_group_ids = Mock(  # type: ignore[method-assign]
-            return_value=(0,) if window_loaded else ()
+            return_value=(0, 1) if window_loaded else (0,)
         )
     (request,) = create_requests(
         num_requests=1,
@@ -9855,6 +9855,8 @@ def _create_hybrid_mamba_connector_scheduler(
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
+            # These tests evict states alone. Snapshots go together with their KV.
+            prefix_caching_mode="block",
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MockKVConnector",
