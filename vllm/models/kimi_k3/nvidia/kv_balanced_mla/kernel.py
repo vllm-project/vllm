@@ -4093,6 +4093,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             tCor_for_copy[None, None, None, p_cor_consumer_state.index],
             rCor,
         )
+        cute.arch.fence_view_async_tmem_load()
         row_sum = rCor[0]
         row_max = rCor[1]
         correction_factor = rCor[2]

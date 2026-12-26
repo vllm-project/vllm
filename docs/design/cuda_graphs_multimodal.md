@@ -16,19 +16,27 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `DeepseekVLV2ForCausalLM` | `DeepSeek-VL2` | ✅︎ | ❌︎ | ❌︎ |
 | `DeepseekV41ForCausalLM` | `DeepSeek-V4.1-Flash` | ✅︎ | ❌︎ | ❌︎ |
 | `DotsOCRForCausalLM` | `dots.ocr` | ✅︎ | ❌︎ | ❌︎ |
+| `Eagle2_5_VLForConditionalGeneration` | `Eagle2.5-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Ernie4_5_VLMoeForConditionalGeneration` | `ERNIE-4.5-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Gemma3ForConditionalGeneration` | `Gemma3` | ✅︎ | ❌︎ | ❌︎ |
 | `Glm4vForConditionalGeneration` | `GLM-4.1V, GLM-4.6V-Flash` | ✅︎ | ✅︎ | ❌︎ |
 | `Gemma4ForConditionalGeneration` | `Gemma-4` | ✅︎ | ✅︎ | ❌︎ |
+| `Granite4VisionForConditionalGeneration` | `Granite 4 Vision` | ✅︎ | ❌︎ | ❌︎ |
+| `InternS1ForConditionalGeneration` | `Intern-S1`, `Intern-S1-mini` | ✅︎ | ✅︎ | ❌︎ |
 | `InternVLChatModel` | `InternVL3.5`, `InternVL3`, `InternVL2.5`, `InternVL2` | ✅︎ | ✅︎ | ❌︎ |
+| `InternVLForConditionalGeneration` | `InternVL3` (HF format) | ✅︎ | ✅︎ | ❌︎ |
+| `IsaacForConditionalGeneration` | `Isaac` | ✅︎ | ❌︎ | ❌︎ |
 | `KimiVLForConditionalGeneration` | `Kimi-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `KimiK25ForConditionalGeneration` | `Kimi-K2.5, Kimi-K2.6` | ✅︎ | ❌︎ | ❌︎ |
 | `KimiK3ForConditionalGeneration` | `Kimi-K3` | ✅︎ | ❌︎ | ❌︎ |
 | `Lfm3VlForConditionalGeneration` | `LFM3-VL` | ✅︎ | ✅︎ | ❌︎ |
 | `Llama4ForConditionalGeneration` | `Llama 4` | ✅︎ | ❌︎ | ❌︎ |
 | `Llama_Nemotron_Nano_VL` | `Llama-3.1-Nemotron-Nano-VL-8B` | ✅︎ | ❌︎ | ❌︎ |
+| `LlavaNextForConditionalGeneration` | `LLaVA-NeXT` | ✅︎ | ❌︎ | ❌︎ |
 | `LlavaOnevisionForConditionalGeneration` | `LLaVA-OneVision` | ✅︎ | ✅︎ | ❌︎ |
 | `Mistral3ForConditionalGeneration` | `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
+| `NemotronParseForConditionalGeneration` | `Nemotron-Parse` | ✅︎ | ❌︎ | ❌︎ |
+| `PaddleOCRVLForConditionalGeneration` | `PaddleOCR-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Phi4ForCausalLMV` | `Phi-4-reasoning-vision` | ✅︎ | ❌︎ | ❌︎ |
 | `PixtralForConditionalGeneration` | `Pixtral`, Mistral-format `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
 | `Qwen2VLForConditionalGeneration` | `Qwen2-VL` | ✅︎ | ✅︎ | ❌︎ |
@@ -44,10 +52,13 @@ Audio encoders use the same manager and protocol:
 
 | Architecture | Models | Graph scope | Attention backends |
 | ------------ | ------ | ----------- | ------------------ |
+| `Qwen2AudioForConditionalGeneration` | `Qwen2-Audio` | Transformer layers | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3ASRForConditionalGeneration` | `Qwen3-ASR` | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | `Qwen3-Omni` (audio tower) | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 
-For these audio towers the conv frontend runs eagerly before each replay; token budgets count encoder output tokens, and the smallest budget is one attention window (104 tokens, 8 s of audio). Other attention backends keep the audio tower eager. `encoder_cudagraph_max_vision_items_per_batch` also caps the number of audio clips per graph.
+For these audio towers, the convolutional frontend runs eagerly before each replay. Token budgets count encoder output tokens. By default, Qwen2-Audio starts at 64 tokens (about 2.56 s), while Qwen3-ASR and Qwen3-Omni start at one attention window (104 tokens, 8 s). Other attention backends keep the audio tower eager.
+
+Qwen2-Audio showed the most consistent gains in time to first token (TTFT) on long clips (30 s in testing). Short clips and batches with multiple clips can be slower with graphs. A smaller clip limit (`encoder_cudagraph_max_vision_items_per_batch`) can reduce padding without improving TTFT. Batches above the limit run eagerly.
 
 Audio frontend optimizations also apply when encoder graphs are disabled.
 

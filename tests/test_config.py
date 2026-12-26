@@ -1627,6 +1627,15 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32MTPModel", "rocm", True),
         ("GlmMoeDsaForCausalLM", "cuda", True),
         ("GlmMoeDsaForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cuda", True),
+        ("BailingMoeV3ForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cpu", False),
+        ("BailingMoeV3VLForConditionalGeneration", "cuda", True),
+        ("BailingMoeV3VLForConditionalGeneration", "rocm", True),
+        ("BailingMoeV3VLForConditionalGeneration", "cpu", False),
+        ("BailingMoeV3MTPModel", "cuda", True),
+        ("BailingMoeV3MTPModel", "rocm", True),
+        ("BailingMoeV3MTPModel", "cpu", False),
         ("Glm5NextForCausalLM", "cuda", True),
         ("Glm5NextForConditionalGeneration", "cuda", True),
         ("Glm5NextMTPModel", "cuda", True),
@@ -1639,7 +1648,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("Qwen4ExpMTP", "cuda", True),
         ("Qwen4ExpMTP", "rocm", True),
         ("Qwen3_5ForConditionalGeneration", "rocm", True),
-        # CPU captures no CUDA graphs; BCG would only disable torch.compile.
+        # CPU captures no CUDA graphs; BCG only disables torch.compile.
         ("DeepseekV32ForCausalLM", "cpu", False),
         ("Qwen4ExpForCausalLM", "cpu", False),
         ("Qwen4MoeForConditionalGeneration", "cpu", False),
@@ -3903,7 +3912,7 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target_model_config = _write_deepseek_v2_config(tmp_path / "target", 4)
-    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 4)
+    draft_model_config = _write_deepseek_v2_config(tmp_path / "draft", 0)
     target_parallel_config = _eplb_parallel_config(0)
     target_parallel_config.enable_elastic_ep = True
 
@@ -3931,8 +3940,9 @@ def test_eagle_draft_eplb_opt_out_disables_elastic_ep_on_draft(
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("draft_enable_eplb", [True, False])
+def test_dspark_moe_draft_rejects_elastic_ep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft_enable_eplb: bool
 ):
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
@@ -3940,28 +3950,14 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
     target_parallel_config = _eplb_parallel_config(4)
     target_parallel_config.enable_elastic_ep = True
 
-    with pytest.raises(
-        ValueError,
-        match=(
-            "EPLB for a DSpark draft is not supported with Elastic EP. "
-            "Set speculative_config.draft_enable_eplb=false to disable draft EPLB."
-        ),
-    ):
+    with pytest.raises(ValueError, match="Elastic EP does not support MoE draft"):
         SpeculativeConfig(
             method="dspark",
             num_speculative_tokens=1,
             target_model_config=target_model_config,
             target_parallel_config=target_parallel_config,
+            draft_enable_eplb=draft_enable_eplb,
         )
-
-    speculative_config = SpeculativeConfig(
-        method="dspark",
-        num_speculative_tokens=1,
-        target_model_config=target_model_config,
-        target_parallel_config=target_parallel_config,
-        draft_enable_eplb=False,
-    )
-    assert not speculative_config.draft_enable_eplb
 
 
 @pytest.mark.skip_global_cleanup
@@ -5609,6 +5605,10 @@ def test_scheduler_config_init():
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
         print(SchedulerConfig.default_factory().max_model_len)
+
+
+def test_prefill_progress_is_off_by_default():
+    assert SchedulerConfig.default_factory().enable_prefill_progress is False
 
 
 def test_eplb_num_redundant_experts_default():

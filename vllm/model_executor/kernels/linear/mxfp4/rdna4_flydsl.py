@@ -165,6 +165,8 @@ direct_register_custom_op(
 class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
     """Lossless MXFP4 weights and FP8 activations on ROCm RDNA4."""
 
+    backend = "flydsl"
+
     def __init__(self, config: MxFp4LinearLayerConfig) -> None:
         super().__init__(config)
         activation_key = self.executed_activation_key(config.activation_quant_key)
@@ -327,6 +329,8 @@ def _quant_dequant_fp8_per_token(x: torch.Tensor) -> torch.Tensor:
 
 class Rdna4Mxfp4EmulationLinearKernel(EmulationMxfp4LinearKernel):
     """Emulate per-token FP8 activations with MXFP4 weights on RDNA4."""
+
+    backend = "emulation"
 
     def __init__(self, config: MxFp4LinearLayerConfig) -> None:
         MxFp4LinearKernel.__init__(self, config)

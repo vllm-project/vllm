@@ -541,16 +541,9 @@ def qsa_sparse_paged_decode(
         partial_output = None
         partial_lse = None
     else:
-        partial_output = torch.empty(
-            (num_splits, num_rows, num_query_heads, head_dim),
-            dtype=torch.float32,
-            device=q.device,
-        )
-        partial_lse = torch.empty(
-            (num_splits, num_rows, num_query_heads),
-            dtype=torch.float32,
-            device=q.device,
-        )
+        from .qsa import alloc_qsa_splitk_partials
+
+        partial_output, partial_lse = alloc_qsa_splitk_partials(num_splits, q)
 
     group_size = num_query_heads // num_kv_heads
     _qsa_sparse_paged_decode_kernel[(num_rows, num_kv_heads, num_splits)](

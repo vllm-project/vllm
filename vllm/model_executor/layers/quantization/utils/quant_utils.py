@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
 
@@ -143,6 +144,17 @@ class GroupShape(_GroupShape):
 GroupShape.PER_TENSOR = GroupShape(-1, -1)
 GroupShape.PER_TOKEN = GroupShape(1, -1)
 GroupShape.PER_CHANNEL = GroupShape(-1, 1)
+
+
+class ScaleLayout(Enum):
+    """How block scales are laid out in memory.
+
+    Deliberately not part of ScaleDesc/QuantKey, which describe the
+    numerics: one quantization scheme can be stored in several layouts.
+    """
+
+    # (M, K // group_size), contiguous.
+    ROW_MAJOR = auto()
 
 
 @dataclass(frozen=True, slots=True)

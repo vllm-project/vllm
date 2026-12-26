@@ -193,13 +193,9 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
     return index_head_dim + index_head_dim // 128 * 4
 
 
-# Which packed fp8_ds_mla record a V4.1 layer writes. FlashMLA decodes
-# DeepSeek's V4.1 record -- all 512 dims (RoPE included) as fp8 e4m3 with one
-# UE8M0 scale per 32 dims, each token's 512 data bytes followed by its 16 scale
-# bytes -- only in its SM100 sparse-decode kernels. Every other arch keeps the
-# V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
-# pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
-# too (nvidia/specialized_decode/ampere).
+# SM100 and Ampere use V4.1 MXFP8 records (512 E4M3 values including RoPE
+# and 16 UE8M0 scales). Hopper keeps the 584-byte V4 layout for both FlashMLA
+# and CuTe DSL (448 FP8 NoPE, 64 BF16 RoPE, 7 UE8M0 scales and a pad byte).
 def _use_v41_mxfp8_kv_record() -> bool:
     if current_platform.is_device_capability_family(100):
         return True
@@ -1645,19 +1641,26 @@ class DeepseekV4Indexer(nn.Module):
             self.use_fp4_kv,
         )
 
+    def projects_weights(self, hidden_states: torch.Tensor) -> bool:
+        return False
+
     def forward_q(
         self,
         qr: torch.Tensor | QuantizedActivation,
         qr_scale: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
+        indexer_weights: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Build the indexer queries: wq_b over qr plus fused RoPE/quant.
 
         Split out so the ROCm layer can schedule it apart from
         `_produce_k` (e.g. on an aux stream once `qr` is ready).
         """
+        if indexer_weights is None:
+            assert hidden_states is not None
+            indexer_weights, _ = self.weights_proj(hidden_states)
         q = self._wq_b_proj(qr, qr_scale)
         q = q.view(-1, self.n_head, self.head_dim)
         q_quant, weights = fused_indexer_q_rope_quant(

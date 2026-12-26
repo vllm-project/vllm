@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Install the AWS EFA userspace (libfabric, aws-ofi-nccl, hwloc) into the
-# release image and check that NIXL and NCCL resolve to it. Run by the
-# vllm-openai-base stage of docker/Dockerfile when INSTALL_KV_CONNECTORS=true.
+# image and check that NIXL and NCCL resolve to it. Run by docker/Dockerfile in
+# the vllm-openai-base stage when INSTALL_KV_CONNECTORS=true, and in the
+# test-deps stage of the CUDA 13 x86_64 test image.
 #
 # Usage: install_efa.sh <installer_version> <installer_sha256>
 set -eux

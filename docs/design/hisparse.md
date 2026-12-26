@@ -370,10 +370,14 @@ platform returns `None`; CUDA selects `CUDAHiSparseBackend` in `platforms/cuda.p
 Hardware plugins can provide a `HiSparseBackend` for host registration, cache
 operations, IPC events, capture queries, and transfers while reusing the common
 runtime and connector. HiSparse validates availability and cache formats before
-allocation. Streams, ordinary events, current-stream queries, and synchronization
-use `torch.Stream`, `torch.Event`, and `torch.accelerator` directly. The backend
+allocation. Sparse-MLA index groups and HiSparse create their side, copy and DMA
+streams with `new_unpooled_stream()`. On NVIDIA GPUs it creates them outside
+torch's per-device stream pool, which hands out its 32 streams round-robin, so a
+side stream cannot be the stream of the forward pass or of another index group;
+other platforms get `torch.Stream`. Ordinary events, current-stream queries, and
+synchronization use `torch.Event` and `torch.accelerator` directly. The backend
 provides IPC event creation/import/export only for shared host pools.
-Without HiSparse, sparse attention keeps its normal stream and event path.
+Without HiSparse, sparse attention keeps its normal event path.
 ROCm selects `ROCmHiSparseBackend` (gfx950 only) through
 `ROCM_AITER_MLA_SPARSE`, for bfloat16 models with the 512 + 64 MLA head layout,
 `auto`/`bfloat16`/`fp8` KV caches (not `fp8_ds_mla`) and no attention sinks.

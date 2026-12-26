@@ -66,9 +66,19 @@ use llm_multimodal::{
 };
 
 use self::processor::{HyV4VLImageProcessor, HyV4VLVideoProcessor, HyV4VisionParams};
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
 mod sampling;
+
+/// Python's `round`: a value within 1e-9 of a half goes to the even neighbour.
+fn round_half_to_even(x: f64) -> f64 {
+    let rounded = x.round();
+    if (x - x.floor() - 0.5).abs() < 1e-9 && rounded as i64 % 2 != 0 {
+        return rounded - 1.0;
+    }
+    rounded
+}
 
 pub(super) struct Hy4VLSpec;
 
@@ -961,6 +971,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30, 42],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1015,6 +1026,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1071,6 +1083,7 @@ mod tests {
                     source_fps: 24.0,
                     frame_indices: vec![0, 12],
                 }),
+                ..Default::default()
             },
             MediaItemInfo::default(),
         ];
@@ -1155,6 +1168,7 @@ mod tests {
         ] {
             let media = [MediaItemInfo {
                 video_sampling: Some(sampling),
+                ..Default::default()
             }];
             let replacements = Hy4VLSpec
                 .prompt_replacements_with_media(

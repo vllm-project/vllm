@@ -5,7 +5,7 @@ import asyncio
 import copy
 import itertools
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -200,7 +200,7 @@ class _OfflineServing(BeamSearchOfflineMixin):
         eos_token_ids: set[int],
         ignore_eos: bool,
         beam_width: int,
-        sort_beams_key: Callable[..., Any],
+        length_penalty: float,
         structured_output_backend: StructuredOutputBackend | None,
         structured_output_key: tuple[Any, ...] | None,
         structured_output_bitmask: torch.Tensor | None,

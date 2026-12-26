@@ -38,6 +38,8 @@ ENGINE_CONFIG = {
     "tokenizer_mode": "mistral",
     "enforce_eager": True,
     "gpu_memory_utilization": 0.9,
+    # Pin block_size since the platform default is 64 on XPU
+    "block_size": 16,
     **ROCM_ENGINE_KWARGS,
 }
 
@@ -198,6 +200,13 @@ def test_voxtral_realtime_forward(
         assert_encoder_kv_cache_spec(vllm_model.llm)
         inputs, sampling_params = _build_inputs(audio_assets, tokenizer)
 
+        outputs = vllm_model.llm.generate(inputs, sampling_params=sampling_params)
+        _assert_expected_text(outputs)
+
+        # /v1/audio/transcriptions does not cap max_tokens at the audio length, so a
+        # request can keep decoding with no audio left while others in its batch do.
+        for params in sampling_params:
+            params.max_tokens = 1000
         outputs = vllm_model.llm.generate(inputs, sampling_params=sampling_params)
         _assert_expected_text(outputs)
 

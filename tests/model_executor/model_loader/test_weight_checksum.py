@@ -15,7 +15,7 @@ from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
-from vllm.v1.worker import gpu_worker
+from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.gpu_worker import Worker
 
 pytestmark = pytest.mark.cpu_test
@@ -80,19 +80,122 @@ def test_tensor_subclass_inner_tensors_are_hashed_and_reset():
     )
 
 
-def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
-    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
-        monkeypatch.setattr(gpu_worker, name, lambda: SimpleNamespace(rank_in_group=0))
-    prefixes = []
-    for dp_rank in (0, 1):
-        worker = object.__new__(Worker)
-        worker.parallel_config = ParallelConfig(
-            data_parallel_size=2, data_parallel_rank=dp_rank
+def test_zero_weights_preserves_shared_parameters():
+    target, draft = nn.Linear(2, 2), nn.Linear(2, 2)
+    draft.weight = shared = target.weight
+    for p in (shared, target.bias, draft.bias):
+        nn.init.ones_(p)
+    address = shared.untyped_storage().data_ptr()
+
+    zero_weights(draft)
+    torch.testing.assert_close(target.weight, torch.zeros_like(shared))
+    torch.testing.assert_close(target.bias, torch.ones_like(target.bias))
+    draft_digests = compute_tensor_digests(draft)
+
+    zero_weights(target)
+    assert draft.weight is target.weight is shared
+    assert shared.untyped_storage().data_ptr() == address
+    assert compute_tensor_digests(draft) == draft_digests
+
+
+def _make_worker(
+    target: nn.Module,
+    draft: nn.Module | None = None,
+    *,
+    spec: str = "resident",
+    pp_size: int = 1,
+    draft_updates: bool = True,
+    parallel_config: ParallelConfig | None = None,
+) -> Worker:
+    worker = object.__new__(Worker)
+    worker.parallel_config = parallel_config or ParallelConfig(
+        pipeline_parallel_size=pp_size, nnodes=pp_size
+    )
+    worker.speculative_config = (
+        None
+        if spec == "none"
+        else SimpleNamespace(
+            draft_model_config=object(), prefill_context_kv_only=spec == "kv_only"
         )
+    )
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target, get_draft_model=lambda: draft
+    )
+    worker.weight_transfer_engine = SimpleNamespace(
+        supports_draft_weight_update=draft_updates
+    )
+    worker.synchronize_device = lambda: None
+    return worker
+
+
+_RESIDENT = "resident speculative draft model"
+
+
+@pytest.mark.parametrize(
+    "model,reset,kwargs,expected",
+    [
+        ("target", True, {"spec": "none"}, None),
+        ("draft", False, {}, None),
+        ("both", True, {}, None),
+        ("draft", False, {"spec": "none"}, _RESIDENT),
+        ("both", True, {"spec": "kv_only"}, _RESIDENT),
+        ("draft", False, {"pp_size": 2}, None),
+        ("draft", True, {"pp_size": 2}, "pipeline parallelism"),
+        ("both", True, {"draft_updates": False}, "supports draft weight updates"),
+        ("draft", True, {"derived": True}, "derived weights"),
+    ],
+    ids=[
+        "target-always-ok",
+        "draft-checksum-ok",
+        "both-reset-ok",
+        "no-draft",
+        "kv-only-draft",
+        "pp-checksum-ok",
+        "pp-reset",
+        "no-draft-updates",
+        "derived-weights",
+    ],
+)
+def test_weight_checker_conflict(model, reset, kwargs, expected):
+    draft = nn.Linear(1, 1)
+    if kwargs.pop("derived", False):
+        draft.refresh_derived_weights = lambda: None
+    worker = _make_worker(nn.Linear(1, 1), draft, **kwargs)
+    conflict = worker.weight_checker_conflict(model, reset)
+    if expected is None:
+        assert conflict is None
+    else:
+        assert conflict is not None and expected in conflict
+
+
+def test_checksums_and_reset_select_models(monkeypatch):
+    group = SimpleNamespace(rank_in_group=0)
+    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
+        monkeypatch.setattr(worker_weight_checker, name, lambda: group)
+    target, draft = nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False)
+    nn.init.ones_(target.weight)
+    nn.init.ones_(draft.weight)
+
+    keys = []
+    for dp_rank in (0, 1):
+        pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
         # Dense DP resets data_parallel_rank to 0 in each engine.
-        worker.parallel_config.reconfigure_for_independent_dp_rank()
-        prefixes.append(worker._weight_checksum_prefix())
-    assert prefixes == ["dp0:pp0:pcp0:tp0:", "dp1:pp0:pcp0:tp0:"]
+        pc.reconfigure_for_independent_dp_rank()
+        worker = _make_worker(target, draft, parallel_config=pc)
+        keys.append(sorted(worker.compute_weight_checksums("both")))
+    assert keys == [
+        [f"dp{r}:pp0:pcp0:tp0:weight", f"draft:dp{r}:pp0:pcp0:tp0:weight"]
+        for r in (0, 1)
+    ]
+
+    # A non-last PP stage holds no draft.
+    stage = _make_worker(target, None)
+    assert stage.compute_weight_checksums("both") == stage.compute_weight_checksums(
+        "target"
+    )
+
+    _make_worker(target, draft).reset_weights("draft")
+    assert draft.weight.eq(0).all() and target.weight.eq(1).all()
 
 
 _ACCEL_TYPE = (

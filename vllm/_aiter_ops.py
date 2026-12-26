@@ -2270,24 +2270,6 @@ def _rocm_aiter_fp8_attn_impl(
     return output.to(output_dtype).reshape(batch_size, q_len, *output.shape[1:])
 
 
-def _rocm_aiter_fp8_attn_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q_descale: torch.Tensor,
-    k_descale: torch.Tensor,
-    v_descale: torch.Tensor,
-    batch_size: int,
-    output_dtype: torch.dtype,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty(
-        (*q.shape[:-1], v.shape[-1]), device=q.device, dtype=output_dtype
-    )
-
-
 def _mhc_delayed_pre_tail(
     gemm_out: torch.Tensor,
     sqrsum: torch.Tensor,
@@ -3906,14 +3888,6 @@ class rocm_aiter_ops:
                 op_func=rocm_aiter_sparse_attn_indexer,
                 mutates_args=["topk_indices_buffer", "candidate_blocks"],
                 fake_impl=rocm_aiter_sparse_attn_indexer_fake,
-                dispatch_key=current_platform.dispatch_key,
-            )
-
-            direct_register_custom_op(
-                op_name="aiter_fp8_attn_wrapper",
-                op_func=_rocm_aiter_fp8_attn_impl,
-                mutates_args=[],
-                fake_impl=_rocm_aiter_fp8_attn_fake,
                 dispatch_key=current_platform.dispatch_key,
             )
 
@@ -5798,7 +5772,7 @@ class rocm_aiter_ops:
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.ops.vllm.aiter_fp8_attn_wrapper(
+        return _rocm_aiter_fp8_attn_impl(
             q,
             k,
             v,

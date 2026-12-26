@@ -31,6 +31,8 @@ from .block_base import (
 
 
 class DeepGemmFp8BlockLinearKernel(Fp8BlockLinearKernel):
+    backend = "deep_gemm"
+
     def __init__(self, config: Fp8LinearLayerConfig):
         super().__init__(config)
         self.use_deep_gemm_e8m0 = is_deep_gemm_e8m0_used()
