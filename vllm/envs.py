@@ -301,6 +301,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM: int = 16
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
+    VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT: int = 60
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
@@ -2173,6 +2174,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": lambda: int(
         os.getenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "480")
     ),
+    # Seconds to wait for an unclaimed MooncakeConnector request-mode transfer.
+    "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT": lambda: int(
+        os.getenv("VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT", "60")
+    ),
     # If set, it means we pre-downloaded cubin files and flashinfer will
     # read the cubin files directly.
     "VLLM_HAS_FLASHINFER_CUBIN": lambda: bool(
@@ -2713,6 +2718,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+        "VLLM_MOONCAKE_ORPHAN_TRANSFER_TIMEOUT",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",

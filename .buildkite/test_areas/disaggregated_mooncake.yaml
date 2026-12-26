@@ -2,6 +2,20 @@ group: Disaggregated Mooncake
 depends_on:
   - image-build
 steps:
+# The shared KV connector job excludes changes under vllm/distributed/kv_transfer/.
+- label: ":nvidia: (L4) MooncakeConnector unit tests"
+  key: mooncake-connector-unit
+  device: l4
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+    - vllm/envs.py
+  commands:
+    - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - pytest -v -s tests/v1/kv_connector/unit/test_mooncake_connector.py
+
 - label: ":nvidia: (B200) [Nightly] Distributed MooncakeConnector PD accuracy"
   key: distributed-mooncakeconnector-pd-accuracy-4-gpus
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
