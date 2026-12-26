@@ -688,8 +688,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             raise RuntimeError(
                 "canonical_layout was requested but the KV cache layout "
                 "could not be certified for canonical offload (offload "
-                "workers must be exactly the TP group, and packed / "
-                "cross-layer KV layouts are not supported). Remove "
+                "workers must be exactly the TP group, and every layer "
+                "must map cleanly to a single contiguous byte span). Remove "
                 "canonical_layout from kv_connector_extra_config."
             )
         self.all_layers_portable = all(

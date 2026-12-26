@@ -833,6 +833,9 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
+    # True when layers are packed into one shared block segment (e.g. BLHNC /
+    # BLNHC) and each group's canonical tensors are disjoint per-layer slices.
+    packed: bool = False
 
 
 @dataclass(slots=True)

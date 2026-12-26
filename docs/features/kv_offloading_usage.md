@@ -239,7 +239,7 @@ Requirements and limitations:
 
 - Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
 - Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
-- Packed and cross-layer KV cache layouts are not supported.
+- Packed cross-layer KV cache layouts are supported when each layer occupies one verified contiguous byte span per block (such as `BLHNC` and `BLNHC`); layouts that split a layer across disjoint spans (such as multi-head `BHLNC` or `LHBNC`), single-head `BHLNC` (which fails the parallelism-agnostic check), or layouts that split blocks into smaller kernel blocks are rejected at startup. Packed layouts use their own canonical format identity (`v2-blhnc` / `v2-blnhc`), separate from `LBNHC` / `LBHNC`.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
 - If `FSOffloadingSpec` wrote blocks with `canonical_layout: true` before it was rejected, give the `fs` tier a fresh `root_dir`. Those files hold a single worker's KV under canonical names, and the `fs` tier skips storing blocks whose files already exist.
 - If a layer can't be mapped to the canonical layout, the engine fails at startup with an error that says to remove `canonical_layout`, rather than silently storing non-portable bytes.
