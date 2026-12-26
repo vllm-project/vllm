@@ -80,41 +80,21 @@ def get_kv_cache_lookup(
     metadata = None
     connector = scheduler.get_kv_connector()
     transfer = config.kv_transfer_config
-    name = transfer.kv_connector if transfer else None
-    if name == "MooncakeStoreConnector":
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
-            connector as store,
+    if connector is not None:
+        if transfer is None or transfer.kv_connector != type(connector).__name__:
+            return None
+        metadata = connector.get_kv_cache_lookup_metadata(
+            hash_block_size=prefix.hash_block_size,
+            partial_hash_hits=manager.enable_partial_hash_hits,
         )
-
-        if type(connector) is not store.MooncakeStoreConnector:
+        if metadata is None:
             return None
-        lookup = connector.lookup_metadata
-        if (
-            lookup is not None
-            and lookup.hash_block_size == prefix.hash_block_size
-            and lookup.partial_hash_hits == manager.enable_partial_hash_hits
-        ):
-            metadata = {"mooncake_store": lookup.layout}
-    elif name == "MooncakeConnector":
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
-            mooncake_connector as pd,
-        )
-
-        if (
-            type(connector) is not pd.MooncakeConnector
-            or connector.connector_scheduler is None
-        ):
-            return None
-        backoff = connector.connector_scheduler.get_prefill_backoff()
-        if backoff is None:
-            return None
-        metadata = {"prefill_backoff": backoff}
-    elif connector is not None or transfer is not None:
+    elif transfer is not None:
         return None
     return {
         "scheduled_spec_tokens": scheduler.num_spec_tokens,
         "partial_hash_hits": manager.enable_partial_hash_hits,
         "window_reaches": reaches,
         "draft_window_groups": draft_windows,
-        "connector_metadata": metadata,
+        "connector_metadata": metadata or None,
     }

@@ -599,8 +599,7 @@ pub(super) fn kv_event_discovery(
         sources: ready.iter().flat_map(|response| kv_event_sources(response)).collect(),
         cache_metadata: Some(kv_cache_metadata(ready, true).unwrap_or_default()),
     };
-    // Stay within the default gRPC receive limit. Store prefixes are optional,
-    // but dropping prefill backoff would change the meaning of the remaining data.
+    // Keep required prefill backoff when trimming optional connector data.
     if response.encoded_len() > MAX_SIZE {
         response.cache_metadata = Some(kv_cache_metadata(ready, false).unwrap_or_default());
         if response.encoded_len() > MAX_SIZE {
@@ -613,7 +612,7 @@ pub(super) fn kv_event_discovery(
 // Never pair incomplete metadata with the frontend's full set of publishers.
 fn kv_cache_metadata(
     ready: &[&EngineCoreReadyResponse],
-    include_store: bool,
+    include_optional: bool,
 ) -> Option<pb::KvCacheMetadata> {
     let mut seen = HashSet::new();
     let mut ranks = Vec::with_capacity(ready.len());
@@ -661,7 +660,7 @@ fn kv_cache_metadata(
             connector_metadata_json: lookup
                 .connector_metadata
                 .as_ref()
-                .filter(|data| include_store || data.get("mooncake_store").is_none())
+                .filter(|data| include_optional || data.get("prefill_backoff").is_some())
                 .map(ToString::to_string),
         });
     }

@@ -728,7 +728,7 @@ async fn wait_for_input_registrations(
             );
         }
 
-        // READY can include private Store metadata. Never dump its payload on error.
+        // READY can contain sensitive metadata. Never dump its payload on error.
         let ready_response: EngineCoreReadyResponse =
             rmp_serde::from_slice(&frames[1]).map_err(|error| Error::Decode {
                 target_type: std::any::type_name::<EngineCoreReadyResponse>(),

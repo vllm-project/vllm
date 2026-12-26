@@ -1107,6 +1107,14 @@ class MooncakeConnector(MooncakeBaseConnector):
                 connector_config=self.connector_config,
             )
 
+    def get_kv_cache_lookup_metadata(
+        self, *, hash_block_size: int, partial_hash_hits: bool
+    ) -> dict[str, Any] | None:
+        if type(self) is not MooncakeConnector or self.connector_scheduler is None:
+            return None
+        backoff = self.connector_scheduler.get_prefill_backoff()
+        return {"prefill_backoff": backoff} if backoff is not None else None
+
 
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""

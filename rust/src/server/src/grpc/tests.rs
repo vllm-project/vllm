@@ -4064,7 +4064,7 @@ fn kv_event_sources_only_include_complete_publisher_bound_layouts() {
 
     let oversized = "a".repeat(4 * 1024 * 1024);
     first.kv_cache_lookup.as_mut().unwrap().connector_metadata =
-        Some(serde_json::json!({"mooncake_store": {"prefix": oversized}}));
+        Some(serde_json::json!({"optional": oversized}));
     second.kv_cache_lookup.as_mut().unwrap().connector_metadata =
         Some(serde_json::json!({"prefill_backoff": {"tokens": 1}}));
     let reduced = kv_event_discovery(&[&second, &first]).cache_metadata.unwrap().ranks;
