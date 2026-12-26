@@ -22,6 +22,7 @@ from vllm.parser.engine.registered_adapters import (
     Qwen3ParserToolAdapter,
 )
 from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
+from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
 _THINK_START_ID = 50
 _THINK_END_ID = 51
@@ -44,6 +45,11 @@ _QWEN3_VOCAB = {
 class _Qwen3DelegatingParser(DelegatingParser):
     reasoning_parser_cls = Qwen3ParserReasoningAdapter
     tool_parser_cls = Qwen3ParserToolAdapter
+
+
+class _HermesQwen3DelegatingParser(DelegatingParser):
+    reasoning_parser_cls = Qwen3ParserReasoningAdapter
+    tool_parser_cls = Hermes2ProToolParser
 
 
 @pytest.fixture
@@ -160,6 +166,33 @@ class TestNonStreaming:
         reasoning, content = parser.extract_reasoning(text, None)
         assert reasoning == "Reasoning here."
         assert content == "Content here.More content."
+
+    def test_literal_think_end_in_tool_call_preserved(
+        self, mock_tokenizer, mock_request
+    ):
+        """Literal </think> inside a tool call must survive delegated parse."""
+        import json
+
+        call = json.dumps(
+            {
+                "name": "write_file",
+                "arguments": {
+                    "path": "a.py",
+                    "content": 'x = text.split("</think>")[-1]',
+                },
+            }
+        )
+        text = f"I will write it.</think>\n\n<tool_call>\n{call}\n</tool_call>"
+        delegating = _HermesQwen3DelegatingParser(mock_tokenizer)
+        reasoning, _, tool_calls = delegating.parse(
+            text, mock_request, enable_auto_tools=True
+        )
+        assert reasoning == "I will write it."
+        assert tool_calls and len(tool_calls) == 1
+        assert (
+            json.loads(tool_calls[0].arguments)["content"]
+            == 'x = text.split("</think>")[-1]'
+        )
 
 
 class TestIsReasoningEnd:
