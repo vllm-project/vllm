@@ -361,9 +361,13 @@ def pull_meta(
 
 
 @contextlib.contextmanager
-def decoder_worker() -> Generator[MooncakePullConnectorWorker, None, None]:
+def decoder_worker(
+    kv_connector_extra_config: dict[str, Any] | None = None,
+) -> Generator[MooncakePullConnectorWorker, None, None]:
     vllm_config = create_vllm_config(
-        kv_connector="MooncakePullConnector", kv_role="kv_consumer"
+        kv_connector="MooncakePullConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config=kv_connector_extra_config,
     )
     with patch_pull_worker_dependencies():
         config, caches = allocate_layer(
@@ -375,6 +379,55 @@ def decoder_worker() -> Generator[MooncakePullConnectorWorker, None, None]:
             yield worker
         finally:
             worker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_query_rejects_unlisted_origin_before_connecting():
+    with (
+        decoder_worker(
+            {"allowed_bootstrap_servers": ["http://bootstrap:8998"]}
+        ) as worker,
+        patch(f"{BASE_WORKER}.httpx.AsyncClient") as client,
+    ):
+        await worker._query_bootstrap("http://169.254.169.254")
+
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_query_uses_an_explicitly_allowed_origin():
+    requested_urls = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {}
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url):
+            requested_urls.append(url)
+            return Response()
+
+    with (
+        decoder_worker(
+            {"allowed_bootstrap_servers": ["http://bootstrap:8998"]}
+        ) as worker,
+        patch(f"{BASE_WORKER}.httpx.AsyncClient", Client),
+    ):
+        await worker._query_bootstrap("http://bootstrap:8998/")
+
+    assert requested_urls == ["http://bootstrap:8998/query"]
 
 
 @dataclass
@@ -466,6 +519,9 @@ def pair_factory(
         kv_connector="MooncakePullConnector",
         kv_role="kv_consumer",
         block_size=decoder_block_size,
+        kv_connector_extra_config={
+            "allowed_bootstrap_servers": [f"http://127.0.0.1:{bootstrap_port}"]
+        },
     )
 
     producer_cache_config, producer_caches = allocate_layer(

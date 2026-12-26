@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
@@ -78,6 +79,7 @@ class MooncakeWorkerConfig(_Snapshot):
     device_name: str
     num_workers: int | None
     bootstrap_server_address: str | None
+    allowed_bootstrap_servers: tuple[str, ...]
     bootstrap_port: int | None
     connector_timeout: float
     abort_request_timeout: int
@@ -184,6 +186,46 @@ def _parse_interval(interval: int) -> int:
             "Mooncake layerwise_transfer_interval must be a positive integer"
         )
     return interval
+
+
+def normalize_bootstrap_origin(value: str) -> str:
+    """Normalize an HTTP origin used for a Mooncake bootstrap server."""
+    if not isinstance(value, str):
+        raise ValueError("allowed_bootstrap_servers entries must be strings")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid Mooncake bootstrap server origin: {value!r}"
+        ) from exc
+    if (
+        parsed.scheme != "http"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "Mooncake bootstrap server origins must be plain HTTP origins "
+            "without credentials, paths, queries, or fragments"
+        )
+    if port == 0:
+        raise ValueError("Mooncake bootstrap server origin port must be positive")
+    host = parsed.hostname.rstrip(".").lower()
+    if not host:
+        raise ValueError("Mooncake bootstrap server origin must include a hostname")
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{80 if port is None else port}"
+
+
+def _parse_allowed_bootstrap_servers(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("allowed_bootstrap_servers must be a list of HTTP origins")
+    return tuple(normalize_bootstrap_origin(origin) for origin in value)
 
 
 def _parse_lease(duration: Any) -> float | None:
@@ -313,6 +355,9 @@ def resolve_worker_config(
         device_name=r.resolve("device_name", ""),
         num_workers=workers,
         bootstrap_server_address=address,
+        allowed_bootstrap_servers=r.resolve(
+            "allowed_bootstrap_servers", (), _parse_allowed_bootstrap_servers
+        ),
         bootstrap_port=port,
         connector_timeout=env("connector_timeout", "VLLM_MOONCAKE_CONNECTOR_TIMEOUT"),
         abort_request_timeout=env(
