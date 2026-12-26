@@ -153,6 +153,13 @@ from vllm import LLM
 llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 ```
 
+For Qwen4-35B-A3B on two NVLink-connected datacenter Blackwell GPUs, use
+`--additional-config '{"qwen4_hc_allreduce":true}'` to fuse attention and MoE
+output all-reduces with gated residual combine and RMS normalization. The fused
+path handles up to 32 tokens per decode step with BF16 activations and full
+decode CUDA graphs. Prefill and larger decode steps use the standard
+all-reduce.
+
 ### Pipeline Parallelism (PP)
 
 Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.

@@ -3,14 +3,25 @@
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.distributed import (
+    cleanup_dist_env_and_memory,
+    ensure_model_parallel_initialized,
+    get_tp_group,
+    init_distributed_environment,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.forward_context import set_forward_context
 from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu import hc_down_silu
 from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix_small_m import (
     hc_up_gate_mix_small_m,
 )
 from vllm.models.qwen4_exp.nvidia.ops.hc import (
     GatedSharedMoEOutput,
+    PartialBlockOutput,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -21,6 +32,7 @@ from vllm.models.qwen4_exp.nvidia.ops.hc import (
     hc_up_gate_mix_tcgen05,
     hc_up_gate_mix_triton,
 )
+from vllm.models.qwen4_exp.nvidia.ops.hc_allreduce import HcAllReduce
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 
@@ -35,6 +47,106 @@ HYPER_HIDDEN_SIZE = HC * HIDDEN_SIZE
 EPS = 1e-6
 LORA_RANK = 320
 DOWN_N = LORA_RANK + HC + 12  # merged down+inject weight, 16-row padded
+
+
+def _check_hc_allreduce(rank: int, rendezvous: str) -> None:
+    torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
+    config = VllmConfig()
+    with set_current_vllm_config(config):
+        init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            distributed_init_method=rendezvous,
+            local_rank=rank,
+        )
+        ensure_model_parallel_initialized(2, 1)
+
+    try:
+        workspace = HcAllReduce()
+        hidden = workspace.hidden_size
+        generator = torch.Generator(device=device).manual_seed(23 + rank)
+        replicated = torch.Generator(device=device).manual_seed(24)
+
+        def bf16(shape, rng=replicated):
+            return torch.randn(
+                shape, device=device, dtype=torch.bfloat16, generator=rng
+            )
+
+        for tokens in (1, 4, 16, 17, workspace.max_tokens, workspace.max_tokens + 1):
+            partial = bf16((tokens, hidden), generator)
+            residual = bf16((tokens, HC * hidden))
+            weight = bf16((HC * hidden,))
+            # Match the non-contiguous view returned from the HC down projection.
+            injection = bf16((tokens, 16))[:, :HC] if tokens != 4 else None
+            reduced = tensor_model_parallel_all_reduce(partial)
+            expected = hc_combine_norm(residual, reduced, injection, weight, EPS, HC)
+            pending = PartialBlockOutput(partial, workspace)
+            torch.testing.assert_close(
+                hc_combine(residual, pending, injection, HC),
+                hc_combine(residual, reduced, injection, HC),
+                atol=0,
+                rtol=0,
+            )
+            with set_forward_context(None, config):
+                fallback = hc_combine_norm(
+                    residual, pending, injection, weight, EPS, HC
+                )
+            for actual, reference in zip(fallback, expected, strict=True):
+                torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+
+            with set_forward_context(
+                None,
+                config,
+                cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                num_tokens=tokens,
+            ):
+                assert workspace.supports(partial, residual, weight) == (
+                    tokens <= workspace.max_tokens
+                )
+                graph = torch.cuda.CUDAGraph()
+                # Warm up on both ranks before graph capture.
+                hc_combine_norm(residual, pending, injection, weight, EPS, HC)
+                dist.barrier(group=get_tp_group().device_group)
+                with torch.cuda.graph(graph):
+                    outputs = hc_combine_norm(
+                        residual,
+                        pending,
+                        injection,
+                        weight,
+                        EPS,
+                        HC,
+                    )
+            for _ in range(5):
+                # Reuse the captured buffers with new payloads across all generations.
+                partial.copy_(bf16((tokens, hidden), generator))
+                reduced = tensor_model_parallel_all_reduce(partial)
+                expected = hc_combine_norm(
+                    residual, reduced, injection, weight, EPS, HC
+                )
+                graph.replay()
+                torch.testing.assert_close(outputs[0], expected[0], atol=0, rtol=0)
+                torch.testing.assert_close(outputs[1], expected[1], atol=0, rtol=0)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100)
+    or torch.accelerator.device_count() < 2
+    or not hasattr(torch.ops._C, "qwen4_exp_hc_allreduce"),
+    reason="Requires the Blackwell HC all-reduce kernel",
+)
+def test_hc_allreduce_matches_separate_ops_under_graph_replay(tmp_path):
+    from flashinfer.comm.mnnvl import is_multicast_supported
+
+    if not all(is_multicast_supported(i) for i in range(2)):
+        pytest.skip("Requires NVLink multicast")
+    torch.multiprocessing.spawn(
+        _check_hc_allreduce, args=(f"file://{tmp_path / 'store'}",), nprocs=2
+    )
+
 
 requires_sm90 = pytest.mark.skipif(
     not current_platform.has_device_capability(90),

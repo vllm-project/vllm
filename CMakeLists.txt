@@ -772,10 +772,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math
   )
 
-  # Qwen4Exp HyperConnection up projection + gate mix (tcgen05).
+  # Qwen4Exp HyperConnection projections and TP2 combine.
   optional_cuda_sources(qwen4_exp_hc
     ARCHS 13.0: 10.0f
-    SRCS "csrc/qwen4_exp/hc_up_gate_mix.cu" "csrc/qwen4_exp/hc_down_silu.cu"
+    SRCS
+      "csrc/qwen4_exp/hc_up_gate_mix.cu"
+      "csrc/qwen4_exp/hc_down_silu.cu"
+      "csrc/qwen4_exp/hc_allreduce.cu"
     DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
   )
 
