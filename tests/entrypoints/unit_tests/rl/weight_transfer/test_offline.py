@@ -10,7 +10,7 @@ actual NCCL communication.
 import os
 import weakref
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -24,6 +24,8 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateInfo,
     WeightTransferUpdateRequest,
 )
+from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_cutedsl_moe_bf16
 
 # Use a tiny model for fast testing
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -339,3 +341,52 @@ def test_weight_transfer_config_backend(vllm_runner):
         config = runner.llm.llm_engine.vllm_config.weight_transfer_config
         assert config is not None
         assert config.backend == "nccl"
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(90)
+    or not has_flashinfer_cutedsl_moe_bf16(),
+    reason="The default BF16 MoE backend repacks weights on SM90",
+)
+@pytest.mark.parametrize("moe_backend", ["auto", "triton"])
+@create_new_process_for_each_test()
+def test_sparse_nccl_init_refuses_repacked_moe_weights(
+    vllm_runner, monkeypatch, moe_backend
+):
+    """Sparse patches land in the wrong rows of expert weights that the MoE
+    backend repacked after loading, so init must refuse such a backend."""
+    # Run in-process so the patch reaches the worker
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    group = MagicMock()  # a real group needs a trainer rank
+    with (
+        patch(
+            "vllm.distributed.weight_transfer.sparse_nccl_engine."
+            "worker_init_process_group",
+            return_value=group,
+        ),
+        vllm_runner(
+            "Qwen/Qwen3-30B-A3B",
+            enforce_eager=True,
+            load_format="dummy",
+            hf_overrides={"num_hidden_layers": 1},
+            max_model_len=128,
+            moe_backend=moe_backend,
+            weight_transfer_config=WeightTransferConfig(backend="sparse_nccl"),
+        ) as runner,
+    ):
+        request = WeightTransferInitRequest(
+            init_info={
+                "master_address": "127.0.0.1",
+                "master_port": 12345,
+                "rank_offset": 1,
+                "world_size": 2,
+            }
+        )
+        if moe_backend == "triton":
+            runner.llm.init_weight_transfer_engine(request)
+            group.destroy.assert_not_called()
+        else:
+            with pytest.raises(RuntimeError, match="repacks weights"):
+                runner.llm.init_weight_transfer_engine(request)
+            group.destroy.assert_called_once()

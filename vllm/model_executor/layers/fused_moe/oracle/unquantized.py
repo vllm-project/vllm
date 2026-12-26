@@ -50,6 +50,16 @@ class UnquantizedMoeBackend(Enum):
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
+    @property
+    def keeps_checkpoint_layout(self) -> bool:
+        """Whether loaded experts hold checkpoint values at checkpoint
+        positions, so that a weight loader can update them in place."""
+        return self in (
+            UnquantizedMoeBackend.TRITON,
+            UnquantizedMoeBackend.BATCHED_TRITON,
+            UnquantizedMoeBackend.TPU,
+        )
+
 
 def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBackend]:
     """Get available backends in priority order based on platform and config.
