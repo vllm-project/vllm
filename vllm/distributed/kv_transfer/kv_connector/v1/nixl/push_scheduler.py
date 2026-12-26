@@ -132,9 +132,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if params is None or not params.get("do_remote_prefill"):
-            return 0, False
-        if get_transfer_id(params) is None:
+        if (
+            params is not None
+            and params.get("do_remote_prefill")
+            and get_transfer_id(params) is None
+        ):
             # P can't pair with this request, so prefill it locally.
             logger.warning_once(
                 "Push mode: router did not set transfer_id in "
@@ -147,7 +149,18 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             self._stop_heartbeat(request.request_id)
             return 0, False
+        return self._count_matched_tokens(request, num_computed_tokens)
 
+    def _count_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        params = request.kv_transfer_params
+        if params is None or not params.get("do_remote_prefill"):
+            return 0, False
+        if get_transfer_id(params) is None:
+            # Prefilled locally: get_num_new_matched_tokens drops the remote
+            # prefill when admission reaches the request.
+            return 0, False
         actual = self._get_remote_prefill_token_count(request)
         count = actual - num_computed_tokens
         if count > 0:

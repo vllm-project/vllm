@@ -608,7 +608,9 @@ class PrefillHold:
             slots -= 1
             remaining = num_prefill_tokens(req)
             if free is not None:
-                free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
+                # Tokens a KV connector loads still need blocks.
+                local = num_prefill_tokens(req, local_only=True)
+                free -= self._num_blocks_to_admit(req, req.num_tokens - local)
                 if free < 0:
                     break
             # Full prefix hits leave 1 token, which the scheduler never defers.

@@ -148,6 +148,8 @@ class _LookupContext:
 class _PendingLookup:
     context: _LookupContext
     future: Future[Sequence[bool | None]]
+    # monotonic submit time of a prefetch lookup; None for admission's own
+    prefetched_at: float | None = None
 
 
 @dataclass(slots=True)
@@ -274,6 +276,11 @@ class UMBPStoreConnectorScheduler:
             self.load_async = True
         self.enable_lookup = bool(extra.get("enable_lookup", True))
         self.lookup_async = bool(extra.get("lookup_async", False))
+        # Lookups started ahead of admission (see
+        # lookahead_num_new_matched_tokens): at most this many in flight, and
+        # results older than the TTL are looked up afresh before a load.
+        self.lookup_prefetch_limit = int(extra.get("lookup_prefetch_limit", 0))
+        self.lookup_prefetch_ttl_s = float(extra.get("lookup_prefetch_ttl_s", 2.0))
         self.save_decode_cache = bool(extra.get("save_decode_cache", False))
         # A kv_consumer only restores from the pool, as with other store
         # connectors; it never offloads its own KV.
@@ -474,46 +481,30 @@ class UMBPStoreConnectorScheduler:
             )
             return 0, False
         hashes = tuple(request.block_hashes)
-        full_only = self._full_attention_lookup(request)
         pending = self._pending_lookups.get(request.request_id)
-        if pending is not None:
-            context = pending.context
-            if (
-                context.request is not request
-                or context.local_tokens != num_computed_tokens
-                or context.num_tokens != request.num_tokens
-                or context.full_only != full_only
-                or context.hashes != hashes
-            ):
-                self._pending_lookups.pop(request.request_id)
-                pending.future.cancel()
-                pending = None
-        align = (
-            self.hash_block_size if self.enable_partial_hash_hits else self.block_size
-        )
-        if not hashes or request.num_tokens < align:
-            return 0, False
-        if num_computed_tokens % self.block_size != 0:
-            return 0, False
-        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
-        if not group_ids:
-            return 0, False
-        # vLLM must execute at least the final prompt token. Returning a hit
-        # for the entire prompt leaves the scheduler with no new token to run.
-        max_external_token = request.num_tokens - 1
-        if self._pd_load_ends_early and full_only:
-            # The P/D connector restores windows and Mamba states one token
-            # before the prompt end, where P stops. Stop short of it to leave
-            # that connector a range.
-            max_external_token -= 1
-        if max_external_token <= num_computed_tokens:
+        if pending is not None and (
+            not self._lookup_matches(pending.context, request, num_computed_tokens)
+            or (
+                pending.prefetched_at is not None
+                and time.monotonic() - pending.prefetched_at
+                > self.lookup_prefetch_ttl_s
+            )
+        ):
+            self._pending_lookups.pop(request.request_id)
+            pending.future.cancel()
+            pending = None
+        if not self._can_look_up(request, num_computed_tokens):
             self._load_specs.pop(request.request_id, None)
             return 0, False
-        if pending is not None and not pending.future.done():
+        if pending is not None and not pending.future.done() and self.lookup_async:
             return None, False
         if pending is None:
             context = self._build_lookup_context(
-                request, num_computed_tokens, hashes, full_only, max_external_token
+                request,
+                num_computed_tokens,
+                hashes,
+                self._full_attention_lookup(request),
+                self._max_external_token(request),
             )
             if self.lookup_async:
                 self._pending_lookups[request.request_id] = _PendingLookup(
@@ -524,6 +515,8 @@ class UMBPStoreConnectorScheduler:
                 )
                 return None, False
         else:
+            # A lookahead lookup in sync-lookup mode: waiting for it replaces
+            # the synchronous lookup below.
             context = self._pending_lookups.pop(request.request_id).context
         try:
             # An unavailable rank cannot serve a load, so it counts as a miss.
@@ -538,14 +531,146 @@ class UMBPStoreConnectorScheduler:
         except Exception as exc:
             logger.debug("UMBP lookup failed request=%s: %s", request.request_id, exc)
             return 0, False
+        counted = self._count_external_hit(context, hits)
+        if counted is None:
+            return 0, False
+        need_to_load, block_hashes_by_group, logical_hits_by_group = counted
         keys = context.keys
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "UMBP lookup result request=%s keys=%s group_hits=%s load_tokens=%d",
+                request.request_id,
+                keys,
+                logical_hits_by_group,
+                need_to_load,
+            )
+        matched_tokens = num_computed_tokens + need_to_load
+        if need_to_load <= 0:
+            return 0, False
+        self._load_specs[request.request_id] = LoadSpec(
+            local_tokens=num_computed_tokens,
+            external_tokens=matched_tokens,
+            block_hashes_by_group=block_hashes_by_group,
+        )
+        load_async = self.load_async
+        if block_hashes_by_group and not any(
+            block_hash is not None
+            for group_id, group_hashes in zip(
+                group_ids, block_hashes_by_group, strict=True
+            )
+            for index, block_hash in enumerate(group_hashes)
+            if index >= num_computed_tokens // self.group_block_sizes[group_id]
+        ):
+            load_async = False
+        return need_to_load, load_async
+
+    def lookahead_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int, *, may_start_lookup: bool
+    ) -> int | None:
+        """Non-blocking: start a lookup for a waiting request ahead of
+        admission, or read its result once finished without consuming it.
+
+        Starting needs `may_start_lookup` and is off unless
+        `lookup_prefetch_limit` > 0. The lookup is the one a later
+        get_num_new_matched_tokens with the same arguments uses. Without
+        `may_start_lookup`, a finished lookup is read whatever the limit,
+        including one admission started (`lookup_async`).
+        """
+        if not self.enable_lookup:
+            return 0
+        if may_start_lookup:
+            if self.lookup_prefetch_limit <= 0 or self.runtime is None:
+                return None
+            if not self._can_look_up(request, num_computed_tokens):
+                return 0
+        pending = self._pending_lookups.get(request.request_id)
+        if pending is None:
+            if not may_start_lookup:
+                return None
+            in_flight = sum(
+                p.prefetched_at is not None and not p.future.done()
+                for p in self._pending_lookups.values()
+            )
+            if in_flight >= self.lookup_prefetch_limit:
+                return None
+            context = self._build_lookup_context(
+                request,
+                num_computed_tokens,
+                tuple(request.block_hashes),
+                self._full_attention_lookup(request),
+                self._max_external_token(request),
+            )
+            self._pending_lookups[request.request_id] = _PendingLookup(
+                context,
+                self._lookup_executor.submit(
+                    self._lookup_all_ranks, context.object_keys
+                ),
+                time.monotonic(),
+            )
+            return None
+        if not (
+            pending.future.done()
+            and self._lookup_matches(pending.context, request, num_computed_tokens)
+        ):
+            return None
+        try:
+            hits = [bool(hit) for hit in pending.future.result()]
+        except Exception:
+            return 0
+        counted = self._count_external_hit(pending.context, hits)
+        return 0 if counted is None else counted[0]
+
+    def _lookup_matches(
+        self, context: _LookupContext, request: Request, num_computed_tokens: int
+    ) -> bool:
+        return (
+            context.request is request
+            and context.local_tokens == num_computed_tokens
+            and context.num_tokens == request.num_tokens
+            and context.full_only == self._full_attention_lookup(request)
+            and context.hashes == tuple(request.block_hashes)
+        )
+
+    def _max_external_token(self, request: Request) -> int:
+        # vLLM must execute at least the final prompt token. Returning a hit
+        # for the entire prompt leaves the scheduler with no new token to run.
+        max_external_token = request.num_tokens - 1
+        if self._pd_load_ends_early and self._full_attention_lookup(request):
+            # The P/D connector restores windows and Mamba states one token
+            # before the prompt end, where P stops. Stop short of it to leave
+            # that connector a range.
+            max_external_token -= 1
+        return max_external_token
+
+    def _can_look_up(self, request: Request, num_computed_tokens: int) -> bool:
+        align = (
+            self.hash_block_size if self.enable_partial_hash_hits else self.block_size
+        )
+        return (
+            bool(request.block_hashes)
+            and request.num_tokens >= align
+            and num_computed_tokens % self.block_size == 0
+            and bool(self.kv_cache_config.prefix_cacheable_group_ids)
+            and self._max_external_token(request) > num_computed_tokens
+        )
+
+    def _count_external_hit(
+        self, context: _LookupContext, hits: list[bool]
+    ) -> tuple[int, tuple[tuple[bytes | None, ...], ...], dict[int, list[bool]]] | None:
+        """Tokens to load past context.local_tokens given a finished lookup's
+        per-key hits, with the per-group block hashes to load and the
+        per-object hits; None if the result is malformed."""
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        num_computed_tokens = context.local_tokens
+        max_external_token = context.num_tokens - 1
         logical_objects_by_group = context.objects
-        if len(hits) != len(keys):
+        if len(hits) != len(context.keys):
             logger.debug(
                 "UMBP lookup returned an invalid result length request=%s",
-                request.request_id,
+                context.request.request_id,
             )
-            return 0, False
+            return None
         assert self.codec is not None
         offset = 0
         logical_hits_by_group: dict[int, list[bool]] = {}
@@ -584,7 +709,7 @@ class UMBPStoreConnectorScheduler:
                     break
             need_to_load = matched_units * self._lookup_units[group_id]
             block_hashes_by_group: tuple[tuple[bytes | None, ...], ...] = ()
-        elif full_only:
+        elif context.full_only:
             need_to_load, block_hashes_by_group = self._full_attention_hit(
                 context, logical_hits_by_group
             )
@@ -596,33 +721,7 @@ class UMBPStoreConnectorScheduler:
                 logical_objects_by_group,
                 logical_hits_by_group,
             )
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "UMBP lookup result request=%s keys=%s group_hits=%s load_tokens=%d",
-                request.request_id,
-                keys,
-                logical_hits_by_group,
-                need_to_load,
-            )
-        matched_tokens = num_computed_tokens + need_to_load
-        if need_to_load <= 0:
-            return 0, False
-        self._load_specs[request.request_id] = LoadSpec(
-            local_tokens=num_computed_tokens,
-            external_tokens=matched_tokens,
-            block_hashes_by_group=block_hashes_by_group,
-        )
-        load_async = self.load_async
-        if block_hashes_by_group and not any(
-            block_hash is not None
-            for group_id, group_hashes in zip(
-                group_ids, block_hashes_by_group, strict=True
-            )
-            for index, block_hash in enumerate(group_hashes)
-            if index >= num_computed_tokens // self.group_block_sizes[group_id]
-        ):
-            load_async = False
-        return need_to_load, load_async
+        return need_to_load, block_hashes_by_group, logical_hits_by_group
 
     def _build_lookup_context(
         self,
