@@ -13,8 +13,10 @@ GPUs and at TP1 on one (at TP1 vLLM's QSA indexer and attention run between
 - Weight-reload refusal (`model.load_weights([])` raises `RuntimeError`).
 - Padded `FULL_DECODE_ONLY` CUDA-graph capture & replay (`5 -> 8`, `45 -> 48`)
   with `NULL_BLOCK_ID` / `-1` state-slot padding.
-- TP1 only: with QuickReduce at INT4 and no byte floor, the launch state and
-  every layer build keep exact bf16 TP exchange lines.
+- The TP exchange's line codec: built under QuickReduce at INT4 with a 40 KB
+  floor for the INT4 codec, every layer build and the launch state take exact
+  bf16 lines at TP1; at TP2, INT4 lines from 8 rows and bf16 lines below.
+  With QuickReduce unset again, every build is bf16.
 """
 
 import os
@@ -52,6 +54,17 @@ CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
 T2_EXACT_RTOL = 7e-2
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
 T2_GRAPH_RTOL = 2e-3  # measured ~9e-4 (within 1 bf16 ulp across 3 layers)
+# QuickReduce at INT4, no floor for QuickReduce, a 40 KB floor for its INT4
+# codec: TP2's exchange takes INT4 lines from 8 rows, whose bf16 payload (8 x
+# 2560 x 2 bytes) is the floor exactly; so at capture widths 8 (the MoE's small
+# path), 16 and 48, and bf16 lines at 1 and 5. One rank reduces nothing, so
+# TP1's stay exact at every width.
+QR_INT4 = {
+    "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION": "INT4",
+    "VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB": "0",
+    "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": "40",
+}
+QR_INT4_FROM = 8  # rows, under QR_INT4 at TP2
 
 
 def _row_rel_l2(a: torch.Tensor, b: torch.Tensor, floor: float = 1e-12) -> float:
@@ -731,6 +744,17 @@ def _ref_model_f64(
     return ref.bf((torch.sigmoid(gate) * xn).view(rows, L.HC, L.HIDDEN).sum(1) / L.HC)
 
 
+def _builds(decode) -> set:
+    """Every layer build of every width, as `SpecializedDecode` compiles them
+    at its build (`_keys`: both input-state kinds)."""
+    return {key for width in decode.config.widths for key in decode._keys(width)}
+
+
+def _codecs(decode) -> set:
+    """(TP, rows, line codec) of every layer build."""
+    return {(key.tp, key.tokens, key.allreduce) for key in _builds(decode)}
+
+
 def _worker(rank: int, port: int, tp: int) -> None:
     import torch.distributed as dist
 
@@ -746,6 +770,7 @@ def _worker(rank: int, port: int, tp: int) -> None:
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime.decode import (
         SpecializedDecode,
     )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         reset_workspace_manager,
@@ -755,12 +780,6 @@ def _worker(rank: int, port: int, tp: int) -> None:
     os.environ["VLLM_ROCM_USE_AITER_MOE"] = "1"
     os.environ["VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"] = "1"
     os.environ["AITER_BYPASS_TUNE_CONFIG"] = "1"
-    if tp == 1:
-        # TP2's exchange would take INT4 lines at every width under these;
-        # one rank reduces nothing, so TP1's stay exact (checked after the build)
-        os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"] = "INT4"
-        os.environ["VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB"] = "0"
-        os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB"] = "0"
     torch.accelerator.set_device_index(rank)
     sh = L.shard(tp)
     cfg = _make_vllm_config(CAPTURE_WIDTHS, tp)
@@ -802,22 +821,32 @@ def _worker(rank: int, port: int, tp: int) -> None:
                 gdn_caches = _bind_test_caches(
                     model, sh, max_rows=sh.MAX_TOKENS + 16, rank=rank
                 )
-            model.build_specialized_decode()
-            assert model.specialized_decode is not None
-            model.specialized_decode.bind_caches()
-
-        decode = model.specialized_decode
-        if tp == 1:
-            codecs = {
-                (key.tp, key.allreduce)
-                for width in decode.config.widths
-                for layer in model.model.layers
-                for key in decode.launch.keys(layer, width, True)
-            }
-            assert codecs == {(1, "bf16")}, f"TP1 layer builds: {sorted(codecs)}"
-            assert decode.launch.allreduce == "bf16", (
-                f"TP1 launch state: {decode.launch.allreduce} lines"
+            # vLLM's communicators read QuickReduce's settings once, above; the
+            # decode reads them at its build (the launch state) and in each
+            # `Launcher.keys` call (the builds a step runs)
+            with patch.dict(os.environ, QR_INT4):
+                model.build_specialized_decode()
+                decode = model.specialized_decode
+                assert decode is not None
+                codecs = _codecs(decode)
+                assert codecs == {
+                    (tp, w, "int4" if tp == 2 and w >= QR_INT4_FROM else "bf16")
+                    for w in CAPTURE_WIDTHS
+                }, f"TP{tp} layer builds: {sorted(codecs)}"
+                label = "bf16/int4 (int4 from 8 rows)" if tp == 2 else "bf16"
+                assert decode.launch.allreduce == label, (
+                    f"TP{tp} launch state: {decode.launch.allreduce} lines"
+                )
+            # the steps below run exact bf16 lines, which the T2 bounds are for
+            # (the launch state keeps its start-up label); compile their builds
+            # before any launch, as the decode's build does
+            codecs = _codecs(decode)
+            assert codecs == {(tp, w, "bf16") for w in CAPTURE_WIDTHS}, (
+                f"TP{tp} layer builds after the restore: {sorted(codecs)}"
             )
+            for key in _builds(decode):
+                K.compile_only(key)
+            decode.bind_caches()
 
         run_calls = 0
         orig_run = SpecializedDecode.run
