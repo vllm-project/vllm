@@ -84,7 +84,11 @@ class Step3ToolParser(ToolParser):
             if close_pos == -1:
                 if final:
                     return marker_pos
-                if text[param_body:marker_pos].rstrip().endswith(cls._INVOKE_CLOSE):
+                unclosed_span = text[param_body:marker_pos]
+                if (
+                    cls.TOOL_CALLS_BEGIN not in unclosed_span
+                    and cls.TOOL_CALL_BEGIN not in unclosed_span
+                ):
                     after = text[marker_pos + len(marker) :].lstrip()
                     if after.startswith(
                         (cls.TOOL_CALL_BEGIN, cls.TOOL_CALLS_END, cls.TOOL_SEP)
@@ -232,7 +236,13 @@ class Step3ToolParser(ToolParser):
                     self.current_tool_name_sent = False
                     while len(self.prev_tool_call_arr) <= self.current_tool_id:
                         self.prev_tool_call_arr.append({})
-                    self.prev_tool_call_arr[self.current_tool_id]["finished"] = False
+                    while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                        self.streamed_args_for_tool.append("")
+                    self.streamed_args_for_tool[self.current_tool_id] = ""
+                    self.prev_tool_call_arr[self.current_tool_id] = {
+                        "finished": False,
+                        "arguments": {},
+                    }
                     continue
 
                 if self.TOOL_CALL_BEGIN.startswith(unprocessed_text):
@@ -257,7 +267,15 @@ class Step3ToolParser(ToolParser):
                 if not function_name:
                     return None
 
-                tool_call_arr = {"name": function_name, "parameters": arguments or {}}
+                cast_args = self._cast_arguments(
+                    function_name,
+                    dict(arguments or {}),
+                )
+                tool_call_arr = {
+                    "name": function_name,
+                    "parameters": arguments or {},
+                    "arguments": cast_args,
+                }
 
                 # Send the function name as soon as it's parsed.
                 if not self.current_tool_name_sent:
@@ -284,12 +302,12 @@ class Step3ToolParser(ToolParser):
                     self.position += end_tool_pos + len(self.TOOL_CALL_END)
                     self.prev_tool_call_arr[self.current_tool_id]["finished"] = True
 
-                    final_args = self._cast_arguments(
-                        function_name,
-                        tool_call_arr.get("parameters", {}),
-                    )
+                    final_args = tool_call_arr["arguments"]
                     if final_args:
                         final_args_json = json.dumps(final_args, ensure_ascii=False)
+                        self.streamed_args_for_tool[self.current_tool_id] = (
+                            final_args_json
+                        )
                         return DeltaMessage(
                             tool_calls=[
                                 DeltaToolCall(
