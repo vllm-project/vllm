@@ -386,12 +386,27 @@ class KVCacheCoordinator(ABC):
                 )
 
     def reset_prefix_cache(self) -> bool:
-        """Reset each manager's pool once."""
+        """Reset each manager's pool once, atomically across pools."""
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
-            return False
+        # Fail before mutating any pool so a partial reset cannot happen.
+        for pool in pools:
+            if not pool.can_reset_prefix_cache():
+                return pool.reset_prefix_cache()
+
+        # Pools may share an event queue (e.g. HiSparse host and device pools),
+        # so emit AllBlocksCleared once per queue.
+        seen_event_queues: set[int] = set()
+        for pool in pools:
+            emit_event = True
+            if pool.enable_kv_cache_events:
+                queue_id = id(pool.kv_event_queue)
+                emit_event = queue_id not in seen_event_queues
+                seen_event_queues.add(queue_id)
+            if not pool.reset_prefix_cache(emit_event=emit_event):
+                return False
+
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
