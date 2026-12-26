@@ -716,3 +716,76 @@ def test_packed_attention_projection(rows, qkv_rows, gate_rows):
     ):
         expected = (x.double() @ weight.double().T).to(x.dtype)
         torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("is_neox", [False, True])
+@torch.inference_mode()
+def test_transform_context_kv_masks_invalid_positions_on_replay(is_neox):
+    """Replay must honor updated positions without reading past either table end."""
+    from vllm.models.beam.amd.dflash2_context_ops import transform_context_kv
+
+    rows, layers, heads, dim, table = 4, 2, 4, 64, 32
+    kv = torch.ones(rows, layers, 2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones(layers, dim, device="cuda", dtype=kv.dtype)
+    rope = torch.zeros(table, dim, device="cuda", dtype=kv.dtype)
+    rope[0, : dim // 2] = 1
+    rope[-1, : dim // 2] = -1
+    positions = torch.arange(rows, device="cuda")
+
+    def run():
+        return transform_context_kv(kv, weight, positions, rope, 0.0, 1.0, is_neox)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        keys, values = run()
+
+    positions.copy_(torch.tensor([0, table - 1, -1, table], device="cuda"))
+    graph.replay()
+    expected = torch.tensor([1, -1, 0, 0], device="cuda", dtype=kv.dtype)
+    expected = expected[None, :, None, None].expand_as(keys)
+    torch.testing.assert_close(keys, expected, rtol=0, atol=0)
+    torch.testing.assert_close(values, kv[:, :, 1].transpose(0, 1), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("is_neox", [False, True])
+@torch.inference_mode()
+def test_transform_context_kv_handles_non_contiguous_inputs(is_neox):
+    """Strided views must match the contiguous transform exactly."""
+    from vllm.models.beam.amd.dflash2_context_ops import transform_context_kv
+
+    torch.manual_seed(42)
+    rows, layers, heads, dim, table = 8, 2, 4, 64, 128
+    kv = torch.randn(rows, layers, 2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(layers, dim, device="cuda", dtype=torch.bfloat16)
+    rope = torch.randn(table, dim, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, table, (rows,), device="cuda", dtype=torch.int64)
+
+    pos_padded = torch.zeros(rows * 2, device="cuda", dtype=positions.dtype)
+    pos_padded[::2] = positions
+    kv_padded = torch.empty(
+        rows, layers, 2, heads, dim * 2, device="cuda", dtype=torch.bfloat16
+    )
+    kv_padded[..., ::2] = kv
+    weight_padded = torch.empty(layers, dim * 2, device="cuda", dtype=torch.bfloat16)
+    weight_padded[..., ::2] = weight
+    rope_padded = torch.empty(table, dim * 2, device="cuda", dtype=torch.bfloat16)
+    rope_padded[..., ::2] = rope
+
+    expected = transform_context_kv(kv, weight, positions, rope, 1e-6, 1.0, is_neox)
+    actual = transform_context_kv(
+        kv_padded[..., ::2],
+        weight_padded[..., ::2],
+        pos_padded[::2],
+        rope_padded[..., ::2],
+        1e-6,
+        1.0,
+        is_neox,
+    )
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)

@@ -15,6 +15,7 @@ def _transform_context_kv_kernel(
     KEY_OUT,
     VALUE_OUT,
     ROWS,
+    ROPE_ROWS,
     LAYERS: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
@@ -55,8 +56,11 @@ def _transform_context_kv_kernel(
         rope_col = col // 2
     other = tl.gather(key, tl.broadcast_to(partner[None, :], (4, BLOCK)), 1)
     position = tl.load(POSITIONS + row, row < ROWS, 0).to(tl.int64)
-    cosine = tl.load(ROPE + position[:, None] * DIM + rope_col[None, :], mask, 0)
-    sine = tl.load(ROPE + position[:, None] * DIM + half + rope_col[None, :], mask, 0)
+    valid = (position >= 0) & (position < ROPE_ROWS)
+    rope_mask = mask & valid[:, None]
+    rope_offsets = position[:, None] * DIM + rope_col[None, :]
+    cosine = tl.load(ROPE + rope_offsets, rope_mask, 0)
+    sine = tl.load(ROPE + rope_offsets + half, rope_mask, 0)
     key = tl.where(
         second[None, :],
         tl.fma(other, sine, key * cosine),
@@ -79,11 +83,15 @@ def transform_context_kv(
     value_scale: float,
     is_neox: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply Beam K normalization/RoPE and V scaling without touching caches."""
+    """Normalize K, apply RoPE and scale V. Invalid positions mask both RoPE loads."""
     rows, layers, _, heads, dim = kv.shape
     keys = torch.empty((layers, rows, heads, dim), dtype=kv.dtype, device=kv.device)
     values = torch.empty_like(keys)
     if rows:
+        kv = kv.contiguous()
+        weight = weight.contiguous()
+        positions = positions.contiguous()
+        rope = rope.contiguous()
         _transform_context_kv_kernel[(triton.cdiv(rows, 4), layers * heads)](
             kv,
             weight,
@@ -92,6 +100,7 @@ def transform_context_kv(
             keys,
             values,
             rows,
+            rope.shape[0],
             layers,
             heads,
             dim,
