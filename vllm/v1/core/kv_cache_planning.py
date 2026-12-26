@@ -765,7 +765,8 @@ def _get_packed_kv_cache_groups(
     per page size) and split into groups covering the same number of pattern
     repeats (picked by `_approximate_gcd` to minimize padding), so all
     groups pack into the same per-block layout. Mamba buckets are additionally
-    split to fit the block the attention buckets already need.
+    split to fit the block the attention buckets already need, plus one state if
+    they come padded.
     Returns None when the layout is not block-outermost or all layers already
     share one page size.
     """
@@ -773,6 +774,29 @@ def _get_packed_kv_cache_groups(
     page_sizes = {lc.spec.page_size_bytes for lc in layer_configs.values()}
     if not layout.is_block_outermost or len(page_sizes) <= 1:
         return None
+
+    # Mamba pages come padded to the attention page. Packed back to back, they
+    # only need the 16-byte alignment of the state kernels (e.g. scatter_states).
+    padded_mamba_page = max(
+        (
+            lc.spec.page_size_padded or 0
+            for lc in layer_configs.values()
+            if isinstance(lc.spec, MambaSpec)
+        ),
+        default=0,
+    )
+    layer_configs = {
+        name: replace(
+            lc,
+            spec=replace(
+                lc.spec,
+                page_size_padded=round_up(lc.spec.unpadded_page_size_bytes, 16),
+            ),
+        )
+        if isinstance(lc.spec, MambaSpec) and lc.spec.page_size_padded is not None
+        else lc
+        for name, lc in layer_configs.items()
+    }
 
     bucketed = []
     for bucket in _bucket_layers(layer_configs):
@@ -856,6 +880,11 @@ def _get_packed_kv_cache_groups(
         if anchor_bytes and is_state_bucket(spec):
             state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
             states_per_block = max(anchor_bytes // state_page, 1)
+            if padded_mamba_page and issubclass(spec.manager_cls, MambaManager):
+                # How many more states fit without the padding depends on how the
+                # TP size rounds the block, but P/D peers need equal groups. So
+                # allow one more than fit with it, even if it widens the block.
+                states_per_block = anchor_bytes // padded_mamba_page + 1
             num_groups = max(
                 num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
             )

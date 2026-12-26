@@ -1263,9 +1263,8 @@ class Platform:
                 100 * (attn_page_size - mamba_page_size) / mamba_page_size
             )
             logger.info(
-                "Padding mamba page size by %.2f%% to ensure "
-                "that mamba page size and attention page size are "
-                "exactly equal.",
+                "Padding mamba page size by %.2f%% to match the attention page "
+                "size. Packed block-outermost groups drop this padding.",
                 mamba_padding_pct,
             )
 
