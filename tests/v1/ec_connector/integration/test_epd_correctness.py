@@ -79,10 +79,6 @@ def _split_request_id_round(request_id: str) -> tuple[str, int | None]:
     return request_id, None
 
 
-def _canonical_request_id(request_id: str) -> str:
-    return _split_request_id_round(request_id)[0]
-
-
 def _collapse_baseline_outputs(outputs: list[str], request_id: str) -> BaselineOutput:
     if not outputs:
         raise ValueError(f"No baseline outputs recorded for {request_id!r}")
