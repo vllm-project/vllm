@@ -19,9 +19,7 @@ server.
 
 Here is a sample of `LLM` class usage:
 
-??? code
-
-    ```python
+```python
     from vllm import LLM, SamplingParams
 
     # Define a list of input prompts
@@ -45,7 +43,7 @@ Here is a sample of `LLM` class usage:
         prompt = output.prompt
         generated_text = output.outputs[0].text
         print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-    ```
+```
 
 More API details can be found in the [Offline Inference](../api/README.md#offline-inference) section of the API docs.
 
@@ -272,18 +270,16 @@ of a vision model and a language model. By making the constructor uniform, we
 can easily create a vision model and a language model and compose them into a
 vision-language model.
 
-!!! note
-    To support this change, all vLLM models' signatures have been updated to:
+> [!NOTE]
+> To support this change, all vLLM models' signatures have been updated to:
 
-    ```python
+```python
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-    ```
+```
 
     To avoid accidentally passing incorrect arguments, the constructor is now keyword-only. This ensures that the constructor will raise an error if old configurations are passed. vLLM developers have already made this change for all models within vLLM. For out-of-tree registered models, developers need to update their models, for example by adding shim code to adapt the old constructor signature to the new one:
 
-    ??? code
-
-        ```python
+```python
         class MyOldModel(nn.Module):
             def __init__(
                 self,
@@ -309,7 +305,7 @@ vision-language model.
             MyModel = MyNewModel
         else:
             MyModel = MyOldModel
-        ```
+```
 
     This way, the model can work with both old and new versions of vLLM.
 
