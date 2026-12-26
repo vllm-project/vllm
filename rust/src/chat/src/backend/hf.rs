@@ -239,15 +239,13 @@ mod tests {
 
     use super::HfChatBackend;
     use crate::backend::{ChatBackend, LoadModelBackendsOptions, NewChatOutputProcessorOptions};
-    use crate::request::{ChatContent, ChatMessage, ChatRequest, ResolvedToolContext};
+    use crate::request::{ChatMessage, ChatRequest, ResolvedToolContext};
     use crate::{ChatTool, EffortValue, ParserSelection, RendererSelection};
 
     fn request_with_user_text(text: &str) -> ChatRequest {
         ChatRequest {
             request_id: "renderer-selection-test".to_string(),
-            messages: vec![ChatMessage::User {
-                content: ChatContent::Text(text.to_string()),
-            }],
+            messages: vec![ChatMessage::user(text)],
             ..ChatRequest::for_test()
         }
     }

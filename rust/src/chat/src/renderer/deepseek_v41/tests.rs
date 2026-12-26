@@ -76,12 +76,10 @@ fn inlines_image_placeholder_at_image_part_positions() {
     // at media preparation.
     let renderer = DeepSeekV41ChatRenderer::default();
     let request = ChatRequest {
-        messages: vec![ChatMessage::User {
-            content: ChatContent::Parts(vec![
-                ChatContentPart::image_url("https://example.com/carrots.jpeg"),
-                ChatContentPart::text("what is in the image?"),
-            ]),
-        }],
+        messages: vec![ChatMessage::user(vec![
+            ChatContentPart::image_url("https://example.com/carrots.jpeg"),
+            ChatContentPart::text("what is in the image?"),
+        ])],
         ..ChatRequest::for_test()
     };
 

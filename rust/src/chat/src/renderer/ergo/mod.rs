@@ -143,7 +143,7 @@ impl ErgoChatRenderer {
             out.text(label(message)?)?;
             out.control(control.interaction_start);
             match message {
-                ChatMessage::Assistant { content } => {
+                ChatMessage::Assistant { content, .. } => {
                     let mut reasoning = String::new();
                     let mut text = String::new();
                     let mut tool_calls = Vec::new();
@@ -164,7 +164,7 @@ impl ErgoChatRenderer {
                         out.control(control.function_end);
                     }
                 }
-                ChatMessage::System { content } | ChatMessage::Developer { content } => {
+                ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
                     let mut text = content_text(&request.tool_context, content)?;
                     if let Some(block) = tool_block.take() {
                         // One string, so a system prompt ending in "\n" merges with
@@ -173,7 +173,7 @@ impl ErgoChatRenderer {
                     }
                     out.text(&text)?;
                 }
-                ChatMessage::User { content } | ChatMessage::ToolResponse { content, .. } => {
+                ChatMessage::User { content, .. } | ChatMessage::ToolResponse { content, .. } => {
                     out.text(&content_text(&request.tool_context, content)?)?;
                 }
                 ChatMessage::ToolDeclaration { .. } => {
@@ -275,7 +275,7 @@ fn content_text(tool_context: &ResolvedToolContext, content: &ChatContent) -> Re
 fn order_tool_results(mut messages: Vec<&ChatMessage>) -> Vec<&ChatMessage> {
     let mut index = 0;
     while index < messages.len() {
-        let ChatMessage::Assistant { content } = messages[index] else {
+        let ChatMessage::Assistant { content, .. } = messages[index] else {
             index += 1;
             continue;
         };

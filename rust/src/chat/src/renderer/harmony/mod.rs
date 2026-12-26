@@ -266,7 +266,7 @@ impl HarmonyChatRenderer {
             // rendered as system model-identity additions to match Python. Later
             // system messages use Harmony's default reasoning effort.
             // Like Python, a message without instruction text writes nothing.
-            ChatMessage::System { content } => {
+            ChatMessage::System { content, .. } => {
                 let Some(instructions) = instruction_text(tool_context, content)? else {
                     return Ok(());
                 };
@@ -286,7 +286,7 @@ impl HarmonyChatRenderer {
             }
             // Python keeps the instructions of a later developer message only
             // outside system-instructions mode; Rust keeps them in both.
-            ChatMessage::Developer { content } => {
+            ChatMessage::Developer { content, .. } => {
                 let Some(instructions) = instruction_text(tool_context, content)? else {
                     return Ok(());
                 };
@@ -322,7 +322,7 @@ impl HarmonyChatRenderer {
                 )
             }
             // Python renders each text part as its own text content.
-            ChatMessage::User { content } => {
+            ChatMessage::User { content, .. } => {
                 match content.tool_references_as_schema_lines(tool_context).as_ref() {
                     ChatContent::Text(text) => out.message(Header::Role("user"), [text.as_str()]),
                     ChatContent::Parts(parts) => out.message(
@@ -331,7 +331,7 @@ impl HarmonyChatRenderer {
                     ),
                 }
             }
-            ChatMessage::Assistant { content } => write_assistant(
+            ChatMessage::Assistant { content, .. } => write_assistant(
                 out,
                 content,
                 conversation.analysis_cutoff.is_none_or(|cutoff| index > cutoff),
@@ -495,7 +495,7 @@ fn peel_leading_instructions<'a>(
     };
 
     match first {
-        ChatMessage::System { content } | ChatMessage::Developer { content } => Ok((
+        ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => Ok((
             instruction_text(tool_context, content)?,
             None,
             &messages[1..],
@@ -624,7 +624,7 @@ fn instruction_text(
 /// assistant messages up to and including this index is dropped.
 fn last_final_assistant_index(messages: &[ChatMessage]) -> Option<usize> {
     messages.iter().rposition(|message| match message {
-        ChatMessage::Assistant { content } => has_final(content),
+        ChatMessage::Assistant { content, .. } => has_final(content),
         _ => false,
     })
 }
@@ -633,7 +633,7 @@ fn last_final_assistant_index(messages: &[ChatMessage]) -> Option<usize> {
 fn tool_call_names(messages: &[ChatMessage]) -> HashMap<String, String> {
     let mut names = HashMap::new();
     for message in messages {
-        let ChatMessage::Assistant { content } = message else {
+        let ChatMessage::Assistant { content, .. } = message else {
             continue;
         };
         for tool_call in content.tool_calls() {

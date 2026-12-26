@@ -124,13 +124,13 @@ impl DeveloperRole {
         if leading.iter().copied().any(is_developer) {
             let mut content = ChatContent::Text(String::new());
             for message in leading {
-                if let ChatMessage::System { content: next }
-                | ChatMessage::Developer { content: next } = message
+                if let ChatMessage::System { content: next, .. }
+                | ChatMessage::Developer { content: next, .. } = message
                 {
                     content.append(next.clone());
                 }
             }
-            lowered.push(ChatMessage::System { content });
+            lowered.push(ChatMessage::system(content));
         } else {
             lowered.extend(leading.iter().copied().cloned());
         }
@@ -141,20 +141,24 @@ impl DeveloperRole {
             match message {
                 // An empty turn could pass for a new user query, for which
                 // templates drop the earlier reasoning.
-                ChatMessage::Developer { content } if content.is_empty() => {}
-                ChatMessage::Developer { content } => match self {
+                ChatMessage::Developer { content, .. } if content.is_empty() => {}
+                ChatMessage::Developer { content, name } => match self {
                     Self::LeadingSystem => match &mut pending {
                         Some(pending) => pending.append(content.clone()),
                         None => pending = Some(content.clone()),
                     },
                     _ => lowered.push(ChatMessage::System {
                         content: content.clone(),
+                        name: name.clone(),
                     }),
                 },
-                ChatMessage::User { content } if pending.is_some() => {
+                ChatMessage::User { content, name } if pending.is_some() => {
                     let mut merged = pending.take().expect("checked above");
                     merged.append(content.clone());
-                    lowered.push(ChatMessage::User { content: merged });
+                    lowered.push(ChatMessage::User {
+                        content: merged,
+                        name: name.clone(),
+                    });
                 }
                 message => {
                     if let Some(pending) = pending.take() {
@@ -175,8 +179,8 @@ impl DeveloperRole {
 /// turn, or add it as a user turn if the previous turn is not one.
 fn join_previous_user(lowered: &mut Vec<ChatMessage>, developer: ChatContent) {
     match lowered.last_mut() {
-        Some(ChatMessage::User { content }) => content.append(developer),
-        _ => lowered.push(ChatMessage::User { content: developer }),
+        Some(ChatMessage::User { content, .. }) => content.append(developer),
+        _ => lowered.push(ChatMessage::user(developer)),
     }
 }
 

@@ -496,15 +496,15 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
         .count();
     let mut values: Vec<Value> = messages.iter().enumerate().filter(|(position, (_, message))| {
         *position < leading
-            || !matches!(message.as_ref(), ChatMessage::Developer { content } if content.is_empty())
+            || !matches!(message.as_ref(), ChatMessage::Developer { content, .. } if content.is_empty())
     }).map(|(_, &(index, ref message))| match message.as_ref() {
-        ChatMessage::System { content: value } | ChatMessage::Developer { content: value } => json!({"role": "system", "content": content(value, index)}),
-        ChatMessage::User { content: value } => json!({"role": "user", "content": content(value, index)}),
-        ChatMessage::Custom { role, content: value } => json!({"role": role, "content": content(value, index)}),
+        ChatMessage::System { content: value, .. } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
+        ChatMessage::User { content: value, .. } => json!({"role": "user", "content": content(value, index)}),
+        ChatMessage::Custom { role, content: value, .. } => json!({"role": role, "content": content(value, index)}),
         ChatMessage::ToolResponse { content: value, tool_call_id, .. } => {
             json!({"role": "tool", "content": content(value, index), "tool_call_id": tool_call_id})
         }
-        ChatMessage::Assistant { content } => {
+        ChatMessage::Assistant { content, .. } => {
             let mut message = json!({"role": "assistant", "content": content.text()});
             if content.iter().any(|block| matches!(block, AssistantContentBlock::Reasoning { .. })) {
                 message["reasoning_content"] = json!(content.iter().filter_map(|block| match block {
@@ -534,7 +534,7 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
             .filter(|((_, message), _)| {
                 !matches!(
                     message.as_ref(),
-                    ChatMessage::System { content } | ChatMessage::Developer { content }
+                    ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. }
                         if content.is_empty()
                 )
             })
