@@ -229,12 +229,33 @@ class NCCLRendezvous(Protocol):
     world_size: int
 
 
+class WeightTransferCommunicator(Protocol):
+    """What the dense engines need from the trainer<->worker group: PyNccl for
+    `nccl`, `torch.distributed` for `torch_dist`."""
+
+    device: torch.device
+    rank: int
+    # True once destroyed (or, for PyNccl, if NCCL is unusable).
+    disabled: bool
+
+    def broadcast(
+        self, tensor: torch.Tensor, src: int, stream: torch.Stream | None = None
+    ) -> None: ...
+
+    def destroy(self) -> None: ...
+
+
 def _require_usable_communicator(comm: "PyNcclCommunicator") -> "PyNcclCommunicator":
     """A disabled communicator makes every broadcast a no-op (stale weights)."""
     if comm.disabled:
+        hint = (
+            ""
+            if current_platform.is_cuda_alike()
+            else " Use the 'torch_dist' backend on platforms without NCCL."
+        )
         raise RuntimeError(
             f"PyNccl communicator is disabled on {current_platform.device_type}; "
-            "NCCL weight transfer would be a no-op."
+            f"NCCL weight transfer would be a no-op.{hint}"
         )
     return comm
 

@@ -12,7 +12,9 @@ import torch
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+    from vllm.distributed.weight_transfer.nccl_common import (
+        WeightTransferCommunicator,
+    )
     from vllm.model_executor.model_loader.reload import LoadPlan
 
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -154,7 +156,7 @@ class NCCLWeightTransferEngine(
         model: torch.nn.Module,
     ) -> None:
         super().__init__(config, vllm_config, device, model)
-        self.model_update_group: PyNcclCommunicator | None = None
+        self.model_update_group: WeightTransferCommunicator | None = None
         # Set from the trainer-supplied init info at the handshake; defaults are
         # only for the (unreachable) receive-before-init case.
         self.rank_offset = 1
@@ -196,9 +198,7 @@ class NCCLWeightTransferEngine(
         self.packed_num_buffers = init_info.packed_num_buffers
         self._last_update_info.clear()
         self._plan = self._plan_metadata = self._plan_manifest = None
-        self.model_update_group = worker_init_process_group(
-            init_info, self.parallel_config
-        )
+        self.model_update_group = self._open_worker_group(init_info)
         # After the group forms, so these errors reach the trainer; before any
         # `start_reload`, so a refusal leaves the model untouched. A refusal
         # destroys the group, so a retry starts clean.
@@ -216,6 +216,12 @@ class NCCLWeightTransferEngine(
                 self.shutdown()
                 raise
             self._plan_manifest = build_manifest(self._plan_metadata)
+
+    def _open_worker_group(
+        self, init_info: NCCLWeightTransferInitInfo
+    ) -> "WeightTransferCommunicator":
+        """Join the trainer<->worker group; subclasses swap the transport."""
+        return worker_init_process_group(init_info, self.parallel_config)
 
     def start_weight_update(self) -> None:
         """Begin reloading the incoming checkpoint weights; with
@@ -378,7 +384,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         self.packed = packed
         self.packed_buffer_size_bytes = packed_buffer_size_bytes
         self.packed_num_buffers = packed_num_buffers
-        self.model_update_group: PyNcclCommunicator | None = None
+        self.model_update_group: WeightTransferCommunicator | None = None
         # This rank's rank in the transfer group, set by trainer_init.
         self._group_rank = 0
         # Metadata the worker already holds; an unchanged round sends none.
