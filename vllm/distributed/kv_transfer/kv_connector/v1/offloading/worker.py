@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -100,6 +101,9 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        self._load_submit_thread: threading.Thread | None = None
+        self._load_submit_error: BaseException | None = None
+        self._load_submit_lock = threading.Lock()
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -210,6 +214,7 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        self._join_load_submit()
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
@@ -262,7 +267,8 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
-            self._connector_worker_meta.mark_completed(job.job_id, success=False)
+            with self._load_submit_lock:
+                self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
     def submit_deferred_stores(self) -> None:
         assert self.worker is not None
@@ -270,7 +276,57 @@ class OffloadingConnectorWorker:
             self._submit_store(job)
         self._unsubmitted_store_jobs.clear()
 
+    def _join_load_submit(self) -> None:
+        thread = self._load_submit_thread
+        if thread is not None:
+            thread.join()
+            self._load_submit_thread = None
+        self._raise_load_submit_error()
+
+    def _reap_load_submit(self) -> None:
+        thread = self._load_submit_thread
+        if thread is None or thread.is_alive():
+            self._raise_load_submit_error()
+            return
+        thread.join()
+        self._load_submit_thread = None
+        self._raise_load_submit_error()
+
+    def _raise_load_submit_error(self) -> None:
+        if self._load_submit_error is not None:
+            error, self._load_submit_error = self._load_submit_error, None
+            raise error
+
+    def submit_loads_in_background(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Submit async loads off the bind thread. Sync loads stay inline."""
+        self._join_load_submit()
+        if any(entry.sync for entry in metadata.load_jobs.values()):
+            self.submit_loads(metadata)
+            return
+        device_index = (
+            torch.accelerator.current_device_index()
+            if torch.cuda.is_available()
+            else None
+        )
+
+        def _run() -> None:
+            try:
+                if device_index is not None:
+                    torch.accelerator.set_device_index(device_index)
+                self._submit_loads(metadata)
+            except BaseException as error:
+                self._load_submit_error = error
+
+        self._load_submit_thread = threading.Thread(
+            target=_run, name="kv-load-submit", daemon=True
+        )
+        self._load_submit_thread.start()
+
     def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        self._join_load_submit()
+        self._submit_loads(metadata)
+
+    def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
@@ -287,9 +343,10 @@ class OffloadingConnectorWorker:
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
             if success:
                 continue
-            self._load_jobs.pop(job_id, None)
-            self._connector_worker_meta.mark_completed(job_id, success=False)
-            self._rejected_loads.add(self._finish_failed_load(job_id, load))
+            with self._load_submit_lock:
+                self._load_jobs.pop(job_id, None)
+                self._connector_worker_meta.mark_completed(job_id, success=False)
+                self._rejected_loads.add(self._finish_failed_load(job_id, load))
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -297,7 +354,8 @@ class OffloadingConnectorWorker:
         for job_id, entry in metadata.store_jobs.items():
             if not self._is_store_writer:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
-                self._connector_worker_meta.mark_completed(job_id)
+                with self._load_submit_lock:
+                    self._connector_worker_meta.mark_completed(job_id)
                 continue
             # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
             # the next engine step so offloading starts AFTER transfers related
@@ -319,39 +377,45 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
-        finished_recving: set[str] = set(self._rejected_loads)
-        self._rejected_loads.clear()
+        self._reap_load_submit()
+        with self._load_submit_lock:
+            finished_recving: set[str] = set(self._rejected_loads)
+            self._rejected_loads.clear()
+            submit_running = self._load_submit_thread is not None
+        if submit_running:
+            return set(), finished_recving
         for transfer_result in self.worker.get_finished():
             job_id = transfer_result.job_id
-            is_load = job_id in self._load_jobs
-            if transfer_result.fatal and is_load:
-                # The copy may still write the load's destination blocks.
-                raise RuntimeError(f"KV offload load job {job_id} failed fatally")
-            if not transfer_result.success:
-                self._connector_worker_meta.mark_completed(
-                    job_id, success=False, fatal=transfer_result.fatal
-                )
-                load = self._load_jobs.pop(job_id, None)
-                if load is not None:
-                    finished_recving.add(self._finish_failed_load(job_id, load))
-                continue
-            if (
-                transfer_result.transfer_time is not None
-                and transfer_result.transfer_size is not None
-            ):
-                if is_load:
-                    stats = self._connector_worker_meta.transfer_stats.load
-                else:
-                    stats = self._connector_worker_meta.transfer_stats.store
-                stats.record(
-                    transfer_result.transfer_size,
-                    transfer_result.transfer_time,
-                )
+            with self._load_submit_lock:
+                is_load = job_id in self._load_jobs
+                if transfer_result.fatal and is_load:
+                    # The copy may still write the load's destination blocks.
+                    raise RuntimeError(f"KV offload load job {job_id} failed fatally")
+                if not transfer_result.success:
+                    self._connector_worker_meta.mark_completed(
+                        job_id, success=False, fatal=transfer_result.fatal
+                    )
+                    load = self._load_jobs.pop(job_id, None)
+                    if load is not None:
+                        finished_recving.add(self._finish_failed_load(job_id, load))
+                    continue
+                if (
+                    transfer_result.transfer_time is not None
+                    and transfer_result.transfer_size is not None
+                ):
+                    if is_load:
+                        stats = self._connector_worker_meta.transfer_stats.load
+                    else:
+                        stats = self._connector_worker_meta.transfer_stats.store
+                    stats.record(
+                        transfer_result.transfer_size,
+                        transfer_result.transfer_time,
+                    )
 
-            self._connector_worker_meta.mark_completed(job_id)
-            load = self._load_jobs.pop(job_id, None)
-            if load is not None and load.req_id is not None:
-                finished_recving.add(load.req_id)
+                self._connector_worker_meta.mark_completed(job_id)
+                load = self._load_jobs.pop(job_id, None)
+                if load is not None and load.req_id is not None:
+                    finished_recving.add(load.req_id)
 
         return set(), finished_recving
 
@@ -368,7 +432,8 @@ class OffloadingConnectorWorker:
 
     def take_failed_recving(self) -> set[ReqId]:
         """Drain the requests whose load failed since the last call."""
-        failed_recving, self._failed_recving = self._failed_recving, set()
+        with self._load_submit_lock:
+            failed_recving, self._failed_recving = self._failed_recving, set()
         return failed_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -379,19 +444,27 @@ class OffloadingConnectorWorker:
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         """Return job completions, and readiness under async_init, since the
         last call."""
-        if self._report_ready and self.worker is not None and self.worker.is_ready():
-            self._connector_worker_meta.ready_ranks = {self.spec.config.parallel.rank}
-            self._report_ready = False
-        if (
-            not self._connector_worker_meta.completed_jobs
-            and not self._connector_worker_meta.ready_ranks
-        ):
-            return None
-        meta = self._connector_worker_meta
-        self._connector_worker_meta = OffloadingWorkerMetadata()
-        return meta
+        with self._load_submit_lock:
+            if (
+                self._report_ready
+                and self.worker is not None
+                and self.worker.is_ready()
+            ):
+                self._connector_worker_meta.ready_ranks = {
+                    self.spec.config.parallel.rank
+                }
+                self._report_ready = False
+            if (
+                not self._connector_worker_meta.completed_jobs
+                and not self._connector_worker_meta.ready_ranks
+            ):
+                return None
+            meta = self._connector_worker_meta
+            self._connector_worker_meta = OffloadingWorkerMetadata()
+            return meta
 
     def shutdown(self) -> None:
+        self._join_load_submit()
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
         self._load_error_block_ids.clear()

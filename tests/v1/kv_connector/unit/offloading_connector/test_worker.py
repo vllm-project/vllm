@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from dataclasses import replace
 from typing import cast
 from unittest.mock import MagicMock
@@ -357,11 +358,51 @@ def test_bind_submits_loads_and_start_load_kv_does_not():
     metadata = _load_metadata(11)
 
     connector.bind_connector_metadata(metadata)
-    worker.submit_loads.assert_called_once_with(metadata)
+    worker.submit_loads_in_background.assert_called_once_with(metadata)
     connector.start_load_kv(MagicMock())
 
-    worker.submit_loads.assert_called_once_with(metadata)
+    worker.submit_loads_in_background.assert_called_once_with(metadata)
+    worker.submit_loads.assert_not_called()
     worker.submit_deferred_stores.assert_called_once_with()
+
+
+def test_async_load_submit_get_finished_does_not_join():
+    """Async bind must not wait for submit_load. get_finished must not join it."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_submit(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _blocked_submit
+
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+    worker.worker.submit_load.assert_called_once()
+    worker.worker.get_finished.assert_not_called()
+
+    assert worker.get_finished(set()) == (set(), set())
+    worker.worker.get_finished.assert_not_called()
+
+    release.set()
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
+    ]
+    deadline = threading.Event()
+    for _ in range(50):
+        finished = worker.get_finished(set())
+        if finished == (set(), {"req"}):
+            break
+        deadline.wait(0.05)
+    else:
+        raise AssertionError("load did not finish after submit completed")
+    worker.worker.get_finished.assert_called()
 
 
 def test_start_load_kv_flushes_stores_when_there_are_no_loads():
