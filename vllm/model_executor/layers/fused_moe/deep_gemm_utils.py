@@ -330,10 +330,80 @@ def _fwd_kernel_ep_scatter_2(
                     )
 
 
+@triton.jit
+def _scatter_fp8_ue8m0(
+    x,
+    scales,
+    ids,
+    expert_map,
+    starts,
+    out,
+    out_scales,
+    inv,
+    x_stride,
+    scale_stride_m,
+    scale_stride_k,
+    id_stride,
+    id_stride_k,
+    out_stride,
+    packed_stride,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
+    """Scatter only local rows. Four E8M0 scale bytes form one MN-major word."""
+    token = tl.program_id(0)
+    k = tl.arange(0, BLOCK_K)
+    expert = tl.load(ids + token * id_stride + k * id_stride_k, k < K, -1)
+    if expert_map is not None:
+        expert = tl.load(expert_map + expert, expert >= 0, -1)
+    local = expert >= 0
+    dest = tl.atomic_add(starts + expert, 1, mask=local, sem="relaxed")
+    dest = tl.where(local, dest, -1)
+    row = tl.max(dest, axis=0)
+    if row < 0:
+        return
+    tl.store(inv + token * K + k, dest, mask=local)
+
+    col = tl.arange(0, GROUPS * 128)
+    group = tl.arange(0, GROUPS)
+    value = tl.load(
+        x + token.to(tl.int64) * x_stride + col,
+        col < H,
+        0.0 if scales is None else None,
+    )
+    if scales is None:
+        # Match per_token_group_quant_8bit_register_kernel's 128-wide groups.
+        v = tl.reshape(value, (GROUPS, 128)).to(tl.float32)
+        amax = tl.max(tl.abs(v), axis=1)
+        scale = tl.maximum(tl.div_rn(amax, 448.0), 1e-10)
+        bits = scale.to(tl.uint32, bitcast=True)
+        exp = (bits + 0x7FFFFF) >> 23
+        inv_scale = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        quant = tl.clamp(v * inv_scale[:, None], -448.0, 448.0)
+        value = tl.reshape(quant.to(tl.float8e4nv), (GROUPS * 128,))
+    else:
+        scale = tl.load(
+            scales + token * scale_stride_m + group * scale_stride_k,
+            group < H // 128,
+            0.0,
+        )
+        exp = scale.to(tl.uint32, bitcast=True) >> 23
+    shifted = tl.where(group < H // 128, exp << (8 * (group % 4)), 0)
+    packed = tl.sum(tl.reshape(shifted, (GROUPS // 4, 4)), axis=1)
+    p = tl.arange(0, GROUPS // 4)
+    while row >= 0:
+        tl.store(out + row.to(tl.int64) * out_stride + col, value, col < H)
+        tl.store(out_scales + row + p * packed_stride, packed, p * 512 < H)
+        dest = tl.where(dest == row, -1, dest)
+        row = tl.max(dest, axis=0)
+
+
 @torch.no_grad()
 def ep_scatter(
     recv_x: torch.Tensor,
-    recv_x_scale: torch.Tensor,
+    recv_x_scale: torch.Tensor | None,
     recv_topk: torch.Tensor,
     num_recv_tokens_per_expert: torch.Tensor,
     expert_map: torch.Tensor | None,
@@ -346,6 +416,7 @@ def ep_scatter(
     block_size: int = 128,
     pack_ue8m0: bool = False,
     use_psum_layout: bool = False,
+    pack_fp32_ue8m0: bool = False,
 ):
     # BLOCK_E is the m_indices fill-loop tile (masked), independent of align_m.
     BLOCK_E = 128
@@ -378,6 +449,32 @@ def ep_scatter(
         USE_PSUM_LAYOUT=use_psum_layout,
     )
 
+    if pack_fp32_ue8m0:
+        assert hidden_size % 128 == 0
+        k = recv_topk.shape[1]
+        _scatter_fp8_ue8m0[(recv_topk.shape[0],)](
+            recv_x,
+            recv_x_scale,
+            recv_topk,
+            expert_map,
+            expert_start_loc,
+            output_tensor,
+            output_tensor_scale,
+            output_index,
+            recv_x.stride(0),
+            *(recv_x_scale.stride() if recv_x_scale is not None else (0, 0)),
+            *recv_topk.stride(),
+            output_tensor.stride(0),
+            output_tensor_scale.stride(1),
+            hidden_size,
+            k,
+            triton.next_power_of_2(k),
+            max(4, triton.next_power_of_2(scale_hidden_size)),
+            num_warps=4,
+        )
+        return
+
+    assert recv_x_scale is not None
     grid = min(recv_topk.shape[0], 1024 * 8)
 
     _fwd_kernel_ep_scatter_2[(grid,)](
@@ -530,7 +627,7 @@ def ep_gather(
 
 def deepgemm_moe_permute(
     aq: torch.Tensor,
-    aq_scale: torch.Tensor,
+    aq_scale: torch.Tensor | None,
     topk_ids: torch.Tensor,
     local_num_experts: int,
     expert_map: torch.Tensor | None,
@@ -538,6 +635,7 @@ def deepgemm_moe_permute(
     aq_out: torch.Tensor | None = None,
     block_size: int | None = None,
     use_psum_layout: bool = False,
+    pack_fp32_ue8m0: bool = False,
 ):
     assert aq.ndim == 2
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
@@ -564,13 +662,19 @@ def deepgemm_moe_permute(
 
     assert aq_out is None or aq_out.shape == (M_sum, H)
     if aq_out is None:
-        aq_out = torch.empty((M_sum, H), device=device, dtype=aq.dtype)
+        dtype = torch.float8_e4m3fn if aq_scale is None else aq.dtype
+        aq_out = torch.empty((M_sum, H), device=device, dtype=dtype)
 
     # uint8 UE8M0 (MXFP8) -> scatter packs into DeepGEMM's int32 MN-major
     # TMA-aligned layout; float32 (FP8/FP4) scattered row-major as-is.
-    pack_ue8m0 = aq_scale.dtype == torch.uint8
+    pack_ue8m0 = aq_scale is not None and aq_scale.dtype == torch.uint8
     sf_k = H // block_k
-    if pack_ue8m0:
+    if pack_fp32_ue8m0:
+        # Keep unwritten PSUM gaps finite (0xff is NaN in E8M0).
+        aq_scale_out = torch.zeros(
+            ((sf_k + 3) // 4, round_up(M_sum, 4)), device=device, dtype=torch.int32
+        ).T[:M_sum]
+    elif pack_ue8m0:
         packed_sf_k = (sf_k + 3) // 4
         tma_aligned_mn = round_up(M_sum, 4)
         aq_scale_out = torch.empty_strided(
@@ -618,6 +722,7 @@ def deepgemm_moe_permute(
         block_size=block_k,
         pack_ue8m0=pack_ue8m0,
         use_psum_layout=use_psum_layout,
+        pack_fp32_ue8m0=pack_fp32_ue8m0,
     )
 
     return aq_out, aq_scale_out, grouped_layout, inv_perm, align_used

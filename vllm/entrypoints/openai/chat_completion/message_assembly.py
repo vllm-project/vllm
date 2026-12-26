@@ -113,16 +113,6 @@ def _forces_tool_calls(request: ChatCompletionRequest) -> bool:
     )
 
 
-def get_chat_response_role(request: ChatCompletionRequest, response_role: str) -> str:
-    """Role of the response message: `response_role` (the server's
-    `--response-role`), or the last message's role when the request continues
-    it (`add_generation_prompt=False`).
-    """
-    if request.add_generation_prompt or not request.messages:
-        return response_role
-    return request.messages[-1]["role"]
-
-
 def get_echo_content(
     messages: Sequence[Mapping[str, Any] | HarmonyMessage], role: str
 ) -> str:
@@ -131,7 +121,7 @@ def get_echo_content(
     Args:
         messages: The conversation, parsed (Harmony messages for gpt-oss) or
             as sent in the request.
-        role: The response role from `get_chat_response_role`.
+        role: The response message's role.
 
     Returns:
         The last message's text when its role is `role`, otherwise "". Text

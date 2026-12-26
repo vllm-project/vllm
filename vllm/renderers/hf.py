@@ -1190,10 +1190,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self, tools: list[dict[str, Any]] | None = None
     ) -> str | None:
         """Resolve the configured HF template for the given tool definitions."""
-        config = self.chat_template_config
         return resolve_chat_template(
             self.get_tokenizer(),
-            config.chat_template if config is not None else None,
+            self.chat_template_config.chat_template,
             tools,
             model_config=self.model_config,
         )
@@ -1302,6 +1301,22 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
     def _can_produce_offsets(self) -> bool:
         # Only fast tokenizers expose offset_mapping.
         return self.tokenizer is not None and self.tokenizer.is_fast
+
+    def supports_tool_reference(self, params: ChatParams) -> bool:
+        """String content flattens tool references before the template sees them."""
+        if self.tokenizer is None:
+            return False
+        template = resolve_chat_template(
+            self.tokenizer,
+            params.chat_template,
+            params.chat_template_kwargs.get("tools"),
+            model_config=self.model_config,
+        )
+        return (
+            template is not None
+            and "tool_reference" in template
+            and self._resolve_content_format(params) != "string"
+        )
 
     def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
         return resolve_chat_template_content_format(

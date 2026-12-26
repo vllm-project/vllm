@@ -607,6 +607,7 @@ class EngineArgs:
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
+    enable_prefill_progress: bool = SchedulerConfig.enable_prefill_progress
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
@@ -933,6 +934,8 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.logging_config, dict):
+            self.logging_config = LoggingConfig(**self.logging_config)
         if isinstance(self.model_share_config, dict):
             self.model_share_config = ModelShareConfig(**self.model_share_config)
         if isinstance(self.fault_tolerance_config, dict):
@@ -1850,6 +1853,10 @@ class EngineArgs:
             "--pp-microbatch-min-tokens",
             **scheduler_kwargs["pp_microbatch_min_tokens"],
         )
+        scheduler_group.add_argument(
+            "--enable-prefill-progress",
+            **scheduler_kwargs["enable_prefill_progress"],
+        )
         # multi-step scheduling has been removed; corresponding arguments
         # are no longer supported.
         scheduler_group.add_argument(
@@ -2280,6 +2287,18 @@ class EngineArgs:
         )
         return SpeculativeConfig(**self.speculative_config)
 
+    def _resolve_visible_device_ids(self) -> list[int] | None:
+        """Positions of --device-ids in the device-control env var, if known."""
+        visible = os.environ.get(current_platform.device_control_env_var)
+        if not self.device_ids or not visible:
+            return None
+        visible_ids = visible.split(",")
+        if all(i in visible_ids for i in self.device_ids):
+            return [visible_ids.index(cast(str, i)) for i in self.device_ids]
+        if all(isinstance(i, int) for i in self.device_ids):
+            return cast(list[int], self.device_ids)
+        return None
+
     def _resolve_device_ids(self) -> list[int] | None:
         if not self.device_ids:
             return None
@@ -2292,6 +2311,17 @@ class EngineArgs:
         if len(set(ids)) != len(ids):
             raise ValueError(f"--device-ids must not contain duplicates: {ids}")
         if all(isinstance(i, str) for i in ids):
+            env_var = current_platform.device_control_env_var
+            if (
+                any(cast(str, i).startswith("MIG-") for i in ids)
+                and not os.environ.get(env_var)
+                and current_platform.device_count() > 1
+            ):
+                # The slot of a MIG device does not tell which GPU it is on.
+                raise ValueError(
+                    f"Set {env_var} to select MIG devices by UUID on a machine "
+                    "with several GPUs."
+                )
             return [
                 current_platform.device_control_id_to_physical_device_id(i)
                 for i in cast(list[str], ids)
@@ -2768,6 +2798,7 @@ class EngineArgs:
             _api_process_count=self._api_process_count,
             _api_process_rank=self._api_process_rank,
             assigned_physical_gpu_ids=self._resolve_device_ids(),
+            assigned_visible_device_ids=self._resolve_visible_device_ids(),
             enable_fault_tolerance=self.enable_fault_tolerance,
             fault_tolerance_config=self.fault_tolerance_config,
             numa_bind=self.numa_bind,
@@ -2829,6 +2860,7 @@ class EngineArgs:
                 self.long_prefill_token_threshold_adaptive
             ),
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
+            enable_prefill_progress=self.enable_prefill_progress,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
