@@ -27,6 +27,8 @@ import random
 import unittest
 from typing import Any
 
+import pytest
+
 from vllm.parser.chat_parsing import ResponseParser, parse_response
 from vllm.parser.chat_parsing.response_parser import _coerce, _schema_types
 from vllm.parser.chat_parsing.response_templates import load_response_template
@@ -859,6 +861,104 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
             {"role": "assistant", "tool_calls": [], "content": "hello"},
         )
         self.assertEqual(spec["defaults"]["tool_calls"], [])
+
+
+def _json_field_template(content_args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "defaults": {"role": "assistant"},
+        "start_anchor": "<|assistant|>",
+        "fields": {
+            "payload": {
+                "open": "<j>",
+                "close": "</j>",
+                "content": "json",
+                "content_args": content_args,
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        '{"value": NaN}',
+        '{"value": Infinity}',
+        '{"value": -Infinity}',
+        "[NaN]",
+        "[Infinity]",
+        "[-Infinity]",
+        '{"nested": {"values": [1, -Infinity, null]}}',
+    ],
+)
+@pytest.mark.parametrize("allow_non_json", [False, True])
+def test_json_parser_rejects_non_rfc_constants(payload: str, allow_non_json: bool):
+    template = _json_field_template({"allow_non_json": allow_non_json})
+    if allow_non_json:
+        result = parse_response(f"<j>{payload}</j>", template, prefix="")
+        assert result["payload"] == payload
+    else:
+        with pytest.raises(ValueError, match="could not parse region as JSON"):
+            parse_response(f"<j>{payload}</j>", template, prefix="")
+
+
+@pytest.mark.parametrize(
+    "payload, expected",
+    [
+        ('"NaN"', "NaN"),
+        ('"Infinity"', "Infinity"),
+        ('"-Infinity"', "-Infinity"),
+        ('{"value": "NaN"}', {"value": "NaN"}),
+        ('["NaN", "Infinity", "-Infinity"]', ["NaN", "Infinity", "-Infinity"]),
+        ("0", 0),
+        ("42", 42),
+        ("-0.5", -0.5),
+        ("1.5e2", 150.0),
+        ('{"a": 1, "b": 2.5, "c": -3.75}', {"a": 1, "b": 2.5, "c": -3.75}),
+        ("[1, 2.5, -3e-2]", [1, 2.5, -0.03]),
+    ],
+)
+@pytest.mark.parametrize("allow_non_json", [False, True])
+def test_json_parser_accepts_valid_numeric_and_quoted_controls(
+    payload: str, expected: Any, allow_non_json: bool
+):
+    template = _json_field_template({"allow_non_json": allow_non_json})
+    result = parse_response(f"<j>{payload}</j>", template, prefix="")
+    assert result["payload"] == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        '{"x": -Infinity}',
+        '{"x": {"y": [1, NaN]}}',
+    ],
+)
+def test_tool_call_arguments_reject_non_rfc_constants(payload: str):
+    template = {
+        "defaults": {"role": "assistant"},
+        "start_anchor": "<|assistant|>",
+        "fields": {
+            "tool_calls": {
+                "open": "<call>",
+                "close": "</call>",
+                "repeats": True,
+                "content": "json",
+                "transform": {
+                    "type": "function",
+                    "function": {"name": "fn", "arguments": "{content}"},
+                },
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="could not parse region as JSON"):
+        parse_response(f"<call>{payload}</call>", template, prefix="")
+    valid = parse_response('<call>{"x": 1.5, "label": "NaN"}</call>', template, prefix="")
+    assert valid["tool_calls"][0]["function"]["arguments"] == {"x": 1.5, "label": "NaN"}
 
 
 # Fixtures shared by the streaming tests: one representative input per template,

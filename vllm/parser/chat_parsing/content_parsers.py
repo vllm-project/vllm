@@ -48,6 +48,10 @@ def _bool(text: str, args: dict) -> bool:
 _LAX_OPEN, _LAX_CLOSE = "\x01", "\x02"
 
 
+def _reject_non_rfc_constant(value: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {value!r} is not valid RFC 8259 JSON.")
+
+
 def _json(text: str, args: dict) -> Any:
     """JSON parser with optional dialect knobs for LLM-emitted quirks.
 
@@ -78,11 +82,11 @@ def _json(text: str, args: dict) -> Any:
         working = re.sub(r"(?<=[{,])(\w+):", r'"\1":', working)
 
     for i, s in enumerate(captured):
-        working = working.replace(f"{_LAX_OPEN}{i}{_LAX_CLOSE}", json.dumps(s))
+        working = working.replace(f"{_LAX_OPEN}{i}{_LAX_CLOSE}", json.dumps(s, allow_nan=False))
 
     try:
-        return json.loads(working)
-    except json.JSONDecodeError as e:
+        return json.loads(working, parse_constant=_reject_non_rfc_constant)
+    except ValueError as e:
         if args.get("allow_non_json"):
             return _text(text, args)
         if working == text:
