@@ -22,6 +22,12 @@ cover run vLLM's stock path.
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
   8 / 16 rows run K3 (S = 8 / 16); 24-128 rows run HA + HM + HB with the rows
   padded up to S = 32 / 64 / 96 / 128 (`nrows` = the real rows).
+  `--additional-config '{"monokernel_ep_ring1": true}'`: at load every rank
+  receives a copy of rank r + 1's routed experts (w13, w2 and their scales,
+  about 48 GiB a rank, so the KV cache shrinks by as much). Each K3 launch then
+  computes one placement from the step's routing, identical on every rank:
+  rank r runs the highest-indexed used experts of rank r + 1 that minimize the
+  largest per-rank expert count. A weight refresh re-sends the copies.
 
 ## Launches (layer i, 1 <= i <= 60)
 
@@ -72,8 +78,14 @@ op. 40-128 rows keep vLLM's op.
   `_k_scale` / `_v_scale` (fp32, one element) by address.
 - Fused attention: one descriptor table a build and step shape (12 words a
   layer: q, KV cache and block stride, block table and row stride, seq_lens,
-  output, scratch, request count, scale, K / V scale pointers). Tables are keyed by their contents
+  output, scratch, request count, scale, K / V scale pointers, the next SWA layer of the KV cache
+  group). Tables are keyed by their contents
   and written once (a pinned-buffer copy when first seen during graph capture).
+- Geometry records (K3): an SWA launch leaves seq_len and the page ids behind the descriptor rows
+  for the attention split of the group's next SWA layer (`kernels/attn_frag.py`).
+- 8-row SWA launches hand the attention split's partials to the merge as 16 B units that carry
+  the launch's tag. A 16 B load must then see an aligned 16 B store whole: gfx950 does, as far as
+  we have observed, but its ISA does not promise it.
 - q leaves without the QK scale: vLLM's attention applies
   `0.125 * qk_scale_factor` as its softmax scale.
 - Peers: one `cudaMalloc` buffer a rank and build, opened by every rank through
