@@ -122,6 +122,32 @@ steps:
   commands:
     - pytest -v -s tests/v1/ec_connector/unit/test_ec_cpu_connector.py
 
+- label: ":intel: (BMG) EC CPU Connector NIXL P2P (2 GPUs)"
+  key: ec-cpu-connector-nixl-p2p-xpu-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/config/ec_transfer.py
+    - vllm/distributed/ec_transfer/
+    - vllm/platforms/xpu.py
+    - vllm/utils/host_memory.py
+    - vllm/v1/core/encoder_cache_manager.py
+    - vllm/v1/core/sched/scheduler.py
+    - vllm/v1/worker/gpu/ec_connector.py
+    - vllm/v1/worker/gpu/mm/
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/worker/mm_encoder_model_runner.py
+    - vllm/v1/worker/xpu_model_runner.py
+    - examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py
+    - tests/v1/ec_connector/integration/test_nixl_failure.py
+  commands:
+    - pytest -v -s tests/v1/ec_connector/integration/test_nixl_failure.py
+
 - label: ":intel: (BMG) V1 Metrics + LM Eval"
   key: v1-metrics-lmeval-intel
   timeout_in_minutes: 60
@@ -139,7 +165,7 @@ steps:
   source_file_dependencies:
     - vllm/config/
     - vllm/v1/metrics/
-    - vllm/v1/spec_decode/metrics.py
+    - vllm/v1/metrics/spec_decode.py
     - tests/v1/metrics
     - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   commands:
@@ -197,30 +223,6 @@ steps:
       - exit_status: 1  # Test command failed
         limit: 1
   parallelism: 4
-
-- label: ":intel: (BMG) Basic Models Tests (Initialization)"
-  key: basic-models-tests-initialization
-  timeout_in_minutes: 60
-  device: intel_gpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  no_plugin: true
-  working_dir: "."
-  env:
-    REGISTRY: "public.ecr.aws/q9t5s3a7"
-    REPO: "vllm-ci-test-repo"
-    VLLM_TEST_DEVICE: "xpu"
-  source_file_dependencies:
-    - vllm/
-    - tests/models/test_initialization.py
-    - tests/models/registry.py
-  commands:
-    - >-
-      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'export VLLM_XPU_FUSED_MOE_USE_REF=1 &&
-      pytest -v -s tests/models/test_initialization.py::test_can_initialize_large_subset[Eagle3MiniMaxM2ForCausalLM]'
 
 - label: ":intel: (BMG) CPU Offload"
   key: xpu-cpu-offload
@@ -381,7 +383,8 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - tests/v1/kv_connector/nixl_integration/
     - vllm/platforms/xpu.py
   commands:
@@ -731,7 +734,7 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      export MODEL=Qwen/Qwen3-VL-4B-Instruct &&
+      export MODEL=Qwen/Qwen3-VL-2B-Instruct &&
       pytest -v -s tests/v1/ec_connector/integration/test_filesystem_tiering.py'
 
 - label: ":intel: (BMG) KVCR Tier"

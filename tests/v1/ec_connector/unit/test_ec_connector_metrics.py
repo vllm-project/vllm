@@ -13,7 +13,7 @@ import pytest
 
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnector,
 )
 from vllm.distributed.ec_transfer.ec_connector.metrics import (

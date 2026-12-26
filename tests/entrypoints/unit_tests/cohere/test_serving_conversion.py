@@ -951,6 +951,19 @@ class TestApplyCohereTemplateKwargs:
         assert result.chat_template_kwargs is not None
         assert result.chat_template_kwargs["safety_mode"] == "contextual"
 
+    @pytest.mark.parametrize("unset", [None, "auto"])
+    def test_unset_template_kwargs_fall_back_only_for_top_level_fields(self, unset):
+        result = _convert(
+            _make_request(
+                safety_mode="CONTEXTUAL",
+                chat_template_kwargs={"safety_mode": unset, "extra": unset},
+            )
+        )
+        assert result.chat_template_kwargs == {
+            "safety_mode": "contextual",
+            "extra": unset,
+        }
+
     def test_citation_options_forwarded_as_dict(self):
         result = _convert(_make_request(citation_options={"mode": "accurate"}))
         assert result.chat_template_kwargs is not None
@@ -967,8 +980,6 @@ class TestApplyCohereTemplateKwargs:
         }
 
     def test_existing_chat_template_kwargs_preserved(self):
-        # User-supplied kwargs should not be clobbered by the v2 fields
-        # (setdefault semantics).
         result = _convert(
             _make_request(
                 chat_template_kwargs={

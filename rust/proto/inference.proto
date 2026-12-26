@@ -7,6 +7,9 @@ package vllm;
 import "google/protobuf/struct.proto";
 
 
+// A request that fails ends with a non-OK status. If the engine reported the
+// error, the status details hold a `google.rpc.ErrorInfo` with domain `vllm.ai`
+// and metadata `source: engine`, plus `code` when the engine gave one.
 service Inference {
   // Generates text given a prompt
   rpc Generate (GenerateRequest) returns (GenerateResponse) {}
@@ -73,6 +76,11 @@ message GenerateRequest {
   // server's stream interval. A positive value can raise that minimum, and
   // the final output flushes any remaining tokens.
   optional uint32 stream_interval = 20;
+
+  // Custom sampling arguments encoded as a JSON object. Transfer parameters set
+  // in the request's kv field override the corresponding kv_transfer_params or
+  // ec_transfer_params entry in this object.
+  optional string extra_args_json = 21;
 }
 
 // Inputs to the engine's reasoning gate, which keeps a structured-output
@@ -177,7 +185,7 @@ message StructuredOutput {
 }
 
 message StoppingCriteria {
-  // Default (0) is currently 20
+  // A value of 0 uses the server default or remaining context.
   uint32 max_new_tokens = 1;
   // Default (0) means no minimum
   uint32 min_new_tokens = 2;
@@ -248,9 +256,21 @@ message CandidateTokens {
 // ======================================================================================
 
 message GenerateResponse {
-  // Only present in first response
+  // Present exactly once, in the first response that is not a progress
+  // response. With prefill progress enabled, progress responses can precede
+  // it: the prompt info carries the prompt's cache usage and logprobs, which
+  // are only known once the prefill completes.
   optional PromptInfo prompt_info = 1;
   SequenceOutput outputs = 2;
+  // Set only on a progress response, which carries no other field. Sent on
+  // streaming responses while the request prefills, when the server runs with
+  // `--enable-prefill-progress`.
+  PrefillProgress prefill_progress = 3;
+}
+
+message PrefillProgress {
+  // Tokens still to compute for this request's prefill.
+  uint64 remaining_prefill_tokens = 1;
 }
 
 message SequenceOutput {
@@ -370,6 +390,45 @@ enum Modality {
   MODALITY_AUDIO = 3;
 }
 
+// Raw media whose prompt tokens the caller has already expanded: token_ids
+// [offset, offset + length) are this item's span. Image media only.
+// The worker preprocesses the media itself and rejects the request with
+// INVALID_ARGUMENT unless the span's length and prompt tokens match what it
+// would have expanded the item to. Which of the span's tokens receive a
+// multimodal embedding also follows from the worker's expansion.
+//
+// Some models (such as Nemotron-H Omni) shrink a request's images together
+// when they do not all fit in the context length, and the worker sizes only
+// the images it receives raw. If the caller's expansion shrank the images,
+// send all of them raw: beside images sent as `features`, their spans may not
+// match.
+message ExpandedMedia {
+  oneof source {
+    string url = 1;       // http:// or https://
+    string data_uri = 2;  // data:
+    bytes raw_bytes = 3;
+  }
+  uint64 offset = 4;
+  uint64 length = 5;
+  // Optional content hash the caller routed the request by. The worker derives
+  // its own key from the item's bytes and rejects the request with
+  // INVALID_ARGUMENT when the two differ. Not valid with `MediaItem.uuid`,
+  // which keys the item instead of its bytes.
+  //
+  // For the item's encoded image bytes B (`raw_bytes`, the decoded `data_uri`
+  // payload, or the body fetched from `url`), with hex() the lowercase hex
+  // string of a BLAKE3-256 digest:
+  //   base    = hex(BLAKE3(B))
+  //   mm_hash = "content:" + hex(BLAKE3("smg.media.params.v1"
+  //             || u64_le(len(base)) || base || policy))
+  // `policy` is the served model's image transparency policy:
+  // "composite_over_white" unless the model's processor handles alpha itself
+  // (Kimi-K3), whose policy "keep_alpha" leaves mm_hash = "content:" + base.
+  // `llm_multimodal::hasher::hash_image_with_transparency(B, None, policy)`
+  // computes the digest after "content:".
+  optional string mm_hash = 6;
+}
+
 message MediaItem {
   Modality modality = 1;
   oneof source {
@@ -377,6 +436,7 @@ message MediaItem {
     string data_uri = 3;  // data:
     bytes raw_bytes = 4;
     PreprocessedMediaFeatures features = 7;
+    ExpandedMedia expanded = 8;
   }
   string mime_type = 5;
   string uuid = 6;

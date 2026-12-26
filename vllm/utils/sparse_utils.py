@@ -7,7 +7,8 @@ sparse tensor invariant validation. `check_torch_archive_size()` bounds the
 memory `torch.load` allocates for the tensor storages of a payload.
 `load_torch_payload()` maps unreadable client bytes to a validation error.
 `safe_to_dense()` bounds the memory a deserialized tensor may allocate when
-densified.
+densified. `check_numpy_payload_size()` bounds the array a `.npy` payload
+declares.
 
 PyTorch's `torch.sparse.check_sparse_tensor_invariants()` context manager
 manipulates a **process-global** flag (save/enable/restore). When multiple
@@ -20,12 +21,14 @@ which serializes access behind a lock.
 """
 
 import contextlib
+import math
 import threading
 import zipfile
 from io import BytesIO
 from typing import Final
 
 import torch
+from numpy.lib import format as np_format
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -91,6 +94,37 @@ def check_torch_archive_size(payload: bytes, *, parameter: str) -> None:
             f"increase this limit.",
             parameter=parameter,
             value=inflated_bytes,
+        )
+
+
+def check_numpy_payload_size(payload: bytes, *, parameter: str) -> None:
+    """Bound the array a `.npy` payload declares before `np.load` allocates it.
+
+    `np.load` allocates the header's declared shape before reading any data,
+    so a header-only payload can request an arbitrarily large array.
+    """
+    max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
+    if max_bytes <= 0:
+        return
+
+    buffer = BytesIO(payload)
+    # Format 3.0 differs from 2.0 only in the header text encoding, which
+    # does not change the declared shape or dtype size.
+    read_header = (
+        np_format.read_array_header_1_0
+        if np_format.read_magic(buffer) == (1, 0)
+        else np_format.read_array_header_2_0
+    )
+    shape, _, dtype = read_header(buffer)
+    nbytes = math.prod(shape) * dtype.itemsize
+    if nbytes > max_bytes:
+        raise VLLMValidationError(
+            f"`{parameter}` declares shape {shape}, which would allocate "
+            f"{nbytes} bytes ({nbytes / MiB_bytes:.0f} MiB) when loaded, "
+            f"exceeding the {max_bytes} byte limit. Set "
+            f"VLLM_MAX_EMBED_DECODE_BYTES to increase this limit.",
+            parameter=parameter,
+            value=nbytes,
         )
 
 

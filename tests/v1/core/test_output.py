@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 import gc
+from array import array
 
 import torch
 
@@ -25,7 +26,7 @@ def _create_new_requests_data(prompt_embeds: torch.Tensor | None) -> NewRequestD
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([],),
+        packed_block_ids=(array("i"),),
         num_computed_tokens=0,
         lora_request=None,
         prefill_token_ids=[],
@@ -156,13 +157,31 @@ def test_strip_covered_mm_data_shm_address_item() -> None:
 def test_unpickled_long_lists_are_untracked() -> None:
     """Workers receive these by pickle (deepcopy takes the same __setstate__
     path); long lists come back hidden from the cyclic GC, short ones (the
-    common per-step case) are left alone."""
-    long, short = list(range(1000)), [1, 2]
+    common per-step case) are left alone. So are lists of block IDs, which are
+    created on access."""
+    for flags, tracked in (([True] * 1000, False), ([True, False], True)):
+        new = _create_new_requests_data(None)
+        new.prompt_is_token_ids = flags
+        new = copy.deepcopy(new)
+        assert gc.is_tracked(new.prompt_is_token_ids) is tracked
+        assert new.prompt_is_token_ids == flags
+
     new = _create_new_requests_data(None)
-    new.block_ids = (long, short)
-    new = copy.deepcopy(new)
-    assert not gc.is_tracked(new.block_ids[0]) and gc.is_tracked(new.block_ids[1])
-    assert new.block_ids[0] == long
+    new.packed_block_ids = (array("i", range(1000)), array("i", [1, 2]))
+    long, short = new.block_ids
+    assert not gc.is_tracked(long) and gc.is_tracked(short)
+    assert long == list(range(1000))
+
+
+def test_new_request_block_id_lists_stay_local() -> None:
+    """Connectors read the block IDs as lists, which must not then be sent to the
+    workers along with the packed ones."""
+    new = _create_new_requests_data(None)
+    new.packed_block_ids = (array("i", [3, 1]), array("i"))
+    state = new.__getstate__()
+    assert new.block_ids == ([3, 1], [])
+    assert new.__getstate__() == state
+    assert copy.deepcopy(new).block_ids == new.block_ids
 
 
 def _embeds_new_request_data(
@@ -178,7 +197,10 @@ def _embeds_new_request_data(
     )
     request.num_computed_tokens = num_computed_tokens
     new_req = NewRequestData.from_request(
-        request, ([],), request.prefill_token_ids, strip_computed_prompt_embeds=strip
+        request,
+        (array("i"),),
+        request.prefill_token_ids,
+        strip_computed_prompt_embeds=strip,
     )
     return new_req, request
 

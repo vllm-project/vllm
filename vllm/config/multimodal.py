@@ -384,6 +384,8 @@ class MultiModalConfig:
     """
     Move the do_normalize computation in the mm preprocessing to before the ViT, 
     and let the device do it, so that CPU computation can be saved.
+    When enabled, image and video pixels passed as NumPy arrays or tensors must
+    be `uint8`.
     """
     mm_processor_cache_gb: float = Field(default=4, ge=0)
     """The size (in GiB) of the multi-modal processor cache, which is used to
@@ -788,6 +790,17 @@ class MultiModalConfig:
                         key,
                     )
                 merged[key] = False
+            images_kwargs = merged.get("images_kwargs")
+            for key in ("image_mean", "image_std", "rescale_factor"):
+                if key in merged or (
+                    isinstance(images_kwargs, Mapping) and key in images_kwargs
+                ):
+                    logger.warning_once(
+                        "mm_device_do_normalize is enabled; ignoring "
+                        "mm_processor_kwargs[%r] (device-side normalization "
+                        "uses the model's processor config).",
+                        key,
+                    )
         return merged
 
     def use_gpu_video_backend(self) -> bool:

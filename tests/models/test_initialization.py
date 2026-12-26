@@ -74,11 +74,11 @@ def fill_model_info_cache() -> None:
 
 @pytest.fixture(autouse=True)
 def cleanup_gpu_memory_between_tests() -> Generator[None, None, None]:
-    """Reclaim GPU memory left over by each test's forked subprocess.
+    """Reclaim GPU memory left over by each test's subprocess.
 
     These tests are known to leave behind GPU memory (see the comment at
     `gpu_memory_utilization=0.80` below). Each parametrized case builds an
-    LLM in a forked subprocess whose VRAM is only reclaimed asynchronously
+    LLM in a subprocess whose VRAM is only reclaimed asynchronously
     when the subprocess exits, so the leftovers can OOM a later test in this
     module (observed with the heavier multimodal archs, e.g.
     InternVLChatModel). Mirrors `clean_gpu_memory_between_tests` in the
@@ -103,17 +103,10 @@ def cleanup_gpu_memory_between_tests() -> Generator[None, None, None]:
         logger.info("Failed to clean GPU memory: %s", e)
 
 
-@create_new_process_for_each_test()
 def can_initialize(
     model_arch: str, monkeypatch: pytest.MonkeyPatch, EXAMPLE_MODELS: HfExampleModels
 ):
-    """The reason for using create_new_process_for_each_test is to avoid
-    the WARNING:
-        "We must use the 'spawn' multiprocessing start method. Overriding
-        VLLM_WORKER_MULTIPROC_METHOD to 'spawn'."
-    The spawn process causes the _initialize_kv_caches_v1 function below to
-    become ineffective.
-    """
+    """Initialize one model in the isolated process provided by the test."""
     model_info = EXAMPLE_MODELS.get_hf_info(model_arch)
 
     hf_overrides_fn = partial(
@@ -215,6 +208,18 @@ def can_initialize(
         ):
             pytest.skip("Inkling2 requires Hopper or Blackwell")
 
+    if model_arch in ("Mistral5ForConditionalGeneration", "Mistral5MTP"):
+        from vllm.platforms import current_platform
+
+        if not (
+            current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+            )
+        ):
+            pytest.skip("Mistral 5 requires Hopper or datacenter Blackwell")
+
     if model_arch == "DeepseekV4ForConditionalGeneration":
         from vllm.platforms import current_platform
 
@@ -311,15 +316,19 @@ def can_initialize(
     "model_arch",
     skip_unavailable_models(MINIMAL_MODEL_ARCH_LIST, HF_EXAMPLE_MODELS.get_hf_info),
 )
+@create_new_process_for_each_test()
 def test_can_initialize_small_subset(model_arch: str, monkeypatch: pytest.MonkeyPatch):
     """Test initializing small subset of supported models."""
     can_initialize(model_arch, monkeypatch, HF_EXAMPLE_MODELS)
 
 
+# This suite runs in its own pytest process. Reuse imports across hundreds of
+# CUDA cases while keeping GPU initialization in the child.
 @pytest.mark.parametrize(
     "model_arch",
     skip_unavailable_models(OTHER_MODEL_ARCH_LIST, HF_EXAMPLE_MODELS.get_hf_info),
 )
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 def test_can_initialize_large_subset(model_arch: str, monkeypatch: pytest.MonkeyPatch):
     """Test initializing large subset of supported models.
 
@@ -335,5 +344,6 @@ def test_can_initialize_large_subset(model_arch: str, monkeypatch: pytest.Monkey
         AUTO_EXAMPLE_MODELS.get_supported_archs(), AUTO_EXAMPLE_MODELS.get_hf_info
     ),
 )
+@create_new_process_for_each_test()
 def test_implicit_converted_models(model_arch: str, monkeypatch: pytest.MonkeyPatch):
     can_initialize(model_arch, monkeypatch, AUTO_EXAMPLE_MODELS)

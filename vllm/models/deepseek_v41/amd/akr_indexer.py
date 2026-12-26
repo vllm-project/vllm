@@ -193,6 +193,8 @@ def post_load(model, draft: bool) -> None:
     ]
     on: list[Any] = []
     for layer in layers:
+        if layer.akr.indexer is not None:
+            continue
         indexer = layer.indexer
         why: str | None
         bound = indexer_bound(mml, layer.compress_ratio, override)

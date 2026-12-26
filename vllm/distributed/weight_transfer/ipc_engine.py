@@ -118,6 +118,10 @@ class IPCWeightTransferEngine(
     This implementation uses CUDA IPC to transfer weights from the trainer (rank 0)
     to all inference workers in a process group. IPC handles are used to share
     memory between processes on the same node.
+
+    For rank-local parameter subsets (e.g. EP-local MoE experts), callers may
+    pass `update_info: list[dict]` to `update_weights`; `GPUWorker._local_update_info`
+    selects each worker's entry at `data_parallel_index * world_size + rank`.
     """
 
     # Define backend-specific dataclass types
@@ -169,7 +173,12 @@ class IPCWeightTransferEngine(
         consumer, self._packed_consumer = self._packed_consumer, None
         if consumer is not None:
             consumer.close()  # raises if the transfer was cut short
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def receive_weights(self, update_info: IPCWeightTransferUpdateInfo) -> None:
         """Receive weights from the trainer via CUDA IPC handles and load them.
@@ -250,7 +259,10 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     on non-senders.
 
     `packed` / `packed_buffer_size_bytes` come from `IPCTrainerInitInfo`; the
-    sender propagates `packed` to the worker at `trainer_init`.
+    sender propagates `packed` to the worker at `trainer_init`. For per-worker
+    parameter subsets without cross-rank all-gather, call `update_weights`
+    directly with `update_info: list[dict]` (dispatched per worker by
+    `GPUWorker._local_update_info`).
     """
 
     init_info_cls = IPCTrainerInitInfo
@@ -299,6 +311,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
             packed=init_info.packed,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
         )
+        engine._apply_pause_config(init_info)
         # IPC needs no data-plane rendezvous. The sender ships the must-agree
         # `packed` flag so the worker decodes exactly as this trainer encodes.
         if engine.is_sender:
@@ -308,13 +321,14 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     def send_weights(self) -> None:
         assert self.source is not None
         source = self.source
-        if self.is_sender:
-            self.client.start_weight_update()
-        # Unpacked returns strong refs to its IPC-shared copies; they must stay
-        # alive across `finish_weight_update` too.
-        weight_refs = self._send(source)
-        if self.is_sender:
-            self.client.finish_weight_update()
+        with self._pause_for_update():
+            if self.is_sender:
+                self.client.start_weight_update()
+            # Unpacked returns strong refs to its IPC-shared copies; they must
+            # stay alive across `finish_weight_update` too.
+            weight_refs = self._send(source)
+            if self.is_sender:
+                self.client.finish_weight_update()
         self._post_send_sync()
         del weight_refs
 

@@ -16,14 +16,16 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 use vllm_chat::{
-    AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
+    AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason, Phase,
 };
+use vllm_text::{DecodedPositionLogprobs, DecodedTokenLogprob};
 
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
-    AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
-    ResponsesResponse, TextPart, ToolSearchExecution,
+    AssistantRole, ResponseItemStatus, ResponseLogprob, ResponseOutputContentPart,
+    ResponseOutputItem, ResponseTopLogprob, ResponsesResponse, TextPart, ToolSearchExecution,
 };
+use crate::routes::openai::utils::logprobs::{clamp_logprob, format_token};
 
 /// One Responses API SSE event payload.
 ///
@@ -73,16 +75,16 @@ pub(crate) enum ResponseStreamEvent {
         output_index: u32,
         content_index: u32,
         delta: String,
-        /// TODO: populated when output logprobs are implemented.
-        logprobs: Vec<Value>,
+        /// The rows of the tokens this delta is the first to show.
+        logprobs: Vec<ResponseLogprob>,
     },
     OutputTextDone {
         item_id: String,
         output_index: u32,
         content_index: u32,
         text: String,
-        /// TODO: populated when output logprobs are implemented.
-        logprobs: Vec<Value>,
+        /// All rows of the part.
+        logprobs: Vec<ResponseLogprob>,
     },
     ReasoningTextDelta {
         item_id: String,
@@ -176,6 +178,9 @@ pub(crate) struct OutputItemStreamer {
     current: Option<OpenItem>,
     /// Whether reasoning items appear in the stream and final output.
     include_reasoning: bool,
+    /// How the answer's `output_text` parts report their rows, when the
+    /// request selects their logprobs.
+    output_text_logprobs: Option<OutputTextLogprobs>,
     /// Reports calls of flat namespaced tool names with their namespace.
     tool_names: ResponsesToolNames,
     /// Items completed so far, in output order.
@@ -184,6 +189,15 @@ pub(crate) struct OutputItemStreamer {
     /// event: its status is unknown until another item starts or generation
     /// ends.
     last_item_done_pending: bool,
+}
+
+/// How the logprob rows of an `output_text` part are reported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputTextLogprobs {
+    /// The ranked candidates per row.
+    pub top_logprobs: usize,
+    /// Label each token `token_id:{id}` (`--return-tokens-as-token-ids`).
+    pub return_tokens_as_token_ids: bool,
 }
 
 /// The currently streamed assistant output item.
@@ -195,6 +209,9 @@ enum OpenItem {
     Message {
         item_id: String,
         text: String,
+        /// The selected rows of the part so far.
+        logprobs: Vec<ResponseLogprob>,
+        phase: Option<Phase>,
     },
     FunctionCall {
         item_id: String,
@@ -211,10 +228,15 @@ enum OpenItem {
 }
 
 impl OutputItemStreamer {
-    pub(crate) fn new(include_reasoning: bool, tool_names: ResponsesToolNames) -> Self {
+    pub(crate) fn new(
+        include_reasoning: bool,
+        output_text_logprobs: Option<OutputTextLogprobs>,
+        tool_names: ResponsesToolNames,
+    ) -> Self {
         Self {
             current: None,
             include_reasoning,
+            output_text_logprobs,
             tool_names,
             completed_items: Vec::new(),
             last_item_done_pending: false,
@@ -228,7 +250,12 @@ impl OutputItemStreamer {
                 vec![]
             }
             ChatEvent::BlockStart { .. } => vec![],
-            ChatEvent::BlockDelta { kind, delta, .. } => {
+            ChatEvent::BlockDelta {
+                kind,
+                delta,
+                logprobs,
+                ..
+            } => {
                 if delta.is_empty() {
                     return vec![];
                 }
@@ -241,9 +268,9 @@ impl OutputItemStreamer {
                         events.push(self.reasoning_delta(delta.clone()));
                         events
                     }
-                    AssistantBlockKind::Text => {
-                        let mut events = self.open_message_if_needed();
-                        events.push(self.text_delta(delta.clone()));
+                    AssistantBlockKind::Text { phase } => {
+                        let mut events = self.open_message_if_needed(*phase);
+                        events.push(self.text_delta(delta.clone(), logprobs));
                         events
                     }
                     // Tool-calls flow through the dedicated events.
@@ -253,7 +280,7 @@ impl OutputItemStreamer {
             ChatEvent::BlockEnd { block, .. } => match block.kind() {
                 AssistantBlockKind::Reasoning if !self.include_reasoning => vec![],
                 AssistantBlockKind::Reasoning => self.close_reasoning(block_text(block)),
-                AssistantBlockKind::Text => self.close_message(block_text(block)),
+                AssistantBlockKind::Text { .. } => self.close_message(block_text(block)),
                 // Tool-call blocks flow through the dedicated events.
                 AssistantBlockKind::ToolCall => vec![],
             },
@@ -358,7 +385,9 @@ impl OutputItemStreamer {
         ]
     }
 
-    fn open_message_if_needed(&mut self) -> Vec<ResponseStreamEvent> {
+    /// Open a message item of `phase`, which its text block names before its
+    /// first delta, so `output_item.added` already carries it.
+    fn open_message_if_needed(&mut self, phase: Option<Phase>) -> Vec<ResponseStreamEvent> {
         if self.current.is_some() {
             return vec![];
         }
@@ -368,11 +397,14 @@ impl OutputItemStreamer {
             role: AssistantRole,
             status: ResponseItemStatus::InProgress,
             content: vec![],
+            phase,
         };
         let output_index = self.output_index();
         self.current = Some(OpenItem::Message {
             item_id: item_id.clone(),
             text: String::new(),
+            logprobs: Vec::new(),
+            phase,
         });
         vec![
             ResponseStreamEvent::OutputItemAdded { output_index, item },
@@ -383,7 +415,7 @@ impl OutputItemStreamer {
                 part: ResponseStreamPart::Output(ResponseOutputContentPart::OutputText {
                     text: String::new(),
                     annotations: vec![],
-                    logprobs: Some(vec![]),
+                    logprobs: vec![],
                 }),
             },
         ]
@@ -444,17 +476,32 @@ impl OutputItemStreamer {
         }
     }
 
-    fn text_delta(&mut self, delta: String) -> ResponseStreamEvent {
-        let Some(OpenItem::Message { item_id, text }) = self.current.as_mut() else {
+    fn text_delta(
+        &mut self,
+        delta: String,
+        rows: &[DecodedPositionLogprobs],
+    ) -> ResponseStreamEvent {
+        let rows: Vec<_> = match self.output_text_logprobs {
+            Some(options) => rows.iter().map(|row| response_logprob(row, options)).collect(),
+            None => Vec::new(),
+        };
+        let Some(OpenItem::Message {
+            item_id,
+            text,
+            logprobs,
+            ..
+        }) = self.current.as_mut()
+        else {
             unreachable!("text delta requires an open message item");
         };
         text.push_str(&delta);
+        logprobs.extend_from_slice(&rows);
         ResponseStreamEvent::OutputTextDelta {
             item_id: item_id.clone(),
             output_index: self.output_index(),
             content_index: 0,
             delta,
-            logprobs: vec![],
+            logprobs: rows,
         }
     }
 
@@ -519,32 +566,45 @@ impl OutputItemStreamer {
                     item,
                 )
             }
-            OpenItem::Message { item_id, text } => {
-                let part = ResponseOutputContentPart::OutputText {
+            OpenItem::Message {
+                item_id,
+                text,
+                logprobs,
+                phase,
+            } => {
+                // The done events carry the rows once, on `output_text.done`,
+                // as OpenAI does; the item keeps them.
+                let done_part = ResponseOutputContentPart::OutputText {
                     text: text.clone(),
                     annotations: vec![],
-                    logprobs: None,
+                    logprobs: vec![],
+                };
+                let text_done = ResponseStreamEvent::OutputTextDone {
+                    item_id: item_id.clone(),
+                    output_index,
+                    content_index: 0,
+                    text: text.clone(),
+                    logprobs: logprobs.clone(),
                 };
                 let item = ResponseOutputItem::Message {
                     id: item_id.clone(),
                     role: AssistantRole,
                     status: ResponseItemStatus::Completed,
-                    content: vec![part.clone()],
+                    content: vec![ResponseOutputContentPart::OutputText {
+                        text,
+                        annotations: vec![],
+                        logprobs,
+                    }],
+                    phase,
                 };
                 (
                     vec![
-                        ResponseStreamEvent::OutputTextDone {
-                            item_id: item_id.clone(),
-                            output_index,
-                            content_index: 0,
-                            text,
-                            logprobs: vec![],
-                        },
+                        text_done,
                         ResponseStreamEvent::ContentPartDone {
                             item_id,
                             output_index,
                             content_index: 0,
-                            part: ResponseStreamPart::Output(part),
+                            part: ResponseStreamPart::Output(done_part),
                         },
                     ],
                     item,
@@ -642,10 +702,36 @@ fn tool_search_arguments(arguments: &str) -> Value {
     serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string()))
 }
 
+/// Format one sampled row as an `output_text` logprob with up to
+/// `top_logprobs` ranked candidates, labeled as `options` asks.
+///
+/// The row holds the sampled token, then the engine's candidates in rank
+/// order, so the sampled token is listed as a candidate only if it ranks.
+fn response_logprob(row: &DecodedPositionLogprobs, options: OutputTextLogprobs) -> ResponseLogprob {
+    let (sampled, candidates) =
+        row.entries.split_first().expect("a logprob row holds its sampled token first");
+    let token =
+        |entry: &DecodedTokenLogprob| format_token(entry, options.return_tokens_as_token_ids);
+    ResponseLogprob {
+        token: token(sampled),
+        bytes: sampled.bytes.clone(),
+        logprob: clamp_logprob(sampled.logprob),
+        top_logprobs: candidates
+            .iter()
+            .take(options.top_logprobs)
+            .map(|candidate| ResponseTopLogprob {
+                token: token(candidate),
+                bytes: candidate.bytes.clone(),
+                logprob: clamp_logprob(candidate.logprob),
+            })
+            .collect(),
+    }
+}
+
 /// Extract the text of one text/reasoning block.
 fn block_text(block: &AssistantContentBlock) -> Option<&str> {
     match block {
-        AssistantContentBlock::Reasoning { text } | AssistantContentBlock::Text { text } => {
+        AssistantContentBlock::Reasoning { text } | AssistantContentBlock::Text { text, .. } => {
             Some(text)
         }
         AssistantContentBlock::ToolCall(_) => None,
@@ -661,7 +747,7 @@ mod tests {
 
     #[test]
     fn empty_function_call_emits_arguments_done() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, None, ResponsesToolNames::default());
         streamer.on_event(&ChatEvent::ToolCallStart {
             index: 0,
             id: "call_1".to_string(),
@@ -695,7 +781,8 @@ mod tests {
             index,
             kind,
             delta: delta.to_string(),
-            token_count: None,
+            token_count: 0,
+            logprobs: Vec::new(),
         };
         let reasoning_then_open_text = vec![
             text_delta(0, AssistantBlockKind::Reasoning, "think"),
@@ -705,7 +792,7 @@ mod tests {
                     text: "think".to_string(),
                 },
             },
-            text_delta(1, AssistantBlockKind::Text, "hel"),
+            text_delta(1, AssistantBlockKind::Text { phase: None }, "hel"),
         ];
         // The chat layer closes open blocks before its terminal event.
         let mut reasoning_then_closed_text = reasoning_then_open_text.clone();
@@ -713,6 +800,7 @@ mod tests {
             index: 1,
             block: AssistantContentBlock::Text {
                 text: "hel".to_string(),
+                phase: None,
             },
         });
         let cases = [
@@ -736,7 +824,7 @@ mod tests {
 
         let mut lines = Vec::new();
         for (name, events, finish_reason) in cases {
-            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+            let mut streamer = OutputItemStreamer::new(true, None, ResponsesToolNames::default());
             let mut stream_events = Vec::new();
             for event in events {
                 stream_events.extend(streamer.on_event(event));
@@ -764,7 +852,7 @@ mod tests {
 
     #[test]
     fn empty_reasoning_block_is_not_an_output_item() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, None, ResponsesToolNames::default());
         for event in [
             ChatEvent::BlockStart {
                 index: 0,
@@ -778,18 +866,20 @@ mod tests {
             },
             ChatEvent::BlockStart {
                 index: 1,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
             },
             ChatEvent::BlockDelta {
                 index: 1,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "hi".to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             },
             ChatEvent::BlockEnd {
                 index: 1,
                 block: AssistantContentBlock::Text {
                     text: "hi".to_string(),
+                    phase: None,
                 },
             },
         ] {
@@ -818,7 +908,7 @@ mod tests {
         ]))
         .unwrap();
         let (_, tool_names) = ResponsesToolNames::convert(&tools);
-        let mut streamer = OutputItemStreamer::new(true, tool_names);
+        let mut streamer = OutputItemStreamer::new(true, None, tool_names);
         let mut events = Vec::new();
         for (index, (name, chunks)) in calls.iter().enumerate() {
             let id = format!("call_{index}");

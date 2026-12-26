@@ -5,8 +5,13 @@ the next projection's input norm in one kernel."""
 
 import torch
 
+from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+from vllm.model_executor.amd_kernels_routes import covered
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+from ..akr_glue import step_rows
 
 
 @triton.jit
@@ -111,6 +116,7 @@ def residual_norm(
     eps: float,
     shared: torch.Tensor | None = None,
     shared_scale: torch.Tensor | None = None,
+    next_input: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One Ergo sublayer boundary, per row and in fp32:
 
@@ -121,13 +127,14 @@ def residual_norm(
 
     Returns:
         The new fp32 residual and the next projection input in `branch`'s
-        dtype.
+        dtype (into `next_input` when given).
 
     """
     assert branch.is_contiguous() and residual.is_contiguous()
     assert shared is None or shared.is_contiguous()
     residual_out = torch.empty_like(residual)
-    next_input = torch.empty_like(branch)
+    if next_input is None:
+        next_input = torch.empty_like(branch)
     torch.ops.vllm.ergo_amd_residual_norm(
         branch,
         shared,
@@ -142,3 +149,48 @@ def residual_norm(
         next_input,
     )
     return residual_out, next_input
+
+
+class AllReduceBoundary:
+    """A sublayer boundary whose branch (and shared expert output) arrive as
+    TP partials: the `amd_kernels` fused all-reduce + boundary (route `route`,
+    `comm.allreduce_residual_norm`) where it serves the step, else the stock
+    all-reduces and `residual_norm`. One communicator per DBO micro-batch."""
+
+    def __init__(self, route: str) -> None:
+        self.route = route
+        self.comms: list | None = None
+
+    def __call__(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        post_weight: torch.Tensor,
+        branch_coef: torch.Tensor,
+        residual_coef: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        shared: torch.Tensor | None = None,
+        shared_scale: torch.Tensor | None = None,
+        next_input: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        args = (branch, residual, post_weight, branch_coef, residual_coef)
+        args += (next_weight, eps, shared, shared_scale)
+        if self.comms and step_rows(branch.shape[0], shared is not None):
+            from amd_kernels.norm import allreduce_residual_norm_blocker
+
+            comm = self.comms[dbo_current_ubatch_id()]
+            reason = allreduce_residual_norm_blocker(comm, *args, next_input=next_input)
+            # amd_kernels route `ergo_boundary_attn` / `ergo_boundary_ffn`
+            if covered(self.route, reason):
+                return comm.allreduce_residual_norm(*args, next_input=next_input)
+        branch = tensor_model_parallel_all_reduce(branch)
+        if shared is not None:
+            shared = tensor_model_parallel_all_reduce(shared)
+        return residual_norm(
+            branch,
+            *args[1:7],
+            shared=shared,
+            shared_scale=shared_scale,
+            next_input=next_input,
+        )

@@ -25,6 +25,7 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
+from vllm.v1.kv_cache_interface import KVCacheViews
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -55,6 +56,7 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
     if src.finished_recving:
         dst.finished_recving = src.finished_recving | (dst.finished_recving or set())
     dst.failed_recving |= src.failed_recving
+    dst.failed_sync_recving |= src.failed_sync_recving
     dst.invalid_block_ids |= src.invalid_block_ids
     if src.kv_checksums:
         dst.kv_checksums = (dst.kv_checksums or []) + src.kv_checksums
@@ -137,7 +139,7 @@ class ActiveKVConnector(KVConnector):
         self,
         vllm_config: VllmConfig,
         kv_cache_config: "KVCacheConfig",
-        kv_caches_dict: dict[str, torch.Tensor],
+        kv_caches_dict: KVCacheViews,
         output_copy_stream: torch.Stream,
     ):
         self.vllm_config = vllm_config
@@ -400,6 +402,7 @@ class ActiveKVConnector(KVConnector):
             finished_sending=results.finished_sending or None,
             finished_recving=results.finished_recving or None,
             failed_recving=results.failed_recving,
+            failed_sync_recving=results.failed_sync_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
         )
 
@@ -479,7 +482,7 @@ NO_OP_KV_CONNECTOR = KVConnector()
 def get_kv_connector(
     vllm_config: VllmConfig,
     kv_cache_config: "KVCacheConfig",
-    kv_caches_dict: dict[str, torch.Tensor],
+    kv_caches_dict: KVCacheViews,
     output_copy_stream: torch.Stream,
 ) -> KVConnector:
     if not has_kv_transfer_group():

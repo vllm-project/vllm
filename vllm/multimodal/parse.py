@@ -411,11 +411,13 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
 
     def get_item_for_hash(self, index: int) -> Any:
         item = self.data[index]
-        if isinstance(item, MediaWithBytes) and isinstance(self.metadata, list):
-            metadata = self.metadata[index]
-            if metadata is not None:
-                return item, metadata
-        return item
+        # Metadata that the parser keeps on the side (e.g. `fps` and
+        # `frames_indices`) changes what the model sees, so it belongs in the
+        # cache key for every item form, not only for wrapped bytes.
+        if isinstance(item, tuple) or not isinstance(self.metadata, list):
+            return item
+        metadata = self.metadata[index]
+        return item if metadata is None else (item, metadata)
 
     def get_num_frames(self, item_idx: int) -> int:
         video = self.get(item_idx)
@@ -591,17 +593,19 @@ def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
 def _is_image_tensor(data: Any) -> bool:
     """Whether a tensor holds image pixels rather than image embeddings.
 
-    A 3-D tensor is normally an embeddings batch. A CPU uint8 HWC tensor can
-    only be an image, so it is routed to the image path instead. Device
-    tensors keep the embeddings path because the parser does not copy data
-    between devices.
+    A 3-D tensor is normally an embeddings batch. A CPU uint8 tensor in HWC
+    or CHW layout can only be an image, so it is routed to the image path
+    instead. Device tensors keep the embeddings path because the parser does
+    not copy data between devices.
     """
+    # HWC images have a small last dimension; CHW images have a small first
+    # dimension (e.g. torchvision's decode_image returns (C, H, W)).
     return (
         isinstance(data, torch.Tensor)
         and data.device.type == "cpu"
         and data.dtype == torch.uint8
         and data.ndim == 3
-        and data.shape[2] in (1, 2, 3, 4)
+        and (data.shape[2] in (1, 2, 3, 4) or data.shape[0] in (1, 2, 3, 4))
     )
 
 
@@ -847,6 +851,12 @@ class MultiModalDataParser:
 
         if self.is_embeddings(data) and not _is_image_tensor(data):
             return ImageEmbeddingItems(data, self.expected_hidden_size)
+
+        if isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 2:
+            raise ValueError(
+                "2-D image arrays are not supported. "
+                "Expected a 3-D array in CHW or HWC format."
+            )
 
         if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
             isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 3

@@ -24,7 +24,11 @@ from vllm.distributed.eplb.eplb_state import (
     EplbState,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
+from vllm.distributed.eplb.policy import (
+    AbstractEplbPolicy,
+    EplbStats,
+    PhasedEplbStats,
+)
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
@@ -47,7 +51,7 @@ from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
     [
         ("dspark", "deepseek_v4", False, True, True, True),
         ("dspark", "deepseek_v41", False, True, True, True),
-        ("dspark", "deepseek_v41", True, True, True, False),
+        ("dspark", "deepseek_v41", True, True, True, True),
         ("dspark", "deepseek_v41", False, False, True, False),
         ("dspark", "deepseek_v41", False, True, False, False),
         ("eagle3", "deepseek_v41", False, True, False, False),
@@ -313,6 +317,9 @@ class _EplbTestGroup:
 
 
 class _EplbTestEvent:
+    def ensure_unrecorded(self) -> None:
+        pass
+
     def record(self, stream: torch.Stream | None = None) -> None:
         pass
 
@@ -648,25 +655,35 @@ class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
         return old_global_expert_indices[:, [0, 2, 1, 3]]
 
 
-@pytest.mark.parametrize(
-    ("layer_loads", "min_rearrange_gain", "expect_rearrange"),
-    [
-        # Each layer is 3:1 between the ranks, but the hot rank alternates, so
-        # the layer-summed rank loads are equal. The swap balances every layer.
-        ([[3, 3, 1, 1], [1, 1, 3, 3]], 0.05, True),
-        # Already balanced in every layer: the swap gains nothing.
-        ([[3, 1, 3, 1], [1, 3, 1, 3]], 0.05, False),
-        # The swap gains 1.4 -> 1.2 (14%): applied at the default 5%
-        # threshold, skipped at 20%.
-        ([[4, 3, 2, 1], [4, 3, 2, 1]], 0.05, True),
-        ([[4, 3, 2, 1], [4, 3, 2, 1]], 0.2, False),
-        # 0 turns the gate off: even a swap that does not help is applied.
-        ([[3, 1, 3, 1], [1, 3, 1, 3]], 0.0, True),
-    ],
-)
-def test_rocm_rearrange_gate_uses_per_layer_imbalance(
-    monkeypatch, layer_loads, min_rearrange_gain, expect_rearrange
+class _SelfGatedSwapPolicy(_SwapMiddleExpertsPolicy):
+    gates_itself = True
+
+
+class _PhaseRecordingPolicy(AbstractEplbPolicy):
+    """Keeps the placement and records the stats it was planned from."""
+
+    needs_prefill_load = True
+    gates_itself = True
+
+    def __init__(self):
+        self.stats: list[EplbStats] = []
+
+    def rebalance_experts(
+        self,
+        stats: EplbStats,
+        old_global_expert_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self.stats.append(stats)
+        assert old_global_expert_indices is not None
+        return old_global_expert_indices
+
+
+def _two_layer_rocm_state(
+    monkeypatch, policy: AbstractEplbPolicy, min_rearrange_gain: float = 0.05
 ):
+    """A synchronous EPLB state on ROCm over two ranks with one two-layer,
+    four-expert model; returns the state, its model state and the mocked
+    weight rearrangement."""
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
     )
@@ -709,8 +726,35 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     ]
     model_config = _EplbTestModelConfig("target")
     state.add_model(model, model_config)
-    state.policy = _SwapMiddleExpertsPolicy()
+    state.policy = policy
     model_state = state.model_states[hash_config_cached(model_config)]
+    return state, model_state, rearrange_weights
+
+
+@pytest.mark.parametrize(
+    ("policy_cls", "layer_loads", "min_rearrange_gain", "expect_rearrange"),
+    [
+        # Each layer is 3:1 between the ranks, but the hot rank alternates, so
+        # the layer-summed rank loads are equal. The swap balances every layer.
+        (_SwapMiddleExpertsPolicy, [[3, 3, 1, 1], [1, 1, 3, 3]], 0.05, True),
+        # Already balanced in every layer: the swap gains nothing.
+        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], 0.05, False),
+        # The swap gains 1.4 -> 1.2 (14%): applied at the default 5%
+        # threshold, skipped at 20%.
+        (_SwapMiddleExpertsPolicy, [[4, 3, 2, 1], [4, 3, 2, 1]], 0.05, True),
+        (_SwapMiddleExpertsPolicy, [[4, 3, 2, 1], [4, 3, 2, 1]], 0.2, False),
+        # 0 turns the gate off: even a swap that does not help is applied.
+        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], 0.0, True),
+        # A policy that gates itself decides alone.
+        (_SelfGatedSwapPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], 0.05, True),
+    ],
+)
+def test_rocm_rearrange_gate_uses_per_layer_imbalance(
+    monkeypatch, policy_cls, layer_loads, min_rearrange_gain, expect_rearrange
+):
+    state, model_state, rearrange_weights = _two_layer_rocm_state(
+        monkeypatch, policy_cls(), min_rearrange_gain
+    )
     model_state.expert_load_window[0] = torch.tensor(layer_loads)
 
     state.rearrange()
@@ -724,6 +768,29 @@ def test_min_rearrange_gain_bounds():
     for bad in (-0.1, 1.0):
         with pytest.raises(ValidationError):
             EPLBConfig(min_rearrange_gain=bad)
+
+
+def test_rearrange_hands_prefill_load_apart(monkeypatch):
+    """The load of steps that scheduled prefill reaches the policy apart from
+    the total, through the window that `step` records; an unchanged placement
+    moves no weights."""
+    policy = _PhaseRecordingPolicy()
+    state, model_state, rearrange_weights = _two_layer_rocm_state(monkeypatch, policy)
+    prefill_load = torch.tensor([[5, 0, 0, 1], [0, 2, 0, 0]], dtype=torch.int32)
+    decode_load = torch.tensor([[0, 1, 3, 0], [1, 0, 0, 4]], dtype=torch.int32)
+    # The window opens two steps before the rearrangement at step 8.
+    for has_prefill, load in ((True, prefill_load), (False, decode_load)):
+        model_state.expert_load_pass.copy_(load)
+        state.set_step_kind(has_prefill)
+        state.step()
+
+    (stats,) = policy.stats
+    assert isinstance(stats, PhasedEplbStats)
+    torch.testing.assert_close(
+        stats.global_expert_load_window, (prefill_load + decode_load).long()
+    )
+    torch.testing.assert_close(stats.prefill_expert_load_window, prefill_load.long())
+    assert not rearrange_weights.called
 
 
 class _PlannedEplbTestModel(_EplbTestModel):

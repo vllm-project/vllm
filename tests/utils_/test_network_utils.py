@@ -160,6 +160,9 @@ def test_get_open_port_ephemeral_without_dp_master_port(
         ("ipc://some_path", ("ipc", "some_path", "")),
         ("tcp://127.0.0.1:5555", ("tcp", "127.0.0.1", "5555")),
         ("tcp://[::1]:5555", ("tcp", "::1", "5555")),  # IPv6 address
+        # Port 0 = ephemeral port; urllib3 < 2 parses it as no port.
+        ("tcp://10.0.0.1:0", ("tcp", "10.0.0.1", "0")),
+        ("tcp://[::1]:0", ("tcp", "::1", "0")),
         ("inproc://some_identifier", ("inproc", "some_identifier", "")),
     ],
 )
@@ -174,6 +177,7 @@ def test_split_zmq_path(path, expected):
         "tcp://127.0.0.1",  # Missing port
         "tcp://[::1]",  # Missing port for IPv6
         "tcp://:5555",  # Missing host
+        "tcp://127.0.0.1/path:0",  # The ":0" is part of the path, not a port
     ],
 )
 def test_split_zmq_path_invalid(invalid_path):

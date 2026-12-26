@@ -235,9 +235,6 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
         mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.resolve_responses_chat_params = (
-        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
-    )
 
     return OnlineRenderer(
         model_config=model_config,
@@ -265,8 +262,6 @@ def serving_responses(
         models=MagicMock(),
         online_renderer=online_renderer,
         request_logger=None,
-        enable_auto_tools=True,
-        tool_parser="openai",
     )
 
 

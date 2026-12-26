@@ -19,6 +19,8 @@ logger = init_logger(__name__)
 class MarlinNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 weight-only GEMM via Marlin (W4A16)."""
 
+    backend = "marlin"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

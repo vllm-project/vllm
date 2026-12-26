@@ -41,9 +41,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheMemory,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
@@ -73,6 +75,7 @@ def create_scheduler(
     enable_prefix_caching: bool = False,
     long_prefill_token_threshold: int = 0,
     long_prefill_token_threshold_adaptive: bool = False,
+    enable_prefill_progress: bool = False,
     disable_chunked_mm_input: bool = False,
     mm_encoder_only: bool = False,
     use_kv_connector: None | bool | str | MockKVConfig = None,
@@ -153,6 +156,7 @@ def create_scheduler(
         max_model_len=max_model_len,
         long_prefill_token_threshold=long_prefill_token_threshold,
         long_prefill_token_threshold_adaptive=(long_prefill_token_threshold_adaptive),
+        enable_prefill_progress=enable_prefill_progress,
         disable_chunked_mm_input=disable_chunked_mm_input,
         encoder_cache_size=encoder_cache_size,
         enable_chunked_prefill=enable_chunked_prefill,
@@ -515,6 +519,30 @@ def plan_kv_cache(
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def element_byte_addrs(view: torch.Tensor) -> list[int]:
+    """Absolute byte addresses of every element of a (possibly strided) view."""
+    offsets = torch.zeros(view.shape, dtype=torch.int64)
+    for dim, (size, stride) in enumerate(zip(view.shape, view.stride())):
+        shape = [1] * view.ndim
+        shape[dim] = size
+        offsets = offsets + torch.arange(size, dtype=torch.int64).view(shape) * stride
+    esize = view.element_size()
+    byte_offsets = (offsets.flatten() * esize).tolist()
+    base = view.data_ptr()
+    return [base + offset + i for offset in byte_offsets for i in range(esize)]
+
+
+def span_bytes(
+    memory: KVCacheMemory, spans: tuple[KVCacheBlockSpan, ...], block: int
+) -> set[int]:
+    """Absolute byte addresses `spans` hold in `block`."""
+    return {
+        memory.address(span) + block * span.block_stride + i
+        for span in spans
+        for i in range(span.length)
+    }
 
 
 def get_kv_cache_configs(

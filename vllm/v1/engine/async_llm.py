@@ -20,6 +20,7 @@ from vllm.config.profiler import (
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
+    staging_finished,
 )
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient, StreamingInput
@@ -40,6 +41,7 @@ from vllm.exceptions import (
 )
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
+from vllm.lora.dp_manager import create_dp_lora_manager
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
@@ -89,6 +91,8 @@ from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
+
+_STAGING_POLL_INTERVAL_S = 0.5
 
 
 class InputStreamError(Exception):
@@ -214,6 +218,7 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
+        self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -561,6 +566,7 @@ class AsyncLLM(EngineClient):
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
+        await self._dp_lora_manager.ensure_loaded(request.lora_request)
         self.input_processor.assign_request_id(request)
 
         # We start the output_handler on the first call to add_request() so
@@ -670,6 +676,7 @@ class AsyncLLM(EngineClient):
             params=sampling_params,
             **inputs,  # type: ignore[arg-type]
         )
+        await self._dp_lora_manager.ensure_loaded(final_req.lora_request)
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
@@ -1378,16 +1385,18 @@ class AsyncLLM(EngineClient):
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return await self.engine_core.compute_weight_checksums_async()
+    async def compute_weight_checksums(
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
+        return await self.engine_core.compute_weight_checksums_async(model)
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
-        return await self.engine_core.add_lora_async(lora_request)
+        return await self._dp_lora_manager.add_lora(lora_request)
 
     async def remove_lora(self, lora_id: int) -> bool:
         """Remove an already loaded LoRA adapter."""
-        return await self.engine_core.remove_lora_async(lora_id)
+        return await self._dp_lora_manager.remove_lora(lora_id)
 
     async def list_loras(self) -> set[int]:
         """List all registered adapters."""
@@ -1560,12 +1569,31 @@ class AsyncLLM(EngineClient):
         """Release the trainer connection without shutting down inference."""
         await self.collective_rpc("shutdown_weight_transfer_engine")
 
+    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
+        """Stage the next version on every worker while the engine keeps serving.
+
+        Returns once all workers have finished staging.
+        """
+        await self.engine_core.stage_weights_async(request.update_info)
+        await self._wait_for_staging()
+
+    async def _wait_for_staging(self) -> None:
+        # Workers can't hold an RPC reply open without stalling execute_model,
+        # so poll a status RPC. Each poll costs a step of async-scheduling
+        # overlap, hence the long interval.
+        while not staging_finished(await self.engine_core.staging_status_async()):
+            await asyncio.sleep(_STAGING_POLL_INTERVAL_S)
+
     async def start_weight_update(self) -> None:
         """Start a new weight update."""
+        # Check staging on all ranks first, so a failed stage raises before any
+        # rank starts.
+        await self._wait_for_staging()
         await self.collective_rpc("start_weight_update")
 
     async def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""
+        await self._wait_for_staging()
         await self.collective_rpc("start_draft_weight_update")
 
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:

@@ -17,7 +17,6 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsTensors, SamplingMaskLists
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
 from vllm.v1.worker.cpu.input_batch import InputBatch, get_num_sampled_and_rejected
@@ -31,6 +30,7 @@ from vllm.v1.worker.cpu.logits_processors import (
 )
 from vllm.v1.worker.cpu.logprob import LogprobTokenIdsState, compute_topk_scores
 from vllm.v1.worker.cpu.states import CPURequestState
+from vllm.v1.worker.cpu.topk_topp_sampler import apply_top_k_top_p
 
 if TYPE_CHECKING:
     from vllm.config.reasoning import ReasoningConfig

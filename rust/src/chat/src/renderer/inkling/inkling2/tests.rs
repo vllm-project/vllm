@@ -13,7 +13,9 @@ use super::super::InklingChatRenderer;
 use super::super::tests::{FixtureTokenizer, render_symbolic_tokens};
 use super::tml_float;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::renderer::test_utils::tool_search_request;
+use crate::renderer::test_utils::{
+    assert_tool_declaration_lists_tools_up_front, tool_search_request,
+};
 use crate::request::{
     AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext,
@@ -84,6 +86,7 @@ fn tool_call(name: &str, arguments: &str) -> AssistantContentBlock {
 fn text(text: &str) -> AssistantContentBlock {
     AssistantContentBlock::Text {
         text: text.to_string(),
+        phase: None,
     }
 }
 
@@ -178,7 +181,7 @@ fn renders_multiple_calls_named_results_and_json_floats() {
     };
     let request = with_tools(
         request(vec![
-            ChatMessage::developer("Be terse.", None),
+            ChatMessage::developer("Be terse."),
             ChatMessage::user("news <|end_message|>?"),
             ChatMessage::assistant_blocks(vec![
                 tool_call("get_weather", "{}"),
@@ -310,6 +313,46 @@ fn renders_tool_choice_as_an_instruction() {
     ] {
         assert_eq!(render(&request), expected);
     }
+}
+
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render);
+}
+
+/// A tool declaration without text writes no block, so the prompt is the one
+/// for the same tools on the request, wherever the declaration stands.
+#[test]
+fn tool_declaration_without_text_writes_no_block() {
+    let declaration = || ChatMessage::tool_declaration(vec![weather_tool()]);
+    let conversation = || {
+        vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant_text("hello"),
+            ChatMessage::user("weather?"),
+        ]
+    };
+    let listed = render(&with_tool_choice(
+        request(conversation()),
+        vec![weather_tool()],
+        ChatToolChoice::Required,
+        true,
+    ));
+    for position in [0, 2] {
+        let mut messages = conversation();
+        messages.insert(position, declaration());
+        let declared = with_tool_choice(
+            request(messages),
+            Vec::new(),
+            ChatToolChoice::Required,
+            true,
+        );
+        assert_eq!(render(&declared), listed, "declaration at {position}");
+    }
+    expect![[r#"
+        <|message_system|>tool_declare<|content_xml|>[{"description":"Get weather information","name":"get_weather","parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"},"type":"function"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9
+
+        Call at least one of the provided functions in your next response.<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>hello<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>weather?<|end_message|>"#]].assert_eq(&listed);
 }
 
 #[test]

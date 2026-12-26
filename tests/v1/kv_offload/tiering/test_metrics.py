@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     JobMetadata,
     TieringTransferJob,
 )
@@ -36,12 +37,12 @@ def create_promotion_job(
 ) -> TieringTransferJob:
     """Build a TieringTransferJob that materializes to the given chunk ids."""
 
-    def primary_alloc_fn(keys, ctx):
+    def primary_alloc_fn(keys, _positions, ctx):
         tracker.on_promotion_allocated(tier_idx, len(chunk_ids))
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
     return TieringTransferJob(
-        job_id, _CTX, keys, is_promotion=True, alloc_fn=primary_alloc_fn
+        job_id, _CTX, keys, kind=JobKind.PROMOTION, alloc_fn=primary_alloc_fn
     )
 
 
@@ -53,7 +54,7 @@ def create_cascade_job(
         job_id,
         _CTX,
         keys,
-        is_promotion=False,
+        kind=JobKind.STORE,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
     )
 
@@ -112,6 +113,24 @@ def test_tiering_metrics_tracker_records_lookup_sync_time():
     assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 2
     # The deprecated histogram keeps one sample per chunk.
     assert values[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY][label] == [0.25, 0.5]
+
+
+def test_off_step_lookup_skips_blocking_metrics():
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"],
+        num_primary_chunks=5,
+        primary_chunk_size=16,
+    )
+    tracker.on_new_request(_CTX)
+    label = tracker.tier_label(0)
+    key = to_keys([1])[0]
+    tracker.on_lookup(_CTX, key, label, LookupResult.HIT, 0.5, record_sync=False)
+
+    values = tracker.take_stats().data["data"]
+    assert TieringOffloadingMetrics.LOOKUP_SYNC_TIME not in values
+    assert TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED not in values
+    # The resolved lookup sample is still recorded.
+    assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 1
 
 
 def test_tiering_metrics_tracker_stops_lookup_metrics_after_allocation():
@@ -327,13 +346,14 @@ def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch
     promotion_job.transfer_job.materialize()
     clock += 1.5
     tracker.on_job_finished(
-        promotion_job, JobResult(job_id=0, success=True, transfer_time=0.42)
+        promotion_job,
+        JobResult(job_id=0, success=True, transfer_time=0.42, finished_at=clock - 0.5),
     )
 
     stats = tracker.take_stats()
     assert stats is not None
     observations = stats.data["data"][TieringOffloadingMetrics.PROMOTION_LATENCY]
-    assert observations == {("2:p2p", "success"): [1.5]}
+    assert observations == {("2:p2p", "success"): [1.0]}
 
     cascade_job = JobMetadata(create_cascade_job(1, to_keys([2]), [2]), 1)
     tracker.on_job_registered(cascade_job)

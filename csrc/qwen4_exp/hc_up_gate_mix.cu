@@ -340,7 +340,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
         cutlass::arch::umma_arrive(reinterpret_cast<uint64_t*>(&bar));
       }
     };
-    constexpr auto instr =
+    const auto instr =
         cute::UMMA::make_instr_desc<cutlass::bfloat16_t, cutlass::bfloat16_t,
                                     float, MMA_M, BLOCK_N, cute::UMMA::Major::K,
                                     cute::UMMA::Major::K>();

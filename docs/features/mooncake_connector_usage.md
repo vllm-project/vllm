@@ -30,6 +30,8 @@ Use the same connector name on **both** sides: the two protocols are not
 interchangeable, and a mixed pair fails the request instead of transferring bytes
 neither side can interpret.
 
+See the [MooncakeConnector Compatibility Matrix](mooncake_connector_compatibility.md) for supported features and which settings must match between P and D.
+
 ### Prefiller Node (192.168.0.2)
 
 ```bash
@@ -81,6 +83,24 @@ For layerwise transfer, use a proxy that sends requests to P and D concurrently,
 In both modes, D starts decoding after all required KV transfers finish, and P keeps the source blocks until transfer completes.
 
 At the start of each step, P can send complete cached-prefix blocks, including blocks from earlier prefill chunks, once D provides its destination buffers. This behavior is enabled by default for layers whose cache regions all use `FullAttentionManager` with one token per state, including ordinary MLA and indexer caches. Incomplete blocks wait for layer computation. Windowed and recurrent/ring states wait until their final state is ready.
+
+### Prefill context parallelism (PCP)
+
+Both `request` (the default) and `layerwise` transfer support
+`--prefill-context-parallel-size` on P and D, including different PCP sizes.
+Use a model and attention backend that support PCP with complete KV-cache
+replicas, and set `--decode-context-parallel-size 1` on both sides.
+This does not support sequence-sharded KV caches.
+
+For each producer TP/PP position, only PCP rank 0 serves transfers. Each
+consumer PCP rank receives its own KV replica, and P retains the source blocks
+until all paired consumer workers finish. PCP does not change the existing
+TP/PP mapping or cache-layout requirements. Configure P requests to generate
+one token so the handoff uses the replicated prefill cache.
+
+Request mode also supports `kv_both`: every PCP rank can receive KV, while
+only PCP rank 0 serves outgoing transfers. Layerwise mode requires the fixed
+`kv_producer` and `kv_consumer` roles.
 
 ### Layerwise limits
 
@@ -285,3 +305,9 @@ Refer to these example scripts in the vLLM repository:
 
 - [run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh)
 - [mooncake_connector_proxy.py](../../examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py)
+
+The single-host benchmark provides three profiles:
+
+- `demo` (default) runs Qwen2.5-7B-Instruct with TP1 prefill and TP1 decode.
+- `few-large-descriptors` runs Qwen3-32B with TP4 on both sides. Contiguous KV blocks can merge into larger descriptors.
+- `many-small-descriptors` runs Qwen3-32B with TP4 prefill and TP2 decode. Each sender writes part of each destination block, typically producing more, smaller descriptors.

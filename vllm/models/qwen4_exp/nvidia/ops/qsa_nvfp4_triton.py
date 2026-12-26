@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton QSA attention with the NVFP4 KV cache, used on SM11x-12x. The cache
-layout is from `qsa_nvfp4._store_qat_row`: packed E2M1, then one E4M3 scale
-per 16 values."""
+layout is from `qsa_nvfp4._store_qat_row`: packed E2M1, then one E4M3 scale per
+16 values."""
 
 import functools
 
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
-from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    _qsa_merge_splitk_kernel,
+    alloc_qsa_splitk_partials,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
@@ -48,7 +51,19 @@ def _e2m1_to_fp16(packed):
 
 
 @triton.jit
-def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
+def _e2m1_nibble_to_fp16(nibble):
+    exponent = (nibble >> 1) & 3
+    half_mantissa = (nibble & 1).to(tl.float16) * 0.5
+    magnitude = tl.where(
+        exponent == 0,
+        half_mantissa,
+        (1 << tl.maximum(exponent - 1, 0)).to(tl.float16) * (1.0 + half_mantissa),
+    )
+    return tl.where((nibble & 8) != 0, -magnitude, magnitude)
+
+
+@triton.jit
+def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr, NATIVE_E2M1: tl.constexpr):
     """Even- and odd-dim FP16 halves of the `_store_qat_row` rows at `rows`,
     zeros where not `valid`. E2M1 times E4M3 is exact in FP16."""
     pairs = tl.arange(0, HEAD_DIM // 2)
@@ -65,7 +80,11 @@ def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
         ),
         (rows.shape[0], HEAD_DIM // 2),
     )
-    even, odd = _e2m1_to_fp16(packed)
+    if NATIVE_E2M1:
+        even, odd = _e2m1_to_fp16(packed)
+    else:
+        even = _e2m1_nibble_to_fp16(packed & 0xF)
+        odd = _e2m1_nibble_to_fp16(packed >> 4)
     return even * scales, odd * scales
 
 
@@ -79,7 +98,7 @@ def _qsa_nvfp4_splitk_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
-    block_ids_ptr,
+    indices_ptr,
     positions_ptr,
     block_table_ptr,
     token_to_req_ptr,
@@ -93,7 +112,7 @@ def _qsa_nvfp4_splitk_kernel(
     stride_kv_block,
     stride_kv_token,
     stride_kv_head,
-    stride_block_ids_row,
+    stride_indices_row,
     stride_table_req,
     stride_output_row,
     stride_output_head,
@@ -112,6 +131,7 @@ def _qsa_nvfp4_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NATIVE_E2M1: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     """Split-K sparse GQA over an NVFP4 cache in even/odd-dim halves: scores =
@@ -152,21 +172,19 @@ def _qsa_nvfp4_splitk_kernel(
     k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
     v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
     for tile in range(split_id, tl.cdiv(valid_count, BLOCK_N), NUM_SPLITS):
+        columns = tile * BLOCK_N + column_offsets
         selected_token = qsa_selected_tokens(
-            block_ids_ptr + row * stride_block_ids_row,
+            indices_ptr + row * stride_indices_row,
             position,
-            tile * BLOCK_N + column_offsets,
+            columns,
             BLOCK_TOPK,
             COMPRESS_RATIO,
         )
         safe_token = tl.maximum(selected_token, 0)
+        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
         selected_page = safe_token // PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (selected_token >= 0)
-            & (selected_page < PAGE_TABLE_WIDTH)
-        )
+        page_offset = safe_token % PAGE_SIZE
+        valid &= selected_page < PAGE_TABLE_WIDTH
         physical_page = tl.load(
             block_table_ptr
             + safe_request * stride_table_req
@@ -178,11 +196,13 @@ def _qsa_nvfp4_splitk_kernel(
         # int64: the block stride spans every layer of the KV pool.
         token_offset = (
             tl.maximum(physical_page, 0).to(tl.int64) * stride_kv_block
-            + (safe_token % PAGE_SIZE) * stride_kv_token
+            + page_offset * stride_kv_token
         )
-        key_even, key_odd = _load_qat_rows(k_head_ptr + token_offset, valid, HEAD_DIM)
+        key_even, key_odd = _load_qat_rows(
+            k_head_ptr + token_offset, valid, HEAD_DIM, NATIVE_E2M1
+        )
         value_even, value_odd = _load_qat_rows(
-            v_head_ptr + token_offset, valid, HEAD_DIM
+            v_head_ptr + token_offset, valid, HEAD_DIM, NATIVE_E2M1
         )
         scores = tl.dot(query_even, key_even.T) + tl.dot(query_odd, key_odd.T)
         scores = tl.where(valid[None, :], scores * score_scale, -1.0e20)
@@ -273,11 +293,26 @@ def _launch_config(
     )
 
 
+def max_nvfp4_splitk_partial_rows(
+    max_rows: int, *, num_kv_heads: int, block_topk: int, compress_ratio: int
+) -> int:
+    """Largest num_splits * num_rows that qsa_nvfp4_triton allocates partials
+    for, over batches of 1..max_rows rows."""
+    selection_width = qsa_selection_width(block_topk, compress_ratio)
+    max_partial_rows = 0
+    for num_rows in range(1, max_rows + 1):
+        num_splits = _launch_config(num_rows, num_kv_heads, selection_width)[1]
+        # A single split writes the output directly, without partials.
+        if num_splits > 1:
+            max_partial_rows = max(max_partial_rows, num_rows * num_splits)
+    return max_partial_rows
+
+
 def _launch(
     q,
     k,
     v,
-    block_ids,
+    indices,
     table,
     token_to_req,
     positions,
@@ -295,15 +330,15 @@ def _launch(
     GROUP_SIZE = NUM_QUERY_HEADS // num_kv_heads
     partial_output = partial_lse = out
     if NUM_SPLITS > 1:
-        partial_output, partial_lse = (
-            TritonWarmupTensor(torch.float32, shape=shape)
-            if warmup
-            else torch.empty(shape, dtype=torch.float32, device=q.device)
-            for shape in (
-                (NUM_SPLITS, *q.shape),
-                (NUM_SPLITS, num_rows, NUM_QUERY_HEADS),
+        if warmup:
+            partial_output = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, *q.shape)
             )
-        )
+            partial_lse = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, num_rows, NUM_QUERY_HEADS)
+            )
+        else:
+            partial_output, partial_lse = alloc_qsa_splitk_partials(NUM_SPLITS, q)
 
     def launcher(kernel, grid):
         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
@@ -313,7 +348,7 @@ def _launch(
         q,
         k,
         v,
-        block_ids,
+        indices,
         positions,
         table,
         token_to_req,
@@ -325,7 +360,7 @@ def _launch(
         q.stride(0),
         q.stride(1),
         *k.stride()[:3],
-        block_ids.stride(0),
+        indices.stride(0),
         table.stride(0),
         out.stride(0),
         out.stride(1),
@@ -334,7 +369,7 @@ def _launch(
         num_rows,
         k.shape[0],
         table.shape[0],
-        BLOCK_TOPK=block_ids.shape[1],
+        BLOCK_TOPK=indices.shape[1],
         COMPRESS_RATIO=compress_ratio,
         PAGE_SIZE=k.shape[1],
         PAGE_TABLE_WIDTH=table.shape[1],
@@ -344,6 +379,7 @@ def _launch(
         NUM_SPLITS=NUM_SPLITS,
         BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
         BLOCK_N=BLOCK_N,
+        NATIVE_E2M1=current_platform.has_device_capability(100),
         num_warps=_NUM_WARPS,
         num_stages=2,
         maxnreg=_SPLIT_MAX_REGISTERS if NUM_SPLITS > 1 else None,
@@ -374,7 +410,7 @@ def qsa_nvfp4_triton(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    block_ids: torch.Tensor,
+    indices: torch.Tensor,
     table: torch.Tensor,
     token_to_req: torch.Tensor,
     positions: torch.Tensor,
@@ -382,19 +418,22 @@ def qsa_nvfp4_triton(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention with the Triton split-K kernel."""
+    """NVFP4 QSA paged attention with the Triton split-K kernel.
+
+    `indices` holds `[rows, block_topk]` compressed block IDs, resolved
+    through `table` at `positions`."""
     assert k.stride() == v.stride() and k.stride(3) == 1
-    assert positions.dtype == torch.int64
     if not q.shape[0]:
         return
-    selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
+    assert positions.dtype == torch.int64
+    selection_width = qsa_selection_width(indices.shape[1], compress_ratio)
     config = _launch_config(q.shape[0], k.shape[2], selection_width)
     gate = gate.view_as(q)
     _launch(
         q,
         k,
         v,
-        block_ids,
+        indices,
         table,
         token_to_req,
         positions,
@@ -455,6 +494,7 @@ def warmup_qsa_nvfp4_triton(
 
 
 __all__ = [
+    "max_nvfp4_splitk_partial_rows",
     "qsa_nvfp4_triton",
     "warmup_qsa_nvfp4_triton",
 ]

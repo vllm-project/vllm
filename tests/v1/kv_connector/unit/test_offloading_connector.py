@@ -18,7 +18,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -341,20 +340,16 @@ def test_cpu_offloading(
         del llm
 
 
-def _sliding_window_partial_chunk_test(llm: LLM) -> None:
+def _sliding_window_partial_chunk_test(
+    llm: LLM, hit_blocks: int, shared_blocks: int
+) -> None:
     vllm_config = llm.llm_engine.vllm_config
     assert vllm_config.kv_transfer_config is not None
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
     assert extra_config["store_threshold"] == 2
-    blocks_per_chunk = extra_config["blocks_per_chunk"]
     block_size = vllm_config.cache_config.block_size
     model_config = vllm_config.model_config
-    window = model_config.get_sliding_window()
-    assert window is not None
-    window_blocks = cdiv(window - 1, block_size)
-    assert window_blocks % blocks_per_chunk == 0
-    # Leaves blocks_per_chunk - 1 null sliding-window blocks in B's chunk 0.
-    hit_blocks = window_blocks + blocks_per_chunk - 1
+    assert model_config.get_sliding_window() is not None
     vocab_size = model_config.get_vocab_size()
 
     def token_ids(n: int, seed: int) -> list[int]:
@@ -362,7 +357,9 @@ def _sliding_window_partial_chunk_test(llm: LLM) -> None:
 
     prompt_a = token_ids(hit_blocks * block_size + 4, seed=0)
     prompt_b = prompt_a + [prompt_a[0]]
-    prompt_c = prompt_a[: window_blocks * block_size] + token_ids(40, seed=1)
+    prompt_c = prompt_a[: shared_blocks * block_size]
+    if shared_blocks < hit_blocks:
+        prompt_c += token_ids(40, seed=1)
     one_token = SamplingParams(max_tokens=1)
     greedy = SamplingParams(max_tokens=8, temperature=0.0, logprobs=5)
 
@@ -375,6 +372,7 @@ def _sliding_window_partial_chunk_test(llm: LLM) -> None:
     [out_c] = llm.generate(
         TokensPrompt(prompt_token_ids=prompt_c), greedy, use_tqdm=False
     )
+    assert out_c.num_cached_tokens == 0
 
     _wait_for_prefix_cache_reset(llm, reset_connector=True)
     [cold_c] = llm.generate(
@@ -391,19 +389,39 @@ def _sliding_window_partial_chunk_test(llm: LLM) -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_cpu_offloading_sliding_window_partial_chunk() -> None:
+@pytest.mark.parametrize(
+    ("model", "window", "blocks_per_chunk", "hit_blocks", "shared_blocks"),
+    [
+        # B's 15-block hit leaves blocks 0-6 null. C needs blocks 0-7.
+        ("google/gemma-3-1b-it", None, 8, 15, 8),
+        # B's 9-block hit leaves block 0 null. C needs blocks 0-5.
+        ("Qwen/Qwen3-0.6B", 512, 3, 9, 6),
+        # B's 6-block hit leaves blocks 0-3 null. Recomputing C's last
+        # token at position 383 needs the last token of block 3.
+        ("Qwen/Qwen3-0.6B", 129, 3, 6, 6),
+    ],
+)
+def test_cpu_offloading_sliding_window_partial_chunk(
+    model: str,
+    window: int | None,
+    blocks_per_chunk: int,
+    hit_blocks: int,
+    shared_blocks: int,
+) -> None:
     """Tests offloaded chunks that span null sliding-window blocks."""
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
             "cpu_bytes_to_use": 500 << 20,
-            "blocks_per_chunk": 8,
+            "blocks_per_chunk": blocks_per_chunk,
             "store_threshold": 2,
         },
     )
     llm = LLM(
-        model="google/gemma-3-1b-it",
+        model=model,
+        hf_overrides={"sliding_window": window, "layer_types": None} if window else {},
+        block_size=64,
         max_model_len=2048,
         gpu_memory_utilization=0.5,
         kv_transfer_config=kv_transfer_config,
@@ -411,7 +429,7 @@ def test_cpu_offloading_sliding_window_partial_chunk() -> None:
         enable_prefix_caching=True,
     )
     try:
-        _sliding_window_partial_chunk_test(llm)
+        _sliding_window_partial_chunk_test(llm, hit_blocks, shared_blocks)
     finally:
         del llm
 
@@ -945,6 +963,99 @@ def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
 
     finally:
         del llm
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Qwen GDN CPU offload test requires CUDA or ROCm",
+)
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_gdn_cpu_offload_decode_checkpoint(vllm_runner, monkeypatch, async_scheduling):
+    """A finished decode checkpoint resumes identically from CPU and GPU."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 64 << 20,
+            "offload_prompt_only": False,
+        },
+    )
+    with vllm_runner(
+        "vllm-project/Qwen3.5-0.8B-text-only",
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        kv_cache_memory_bytes=512 << 20,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        enable_chunked_prefill=True,
+        async_scheduling=async_scheduling,
+        enforce_eager=True,
+        disable_log_stats=False,
+        enable_flashinfer_autotune=False,
+        gdn_prefill_backend="triton",
+        kv_transfer_config=transfer,
+    ) as runner:
+        llm = runner.llm
+        engine = llm.llm_engine
+        engine_core = engine.engine_core.engine_core
+        block = engine.vllm_config.cache_config.mamba_block_size
+        assert block is not None
+        tokenizer = llm.get_tokenizer()
+        text = (
+            "Write a list of numbers, one per line, starting at 1. "
+            "Continue until instructed to stop.\n"
+        )
+        prompt_ids = tokenizer.encode(text * (block // 10 + 1))[: block + 4]
+        suffix = tokenizer.encode("\nContinue the sequence.\n")
+
+        def generate(ids, max_tokens):
+            [output] = llm.generate(
+                [TokensPrompt(prompt_token_ids=ids)],
+                SamplingParams(max_tokens=max_tokens, temperature=0, ignore_eos=True),
+                use_tqdm=False,
+            )
+            return output
+
+        def drain_stores():
+            deadline = time.monotonic() + _RESET_CACHE_TIMEOUT
+            while engine_core.scheduler.has_requests() or engine_core.batch_queue:
+                assert time.monotonic() < deadline, "CPU offload did not drain"
+                engine.step()
+
+        def counter(name):
+            return sum(
+                metric.value
+                for metric in llm.get_metrics()
+                if isinstance(metric, Counter)
+                and metric.name.removesuffix("_total") == name
+            )
+
+        before_store = counter("vllm:kv_offload_store_bytes")
+        producer = generate(prompt_ids, block + 8)
+        drain_stores()
+        store_bytes = counter("vllm:kv_offload_store_bytes") - before_store
+        assert llm.reset_prefix_cache(reset_connector=False)
+        followup = [*prompt_ids, *producer.outputs[0].token_ids, *suffix]
+        before_hits = counter("vllm:external_prefix_cache_hits")
+        cpu = generate(followup, 8)
+        external = counter("vllm:external_prefix_cache_hits") - before_hits
+        print(
+            f"block={block} external={external} store_bytes={store_bytes} "
+            f"tokens={cpu.outputs[0].token_ids} text={cpu.outputs[0].text!r}"
+        )
+        assert cpu.num_cached_tokens == external == 2 * block
+
+        drain_stores()
+        assert llm.reset_prefix_cache(reset_connector=True)
+        repeat_producer = generate(prompt_ids, block + 8)
+        assert repeat_producer.outputs[0].token_ids == producer.outputs[0].token_ids
+        drain_stores()
+        before_hits = counter("vllm:external_prefix_cache_hits")
+        gpu = generate(followup, 8)
+        assert gpu.num_cached_tokens == 2 * block
+        assert counter("vllm:external_prefix_cache_hits") == before_hits
+        assert cpu.outputs[0].token_ids == gpu.outputs[0].token_ids
 
 
 def _poll_until(condition, timeout_s: float, what: str) -> None:

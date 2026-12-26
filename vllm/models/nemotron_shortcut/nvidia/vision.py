@@ -33,6 +33,8 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
+    SupportsEagle3,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsMultiModalPruning,
     SupportsPP,
@@ -58,7 +60,6 @@ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import (
     ImageSize,
     MultiModalDataItems,
-    MultiModalDataParser,
     VideoProcessorItems,
 )
 from vllm.multimodal.processing import (
@@ -622,40 +623,7 @@ def profile_video_num_frames(
     return max(1, tubelets) * temporal_patch_size
 
 
-class _TimedVideoProcessorItems(VideoProcessorItems):
-    """Video items whose processor-cache key includes the loader metadata.
-
-    For every T the prompt carries each frame's time, which comes from the
-    metadata (`fps`, `frames_indices`). The base class adds the metadata
-    to the key only for `MediaWithBytes` items, so two raw-frame inputs with
-    the same frames and a different fps would share cached timestamps.
-    """
-
-    def get_item_for_hash(self, index: int) -> object:
-        item = super().get_item_for_hash(index)
-        if isinstance(item, tuple) or not isinstance(self.metadata, list):
-            return item
-        metadata = self.metadata[index]
-        return item if metadata is None else (item, metadata)
-
-
-class _NemotronShortcutTimedVideoDataParser(MultiModalDataParser):
-    """Data parser whose video items use `_TimedVideoProcessorItems`."""
-
-    def _parse_video_data(self, data):
-        items = super()._parse_video_data(data)
-        if type(items) is VideoProcessorItems:
-            items = _TimedVideoProcessorItems(items.data, metadata=items.metadata)
-        return items
-
-
 class NemotronShortcutProcessingInfo(BaseProcessingInfo):
-    def get_data_parser(self) -> MultiModalDataParser:
-        return _NemotronShortcutTimedVideoDataParser(
-            expected_hidden_size=self._get_expected_hidden_size(),
-            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
-        )
-
     def get_hf_config(self) -> PreTrainedConfig:
         return self.ctx.get_hf_config()
 
@@ -880,14 +848,6 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
 
 
 class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
-    def _apply_prompt_updates_via_text(
-        self, token_ids, mm_prompt_updates, *, encode_segments_separately=False
-    ):
-        # Keep BPE merges across chat text from changing the video header.
-        return super()._apply_prompt_updates_via_text(
-            token_ids, mm_prompt_updates, encode_segments_separately=True
-        )
-
     def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
         """Keep the loader metadata of the videos that miss the processor cache.
 
@@ -1209,8 +1169,13 @@ class NemotronShortcutForConditionalGeneration(
     SupportsMultiModal,
     SupportsMultiModalPruning,
     SupportsPP,
+    SupportsLoRA,
     IsHybrid,
+    SupportsEagle3,
 ):
+    is_non_gated_moe = True
+    # Adapters apply to the language model only.
+    lora_skip_prefixes = ["mtp.", "vision_tower.", "multi_modal_projector."]
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1381,7 +1346,7 @@ class NemotronShortcutForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.language_model(
             input_ids,
             positions,

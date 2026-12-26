@@ -153,7 +153,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     if decode_backend(vllm_config) == "auto":
         return None
     missing = unsupported(vllm_config)
-    supported = torch.tensor([0 if missing else 1], dtype=torch.int32)
+    supported = torch.tensor([0 if missing else 1], dtype=torch.int32, device="cpu")
     # The NVLink multicast check is rank-local (the custom all-reduce catches a
     # failed setup on each rank), and ranks that disagree would hang.
     dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
@@ -173,16 +173,15 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
 
 
 def records_decode_metadata(vllm_config: VllmConfig) -> bool:
-    """Whether SM80 or SM90 records the attention metadata builds of FULL
+    """Whether SM80 records the attention metadata builds of FULL
     decode steps (`runtime/metadata_graphs.py`): with FULL decode CUDA
     graphs, without micro-batching or context parallelism."""
     from .ampere import is_ampere
-    from .hopper import is_hopper
 
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
     return (
-        (is_ampere() or is_hopper())
+        is_ampere()
         and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         and not parallel.use_ubatching
         and parallel.decode_context_parallel_size == 1

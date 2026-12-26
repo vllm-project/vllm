@@ -65,11 +65,12 @@ def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):
 
 @pytest.mark.skipif(
     not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or current_platform.is_device_capability_family(100)
         or current_platform.is_device_capability_family(120)
     ),
-    reason="FlashInfer GDN prefill checkpoints need SM90, SM100 or SM120.",
+    reason="FlashInfer GDN prefill checkpoints need SM8.x, SM90, SM100 or SM120.",
 )
 @pytest.mark.parametrize(
     ("offsets", "query_lens"),

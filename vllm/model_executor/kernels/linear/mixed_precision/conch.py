@@ -42,6 +42,8 @@ def _conch_tile_sizes() -> tuple[int, int]:
 
 
 class ConchLinearKernel(MPLinearKernel):
+    backend = "conch"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 80

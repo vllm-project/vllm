@@ -16,6 +16,7 @@ from PIL import Image
 from vllm import PoolingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import (
     BaseMultiModalReceiverCache,
     LruKeyReplicatedReceiverCache,
@@ -1511,3 +1512,181 @@ def test_sleep_wake_preserves_mm_cache_consistency():
     llm.wake_up()
     output2 = llm.generate([prompt], sampling_params)
     assert output2[0].outputs[0].text
+
+
+def _cache_feature(
+    mm_hash: str,
+    data: MultiModalKwargsItem | None,
+    *,
+    modality: str = "image",
+    length: int = 4,
+) -> MultiModalFeatureSpec:
+    return MultiModalFeatureSpec(
+        data=data,
+        modality=modality,
+        identifier=mm_hash,
+        mm_position=PlaceholderRange(offset=0, length=length),
+        mm_hash=mm_hash,
+    )
+
+
+def test_sender_serves_hits_before_inserting_misses():
+    """P0 serves a request's hits before its misses can evict them."""
+    item_bytes = MiB_bytes
+    sender = LruKeyReplicatedSenderCache(
+        _StubModelConfig(mm_processor_cache_gb=5 * item_bytes / GiB_bytes)
+    )
+    item_a = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    sender.get_and_update_item((item_a, []), "A")
+
+    hashes = ["B", "C", "D", "E", "F", "A"]
+    is_cached = sender.is_cached(hashes)
+    assert is_cached == [False, False, False, False, False, True]
+
+    missing = [
+        MultiModalKwargsItem.dummy(nbytes=item_bytes) for hit in is_cached if not hit
+    ]
+
+    ctx = build_model_context("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    kwargs, updates = processor._merge_mm_kwargs(
+        sender,
+        mm_hashes={"image": hashes},
+        mm_is_cached={"image": is_cached},
+        mm_missing_kwargs=MultiModalKwargsItems({"image": missing}),
+        mm_missing_prompt_updates={"image": [()] * len(missing)},
+    )
+
+    assert all(got is want for got, want in zip(kwargs["image"], missing))
+    assert kwargs["image"][-1] is None
+    assert len(updates["image"]) == len(hashes)
+    assert sender.is_cached(["A"]) == [False]
+    assert sender.is_cached(hashes[:-1]) == [True] * (len(hashes) - 1)
+
+
+def test_sender_preserves_interleaved_hit_and_miss_results():
+    """Interleaved hits and misses keep per-item kwargs and prompt updates."""
+    item_bytes = MiB_bytes
+    hashes = ["B", "A", "C", "D", "G", "E", "F", "A"]
+    items = {
+        h: MultiModalKwargsItem.dummy(nbytes=item_bytes) for h in dict.fromkeys(hashes)
+    }
+    prompt_updates = {
+        h: PromptInsertion("image", [idx], [idx]) for idx, h in enumerate(items)
+    }
+    sender = LruKeyReplicatedSenderCache(
+        _StubModelConfig(mm_processor_cache_gb=5 * item_bytes / GiB_bytes)
+    )
+    for mm_hash in ("A", "G"):
+        sender.get_and_update_item(
+            (items[mm_hash], [prompt_updates[mm_hash].resolve(0)]), mm_hash
+        )
+
+    is_cached = sender.is_cached(hashes)
+    missing_hashes = [h for h, hit in zip(hashes, is_cached) if not hit]
+    ctx = build_model_context("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    kwargs, updates = processor._merge_mm_kwargs(
+        sender,
+        mm_hashes={"image": hashes},
+        mm_is_cached={"image": is_cached},
+        mm_missing_kwargs=MultiModalKwargsItems(
+            {"image": [items[h] for h in missing_hashes]}
+        ),
+        mm_missing_prompt_updates={
+            "image": [[prompt_updates[h].resolve(0)] for h in missing_hashes]
+        },
+    )
+
+    expected_kwargs = [None if hit else items[h] for h, hit in zip(hashes, is_cached)]
+    assert all(got is want for got, want in zip(kwargs["image"], expected_kwargs))
+    assert updates["image"] == [
+        [prompt_updates[h].resolve(item_idx)] for item_idx, h in enumerate(hashes)
+    ]
+
+
+def test_receiver_serves_hit_before_request_inserts():
+    """P1 reads a cached key before the request inserts any of its misses."""
+    item_bytes = MiB_bytes
+    p1 = LruKeyReplicatedReceiverCache(
+        _StubModelConfig(mm_processor_cache_gb=5 * item_bytes / GiB_bytes)
+    )
+    item_a = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    p1.get_and_update_item(item_a, "A")
+
+    hashes = ["B", "C", "D", "E", "F", "A"]
+    items = {
+        mm_hash: MultiModalKwargsItem.dummy(nbytes=item_bytes)
+        for mm_hash in hashes[:-1]
+    }
+    features = [_cache_feature(h, items.get(h)) for h in hashes]
+
+    served = p1.get_and_update_features(features)
+    assert [f.data for f in served] == [*items.values(), item_a]
+
+
+@pytest.mark.parametrize(
+    "hashes,capacity",
+    [
+        (["A", "B", "A", "C"], 2),
+        (["A", "A", "B", "C"], 2),
+        (["K", "K", "B", "C", "D", "E", "F"], 5),
+    ],
+)
+def test_receiver_serves_repeated_key_across_request_inserts(hashes, capacity):
+    """Every copy of a repeated key sees the entry its payload inserted.
+
+    The request holds more distinct keys than the cache, so a data=None copy
+    read after any other insert may find its key already evicted.
+    """
+    item_bytes = MiB_bytes
+    p1 = LruKeyReplicatedReceiverCache(
+        _StubModelConfig(mm_processor_cache_gb=capacity * item_bytes / GiB_bytes)
+    )
+    items = {h: MultiModalKwargsItem.dummy(nbytes=item_bytes) for h in set(hashes)}
+    seen = set[str]()
+    features = []
+    for mm_hash in hashes:
+        features.append(
+            _cache_feature(mm_hash, None if mm_hash in seen else items[mm_hash])
+        )
+        seen.add(mm_hash)
+
+    served = p1.get_and_update_features(features)
+    assert [f.data for f in served] == [items[h] for h in hashes]
+
+
+def test_receiver_serves_data_none_copy_behind_its_payload():
+    """A data=None copy is served from the payload carried by a later copy."""
+    p1 = LruKeyReplicatedReceiverCache(_StubModelConfig(mm_processor_cache_gb=1))
+    item = MultiModalKwargsItem.dummy(nbytes=MiB_bytes)
+    features = [_cache_feature("K", None), _cache_feature("K", item)]
+
+    served = p1.get_and_update_features(features)
+    assert [f.data for f in served] == [item, item]
+
+
+def test_receiver_serves_trailing_data_none_copy_after_request_inserts():
+    """A data=None copy of a repeated key is served by the request's payload.
+
+    P0 processes one modality at a time, so both copies of a repeated key are
+    read before the other modalities are inserted; P1 orders features by
+    prompt position. The copy can therefore arrive after inserts that already
+    evicted its key, and the payload carried by this request serves it.
+    """
+    item_bytes = MiB_bytes
+    p1 = LruKeyReplicatedReceiverCache(
+        _StubModelConfig(mm_processor_cache_gb=2 * item_bytes / GiB_bytes)
+    )
+    item_k = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    item_b = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    item_c = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    features = [
+        _cache_feature("K", item_k, modality="image"),
+        _cache_feature("B", item_b, modality="video"),
+        _cache_feature("C", item_c, modality="video"),
+        _cache_feature("K", None, modality="image"),
+    ]
+
+    served = p1.get_and_update_features(features)
+    assert [f.data for f in served] == [item_k, item_b, item_c, item_k]

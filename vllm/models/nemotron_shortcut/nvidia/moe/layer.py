@@ -17,10 +17,11 @@ from torch import nn
 import vllm.envs as envs
 from vllm import ir
 from vllm.config.parallel import ParallelConfig
-from vllm.distributed import get_dp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -44,27 +45,6 @@ if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
 logger = init_logger(__name__)
-
-
-def dp_padding_rows(num_rows: int) -> torch.Tensor | None:
-    """The padding rows of the batch the router sees (DP padding to the busiest
-    engine's token count, CUDA graph padding) as a bool `[num_rows]` mask, under
-    data parallelism; None without DP, without a mask in the forward context
-    (the drafter's), with VLLM_MOE_SKIP_PADDING off, or for another row count
-    (rows gathered from other ranks)."""
-    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
-        return None
-    if get_dp_group().world_size == 1:
-        return None
-    pad = get_forward_context().is_padding
-    if (
-        pad is None
-        or pad.dtype != torch.bool
-        or pad.shape != (num_rows,)
-        or not pad.is_contiguous()
-    ):
-        return None
-    return pad
 
 
 class NemotronShortcutMoEOutput(nn.Module):
@@ -224,12 +204,12 @@ class NemotronShortcutMoE(nn.Module):
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
-        Padding rows (`dp_padding_rows`) get expert id -1 and weight 0, so no
-        rank's experts compute them."""
-        pad = dp_padding_rows(gating_output.shape[0])
+        CUDA graph and DP padding rows get expert id -1 and weight 0, as the
+        other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
+        pad = get_moe_padding_mask(gating_output.shape[0])
         if pad is not None:
             logger.info_once(
-                "Nemotron Shortcut MoE: DP and CUDA graph padding rows are routed "
+                "Nemotron Shortcut MoE: CUDA graph and DP padding rows are routed "
                 "to no expert"
             )
         if self.fused_topk:
@@ -263,6 +243,11 @@ class NemotronShortcutMoE(nn.Module):
             topk_ids = topk_ids.masked_fill(pad.unsqueeze(1), -1)
         return topk_weights, topk_ids
 
+    @property
+    def runner(self) -> NemotronShortcutMoERunner:
+        # LoRA wraps the runner in a layer that only forwards `forward`.
+        return getattr(self.experts, "base_layer", self.experts)
+
     def begin_staged(
         self,
         routed_hidden_states: torch.Tensor,
@@ -271,17 +256,17 @@ class NemotronShortcutMoE(nn.Module):
         """`fc1_input_fp8`: the routed input already quantized for the latent
         fc1's static FP8 input (resid_quant.py), else the fc1 quantizes it."""
         logits, _ = self.gate(routed_hidden_states)
-        return self.experts.begin_staged(routed_hidden_states, logits, fc1_input_fp8)
+        return self.runner.begin_staged(routed_hidden_states, logits, fc1_input_fp8)
 
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
     ) -> StagedDispatch:
-        return self.experts.receive_staged(dispatch, projections)
+        return self.runner.receive_staged(dispatch, projections)
 
     def run_staged_experts(
         self, dispatch: StagedDispatch, current_path_output: torch.Tensor
     ) -> torch.Tensor:
-        return self.experts.run_staged_experts(dispatch, current_path_output)
+        return self.runner.run_staged_experts(dispatch, current_path_output)
 
     def finish_staged(
         self,
@@ -298,7 +283,7 @@ class NemotronShortcutMoE(nn.Module):
         )
         if output_template is None:
             output_template = shared_hidden_states
-        return self.experts.finish_staged(combine, output_template, shared)
+        return self.runner.finish_staged(combine, output_template, shared)
 
     def finish_staged_split(
         self,
@@ -311,7 +296,7 @@ class NemotronShortcutMoE(nn.Module):
         output), whose bf16 sum is the MoE output."""
         assert self.shared_experts is not None
         shared = self.shared_experts(shared_hidden_states)
-        return self.experts.finish_staged_split(combine, output_template, shared)
+        return self.runner.finish_staged_split(combine, output_template, shared)
 
     def forward(
         self,
@@ -323,7 +308,7 @@ class NemotronShortcutMoE(nn.Module):
         return self.finish_staged(combine, shared_hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        experts = self.experts.routed_experts
+        experts = self.runner.routed_experts
         # Checkpoints store each projection fused over the experts:
         # "experts.{up,down}_proj" plus, when quantized, its scales.
         fused_names = {

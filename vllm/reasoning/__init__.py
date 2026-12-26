@@ -201,6 +201,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "inkling_reasoning_parser",
         "InklingParserReasoningAdapter",
     ),
+    "intellect4": (
+        "intellect4_reasoning_parser",
+        "Intellect4ReasoningParser",
+    ),
     "zaya": (
         "zaya_engine_reasoning_parser",
         "ZayaParserReasoningAdapter",

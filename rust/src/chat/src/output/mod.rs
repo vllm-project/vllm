@@ -11,13 +11,16 @@ use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
-use vllm_text::output::{DecodedLogprobs, DecodedPromptLogprobs, DecodedTextEvent};
+use vllm_text::output::{
+    DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTextEvent,
+};
 
 use crate::FinishReason;
 use crate::error::Result;
 use crate::event::{AssistantBlockKind, ChatEvent, ChatTokenUsage};
 
 mod default;
+mod pending_logprobs;
 mod structural_tag;
 mod structured;
 
@@ -38,8 +41,13 @@ pub(crate) enum AssistantEvent {
     TextDelta {
         kind: AssistantBlockKind,
         delta: String,
-        /// Number of generated tokens attributed to this delta, when available.
-        token_count: Option<usize>,
+        /// Number of generated tokens attributed to this delta. Text without
+        /// attributions counts 0, such as a separator a parser inserts or
+        /// replayed text.
+        token_count: usize,
+        /// Sampled logprobs of the tokens whose text this delta first shows,
+        /// in generation order, when the request attaches them to blocks.
+        logprobs: Vec<DecodedPositionLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
     /// Follows the content and tool-call deltas of its update, including
@@ -77,7 +85,7 @@ impl AssistantEvent {
     fn record_first_content_token(&self, timestamp: f64, first: &mut Option<f64>) {
         if first.is_none()
             && timestamp > 0.0
-            && matches!(self, Self::TextDelta { kind: AssistantBlockKind::Text, delta, .. } if !delta.is_empty())
+            && matches!(self, Self::TextDelta { kind: AssistantBlockKind::Text { .. }, delta, .. } if !delta.is_empty())
         {
             *first = Some(timestamp);
         }

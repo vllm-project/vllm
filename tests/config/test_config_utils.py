@@ -2,12 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import socket
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
+from unittest.mock import patch
 
+import huggingface_hub
+import huggingface_hub.constants as hf_constants
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from transformers import LlamaConfig
 
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -32,6 +39,7 @@ from vllm.config.utils import (
     normalize_value,
 )
 from vllm.engine.arg_utils import get_kwargs
+from vllm.transformers_utils.repo_utils import hf_api
 
 # Helpers
 
@@ -284,18 +292,15 @@ with (
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-@pytest.mark.parametrize("mode,encoder", [("VLLM_COMPILE", False), ("NONE", True)])
-def test_compiled_config_hash_tracks_ir_implementation(mode, encoder, monkeypatch):
+def test_compiled_config_hash_tracks_ir_implementation(monkeypatch):
     from vllm.config import CompilationConfig, CompilationMode
     from vllm.ir.op import IrOp
 
     config = VllmConfig(
-        compilation_config=CompilationConfig(
-            mode=CompilationMode[mode], compile_mm_encoder=encoder
-        ),
+        compilation_config=CompilationConfig(mode=CompilationMode.VLLM_COMPILE),
     )
     # CPU platform defaults may select DYNAMO_TRACE_ONCE at construction.
-    config.compilation_config.mode = CompilationMode[mode]
+    config.compilation_config.mode = CompilationMode.VLLM_COMPILE
     config.kernel_config.ir_op_priority.rms_norm = ["native"]
     implementation = IrOp.registry["rms_norm"].impls["native"]
     first = hash_config(config)
@@ -432,21 +437,26 @@ def test_cache_config_hash_ignores_prefix_cache_retention_interval():
     assert hash_config(CacheConfig(prefix_cache_retention_interval=64)) == base_hash
 
 
-def test_model_config_hash_ignores_renderer_and_quantization_validation(tmp_path):
+def test_model_config_hash_ignores_renderer_and_quantization_validation():
     """Host-only frontend and deprecation-warning flags must not bust compile
     or tuning caches."""
-    from transformers import LlamaConfig
-
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    model_path = str(tmp_path)
 
     def key(**kwargs) -> str:
-        return hash_config(VllmConfig(model_config=ModelConfig(model_path, **kwargs)))
+        return hash_config(create_test_vllm_config(model_config_kwargs=kwargs))
 
     base_hash = key(dtype="float16")
     assert key(dtype="float16", renderer_num_workers=4) == base_hash
     assert key(dtype="float16", allow_deprecated_quantization=True) == base_hash
     assert key(dtype="float32") != base_hash
+
+
+def test_model_config_hash_ignores_hub_errors():
+    """A Hub error while resolving the revision must not change the key, or the
+    next start with a reachable Hub misses the compile cache."""
+    resolved = ModelConfig("Qwen/Qwen3-0.6B")
+    with patch.object(hf_api(), "resolve_revision", side_effect=OSError("Hub down")):
+        unresolved = ModelConfig("Qwen/Qwen3-0.6B")
+    assert hash_config(unresolved) == hash_config(resolved)
 
 
 def test_parallel_config_hash_ignores_timeouts_and_recovery_policy():
@@ -622,3 +632,123 @@ def test_assert_runtime_defaults_resolved_skips_foreign_dataclasses():
     read."""
     with pytest.raises(ValueError, match=r"\['size'\]"):
         assert_runtime_defaults_resolved(HFConfigHolder())
+
+
+def test_offline_config_factories_work_without_network(monkeypatch):
+    """`create_test_model_config` and `create_test_vllm_config` must construct
+    real configs across all supported `hf_config` forms without any socket or
+    Hugging Face Hub network attempts, both in default mode and with HF offline
+    mode active."""
+    network_calls: list[tuple[str, object]] = []
+
+    def _block_connect(sock, address):
+        network_calls.append(("connect", address))
+        raise OSError("Offline config factory attempted socket connection")
+
+    def _block_getaddrinfo(host, *args, **kwargs):
+        network_calls.append(("getaddrinfo", host))
+        raise OSError("Offline config factory attempted DNS resolution")
+
+    def _block_hub_download(*args, **kwargs):
+        network_calls.append(("hf_hub_download", args[:2]))
+        raise OSError("Offline config factory attempted hf_hub_download")
+
+    monkeypatch.setattr(socket.socket, "connect", _block_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _block_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", _block_getaddrinfo)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _block_hub_download)
+
+    default_cfg = create_test_model_config()
+    assert default_cfg.get_hidden_size() == 256
+    assert default_cfg.hf_config.num_hidden_layers == 2
+
+    pretrained_cfg = create_test_model_config(
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=512,
+            max_position_embeddings=1024,
+        )
+    )
+    assert pretrained_cfg.get_hidden_size() == 128
+    assert pretrained_cfg.hf_config.num_hidden_layers == 3
+
+    # `HF_HUB_OFFLINE` is cached on `huggingface_hub.constants` at import time;
+    # patch both the env vars and the cached constant to exercise active HF
+    # offline mode as well.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+    assert hf_constants.is_offline_mode() is True
+
+    dict_vllm_cfg = create_test_vllm_config(
+        {
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": "qwen2",
+            "hidden_size": 192,
+            "intermediate_size": 384,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 3,
+            "num_key_value_heads": 1,
+            "vocab_size": 1024,
+            "max_position_embeddings": 512,
+        },
+        model_config_kwargs={"max_model_len": 256},
+    )
+    assert dict_vllm_cfg.model_config.get_hidden_size() == 192
+    assert dict_vllm_cfg.model_config.max_model_len == 256
+    assert network_calls == []
+
+
+def test_offline_config_factories_isolate_instances_and_recover_cache():
+    """Cached `config.json` directories are reused by content digest while
+    returned `VllmConfig` / `ModelConfig` / `hf_config` instances stay
+    independent and self-heal if the cached file is removed."""
+    first = create_test_vllm_config()
+    second = create_test_vllm_config()
+
+    assert first.model_config.model == second.model_config.model
+    assert first is not second
+    assert first.model_config is not second.model_config
+    assert first.model_config.hf_config is not second.model_config.hf_config
+    assert first.cache_config is not second.cache_config
+
+    original_max_len = second.model_config.max_model_len
+    original_block_size = second.cache_config.block_size
+    first.model_config.max_model_len = 64
+    first.model_config.hf_config.hidden_size = 999
+    first.cache_config.block_size = 128
+
+    assert second.model_config.max_model_len == original_max_len
+    assert second.model_config.hf_config.hidden_size == 256
+    assert second.cache_config.block_size == original_block_size
+
+    cached_file = Path(first.model_config.model) / "config.json"
+    assert cached_file.is_file()
+    cached_file.unlink()
+
+    recovered = create_test_model_config()
+    assert cached_file.is_file()
+    assert recovered.hf_config.hidden_size == 256
+
+
+def test_offline_config_factories_validate_arguments():
+    """Invalid `hf_config` types and conflicting `model_config` arguments fail
+    fast with clear errors."""
+    model_cfg = create_test_model_config()
+
+    with pytest.raises(TypeError, match="hf_config"):
+        create_test_model_config("not-a-config")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="Cannot specify `hf_config`"):
+        create_test_vllm_config({"model_type": "llama"}, model_config=model_cfg)
+
+    with pytest.raises(ValueError, match="Cannot specify `hf_config`"):
+        create_test_vllm_config(
+            model_config=model_cfg,
+            model_config_kwargs={"max_model_len": 128},
+        )

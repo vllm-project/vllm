@@ -185,7 +185,7 @@ impl InklingUnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            InklingEvent::Text => output.push_text(piece.text),
+            InklingEvent::Text => output.push_text(piece),
             InklingEvent::Reasoning => output.push_reasoning(piece),
             InklingEvent::MessageStart => {
                 self.mode = InklingMode::MessageHeader {
@@ -234,7 +234,7 @@ impl InklingUnifiedParser {
             InklingEvent::BlockEnd => {
                 let mode = std::mem::take(&mut self.mode);
                 if let InklingMode::MessageHeader { pending } = mode {
-                    output.push_text(pending.text);
+                    output.push_text(pending);
                 }
                 self.active_tool_index = None;
             }
@@ -242,14 +242,14 @@ impl InklingUnifiedParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         let mut uncommitted = match std::mem::take(&mut self.mode) {
-            InklingMode::MessageHeader { pending } => pending.text,
-            _ => String::new(),
+            InklingMode::MessageHeader { pending } => pending,
+            _ => DecodedText::default(),
         };
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
-        uncommitted.push_str(&self.buffer.take().text);
+        uncommitted.append(self.buffer.take());
         uncommitted
     }
 
@@ -349,10 +349,10 @@ impl UnifiedParser for InklingUnifiedParser {
         let mut output = UnifiedParserOutput::default();
 
         match &mut self.mode {
-            InklingMode::Idle | InklingMode::Text => output.push_text(self.buffer.take().text),
+            InklingMode::Idle | InklingMode::Text => output.push_text(self.buffer.take()),
             InklingMode::MessageHeader { pending } => {
                 pending.append(self.buffer.take());
-                output.push_text(std::mem::take(pending).text);
+                output.push_text(std::mem::take(pending));
             }
             InklingMode::Reasoning => output.push_reasoning(self.buffer.take()),
             InklingMode::ToolJsonHeader
@@ -366,7 +366,7 @@ impl UnifiedParser for InklingUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         InklingUnifiedParser::reset(self)
     }
 }
@@ -618,7 +618,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -628,7 +628,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -699,6 +699,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -899,7 +900,7 @@ mod tests {
         parser.parse_chunk("plain ").unwrap();
         parser.parse_chunk("answer").unwrap();
 
-        assert_eq!(parser.reset(), "plain answer");
+        assert_eq!(parser.reset().text, "plain answer");
     }
 
     #[test]
@@ -1050,6 +1051,7 @@ mod tests {
                 tool_strict_level: Default::default(),
                 parallel_tool_calls: true,
                 answer,
+                commentary: None,
             });
             built.map(|built| {
                 built.map(|built| {
@@ -1127,6 +1129,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: Some(&answer),
+                    commentary: None,
                 })
                 .unwrap()
         };
@@ -1175,6 +1178,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: Some(&answer),
+            commentary: None,
         });
         assert!(matches!(
             result,
