@@ -1461,6 +1461,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
+        if (
+            self.aux_output_config.intermediate_hidden_state_layers
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
+            raise ValueError(
+                "Nonnegative hidden_state_layer_ids are incompatible with "
+                "pipeline parallelism (PP > 1)."
+            )
         if self.parallel_config.prefill_context_parallel_size > 1:
             if self.aux_output_config.aux_fields:
                 raise ValueError(
