@@ -113,8 +113,8 @@ class HYV3FeedForward(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        out = self.act_fn(gate_up)
+        out, _ = self.gate_up_proj(x)
+        out = self.act_fn(out)
         out, _ = self.down_proj(out)
         return out
 

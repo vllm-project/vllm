@@ -254,8 +254,9 @@ class Step5MLP(nn.Module):
         self.act_fn = SwigluStepAndMul(limit=limit) if limit else SiluAndMul()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        output, _ = self.down_proj(self.act_fn(gate_up))
+        hidden_states, _ = self.gate_up_proj(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
+        output, _ = self.down_proj(hidden_states)
         return output
 
 

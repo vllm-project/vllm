@@ -54,8 +54,8 @@ class InklingDenseMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from .ops import silu_and_mul_triton
 
-        gate_up, _ = self.gate_up_proj(x)
-        x = silu_and_mul_triton(gate_up)
+        x, _ = self.gate_up_proj(x)
+        x = silu_and_mul_triton(x)
         x, _ = self.down_proj(x)
         if self.global_scale is not None:
             x.mul_(self.global_scale)

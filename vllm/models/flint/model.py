@@ -131,8 +131,8 @@ class FlintMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         act = flint_linear.gate_up_silu_mul(self.gate_up_proj, x)
         if act is None:
-            gate_up, _ = self.gate_up_proj(x)
-            act = silu_and_mul(gate_up)
+            act, _ = self.gate_up_proj(x)
+            act = silu_and_mul(act)
         x, _ = self.down_proj(act)
         return x
 

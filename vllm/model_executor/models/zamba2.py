@@ -388,11 +388,11 @@ class Zamba2MLP(nn.Module):
         # Apply adapter transformation if present
         adapter = self.gate_up_proj_adapter_list[block_idx]
         assert not isinstance(adapter, nn.Identity)
-        lora_output = adapter(hidden_states)
-        gate_up_states = gate_up_states + lora_output
+        gate_up_states = gate_up_states + adapter(hidden_states)
 
         # Apply GELU activation with gating
         hidden_states = self.act_fn(gate_up_states)
+        del gate_up_states
 
         # Project back to hidden size
         output, _ = self.down_proj(hidden_states)
