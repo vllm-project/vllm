@@ -288,6 +288,15 @@ def run_mixed_prefill_decode_warmup(
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
+    draft_seq_cap = None
+    if num_spec_steps and model_runner.speculative_config is not None:
+        draft_seq_cap = (
+            model_runner.speculative_config.speculator_config.max_num_draft_seqs(
+                model_runner.max_num_tokens
+            )
+        )
+        if draft_seq_cap is None:
+            draft_seq_cap = model_runner.max_num_tokens // decode_query_len
     if spread_prefills:
         num_requested = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
         if num_requested <= cdiv(num_tokens, max_prefill_len):
@@ -315,6 +324,12 @@ def run_mixed_prefill_decode_warmup(
             cdiv(num_tokens - decode_scheduled_tokens, max_prefill_len),
             max_prefill_reqs,
         )
+    if draft_seq_cap is not None:
+        num_prefill_reqs = min(
+            num_prefill_reqs,
+            draft_seq_cap - num_decode_reqs,
+        )
+        num_prefill_reqs = max(num_prefill_reqs, 0)
     num_warmup_reqs = num_decode_reqs + num_prefill_reqs
     num_tokens = min(
         num_tokens, decode_scheduled_tokens + num_prefill_reqs * max_prefill_len
@@ -336,6 +351,11 @@ def run_mixed_prefill_decode_warmup(
     if not spread_prefills:
         # The draft slots may have trimmed the tokens to fewer prompts.
         num_prefill_reqs = cdiv(total_prefill_len, max_prefill_len)
+    if draft_seq_cap is not None:
+        num_prefill_reqs = max(
+            min(num_prefill_reqs, draft_seq_cap - num_decode_reqs),
+            0,
+        )
     # Full-length prompts first, then the remainder.
     prefill_lens = _pack_prefill_lens(
         total_prefill_len, num_prefill_reqs, max_prefill_len
