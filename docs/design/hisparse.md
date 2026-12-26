@@ -58,14 +58,8 @@ pools always cover the same tokens. It also counts the tier's copies: one per
 node when the TP ranks share it (MLA on CUDA or XPU), otherwise one per rank,
 which an explicit `cpu_bytes_to_use` must include.
 
-For P/D, keep the NIXL `--kv-transfer-config` and add the same flag; vLLM
-composes its connectors with yours through `MultiConnector`:
-
-```bash
-vllm serve DSA_MODEL \
-    --attention-config.hisparse_config.auto_total_host_mem_gib 64 \
-    --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
-```
+For P/D, see
+[Disaggregated prefill and decode](#disaggregated-prefill-and-decode).
 
 A `--kv-transfer-config` that already contains `HiSparseConnector` or a KV
 offloading connector is used as written, without
@@ -92,6 +86,49 @@ steady-state maximum concurrency` line charges running requests that read from
 host only their active tail pages, plus one request being admitted at its full
 footprint. Host-pool metrics are listed in
 [Metrics](../usage/metrics.md#hisparse-kv-connector-metrics).
+
+HiSparse rejects at startup:
+
+- pipeline parallelism and decode context parallelism;
+- `cudagraph_mode=FULL` (use the default `FULL_AND_PIECEWISE`, which captures
+  FULL graphs for decode batches);
+- `--no-scheduler-reserve-full-isl`;
+- `hisparse_config.auto_total_host_mem_gib` together with
+  `--kv-offloading-size`.
+
+## Disaggregated prefill and decode
+
+HiSparse runs on the decode instance. NIXL or Mooncake imports the prefill
+instance's main KV into the decoder's host tier (see
+[P/D import target](#pd-import-target)), so the prefill instance needs no
+HiSparse configuration. Keep the decoder's P/D `--kv-transfer-config` and add
+the host budget; vLLM composes `HiSparseConnector`, and under prefix caching
+the indexer `OffloadingConnector`, with your connector through
+`MultiConnector`:
+
+```bash
+# Prefill
+vllm serve DSA_MODEL --port 8100 \
+    --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+
+# Decode
+vllm serve DSA_MODEL --port 8200 \
+    --attention-config.hisparse_config.auto_total_host_mem_gib 64 \
+    --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+```
+
+Route requests with any P/D proxy that sends the prompt to the prefill
+instance with `max_tokens=1` and forwards the returned `kv_transfer_params` to
+the decode instance, for example
+`tests/v1/kv_connector/nixl_integration/toy_proxy_server.py`. When both
+instances share a host, give them different `VLLM_NIXL_SIDE_CHANNEL_PORT`
+values. See [Disaggregated Prefilling](../features/disagg_prefill.md) for the
+general setup.
+
+NIXL imports into a HiSparse decoder support MLA models without Mamba or
+linear-attention layers, such as DeepSeek-V3.2. Hybrid models such as
+GLM-5.3-Flash and QSA models are not yet supported. Mooncake's layerwise mode
+does not support HiSparse.
 
 ## Nomenclature
 

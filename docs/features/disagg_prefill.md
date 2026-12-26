@@ -52,6 +52,13 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
+## Sparse-attention decoders with HiSparse
+
+For DSA models, a decode instance can keep most of its KV in host memory with
+HiSparse while the prefill instance runs plain NIXL. See
+[Disaggregated prefill and decode](../design/hisparse.md#disaggregated-prefill-and-decode)
+in the HiSparse design doc.
+
 ## Benchmarking long-prefix prefill
 
 `PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
