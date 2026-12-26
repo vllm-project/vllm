@@ -3,7 +3,7 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
@@ -17,6 +17,14 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.device_communicators.xpu_communicator import (
+    XpuCommunicator,
+    batch_send_recv,
+)
+from vllm.distributed.eplb.eplb_communicator import (
+    TorchDistXCCLStagedEplbCommunicator,
+    create_eplb_communicator,
+)
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
@@ -33,6 +41,7 @@ from vllm.distributed.eplb.rebalance_execute import (
     TransferMetadata,
 )
 from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
@@ -933,3 +942,65 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+def _stateless_group() -> MagicMock:
+    group = MagicMock(spec=StatelessGroupCoordinator)
+    group.device_group = MagicMock()
+    return group
+
+
+def test_stateless_group_uses_staged_xccl_communicator():
+    group = _stateless_group()
+    weights = [[torch.empty(4, device="meta")]]
+    comm = create_eplb_communicator(group, "torch_xccl", weights, None)
+    assert isinstance(comm, TorchDistXCCLStagedEplbCommunicator)
+    assert comm._ep_group is group.device_group
+    assert comm._stateless
+
+
+def test_stateless_group_rejects_unsupported_communicator():
+    group = _stateless_group()
+    weights = [[torch.empty(4, device="meta")]]
+    with pytest.raises(ValueError, match="'torch_xccl'"):
+        create_eplb_communicator(group, "torch_gloo", weights, None)
+
+
+def test_batch_send_recv_coalesces_on_group():
+    group = MagicMock()
+    send, recv = torch.zeros(2), torch.ones(2)
+    batch_send_recv(group, [(True, send, 1), (False, recv, 0)])
+    assert group.mock_calls == [
+        call._start_coalescing(send.device),
+        call.send([send], 1, 0),
+        call.recv([recv], 0, 0),
+        call._end_coalescing(send.device),
+        call._end_coalescing().wait(),
+    ]
+
+    group.reset_mock()
+    batch_send_recv(group, [])
+    assert group.mock_calls == []
+
+
+def _p2p_op(op, tensor: torch.Tensor, peer: int) -> dist.P2POp:
+    p2p_op = object.__new__(dist.P2POp)
+    p2p_op.op = op
+    p2p_op.tensor = tensor
+    p2p_op.group_peer = peer
+    return p2p_op
+
+
+def test_xpu_batch_isend_irecv_rejects_unsupported_op():
+    comm = object.__new__(XpuCommunicator)
+    comm.device_group = MagicMock()
+    tensor = torch.zeros(2)
+    with pytest.raises(ValueError, match="Unsupported P2P op"):
+        comm.batch_isend_irecv([_p2p_op(dist.send, tensor, 1)])
+    assert comm.device_group.mock_calls == []
+
+    comm.batch_isend_irecv(
+        [_p2p_op(dist.isend, tensor, 1), _p2p_op(dist.irecv, tensor, 0)]
+    )
+    sends_recvs = [c for c in comm.device_group.mock_calls if c[0] in ("send", "recv")]
+    assert sends_recvs == [call.send([tensor], 1, 0), call.recv([tensor], 0, 0)]

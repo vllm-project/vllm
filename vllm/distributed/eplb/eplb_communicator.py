@@ -4,6 +4,7 @@
 
 import contextlib
 import itertools
+import os
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -291,9 +292,11 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
         self,
         ep_group: ProcessGroup,
         stream: torch.Stream | None = None,
+        stateless: bool = False,
     ) -> None:
         self._ep_group = ep_group
         self._stream = stream
+        self._stateless = stateless
         self._ops: list[tuple[str, torch.Tensor, int]] = []
         self._log_initialized()
 
@@ -317,6 +320,19 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
 
     def execute(self) -> None:
         if not self._ops:
+            return
+
+        if self._stateless:
+            # Elastic EP groups are not in torch.distributed's group table, so
+            # P2POp rejects them.
+            from vllm.distributed.device_communicators.xpu_communicator import (
+                batch_send_recv,
+            )
+
+            ops = [(op == "send", tensor, peer) for op, tensor, peer in self._ops]
+            self._ops.clear()
+            with device_stream(self._stream):
+                batch_send_recv(self._ep_group, ops)
             return
 
         p2p_ops: list[P2POp] = []
@@ -431,6 +447,13 @@ class NixlEplbCommunicator(EplbCommunicator):
                 capture_telemetry=False,
                 sync_mode=sync_mode.NIXL_THREAD_SYNC_STRICT,
             )
+            if current_platform.is_xpu():
+                # UCX ze_ipc runs every copy on the device named by
+                # UCX_ZE_IPC_DEVICE_ORDINAL (default 0), so without this all
+                # ranks' EPLB reads would load device 0.
+                os.environ.setdefault(
+                    "UCX_ZE_IPC_DEVICE_ORDINAL", str(self._cuda_device_id)
+                )
             self._nixl_wrapper = nixl_wrapper_cls(self._make_agent_name(), config)
             self._init_step("buffers", self._init_registered_buffers)
         else:
@@ -922,11 +945,11 @@ def create_eplb_communicator(
         group_coordinator: Process-group coordinator that provides the
             device and CPU communication groups.
         backend: Communicator backend name (`"torch_nccl"`,
-            `"torch_gloo"`, `"pynccl"`, `"nixl"`, or `"symm_mem"`).
-            Falls back to `"torch_nccl"` when *None*.
+            `"torch_gloo"`, `"torch_xccl"`, `"pynccl"`, `"nixl"`, or
+            `"symm_mem"`). Falls back to `"torch_nccl"` when *None*.
             Stateless (elastic EP) groups support `"torch_nccl"`,
-            `"pynccl"`, and `"nixl"`; `"torch_nccl"` is silently
-            promoted to `"pynccl"`.  When tensors reside on CPU,
+            `"pynccl"`, `"torch_xccl"`, and `"nixl"`; `"torch_nccl"` is
+            silently promoted to `"pynccl"`.  When tensors reside on CPU,
             `"torch_gloo"` or
             `"torch_nccl"` are used via the CPU process group.
         expert_weights: Expert weight tensors for *all* MoE layers.
@@ -985,11 +1008,13 @@ def create_eplb_communicator(
             ) from exc
 
     is_stateless = isinstance(group_coordinator, StatelessGroupCoordinator)
+    if is_stateless and backend == "torch_xccl":
+        return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group, stateless=True)
     if is_stateless and backend != "nixl":
         if backend not in ("torch_nccl", "pynccl"):
             raise ValueError(
-                f"Elastic EP requires 'torch_nccl', 'pynccl', or 'nixl' "
-                f"EPLB communicator (got '{backend}')."
+                "Elastic EP requires 'torch_nccl', 'pynccl', 'torch_xccl', or "
+                f"'nixl' EPLB communicator (got '{backend}')."
             )
         if backend == "torch_nccl":
             logger.warning(
@@ -1006,10 +1031,13 @@ def create_eplb_communicator(
             raise RuntimeError(
                 "EPLB communicator 'nixl' requested but NIXL is unavailable."
             )
-        if not (current_platform.is_cuda_alike() and tensor_device_type != "cpu"):
+        if not (
+            (current_platform.is_cuda_alike() or current_platform.is_xpu())
+            and tensor_device_type != "cpu"
+        ):
             raise RuntimeError(
-                "EPLB communicator 'nixl' supports only cuda-like devices "
-                f"(got {tensor_device_type})."
+                "EPLB communicator 'nixl' supports only cuda-like or XPU "
+                f"devices (got {tensor_device_type})."
             )
         assert expert_buffer is not None
         try:
