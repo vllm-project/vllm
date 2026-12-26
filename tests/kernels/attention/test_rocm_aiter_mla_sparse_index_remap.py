@@ -371,6 +371,12 @@ def _make_metadata():
         topk_start=0,
         remapped_buf=None,
         remapped_epoch=-1,
+        attn_out_dtype=torch.float32,
+        cp_kv_cache_interleave_size=1,
+        pcp_dcp_prefill_chunks=None,
+        dcp_kv_indices=None,
+        dcp_kv_indptr=None,
+        dcp_no_keys=None,
     )
 
 
@@ -452,16 +458,36 @@ def _patch_forward_deps(monkeypatch, impl, remap_calls):
         "triton_convert_req_index_to_global_index",
         lambda *args, **kwargs: remap_calls.append(args),
     )
+
+    def filter_and_convert_dcp_index(*args, **kwargs):
+        remap_calls.append(args)
+        return args[2], torch.full((NUM_TOKENS,), TOPK_TOKENS, dtype=torch.int32)
+
+    monkeypatch.setattr(
+        sparse_mod, "triton_filter_and_convert_dcp_index", filter_and_convert_dcp_index
+    )
+    monkeypatch.setattr(
+        sparse_mod,
+        "build_ragged_indices_from_dense",
+        lambda indices, counts: (
+            indices.flatten(),
+            torch.arange(0, indices.numel() + 1, TOPK_TOKENS, dtype=torch.int32),
+        ),
+    )
     monkeypatch.setattr(
         sparse_mod.AiterMLAHelper,
         "get_mla_padded_q",
         staticmethod(lambda num_heads, q: q),
     )
     attn_out = torch.zeros(NUM_TOKENS, NUM_HEADS, KV_LORA_RANK, device="cpu")
+    attn_lse = torch.zeros(NUM_TOKENS, NUM_HEADS, device="cpu")
     monkeypatch.setattr(
         type(impl),
         "_forward_mla",
-        lambda self, layer, q, kv_cache, attn_metadata: (attn_out, None),
+        lambda self, layer, q, kv_cache, attn_metadata, need_lse=False, **kwargs: (
+            attn_out,
+            attn_lse if need_lse else None,
+        ),
     )
     return attn_out
 
@@ -539,7 +565,8 @@ def test_forward_mqa_remaps_for_each_metadata(monkeypatch):
     assert skip_metadata.remapped_buf is buffer
 
 
-def test_forward_mqa_remaps_after_a_later_indexer_write(monkeypatch):
+@pytest.mark.parametrize("dcp_world_size", [1, 4])
+def test_forward_mqa_remaps_after_a_later_indexer_write(monkeypatch, dcp_world_size):
     """A skip metadata must be refreshed once per indexer write, not once ever.
 
     Regression for cross-layer index sharing (`index_topk_freq`). With
@@ -557,6 +584,8 @@ def test_forward_mqa_remaps_after_a_later_indexer_write(monkeypatch):
     reuse_skip = _build_impl(None, buffer)
     _build_impl(SimpleNamespace(topk_indices_buffer=buffer), buffer)
     next_skip = _build_impl(None, buffer)
+    for impl in (first_skip, reuse_skip, next_skip):
+        impl.dcp_world_size = dcp_world_size
 
     remap_calls: list[tuple] = []
     _patch_forward_deps(monkeypatch, first_skip, remap_calls)
