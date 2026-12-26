@@ -325,6 +325,7 @@ impl MockKvEventPublisher {
                 publisher: "zmq".to_string(),
                 endpoint: "tcp://*:5557".to_string(),
                 replay_endpoint: None,
+                snapshot_endpoint: None,
                 buffer_steps: 10_000,
                 hwm: 100_000,
                 max_queue_size: 100_000,
