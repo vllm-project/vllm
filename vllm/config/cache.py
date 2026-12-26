@@ -426,10 +426,11 @@ class CacheConfig:
     estimate-based sizing where the driver lacks VMM support. Explicitly
     requesting it where unsupported is an error. On unpartitioned discrete ROCm
     GPUs, the sizing adds back free memory that HIP hides by counting each
-    allocation as at least 2 MiB, so gpu_memory_utilization bounds exact device
-    memory use there. When a KV connector registers the KV cache for RDMA or
-    exports it to another process, each segment is backed by a single physical
-    allocation; connectors declare this by overriding
+    allocation as at least 2 MiB and takes off page tables that HIP leaves out,
+    so gpu_memory_utilization bounds exact device memory use there. When a KV
+    connector registers the KV cache for RDMA or exports it to another process,
+    each segment is backed by a single physical allocation; connectors declare
+    this by overriding
     `KVConnectorBase_V1.kv_cache_access`."""
 
     kv_cache_host_pinned: bool = False
