@@ -737,15 +737,23 @@ def test_dcp_group_ranks_match_collective_order(
     from vllm.distributed import parallel_state
 
     world_size = tp_size * pcp_size
+    replicate_queries = (tp_size, dcp_size) == (4, 2)
     config = SimpleNamespace(
         model_config=None,
-        parallel_config=ParallelConfig(distributed_executor_backend="mp"),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="mp",
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            tensor_parallel_group_sizes={"q_proj": 2} if replicate_queries else {},
+        ),
         engram_config=None,
     )
     for name in ("_TP", "_ETP", "_ENGRAM_DP", "_DCP", "_PCP", "_PP", "_DP"):
         monkeypatch.setattr(parallel_state, name, None)
     monkeypatch.setattr(parallel_state, "_EP", None)
     monkeypatch.setattr(parallel_state, "_EPLB", None)
+    monkeypatch.setattr(parallel_state, "_TP_BY_GROUP", {})
     monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
@@ -774,6 +782,9 @@ def test_dcp_group_ranks_match_collective_order(
     assert sorted(r for ranks in dcp_groups for r in ranks) == list(range(world_size))
     if pcp_size > 1 and dcp_size == pcp_size:
         assert dcp_groups == groups["pcp"]
+    if replicate_queries:
+        # Adjacent ranks hold the same query shard.
+        assert groups["tp.q_proj"] == [[0, 2], [1, 3]]
 
 
 if __name__ == "__main__":
