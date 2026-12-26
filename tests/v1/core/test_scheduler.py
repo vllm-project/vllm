@@ -382,7 +382,7 @@ def test_adaptive_prefill_progress_with_fixed_step_overhead(
         async_scheduling=async_scheduling,
         adaptive_prefill=True,
     )
-    requests = {}
+    requests: dict[str, Request] = {}
     pending = []
 
     def schedule():

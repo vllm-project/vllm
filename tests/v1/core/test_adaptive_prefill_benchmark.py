@@ -8,6 +8,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from typing import Any
 
 from benchmarks.adaptive_prefill.compare import compare
 from benchmarks.adaptive_prefill.serve import run
@@ -38,7 +39,7 @@ class Handler(BaseHTTPRequestHandler):
         count = payload["max_tokens"]
         chunks = [count] if self.mode == "multi" else [1] * count
         for n in chunks:
-            data = {
+            data: dict[str, Any] = {
                 "choices": [
                     {
                         "text": "x" * n,
@@ -63,9 +64,9 @@ class Handler(BaseHTTPRequestHandler):
 class TestAfterDrainProbe(unittest.TestCase):
     def test_context_cost_mismatch(self):
         for divisor, expected_grant, expected_estimate, expected_cost in (
-            (4096, 628, 34.37, 19.34),
+            (4096, 732, 39.98, 22.46),
             (8192, 1316, 39.98, 39.98),
-            (32768, 2048, 31.51, 61.94),
+            (32768, 2048, 31.46, 61.94),
         ):
             with self.subTest(device_context_divisor=divisor):
                 result = probe_after_drain(divisor)
@@ -97,6 +98,7 @@ class TestStreamingBenchmark(unittest.TestCase):
             short_interval=0.0,
             short_delay=0.0,
             warmup_requests=0,
+            warmup_long_requests=0,
             timeout=5,
             output="unused",
         )

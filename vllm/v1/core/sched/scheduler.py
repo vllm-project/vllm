@@ -803,11 +803,12 @@ class Scheduler(SchedulerInterface):
                 ),
             )
             # Keep decode first; rotate partial prompts by last progress.
+            last_progress = self.adaptive_prefill.last_progress
             running_for_admission = sorted(
                 self.running,
                 key=lambda r: (
                     r.request_id in prefill_ids,
-                    self.adaptive_prefill.last_progress.get(r.request_id, 0),
+                    last_progress.get(r.request_id, 0),
                 ),
             )
 
