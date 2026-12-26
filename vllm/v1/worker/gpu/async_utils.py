@@ -135,6 +135,8 @@ class StepTimingCollector:
 
 
 class AsyncOutput(AsyncModelRunnerOutput):
+    _poll_copy_event: bool = False
+
     def __init__(
         self,
         model_runner_output: ModelRunnerOutput,

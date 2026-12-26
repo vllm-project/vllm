@@ -7,6 +7,8 @@ scheduling, which delays every streamed token by a decode step.
 There the event is spin-wait and is polled.
 """
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -62,3 +64,16 @@ def test_copy_event_is_polled_only_on_thor(monkeypatch, integrated, capability, 
     # Polled until the event reports completion, or synchronized: never both.
     assert event.synchronized is not poll
     assert (event.pending_queries < 0) is poll
+
+
+def test_output_built_without_init_synchronizes_copy_event():
+    """Tests build `AsyncOutput` with `object.__new__`; it waits on a
+    blocking event unless a constructor chose polling."""
+    out = object.__new__(async_utils.AsyncOutput)
+    out.copy_event = FakeEvent()
+    out.copy_event.synchronize = Mock(side_effect=RuntimeError("bad step"))
+    out.take_kv_transfer_results = None
+
+    with pytest.raises(RuntimeError, match="bad step"):
+        out.get_output()
+    out.copy_event.synchronize.assert_called_once_with()
