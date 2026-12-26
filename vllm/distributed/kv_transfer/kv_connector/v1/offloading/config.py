@@ -4,6 +4,8 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_checksum.checksum import kv_checksum_enabled
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -35,6 +37,12 @@ from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+
+logger = init_logger(__name__)
+
+# Layout tag of rows that store one KV checksum (int64) after each block's KV.
+KV_CHECKSUM_LAYOUT_TAG = "kv_checksums_v1"
+KV_CHECKSUM_BYTES_PER_BLOCK = 8
 
 
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
@@ -106,6 +114,39 @@ def use_replicated_offload_layout(
         and parallel_config.distributed_executor_backend == "mp"
         and parallel_config.local_world_size > 1
     )
+
+
+def _unsupported_kv_checksums_reason(
+    kv_cache_config: "KVCacheConfig",
+    selected_groups: "tuple[tuple[int, KVCacheGroup], ...]",
+    group_tokens_per_block: tuple[int, ...],
+    tokens_per_hash: int,
+    *,
+    canonical_layout: bool,
+    replicated_layout: bool,
+) -> str | None:
+    """Why offloaded KV cannot store checksums, or None if it can.
+
+    A stored checksum is a sum over one rank's KV, tagged with each block's
+    prefix hash, so a block must be a whole hash block of one rank.
+    """
+    if canonical_layout:
+        return "canonical_layout shares each chunk between TP ranks"
+    if replicated_layout:
+        return "the replicated layout stores one rank's KV for all ranks"
+    if kv_cache_config.hisparse_host_num_blocks is not None:
+        return "HiSparse host blocks are offloaded"
+    if any(kv_cache_config.block_pool_ids):
+        return "KV cache groups use separate block pools"
+    for (_, group), tokens_per_block in zip(selected_groups, group_tokens_per_block):
+        if group.manager_cls is not FullAttentionManager:
+            return f"KV cache group {group.manager_cls.__name__} is not full attention"
+        if tokens_per_block != tokens_per_hash:
+            return (
+                f"the block size ({tokens_per_block} tokens) is not the hash "
+                f"block size ({tokens_per_hash} tokens)"
+            )
+    return None
 
 
 def build_offloading_config(
@@ -303,6 +344,25 @@ def build_offloading_config(
             )
         )
 
+    layout_tag = None
+    if kv_checksum_enabled(vllm_config):
+        reason = _unsupported_kv_checksums_reason(
+            kv_cache_config,
+            selected_groups,
+            group_tokens_per_block,
+            tokens_per_hash,
+            canonical_layout=canonical_layout,
+            replicated_layout=replicated_layout,
+        )
+        if reason is None:
+            layout_tag = KV_CHECKSUM_LAYOUT_TAG
+            if worker_kv_bytes_per_block > 0:
+                worker_kv_bytes_per_block += KV_CHECKSUM_BYTES_PER_BLOCK
+        else:
+            logger.warning_once(
+                "KV checksums do not verify offloaded KV loads: %s.", reason
+            )
+
     kv_events_config = vllm_config.kv_events_config
     # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
     # fp8_ds_mla for sparse MLA) in the worker process, so with the mp executor
@@ -383,4 +443,5 @@ def build_offloading_config(
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
+        layout_tag=layout_tag,
     )

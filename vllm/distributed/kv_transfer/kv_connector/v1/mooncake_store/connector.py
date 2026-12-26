@@ -15,7 +15,7 @@ import os
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -27,6 +27,7 @@ from vllm.distributed.kv_events import (
     KVConnectorKVEvents,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
@@ -53,6 +54,9 @@ from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import KVCacheMapping, MooncakeStoreWorker, _is_mla_group
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -374,9 +378,21 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._kv_cache_events = None
             yield from events
 
+    def get_kv_checksum_mismatch_callback(
+        self, request: Request
+    ) -> KVChecksumMismatchCallback | None:
+        assert self.connector_scheduler is not None
+        if self.connector_scheduler.kv_checksums:
+            return self.connector_scheduler.on_kv_checksum_mismatch
+        return None
+
     # ============================================================
     # Worker-side methods
     # ============================================================
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.set_kv_checksum_worker(kv_checksum_worker)
 
     def get_mem_pool_context(self) -> AbstractContextManager | None:
         """Return a context manager for the custom MemPool, or None.

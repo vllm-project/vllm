@@ -38,6 +38,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     ConnectAckMsg,
     ConnectMsg,
     DisconnectMsg,
+    DropChunksMsg,
     FetchMsg,
     LookupMsg,
     LookupRespMsg,
@@ -325,6 +326,12 @@ class P2PSession:
     def take_resolved_lookups(self) -> list[str]:
         """Drain kv_request_ids whose outbound probes just resolved."""
         return self._client.take_resolved_lookups()
+
+    def report_bad_blocks(self, keys: Sequence[OffloadKey]) -> None:
+        """Tell the peer that blocks fetched from it failed verification."""
+        for start in range(0, len(keys), DropChunksMsg.MAX_KEYS):
+            batch = list(keys[start : start + DropChunksMsg.MAX_KEYS])
+            self._send({TYPE_KEY: DropChunksMsg.TYPE, DropChunksMsg.KEYS: batch})
 
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
@@ -646,6 +653,11 @@ class P2PSession:
             ]
             hits = msg[LookupRespMsg.HITS]
             self._client.on_lookup_resp(kv_request_id, keys, hits)
+        elif msg_type == DropChunksMsg.TYPE:
+            DropChunksMsg.validate(msg)
+            self._server.on_drop_chunks(
+                [OffloadKey(bytes(bh)) for bh in msg[DropChunksMsg.KEYS]]
+            )
         elif msg_type == DisconnectMsg.TYPE:
             self._mark_dead("peer disconnected")
         else:

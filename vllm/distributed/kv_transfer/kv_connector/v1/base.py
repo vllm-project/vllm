@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
         KVConnectorStats,
@@ -70,6 +71,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
+
+# Request and mismatched block positions per KV cache group.
+KVChecksumMismatchCallback = Callable[["Request", dict[int, list[int]]], None]
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
 CopyBlocksOp = Callable[
@@ -409,6 +413,11 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        """Called before cache registration so stores can register the per-block
+        checksum buffer with their KV (see `KVChecksumWorker.init_block_checksums`)."""
+        return
+
     def on_kv_cache_ready(self) -> None:
         """Finish deferred registration after final KV sizing.
 
@@ -711,6 +720,18 @@ class KVConnectorBase_V1(ABC):
         if num_external_tokens == 0:
             return {}
         return {self._cache_hit_source: num_external_tokens}
+
+    def get_kv_checksum_mismatch_callback(
+        self, request: "Request"
+    ) -> KVChecksumMismatchCallback | None:
+        """Return a callback if this load includes a stored checksum for each
+        full prefix-cache block. Otherwise return `None`.
+
+        The scheduler gets the callback after it selects the load source and
+        before `update_state_after_alloc`. It calls the callback only for
+        confirmed mismatches, with the request and block positions per group.
+        """
+        return None
 
     @abstractmethod
     def update_state_after_alloc(

@@ -54,6 +54,17 @@ Replicated KV (MLA, GQA with more TP ranks than KV heads, or replicated PCP)
 is tracked per replica. A partial checksum is keyed by `(replicas, replica_index)`
 of the layers it covers, so each consumer replica can be checked on its own.
 
+For prefill/decode (P/D) transfers, the scheduler compares the full block
+checksums described above. For Mooncake Store offload, each rank tags its
+partial checksum with the prefix hash and local layer fingerprint and
+stores it with the KV. The scheduler verifies each rank separately on load.
+In the 32-slice example with TP=4 and PP=1, it checks one sum over all
+32 slices for P/D and four sums over 8 slices each for offload.
+
+Mooncake uses separate keys for blocks with checksums. When you first
+enable checksums, cache misses can increase prefill latency until the
+store contains the requested prefixes under the new keys.
+
 Mamba state is not per token: a group's block is the request's state slot, at
 position 0. Each global head of each of a layer's `MambaSpec.components` is one
 slice, with unsigned 2- or 4-byte elements as pieces. A state that the layer
@@ -61,6 +72,7 @@ does not declare how to split counts as one head per TP shard, so only equal TP
 sizes can compare it.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -95,6 +107,8 @@ class KVChecksumBlocks:
     # Per KV cache group id, the position of the first block and the ids of the
     # blocks at consecutive positions from there.
     groups: dict[int, tuple[int, list[int]]]
+    # True when the connector loads each KV block and its checksum from the store.
+    offloaded: bool = False
 
 
 @dataclass
@@ -113,9 +127,9 @@ class KVChecksumGroup:
 
     # Position of the first row.
     start: int
-    # The replica key of each column.
+    # Per-replica columns for P/D, or no keys for rank-local store loads.
     replica_keys: list[ReplicaKey]
-    # ``(num_positions, len(replica_keys))`` uint64 partial checksums.
+    # uint64 partial checksums [positions, replicas], or recovered tags [positions].
     values: np.ndarray
 
 
@@ -154,3 +168,13 @@ def kv_checksum_enabled(vllm_config: "VllmConfig") -> bool:
     not support them."""
     kv_transfer_config = vllm_config.kv_transfer_config
     return kv_transfer_config is not None and kv_transfer_config.enable_kv_checksum
+
+
+def block_checksum_tags(block_hashes: Sequence[bytes], fingerprint: int) -> np.ndarray:
+    """The uint64 each block's offloaded checksum is XORed with, so that it
+    only matches the block it was stored for: its block hash and its group's
+    layers (`KVChecksumRecord.fingerprints`). Another TP or PP shard's KV
+    already checksums differently, as each worker weighs its own heads and
+    layers."""
+    tags = [int.from_bytes(h[:8], "little") for h in block_hashes]
+    return np.array(tags, dtype=np.uint64) ^ np.uint64(fingerprint)

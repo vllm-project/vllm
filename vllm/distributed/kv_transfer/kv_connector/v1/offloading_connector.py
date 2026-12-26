@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
 from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVChecksumMismatchCallback,
     KVConnectorMetadata,
     KVConnectorTransferResults,
 )
@@ -53,6 +54,9 @@ from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 
 
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
@@ -119,6 +123,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker.shutdown()
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.set_kv_checksum_worker(kv_checksum_worker)
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
@@ -220,6 +228,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.get_external_cache_hit_sources(
             request, num_external_tokens
         )
+
+    def get_kv_checksum_mismatch_callback(
+        self, request: "Request"
+    ) -> KVChecksumMismatchCallback | None:
+        assert self.connector_scheduler is not None
+        if self.connector_scheduler.kv_checksums:
+            return self.connector_scheduler.on_kv_checksum_mismatch
+        return None
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
