@@ -38,6 +38,7 @@ from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
 from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
+from vllm.utils.host_memory import empty_pinned
 from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
@@ -325,9 +326,15 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
         # Restore the CPU-resident parameters, ignoring new parameters.
         for name, p in module.named_parameters():
             if name in cpu_params:
-                p.data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
+                if use_pin_memory and p.data.layout == torch.strided:
+                    # empty_like's layout: dense, even for a padded source.
+                    stride = torch.empty_like(p.data, device="meta").stride()
+                    cpu_data = empty_pinned(p.data.size(), p.data.dtype, stride=stride)
+                else:
+                    cpu_data = torch.empty_like(
+                        p.data, device="cpu", pin_memory=use_pin_memory
+                    )
+                p.data = cpu_data.copy_(p.data)
 
             # parameter is UVA offloaded, but was replaced with a new device tensor
             # re-offload it to CPU using UVA
