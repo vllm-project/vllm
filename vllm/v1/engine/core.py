@@ -1582,6 +1582,7 @@ class EngineCoreProc(EngineCore):
         if client_handshake_address is None:
             # We only need to handshake with one party.
             with handshake as addresses:
+                vllm_config.verify_post_handshake_eplb_config()
                 yield addresses
         else:
             # We need to handshake with rank 0 front-end and our colocated frontend.
@@ -1597,6 +1598,7 @@ class EngineCoreProc(EngineCore):
                 addresses.inputs = client_addresses.inputs
                 addresses.outputs = client_addresses.outputs
                 addresses.kv_events = client_addresses.kv_events
+                vllm_config.verify_post_handshake_eplb_config()
                 yield addresses
 
         # Update config which may have changed from the handshake
@@ -1679,11 +1681,12 @@ class EngineCoreProc(EngineCore):
             )
         init_bytes = handshake_socket.recv()
         num_redundant_experts: int | None = None
-        if (
+        is_external_eep_scale_up = (
             envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
             and parallel_config is not None
             and parallel_config.data_parallel_external_lb
-        ):
+        )
+        if is_external_eep_scale_up:
             from vllm.distributed.elastic_ep.external_elastic_ep import (
                 ExternalElasticEPScaleUpHandshakeMetadata,
             )
@@ -1693,6 +1696,7 @@ class EngineCoreProc(EngineCore):
             )
             init_message = scale_up_message.engine_metadata
             num_redundant_experts = scale_up_message.num_redundant_experts
+            assert parallel_config is not None
             parallel_config.elastic_ep_max_dp_size = (
                 scale_up_message.elastic_ep_max_dp_size
             )
@@ -1709,6 +1713,8 @@ class EngineCoreProc(EngineCore):
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts
                 )
+            if is_external_eep_scale_up and parallel_config.enable_elastic_ep:
+                parallel_config._external_elastic_ep_handshaked = True
 
         return init_message.addresses
 

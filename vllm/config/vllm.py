@@ -1810,6 +1810,17 @@ class VllmConfig:
             f'dtype="{model_dtype}". Please set `--kv-cache-dtype` to {allowed}.'
         )
 
+    def verify_post_handshake_eplb_config(self) -> None:
+        """Re-validate target and speculative draft EPLB configs once an
+        external-LB Elastic EP scale-up handshake populates the live
+        `num_redundant_experts`."""
+        if not self.parallel_config._external_elastic_ep_handshaked:
+            return
+        if self.model_config is not None:
+            self.model_config.verify_eplb_config(self.parallel_config)
+        if self.speculative_config is not None:
+            self.speculative_config.verify_eplb_config(self.parallel_config)
+
     def __post_init__(self):
         """Verify configs are valid & consistent with each other."""
         # To give each torch profile run a unique instance name.
