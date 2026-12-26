@@ -853,6 +853,7 @@ def context_attention_fwd(
     is_block_table_ptr: bool = False,
     interleaved_v_pack_factor: int = 0,
     causal: bool = True,
+    cache_unroll: int | None = None,
 ):
     q_dtype_is_f32 = q.dtype is torch.float32
 
@@ -1025,6 +1026,8 @@ def context_attention_fwd(
         within_2gb = v_cache.untyped_storage().size() <= 2**31 - 1
         if get_cdna_version() == 3 and within_2gb:
             num_unroll_cache = 1
+    if cache_unroll is not None:
+        num_unroll_cache = cache_unroll
 
     grid_fn = lambda META: (batch, head, triton.cdiv(max_input_len, META["BLOCK_M"]))
     _fwd_kernel[grid_fn](
