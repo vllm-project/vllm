@@ -172,6 +172,15 @@ def test_large_batches_keep_the_separate_launches(
     assert joined.called == joins
 
 
+@torch.inference_mode()
+def test_mi325x_keeps_the_separate_launches(joined, monkeypatch):
+    device = staticmethod(lambda device_id=0: "AMD_Instinct_MI325X")
+    monkeypatch.setattr(type(current_platform), "get_device_name", device)
+    step = _make_step(61, 1000)
+    _decode(monkeypatch, step, _listed_blocks(step[2]), True)
+    joined.assert_not_called()
+
+
 @pytest.mark.parametrize(("draft_tokens", "joins"), [(0, True), (1, False), (3, True)])
 @torch.inference_mode()
 def test_one_draft_token_claims_no_workspace(joined, monkeypatch, draft_tokens, joins):

@@ -354,6 +354,15 @@ def on_gfx942() -> bool:
     return _ON_GFX942
 
 
+def on_mi300x() -> bool:
+    """False as well if amdsmi cannot name the device."""
+    try:
+        return RocmPlatform.get_device_name() == "AMD_Instinct_MI300X"
+    except Exception as e:
+        logger.debug("Failed to get the device name: %s", e)
+        return False
+
+
 def on_gfx950() -> bool:
     return _ON_GFX950
 
