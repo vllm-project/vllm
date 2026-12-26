@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
 from typing import Any
@@ -894,17 +895,38 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
 
-    def reset_prefix_cache(self) -> bool:
+    def reset_prefix_cache(self, deferred_blocks: Iterable[KVCacheBlock] = ()) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
         or used for resetting prefix caching status for benchmarking.
+
+        Args:
+            deferred_blocks: Blocks held solely in the scheduler's deferred-free
+                queue awaiting an in-flight GPU step. They remain fenced (not
+                returned to the free queue) while their prefix-cache hashes are
+                cleared.
 
         Returns:
             bool: True if the prefix cache is successfully reset,
             False otherwise.
 
         """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+        deferred_ref_counts: Counter[int] = Counter()
+        for block in deferred_blocks:
+            if block.is_null:
+                continue
+            if block.pool is not None and block.pool is not self._weak_self:
+                continue
+            deferred_ref_counts[block.block_id] += 1
+
+        num_deferred_only = sum(
+            1
+            for block_id, count in deferred_ref_counts.items()
+            if self.blocks[block_id].ref_cnt == count
+        )
+        num_used_blocks = (
+            self.num_gpu_blocks - self.get_num_free_blocks() - num_deferred_only
+        )
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
                 "Failed to reset prefix cache because some "

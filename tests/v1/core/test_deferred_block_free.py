@@ -657,3 +657,120 @@ def test_abort_deferred_async_load_frees_after_inflight_step():
         scheduler.update_from_output(output, _make_model_runner_output(output))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() > num_free_held
+
+
+def test_reset_prefix_cache_with_inflight_deferred_frees():
+    """reset_prefix_cache(reset_running_requests=True) must succeed when
+    preempted requests' blocks (including shared prefix blocks) are held in
+    deferred_frees, while keeping them fenced until in-flight steps finish.
+    """
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free_initially = pool.get_num_free_blocks()
+
+    # Two requests sharing a common prefix so deferred_frees holds both
+    # unique blocks (ref_cnt=1) and shared blocks (ref_cnt=2).
+    req1, req2 = create_requests(
+        num_requests=2, num_tokens=NUM_PROMPT_TOKENS, max_tokens=2, same_prompt=True
+    )
+    scheduler.add_request(req1)
+    out0 = scheduler.schedule()
+    scheduler.add_request(req2)
+    out1 = scheduler.schedule()
+    num_free_running = pool.get_num_free_blocks()
+    assert num_free_running < num_free_initially
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True) is True
+    assert not scheduler.running
+    assert len(scheduler.deferred_frees) == 2
+    # Deferred blocks stay fenced (not returned to the free queue yet).
+    assert pool.get_num_free_blocks() == num_free_running
+
+    # Prefix cache hashes were cleared.
+    (probe,) = create_requests(
+        num_requests=1, num_tokens=NUM_PROMPT_TOKENS, same_prompt=True
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
+
+    # Reschedule while in-flight steps are still pending, then drain all steps.
+    out2 = scheduler.schedule()
+    assert out2.total_num_scheduled_tokens > 0
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    scheduler.update_from_output(out1, _make_model_runner_output(out1))
+    assert not scheduler.deferred_frees
+
+    # Finish the resumed requests and verify no blocks are leaked.
+    scheduler.update_from_output(out2, _make_model_runner_output(out2))
+    while scheduler.has_unfinished_requests():
+        out = scheduler.schedule()
+        scheduler.update_from_output(out, _make_model_runner_output(out))
+    assert not scheduler.deferred_frees
+    assert pool.get_num_free_blocks() == num_free_initially
+
+
+def test_reset_prefix_cache_without_preempt_deferred_frees():
+    """reset_prefix_cache(reset_running_requests=False) still fails while a
+    request is running, but succeeds once only deferred_frees hold blocks.
+    """
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
+    pool = scheduler.kv_cache_manager.block_pool
+    num_free_initially = pool.get_num_free_blocks()
+
+    request, out0, out1 = _setup_request_with_inflight_step(scheduler)
+    assert scheduler.reset_prefix_cache(reset_running_requests=False) is False
+
+    # Abort while in-flight steps remain: blocks move into deferred_frees.
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    num_free_after_abort = pool.get_num_free_blocks()
+    assert len(scheduler.deferred_frees) == 1
+    assert num_free_after_abort < num_free_initially
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=False) is True
+    # Deferred blocks remain fenced until the in-flight steps complete.
+    assert pool.get_num_free_blocks() == num_free_after_abort
+
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    scheduler.update_from_output(out1, _make_model_runner_output(out1))
+    assert not scheduler.deferred_frees
+    assert pool.get_num_free_blocks() == num_free_initially
+
+
+def test_reset_prefix_cache_still_fails_with_remote_kv_and_deferred_frees():
+    """Blocks held by a WAITING_FOR_REMOTE_KVS request must still block
+    reset_prefix_cache(reset_running_requests=True) even when preempted
+    running requests' blocks are in deferred_frees.
+    """
+    scheduler, importer, _, _ = _setup_async_load(defer_async_loads=False)
+    assert importer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
+        scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.deferred_frees
+
+
+def test_block_pool_reset_prefix_cache_multi_pool_deferred_blocks():
+    """BlockPool.reset_prefix_cache counts only deferred blocks belonging to
+    that pool and rejects blocks that still have an active reference outside
+    deferred_blocks.
+    """
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    pool_b = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    (blk_a,) = pool_a.get_new_blocks(1)
+    (blk_b,) = pool_b.get_new_blocks(1)
+
+    # Extra active ref on blk_a not covered by deferred_blocks must fail pool_a.
+    pool_a.touch([blk_a])
+    assert pool_a.reset_prefix_cache([blk_a, blk_b]) is False
+    assert pool_b.reset_prefix_cache([blk_a, blk_b]) is True
+    assert blk_b.ref_cnt == 1
+
+    # Passing both refs for blk_a accounts for all refs on pool_a.
+    assert pool_a.reset_prefix_cache([blk_a, blk_a, blk_b]) is True
+    assert blk_a.ref_cnt == 2
+
+    pool_a.free_blocks([blk_a, blk_a])
+    pool_b.free_blocks([blk_b])
+    assert pool_a.get_num_free_blocks() == 3
+    assert pool_b.get_num_free_blocks() == 3
