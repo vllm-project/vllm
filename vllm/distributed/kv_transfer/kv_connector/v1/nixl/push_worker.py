@@ -153,7 +153,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # ``_push_finished_blocks`` so an unmatched entry doesn't keep the
         # writer busy-polling forever.
         self._evict_finished_inbox: queue.Queue[str] = queue.Queue()
-        # Handshakes that have just completed and are ready for the WRITE on wthread
+        # Matched pushes to try (again) on wthread: their handshake has just
+        # completed or the connection to their D is lost.
         self._deferred_push_inbox = queue.Queue[tuple[str, BlockIds, dict[str, Any]]]()
 
         # Wake signal from engine main thread (start_load_kv / get_finished).
@@ -308,13 +309,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         break
                     self._send_registration_to_p(rid, rd)
 
-                # 2. Deferred P→D pushes whose handshake just completed; do xfer now
-                while not self._push_writer_stop.is_set():
-                    try:
-                        rid, blocks, rd = self._deferred_push_inbox.get_nowait()
-                    except queue.Empty:
+                # 2. Deferred P→D pushes, once per pass: each may be deferred again.
+                for _ in range(self._deferred_push_inbox.qsize()):
+                    if self._push_writer_stop.is_set():
                         break
-                    self._do_start_push_kv(rid, blocks, rd)
+                    self._do_start_push_kv(*self._deferred_push_inbox.get_nowait())
 
                 # 3. P-side finished blocks; match against pending regs.
                 while not self._push_writer_stop.is_set():
@@ -526,8 +525,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         with self._sending_transfers_lock:
             super()._evict_stale_engines()
 
+    def _cleanup_remote_engines(self) -> None:
+        # As above.
+        with self._sending_transfers_lock:
+            super()._cleanup_remote_engines()
+
+    def _transfer_peer(self, req_id: ReqId) -> EngineId | None:
+        # Receives have no handles in push mode, so only WRITEs fail.
+        return self._inflight_pushes.get(req_id)
+
     def _engines_with_inflight_transfers(self) -> set[EngineId]:
-        # Called by the eviction above, under ``_sending_transfers_lock``.
+        # Called by the two above, under ``_sending_transfers_lock``.
         busy = super()._engines_with_inflight_transfers()
         return busy | set(self._inflight_pushes.values())
 
@@ -545,7 +553,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             ):
                 logger.warning("Not pushing KV for %s: already released.", request_id)
                 return
-            self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
+            engine_id = registration_data["decode_engine_id"]
+            if engine_id in (
+                self._disconnected_remote_engines | self._invalid_remote_engines
+            ):
+                # The connection is lost: retry until the engine is released.
+                self._deferred_push_inbox.put(
+                    (request_id, local_block_ids, registration_data)
+                )
+                return
+            self._inflight_pushes[request_id] = engine_id
         try:
             self._start_push_kv(request_id, local_block_ids, registration_data)
         finally:
@@ -797,15 +814,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            # On the P side this WRITE failure is purely outbound; we
-            # don't have a ``_recving_metadata`` entry to invalidate, so
-            # we just release the handle and let the engine reschedule
-            # via the lease / watchdog.
+            # P is not the receiver: the request is not reported, its lease ends it.
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
-            if not self._handle_failed_transfer(request_id, handle):
-                return handle
-            return None
+                released = self._handle_failed_transfer(request_id, handle, error=e)
+            return None if released else handle
 
     # --- Notification handling on engine main thread ------------------ #
 

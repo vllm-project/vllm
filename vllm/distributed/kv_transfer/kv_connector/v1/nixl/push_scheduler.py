@@ -262,22 +262,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # completed or was cancelled.
         self._push_registration_deadlines.pop(request.request_id, None)
 
-        if params.get("do_remote_prefill"):
-            # ``do_remote_prefill`` is still set, which means
-            # ``update_state_after_alloc`` never ran (it would have
-            # flipped this flag to False). The request was aborted
-            # before it could be scheduled — e.g. rejected at the D
-            # serving layer via abort_immediately. To keep P from
-            # stranding the prefill blocks, we still register an empty
-            # recv so the worker emits a notif that lets P free them.
-            # Seed remote_block_ids so add_new_req_to_recv won't KeyError.
-            params["remote_block_ids"] = ()
-            self._reqs_need_recv[request.request_id] = (request, [], (), False)
-            params["do_remote_prefill"] = False
-            return False, None
-
-        # Push connector only acts on the P-side terminal path; D-side
-        # finishing without a remote prefill is a no-op.
+        # Push connector only acts on the P-side terminal path. If D never
+        # registered the request, P frees its blocks when the lease ends.
         if not is_p_node:
             return False, None
 
