@@ -15,6 +15,8 @@ input-processing library (mistral-common style) later.
 
 import contextlib
 
+from transformers import TokenizersBackend
+
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
@@ -40,6 +42,9 @@ from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
 
 logger = init_logger(__name__)
+
+# Small batches can spend more time dispatching tokenizer threads.
+_MIN_BATCH_TEXTS = 8
 
 _NAMED_REASONING_EFFORT = {
     "none": 0.0,
@@ -110,11 +115,50 @@ class _HfBackedTmlTokenizer:
             text, add_special_tokens=False, **self._encode_kwargs
         )
 
+    def encode_texts(self, texts: list[str]) -> list[list[int]]:
+        if len(texts) < _MIN_BATCH_TEXTS or not isinstance(
+            self._tokenizer, TokenizersBackend
+        ):
+            return [self.encode_text(text) for text in texts]
+        return self._tokenizer(
+            texts,
+            add_special_tokens=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+            **self._encode_kwargs,
+        )["input_ids"]
+
     def encode_special(self, token: str) -> int:
         try:
             return self._special_ids[token]
         except KeyError:
             raise ValueError(f"Inkling tokenizer does not define {token}") from None
+
+
+class _Inkling2TextBatch:
+    """Collect one request's payloads without merging across framing tokens."""
+
+    def __init__(self, tokenizer: _HfBackedTmlTokenizer) -> None:
+        self._tokenizer = tokenizer
+        self._texts: list[str] = []
+
+    def encode_special(self, token: str) -> int:
+        return self._tokenizer.encode_special(token)
+
+    def encode_text(self, text: str) -> list[int]:
+        self._texts.append(text)
+        # Framing IDs are nonnegative. Negative entries index pending payloads.
+        return [-len(self._texts)]
+
+    def finish(self, framing: list[int]) -> list[int]:
+        encoded = self._tokenizer.encode_texts(self._texts)
+        ids: list[int] = []
+        for token in framing:
+            if token < 0:
+                ids.extend(encoded[-token - 1])
+            else:
+                ids.append(token)
+        return ids
 
 
 class InklingRenderer(BaseHfRenderer[HfTokenizer]):
@@ -150,9 +194,16 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
             # library, replace these calls (and the _HfBackedTmlTokenizer
             # adapter above) with the library's renderer.
             if self._is_inkling2:
-                return render_inkling2_messages(
+                batch = None
+                # Plain turns contribute one text each, plus the effort block.
+                if len(messages) + 1 >= _MIN_BATCH_TEXTS or any(
+                    isinstance(msg.get("content"), list) or msg.get("tool_calls")
+                    for msg in messages
+                ):
+                    batch = _Inkling2TextBatch(self._inkling_tokenizer)
+                ids = render_inkling2_messages(
                     messages,
-                    self._inkling_tokenizer,
+                    batch or self._inkling_tokenizer,
                     tools=kwargs.get("tools"),
                     tool_choice=params.tool_choice,
                     parallel_tool_calls=params.parallel_tool_calls,
@@ -161,6 +212,7 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
                     ),
                     continue_final_message=params.continue_final_message,
                 )
+                return batch.finish(ids) if batch is not None else ids
             return render_inkling_messages(
                 messages,
                 self._inkling_tokenizer,

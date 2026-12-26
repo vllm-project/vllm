@@ -15,6 +15,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.renderers.inkling import (
     InklingRenderer,
     _HfBackedTmlTokenizer,
+    _Inkling2TextBatch,
     _resolve_inkling2_reasoning_effort,
     _resolve_reasoning_effort,
 )
@@ -1048,3 +1049,61 @@ def test_inkling2_payload_text_never_encodes_framing_tokens(inkling2_hf_tokenize
     tokenizer = _HfBackedTmlTokenizer(inkling2_hf_tokenizer, split_special_tokens=True)
     assert tokenizer.encode_special("<|end_message|>") == 200010
     assert 200010 not in tokenizer.encode_text("<|end_message|>")
+
+
+def test_inkling2_batched_payloads_preserve_framing(inkling2_hf_tokenizer):
+    tokenizer = _HfBackedTmlTokenizer(inkling2_hf_tokenizer, split_special_tokens=True)
+    messages = [
+        {"role": "user", "content": ["a", "", "<|end_message|>", "中文🙂"]},
+        {"role": "assistant", "reasoning": "check", "content": "b"},
+        {"role": "tool", "name": "search", "content": "result"},
+        {"role": "assistant", "content": "prefix"},
+    ]
+    expected = render_inkling2_messages(
+        messages, tokenizer, continue_final_message=True
+    )
+    batch = _Inkling2TextBatch(tokenizer)
+    framing = render_inkling2_messages(messages, batch, continue_final_message=True)
+    assert batch.finish(framing) == expected
+
+
+def test_inkling2_renderer_batches_plain_messages(tmp_path, request):
+    from tokenizers import Tokenizer, models
+    from transformers import TokenizersBackend
+
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.models.inkling2.configs import Inkling2MMConfig
+
+    calls = []
+
+    class RecordingTokenizer(TokenizersBackend):
+        def encode(self, text, **kwargs):
+            calls.append(text)
+            return super().encode(text, **kwargs)
+
+        def __call__(self, text, **kwargs):
+            calls.append(text)
+            return super().__call__(text, **kwargs)
+
+    texts = [f"message {i}" for i in range(8)]
+    vocab = {s: i for i, s in enumerate(["<unk>", *_INKLING2_VOCAB, *texts])}
+    tokenizer = RecordingTokenizer(
+        tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    )
+    hf_config = Inkling2MMConfig(architectures=[Inkling2MMConfig.architecture])
+    hf_config.save_pretrained(tmp_path)
+    config = ModelConfig(
+        model=str(tmp_path), model_impl="transformers", language_model_only=True
+    )
+    renderer = InklingRenderer(VllmConfig(model_config=config), tokenizer)
+    request.addfinalizer(renderer.shutdown)
+
+    messages = [{"role": "user", "content": text} for text in texts]
+    expected = render_inkling2_messages(
+        messages, _HfBackedTmlTokenizer(tokenizer, split_special_tokens=True)
+    )
+    spans = calls.copy()
+    calls.clear()
+    _, prompt = renderer.render_messages(messages, ChatParams())
+    assert calls == [spans]
+    assert prompt == {"prompt_token_ids": expected}
