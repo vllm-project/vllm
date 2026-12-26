@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     _ROCM_MXFP4_DECODE_ROWS_KERNEL,
+    _ROCM_MXFP4_TOPK_KERNEL,
     build_rocm_mxfp4_decode_schedule,
     rocm_mxfp4_consumer_rows,
     rocm_mxfp4_decode_schedule_words,
@@ -444,6 +445,11 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 compress_ratio=self.compress_ratio,
                 block_cols=self.expanded_block_table_buffer.shape[1],
             )
+            _ROCM_MXFP4_TOPK_KERNEL.register_warmup(
+                k=hf_config.index_topk,
+                max_width=self.logits_width,
+                max_rows=vllm_config.scheduler_config.max_num_batched_tokens,
+            )
 
     def _split_indexer_prefill_chunks(  # type: ignore[override]
         self,
@@ -598,6 +604,18 @@ class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
         hf_config = vllm_config.model_config.hf_text_config
         self.candidate_block_size = getattr(hf_config, "candidate_block_size", 0)
+        candidate_topk_blocks = getattr(hf_config, "candidate_topk_blocks", 0)
+        if (
+            vllm_config.kernel_config.enable_jit_warmup
+            and self.candidate_block_size > 0
+            and candidate_topk_blocks > 0
+        ):
+            # The candidate source's top-k over its block maxima.
+            _ROCM_MXFP4_TOPK_KERNEL.register_warmup(
+                k=candidate_topk_blocks,
+                max_width=cdiv(self.logits_width, self.candidate_block_size),
+                max_rows=vllm_config.scheduler_config.max_num_batched_tokens,
+            )
         tp = vllm_config.parallel_config.tensor_parallel_size
         if tp > 1 and not envs.VLLM_BATCH_INVARIANT:
             self.decode_shard_world = tp
