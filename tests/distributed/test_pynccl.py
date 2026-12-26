@@ -23,6 +23,7 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     init_model_parallel_group,
 )
+from vllm.platforms import current_platform
 from vllm.utils.system_utils import update_environment_variables
 
 mp.set_start_method("spawn", force=True)
@@ -272,6 +273,30 @@ def test_pynccl_multiple_allreduce():
     # this tests pynccl for multiple tp groups, in a standalone way
     # i.e. call `pynccl_comm.all_reduce` directly
     distributed_run(multiple_allreduce_worker_fn, 4)
+
+
+@worker_fn_wrapper
+def bf16_all_reduce_worker_fn():
+    with ensure_current_vllm_config():
+        ensure_model_parallel_initialized(4, 1)
+    group = get_tp_group()
+    # Exact in BF16, and their sums in FP16. Partial sums over 256 are not in BF16.
+    inputs = torch.randint(
+        -255, 256, (4, 1024), generator=torch.Generator().manual_seed(0)
+    )
+    output = tensor_model_parallel_all_reduce(
+        inputs[group.rank_in_group].to(group.device, torch.bfloat16)
+    )
+    expected = inputs.sum(0).to(torch.bfloat16)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 4 or not current_platform.is_cuda(),
+    reason="Need at least 4 CUDA GPUs to run the test.",
+)
+def test_tp_bf16_all_reduce_rounds_once():
+    distributed_run(bf16_all_reduce_worker_fn, 4)
 
 
 @worker_fn_wrapper

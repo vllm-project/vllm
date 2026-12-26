@@ -201,6 +201,9 @@ class DeviceCommunicatorBase:
     communication backend), the `device_group` will also be given.
     """
 
+    # Every all-reduce rounds the running sum to the input dtype after each rank.
+    all_reduce_rounds_per_rank: bool = False
+
     def __init__(
         self,
         cpu_group: ProcessGroup,

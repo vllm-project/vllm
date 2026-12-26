@@ -400,6 +400,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("SYMM_MEM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
+        self.all_reduce_rounds_per_rank = (
+            enabled_ar_backends == ["PYNCCL"]
+            and self.world_size > 2
+            and current_platform.is_cuda()
+        )
 
         logger.info_once(
             "Using %s all-reduce backends (in dispatch order) for group "
