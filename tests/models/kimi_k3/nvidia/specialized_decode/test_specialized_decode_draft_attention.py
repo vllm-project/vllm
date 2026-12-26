@@ -425,6 +425,33 @@ def _causal_reference(q, kv, bt, seq, k):
     return torch.cat(out)
 
 
+def test_causal_padded_requests_zero_len():
+    from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.attention import (
+        causal_folded_decode,
+    )
+
+    k = 4
+    q, kv, bt, seq = _case(3, [37, k, 1], 8, k, seed=5)
+    seq[-1] = 0
+    out, _ = causal_folded_decode(
+        q,
+        kv,
+        bt,
+        seq,
+        37,
+        k,
+        kv_lora_rank=KV_LORA,
+        qk_nope_head_dim=NOPE,
+        qk_rope_head_dim=ROPE,
+        bmm1_scale=SCALE,
+        bmm2_scale=1.0,
+        max_reqs=3,
+    )
+    assert torch.count_nonzero(out[-k:]) == 0
+    ref = _causal_reference(q[:-k], kv, bt[:-1], seq[:-1], k)
+    assert (out[:-k].float() - ref).norm() / ref.norm() < 0.03
+
+
 def _stock_causal_rows(q, kv, bt, seq, k, ws):
     """The stock causal flatten: every draft token its own decode row, its keys
     ending (k - 1 - i) before the request's."""
