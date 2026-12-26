@@ -103,6 +103,9 @@ def aiter_msa_indexer_gate(monkeypatch):
 def test_msa_indexer_gate_rejects_unshardable_configs(
     aiter_msa_indexer_gate, override, expected
 ):
+    # The gate refuses these before it imports aiter.
+    if not override.keys() & {"indexer_kv_dtype", "gfx950", "max_model_len"}:
+        pytest.importorskip("aiter.ops.msa_block_select")
     reason = aiter_msa_indexer_gate(base=_ADMITTED_CP, **override)
     if expected is None:
         assert reason is None, f"{override} should be admitted, got {reason!r}"
