@@ -101,6 +101,23 @@ def get_hisparse_kv_cache_groups(
     regular_groups = (
         get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
     )
+    if other_specs and vllm_config.cache_config.kv_cache_layout is not None:
+        # Grouped with one attention layer, the other layers split to fit its
+        # blocks instead of setting the block alone.
+        host_specs, _ = _partition_hisparse_specs(
+            {name: lc.spec for name, lc in sparse_layers.items()}
+        )
+        anchor, anchor_spec = next(iter(host_specs.items()))
+        dense_anchor = replace(
+            sparse_layers[anchor], spec=replace(anchor_spec, cache_role=None)
+        )
+        packed_groups = get_kv_cache_groups(
+            vllm_config, other_specs | {anchor: dense_anchor}
+        )
+        if any(group.layer_names == [anchor] for group in packed_groups):
+            regular_groups = [
+                group for group in packed_groups if group.layer_names != [anchor]
+            ]
     return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
 
 
@@ -247,7 +264,12 @@ def _fill_hisparse_groups(
             if block_bytes % (pages * _INDEXER_PAGE_ALIGNMENT) == 0
         )
         indexer_page_bytes = page_stride * len(indexer_specs)
-    pages_per_block = max(block_bytes // indexer_page_bytes, 1)
+    (host_block_size,) = {spec.block_size for spec in host_specs.values()}
+    indexer_block_size = next(iter(indexer_specs.values())).block_size
+    pages_per_host_block = max(host_block_size // indexer_block_size, 1)
+    pages_per_block = pages_per_host_block * max(
+        block_bytes // (indexer_page_bytes * pages_per_host_block), 1
+    )
     indexer_group = KVCacheGroup.from_layers(
         {
             name: replace(
@@ -343,22 +365,30 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (host_group,) = [group for group in groups if group.host_resident]
-    gqa_host_specs = [
+    from vllm.v1.core.kv_cache_planning import layer_tp_replicas
+
+    parallel = vllm_config.parallel_config
+    tp_size = parallel.tensor_parallel_size
+    sharded_host_specs = [
         spec
         for spec in host_group.kv_cache_specs.values()
         if not isinstance(spec, MLAAttentionSpec)
+        and layer_tp_replicas(spec, tp_size, parallel.decode_context_parallel_size)
+        < tp_size
     ]
-    shared_host_pool = not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
+    shared_host_pool = not sharded_host_specs and use_shared_hisparse_host_pool(
+        vllm_config
+    )
     host_block_stride = get_hisparse_host_block_stride(
         host_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
     logical_block_bytes = host_block_stride
-    if gqa_host_specs:
+    if sharded_host_specs:
         total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         logical_block_bytes = sum(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
-            for spec in gqa_host_specs
+            for spec in sharded_host_specs
         )
     gpu_block_size = host_group.block_size
     # A vLLM-managed indexer offload tier holds the same tokens as the host
@@ -385,7 +415,6 @@ def create_hisparse_layout(
         indexer_chunk_bytes = round_up(
             indexer_group.page_size_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
         )
-        parallel = vllm_config.parallel_config
         num_hosts = parallel.world_size // parallel.local_world_size
         indexer_replicated = get_device_runtime().capabilities.shared_region and (
             use_replicated_offload_layout(
@@ -398,7 +427,7 @@ def create_hisparse_layout(
             )
         )
         indexer_copies = num_hosts if indexer_replicated else parallel.world_size
-        if not gqa_host_specs:
+        if not sharded_host_specs:
             host_pool_copies = num_hosts if shared_host_pool else parallel.world_size
         logical_block_bytes += cdiv(
             indexer_chunk_bytes * gpu_block_size * indexer_copies,

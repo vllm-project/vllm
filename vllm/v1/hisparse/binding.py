@@ -66,21 +66,26 @@ def resolve_hisparse_specs(
     block_sizes = {lc.spec.block_size for lc in sparse_layers.values()}
     if len(block_sizes) != 1:
         raise ValueError("HiSparse requires one scheduler block size.")
-    backends = [attn_layers[name].get_attn_backend() for name in sparse_layers]
-    specs = [lc.spec for lc in sparse_layers.values()]
-    try:
-        block_size = select_common_block_size(block_sizes.pop(), backends, specs)
-    except ValueError as error:
-        raise ValueError(
-            "HiSparse requires a GPU block size supported by every sparse "
-            f"attention and indexer backend: {error}"
-        ) from error
     indexer_specs = {
         name: lc.spec
         for name, lc in sparse_layers.items()
         if isinstance(lc.spec, MLAAttentionSpec)
         and lc.spec.cache_role is SparseCacheRole.INDEXER
     }
+    host_layers = {
+        name: lc for name, lc in sparse_layers.items() if name not in indexer_specs
+    }
+    try:
+        block_size = select_common_block_size(
+            block_sizes.pop(),
+            [attn_layers[name].get_attn_backend() for name in host_layers],
+            [lc.spec for lc in host_layers.values()],
+        )
+    except ValueError as error:
+        raise ValueError(
+            "HiSparse requires a GPU block size supported by every sparse "
+            f"attention backend: {error}"
+        ) from error
     indexer_block_size = _largest_exact_kernel_block_size(
         block_size,
         [attn_layers[name].get_attn_backend() for name in indexer_specs],
@@ -106,7 +111,8 @@ def _largest_exact_kernel_block_size(
     backends: list[type["AttentionBackend"]],
     specs: list[MLAAttentionSpec],
 ) -> int:
-    """Largest exact kernel page all backends accept, as a multiple of block_size."""
+    """Largest exact kernel page all backends accept that block_size divides or
+    is a multiple of."""
     sizes: set[int] | None = None
     for backend, spec in zip(backends, specs, strict=True):
         exact = {
@@ -116,7 +122,12 @@ def _largest_exact_kernel_block_size(
         }
         sizes = exact if sizes is None else sizes & exact
     return max(
-        (size for size in sizes or () if size % block_size == 0), default=block_size
+        (
+            size
+            for size in sizes or ()
+            if size % block_size == 0 or block_size % size == 0
+        ),
+        default=block_size,
     )
 
 

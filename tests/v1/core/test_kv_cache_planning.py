@@ -360,6 +360,46 @@ def test_hisparse_pool_must_fit_max_model_len(
             get_kv_cache_configs(config, [specs], [2**34])
 
 
+def test_hisparse_hybrid_state_groups_fit_attention_page():
+    """Recurrent-state layers split to fit one sparse attention layer's page,
+    here one state each, instead of sharing one group whose page sets the pool
+    block."""
+    attn = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
+    layers: dict[str, KVCacheLayerConfig] = {}
+    for i in range(11):
+        layers[f"layers.{i}.attn"] = full_layer(
+            MLAAttentionSpec(
+                head_size=576,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+                **attn,
+            )
+        )
+        layers[f"layers.{i}.attn.indexer"] = full_layer(
+            MLAAttentionSpec(head_size=128, cache_role=SparseCacheRole.INDEXER, **attn)
+        )
+    for i in range(34):
+        layers[f"layers.{i}.kda"] = mamba_layer(
+            MambaSpec(
+                shapes=((3, 6144), (16, 128, 128)),
+                dtypes=(torch.bfloat16, torch.float32),
+                block_size=64,
+            ),
+            num_speculative_blocks=0,
+        )
+    config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
+    config.model_config.hf_config.index_topk = 128
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.attention_config.hisparse_config = HiSparseConfig()
+
+    state_groups = [
+        group
+        for group in get_kv_cache_groups(config, layers)
+        if group.manager_cls is MambaManager
+    ]
+    assert [len(group.layer_names) for group in state_groups] == [1] * 34
+
+
 def new_chunked_local_attention_layer(attention_chunk_size=4, **spec_kwargs):
     return chunked_local_layer(new_kv_cache_spec(**spec_kwargs), attention_chunk_size)
 
