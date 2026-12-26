@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 
 # The feature is a log-odds, log(q / (1 - q)), which a row carrying all of its
 # mass on one token sends to infinity. Clamp it symmetrically.
@@ -373,6 +375,25 @@ def _predict_kernel(
     tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
 
 
+def select_estimator_observations(
+    idx_mapping: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    skip_np: np.ndarray | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Drop batch rows whose observations must not train the estimator.
+
+    Returns None when every row is skipped.
+    """
+    if skip_np is None or not skip_np.any():
+        return idx_mapping, num_sampled, num_rejected
+    keep_idx = np.nonzero(~skip_np)[0]
+    if keep_idx.size == 0:
+        return None
+    keep = async_tensor_h2d(keep_idx, device=idx_mapping.device)
+    return idx_mapping[keep], num_sampled[keep], num_rejected[keep]
+
+
 class OnlineAcceptanceEstimator:
     """Predicts per-position acceptance, and calibrates itself while serving.
 
@@ -479,7 +500,15 @@ class OnlineAcceptanceEstimator:
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
+        skip_np: np.ndarray | None = None,
     ) -> None:
+        selected = select_estimator_observations(
+            idx_mapping, num_sampled, num_rejected, skip_np
+        )
+        if selected is None:
+            return
+        idx_mapping, num_sampled, num_rejected = selected
+
         # Accumulate the previous step's graded drafts into the IRLS statistics.
         num_reqs = idx_mapping.shape[0]
         _accumulate_kernel[(self.num_speculative_steps,)](

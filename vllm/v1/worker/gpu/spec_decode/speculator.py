@@ -690,9 +690,10 @@ class DraftModelSpeculator(BaseSpeculator):
 
     def observe_verification(
         self,
-        idx_mapping: torch.Tensor,
+        input_batch: InputBatch,
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
+        sampler: "Sampler",
     ) -> None:
         """Fold the target's verdict on the last drafts into the estimator.
 
@@ -700,7 +701,13 @@ class DraftModelSpeculator(BaseSpeculator):
         features the verdict grades.
         """
         if self.acceptance_estimator is not None:
-            self.acceptance_estimator.step(idx_mapping, num_sampled, num_rejected)
+            # Target-only logits processing changes the labels seen by the fit.
+            self.acceptance_estimator.step(
+                input_batch.idx_mapping,
+                num_sampled,
+                num_rejected,
+                skip_np=sampler.may_mask_logits[input_batch.idx_mapping_np],
+            )
 
     def prepare_watermarking(
         self,
@@ -733,7 +740,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.model_state.num_new_sampled_tokens_per_step,
                 input_batch.idx_mapping,
             )
-        self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
+        self.observe_verification(input_batch, num_sampled, num_rejected, sampler)
         if isinstance(sampler, GPUWatermarkSampler):
             self.prepare_watermarking(sampler, input_batch.idx_mapping)
         if self.draft_logits is not None:
