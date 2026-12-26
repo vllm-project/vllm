@@ -1214,6 +1214,126 @@ def test_eonly_vit_cudagraph_outputs(
         print(f"E-only {model_id}: {results}")
 
 
+def _check_eonly_recapture(worker, features):
+    import torch
+
+    from vllm.config import set_current_vllm_config
+
+    runner = worker.model_runner
+    state = runner.model_state
+    encoder = state.encoder_runner
+    cache = encoder.encoder_cache
+    manager = encoder.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    assert manager.path_token_budgets == {"default": [64, 160]}
+    old, fresh, larger, oversized = features
+    assert [f.mm_position.length for f in features] == [64, 64, 80, 192]
+    assert len({f.identifier for f in features}) == 4
+
+    def encode(feature):
+        cache.add_request("image", [feature])
+        try:
+            state.execute_mm_encoder({"image": [0]})
+            return cache.encoder_outputs[feature.identifier]
+        finally:
+            cache.remove_request("image")
+
+    with torch.inference_mode(), set_current_vllm_config(worker.vllm_config):
+        hits = manager.graph_hits
+        first = encode(old)
+        assert manager.graph_hits == hits + 1
+        saved = first.clone()
+        torch.accelerator.synchronize()
+        encoder.clear()
+        assert not manager.is_captured()
+        expected = [
+            encoder.execute_mm_encoder([("image", f.data)])[0]
+            for f in (fresh, larger, oversized)
+        ]
+
+        # Only the new recordings contain these increments. A stale graph,
+        # an encoder cache hit or eager execution cannot advance either slot.
+        replays = torch.zeros(2, dtype=torch.int32, device=encoder.device)
+
+        def mark_replay(module, args, output):
+            if torch.cuda.is_current_stream_capturing():
+                replays[[64, 160].index(output.shape[0])].add_(1)
+
+        try:
+            with encoder.model.visual.merger.register_forward_hook(mark_replay):
+                runner.capture_model()
+            assert replays.tolist() == [0, 0]
+            small = encode(fresh)
+            assert replays.tolist() == [1, 0]
+            assert encode(old) is first
+            assert replays.tolist() == [1, 0]
+            large = encode(larger)
+            assert replays.tolist() == [1, 1]
+            misses = manager.graph_misses
+            eager = encode(oversized)
+            assert replays.tolist() == [1, 1]
+            assert manager.graph_misses == misses + 1
+            for actual, ref in zip((small, large, eager), expected, strict=True):
+                torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+            torch.testing.assert_close(first, saved, rtol=0, atol=0)
+        finally:
+            # Destroy the recordings before releasing their counter tensor.
+            torch.accelerator.synchronize()
+            encoder.clear()
+            for feature in features:
+                cache.free_encoder_cache(feature.identifier)
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_eonly_encoder_recapture_replays_fresh_image(vllm_runner, monkeypatch):
+    """Verify the recaptured budget really runs on a new image of the same size."""
+    from PIL import Image
+
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = MODEL_CONFIGS["qwen3_5"]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        mm_encoder_only=True,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        max_model_len=2048,
+        max_num_seqs=2,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [64, 160],
+            "encoder_cudagraph_max_vision_items_per_batch": 1,
+        },
+    ) as model:
+        llm = model.llm
+        features = []
+        for color, size in (
+            ("red", (256, 256)),
+            ("blue", (256, 256)),
+            ("green", (320, 256)),
+            ("yellow", (512, 384)),
+        ):
+            image = Image.new("RGB", size, color)
+            prompt = {
+                "prompt": config.image_prompt,
+                "multi_modal_data": {"image": image},
+            }
+            (inputs,) = llm.renderer.render_cmpl([prompt])
+            req = llm.input_processor.process_inputs(
+                color, inputs, SamplingParams(max_tokens=1), ("generate",)
+            )
+            assert req.mm_features is not None
+            (feature,) = req.mm_features
+            features.append(feature)
+        llm.collective_rpc(partial(_check_eonly_recapture, features=features))
+
+
 def _check_nemotron_vl_encoder_outputs(worker, batches):
     """Compare replay with eager per image, retaining outputs across replays."""
     import torch

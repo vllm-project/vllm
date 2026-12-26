@@ -549,6 +549,9 @@ class SimpleMockViTModel(torch.nn.Module, SupportsEncoderCudaGraph):
             out_hidden_size=_HIDDEN,
         )
 
+    def get_max_frames_per_video(self) -> int:
+        return self.get_encoder_cudagraph_config().max_frames_per_video
+
     def get_input_modality(
         self,
         mm_kwargs: dict[str, Any],
@@ -768,6 +771,101 @@ class TestEncoderCudaGraphCaptureReplay:
         self.mgr.clear()
         assert self.mgr.budget_graphs == {"default": {}}
         assert self.mgr.graph_pool is None
+        assert not self.mgr.is_captured()
+        assert not self.mgr._shared_input_buffers
+        assert not self.mgr._shared_output_buffers
+        assert not self.mgr._shared_input_keys
+
+    def test_capture_failure_cleans_up_partial_state_and_allows_retry(self):
+        class _FailOnceCaptureModel(SimpleMockViTModel):
+            def __init__(self, fail_budget: int):
+                super().__init__()
+                self.fail_budget = fail_budget
+                self.failed = False
+
+            def prepare_encoder_cudagraph_capture_inputs(
+                self, token_budget: int, *args, **kwargs
+            ) -> EncoderCudaGraphCaptureInputs:
+                if token_budget == self.fail_budget and not self.failed:
+                    self.failed = True
+                    raise RuntimeError("injected capture failure")
+                return super().prepare_encoder_cudagraph_capture_inputs(
+                    token_budget, *args, **kwargs
+                )
+
+        model = _FailOnceCaptureModel(fail_budget=_BUDGETS[0]).to(self.device).half()
+        mgr = _make_manager_for_gpu(
+            model, _BUDGETS, _MAX_BATCH, self.device, self.dtype
+        )
+
+        # Budgets capture largest-first: _BUDGETS[-1] succeeds and populates
+        # budget_graphs and shared buffers before _BUDGETS[0] raises.
+        with pytest.raises(RuntimeError, match="injected capture failure"):
+            mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+        assert not mgr.is_captured()
+        assert mgr.graph_pool is None
+        assert mgr.budget_graphs == {"default": {}}
+        assert not mgr._shared_input_buffers
+        assert not mgr._shared_output_buffers
+        assert not mgr._shared_input_keys
+
+        # Retrying capture on the same manager must succeed cleanly and replay
+        # accurately for every budget.
+        retry_pool = current_platform.graph_pool_handle()
+        mgr.capture(graph_pool=retry_pool)
+        assert mgr.is_captured()
+        assert mgr.graph_pool is retry_pool
+        assert set(mgr.budget_graphs["default"]) == set(_BUDGETS)
+
+        for grid_thw in ([[1, 4, 4]], [[1, 16, 16]]):
+            mm_kwargs = _make_mm_kwargs(grid_thw, self.device, self.dtype)
+            with torch.inference_mode():
+                expected = model.encoder_eager_forward(mm_kwargs)
+                (actual,) = mgr.execute(mm_kwargs)
+            torch.testing.assert_close(actual, expected)
+
+    def test_recapture_after_clear_and_direct_recapture(self):
+        first_in = _make_mm_kwargs([[1, 4, 4]], self.device, self.dtype)
+        with torch.inference_mode():
+            (first_out,) = self.mgr.execute(first_in)
+            first_saved = first_out.clone()
+        hits_before = self.mgr.graph_hits
+        assert hits_before == 1
+
+        torch.accelerator.synchronize()
+        self.mgr.clear()
+        assert not self.mgr.is_captured()
+
+        pool_after_clear = current_platform.graph_pool_handle()
+        self.mgr.capture(graph_pool=pool_after_clear)
+        assert self.mgr.is_captured()
+        assert self.mgr.graph_pool is pool_after_clear
+
+        fresh_in = _make_mm_kwargs([[1, 4, 4]], self.device, self.dtype)
+        large_in = _make_mm_kwargs([[1, 16, 16]], self.device, self.dtype)
+        with torch.inference_mode():
+            for mm_kwargs in (fresh_in, large_in):
+                expected = self.model.encoder_eager_forward(mm_kwargs)
+                (actual,) = self.mgr.execute(mm_kwargs)
+                torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(first_out, first_saved, rtol=0, atol=0)
+        assert self.mgr.graph_hits == hits_before + 2
+
+        # Direct recapture without an explicit clear() must replace stale
+        # shared buffers and graph state rather than reusing them across pools.
+        shared_before_direct = self.mgr._shared_input_buffers[("default", ())]
+        torch.accelerator.synchronize()
+        direct_pool = current_platform.graph_pool_handle()
+        self.mgr.capture(graph_pool=direct_pool)
+        assert self.mgr.graph_pool is direct_pool
+        assert self.mgr._shared_input_buffers[("default", ())] is not (
+            shared_before_direct
+        )
+        with torch.inference_mode():
+            expected = self.model.encoder_eager_forward(fresh_in)
+            (actual,) = self.mgr.execute(fresh_in)
+            torch.testing.assert_close(actual, expected)
 
     # --- output shape ---
 
