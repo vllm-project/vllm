@@ -156,11 +156,18 @@ class EncoderMultiHeadAttention(nn.Module):
         v: torch.Tensor,
         mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply the mask and softmax, then read out the values.
+
+        `attn` is masked in place, so the caller must pass a tensor it owns.
+        """
         if mask is not None:
             mask = mask.unsqueeze(1)
             mask = mask.eq(0)
-            attn = attn.masked_fill(mask, -float("inf"))
-            attn = torch.softmax(attn, dim=-1).masked_fill(mask, 0.0)
+            # `attn` is the caller's freshly computed score tensor and the
+            # softmax output is a new tensor, so both fills are done in place
+            # to save two copies of an (N, H, T, T) tensor per layer.
+            attn = attn.masked_fill_(mask, -float("inf"))
+            attn = torch.softmax(attn, dim=-1).masked_fill_(mask, 0.0)
         else:
             attn = torch.softmax(attn, dim=-1)
         output = torch.matmul(attn, v)
@@ -178,6 +185,19 @@ class RelPosMultiHeadAttention(EncoderMultiHeadAttention):
 
     def _rel_shift(self, x):
         N, H, T1, T2 = x.size()
+        if T1 > 1 and T2 == 2 * T1 - 1 and x.is_contiguous():
+            # The shift is a re-indexing of `x`: the kept element (i, j) is
+            # x[i, j + T1 - 1 - i], which is a constant stride away from
+            # (i, j) in memory. With T2 == 2 * T1 - 1 no kept element falls on
+            # the padded column, and T1 > 1 ensures sT1 - sT2 > 0, so the
+            # padded copy below is not needed and the result is a view.
+            sN, sH, sT1, sT2 = x.stride()
+            return torch.as_strided(
+                x,
+                (N, H, T1, T1),
+                (sN, sH, sT1 - sT2, sT2),
+                storage_offset=x.storage_offset() + (T1 - 1) * sT2,
+            )
         zero_pad = torch.zeros((N, H, T1, 1), device=x.device, dtype=x.dtype)
         x_padded = torch.cat([zero_pad, x], dim=-1)
         x_padded = x_padded.view(N, H, T2 + 1, T1)
