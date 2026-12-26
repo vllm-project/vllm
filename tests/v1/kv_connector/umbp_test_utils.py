@@ -8,6 +8,7 @@ byte-copy runtime, and a `umbp_standalone_server` launcher.
 
 import contextlib
 import ctypes
+import math
 import multiprocessing as mp
 import os
 import signal
@@ -15,7 +16,7 @@ import subprocess
 import threading
 import traceback
 from collections.abc import Callable, Generator, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
     UMBPRuntimeFactory,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -378,6 +380,29 @@ def _hybrid_kv_cache_config() -> KVCacheConfig:
     )
 
 
+def make_kv_cache_manager(
+    kv_cache_config: KVCacheConfig | None = None,
+    *,
+    num_gpu_blocks: int | None = None,
+    hash_block_size: int = 16,
+    scheduler_block_size: int | None = None,
+    enable_kv_cache_events: bool = False,
+) -> KVCacheManager:
+    cfg = kv_cache_config or _kv_cache_config()
+    if num_gpu_blocks is not None and cfg.num_blocks != num_gpu_blocks:
+        cfg = replace(cfg, num_blocks=num_gpu_blocks)
+    if scheduler_block_size is None:
+        scheduler_block_size = math.lcm(*(g.block_size for g in cfg.kv_cache_groups))
+    return KVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=max(1024, scheduler_block_size * cfg.num_blocks),
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        enable_caching=True,
+        enable_kv_cache_events=enable_kv_cache_events,
+    )
+
+
 def _vllm_config(
     extra: dict, prefix_match_unit: int | None = None, **parallel_overrides
 ) -> SimpleNamespace:
@@ -429,6 +454,7 @@ def make_request(request_id: str = "req", **overrides) -> SimpleNamespace:
         "block_ids": ([1, 2],),
         "prompt_token_ids": list(range(num_prompt_tokens)),
         "all_token_ids": list(range(num_tokens)),
+        "kv_transfer_params": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
