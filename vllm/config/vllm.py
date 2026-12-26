@@ -4041,8 +4041,8 @@ class VllmConfig:
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
-        """Resolve the NIXL, MoRIIO, and MooncakeStore DCP interleave from the
-        global KV cache groups.
+        """Resolve the KV transfer DCP interleave from the global KV cache
+        groups.
 
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
@@ -4079,18 +4079,6 @@ class VllmConfig:
             kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
             if not kv_cache_groups:
                 return
-        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
-            children = self.kv_transfer_config._connector_children()
-            if (
-                self.kv_transfer_config.kv_connector_module_path is not None
-                or not children
-                or any(
-                    child.get("kv_connector") != "MooncakeStoreConnector"
-                    or child.get("kv_connector_module_path") is not None
-                    for child in children
-                )
-            ):
-                return
         if (
             not self.parallel_config._allow_auto_resolve_cp_interleave_size
             or self.parallel_config.dcp_kv_cache_interleave_size > 1
@@ -4121,7 +4109,7 @@ class VllmConfig:
         """
         block_size = self.cache_config.block_size
 
-        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
+        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved
         # interleave is already the local block size here.
         if self.parallel_config.decode_context_parallel_size > 1:
             assert (

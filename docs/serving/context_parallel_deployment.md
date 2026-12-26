@@ -149,14 +149,14 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 | --- | --- | --- | --- |
 | `--prefill-context-parallel-size` | `-pcp` | `1` | Number of GPUs that split long prompts during prefill. Multiplies total GPU count by `PCP`. |
 | `--decode-context-parallel-size` | `-dcp` | `1` | Number of existing GPUs that shard each request's KV cache during decode. Adds no GPUs. |
-| `--cp-kv-cache-interleave-size` | — | `1` (auto for NIXL pull / MoRIIO / MooncakeStore when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
+| `--cp-kv-cache-interleave-size` | — | `1` (auto for KV transfer when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
 | `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default; **required** for combined PCP + DCP), `a2a` (DCP-only alternative worth benchmarking), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
 | `--dcp-q-replicate` | — | Model default (`false` for most models) | DCP-only (`PCP = 1`) MLA option that replicates query projection weights across each DCP group to skip one GPU communication step, trading extra memory and compute for lower latency. |
 
 !!! warning "Deprecated `--dcp-kv-cache-interleave-size` flag"
     Use `--cp-kv-cache-interleave-size` instead. The legacy `--dcp-kv-cache-interleave-size` option is deprecated and has **no effect** in standard serving without a KV connector. Remove it from launch scripts before setting `--cp-kv-cache-interleave-size`.
 
-    For disaggregated serving with NIXL pull, MoRIIO, or MooncakeStore, omit `--cp-kv-cache-interleave-size` so vLLM selects a compatible value automatically. Passing any explicit value—including `1`—disables automatic selection.
+    When KV transfer (such as disaggregated serving or external KV stores) is enabled with `DCP > 1`, omit `--cp-kv-cache-interleave-size` so vLLM selects a compatible block-aligned value automatically. Passing any explicit value—including `1`—disables automatic selection.
 
 !!! tip
     Check the `GPU KV cache size` and `Maximum concurrency` lines in the `vllm serve` startup logs (see [Parallelism and Scaling](parallelism_scaling.md)) against a `DCP = 1` baseline to confirm that KV cache capacity increased as expected.
