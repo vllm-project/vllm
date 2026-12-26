@@ -540,7 +540,7 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                         if pbar.n == num_requests:
                             pbar.refresh()
 
-        except Exception:
+        except BaseException:
             if added_request_ids:
                 self.llm_engine.abort_request(list(added_request_ids))
             raise
