@@ -245,6 +245,10 @@ def create_composite_attention_backend(
             for impl in self.get_impl_variants():
                 impl.process_weights_after_loading(act_dtype)
 
+        def prepare_capture_state(self) -> None:
+            for impl in self.get_impl_variants():
+                impl.prepare_capture_state()
+
         def fused_output_quant_supported(self, quant_key):
             return all(
                 impl.fused_output_quant_supported(quant_key)
