@@ -805,7 +805,11 @@ steps:
   - vllm/distributed
   - tests/distributed
   - vllm/platforms/rocm.py
+  - tests/platforms/test_rocm_device_ids.py
+  - vllm/platforms/interface.py
+  - vllm/engine/arg_utils.py
   commands:
+  - pytest -v -s tests/platforms/test_rocm_device_ids.py
   - pytest -v -s tests/distributed/test_comm_ops.py
   - pytest -v -s tests/distributed/test_shm_broadcast.py
   - pytest -v -s tests/distributed/test_shm_buffer.py

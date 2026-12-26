@@ -2284,10 +2284,11 @@ class EngineArgs:
 
     def _resolve_visible_device_ids(self) -> list[int] | None:
         """Positions of --device-ids in the device-control env var, if known."""
-        visible = os.environ.get(current_platform.device_control_env_var)
-        if not self.device_ids or not visible:
+        if not self.device_ids:
             return None
-        visible_ids = visible.split(",")
+        visible_ids = current_platform.get_visible_device_ids()
+        if not visible_ids:
+            return None
         if all(i in visible_ids for i in self.device_ids):
             return [visible_ids.index(cast(str, i)) for i in self.device_ids]
         if all(isinstance(i, int) for i in self.device_ids):
@@ -2317,34 +2318,28 @@ class EngineArgs:
                     f"Set {env_var} to select MIG devices by UUID on a machine "
                     "with several GPUs."
                 )
-            return [
+            physical_ids = [
                 current_platform.device_control_id_to_physical_device_id(i)
                 for i in cast(list[str], ids)
             ]
-        if any(isinstance(i, str) for i in ids):
+        elif all(isinstance(i, int) for i in ids):
+            try:
+                physical_ids = [
+                    current_platform.visible_device_id_to_physical_device_id(i)
+                    for i in cast(list[int], ids)
+                ]
+            except IndexError as e:
+                raise ValueError(f"--device-ids: {e}") from e
+        else:
             raise ValueError("--device-ids must not mix integer IDs and UUIDs")
-        int_ids = cast(list[int], ids)
-        # Compose with CUDA_VISIBLE_DEVICES: if CVD is set, treat
-        # --device-ids values as indices into the CVD-visible set.
-        cvd = getattr(
-            envs,
-            current_platform.device_control_env_var,
-            os.environ.get(current_platform.device_control_env_var),
-        )
-        if cvd:
-            cvd_ids = [
-                current_platform.device_control_id_to_physical_device_id(x)
-                for x in cvd.split(",")
-            ]
-            for i in int_ids:
-                if not 0 <= i < len(cvd_ids):
-                    raise ValueError(
-                        f"--device-ids index {i} is out of range for "
-                        f"{current_platform.device_control_env_var}"
-                        f"={cvd} ({len(cvd_ids)} devices visible)"
-                    )
-            return [cvd_ids[i] for i in int_ids]
-        return int_ids
+
+        # ROCm UUID prefixes can alias one GPU. CUDA MIG slices can
+        # legitimately share a physical ID.
+        if current_platform.is_rocm() and len(set(physical_ids)) != len(physical_ids):
+            raise ValueError(
+                f"--device-ids resolve to duplicates: {ids} -> {physical_ids}"
+            )
+        return physical_ids
 
     def create_diffusion_config(self) -> DiffusionConfig | None:
         if self.diffusion_config is None:
