@@ -61,6 +61,7 @@ from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     FullAttentionManager,
     MambaManager,
 )
@@ -1094,28 +1095,48 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         max_hit_size_tokens,
                         scan.end_chunk_idx * tokens_per_chunk,
                     )
-                    initial_window = group_config.load_window_size_in_chunks(
-                        candidate_end
-                    )
-                    assert initial_window is not None
-
-                    def fetch_gap(
-                        end_idx: int,
-                        scan: _GroupScan = scan,
-                        tokens_per_chunk: int = tokens_per_chunk,
-                    ) -> None:
-                        fetch_sliding_gap(
-                            tokens_per_chunk * (scan.start_chunk_idx + end_idx)
+                    params = group_config.manager_config.params
+                    if (
+                        isinstance(params, ChunkedLocalAttentionManager.Params)
+                        and params.attention_chunk_size % tokens_per_chunk == 0
+                    ):
+                        local_start_chunk = (
+                            candidate_end
+                            // params.attention_chunk_size
+                            * params.attention_chunk_size
+                            // tokens_per_chunk
                         )
+                        num_hit_chunks = self._anchored_window_lookup(
+                            scan.keys,
+                            max(scan.start_chunk_idx, local_start_chunk)
+                            - scan.start_chunk_idx,
+                            req_context,
+                            probe=probe,
+                            results=results,
+                        )
+                    else:
+                        initial_window = group_config.load_window_size_in_chunks(
+                            candidate_end
+                        )
+                        assert initial_window is not None
 
-                    num_hit_chunks = self._sliding_window_lookup(
-                        scan.keys,
-                        required_window,
-                        initial_window,
-                        fetch_gap=fetch_gap,
-                        probe=probe,
-                        results=results,
-                    )
+                        def fetch_gap(
+                            end_idx: int,
+                            scan: _GroupScan = scan,
+                            tokens_per_chunk: int = tokens_per_chunk,
+                        ) -> None:
+                            fetch_sliding_gap(
+                                tokens_per_chunk * (scan.start_chunk_idx + end_idx)
+                            )
+
+                        num_hit_chunks = self._sliding_window_lookup(
+                            scan.keys,
+                            required_window,
+                            initial_window,
+                            fetch_gap=fetch_gap,
+                            probe=probe,
+                            results=results,
+                        )
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary
 

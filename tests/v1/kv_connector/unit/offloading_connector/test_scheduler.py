@@ -634,6 +634,36 @@ def test_chunked_local_lookup_on_an_attention_chunk_boundary_needs_no_chunks(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("stored_local", "expected_tokens"),
+    [
+        (slice(4, 5), 80),
+        (slice(0, 0), 64),
+    ],
+    ids=["partial_tail_chunk", "no_local_chunks"],
+)
+def test_chunked_local_lookup_falls_back_within_attention_chunk(
+    stored_local, expected_tokens
+):
+    """A miss at the tail of an attention chunk still reuses the available prefix."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 96)
+    kept_local = local[stored_local]
+    chunks: list[tuple[list[OffloadKey], int]] = [(full, 0)]
+    if kept_local:
+        chunks.append((kept_local, stored_local.start))
+    _store_chunks(manager, *chunks)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected_tokens, True)
+    expected_keys = set(full[: expected_tokens // 16] + kept_local)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert set(committed) == expected_keys
+    load_keys = _chunked_local_load_keys(scheduler, request, expected_tokens)
+    assert set(load_keys) == expected_keys
+
+
+@pytest.mark.cpu_test
 def test_chunked_local_hit_survives_eviction_of_unread_chunks():
     """A load refreshes only the chunks it reads, so the CPU tier evicts the
     chunks before the attention chunk first. The next lookup of the same
