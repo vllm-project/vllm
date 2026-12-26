@@ -8,7 +8,8 @@ shuffle connector and ColBERT-style 128-dim per-token embeddings.
 Reference: https://huggingface.co/ModernVBERT/colmodernvbert-merged
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Any
 
 import torch
 from torch import nn
@@ -35,16 +36,30 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.hf import HfTokenizer
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLateInteraction,
     SupportsMultiModal,
 )
 from .interfaces_base import default_pooling_type
 from .modernbert import ModernBertEmbeddings, ModernBertLayer
 from .siglip import SiglipVisionModel
-from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    StageMissingLayer,
+    WeightsMapper,
+    maybe_prefix,
+)
 
 # ---------------------------------------------------------------------------
 # Connector: pixel shuffle + simple linear projection
@@ -251,7 +266,10 @@ class ColModernVBertMultiModalProcessor(
 )
 @default_pooling_type(seq_pooling_type="CLS", tok_pooling_type="ALL")
 class ColModernVBertForRetrieval(
-    nn.Module, SupportsMultiModal, SupportsLateInteraction
+    nn.Module,
+    SupportsMultiModal,
+    SupportsEncoderCudaGraph,
+    SupportsLateInteraction,
 ):
     """ColModernVBERT multimodal late-interaction retrieval model.
 
@@ -285,6 +303,8 @@ class ColModernVBertForRetrieval(
 
         # --- Connector (pixel shuffle + linear projection) ---
         self.connector = ColModernVBertConnector(config)
+        patches = config.vision_config.image_size // config.vision_config.patch_size
+        self._tokens_per_image = patches**2 // config.pixel_shuffle_factor**2
 
         # --- Text encoder (built from ModernBERT components directly) ---
         # We build the components individually rather than wrapping
@@ -326,16 +346,24 @@ class ColModernVBertForRetrieval(
 
     # ---- multimodal ---------------------------------------------------------
 
-    def _get_image_features(
-        self,
-        pixel_values: torch.Tensor,
-    ) -> torch.Tensor:
+    @staticmethod
+    def _flatten_pixel_values(pixel_values: torch.Tensor) -> torch.Tensor:
         # Idefics3ImageProcessor may return (batch, tiles, C, H, W);
         # flatten to (batch*tiles, C, H, W) for SiglipVisionModel.
         if pixel_values.dim() == 5:
             b, t, c, h, w = pixel_values.shape
-            pixel_values = pixel_values.reshape(b * t, c, h, w)
+            return pixel_values.reshape(b * t, c, h, w)
+        return pixel_values
+
+    def _get_image_features(
+        self,
+        pixel_values: torch.Tensor,
+    ) -> torch.Tensor:
+        pixel_values = self._flatten_pixel_values(pixel_values)
         return self.connector(self.vision_model(pixel_values))
+
+    def _encode_image_tokens(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        return self._get_image_features(pixel_values).flatten(0, 1)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         pixel_values = kwargs.pop("pixel_values", None)
@@ -344,6 +372,147 @@ class ColModernVBertForRetrieval(
         assert isinstance(pixel_values, torch.Tensor)
         image_features = self._get_image_features(pixel_values)
         return list(image_features)
+
+    # ---- SupportsEncoderCudaGraph -------------------------------------------
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.config.text_config.hidden_size
+        missing_types = (StageMissingLayer, PPMissingLayer)
+        captured_modules = (self.vision_model, self.connector)
+        if any(isinstance(m, missing_types) for m in captured_modules):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in captured_modules
+            for p in module.parameters()
+        )
+        # Dynamic FP8 scales mutate state in _record_amax_and_update_scales and
+        # cannot run inside CUDA graphs.
+        has_dynamic_fp8 = any(
+            bool(getattr(module, "_fp8_dynamic_scale", False))
+            for top in captured_modules
+            for module in top.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_image,
+                ),
+            },
+            eager_fallback_fast_path=True,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._tokens_per_image
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max(min_budget, max_budget))
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        pixel_values = mm_kwargs["pixel_values"]
+        assert isinstance(pixel_values, torch.Tensor)
+        num_images = pixel_values.shape[0]
+        tiles_per_image = pixel_values.shape[1] if pixel_values.dim() == 5 else 1
+        tokens_per_image = tiles_per_image * self._tokens_per_image
+        return [
+            EncoderItemSpec(
+                input_size=tiles_per_image,
+                output_tokens=tokens_per_image,
+            )
+            for _ in range(num_images)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        assert isinstance(pixel_values, torch.Tensor)
+        if not indices:
+            return {"pixel_values": pixel_values[:0]}
+        if indices == list(range(pixel_values.shape[0])):
+            return {"pixel_values": pixel_values}
+        return {"pixel_values": pixel_values[indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_batch_size, max_frames_per_batch, path, axis_keys
+        num_tiles = max(token_budget // self._tokens_per_image, 1)
+        image_size = self.config.vision_config.image_size
+        input_dtype = self.vision_model.vision_model.input_norm.input_dtype or dtype
+        pixel_values = torch.zeros(
+            (num_tiles, 3, image_size, image_size),
+            device=device,
+            dtype=input_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch, path
+        pixel_values = mm_kwargs["pixel_values"]
+        assert isinstance(pixel_values, torch.Tensor)
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": self._flatten_pixel_values(pixel_values)}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self._encode_image_tokens(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        pixel_values = mm_kwargs["pixel_values"]
+        assert isinstance(pixel_values, torch.Tensor)
+        return self._encode_image_tokens(pixel_values)
 
     # ---- forward ------------------------------------------------------------
 
