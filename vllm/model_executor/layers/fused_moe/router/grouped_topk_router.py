@@ -83,6 +83,18 @@ def fused_grouped_topk(
     return topk_values, topk_indices
 
 
+def _use_fused_grouped_topk(
+    num_expert_group: int, topk: int, e_score_correction_bias: torch.Tensor | None
+) -> bool:
+    return (
+        envs.VLLM_USE_FUSED_MOE_GROUPED_TOPK
+        and (current_platform.is_cuda() or current_platform.is_xpu())
+        and num_expert_group <= 32
+        and topk <= 32
+        and e_score_correction_bias is not None
+    )
+
+
 # This is used by the Deepseek-V2 and Deepseek-V3 model
 @torch.compile(
     dynamic=True,
@@ -101,13 +113,7 @@ def grouped_topk(
     e_score_correction_bias: torch.Tensor | None = None,
     is_padding: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if (
-        envs.VLLM_USE_FUSED_MOE_GROUPED_TOPK
-        and (current_platform.is_cuda() or current_platform.is_xpu())
-        and num_expert_group <= 32
-        and topk <= 32
-        and e_score_correction_bias is not None
-    ):
+    if _use_fused_grouped_topk(num_expert_group, topk, e_score_correction_bias):
         return fused_grouped_topk(
             hidden_states=hidden_states,
             gating_output=gating_output,
@@ -357,6 +363,11 @@ class GroupedTopKRouter(BaseRouter):
                 rocm_aiter_grouped_topk,
                 num_fused_shared_experts=self.num_fused_shared_experts,
             )
+        elif _use_fused_grouped_topk(
+            self.num_expert_group, self.top_k, self.e_score_correction_bias
+        ):
+            # Skips torch.compile's per-call host overhead in uncaptured steps.
+            grouped_topk_impl = partial(fused_grouped_topk, is_padding=is_padding)
         else:
             grouped_topk_impl = partial(grouped_topk, is_padding=is_padding)
 
