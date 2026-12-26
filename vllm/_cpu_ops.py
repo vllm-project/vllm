@@ -1109,6 +1109,44 @@ def cpu_attention_with_kv_cache(
     )
 
 
+def ultraquant_store(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    rotation: torch.Tensor,
+    constant_c: float,
+) -> None:
+    torch.ops._C.ultraquant_store(
+        key, value, kv_cache, slot_mapping, rotation, constant_c
+    )
+
+
+def ultraquant_dequant(
+    kv_cache: torch.Tensor, block_ids: torch.Tensor, num_tokens: int, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shape = (num_tokens, kv_cache.size(1), head_dim)
+    key = torch.empty(shape, dtype=torch.bfloat16)
+    value = torch.empty(shape, dtype=torch.bfloat16)
+    torch.ops._C.ultraquant_dequant(kv_cache, block_ids, key, value)
+    return key, value
+
+
+def ultraquant_decode_attention(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+    sinks: torch.Tensor | None,
+    enable_kv_split: bool = True,
+) -> None:
+    torch.ops._C.ultraquant_decode_attention(
+        query, kv_cache, block_table, seq_lens, out, scale, sinks, enable_kv_split
+    )
+
+
 def cpu_mla_decode(
     query: torch.Tensor,
     k_buffer: torch.Tensor,
