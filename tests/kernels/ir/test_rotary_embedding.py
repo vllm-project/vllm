@@ -245,14 +245,24 @@ class TestRotaryEmbedding:
             provider, (ip_q, ip_k), (out_q, out_k), args
         )
 
+    @pytest.mark.parametrize("head_major", [False, True])
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
-    def test_torch_opcheck(self, dtype, n_tokens, head_size, is_neox, provider):
+    def test_torch_opcheck(
+        self, dtype, n_tokens, head_size, is_neox, provider, head_major
+    ):
         if not ir.ops.rotary_embedding.impls[provider].supported:
             pytest.skip(f"{provider} impl not supported on this platform")
 
-        args = _inputs(n_tokens, head_size, dtype, is_neox)
+        positions, query, key, *rest = _inputs(n_tokens, head_size, dtype, is_neox)
+        if head_major:
+            query, key = (
+                t.view(-1, n_tokens, head_size).transpose(0, 1) for t in (query, key)
+            )
         with ir.ops.rotary_embedding.set_priority([provider, "native"]):
-            torch.library.opcheck(torch.ops.vllm_ir.rotary_embedding.default, args)
+            torch.library.opcheck(
+                torch.ops.vllm_ir.rotary_embedding.default,
+                (positions, query, key, *rest),
+            )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
