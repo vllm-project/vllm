@@ -942,13 +942,14 @@ class ParserEngine(Parser):
         reasoning_parts: list[str] = []
 
         carried_deferred = self._deferred_content
+        deferred_parts: list[str] = []
         seen_tool_event = False
         suppress = self._suppress_tool_calls
         for event in events:
             match event.type:
                 case EventType.TEXT_CHUNK:
                     if seen_tool_event:
-                        self._deferred_content += event.value
+                        deferred_parts.append(event.value)
                     else:
                         content_parts.append(event.value)
                 case EventType.REASONING_CHUNK:
@@ -973,6 +974,9 @@ class ParserEngine(Parser):
                         self._handle_tool_end(event, tool_call_deltas)
                 case EventType.REASONING_START:
                     pass  # no delta-level effect
+
+        if deferred_parts:
+            self._deferred_content += "".join(deferred_parts)
 
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)
