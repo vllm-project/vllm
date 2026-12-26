@@ -109,6 +109,24 @@ See [run_xpu_disagg_accuracy_test.sh](../../tests/v1/kv_connector/nixl_integrati
 
 If these can't be met, set `UCX_TLS=^ze_ipc`: intra-node transfers are then staged through host memory (`ze_copy` + `cma`), which is slower.
 
+#### Trainium (vllm-neuron) prefill peers
+
+A CUDA decoder can pull KV from a vllm-neuron prefill instance, which registers K and V as two NIXL regions per layer. The decoder detects such a peer at handshake, reads each request's K and V blocks into a device staging buffer, and interleaves them into its cache before the request is reported as received. Use the `LIBFABRIC` backend over EFA, and set on the decoder:
+
+```bash
+--kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backends":["LIBFABRIC"],"enforce_handshake_compat":false,"split_kv_staging_blocks":2048}}'
+```
+
+- `enforce_handshake_compat: false` is required, because the compatibility hash includes the attention backend name.
+- `split_kv_staging_blocks` sizes the staging buffer in KV blocks (default 2048). A request that doesn't fit fails instead of waiting, so raise it for long prompts at high concurrency; it uses GPU memory on top of the KV cache.
+- Both sides need the same TP size, block size, KV heads per rank and KV dtype (bf16/fp16); other layouts are rejected at handshake. MLA and hybrid models are not supported.
+
+On the prefill side, run vllm-neuron's `NeuronNixlConnector` as `kv_producer` with the same backend:
+
+```bash
+--kv-transfer-config '{"kv_connector":"NeuronNixlConnector","kv_connector_module_path":"vllm_neuron.vllm.kv_connector.neuron_nixl_connector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+```
+
 ## Basic Usage (on the same host)
 
 ### Producer (Prefiller) Configuration
