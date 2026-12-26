@@ -279,9 +279,22 @@ every step while it prefills - the common case - so with that fix
 went from this file's documented ~88ms steady-state to 670-1688ms across
 repeated warm runs, because a 4096-token prompt now needs 32 capped steps
 instead of ramping up after calibration. That regression is worse than the
-bug, so it was reverted rather than landed. The real fix likely needs the
-calibration probe to vary its grant size across a request's first couple of
-admissions, enabling a genuine two-point slope fit the way the isolated-
-sample path already does (lines ~313-321) - a bigger change to the
-estimator than this session judged safe to land unreviewed. Left open,
-reported to the reviewer with the full reproduction.
+bug, so it was reverted rather than landed (commit `2bd5d12f6c`).
+
+**Resolved in commit `e7fe754c92`.** The real fix: generalize the two-point
+slope fit the isolated prefill-only path already used to also cover mixed
+steps (net out decode's share first, so isolated and mixed samples share
+one mechanism), and have `calibration_cap` serve a deliberately
+differently-sized second probe once a first sample is in hand but no
+baseline is set, guaranteeing the two points needed for the slope actually
+differ - instead of asking three identical probes to stand in for a
+measurement. Once step_ms is set from two real data points instead of from
+token_ms itself, later same-size samples are no longer circular. Verified:
+the single-dominant-long-request shape now calibrates within 3-4 steps
+instead of never lifting, the original adversarial repro stays bounded
+(brief ~1.5x-over-target transient the existing scale backoff absorbs,
+versus the original >2.8x spike), and real-GPU `long_ttft_p95_ms` across two
+warm runs (64.6ms, 71.9ms) matches the documented ~88ms baseline - no
+regression. 33 `test_adaptive_prefill.py` tests pass (one test's premise
+described the old buggy behavior and was corrected; one new regression test
+added for the reported scenario).
