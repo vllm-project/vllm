@@ -711,14 +711,18 @@ def test_cpu_offloading_rejects_unknown_extra_config(monkeypatch, vllm_runner) -
         pass
 
 
-def test_fs_offloading_rejects_canonical_layout(
-    monkeypatch, vllm_runner, tmp_path
+@pytest.mark.parametrize(
+    "option,value", [("canonical_layout", True), ("sync_load_budget_bytes", 1 << 30)]
+)
+def test_fs_offloading_rejects_unsupported_options(
+    monkeypatch, vllm_runner, tmp_path, option, value
 ) -> None:
     """Direct storage writes each rank's local pages into files shared by all
-    ranks under canonical_layout, so the engine must refuse it at startup."""
+    ranks under canonical_layout, and a failed read in a same-step load stops
+    the engine, so the engine must refuse both at startup."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     with (
-        pytest.raises(ValueError, match="canonical_layout.*FSOffloadingSpec"),
+        pytest.raises(ValueError, match=f"{option}.*FSOffloadingSpec"),
         vllm_runner(
             "facebook/opt-125m",
             max_model_len=128,
@@ -731,7 +735,7 @@ def test_fs_offloading_rejects_canonical_layout(
                 kv_connector_extra_config={
                     "spec_name": "FSOffloadingSpec",
                     "root_dir": str(tmp_path),
-                    "canonical_layout": True,
+                    option: value,
                 },
             ),
         ),

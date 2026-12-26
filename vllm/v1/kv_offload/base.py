@@ -938,6 +938,7 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    supports_sync_loads: ClassVar[bool] = True
     STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
     )
@@ -984,6 +985,14 @@ class OffloadingSpec(ABC):
             raise ValueError(
                 f"canonical_layout is not supported by {type(self).__name__}. "
                 "Remove canonical_layout from kv_connector_extra_config or use "
+                "a spec that supports it."
+            )
+        if not self.supports_sync_loads and int(
+            config.extra_config.get("sync_load_budget_bytes", 0)
+        ):
+            raise ValueError(
+                f"sync_load_budget_bytes is not supported by {type(self).__name__}. "
+                "Remove sync_load_budget_bytes from kv_connector_extra_config or use "
                 "a spec that supports it."
             )
         self.config = config

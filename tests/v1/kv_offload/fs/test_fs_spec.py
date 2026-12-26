@@ -73,6 +73,11 @@ def test_rejects_canonical_layout(tmp_path):
         OffloadingSpecFactory.create_spec(config)
 
 
+def test_rejects_sync_loads(tmp_path):
+    with pytest.raises(ValueError, match="sync_load_budget_bytes is not supported"):
+        _make_spec(tmp_path, sync_load_budget_bytes=1 << 30)
+
+
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])
 def test_invalid_access_mode_raises_at_construction(tmp_path, access_mode):
     with pytest.raises(ValueError, match="Invalid access_mode"):
