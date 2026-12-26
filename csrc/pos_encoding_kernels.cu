@@ -139,6 +139,14 @@ void rotary_embedding(
         "query, key and positions must have the same batch_size and seq_len");
   }
 
+  // An empty batch has nothing to rotate. query/key are updated in place, so
+  // returning early leaves them untouched and matches the empty-tensor
+  // behavior of sibling ops (RMSNorm, SiluAndMul, ...). It also avoids the
+  // host divisions by num_tokens below, which SIGFPE when num_tokens == 0.
+  if (num_tokens == 0) {
+    return;
+  }
+
   // Make sure head_size is valid for query and key
   // hidden_size = num_heads * head_size
   int query_hidden_size = query.numel() / num_tokens;
@@ -306,6 +314,13 @@ void rotary_embedding_out(
                       (!key.has_value() ||
                        (key->stride(-1) == 1 && key_out->stride(-1) == 1)),
                   "the last dimension must be contiguous");
+
+  // Same empty-batch guard as rotary_embedding above: an empty batch has
+  // nothing to rotate, so return early (leaving query_out/key_out untouched)
+  // instead of dividing by num_tokens == 0 below (SIGFPE).
+  if (num_tokens == 0) {
+    return;
+  }
 
   const int query_hidden_size = query.numel() / num_tokens;
   const int key_hidden_size = key.has_value() ? key->numel() / num_tokens : 0;
