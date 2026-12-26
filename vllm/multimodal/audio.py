@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+import threading
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
@@ -326,6 +327,9 @@ def _get_torchaudio_resampler(
     return torchaudio.transforms.Resample(orig_sr, target_sr)
 
 
+_TORCHAUDIO_RESAMPLE_LOCK = threading.Lock()
+
+
 def resample_audio_torchaudio(
     audio: npt.NDArray[np.floating],
     *,
@@ -363,7 +367,12 @@ def resample_audio_torchaudio(
     # touching OpenMP or oneDNN thread state: both poison subsequently
     # forked engine-core processes, which then segfault on their first
     # parallel CPU op.
-    with set_default_torch_num_threads(1), torch.backends.mkldnn.flags(enabled=False):
+    # Guard the global mkldnn.flags context against concurrent MM workers.
+    with (
+        _TORCHAUDIO_RESAMPLE_LOCK,
+        set_default_torch_num_threads(1),
+        torch.backends.mkldnn.flags(enabled=False),
+    ):
         resampler = _get_torchaudio_resampler(orig_sr_int, target_sr_int)
         return resampler(tensor).numpy()
 
