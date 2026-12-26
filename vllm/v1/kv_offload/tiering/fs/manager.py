@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, ClassVar
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -44,6 +45,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.fs.io import (
+    FILE_SIZE_ALIGNMENT,
     batch_load_block,
     batch_store_block,
     probe_o_direct,
@@ -51,7 +53,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_offload.base import OffloadingSpec
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
 logger = init_logger(__name__)
 
@@ -94,7 +96,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     def __init__(
         self,
-        offloading_spec: "OffloadingSpec",
+        offloading_spec: "CPUOffloadingSpec",
         parent_ctx: "ParentContext",
         tier_type: str,
         root_dir: str,
@@ -137,7 +139,13 @@ class FileSystemTierManager(SecondaryTierManager):
         # Fatal errors recorded by FS worker threads.
         self._job_errors: dict[JobId, Exception] = {}
 
-        self._block_size: int = self.block_size_bytes
+        self._row_stride: int = self.block_size_bytes
+        payload_bytes = offloading_spec.kv_payload_bytes_per_chunk
+        assert payload_bytes <= self._row_stride
+        # Pad for direct I/O, but never past the end of the CPU row.
+        self._file_size: int = min(
+            round_up(payload_bytes, FILE_SIZE_ALIGNMENT), self._row_stride
+        )
 
         # Opt in; FileMapper enables it only for a parallelism-invariant block.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -207,14 +215,14 @@ class FileSystemTierManager(SecondaryTierManager):
 
         keys = list(job_metadata.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        offsets = [int(cid) * self._row_stride for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
             record.transferred_blocks = batch_store_block(
                 paths,
                 self._primary_kv_view,
                 offsets,
-                self._block_size,
+                self._file_size,
                 self._use_o_direct,
             )
 
@@ -241,7 +249,7 @@ class FileSystemTierManager(SecondaryTierManager):
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+            offsets = [int(cid) * self._row_stride for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
             try:
@@ -249,7 +257,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     paths,
                     self._primary_kv_view,
                     offsets,
-                    self._block_size,
+                    self._file_size,
                     self._use_o_direct,
                 )
                 record.transferred_blocks = len(paths)
@@ -284,9 +292,10 @@ class FileSystemTierManager(SecondaryTierManager):
             job_id = finished.job_id
             record = self._job_records.pop(job_id)
 
+            # On partial promotion, count only files loaded before the failure.
             block_count = record.transferred_blocks
             transfer_bytes = (
-                block_count * self._block_size if block_count is not None else None
+                block_count * self._file_size if block_count is not None else None
             )
 
             if (not record.job.is_promotion) and finished.success:

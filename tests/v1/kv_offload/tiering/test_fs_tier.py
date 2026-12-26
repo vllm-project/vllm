@@ -26,6 +26,7 @@ from tests.v1.kv_offload.tiering.conftest import (
     run_eviction_and_cross_tp_restart_promotion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -108,6 +109,7 @@ def _make_offloading_spec(
         kv_cache_layout="LBNHC",
     )
     spec.blocks_per_chunk = 1
+    spec.kv_payload_bytes_per_chunk = _BLOCK_ELEMENTS * _DTYPE.itemsize
     spec.kv_events_config = OffloadingKVEventsConfig(
         enable_kv_cache_events=enable_kv_cache_events,
         self_describing_kv_events=False,
@@ -343,7 +345,7 @@ def test_store_accepts_block_published_by_another_writer(fs_tier, monkeypatch):
     assert len(results) == 1
     assert results[0].success
     # The bytes were written before the rename lost, so they count.
-    assert results[0].transfer_bytes == tier._block_size
+    assert results[0].transfer_bytes == tier._file_size
     assert os.listdir(os.path.dirname(dest)) == [os.path.basename(dest)]
     with open(dest, "rb") as f:
         assert f.read() == published
@@ -650,7 +652,7 @@ def test_store_load_data_integrity(fs_tier, monkeypatch, use_c_ext, batch_size):
     load_results = drain(tier)
     assert len(load_results) == 1
     assert load_results[0].success
-    assert load_results[0].transfer_bytes == len(keys) * tier._block_size
+    assert load_results[0].transfer_bytes == len(keys) * tier._file_size
 
     for i, cid in enumerate(load_chunk_ids):
         assert torch.allclose(tensor[cid], expected[i]), (
@@ -675,7 +677,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     results = drain(tier)
     assert len(results) == 1
     assert results[0].success
-    assert results[0].transfer_bytes == 2 * tier._block_size
+    assert results[0].transfer_bytes == 2 * tier._file_size
     with open(published, "rb") as f:
         published_bytes = f.read()
 
@@ -685,7 +687,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     results = drain(tier)
     assert len(results) == 1
     assert results[0].success
-    assert results[0].transfer_bytes == tier._block_size
+    assert results[0].transfer_bytes == tier._file_size
     with open(published, "rb") as f:
         assert f.read() == published_bytes
     assert os.path.exists(tier.file_mapper.get_file_name(key(3)))
@@ -1376,9 +1378,11 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
     def spec(tp):
         if canonical:
             return _canonical_gqa_spec(tp)
-        return _make_offloading_spec(
+        mock_spec = _make_offloading_spec(
             tp_size=tp, world_size=tp, rank=tp - 1, replicated_layout=True
         )
+        mock_spec.kv_payload_bytes_per_chunk = _BLOCK_ELEMENTS  # uint8 rows
+        return mock_spec
 
     writer_spec, reader_spec = spec(writer_tp), spec(reader_tp)
     writer_size = writer_spec.kv_bytes_per_chunk if canonical else _BLOCK_ELEMENTS
@@ -1421,12 +1425,121 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
         reader.submit_load(make_job(2, keys, [3, 2], is_promotion=True))
         results = drain(reader)
         assert len(results) == 1 and results[0].success
-        assert torch.equal(reader_tensor[[3, 2]], expected)
+        assert torch.equal(reader_tensor[[3, 2], :payload_size], expected)
         assert [Path(p).read_bytes() for p in paths] == [
             row.numpy().tobytes() for row in expected
         ]
     finally:
         reader.shutdown()
+
+
+def _open_tier_with_page_size(root_dir, monkeypatch, page_size):
+    """A tier as a host with `page_size` pages builds it, and its CPU rows."""
+    monkeypatch.setattr(TieringOffloadingSpec, "BLOCK_SIZE_ALIGNMENT", page_size)
+    spec = make_gqa_offloading_spec(1, head_size=100)
+    rows = _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
+    tier = FileSystemTierManager(
+        offloading_spec=spec,
+        parent_ctx=_parent_ctx(memoryview(rows.numpy())),
+        tier_type="fs",
+        root_dir=str(root_dir),
+    )
+    return tier, rows
+
+
+def _page_size_test_payload():
+    # K and V, 64 tokens, head_size 100, fp16: not a multiple of 4 KiB.
+    payload_size = 2 * 64 * 100 * 2
+    values = torch.arange(2 * payload_size, dtype=torch.int64).reshape(2, -1)
+    return ((values % 251) + 1).to(torch.uint8)
+
+
+@pytest.mark.parametrize("writer_page,reader_page", [(4096, 65536), (65536, 4096)])
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_files_are_shared_across_host_page_sizes(
+    tmp_path, monkeypatch, use_c_ext, writer_page, reader_page
+):
+    """Rows are padded to the host page size; files must not be, or a host with
+    larger pages takes a smaller file for a corrupt one and deletes it."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+    expected = _page_size_test_payload()
+    payload_size = expected.shape[1]
+    file_size = round_up(payload_size, 4096)
+    keys = [key(7), key(8)]
+
+    writer, rows = _open_tier_with_page_size(tmp_path, monkeypatch, writer_page)
+    try:
+        rows[:2, :payload_size] = expected
+        writer.submit_store(make_job(1, keys, [0, 1]))
+        [stored] = drain(writer)
+        paths = [writer.file_mapper.get_file_name(k) for k in keys]
+    finally:
+        writer.shutdown()
+    assert stored.success and stored.transfer_bytes == 2 * file_size
+
+    reader, rows = _open_tier_with_page_size(tmp_path, monkeypatch, reader_page)
+    try:
+        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+        reader.submit_load(make_job(2, keys, [3, 2], is_promotion=True))
+        [loaded] = drain(reader)
+    finally:
+        reader.shutdown()
+    assert loaded.success and loaded.transfer_bytes == 2 * file_size
+    assert torch.equal(rows[[3, 2], :payload_size], expected)
+    assert [os.path.getsize(p) for p in paths] == [file_size] * 2
+
+
+@pytest.mark.parametrize("reader_page", [4096, 65536])
+def test_files_padded_to_a_64k_page_still_load(tmp_path, monkeypatch, reader_page):
+    """Hosts with 64 KiB pages used to write the padded row."""
+    expected = _page_size_test_payload()
+    payload_size = expected.shape[1]
+    keys = [key(7), key(8)]
+    tier, rows = _open_tier_with_page_size(tmp_path, monkeypatch, reader_page)
+    try:
+        for k, payload in zip(keys, expected):
+            path = Path(tier.file_mapper.get_file_name(k))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload.numpy().tobytes().ljust(65536, b"\0"))
+        tier.submit_load(make_job(1, keys, [3, 2], is_promotion=True))
+        assert [r.success for r in drain(tier)] == [True]
+    finally:
+        tier.shutdown()
+    assert torch.equal(rows[[3, 2], :payload_size], expected)
+
+
+def test_file_padding_stays_within_the_cpu_row(tmp_path, monkeypatch):
+    """With pages below 4 KiB, a row can end before the next 4 KiB boundary.
+    Files are then one row long, so that I/O stays inside the row."""
+    # Buffered I/O: a row that is not a multiple of 4 KiB may not suit O_DIRECT.
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.tiering.fs.manager.probe_o_direct", lambda _dir: False
+    )
+    expected = _page_size_test_payload()
+    payload_size = expected.shape[1]
+    keys = [key(7), key(8)]
+    tier, rows = _open_tier_with_page_size(tmp_path, monkeypatch, 2048)
+    row_size = rows.shape[1]
+    try:
+        assert payload_size < row_size < round_up(payload_size, 4096)
+        rows[:2, :payload_size] = expected
+        tier.submit_store(make_job(1, keys, [0, 1]))
+        [stored] = drain(tier)
+        # Row 3 is the last one, so a longer read would pass the end of the buffer.
+        tier.submit_load(make_job(2, keys, [3, 2], is_promotion=True))
+        [loaded] = drain(tier)
+        paths = [tier.file_mapper.get_file_name(k) for k in keys]
+    finally:
+        tier.shutdown()
+    assert stored.success and stored.transfer_bytes == 2 * row_size
+    assert loaded.success and loaded.transfer_bytes == 2 * row_size
+    assert [os.path.getsize(p) for p in paths] == [row_size] * 2
+    assert torch.equal(rows[[3, 2], :payload_size], expected)
 
 
 @pytest.mark.parametrize("layout,family", [("LBNHC", "nhd"), ("LBHNC", "hnd")])
@@ -1441,8 +1554,13 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
         _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
         for spec in (old_spec, new_spec)
     ]
-    tensors[0][0].fill_(17)
-    tensors[1][0].fill_(93)
+    # Files hold the payload, without the padding of rows to the host page size.
+    payloads = [
+        tensor[:, : spec.kv_payload_bytes_per_chunk]
+        for spec, tensor in zip((old_spec, new_spec), tensors)
+    ]
+    payloads[0][0].fill_(17)
+    payloads[1][0].fill_(93)
     tiers = []
     try:
         versions = (1, canonical_mapping.CANONICAL_FORMAT_VERSION)
@@ -1472,11 +1590,11 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
             tier.submit_load(make_job(20 + i, [key(i)], [1], is_promotion=True))
             results = drain(tier)
             assert len(results) == 1 and results[0].success
-            assert torch.equal(tensors[i][1], tensors[i][0])
+            assert torch.equal(payloads[i][1], payloads[i][0])
         for i, tier in enumerate(tiers):
             for k in (key(0), key(1)):
                 assert Path(tier.file_mapper.get_file_name(k)).read_bytes() == (
-                    tensors[i][0].numpy().tobytes()
+                    payloads[i][0].numpy().tobytes()
                 )
         assert old.file_mapper.fields["canonical_format"] == f"v1-{family}"
         assert new.file_mapper.fields["canonical_format"] == f"v2-{family}"
@@ -1672,7 +1790,7 @@ def test_fs_finished_store_results(fs_tier, already_stored, expected_blocks):
     assert result.job_id == 2
     assert result.success is True
     assert result.successful_keys is None
-    assert result.transfer_bytes == expected_blocks * tier._block_size
+    assert result.transfer_bytes == expected_blocks * tier._file_size
     assert list(tier.get_finished_jobs()) == []
 
 
@@ -1714,7 +1832,7 @@ def test_fs_finished_load_results(
     expected_keys = None if successful_ids is None else tuple(map(key, successful_ids))
     assert result.successful_keys == expected_keys
     expected_transfer_bytes = (
-        expected_blocks * tier._block_size if expected_blocks is not None else None
+        expected_blocks * tier._file_size if expected_blocks is not None else None
     )
     assert result.transfer_bytes == expected_transfer_bytes
     assert list(tier.get_finished_jobs()) == []

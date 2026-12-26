@@ -4733,15 +4733,18 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     backpressure detector the bytes they wrote: a fully new batch counts in
     full, a partially published one only its new blocks, and a batch already
     on disk is not a latency sample at all."""
-    # Buffered I/O, so the small mock rows need no page alignment.
+    # Buffered I/O, so the mock rows need no page alignment.
     monkeypatch.setattr(
         "vllm.v1.kv_offload.tiering.fs.manager.probe_o_direct", lambda _dir: False
     )
     spec = MagicMock()
     spec.config = make_offloading_config()
     spec.blocks_per_chunk = 1
+    # Rows larger than files, as on a host with 64 KiB pages.
+    file_size = 4096
+    spec.kv_payload_bytes_per_chunk = file_size
     primary = CPUPrimaryTierOffloadingManager(
-        num_chunks=8, mmap_region=_mock_mmap_region(8)
+        num_chunks=8, mmap_region=_mock_mmap_region(8, row_bytes=65536)
     )
     detector = EMABackpressureDetector(high_water_s=1.0, low_water_s=0.5)
     tier = FileSystemTierManager(
@@ -4754,7 +4757,6 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     manager = TieringOffloadingManager(
         lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
     )
-    block_size = tier._block_size
 
     update_bytes: list[int] = []
     real_update = detector.update
@@ -4771,7 +4773,7 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
         path = tier.file_mapper.get_file_name(k)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
-            f.write(bytes(block_size))
+            f.write(bytes(file_size))
 
     try:
         manager.on_new_request(_CTX)
@@ -4794,8 +4796,8 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     finally:
         tier.shutdown()
 
-    assert update_bytes == [2 * block_size, block_size, 0]
-    assert write_bytes == [2 * block_size, block_size, 0]
+    assert update_bytes == [2 * file_size, file_size, 0]
+    assert write_bytes == [2 * file_size, file_size, 0]
     # The store that wrote nothing contributes no latency sample.
     assert detector._completions == 2
 
@@ -5157,6 +5159,7 @@ class TestTieringOffloadingManagerWithFsTier:
         """Construct a FileSystemTierManager wired to the given mmap region."""
         offloading_spec = MagicMock()
         offloading_spec.blocks_per_chunk = 1
+        offloading_spec.kv_payload_bytes_per_chunk = mmap.PAGESIZE
         offloading_spec.kv_events_config = OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
             self_describing_kv_events=False,
