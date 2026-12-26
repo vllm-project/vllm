@@ -36,6 +36,7 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -100,6 +101,7 @@ def _gdn_replayssm_verify_kernel(
     STATE_BF16: tl.constexpr,
     RING_FP32: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
+    IS_XPU: tl.constexpr,
 ):
     # One flat axis (grid y is capped at 65535); value tiles of a head stay
     # adjacent in launch order.
@@ -127,9 +129,20 @@ def _gdn_replayssm_verify_kernel(
     p_out = out + ((bos + o_t[:, None]) * HV + i_hv) * V + o_v[None, :]
 
     if slot == PAD_SLOT_ID:
-        tl.store(
-            p_out, tl.zeros([BT, BV], dtype=out.dtype.element_ty), mask=mask_t[:, None]
-        )
+        if IS_XPU:
+            # Intel Triton can miscompile the 2D zero constant's layout.
+            for i_t in tl.static_range(BT):
+                tl.store(
+                    out + ((bos + i_t) * HV + i_hv) * V + o_v,
+                    0,
+                    mask=i_t < n_tok,
+                )
+        else:
+            tl.store(
+                p_out,
+                tl.zeros([BT, BV], dtype=out.dtype.element_ty),
+                mask=mask_t[:, None],
+            )
         return
 
     # The trackers are page-strided views (the in-page ring trackers); `slot`
@@ -729,6 +742,7 @@ def gdn_replayssm_verify(
         STATE_FP32=state_fp32,
         STATE_BF16=state.dtype == torch.bfloat16,
         RING_FP32=ring_fp32,
+        IS_XPU=current_platform.is_xpu(),
         num_warps=4,
         num_stages=1,
     )
