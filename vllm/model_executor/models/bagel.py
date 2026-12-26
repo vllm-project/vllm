@@ -7,7 +7,7 @@ BAGEL is a unified multimodal model for image understanding and generation.
 For vLLM, we focus on the image understanding (vision-to-text) capabilities.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any, Literal, TypeAlias
 
 import torch
@@ -41,6 +41,7 @@ from vllm.utils.tensor_schema import TensorSchema
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -111,8 +112,11 @@ class BagelVisionMLP(nn.Module):
 class PositionEmbedding(nn.Module):
     """2D position embedding for vision tokens using sin-cos embeddings."""
 
+    pos_embed: torch.Tensor
+
     def __init__(self, max_num_patch_per_side: int, hidden_size: int):
         super().__init__()
+        self.grid_size = max_num_patch_per_side
         self.hidden_size = hidden_size
 
         # Create learnable 2D position embeddings (frozen sin-cos)
@@ -172,17 +176,21 @@ class PositionEmbedding(nn.Module):
         emb = np.concatenate([emb_sin, emb_cos], axis=1)
         return emb
 
-    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        """Args:
-            position_ids: Flattened position IDs, shape (N,) where each ID
-                         corresponds to a position in the flattened grid
-        Returns:
-            Position embeddings of shape (N, hidden_size)
+    def forward(self, side: int) -> torch.Tensor:
+        """Return the top-left ``side x side`` patch grid.
 
+        The embedding table is laid out row-major for the full
+        ``grid_size x grid_size`` grid, so slicing keeps the same stride
+        that indexing with ``row * grid_size + col`` would use.
         """
-        # Ensure position_ids are on the same device as pos_embed
-        position_ids = position_ids.to(self.pos_embed.device)
-        return self.pos_embed[position_ids]
+        if not 0 < side <= self.grid_size:
+            raise ValueError(
+                f"Requested patch grid side {side} does not fit the "
+                f"position embedding grid of size {self.grid_size}."
+            )
+        return self.pos_embed.view(self.grid_size, self.grid_size, -1)[
+            :side, :side
+        ].flatten(0, 1)
 
 
 class BagelProcessingInfo(BaseProcessingInfo):
@@ -315,7 +323,11 @@ class BagelMultiModalProcessor(BaseMultiModalProcessor[BagelProcessingInfo]):
     dummy_inputs=BagelDummyInputsBuilder,
 )
 class BagelForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsLoRA, SupportsPP
+    nn.Module,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+    SupportsLoRA,
+    SupportsPP,
 ):
     """BAGEL: A unified multimodal model for image understanding and generation.
 
@@ -352,6 +364,15 @@ class BagelForConditionalGeneration(
 
         self.config = config
         self.multimodal_config = multimodal_config
+
+        # Every image has the same SigLIP patch grid.
+        vit_config = config.vit_config
+        self._patch_grid_side = vit_config.image_size // vit_config.patch_size
+        self._tokens_per_image = self._patch_grid_side**2
+        self._encoder_max_token_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
 
         # Initialize language model (Qwen2)
         # Pass the llm_config from BagelConfig to initialize Qwen2 properly
@@ -432,51 +453,17 @@ class BagelForConditionalGeneration(
         self, image_input: BagelImageInputs
     ) -> tuple[torch.Tensor, ...]:
         """Process image inputs through vision encoder and connector."""
-        pixel_values = image_input["pixel_values"]
+        return tuple(self._encode_images(image_input["pixel_values"]))
 
-        # Handle potential extra batch dimension
-        # Expected shape: (batch_size * num_images, 3, H, W)
-        # But might receive: (batch_size, num_images, 3, H, W)
+    def _encode_images(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Encode image pixels into ``(batch, patches, hidden)`` token embeddings."""
+        # May receive (batch_size, num_images, 3, H, W); flatten the two dims.
         if pixel_values.ndim == 5:
-            # Flatten batch and num_images dimensions
-            batch_size, num_images, channels, height, width = pixel_values.shape
-            pixel_values = pixel_values.reshape(
-                batch_size * num_images, channels, height, width
-            )
-
-        # Get vision features from SigLIP
-        # pixel_values shape: (batch_size * num_images, 3, H, W)
+            pixel_values = pixel_values.flatten(0, 1)
         vision_features = self.vit_model(pixel_values)
-
-        # Pass through connector
         vision_embeds = self.connector(vision_features)
-
-        # Add position embeddings
-        batch_size, num_patches, hidden_size = vision_embeds.shape
-        patch_size = self.config.vit_config.patch_size
-        image_size = self.config.vit_config.image_size
-
-        # Calculate grid dimensions
-        num_patches_per_side = image_size // patch_size
-
-        # Create flattened position IDs (0 to num_patches-1)
-        # For BAGEL, we use extrapolate mode by default
-        h_coords = torch.arange(num_patches_per_side, device=vision_embeds.device)
-        w_coords = torch.arange(num_patches_per_side, device=vision_embeds.device)
-        position_ids = (
-            h_coords[:, None] * self.config.vit_max_num_patch_per_side + w_coords
-        ).flatten()
-        position_ids = position_ids.unsqueeze(0).expand(batch_size, -1).flatten()
-
-        # Add position embeddings
-        pos_embeds = self.vit_pos_embed(position_ids)
-        pos_embeds = pos_embeds.reshape(batch_size, num_patches, hidden_size)
-        # Ensure pos_embeds are on the same device as vision_embeds
-        pos_embeds = pos_embeds.to(vision_embeds.device)
-        vision_embeds = vision_embeds + pos_embeds
-
-        # Split by image
-        return tuple(vision_embeds)
+        pos_embeds = self.vit_pos_embed(self._patch_grid_side)
+        return vision_embeds + pos_embeds.to(vision_embeds.device)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         """Get multimodal embeddings from input."""
@@ -485,6 +472,156 @@ class BagelForConditionalGeneration(
             return []
 
         return self._process_image_input(image_input)
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
+
+        captured = (self.vit_model, self.connector, self.vit_pos_embed)
+        graph_safe = (
+            all(not isinstance(m, StageMissingLayer) for m in captured)
+            and all(p.device.type != "cpu" for m in captured for p in m.parameters())
+            and not any(
+                bool(getattr(m, "_fp8_dynamic_scale", False))
+                for m in self.vit_model.modules()
+            )
+            and self.vit_pos_embed.pos_embed.device.type != "cpu"
+        )
+        if graph_safe:
+            # TORCH_SDPA is safe here because SigLIP attention passes no
+            # cu_seqlens; FlashInfer and split-sequence paths assert or sync
+            # on the host.
+            layers = self.vit_model.vision_model.encoder.layers
+            if layers:
+                self_attn = getattr(layers[0], "self_attn", None)
+                attn = getattr(self_attn, "attn", None)
+                attn_backend = getattr(attn, "attn_backend", None)
+                if attn_backend is not None and attn_backend.name not in (
+                    "FLASH_ATTN",
+                    "TRITON_ATTN",
+                    "TORCH_SDPA",
+                ):
+                    graph_safe = False
+
+        # Every item has the same token count, so capture exact multiples.
+        if self._tokens_per_image <= self._encoder_max_token_budget:
+            paths = {
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_image
+                )
+            }
+        else:
+            paths = {"default": EncoderCudaGraphPathConfig()}
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.config.llm_config.hidden_size,
+            max_frames_per_video=0,
+            paths=paths,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        maximum = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min(self._tokens_per_image, maximum), maximum
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        pixel_values = mm_kwargs["pixel_values"]
+        num_images = pixel_values.shape[0]
+        if pixel_values.ndim == 5:
+            num_images *= pixel_values.shape[1]
+        return [
+            EncoderItemSpec(
+                input_size=self._tokens_per_image,
+                output_tokens=self._tokens_per_image,
+            )
+            for _ in range(num_images)
+        ]
+
+    @staticmethod
+    def _flatten_pixel_values(pixel_values: torch.Tensor) -> torch.Tensor:
+        if pixel_values.ndim == 5:
+            pixel_values = pixel_values.flatten(0, 1)
+        return pixel_values
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        pixel_values = self._flatten_pixel_values(mm_kwargs["pixel_values"])
+        if indices != list(range(pixel_values.shape[0])):
+            if indices:
+                index = torch.tensor(indices, device=pixel_values.device)
+                pixel_values = pixel_values.index_select(0, index)
+            else:
+                pixel_values = pixel_values[:0]
+        selected = dict(mm_kwargs)
+        selected["pixel_values"] = pixel_values
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        del max_frames_per_batch, path, axis_keys
+        num_images = max(1, min(max_batch_size, token_budget // self._tokens_per_image))
+        image_size = self.config.vit_config.image_size
+        pixel_values = torch.zeros(
+            (num_images, 3, image_size, image_size), device=device, dtype=dtype
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        del max_batch_size, max_frames_per_batch, path
+        pixel_values = self._flatten_pixel_values(mm_kwargs["pixel_values"])
+        device = self.vit_model.device
+        if pixel_values.device != device:
+            pixel_values = pixel_values.to(device=device, non_blocking=True)
+        return EncoderCudaGraphReplayBuffers(values={"pixel_values": pixel_values})
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        del path
+        return self._encode_images(values["pixel_values"]).flatten(0, 1)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        del path
+        return self.encoder_cudagraph_forward(mm_kwargs)
 
     def forward(
         self,
