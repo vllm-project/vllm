@@ -32,7 +32,12 @@ from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     SupportsEagle3,
 )
-from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    extract_layer_index,
+    make_layers,
+)
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -222,21 +227,20 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype
-        self.start_layer = 0
-        self.end_layer = config.num_hidden_layers
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             params_dtype=torch.float32,
             prefix=f"{prefix}.embed_tokens",
         )
-        self.layers = nn.ModuleList(
-            ErgoDecoderLayer(
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers,
+            lambda prefix: ErgoDecoderLayer(
                 vllm_config,
-                layer_id,
-                prefix=f"{prefix}.layers.{layer_id}",
-            )
-            for layer_id in range(config.num_hidden_layers)
+                extract_layer_index(prefix),
+                prefix=prefix,
+            ),
+            prefix=f"{prefix}.layers",
         )
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
