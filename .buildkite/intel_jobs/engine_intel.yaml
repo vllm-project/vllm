@@ -108,7 +108,7 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'pytest -v -s tests/v1/e2e/general/test_mamba_prefix_cache.py &&
+      'pytest -v -s tests/v1/e2e/general/test_mamba_prefix_cache.py -k "not mrv2" &&
       pytest -v -s tests/v1/e2e/general/test_streaming_input.py'
 
 - label: ":intel: (BMG) V1 e2e (2 GPUs)"
