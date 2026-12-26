@@ -188,6 +188,25 @@ def test_onednn_int8_scaled_gemm(
         )
 
 
+def test_onednn_int8_scaled_gemm_keeps_weight_scales():
+    m, n, k = 16, 256, 128
+    a = to_int8(torch.randn((m, k)) * 5)
+    b = to_int8(torch.randn((n, k)).t() * 5)
+    scale_a = torch.rand((m, 1), dtype=torch.float32) + 0.5
+    scale_b = torch.rand((1, n), dtype=torch.float32) + 0.5
+    baseline = ref_int8_scaled_mm(a, b, scale_a, scale_b, None, None, torch.bfloat16)
+
+    handler = ops.create_onednn_scaled_mm(b, scale_b, torch.bfloat16, True, False, 2)
+    # A weight reload frees the scales the handler was created with, and
+    # their memory is handed out again
+    del scale_b
+    _ = [torch.full((n,), float("nan")) for _ in range(16)]
+
+    out = torch.zeros((m, n), dtype=torch.bfloat16)
+    ops.onednn_scaled_mm(handler, a, out, scale_a, None, None, None)
+    torch.testing.assert_close(out, baseline, rtol=1e-1, atol=1e0)
+
+
 @pytest.mark.parametrize("n,k", NK_FACTORS)
 @pytest.mark.parametrize("m_list", M_FACTORS)
 @pytest.mark.parametrize("use_bias", [True, False])
