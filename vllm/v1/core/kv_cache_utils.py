@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
 
-import hashlib
 import math
 import os
 import weakref
@@ -13,6 +12,7 @@ from typing import (
     Any,
     NamedTuple,
     NewType,
+    Protocol,
     TypeAlias,
     TypeVar,
     cast,
@@ -30,9 +30,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 from vllm.v1.token_buffer import token_slice
-from vllm.v1.utils import tensor_data
 
 if TYPE_CHECKING:
+    from vllm.lora.request import LoRARequest
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
     from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
@@ -558,8 +559,24 @@ class FreeKVCacheBlockQueue:
             curr_block = curr_block.next_free_block
 
 
+class BlockHashSource(Protocol):
+    """Inputs for extra hash keys provided by `Request` and `_RequestEventContext`."""
+
+    mm_features: list["MultiModalFeatureSpec"]
+    lora_request: "LoRARequest | None"
+    cache_salt: str | None
+
+    @property
+    def has_prompt_embeds(self) -> bool: ...
+
+    def get_prompt_embeds_hash(self, start: int, end: int) -> bytes | None: ...
+
+
 def _gen_mm_extra_hash_keys(
-    request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
+    request: BlockHashSource,
+    start_token_idx: int,
+    end_token_idx: int,
+    start_mm_idx: int,
 ) -> tuple[list[Any], int]:
     """Generate extra keys related to MultiModal request for block hash
     computation. For multi-modal inputs, the extra keys are
@@ -567,7 +584,7 @@ def _gen_mm_extra_hash_keys(
     in the block and its starting offset in the block tokens.
 
     Args:
-        request: The request object.
+        request: Source of the multimodal features.
         start_token_idx: The start token index of the block.
         end_token_idx: The end token index of the block.
         start_mm_idx: The start multi-modal index of the block.
@@ -626,14 +643,14 @@ def _gen_mm_extra_hash_keys(
     return extra_keys, curr_mm_idx
 
 
-def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, ...]]:
+def _gen_lora_extra_hash_keys(request: BlockHashSource) -> list[tuple[str, ...]]:
     """Generate extra keys related to LoRA for block hash computation.
 
     The adapter path and version are included so that re-pointing a LoRA name at
     a different adapter does not reuse KV computed with the previous one.
 
     Args:
-        request: The request object.
+        request: Source of the LoRA adapter metadata.
 
     Returns:
         Return the LoRA name, path and version (if set) of the request if it is
@@ -649,42 +666,18 @@ def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, ...]]:
     return [key]
 
 
-def _gen_prompt_embeds_extra_hash_keys(
-    request: Request, start_token_idx: int, end_token_idx: int
-) -> list[tuple[str, bytes]]:
-    """Generate extra keys related to prompt embeds for block hash computation.
-
-    Args:
-        request: The request object.
-        start_token_idx: The start token index of the block.
-        end_token_idx: The end token index of the block.
-
-    Returns:
-        Return a stable hash of the block prompt embeddings if prompt embeds
-        are present. Return empty list otherwise.
-
-    """
-    if request.prompt_embeds is None:
-        return []
-    block_range = (start_token_idx, end_token_idx)
-    embeds_hash = request._prompt_embeds_per_block_hashes.get(block_range)
-    if embeds_hash is None:
-        block_prompt_embeds = request.prompt_embeds[start_token_idx:end_token_idx]
-        # Hash prompt embeds once per block and cache on request
-        embeds_hash = hashlib.sha256(tensor_data(block_prompt_embeds)).digest()
-        request._prompt_embeds_per_block_hashes[block_range] = embeds_hash
-    return [("prompt_embeds", embeds_hash)]
-
-
 def generate_block_hash_extra_keys(
-    request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
+    request: BlockHashSource,
+    start_token_idx: int,
+    end_token_idx: int,
+    start_mm_idx: int,
 ) -> tuple[tuple[Any, ...] | None, int]:
     """Generate extra keys for the block hash. The extra keys can come from
     the multi-modal inputs, request specific metadata (e.g., LoRA names), and
     hashed data from prompt embeddings.
 
     Args:
-        request: The request object.
+        request: The live request or its offloading event context.
         start_token_idx: The start token index of the block.
         end_token_idx: The end token index of the block.
         start_mm_idx: The start multi-modal index of the block.
@@ -703,13 +696,10 @@ def generate_block_hash_extra_keys(
         if (start_token_idx == 0 and request.cache_salt)
         else []
     )
-    prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
-        request, start_token_idx, end_token_idx
-    )
-
-    extra_keys: list[Any] = (
-        lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
-    )
+    extra_keys: list[Any] = lora_extra_keys + mm_extra_keys + cache_salt_keys
+    digest = request.get_prompt_embeds_hash(start_token_idx, end_token_idx)
+    if digest is not None:
+        extra_keys.append(("prompt_embeds", digest))
 
     if not extra_keys:
         return None, new_start_mm_idx
@@ -1124,7 +1114,7 @@ def frontend_block_hashes(
 
 
 def generate_lookahead_block_hash_extra_keys(
-    request: Request,
+    request: BlockHashSource,
     start_token_idx: int,
     end_token_idx: int,
     hash_end_token_idx: int,

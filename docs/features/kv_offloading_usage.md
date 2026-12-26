@@ -206,6 +206,23 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
 
+## Extra keys in self-describing KV events
+
+`BlockStored.extra_keys` contains one entry per announced hash,
+using the GPU event format for LoRA names, multimodal identifiers and relative
+offsets, the cache salt on the first block, and prompt-embedding digests.
+With lookahead hashing enabled, multimodal offsets and prompt-embedding
+digests cover the same lookahead window as GPU events. These fields remain
+available when an asynchronous store completes after its request is released.
+Recurrent checkpoints carry only the final block's extra keys and lookahead
+tokens. If the checkpoint omits the first block, it also drops the cache salt.
+Sliding-window and chunked-local stores report extra keys only for
+the blocks after the last null page. If the connector did not capture the
+windowed store, it emits a placeholder. Placeholder events carry no tokens,
+parent hash, or namespace metadata.
+For salted namespaces, enable `self_describing_kv_events` in the vLLM deployment.
+Event consumers must ignore placeholder stores when matching salted prefixes.
+
 ## Canonical Layout
 
 By default, each worker copies its own GPU page to the CPU tier unchanged, so an offloaded block is stored in whatever form that worker happens to hold it.

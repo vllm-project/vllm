@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import hashlib
 import weakref
 from dataclasses import replace
 from functools import partial
 from types import MethodType, SimpleNamespace
-from unittest.mock import MagicMock
 
 import msgspec
 import pytest
@@ -36,7 +36,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
 )
-from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
+from vllm.lora.request import LoRARequest
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    get_request_block_hasher,
+    init_none_hash,
+    maybe_convert_block_hash,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -96,12 +105,13 @@ def _wire_hash(block_hash: BlockHash):
 
 
 def _request(*, block_hashes: list[BlockHash], token_count: int, req_id: str = "req"):
-    req = MagicMock()
-    req.request_id = req_id
-    req.block_hashes = block_hashes
-    req.all_token_ids = list(range(1, token_count + 1))
-    req.lora_request = None
-    return req
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=list(range(1, token_count + 1)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=block_hashes,
+    )
 
 
 def _group_config(
@@ -220,7 +230,7 @@ def _removed_event(
 
 
 def _lookup_chunk() -> tuple[
-    OffloadingEventsTracker, MagicMock, GroupOffloadConfig, OffloadKey
+    OffloadingEventsTracker, Request, GroupOffloadConfig, OffloadKey
 ]:
     tracker = _tracker()
     req = _request(block_hashes=[_hash(0)], token_count=4)
@@ -419,6 +429,188 @@ def test_store_uses_snapshot_or_request_context_for_removal(record_snapshot):
     assert key not in tracker._pending_event_metadata
 
 
+@pytest.mark.parametrize("record_snapshot", [False, True])
+@pytest.mark.parametrize("with_lora", [False, True])
+@pytest.mark.parametrize("source", ["salt", "multimodal", "embeddings"])
+@pytest.mark.cpu_test
+def test_store_preserves_extra_keys_after_request_freed(
+    record_snapshot, with_lora, source
+):
+    """Async stores retain each block's namespace after Request cleanup."""
+    block_hashes = [_hash(i) for i in range(4)]
+    embeddings = torch.arange(32, dtype=torch.float32).reshape(16, 2)
+    adapter = ("adapter",) if with_lora else ()
+    extras: list[tuple[object, ...]]
+    if source == "salt":
+        extras = [("salt",), (), (), ()]
+    elif source == "multimodal":
+        extras = [(("img0", 1),), (("img1", 2),), (("img1", -2),), (("img1", -6),)]
+    else:
+        extras = [
+            (hashlib.sha256(embeddings[i : i + 4].numpy().tobytes()).digest(),)
+            for i in range(0, 16, 4)
+        ]
+    expected = [adapter + extra or None for extra in extras]
+
+    request = Request(
+        request_id="extra-keys",
+        prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=block_hashes,
+        cache_salt="salt" if source == "salt" else None,
+        lora_request=LoRARequest("adapter", 7, "/adapter") if with_lora else None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                None,
+                "image",
+                identifier,
+                PlaceholderRange(
+                    offset, length, is_embed=torch.ones(length, dtype=torch.bool)
+                ),
+            )
+            for identifier, offset, length in [("img0", 1, 2), ("img1", 6, 8)]
+        ]
+        if source == "multimodal"
+        else None,
+        prompt_embeds=embeddings if source == "embeddings" else None,
+    )
+    mask_refs = [
+        weakref.ref(feature.mm_position.is_embed)
+        for feature in request.mm_features
+        if feature.mm_position.is_embed is not None
+    ]
+    group = _group_config(block_size=4, blocks_per_chunk=2)
+    tracker = _tracker()
+    tracker.on_new_request(request, (group,))
+    assert all(ref() is not None for ref in mask_refs)
+    keys = [make_offload_key(block_hashes[i], 0) for i in (1, 3)]
+    positions = [(chunk_idx + 1) * 8 for chunk_idx in range(len(keys))]
+    for chunk_idx, key in enumerate(keys):
+        if record_snapshot:
+            tracker.record_store(request, group, chunk_idx, key)
+    tracker.on_request_removed(request.request_id)
+    request_ref = weakref.ref(request)
+    embeddings_ref = weakref.ref(embeddings)
+    del request, embeddings
+    gc.collect()
+    assert request_ref() is None
+    assert embeddings_ref() is None
+    assert all(ref() is None for ref in mask_refs)
+
+    stores = list(
+        tracker.take_events(
+            [
+                OffloadingEvent(
+                    keys=keys,
+                    medium=Medium.CPU,
+                    removed=False,
+                    req_id="extra-keys",
+                    positions=positions,
+                    removal_expected=True,
+                )
+            ]
+        )
+    )
+    assert [event.extra_keys for event in stores] == [expected[:2], expected[2:]]
+    assert [event.lora_id for event in stores] == [7 if with_lora else None] * 2
+    [removed] = tracker.take_events([_removed_event(keys)])
+    assert removed.block_hashes == [_wire_hash(h) for h in block_hashes]
+
+
+@pytest.mark.parametrize("resumable", [True, False], ids=["resumable", "truncated"])
+@pytest.mark.cpu_test
+def test_placeholder_store_skips_prompt_embedding_snapshot(resumable):
+    # A meta tensor has a shape but no data, so reading it to hash would fail.
+    request = Request(
+        "placeholder",
+        None,
+        SamplingParams(max_tokens=1),
+        None,
+        prompt_embeds=torch.empty(4, 2, device="meta"),
+        block_hashes=[_hash(0)],
+        resumable=resumable,
+    )
+    if not resumable:
+        request.kv_transfer_params = {"_p_side_truncated": True}
+    tracker = _tracker()
+    tracker.on_new_request(request, (_group_config(),))
+    key = make_offload_key(request.block_hashes[0], 0)
+    [stored] = tracker.take_events(
+        [_stored_event([key], req_id=request.request_id, positions=[4])]
+    )
+    assert stored.block_size == 0
+    assert stored.extra_keys is None
+
+
+@pytest.mark.cpu_test
+def test_store_after_decode_hashes_partial_and_empty_embedding_slices():
+    init_none_hash(sha256)
+    embeddings = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    request = Request(
+        "decode",
+        None,
+        SamplingParams(max_tokens=5),
+        None,
+        prompt_embeds=embeddings,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    tracker = _tracker()
+    tracker.on_new_request(request, (_group_config(blocks_per_chunk=2),))
+    request.append_output_token_ids([4, 5, 6, 7, 8])
+    key = make_offload_key(request.block_hashes[-1], 0)
+    tracker.on_request_removed(request.request_id)
+    del request
+
+    [stored] = tracker.take_events(
+        [_stored_event([key], req_id="decode", positions=[8])]
+    )
+    assert stored.extra_keys == [
+        (hashlib.sha256(embeddings.numpy().tobytes()).digest(),),
+        (hashlib.sha256(b"").digest(),),
+    ]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("mamba", [False, True])
+@pytest.mark.cpu_test
+def test_extra_keys_align_with_complete_and_partial_checkpoint_hashes(partial, mamba):
+    tracker = _tracker()
+    request = Request(
+        request_id="checkpoint-extra-keys",
+        prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=[_hash(i) for i in range(4)],
+        cache_salt="salt",
+        lora_request=LoRARequest("adapter", 7, "/adapter"),
+        mm_features=[
+            MultiModalFeatureSpec(
+                None, "image", "image", PlaceholderRange(offset=6, length=8)
+            )
+        ],
+    )
+    group = _group_config(
+        block_size=8, blocks_per_chunk=2, tokens_per_hash=4, mamba=mamba
+    )
+    boundary = 12 if partial else 16
+    key = make_offload_key(request.block_hashes[boundary // 4 - 1], 0)
+    expected: list[tuple[object, ...]]
+    if partial:
+        tracker.record_partial_store(request, group, boundary, key)
+        expected = [
+            ("adapter", "salt"),
+            ("adapter", ("image", 2)),
+            ("adapter", ("image", -2)),
+        ]
+    else:
+        tracker.record_store(request, group, 0, key)
+        expected = [("adapter", ("image", 6), "salt"), ("adapter", ("image", -2))]
+    [stored] = tracker.take_events([_stored_event([key])])
+    assert stored.extra_keys == (expected[-1:] if mamba else expected)
+    assert len(stored.extra_keys) == len(stored.block_hashes)
+
+
 def test_mamba_store_uses_request_context():
     block_hashes = [_hash(i) for i in range(4)]
     request = Request(
@@ -457,6 +649,8 @@ def _real_request(
     req_id: str,
     token_ids: list[int],
     block_hashes: list[BlockHash],
+    *,
+    cache_salt: str | None = None,
 ) -> Request:
     return Request(
         request_id=req_id,
@@ -464,6 +658,7 @@ def _real_request(
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
         block_hashes=block_hashes,
+        cache_salt=cache_salt,
     )
 
 
@@ -752,7 +947,7 @@ def test_take_events_publishes_routable_block_stored():
             assert event.parent_block_hash == _wire_hash(_hash(i - 1))
         assert event.lora_id is None
         assert event.lora_name is None
-        assert event.extra_keys is None
+        assert event.extra_keys == [None]
         assert event.group_idx == 0
         assert event.kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
         assert event.kv_cache_spec_sliding_window is None
@@ -777,7 +972,7 @@ def test_promotion_emits_full_cpu_stored_event():
     assert event.block_size == 4
     assert event.lora_id is None
     assert event.lora_name is None
-    assert event.extra_keys is None
+    assert event.extra_keys == [None]
     assert event.group_idx == 0
     assert event.kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
     assert event.kv_cache_spec_sliding_window is None
@@ -1098,7 +1293,7 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
         )
         assert event.ownership == "kvcr"
         assert event.block_size == 1600
-        assert event.token_ids == req.all_token_ids
+        assert event.token_ids == list(req.all_token_ids)
         assert event.block_hashes == [_wire_hash(_hash(0))]
 
     primary.complete_store(
@@ -1530,7 +1725,7 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
         [_stored_event([key], ownership="kvcr", removal_expected=True)]
     )
     assert inventory.block_size == 1600
-    assert inventory.token_ids == req.all_token_ids
+    assert inventory.token_ids == list(req.all_token_ids)
     assert old_cleanup == []
     assert primary.lookup([key], ctx)[0] is LookupResult.HIT_PENDING
     primary.complete_store(
@@ -1621,11 +1816,11 @@ def test_reoffload_preserves_secondary_residency(record_method, position):
     assert key not in tracker._pending_event_metadata
 
 
-def _windowed_chunk():
+def _windowed_chunk(*, cache_salt: str | None = None):
     """A windowed chunk of four blocks: its tracker, a function that captures
     a store of it, the raw event of a CPU store, its key and its hashes."""
     block_hashes = [_hash(i) for i in range(4)]
-    req = _real_request("req", list(range(16)), block_hashes)
+    req = _real_request("req", list(range(16)), block_hashes, cache_salt=cache_salt)
     group_config = _group_config(blocks_per_chunk=4, sliding_window_size_in_chunks=1)
     key = make_offload_key(block_hashes[3], group_config.group_idx)
     tracker = _tracker()
@@ -1633,6 +1828,18 @@ def _windowed_chunk():
     record_store = partial(tracker.record_store, req, group_config, 0, key)
     stored = _stored_event([key], removal_expected=True, req_id="req", positions=[16])
     return tracker, record_store, stored, key, [_wire_hash(h) for h in block_hashes]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("live_suffix_start", [0, 2])
+def test_windowed_store_keeps_salt_only_on_the_first_block(live_suffix_start):
+    tracker, record_store, stored, _, hashes = _windowed_chunk(cache_salt="salt")
+    record_store(live_suffix_start)
+    [event] = tracker.take_events([stored])
+
+    assert isinstance(event, BlockStored)
+    assert event.block_hashes == hashes[live_suffix_start:]
+    assert event.extra_keys == [("salt",), None, None, None][live_suffix_start:]
 
 
 def test_windowed_restore_keeps_hashes_another_tier_announces():
@@ -1867,33 +2074,93 @@ def test_tier_without_backpressure_stays_unconfigured():
 
 
 @pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("mamba", [False, True])
+@pytest.mark.parametrize("source", ["multimodal", "embeddings"])
 @pytest.mark.cpu_test
-def test_events_preserve_lookahead_tokens(partial):
-    from vllm import SamplingParams
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.request import Request
-
+def test_lookahead_events_match_gpu(partial, mamba, source):
+    """Each announced hash carries the GPU event's lookahead and extra keys."""
     init_none_hash(sha256)
+    lookahead = 5
     tracker = _tracker()
-    tracker.num_hash_lookahead_tokens = 5
+    tracker.num_hash_lookahead_tokens = lookahead
+    block_size, hash_size = 8, 4
+    group = _group_config(
+        block_size=block_size,
+        blocks_per_chunk=2,
+        tokens_per_hash=hash_size,
+        mamba=mamba,
+    )
+    end = 12 if partial else 16
+    step = hash_size if partial else block_size
+    token_ids = list(range(21))
     req = Request(
         "lookahead",
-        list(range(21)),
+        token_ids,
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(4, sha256, 5),
+        # Starts in the first block's lookahead and belongs to the next block too.
+        mm_features=[
+            MultiModalFeatureSpec(
+                None,
+                "image",
+                f"image-{offset}",
+                PlaceholderRange(offset=offset, length=1),
+            )
+            for offset in (step, end)
+        ]
+        if source == "multimodal"
+        else None,
+        prompt_embeds=torch.arange(42, dtype=torch.float32).reshape(21, 2)
+        if source == "embeddings"
+        else None,
+        block_hasher=get_request_block_hasher(hash_size, sha256, lookahead),
     )
-    group = _group_config(block_size=8, blocks_per_chunk=2, tokens_per_hash=4)
-    end = 12 if partial else 16
-    key = make_offload_key(req.block_hashes[end // 4 - 1], 0)
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=hash_size,
+        enable_kv_cache_events=True,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    blocks = pool.get_new_blocks(end // step)
+    checkpoint_hash = req.block_hashes[end // hash_size - 1]
+    key = make_offload_key(checkpoint_hash, 0)
     if partial:
+        for boundary, block in zip(range(step, end + 1, step), blocks):
+            pool.cache_partial_block(req, block, boundary, 0, block_size)
         tracker.record_partial_store(req, group, end, key)
+        raw_event = _stored_event([key])
     else:
-        tracker.record_store(req, group, 0, key)
-    [event] = tracker.take_events([_stored_event([key])])
-    step = 4 if partial else 8
-    assert event.token_ids == list(range(end))
-    assert event.lookahead_token_ids == [
-        list(range(i, i + 5)) for i in range(step, end + 1, step)
+        pool.cache_full_blocks(req, blocks, 0, len(blocks), block_size, 0)
+        tracker.on_new_request(req, (group,))
+        raw_event = OffloadingEvent(
+            keys=[key],
+            medium=Medium.CPU,
+            removed=False,
+            req_id=req.request_id,
+            positions=[end],
+        )
+    del req
+    [cpu_event] = tracker.take_events([raw_event])
+    expected: dict[bytes | int, tuple[tuple[object, ...] | None, list[int]]] = {}
+    for event in pool.take_events():
+        assert isinstance(event, BlockStored)
+        assert event.extra_keys is not None and event.lookahead_token_ids is not None
+        expected.update(
+            zip(
+                event.block_hashes,
+                zip(event.extra_keys, event.lookahead_token_ids, strict=True),
+                strict=True,
+            )
+        )
+    assert isinstance(cpu_event, BlockStored)
+    assert cpu_event.block_hashes == (
+        [_wire_hash(checkpoint_hash)] if mamba else list(expected)
+    )
+    assert cpu_event.token_ids == ([] if mamba else token_ids[:end])
+    assert cpu_event.extra_keys == [
+        expected[block_hash][0] for block_hash in cpu_event.block_hashes
+    ]
+    assert cpu_event.lookahead_token_ids == [
+        expected[block_hash][1] for block_hash in cpu_event.block_hashes
     ]

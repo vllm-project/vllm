@@ -2337,7 +2337,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     end = len(group_state.block_ids)
                     if limit is not None:
                         group_config = self.config.kv_group_configs[config_group_idx]
-                        limit_chunks = limit // group_config.tokens_per_chunk
+                        # A handoff can still read the block containing the
+                        # partial prompt tail after the request finishes.
+                        limit_chunks = (
+                            cdiv(limit, group_config.tokens_per_chunk)
+                            if self.config.supports_partial_tail
+                            else limit // group_config.tokens_per_chunk
+                        )
                         end = min(end, limit_chunks * blocks_per_chunk)
                     block_ids = group_state.block_ids
                     start = self._first_live_block_idx(drain_status, config_group_idx)

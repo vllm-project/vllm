@@ -133,6 +133,24 @@ class MockSubscriber:
         """Clean up resources."""
         self.sub.close()
 
+    def replay_stored_events(self, endpoint: str) -> list[BlockStored]:
+        stored: list[BlockStored] = []
+        with self.ctx.socket(zmq.DEALER) as replay:
+            replay.setsockopt(zmq.LINGER, 0)
+            replay.connect(endpoint)
+            replay.send_multipart([b"", (0).to_bytes(8, "big")])
+            while True:
+                assert replay.poll(10_000), "Timed out waiting for event replay"
+                _, topic, sequence, payload = replay.recv_multipart()
+                if sequence == b"\xff" * 8:
+                    return stored
+                assert topic == self.topic_bytes
+                stored.extend(
+                    event
+                    for event in self.decoder.decode(payload).events
+                    if isinstance(event, BlockStored)
+                )
+
 
 def _wait_for_prefix_cache_reset(llm: LLM, reset_connector: bool = False) -> None:
     """Wait for async offload transfers to finish so prefix cache can reset.
@@ -338,6 +356,193 @@ def test_cpu_offloading(
         if subscriber is not None:
             subscriber.close()
         del llm
+
+
+@pytest.fixture
+def offload_event_replay(monkeypatch, reserve_ports):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    port, replay_port = reserve_ports(2)
+    config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=f"tcp://*:{port}",
+        replay_endpoint=f"tcp://*:{replay_port}",
+        topic="salted-offload",
+    )
+    subscriber = MockSubscriber(f"tcp://127.0.0.1:{port}", topic=config.topic)
+
+    def replay() -> list[BlockStored]:
+        return subscriber.replay_stored_events(f"tcp://127.0.0.1:{replay_port}")
+
+    try:
+        yield config, replay
+    finally:
+        subscriber.close()
+
+
+def test_self_describing_offload_events_preserve_cache_salt(offload_event_replay):
+    """Real inference publishes each salted CPU root in its GPU namespace."""
+    kv_events_config, replay = offload_event_replay
+    llm = None
+    try:
+        llm = LLM(
+            model="facebook/opt-125m",
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            block_size=16,
+            gpu_memory_utilization=0.2,
+            kv_cache_memory_bytes=8 << 20,
+            attention_config={"backend": "TRITON_ATTN"},
+            enforce_eager=True,
+            enable_prefix_caching=True,
+            kv_events_config=kv_events_config,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "cpu_bytes_to_use": 16 << 20,
+                    "blocks_per_chunk": 2,
+                    "self_describing_kv_events": True,
+                },
+            ),
+        )
+        for salt in ("session-a", "session-b"):
+            llm.generate(
+                TokensPrompt(prompt_token_ids=list(range(100, 165)), cache_salt=salt),
+                SamplingParams(temperature=0, min_tokens=4, max_tokens=4),
+                use_tqdm=False,
+            )
+            _wait_for_prefix_cache_reset(llm)
+        stored = []
+        roots = []
+
+        def capture_roots():
+            nonlocal stored, roots
+            stored = replay()
+            roots = [
+                event
+                for event in stored
+                if event.medium == "CPU"
+                and event.parent_block_hash is None
+                and event.block_size > 0
+            ]
+            return len(roots) >= 2
+
+        _poll_until(capture_roots, timeout_s=10, what="both CPU root stores")
+        assert len({event.block_hashes[0] for event in roots}) == 2
+        gpu_extra_keys: dict[bytes | int, tuple[object, ...] | None] = {}
+        for event in stored:
+            if event.medium == "GPU":
+                assert event.extra_keys is not None
+                gpu_extra_keys.update(
+                    zip(event.block_hashes, event.extra_keys, strict=True)
+                )
+        root_extra_keys: set[tuple[object, ...] | None] = set()
+        for event in roots:
+            assert event.extra_keys is not None
+            assert event.extra_keys == [gpu_extra_keys[h] for h in event.block_hashes]
+            root_extra_keys.add(event.extra_keys[0])
+        assert root_extra_keys == {
+            ("session-a",),
+            ("session-b",),
+        }
+    finally:
+        if llm is not None:
+            llm.llm_engine.engine_core.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_windowed_offload_events_drop_trimmed_cache_salt(offload_event_replay):
+    """A windowed CPU store must not move block zero's salt onto block two."""
+    kv_events_config, replay = offload_event_replay
+    # Gemma's 512-token window retains the last two blocks of a four-block
+    # chunk. Defer the store until the second request hits the GPU prefix.
+    block_size = 256
+    chunk_size = 4 * block_size
+    llm = LLM(
+        model="google/gemma-3-1b-it",
+        max_model_len=2048,
+        max_num_seqs=1,
+        block_size=block_size,
+        gpu_memory_utilization=0.5,
+        enforce_eager=True,
+        disable_hybrid_kv_cache_manager=False,
+        enable_prefix_caching=True,
+        kv_events_config=kv_events_config,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 500 << 20,
+                "blocks_per_chunk": 4,
+                "store_threshold": 2,
+                "self_describing_kv_events": True,
+            },
+        ),
+    )
+    try:
+        params = SamplingParams(max_tokens=1, temperature=0)
+        tokens = list(range(100, 100 + chunk_size + 4))
+        salts = ("session-a", "session-b")
+        for salt in salts:
+            for ids, expected_hit in ((tokens, 0), (tokens + [tokens[0]], chunk_size)):
+                [output] = llm.generate(
+                    TokensPrompt(prompt_token_ids=ids, cache_salt=salt),
+                    params,
+                    use_tqdm=False,
+                )
+                assert output.num_cached_tokens == expected_hit
+            _wait_for_prefix_cache_reset(llm)
+
+        # Advance the scheduler to publish the last asynchronous stores.
+        llm.generate(TokensPrompt(prompt_token_ids=[0]), params, use_tqdm=False)
+        # Groups share the chunk's final hash even when the window drops
+        # leading blocks. Match stores without assuming a group count or order.
+        gpu: dict[tuple[int | None, bytes | int], BlockStored] = {}
+        cpu: dict[tuple[int | None, bytes | int], BlockStored] = {}
+
+        def captured():
+            for event in replay():
+                if not event.block_hashes:
+                    continue
+                key = (event.group_idx, event.block_hashes[-1])
+                if event.medium == "GPU":
+                    gpu[key] = event
+                elif event.medium == "CPU":
+                    cpu[key] = event
+            return len({h for _, h in gpu}) == len(salts) and gpu.keys() == cpu.keys()
+
+        _poll_until(captured, timeout_s=10, what="salted CPU and GPU stores")
+        roots = {
+            h: e
+            for (_, h), e in gpu.items()
+            if e.kv_cache_spec_kind == "full_attention"
+        }
+        assert len(roots) == len(salts)
+        root_salts: set[tuple[object, ...] | None] = set()
+        windowed: set[bytes | int] = set()
+        for (group, last_hash), event in gpu.items():
+            stored = cpu[group, last_hash]
+            assert stored.block_hashes == event.block_hashes
+            assert stored.extra_keys == event.extra_keys
+            assert stored.kv_cache_spec_kind == event.kv_cache_spec_kind
+            if event.kv_cache_spec_kind == "full_attention":
+                assert len(event.block_hashes) == 4
+                assert event.extra_keys is not None
+                root_salts.add(event.extra_keys[0])
+                assert event.extra_keys[1:] == [None, None, None]
+            else:
+                assert event.kv_cache_spec_kind == "sliding_window"
+                hashes = roots[last_hash].block_hashes
+                assert stored.block_hashes == hashes[2:]
+                assert stored.parent_block_hash == hashes[1]
+                assert stored.extra_keys == [None, None]
+                windowed.add(last_hash)
+        assert root_salts == {(salt,) for salt in salts}
+        assert windowed == roots.keys()
+    finally:
+        llm.llm_engine.engine_core.shutdown()
 
 
 def _sliding_window_partial_chunk_test(
