@@ -95,6 +95,10 @@ else:
 
 logger = init_logger(__name__)
 
+# KV connectors that move ReplaySSM Mamba pages whole, only for hashed blocks
+# whose step finished.
+_REPLAYSSM_KV_CONNECTORS = ("SimpleCPUOffloadConnector",)
+
 _QWEN3_5_ARCHITECTURES = frozenset(
     {
         "Qwen3_5ForCausalLM",
@@ -4353,10 +4357,25 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
-            )
+            # A ReplaySSM Mamba page holds the whole state, rings and trackers
+            # included, and a block-end page is canonical once the step that
+            # produced it is postprocessed. SimpleCPUOffloadConnector copies
+            # whole pages of hashed blocks after the step's KV finalize, so a
+            # loaded block is the page a local prefix-cache hit would reuse.
+            # Other connectors split pages into named state components or send
+            # a request's running state, which ReplaySSM pages do not support.
+            unsupported = [
+                name
+                for name in self.kv_transfer_config.connector_names()
+                if name not in _REPLAYSSM_KV_CONNECTORS
+            ]
+            if unsupported:
+                raise ValueError(
+                    "--use-replayssm supports only "
+                    f"{', '.join(_REPLAYSSM_KV_CONNECTORS)} among KV connectors "
+                    "(no P/D disaggregation or other KV cache offload); got "
+                    f"{', '.join(unsupported)}"
+                )
         return self
 
 
