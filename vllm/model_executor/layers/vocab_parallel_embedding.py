@@ -20,6 +20,7 @@ from vllm.distributed import (
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
+    register_batch_invariant_matmul_warmup,
 )
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -74,6 +75,7 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             layer.cpu_linear = None
         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
             maybe_use_skinny_gemm(layer)
+        register_batch_invariant_matmul_warmup(layer)
 
     def apply(
         self,
