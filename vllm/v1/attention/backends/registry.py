@@ -52,6 +52,7 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     TRITON_FLASH_ATTN = (
         "vllm.v1.attention.backends.triton_flash_attn.TritonFlashAttentionBackend"
     )
+    TRITON_FA2 = "vllm.v1.attention.backends.triton_fa2.TritonFA2Backend"
     ROCM_ATTN = "vllm.v1.attention.backends.rocm_attn.RocmAttentionBackend"
     ROCM_SEGMENTED_ATTN = (
         "vllm.v1.attention.backends.rocm_segmented_attn.RocmSegmentedAttentionBackend"
