@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels for Qwen4Exp QSA index selection."""
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.envs as envs
@@ -12,6 +14,12 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
 from vllm.utils.math_utils import round_up
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+    from .qsa_grouped_prefill import QSALocalTopK
+
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
@@ -706,6 +714,9 @@ def qsa_select_paged_prefill(
     block_indices: torch.Tensor,
     max_seq_len: int,
     topk_backend: str = "auto",
+    *,
+    tp_group: "GroupCoordinator | None" = None,
+    local_topk: "QSALocalTopK | None" = None,
 ) -> None:
     """Score and select compressed prefill blocks in bounded chunks.
 
@@ -723,6 +734,9 @@ def qsa_select_paged_prefill(
         block_indices: Compressed-index output buffer.
         max_seq_len: Longest context length in the batch this step.
         topk_backend: One of QSA_TOPK_BACKENDS.
+        tp_group: Optional group owning disjoint query rows with replicated K.
+        local_topk: With a TP group, hand off just its local rows for direct
+            exchange. The rest of block_indices is then undefined.
 
     """
     assert token_topk % compress_ratio == 0
@@ -745,8 +759,17 @@ def qsa_select_paged_prefill(
         (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
     )
 
-    for query_start in range(0, rows, rows_per_chunk):
-        query_end = min(query_start + rows_per_chunk, rows)
+    first, last = 0, rows
+    local_indices = block_indices
+    if tp_group is not None:
+        local_rows = triton.cdiv(rows, tp_group.world_size)
+        first = tp_group.rank_in_group * local_rows
+        last = min(first + local_rows, rows)
+        # Reuse the destination until the out-of-place gather completes.
+        local_indices = block_indices[:local_rows]
+
+    for query_start in range(first, last, rows_per_chunk):
+        query_end = min(query_start + rows_per_chunk, last)
         query_slice = slice(query_start, query_end)
         logits = _prefill_logits(
             q,
@@ -765,11 +788,19 @@ def qsa_select_paged_prefill(
             visible_blocks[query_slice],
             token_topk,
             compress_ratio,
-            block_indices[query_slice],
+            local_indices[query_start - first : query_end - first],
             topk_workspace,
             topk_backend,
             prefill=True,
         )
+        del logits
+
+    if tp_group is not None:
+        del logits_workspace, topk_workspace
+        if local_topk is not None:
+            local_topk.indices = local_indices
+        else:
+            block_indices.copy_(tp_group.all_gather(local_indices, dim=0)[:rows])
 
 
 __all__ = [

@@ -1717,8 +1717,14 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
 
 @requires_qsa_kernels
 @create_new_process_for_each_test("spawn")
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> None:
+@pytest.mark.parametrize(
+    ("fp8", "unsharded_rows"),
+    [(False, None), (True, None), (False, 4096)],
+    ids=["bf16", "fp8", "grouped-prefill"],
+)
+def test_qsa_sparse_attention_warmup_covers_different_cache_pools(
+    fp8: bool, unsharded_rows: int | None
+) -> None:
     """Host and device pool sizes must reuse the warmed logical-index kernel."""
     from vllm.triton_utils import triton
 
@@ -1761,13 +1767,16 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
         v_scale=v_scale,
     ) * torch.sigmoid(gate_view)
 
-    qsa_ops.warmup_qsa_sparse_paged_attention(
+    profiles = qsa_ops.warmup_qsa_sparse_paged_attention(
         warmup_cache,
         block_table,
         num_query_heads=24,
         block_topk=8,
         compress_ratio=4,
+        prefill_min_rows=unsharded_rows,
     )
+    if unsharded_rows is not None:
+        assert len(profiles) == 1
 
     def fail_compile(**kwargs):
         pytest.fail(f"QSA compiled after warmup: {kwargs.get('fn')}")
@@ -1791,6 +1800,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
                 output_gate=gate_view,
                 positions=positions,
                 compress_ratio=4,
+                unsharded_rows=unsharded_rows,
             )
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
@@ -3139,3 +3149,318 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+@pytest.mark.parametrize(
+    "rows,seq_len,dtype,heads,topk,ratio,enabled,expected",
+    [
+        (4096, 65536, torch.bfloat16, 4, 2048, 4, True, True),
+        (8192, 131072, torch.bfloat16, 4, 2048, 4, True, True),
+        (799, 131072, torch.bfloat16, 4, 2048, 4, True, False),
+        (4095, 65536, torch.bfloat16, 4, 2048, 4, True, False),
+        (4096, 65535, torch.bfloat16, 4, 2048, 4, True, False),
+        (8192, 131072, torch.float8_e4m3fn, 4, 2048, 4, True, False),
+        (8192, 131072, torch.bfloat16, 8, 2048, 4, True, False),
+        (8192, 131072, torch.bfloat16, 4, 1024, 4, True, False),
+        (8192, 131072, torch.bfloat16, 4, 2048, 2, True, False),
+        (8192, 131072, torch.bfloat16, 4, 2048, 4, False, False),
+    ],
+)
+def test_qsa_tp_prefill_keeps_unmeasured_workloads_replicated(
+    rows, seq_len, dtype, heads, topk, ratio, enabled, expected
+) -> None:
+    q = torch.empty((rows, heads, 128), dtype=dtype, device="meta")
+    assert (
+        qsa_indexer._use_tp_prefill_sharding(enabled, q, seq_len, topk, ratio)
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype,expected", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)]
+)
+def test_qsa_tp_prefill_early_chunk_keeps_indexer_dtype_guard(dtype, expected):
+    # The first chunk of a 64K prompt has not reached the sequence threshold.
+    q = torch.empty((16128, 4, 128), dtype=dtype, device="meta")
+    args = (True, q, 16128, 2048, 4)
+    assert not qsa_indexer._use_tp_prefill_sharding(*args)
+    assert qsa_indexer._use_tp_prefill_sharding(*args, early=True) is expected
+
+
+@pytest.mark.parametrize(
+    "sm,tp,early", [(89, 4, True), (89, 8, True), (90, 4, False), (90, 8, True)]
+)
+def test_qsa_tp_prefill_early_topologies(monkeypatch, sm, tp, early) -> None:
+    """SM90 TP4 retains support at the original context threshold only."""
+    platform = SimpleNamespace(
+        is_cuda=lambda: True, is_device_capability=lambda cap: cap == sm
+    )
+    monkeypatch.setattr(qsa_indexer, "current_platform", platform)
+    assert qsa_indexer.supports_qsa_prefill_tp(tp)
+    assert qsa_indexer.supports_qsa_prefill_tp(tp, early=True) is early
+
+
+@pytest.mark.parametrize(
+    "rows,first_length",
+    [(8000, 18875), (8064, 18725), (4096, 36864)],
+)
+def test_qsa_tp_prefill_chunk_crosses_context_threshold(rows, first_length) -> None:
+    """Chunks may shard earlier when the indexer recomputes Top-K."""
+    indexer = qsa_indexer.QSAIndexer.__new__(qsa_indexer.QSAIndexer)
+    indexer.early_prefill = True
+    indexer.skip_topk = False
+    assert not indexer.should_shard_early(rows, first_length - 1)
+    assert indexer.should_shard_early(rows, first_length)
+    indexer.skip_topk = True
+    assert not indexer.should_shard_early(rows, first_length)
+
+
+@pytest.mark.parametrize(
+    "tp,dcp,pcp,graph,disabled_env,opt_in",
+    [
+        (4, 1, 1, "PIECEWISE", None, False),
+        (4, 1, 1, "PIECEWISE", None, True),
+        (8, 1, 1, "PIECEWISE", None, True),
+        (1, 1, 1, "PIECEWISE", None, True),
+        (2, 1, 1, "PIECEWISE", None, True),
+        (2, 1, 1, "PIECEWISE", None, False),
+        (4, 2, 1, "PIECEWISE", None, True),
+        (4, 1, 2, "PIECEWISE", None, True),
+        (4, 1, 1, "FULL", None, True),
+        (4, 1, 1, "PIECEWISE", "VLLM_DISABLE_PYNCCL", True),
+        (4, 1, 1, "PIECEWISE", "VLLM_USE_NCCL_SYMM_MEM", True),
+        (4, 1, 1, "PIECEWISE", "VLLM_BATCH_INVARIANT", True),
+    ],
+)
+def test_qsa_tp_prefill_configuration_fallbacks(
+    monkeypatch, tp, dcp, pcp, graph, disabled_env, opt_in
+) -> None:
+    from vllm.config import (
+        AttentionConfig,
+        CompilationConfig,
+        ParallelConfig,
+        VllmConfig,
+    )
+    from vllm.config.compilation import CUDAGraphMode
+
+    for name in (
+        "VLLM_DISABLE_PYNCCL",
+        "VLLM_USE_NCCL_SYMM_MEM",
+        "VLLM_BATCH_INVARIANT",
+    ):
+        monkeypatch.setenv(name, "1" if name == disabled_env else "0")
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=dcp,
+            prefill_context_parallel_size=pcp,
+            distributed_executor_backend="mp",
+        ),
+        attention_config=AttentionConfig(qsa_prefill_indexer_sharding=opt_in),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode[graph]),
+    )
+    expected = (
+        opt_in
+        and current_platform.is_cuda()
+        and (
+            (tp in (4, 8) and current_platform.is_device_capability(89))
+            or (
+                current_platform.is_device_capability(90)
+                and (
+                    tp in (4, 8)
+                    or (tp == 2 and "H20" in current_platform.get_device_name().split())
+                )
+            )
+        )
+        and (dcp, pcp, graph, disabled_env) == (1, 1, "PIECEWISE", None)
+    )
+    assert qsa_indexer._tp_prefill_sharding_supported(config) is expected
+
+
+@pytest.mark.parametrize("nodes,backend", [(2, "mp"), (1, "external_launcher")])
+def test_qsa_tp_prefill_retains_unmeasured_topologies(monkeypatch, nodes, backend):
+    from vllm.config import AttentionConfig, ParallelConfig, VllmConfig
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            nnodes=nodes,
+            distributed_executor_backend=backend,
+        ),
+        attention_config=AttentionConfig(qsa_prefill_indexer_sharding=True),
+    )
+    assert not qsa_indexer._tp_prefill_sharding_supported(config)
+
+
+@pytest.mark.parametrize(
+    "tp,indexer,token,dtype,budget",
+    [
+        (8, None, None, "auto", 4095),
+        (8, None, None, "fp8", 8192),
+        (8, False, False, "bf16", 8192),
+        (8, True, True, "bf16", 8192),
+        (8, None, False, "bf16", 8192),
+        (8, False, None, "bf16", 8192),
+        (8, None, True, "bf16", 8192),
+        (8, True, None, "bf16", 8192),
+        (2, None, None, "auto", 8192),
+    ],
+)
+def test_qsa_tp_prefill_automatic_exclusions(tp, indexer, token, dtype, budget) -> None:
+    """An explicit choice or unsupported setup must not require an active TP group."""
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import (
+        AttentionConfig,
+        CompilationConfig,
+        ParallelConfig,
+        SchedulerConfig,
+    )
+    from vllm.config.compilation import CUDAGraphMode
+
+    cfg = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp, distributed_executor_backend="mp"
+        ),
+        attention_config=AttentionConfig(
+            indexer_kv_dtype=dtype,
+            qsa_prefill_indexer_sharding=indexer,
+            qsa_prefill_token_sharding=token,
+        ),
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=budget),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.PIECEWISE),
+    )
+    layout = Qwen4ExpTextConfig(
+        **{
+            **_TINY_QSA_TEXT_CONFIG,
+            "indexer_n_heads": 4,
+            "head_dim": 256,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.25},
+        }
+    )
+    assert qsa_indexer.auto_qsa_prefill_min_rows(cfg, layout) is None
+
+
+@pytest.mark.parametrize(
+    "tp,heads,lengths,rows,expected",
+    [
+        # A cached prefix lowers the measured break-even point for one prefill.
+        (8, 24, [2559], [2559], False),
+        (8, 24, [2560], [2560], True),
+        (8, 24, [3839], [2304], False),
+        (8, 24, [3840], [2304], True),
+        (8, 24, [65536], [2303], True),
+        (8, 16, [3583], [3583], False),
+        (8, 16, [3584], [3584], True),
+        (8, 16, [4863], [3328], False),
+        (8, 16, [4864], [3328], True),
+        (8, 16, [65535], [3072], False),
+        (8, 16, [65536], [3072], True),
+        # Only count the work contributed by the individual prefills.
+        (8, 24, [71680, 2047], [2304, 128], False),
+        (8, 24, [71680, 2048], [2304, 128], False),
+        (8, 24, [8192, 8191], [1152, 1152], False),
+        (8, 24, [8192, 8192], [1152, 1152], False),
+        (8, 24, [8192, 8192], [1216, 1216], True),
+        (8, 24, [65536, 65536], [1152, 1152], True),
+        (8, 24, [65536, 65536], [1151, 1152], False),
+        (8, 16, [71680] * 8, [416] * 8, True),
+        (8, 16, [65536, 65536], [1536, 1536], False),
+        (8, 24, [1024, 75776], [1024, 4096], True),
+        (8, 24, [71680] * 64, [224] * 64, True),
+        (8, 24, [224] * 64, [224] * 64, False),
+        (8, 24, [1024] * 2, [1024] * 2, False),
+        (8, 24, [1024] * 8, [1024] * 8, True),
+        (8, 16, [1024] * 4, [1024] * 4, False),
+        (8, 16, [1088] * 4, [1088] * 4, True),
+        (8, 16, [1024] * 8, [1024] * 8, True),
+        (8, 16, [512] * 8, [512] * 8, False),
+        (8, 24, [1536] * 2, [1536] * 2, True),
+        (8, 16, [1920] * 2, [1920] * 2, False),
+        (8, 24, [2816] + [192] * 31, [2816] + [192] * 31, False),
+        (8, 24, [192] * 31 + [2816], [192] * 31 + [2816], False),
+        (8, 24, [75776] + [192] * 63, [4096] + [192] * 63, True),
+        (8, 16, [1984, 1984], [1984, 1984], True),
+        (8, 24, [1024] * 3, [1024] * 3, True),
+        (4, 24, [3072] + [320] * 15, [3072] + [320] * 15, False),
+        (8, 16, [71680] + [192] * 9, [2303] + [192] * 9, False),
+        (8, 16, [71680] + [192] * 9, [2304] + [192] * 9, True),
+        (4, 24, [3327] + [256] * 4, [3327] + [256] * 4, False),
+        (4, 24, [3328] + [256] * 4, [3328] + [256] * 4, True),
+        (4, 24, [3328] + [256] * 4, [2491] + [256] * 4, True),
+        (4, 24, [4096] + [272] * 6, [2491] + [272] * 6, True),
+        (4, 16, [2491] + [272] * 6, [2491] + [272] * 6, False),
+        (8, 16, [75776] + [192] * 63, [3072] + [192] * 63, True),
+        (4, 16, [65535] + [192] * 63, [3072] + [192] * 63, False),
+        (4, 24, [65536] + [192] * 63, [3071] + [192] * 63, False),
+        (8, 24, [65536] + [202] * 61, [3072] + [202] * 61, False),
+        (8, 16, [128, 65536] + [192] * 62, [1, 3072] + [192] * 62, False),
+        (8, 24, [67584] * 2 + [192] * 60, [1536] * 2 + [192] * 60, True),
+        (8, 24, [65536], [2175], False),
+        (8, 24, [65535], [2176], False),
+        (8, 24, [65536], [2176], True),
+        (8, 24, [65536] * 2, [1088] * 2, False),
+        (4, 16, [2687] + [256] * 4, [2687] + [256] * 4, False),
+        (4, 16, [2688] + [256] * 4, [2688] + [256] * 4, True),
+        (8, 16, [2815] + [256] * 4, [2815] + [256] * 4, False),
+        (8, 16, [2816] + [256] * 4, [2816] + [256] * 4, True),
+        (8, 16, [4095] + [192] * 6, [2496] + [192] * 6, False),
+        (8, 16, [4096] + [192] * 6, [2496] + [192] * 6, True),
+        # Joining an active decode changes the break-even point.
+        (4, 16, [71680], [2816], True),
+        (4, 16, [127, 71680], [1, 2816], False),
+        (4, 16, [127, 71680], [1, 2944], True),
+        (4, 24, [1919], [1919], False),
+        (4, 24, [1920], [1920], False),
+        (4, 24, [3455], [1920], False),
+        (4, 24, [3456], [1920], True),
+        (4, 24, [71680], [1919], False),
+        (4, 24, [71680], [1920], True),
+        (4, 24, [71680, 71680], [959, 960], False),
+        (4, 24, [71680, 71680], [960, 960], True),
+        (4, 24, [256, 71680], [4, 2048], False),
+        (4, 24, [256, 4096], [4, 2432], False),
+        (4, 24, [256, 71680], [4, 2176], True),
+        (4, 24, [256] * 31 + [71680], [1] * 31 + [2560], True),
+        (8, 24, [256] * 7 + [71680], [4] * 7 + [2304], False),
+        (8, 24, [256] * 7 + [71680], [4] * 7 + [2432], True),
+        (8, 16, [128] * 31 + [3840], [1] * 31 + [3840], False),
+        (8, 16, [128] * 31 + [4096], [1] * 31 + [4096], True),
+        (8, 24, [128] * 31 + [3072], [1] * 31 + [3072], True),
+        # Existing decode lengths should not count toward prefill work.
+        (8, 24, [75776, 2560], [1, 2560], False),
+        (8, 24, [128, 75776], [1, 2816], True),
+        (8, 16, [75776, 65535], [1, 3328], False),
+        (8, 16, [1024, 65536], [1, 3328], True),
+        (8, 16, [128, 71680, 71680], [1, 2048, 2048], False),
+        (8, 24, [128, 256, 75776], [4, 4, 7168], True),
+        (8, 24, [75777, 75776, 75776], [4, 1, 7168], False),
+        (8, 24, [75777, 75776, 75776], [1, 4, 7168], False),
+        (8, 24, [75777, 75776, 75776], [2, 3, 7168], False),
+        (8, 24, None, [1, 7168], False),
+        (8, 24, None, [4096, 4096], False),
+    ],
+)
+def test_qsa_tp_prefill_auto_batch(tp, heads, lengths, rows, expected) -> None:
+    """Use the same metadata and decode split as the QSA builder with MTP3."""
+    from vllm.models.qwen4_exp.nvidia.qsa_metadata import can_auto_shard_prefill
+    from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+
+    offsets = torch.tensor([0, *itertools.accumulate(rows)], dtype=torch.int32)
+    seq_lens = torch.tensor(lengths or [75777] * len(rows), dtype=torch.int32)
+    cm = CommonAttentionMetadata(
+        num_reqs=len(rows),
+        num_actual_tokens=sum(rows),
+        max_query_len=max(rows),
+        max_seq_len=int(seq_lens.max()),
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens if lengths is not None else None,
+        block_table_tensor=torch.empty((len(rows), 0), dtype=torch.int32),
+        slot_mapping=torch.empty(sum(rows), dtype=torch.int64),
+    )
+    nd, np, _, _ = split_decodes_and_prefills(cm, decode_threshold=4)
+    threshold = qsa_indexer.QSAPrefillThresholds.for_h20(tp, heads)
+    assert can_auto_shard_prefill(cm, nd, np, threshold) is expected

@@ -113,6 +113,22 @@ class AttentionConfig:
     CuTe DSL requires FP8 queries for head dimension 192 and does not support
     head dimension 256. New-token prefill always uses TRTLLM."""
 
+    qsa_prefill_token_sharding: bool | None = None
+    """Shard long Qwen4 QSA prefill query rows within replicated KV-head groups.
+
+    Supports BF16 Triton attention with two KV heads on single-node SM89
+    and SM90 TP4/TP8. If neither option is set, an H20 TP group can
+    shard both paths when the prefill work justifies the exchange.
+    Setting either option disables automatic selection for both paths.
+    Fused QSA prepare allows the first exchange to overlap Top-K selection.
+    """
+
+    qsa_prefill_indexer_sharding: bool | None = None
+    """Shard BF16 indexer rows on single-node SM89 and SM90 TP4/TP8.
+
+    H20 TP2 supports explicit indexer sharding for single long prefills.
+    """
+
     indexer_kv_dtype: IndexerKVDType | str = "auto"
     """Data type for the sparse-attention indexer K cache. "auto" picks the
     model's default (bf16 for MiniMax M3, fp8 for the DeepSeek sparse

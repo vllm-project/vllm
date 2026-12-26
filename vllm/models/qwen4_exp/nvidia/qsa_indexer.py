@@ -2,13 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp weight-free QSA indexer."""
 
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -25,6 +29,7 @@ from ..common.qsa_indexer import (
 from .ops.qsa_prepare import qsa_prepare
 
 if TYPE_CHECKING:
+    from .ops.qsa_grouped_prefill import QSALocalTopK
     from .qsa import Qwen4ExpQSAAttention
 
 
@@ -88,6 +93,165 @@ def _supports_fused_pre_indexer(
     )
 
 
+def supports_qsa_prefill_tp(tp_size: int, *, early: bool = False) -> bool:
+    return (
+        current_platform.is_cuda()
+        and tp_size in (4, 8)
+        and (
+            current_platform.is_device_capability(89)
+            or (
+                current_platform.is_device_capability(90)
+                and (not early or tp_size == 8)
+            )
+        )
+    )
+
+
+def _tp_prefill_sharding_supported(
+    vllm_config: VllmConfig, *, automatic: bool = False
+) -> bool:
+    parallel = vllm_config.parallel_config
+    graph = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    return (
+        (automatic or vllm_config.attention_config.qsa_prefill_indexer_sharding is True)
+        and (
+            supports_qsa_prefill_tp(parallel.tensor_parallel_size)
+            or (
+                parallel.tensor_parallel_size == 2
+                and not automatic
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability(90)
+                and "H20" in current_platform.get_device_name().split()
+            )
+        )
+        and parallel.nnodes == 1
+        and parallel.distributed_executor_backend == "mp"
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and not envs.VLLM_DISABLE_PYNCCL
+        and not envs.VLLM_USE_NCCL_SYMM_MEM
+        and not envs.VLLM_BATCH_INVARIANT
+        and graph.mixed_mode() != CUDAGraphMode.FULL
+    )
+
+
+def _supports_tp_prefill_layout(
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    token_topk: int,
+    compress_ratio: int,
+) -> bool:
+    return (
+        dtype == torch.bfloat16
+        and shape == (4, 128)
+        and token_topk == 2048
+        and compress_ratio == 4
+    )
+
+
+class QSAPrefillThresholds(NamedTuple):
+    short_context: int
+    regular: int
+    long_context: int
+    min_context: int
+    long_during_decode: int
+    mixed_floor: int = 0
+
+    @classmethod
+    def for_h20(cls, tp_size: int, heads: int) -> "QSAPrefillThresholds":
+        # Measured crossovers for the two per-rank Q widths and TP groups.
+        # Only the wider TP4 layout benefits below the split-K boundary.
+        assert tp_size in (4, 8) and heads in (16, 24)
+        if tp_size == 4:
+            if heads == 16:
+                return cls(3072, 2688, 2560, 448, 2944, mixed_floor=2688)
+            return cls(2688, 1920, 1920, 640, 2176, mixed_floor=3328)
+        if heads == 16:
+            return cls(3584, 3328, 3072, 320, 3328)
+        return cls(2560, 2304, 2176, 320, 2432)
+
+
+def auto_qsa_prefill_min_rows(
+    vllm_config: VllmConfig, config: Qwen4ExpTextConfig
+) -> QSAPrefillThresholds | None:
+    """Return the jointly supported H20 prefill thresholds, if any."""
+    attn = vllm_config.attention_config
+    parallel = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    if not (
+        attn.qsa_prefill_indexer_sharding is None
+        and attn.qsa_prefill_token_sharding is None
+        and attn.hisparse_config is None
+        and parallel.tensor_parallel_size in (4, 8)
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and not parallel.use_ubatching
+        and vllm_config.lora_config is None
+        and _tp_prefill_sharding_supported(vllm_config, automatic=True)
+        and current_platform.is_device_capability(90)
+        # Do not extend H20 crossover points to H100 or H200.
+        and "H20" in current_platform.get_device_name().split()
+        and (
+            spec is None
+            or (
+                spec.method == "mtp"
+                and spec.num_speculative_tokens == 3
+                and not spec.enable_adaptive_verification
+                and not spec.uses_dynamic_speculative_decoding()
+            )
+        )
+        and vllm_config.scheduler_config.max_num_batched_tokens >= 4096
+        and config.num_attention_heads in (16, 24)
+        and config.num_key_value_heads == 2
+        and config.head_dim == 256
+        and config.indexer_kv_heads == 1
+        and attn.resolve_indexer_kv_dtype("bf16") == "bf16"
+        and _supports_tp_prefill_layout(
+            torch.bfloat16,
+            (config.indexer_n_heads, config.indexer_head_dim),
+            config.indexer_budget,
+            config.indexer_compress_ratio,
+        )
+    ):
+        return None
+    # Reuse the TP group's topology check. The two exchanges require NVLink.
+    device = get_tp_group().device_communicator
+    comm = getattr(device, "ca_comm", None)
+    symmetric = getattr(device, "symm_mem_comm", None)
+    if (
+        comm is None
+        or comm.disabled
+        or not comm.fully_connected
+        or symmetric is None
+        or symmetric.disabled
+        or symmetric.symm_mem_group is not symmetric.group
+        or symmetric.dtype != torch.bfloat16
+    ):
+        return None
+    return QSAPrefillThresholds.for_h20(
+        parallel.tensor_parallel_size, config.num_attention_heads
+    )
+
+
+def _use_tp_prefill_sharding(
+    enabled: bool,
+    q: torch.Tensor,
+    max_seq_len: int,
+    token_topk: int,
+    compress_ratio: int,
+    *,
+    early: bool = False,
+    automatic: bool = False,
+) -> bool:
+    return (
+        enabled
+        and _supports_tp_prefill_layout(
+            q.dtype, q.shape[1:], token_topk, compress_ratio
+        )
+        and (automatic or (q.shape[0] >= 4096 and (max_seq_len >= 65536 or early)))
+    )
+
+
 class QSAIndexer(nn.Module):
     """QSA projection weights, indexer caches, and paged, weight-free selection.
 
@@ -105,6 +269,8 @@ class QSAIndexer(nn.Module):
         rotary_emb: nn.Module,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        grouped_prefill: bool = False,
+        automatic: bool = False,
     ) -> None:
         super().__init__()
         if vllm_config.cache_config is None:
@@ -112,6 +278,18 @@ class QSAIndexer(nn.Module):
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
 
+        self.automatic_prefill = automatic
+        self.tp2_indexer = vllm_config.parallel_config.tensor_parallel_size == 2
+        self.tp_prefill_sharding = _tp_prefill_sharding_supported(
+            vllm_config, automatic=automatic
+        )
+        # A long cached sequence can make a batch of short queries look large.
+        self.min_prefill_query_len = (
+            4096
+            if vllm_config.parallel_config.tensor_parallel_size == 4
+            and current_platform.is_device_capability(89)
+            else 0
+        )
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
         self.index_kv_heads = int(config.indexer_kv_heads)
@@ -184,6 +362,22 @@ class QSAIndexer(nn.Module):
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
         self.indexer_dtype = indexer_dtype
+        self.early_prefill = (
+            self.tp_prefill_sharding
+            and (
+                automatic
+                or supports_qsa_prefill_tp(
+                    vllm_config.parallel_config.tensor_parallel_size, early=True
+                )
+            )
+            and grouped_prefill
+            and _supports_tp_prefill_layout(
+                indexer_dtype,
+                (self.index_n_heads, self.index_head_dim),
+                self.token_topk,
+                self.compress_ratio,
+            )
+        )
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -206,6 +400,16 @@ class QSAIndexer(nn.Module):
     def block_topk(self) -> int:
         """Compressed blocks selected per row (the top-k buffer width)."""
         return self.token_topk // self.compress_ratio
+
+    def should_shard_early(self, rows: int, max_seq_len: int) -> bool:
+        # Smaller chunks can still have enough indexer work late in prefill.
+        # Use the same CPU metadata for index selection and grouped attention.
+        min_rows = 12288
+        return (
+            self.early_prefill
+            and not self.skip_topk
+            and (rows >= min_rows or rows * max_seq_len >= min_rows**2)
+        )
 
     def _metadata(
         self,
@@ -231,6 +435,9 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        on_main_q_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        allow_auto_sharding: bool = False,
+        local_topk: "QSALocalTopK | None" = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -243,7 +450,9 @@ class QSAIndexer(nn.Module):
         `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
-        read in that mode.
+        read in that mode. `on_main_q_ready` can start transferring those
+        queries and gates before Top-K selection. With a local Top-K shard,
+        only its rows and any leading decode rows have valid indices.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -394,6 +603,9 @@ class QSAIndexer(nn.Module):
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
 
+        if on_main_q_ready is not None and main_outputs is not None:
+            on_main_q_ready(*main_outputs)
+
         if out is None:
             out = torch.empty(
                 num_tokens, self.block_topk, dtype=torch.int32, device=q.device
@@ -427,8 +639,28 @@ class QSAIndexer(nn.Module):
         if num_decode_tokens < num_tokens:
             num_decodes = compressed_metadata.num_decodes
             prefill_slice = slice(num_decode_tokens, num_tokens)
+            prefill_q = q[prefill_slice]
+            tp_group = None
+            if _use_tp_prefill_sharding(
+                self.tp_prefill_sharding
+                and (
+                    not self.tp2_indexer
+                    or (not num_decodes and compressed_metadata.num_prefills == 1)
+                )
+                and compressed_metadata.max_query_len >= self.min_prefill_query_len
+                and (not self.automatic_prefill or allow_auto_sharding),
+                prefill_q,
+                compressed_metadata.max_seq_len,
+                self.token_topk,
+                self.compress_ratio,
+                automatic=self.automatic_prefill,
+                early=self.should_shard_early(
+                    prefill_q.shape[0], compressed_metadata.max_seq_len
+                ),
+            ):
+                tp_group = get_tp_group()
             qsa_select_paged_prefill(
-                q[prefill_slice],
+                prefill_q,
                 compressed_key_cache,
                 compressed_metadata.block_table[num_decodes:],
                 compressed_metadata.query_start_loc[num_decodes:],
@@ -439,6 +671,8 @@ class QSAIndexer(nn.Module):
                 block_indices[prefill_slice],
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
+                tp_group=tp_group,
+                local_topk=local_topk,
             )
         return out, main_outputs
 

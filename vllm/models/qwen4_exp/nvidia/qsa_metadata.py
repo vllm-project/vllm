@@ -32,6 +32,7 @@ from .ops.qsa_nvfp4 import (
     build_qsa_nvfp4_primts_metadata,
     qsa_nvfp4_max_workspace_size,
 )
+from .qsa_indexer import QSAPrefillThresholds, auto_qsa_prefill_min_rows
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,104 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    max_seq_len: int = 0
+    auto_shard_prefill: bool = False
+
+
+def can_auto_shard_prefill(
+    cm: CommonAttentionMetadata,
+    num_decodes: int,
+    num_prefills: int,
+    min_rows: QSAPrefillThresholds,
+) -> bool:
+    """Estimate when the prefill work can amortize both TP exchanges."""
+    if not num_prefills or cm.max_seq_len < min_rows.min_context:
+        return False
+    floor = min_rows.short_context
+    num_reqs = num_decodes + num_prefills
+    if num_reqs == 1:
+        if cm.max_seq_len >= 65536:
+            return cm.num_actual_tokens >= min_rows.long_context
+        # A cached prefix reduces the number of low-work initial rows.
+        if cm.max_seq_len - cm.num_actual_tokens >= 1536:
+            return cm.num_actual_tokens >= min_rows.regular
+        return cm.num_actual_tokens >= floor
+
+    lengths = cm.seq_lens_cpu_upper_bound
+    if lengths is None or lengths.device.type != "cpu" or len(lengths) < num_reqs:
+        return False
+    starts = cm.query_start_loc_cpu[: num_reqs + 1].tolist()
+    # Variable verification widths can give the two kernels different splits.
+    if num_decodes > 1:
+        width = starts[1] - starts[0]
+        if any(starts[i + 1] - starts[i] != width for i in range(1, num_decodes)):
+            return False
+    total = starts[num_reqs] - starts[num_decodes]
+    if total < min_rows.regular:
+        return False
+    # A long decode must not lower the cost threshold for an arriving prefill.
+    contexts = lengths[num_decodes:num_reqs].tolist()
+    if num_decodes:
+        if num_prefills > 1:
+            if total < 6144:
+                return False
+        else:
+            context = contexts[0]
+            if context - total < 2048:
+                minimum = floor + (512 if num_decodes > 7 else 256)
+            elif context >= 65536 and num_decodes <= 7:
+                minimum = min_rows.long_during_decode
+            else:
+                minimum = min(floor, min_rows.long_during_decode + 384)
+            return total >= minimum
+
+    shortest = min(contexts)
+    if shortest >= 8192:
+        return shortest >= 65536 or 2 * total >= floor + min_rows.regular
+    if total < floor:
+        return False
+    if shortest >= 2048:
+        return True
+    # Every row pays for the exchange, including those with almost no keys.
+    useful = saturated = extended = work = 0
+    for i, length in enumerate(contexts, num_decodes):
+        if length < min_rows.min_context:
+            continue
+        rows = starts[i + 1] - starts[i]
+        useful += rows
+        if length >= 2048:
+            saturated += rows
+            if length >= 4096:
+                extended += rows
+        else:
+            work += rows * length
+
+    if total > 3 * useful + extended:
+        if num_decodes or extended < 3072 or total > 5 * extended:
+            return False
+        warm = sum(
+            starts[i + 1] - starts[i]
+            for i, length in enumerate(contexts, num_decodes)
+            if length >= 65536
+        )
+        if warm < 3072 or total > 5 * warm:
+            return False
+    if total > useful:
+        # Short rows pay for both exchanges, with little scoring work to save.
+        required = floor + 512 if total > 2 * useful else 0
+        if min_rows.mixed_floor and not num_decodes:
+            required = max(required, min_rows.mixed_floor)
+        if useful < required and max(contexts) < required:
+            return False
+    work += saturated * 2048
+    # A long prefix can offset the exchange for a mixed batch. Leave
+    # headroom above the 2,048-row crossover for short-context groups.
+    return (
+        extended >= 2304
+        or saturated >= max(2304, min_rows.long_context - 256)
+        or (useful >= floor + 384 and work >= floor * 1280)
+        or (5 * useful >= 6 * floor and work >= min(floor, 3072) * 1024)
+    )
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -112,6 +211,11 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.block_topk = block_topk = text_config.indexer_budget // self.block_size
         num_heads = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
+        )
+        self.auto_prefill_min_rows = (
+            auto_qsa_prefill_min_rows(vllm_config, text_config)
+            if kv_cache_spec.dtype == torch.bfloat16
+            else None
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
         self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
@@ -195,7 +299,15 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
+            auto_shard_prefill=(
+                self.auto_prefill_min_rows is not None
+                and num_prefill_tokens >= self.auto_prefill_min_rows.long_context
+                and can_auto_shard_prefill(
+                    cm, num_decodes, num_prefills, self.auto_prefill_min_rows
+                )
+            ),
             seq_lens=cm.seq_lens[: cm.num_reqs],
+            max_seq_len=cm.max_seq_len,
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
