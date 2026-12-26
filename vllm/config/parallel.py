@@ -1040,16 +1040,21 @@ class ParallelConfig:
         # port, so fail fast rather than allowing a leader-only retry.
         port, listen_socket = self._pick_stateless_dp_port()
         # use gloo since the engine process might not have cuda device
-        return stateless_init_torch_distributed_process_group(
-            self.data_parallel_master_ip,
-            port,
-            self.data_parallel_rank,
-            self.data_parallel_size,
-            backend="gloo",
-            return_store=return_store,
-            listen_socket=listen_socket,
-            timeout=timeout,
-        )
+        try:
+            return stateless_init_torch_distributed_process_group(
+                self.data_parallel_master_ip,
+                port,
+                self.data_parallel_rank,
+                self.data_parallel_size,
+                backend="gloo",
+                return_store=return_store,
+                listen_socket=listen_socket,
+                timeout=timeout,
+            )
+        finally:
+            from vllm.utils.network_utils import release_open_port
+
+            release_open_port(port)
 
     # The all_reduce at the end of attention (during o_proj) means that
     # inputs are replicated across each rank of the tensor parallel group.

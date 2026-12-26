@@ -428,12 +428,18 @@ class InprocClient(EngineCoreClient):
         *,
         executor_fail_callback: Callable | None = None,
     ):
-        self.engine_core = EngineCore(
-            vllm_config,
-            executor_class,
-            collect_stats,
-            executor_fail_callback=executor_fail_callback,
-        )
+        try:
+            self.engine_core = EngineCore(
+                vllm_config,
+                executor_class,
+                collect_stats,
+                executor_fail_callback=executor_fail_callback,
+            )
+        except BaseException:
+            from vllm.utils.network_utils import release_all_open_ports
+
+            release_all_open_ports()
+            raise
         # Release the executor's workers when the client is collected, as
         # MPClient does; they hold GPU memory for the life of the process
         # otherwise. The callback must not reference self, or self would stay
@@ -631,6 +637,9 @@ class BackgroundResources:
                     # Send shutdown signal.
                     shutdown_sender.send(b"")
 
+        from vllm.utils.network_utils import release_all_open_ports
+
+        release_all_open_ports()
         logger.debug_once("[shutdown] MPClient: background resource cleanup complete")
 
     def validate_alive(self, frames: Sequence[zmq.Frame]):
@@ -1779,13 +1788,18 @@ class DPAsyncMPClient(AsyncMPClient):
 
     def _setup_elastic_ep_reconfig_bootstrap(self) -> tuple[str, int]:
         from vllm.distributed.utils import create_tcp_store
-        from vllm.utils.network_utils import get_open_ports_list
+        from vllm.utils.network_utils import get_open_ports_list, release_open_ports
 
         parallel_config = self.vllm_config.parallel_config
+        previous_ports = [
+            parallel_config.data_parallel_master_port,
+            *parallel_config._data_parallel_master_port_list,
+        ]
         parallel_config._data_parallel_master_port_list = get_open_ports_list(5)
         parallel_config.data_parallel_master_port = (
             parallel_config._data_parallel_master_port_list.pop()
         )
+        release_open_ports(previous_ports)
 
         ip = parallel_config.data_parallel_master_ip
         store = create_tcp_store(

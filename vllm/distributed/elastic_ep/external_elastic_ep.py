@@ -226,12 +226,36 @@ class ExternalElasticEPScaleCoordinator:
         await asyncio.sleep(POLL_BACKOFF_STEPS_S[backoff_step])
         return min(backoff_step + 1, max_step)
 
+    def _release_bootstrap_ports(
+        self, bootstrap: ReconfigureDistributedRequest | None
+    ) -> None:
+        if bootstrap is None:
+            return
+        from vllm.utils.network_utils import release_open_ports
+
+        release_open_ports(
+            (
+                bootstrap.new_data_parallel_master_port,
+                *bootstrap.new_data_parallel_master_port_list,
+            )
+        )
+
     def _update_parallel_config(
         self,
         bootstrap: ReconfigureDistributedRequest,
         num_redundant_experts: int,
     ) -> None:
+        from vllm.utils.network_utils import release_open_ports
+
         parallel_config = self.client.vllm_config.parallel_config
+        new_ports = {
+            bootstrap.new_data_parallel_master_port,
+            *bootstrap.new_data_parallel_master_port_list,
+        }
+        previous_ports = [
+            parallel_config.data_parallel_master_port,
+            *parallel_config._data_parallel_master_port_list,
+        ]
         parallel_config.data_parallel_size = bootstrap.new_data_parallel_size
         parallel_config.data_parallel_master_ip = bootstrap.new_data_parallel_master_ip
         parallel_config.data_parallel_master_port = (
@@ -242,6 +266,7 @@ class ExternalElasticEPScaleCoordinator:
         )
         parallel_config._coord_store_port = bootstrap.coord_store_port
         parallel_config.eplb_config.num_redundant_experts = num_redundant_experts
+        release_open_ports(port for port in previous_ports if port not in new_ports)
 
     def _calculate_num_redundant_experts(
         self,
@@ -623,6 +648,7 @@ class ExternalElasticEPScaleCoordinator:
         if prepared is not None:
             self._publish_error(prepared, RuntimeError(error))
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
+            self._release_bootstrap_ports(prepared.bootstrap)
             self.prepared_scale = None
 
     async def _wait_for_commit_ready(
@@ -783,6 +809,7 @@ class ExternalElasticEPScaleCoordinator:
                         )
             self.active_reconfig_store = None
             self._stop_handshake_server(handshake_server, suppress_errors=True)
+            self._release_bootstrap_ports(bootstrap)
             raise
 
     async def commit(self) -> None:
@@ -794,6 +821,7 @@ class ExternalElasticEPScaleCoordinator:
         remaining = prepared.scale_up or (
             prepared.dp_rank < bootstrap.new_data_parallel_size
         )
+        transferred = False
         try:
             await self._wait_for_commit_ready(prepared)
             for store in (prepared.control_store, prepared.reconfig_store):
@@ -835,6 +863,7 @@ class ExternalElasticEPScaleCoordinator:
 
             if remaining:
                 self._update_parallel_config(bootstrap, prepared.num_redundant_experts)
+                transferred = True
                 if prepared.dp_rank == 0:
                     self.client._coord_store = self.reconfig_store_ref
                     self.client._ensure_stats_update_task()
@@ -852,6 +881,8 @@ class ExternalElasticEPScaleCoordinator:
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             raise
         finally:
+            if not transferred:
+                self._release_bootstrap_ports(bootstrap)
             self.prepared_scale = None
 
     async def process_engine_core_notification(
