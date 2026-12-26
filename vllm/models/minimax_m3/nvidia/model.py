@@ -39,9 +39,6 @@ from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    fused_allreduce_gemma_rms_norm,
-)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -1361,6 +1358,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.input_layernorm.variance_epsilon,
             )
         if self.fuse_input_allreduce and residual is not None:
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, residual = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.input_layernorm
             )
@@ -1399,6 +1400,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 hidden_states, residual
             )
         else:
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, residual = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.post_attention_layernorm
             )
@@ -1636,6 +1641,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             )
 
         if self.fuse_final_norm_allreduce:
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, residual = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )
