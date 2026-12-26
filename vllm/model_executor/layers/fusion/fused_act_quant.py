@@ -285,9 +285,68 @@ if current_platform.is_rocm():
         _gelu_tanh_mul_fp8_per_token_supported
     )
 
+if current_platform.is_rocm():
+    from vllm.model_executor.kernels.linear.fp8.aiter import (
+        AiterFp8BlockLinearKernel,
+    )
+    from vllm.model_executor.layers.fusion.gelu_mul_fp8_group_quant import (
+        gelu_mul_fp8_group128_quant,
+    )
+
+
+def _reads_row_major_group_scales(linear: LinearBase) -> bool:
+    """Whether the linear runs AITER's block-scaled GEMM, which takes
+    pre-quantized group-128 activations with row-major scales (see its
+    input_quant_key)."""
+    if not current_platform.is_rocm():
+        return False
+    kernel = getattr(getattr(linear, "quant_method", None), "fp8_linear", None)
+    return isinstance(kernel, AiterFp8BlockLinearKernel)
+
+
+def _silu_and_mul_fp8_dynamic_128_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    # Its scales are column-major, the CUTLASS block-FP8 consumer's layout.
+    return not _reads_row_major_group_scales(linear)
+
+
+def _gelu_mul_fp8_group128_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    """The native GeluAndMul (the erf GELU on ROCm for either approximate
+    value) on a BF16 input with 1x128 groups, into AITER's block-scaled GEMM."""
+    d = x.shape[-1] // 2
+    return (
+        getattr(act_fn._forward_method, "__func__", None)
+        is type(act_fn).forward_native
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.shape[-1] == 2 * d
+        and d % 128 == 0
+        and _reads_row_major_group_scales(linear)
+    )
+
+
+if current_platform.is_rocm():
+    _GELU_GROUP128_FP8_KEY = (GeluAndMul, kFp8Dynamic128Sym)
+    _FUSED_ACT_QUANT[_GELU_GROUP128_FP8_KEY] = gelu_mul_fp8_group128_quant
+    _FUSED_ACT_QUANT_SUPPORT[_GELU_GROUP128_FP8_KEY] = (
+        _gelu_mul_fp8_group128_supported
+    )
+
 # Add CUDA-specific entries for dynamic block quantization
 if current_platform.is_cuda_alike():
-    _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
+    _SILU_GROUP128_FP8_KEY = (SiluAndMul, kFp8Dynamic128Sym)
+    _FUSED_ACT_QUANT[_SILU_GROUP128_FP8_KEY] = _silu_and_mul_fp8_dynamic_128
+    _FUSED_ACT_QUANT_SUPPORT[_SILU_GROUP128_FP8_KEY] = (
+        _silu_and_mul_fp8_dynamic_128_supported
+    )
 
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):

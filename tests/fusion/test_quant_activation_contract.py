@@ -15,6 +15,7 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_NVFP4_KERNELS,
 )
 from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterFp8BlockLinearKernel,
     AiterHipbMMPerTokenFp8LinearKernel,
     AiterPerTokenFp8LinearKernel,
     AiterPreshuffledPerTokenFp8LinearKernel,
@@ -116,6 +117,7 @@ SUPPORTING = {
     AiterHipbMMPerTokenFp8LinearKernel,
     AiterPreshuffledPerTokenFp8LinearKernel,
     AiterPerTokenFp8LinearKernel,
+    AiterFp8BlockLinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
     RocmDotScaledMxfp8LinearKernel,
