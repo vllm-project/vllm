@@ -447,7 +447,9 @@ def kernel_tq_unified_attention_2d(
         tile_mask = seq_offset < max_seq_prefix_len
 
         physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE,
+            mask=tile_mask,
+            other=0,
         ).to(tl.int64)
 
         # Opt#3 SoA addressing: compute data + SoA metadata addresses once
@@ -715,7 +717,9 @@ def kernel_tq_unified_attention_3d(
         tile_mask = seq_offset < max_seq_prefix_len
 
         physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE,
+            mask=tile_mask,
+            other=0,
         ).to(tl.int64)
 
         # Opt#3 SoA addressing (see 2D kernel for the layout invariants).
@@ -1149,6 +1153,9 @@ def triton_turboquant_unified_attention(
         num_kv_splits = 16
     max_possible_splits = max(1, (max_seq_len_hint + tile_size - 1) // tile_size)
     num_segments = max(1, min(num_kv_splits, max_possible_splits))
+    # reduce_segments uses tl.arange(0, NUM_SEGMENTS_PER_SEQ), which requires
+    # a power of 2.
+    num_segments = 1 << (num_segments.bit_length() - 1)
 
     HEAD_SIZE_PADDED = cfg["BLOCK_D"]
     # Scratch buffers for segment partials. fp32 to match the kernel's

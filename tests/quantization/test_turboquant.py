@@ -814,3 +814,151 @@ class TestStoreDecodeRoundTrip:
         assert not storage[0].any()
         assert storage[1, 0].any()
         assert not storage[1, 16].any()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"tile_size": 128},
+            {"num_kv_splits": 12},
+        ],
+    )
+    def test_soa_unified_attention_non_pow2_num_segments(self, kwargs):
+        """3D split-KV SoA unified attention must round num_segments down to a
+        power of 2 so reduce_segments's tl.arange compiles cleanly."""
+        from vllm.v1.attention.ops.turboquant_soa import (
+            triton_turboquant_store as soa_store,
+        )
+        from vllm.v1.attention.ops.turboquant_soa import (
+            triton_turboquant_unified_attention as soa_attn,
+        )
+
+        device = torch.device(DEVICE_TYPE)
+        D, Hk, Hq, block_size, seq_len = 64, 4, 8, 16, 1136
+        num_blocks = seq_len // block_size
+        cfg = TurboQuantConfig.from_cache_dtype("turboquant_4bit_nc", head_dim=D)
+        Pi = _build_hadamard(D, DEVICE_TYPE)
+        PiT = Pi.T.contiguous()
+        centroids = get_centroids(D, cfg.centroid_bits).float().to(device)
+        midpoints = ((centroids[:-1] + centroids[1:]) / 2).to(device)
+
+        torch.manual_seed(0)
+        kv_cache = torch.zeros(
+            num_blocks,
+            block_size,
+            Hk,
+            cfg.slot_size_aligned,
+            device=device,
+            dtype=torch.uint8,
+        )
+        k = torch.randn(seq_len, Hk, D, device=device, dtype=torch.float16)
+        v = torch.randn(seq_len, Hk, D, device=device, dtype=torch.float16)
+        soa_store.triton_turboquant_store(
+            k,
+            v,
+            kv_cache,
+            torch.arange(seq_len, device=device, dtype=torch.int32),
+            PiT,
+            midpoints,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=False,
+            centroids=centroids,
+            norm_correction=cfg.norm_correction,
+        )
+
+        q = torch.randn(1, Hq, D, device=device, dtype=torch.float16)
+        block_table = torch.arange(num_blocks, device=device, dtype=torch.int32).view(
+            1, num_blocks
+        )
+        seq_lens = torch.tensor([seq_len], device=device, dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 1], device=device, dtype=torch.int32)
+        common = dict(
+            query=q,
+            kv_cache=kv_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            Pi=Pi,
+            centroids=centroids,
+            scale=1.0 / math.sqrt(D),
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            value_packed_size=cfg.value_packed_size,
+            key_fp8=False,
+            norm_correction=cfg.norm_correction,
+            PiT=PiT,
+        )
+
+        ref = soa_attn.triton_turboquant_unified_attention(**common, force_2d=True)
+        out = soa_attn.triton_turboquant_unified_attention(**common, **kwargs)
+        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+    def test_soa_unified_attention_block_table_mask(self):
+        """Prefill with TILE_SIZE > BLOCK_SIZE must mask block_tables_ptr loads."""
+        from vllm.v1.attention.ops.turboquant_soa import (
+            triton_turboquant_store as soa_store,
+        )
+        from vllm.v1.attention.ops.turboquant_soa import (
+            triton_turboquant_unified_attention as soa_attn,
+        )
+
+        device = torch.device(DEVICE_TYPE)
+        D, Hk, Hq, block_size, num_seqs = 64, 4, 8, 16, 128
+        cfg = TurboQuantConfig.from_cache_dtype("turboquant_4bit_nc", head_dim=D)
+        Pi = _build_hadamard(D, DEVICE_TYPE)
+        PiT = Pi.T.contiguous()
+        centroids = get_centroids(D, cfg.centroid_bits).float().to(device)
+        midpoints = ((centroids[:-1] + centroids[1:]) / 2).to(device)
+
+        torch.manual_seed(0)
+        kv_cache = torch.zeros(
+            1, block_size, Hk, cfg.slot_size_aligned, device=device, dtype=torch.uint8
+        )
+        k = torch.randn(block_size, Hk, D, device=device, dtype=torch.float16)
+        v = torch.randn(block_size, Hk, D, device=device, dtype=torch.float16)
+        soa_store.triton_turboquant_store(
+            k,
+            v,
+            kv_cache,
+            torch.arange(block_size, device=device, dtype=torch.int32),
+            PiT,
+            midpoints,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=False,
+            centroids=centroids,
+            norm_correction=cfg.norm_correction,
+        )
+
+        # (128, 1) int32 is an exact 512-byte allocation; seq 127 with seq_len=16
+        # and default tile_size=32 reads past the allocation if unmasked.
+        q0 = torch.randn(block_size, Hq, D, device=device, dtype=torch.float16)
+        q = q0.repeat(num_seqs, 1, 1)
+        block_table = torch.zeros((num_seqs, 1), device=device, dtype=torch.int32)
+        seq_lens = torch.full((num_seqs,), block_size, device=device, dtype=torch.int32)
+        query_start_loc = torch.arange(
+            0, (num_seqs + 1) * block_size, block_size, device=device, dtype=torch.int32
+        )
+
+        out = soa_attn.triton_turboquant_unified_attention(
+            query=q,
+            kv_cache=kv_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            Pi=Pi,
+            centroids=centroids,
+            scale=1.0 / math.sqrt(D),
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            value_packed_size=cfg.value_packed_size,
+            key_fp8=False,
+            norm_correction=cfg.norm_correction,
+            PiT=PiT,
+        )
+        ref = out[:block_size]
+        torch.testing.assert_close(out[-block_size:], ref, atol=0, rtol=0)
