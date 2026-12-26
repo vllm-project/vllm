@@ -612,10 +612,10 @@ async def test_a_cancelled_read_starts_no_more_reads(tokenizer, embedding):
 
 
 @pytest.mark.asyncio
-async def test_image_limit_applies_before_fetching(tokenizer, embedding):
+async def test_image_limit_applies_before_fetching(tokenizer, embedding, monkeypatch):
     strategy = make_strategy(tokenizer, embedding, image_limit=2)
     connector = MagicMock(fetch_image_async=AsyncMock())
-    strategy._connector = connector
+    monkeypatch.setattr(strategy, "_make_connector", lambda: connector)
     with pytest.raises(StructuredDecisionError, match="At most 2 image"):
         await read(strategy, [question("noul", "x", None)], media={"image": ["u"] * 3})
     connector.fetch_image_async.assert_not_called()
