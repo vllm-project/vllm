@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 import time
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import (
     Callable,
@@ -1792,8 +1793,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         The floor is the hit primary-tier chunks give, whose commit needs no
         promotion. Boundaries every group can load, between the floor and the
         refused hit, are bisected with `commit_hits` as the oracle. Exact while
-        smaller boundaries keep committing; a sparse group's holes can stop it
-        short.
+        smaller boundaries keep committing.
         """
         primary_only = _LookupProbe(
             scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
@@ -1807,9 +1807,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._mamba_align_size or 1,
             *(group.tokens_per_chunk for group in self.config.kv_group_configs),
         )
-        # Boundary indices: `lo` commits; `hi` is refused or past the hit.
-        lo = floor_idx = (local_tokens + floor) // unit
-        hi = cdiv(local_tokens + refused_hit_tokens, unit)
+        boundaries = self._loadable_boundaries(
+            req_status,
+            range(
+                round_down(local_tokens + floor, unit) + unit,
+                local_tokens + refused_hit_tokens,
+                unit,
+            ),
+            probe,
+        )
+        if boundaries is None:
+            self._release_plan(req_status)
+            return None
+        # Indices in `boundaries`: `lo` commits; `hi` is refused or past the last.
+        lo = floor_idx = -1
+        hi = len(boundaries)
         if hi - lo <= 1:
             return floor
 
@@ -1819,7 +1831,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = None
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            keys, positions = self._keys_to_commit(req_status, mid * unit)
+            keys, positions = self._keys_to_commit(req_status, boundaries[mid])
             committed = self.manager.commit_hits(keys, positions, req_context)
             if committed is None:
                 hi = mid
@@ -1827,7 +1839,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 lo = mid
 
         if lo > floor_idx:
-            num_cached_tokens = lo * unit
+            num_cached_tokens = boundaries[lo]
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor
@@ -1853,6 +1865,73 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if not (readable and committed.readable):
             return None
         return num_hit_tokens
+
+    def _loadable_boundaries(
+        self,
+        req_status: RequestOffloadState,
+        boundaries: Sequence[int],
+        probe: _LookupProbe,
+    ) -> list[int] | None:
+        """Return the chunk-aligned `boundaries` at which every sparse group has a
+        window, or None while a lookup has not converged and one of them could
+        still load.
+
+        They lie below a hit, which covers the full-attention groups.
+        """
+        loadable = list(boundaries)
+        defer_lookup = False
+        req_context = req_status.make_req_context(probe.load_tier_filter)
+        for group_idx in self._sliding_window_groups:
+            group_config = self.config.kv_group_configs[group_idx]
+            if (
+                group_config.cache_hit_first_chunk(req_status.req.num_tokens)
+                is not None
+            ):
+                # An anchored window of a smaller boundary is part of the hit's.
+                continue
+            tokens_per_chunk = group_config.tokens_per_chunk
+            local_chunks = req_status.num_locally_computed_tokens // tokens_per_chunk
+            offload_keys = req_status.group_states[group_idx].offload_keys
+            # The first chunk and the end of what a load to each boundary reads.
+            windows: list[tuple[int, int]] = []
+            # Every chunk in these windows, once.
+            chunk_idxs: list[int] = []
+            next_chunk_idx = 0
+            for boundary in loadable:
+                window = group_config.load_window_size_in_chunks(boundary)
+                assert window is not None
+                end_chunk_idx = boundary // tokens_per_chunk
+                start_chunk_idx = max(local_chunks, end_chunk_idx - window)
+                windows.append((start_chunk_idx, end_chunk_idx))
+                chunk_idxs.extend(
+                    range(max(start_chunk_idx, next_chunk_idx), end_chunk_idx)
+                )
+                next_chunk_idx = end_chunk_idx
+            results: dict[OffloadKey, LookupResult] = {}
+            _ensure_results(
+                self.manager,
+                results,
+                [offload_keys[chunk_idx] for chunk_idx in chunk_idxs],
+                req_context,
+                record_sync=probe.scheduling,
+            )
+            missing: list[int] = []
+            for chunk_idx in chunk_idxs:
+                key = offload_keys[chunk_idx]
+                match results[key]:
+                    case LookupResult.HIT:
+                        probe.readable_keys.add(key)
+                    case LookupResult.MISS:
+                        missing.append(chunk_idx)
+                    case LookupResult.RETRY:
+                        # It may become a hit.
+                        defer_lookup = True
+            loadable = [
+                boundary
+                for boundary, (start, end) in zip(loadable, windows)
+                if bisect_left(missing, start) == bisect_left(missing, end)
+            ]
+        return None if defer_lookup and loadable else loadable
 
     def _confirm_readable(
         self,

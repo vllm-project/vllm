@@ -43,6 +43,12 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -67,6 +73,27 @@ def _hybrid_kv_cache(monkeypatch):
 class _HoldsEverything(dict):
     def __contains__(self, key):
         return True
+
+
+class AnswersNextStepTier(ExampleSecondaryTierManager):
+    """Resolves a request's first lookup of a key one step later, as the tiers
+    that look up in a background thread do."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._asked = set()
+        self._answered = set()
+
+    def lookup(self, keys, req_context):
+        req_id = req_context.req_id
+        self._asked.update((req_id, key) for key in keys)
+        return [
+            result if (req_id, key) in self._answered else LookupResult.RETRY
+            for key, result in zip(keys, super().lookup(keys, req_context))
+        ]
+
+    def on_schedule_end(self, context):
+        self._answered |= self._asked
 
 
 def _groups(layout):
@@ -139,7 +166,27 @@ def _serve(scheduler, prompt_chunks):
     return hit
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
+def _run(
+    layout,
+    prompt_chunks,
+    expected_hit_tokens,
+    resend=False,
+    *,
+    cpu_chunks=CAPACITY_CHUNKS,
+    taken_chunks=0,
+    empty_cpu_tier=False,
+    retention_interval=0,
+    tier=None,
+):
+    commit_hits = TieringOffloadingManager.commit_hits
+    refused = []
+
+    def record_refusal(self, keys, *args):
+        committed = commit_hits(self, keys, *args)
+        if keys and committed is None:
+            refused.append(len(keys))
+        return committed
+
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -147,14 +194,14 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
         disable_hybrid_kv_cache_manager=False,
     )
     vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={
             "spec_name": "TieringOffloadingSpec",
-            "cpu_bytes_to_use": CAPACITY_CHUNKS
-            * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
-            "secondary_tiers": [{"type": "example"}],
+            "cpu_bytes_to_use": cpu_chunks * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+            "secondary_tiers": [tier or {"type": "example"}],
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -177,13 +224,26 @@ def _run(layout, prompt_chunks, expected_hit_tokens, resend=False):
             secondary = manager.secondary_tiers[0]
             assert isinstance(secondary, ExampleSecondaryTierManager)
             secondary.chunks = _HoldsEverything()
-            assert manager.primary_tier._get_num_free_chunks() == CAPACITY_CHUNKS
+            assert manager.primary_tier._get_num_free_chunks() == cpu_chunks
 
             if resend:
                 secondary.chunks = {}
                 assert _serve(scheduler, prompt_chunks) == 0
                 assert scheduler.reset_prefix_cache()
-            assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
+                if empty_cpu_tier:
+                    manager.primary_tier.reset_cache()
+            if taken_chunks:
+                # Another request is storing these chunks.
+                assert manager.primary_tier.prepare_store(
+                    [make_offload_key(b"%d" % i, 0) for i in range(taken_chunks)],
+                    range(taken_chunks),
+                    ReqContext("other"),
+                    trigger=StoreTrigger.ON_COMPUTE,
+                )
+            with patch.object(TieringOffloadingManager, "commit_hits", record_refusal):
+                assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
+            # A load is refused only if it does not fit.
+            assert not [n for n in refused if n <= cpu_chunks - taken_chunks]
         finally:
             scheduler.shutdown()
     finally:
@@ -241,3 +301,34 @@ def test_promoted_hit_reports_its_secondary_tier():
     ):
         _run("full", 8, 32)
     assert reported[-1] == {CacheHitSource.DISK: 32}
+
+
+@pytest.mark.parametrize("cpu_chunks,taken_chunks", [(12, 0), (16, 0), (24, 12)])
+def test_refused_hit_falls_back_to_a_smaller_stored_window(cpu_chunks, taken_chunks):
+    """A retention interval of 5 chunks stores the windows that end at chunks 5,
+    10, 15 and 16. The CPU tier fits 10 prefix chunks and their window, not 15."""
+    _run(
+        "full/swa2",
+        16,
+        10 * BS,
+        resend=True,
+        cpu_chunks=cpu_chunks,
+        taken_chunks=taken_chunks,
+        empty_cpu_tier=True,
+        retention_interval=5 * BS,
+    )
+
+
+def test_refused_hit_waits_for_lookups_of_smaller_windows():
+    """Every window is stored, but the CPU tier still holds the last one, so the
+    hit's walk asks the secondary tier for no other. The search asks for the rest
+    and commits nothing until those lookups converge."""
+    _run(
+        "full/swa2",
+        16,
+        14 * BS,
+        resend=True,
+        cpu_chunks=16,
+        retention_interval=None,
+        tier={"type": "AnswersNextStepTier", "module_path": __name__},
+    )

@@ -2612,7 +2612,7 @@ def test_refused_commit_loads_the_primary_tier_hit():
         scheduler, {}, num_tokens=46
     )
     resident = _resident_lookup({0: {b"h3", b"h6"}, 1: {b"h6"}})
-    secondary = _resident_lookup({0: {b"h7", b"h10"}, 1: {b"h10"}})
+    secondary = _resident_lookup({0: {b"h7", b"h10"}, 1: {b"h7", b"h10"}})
 
     def lookup(key, req_context):
         if resident(key, req_context) is LookupResult.HIT:

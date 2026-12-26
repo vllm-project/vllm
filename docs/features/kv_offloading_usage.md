@@ -496,7 +496,7 @@ Secondary tiers, such as `fs` and `obj`, accept an optional `access_mode` field 
 | `read` | Serves loads only. The tier is never written to except possibly at initialization for probing. Use it to consume a cache populated by another instance. |
 | `write` | Accepts stores only. Lookups always miss, so the tier never serves loads. Use it to populate a shared cache that other instances read. |
 
-A block held only by a secondary tier is promoted to the CPU tier when a request commits to loading it, not when it is looked up, so a request the scheduler skips moves nothing. A request commits all of its blocks or none: if the CPU tier cannot take every promotion the request needs, nothing is promoted and the request recomputes. A peer's P2P lookup promotes such a block through the same claim that pins resident blocks.
+A block held only by a secondary tier is promoted to the CPU tier when a request commits to loading it, not when it is looked up, so a request the scheduler skips moves nothing. A request commits all the blocks of a load or none: if the CPU tier cannot take every promotion the whole hit needs, the request loads a shorter prefix that fits and recomputes the rest. A peer's P2P lookup promotes such a block through the same claim that pins resident blocks.
 
 ### Threading model
 
@@ -796,6 +796,7 @@ A tier's `lookup()` receives an ordered batch of keys and returns one `LookupRes
 - `cpu_bytes_to_use`: a bigger CPU tier means fewer trips to slower secondary tiers and a higher hit rate. The value is total across all workers, not per-worker. Leave headroom for the rest of the host workload.
 - For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache. Because offloading is immediate, a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate.
 - `block_size` / `blocks_per_chunk`: larger offloaded chunks reduce per-block bookkeeping overhead but increase the granularity of lookups.
+- `--prefix-cache-retention-interval`: with the default `0`, sliding-window and Mamba groups are stored only at the end of a prompt and at shared prefixes. A hit larger than the CPU tier then often has no shorter prefix to load, and the request recomputes its prompt. For sliding-window models, a positive interval, well below the number of tokens the CPU tier holds, stores more windows to fall back to.
 - FS thread counts: tune `n_read_threads` and `n_write_threads` to the parallelism your storage can sustain. Reads are latency-sensitive on the prefill path, so prefer more read threads when prefill hit rates are high.
 - Sharing `root_dir` across runs: runs with the same model, `block_size`, parallelism layout, dtype, and KV cache layout share files under the same `<digest>` subdirectory. Changing any of these produces a new subdirectory. Namespaces created before the KV cache layout was recorded are no longer reused and can be deleted to reclaim storage; namespaces written with the canonical host byte format (`canonical_layout`) keep their previous identity. During a rolling upgrade, `p2p` peers without `canonical_layout` reject only peers on the other side of the upgrade. To share files between instances with different TP sizes, see [`canonical_layout`](#canonical-layout).
 
