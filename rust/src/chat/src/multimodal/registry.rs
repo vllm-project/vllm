@@ -64,6 +64,9 @@ pub struct MultimodalRegistry {
     video_wrappers: HashMap<String, (String, String)>,
     /// Checkpoint `model_type`s whose images are preprocessed one by one.
     separate_images: HashSet<String>,
+    /// Checkpoint `model_type`s whose prompts are split at the images before
+    /// they are tokenized.
+    split_prompts: HashSet<String>,
 }
 
 impl MultimodalRegistry {
@@ -127,6 +130,14 @@ impl MultimodalRegistry {
     /// largest image, and the model takes each image at its own size.
     pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
         self.separate_images.insert(model_type.to_string());
+        self
+    }
+
+    /// Tokenize the text before, between and after the images as separate
+    /// prompts, each with its own special tokens, for a checkpoint whose config
+    /// `model_type` is `model_type`.
+    pub fn split_prompt_at_images(&mut self, model_type: &str) -> &mut Self {
+        self.split_prompts.insert(model_type.to_string());
         self
     }
 
@@ -206,6 +217,14 @@ impl MultimodalRegistry {
         metadata
             .config_model_type()
             .is_some_and(|model_type| self.separate_images.contains(model_type))
+    }
+
+    /// Whether a loaded model's prompts are split at the images before they are
+    /// tokenized.
+    pub(crate) fn splits_prompt_at_images(&self, metadata: &ModelMetadata<'_>) -> bool {
+        metadata
+            .config_model_type()
+            .is_some_and(|model_type| self.split_prompts.contains(model_type))
     }
 }
 

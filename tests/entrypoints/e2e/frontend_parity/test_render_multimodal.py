@@ -116,10 +116,6 @@ CHECKPOINTS = [
         known={
             "image image_sizes: keep_on_cpu": KEEP_ON_CPU,
             "image num_img_tokens: only in Rust": RUST_SIZES,
-            "image token IDs": (
-                "HF tokenizes the text around each image separately, each with a BOS"
-            ),
-            "image placeholders": "see token IDs",
         },
     ),
     Checkpoint(
