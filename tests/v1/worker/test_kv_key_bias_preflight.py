@@ -76,7 +76,10 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class _EncoderAttention(torch.nn.Module):
-    """Like vLLM's SiglipAttention: head counts on qkv_proj, no q_size, no is_causal."""
+    """Like vLLM's SiglipAttention: head counts on qkv_proj, no q_size, no is_causal,
+    no rotary, in a module without rotate_half (siglip.py has none)."""
+
+    __module__ = "json"
 
     def __init__(self):
         super().__init__()
@@ -287,6 +290,19 @@ def test_fused_bias_with_a_narrower_value_head_is_read():
     first.qkv_proj.num_heads, first.qkv_proj.num_kv_heads = NUM_HEADS, NUM_KV_HEADS
     first.qkv_proj.head_size = HEAD_DIM
     assert check_key_bias_under_quantized_kv(_Model(first), "fp8") == 250.0
+
+
+def test_fused_key_bias_without_split_sizes_ends_the_walk():
+    # a decoder's fused qkv_proj bias without q_size / kv_size or head
+    # counts: its K slice is unknown. A later layer is not read instead.
+    first = _FusedAttention(_bias_with(1.0))
+    del first.q_size, first.kv_size
+    model = _Model(first, _FusedAttention(_bias_with(250.0)))
+    assert check_key_bias_under_quantized_kv(model, "int4_per_token_head") is None
+    # the same as Hugging Face decoder attention (is_causal, rotate_half read)
+    del first.rotary_emb
+    first.is_causal = True
+    assert check_key_bias_under_quantized_kv(model, "int4_per_token_head") is None
 
 
 def test_key_bias_that_is_not_whole_heads_ends_the_walk():

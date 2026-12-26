@@ -201,7 +201,8 @@ def _first_attention_key_bias(
     (interleaved Hugging Face), the walk ends with None. So does partial
     rotary without an int `rotary_ndims`. So does a key bias that is not
     whole heads. That is a fused bias shorter than `q_size + kv_size`, or a
-    `k_proj` bias whose length is not a multiple of `head_dim`.
+    `k_proj` bias whose length is not a multiple of `head_dim`. So is a
+    fused bias without split sizes.
     """
     from vllm.model_executor.layers.attention import MMEncoderAttention
     from vllm.model_executor.layers.rotary_embedding.phi3_long_rope_scaled_rope import (
@@ -250,7 +251,9 @@ def _first_attention_key_bias(
             k_proj = getattr(module, "k_proj", None)
             k_bias = getattr(k_proj, "bias", None) if k_proj is not None else None
             if not isinstance(k_bias, torch.Tensor):
-                continue  # no key bias, e.g. a k_norm design such as Qwen3
+                if not isinstance(bias, torch.Tensor):
+                    continue  # no key bias, e.g. a k_norm design such as Qwen3
+                k_bias = None  # a fused key bias without split sizes: not read
         if hf and is_neox is None:
             if getattr(module, "is_causal", None) is True:
                 return None  # a decoder attention whose rotary layout is unknown
