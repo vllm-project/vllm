@@ -871,6 +871,32 @@ def test_guidance_ignore_eos_with_speculative_decoding(vllm_runner):
         )
 
 
+def test_outlines_request_stop_token_waits_for_grammar_end(vllm_runner):
+    """A request stop token that the grammar accepts as content must not end
+    generation before the grammar can end."""
+    with vllm_runner(
+        "facebook/opt-125m",
+        enforce_eager=True,
+        max_model_len=128,
+        structured_outputs_config={"backend": "outlines"},
+        **platform_args,
+    ) as runner:
+        llm = runner.get_llm()
+        (stop,) = llm.get_tokenizer().encode("X", add_special_tokens=False)
+        output = llm.generate(
+            "Three capital letters:",
+            SamplingParams(
+                temperature=0,
+                max_tokens=8,
+                stop_token_ids=[stop],
+                logit_bias={stop: 100},
+                structured_outputs=StructuredOutputsParams(regex="[A-Z]{3}"),
+            ),
+        )[0].outputs[0]
+        assert re.fullmatch("[A-Z]{3}", output.text)
+        assert output.stop_reason == stop
+
+
 def test_guidance_no_additional_properties(vllm_runner):
     with vllm_runner(
         "Qwen/Qwen2.5-1.5B-Instruct",
