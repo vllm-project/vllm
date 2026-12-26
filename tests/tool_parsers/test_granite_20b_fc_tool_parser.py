@@ -7,6 +7,8 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
+from tests.tool_parsers.utils import run_tool_extraction_streaming
+from vllm.tool_parsers import granite_20b_fc_tool_parser
 
 
 class TestGranite20bFcToolParser(ToolParserTests):
@@ -74,3 +76,30 @@ class TestGranite20bFcToolParser(ToolParserTests):
             },
             xfail_nonstreaming={},
         )
+
+    def test_streaming_parses_closed_calls_once(self, tool_parser, monkeypatch):
+        parse = granite_20b_fc_tool_parser.partial_json_loads
+        parses = 0
+
+        def counting_parse(*args, **kwargs):
+            nonlocal parses
+            parses += 1
+            return parse(*args, **kwargs)
+
+        monkeypatch.setattr(
+            granite_20b_fc_tool_parser, "partial_json_loads", counting_parse
+        )
+        text = "\n".join(
+            f'<function_call> {{"name": "f", "arguments": {{"i": {i}}}}}'
+            for i in range(30)
+        )
+        deltas = [text[i : i + 4] for i in range(0, len(text), 4)]
+
+        reconstructor = run_tool_extraction_streaming(
+            tool_parser, deltas, assert_one_tool_per_delta=False
+        )
+
+        assert [call.function.arguments for call in reconstructor.tool_calls] == [
+            f'{{"i": {i}}}' for i in range(30)
+        ]
+        assert parses <= 2 * len(deltas)
