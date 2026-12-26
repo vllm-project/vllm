@@ -487,9 +487,7 @@ class AuxOutputWorkerConnector(ABC):
         num_rows = int(query_start_loc[-1])
         slices = self._capture_slices(input_batch)
         compact = bool(slices)
-        capture_ctx = replace(
-            capture_ctx or FieldCaptureContext(), row_slices=slices, compact=compact
-        )
+        capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
         if self._field_capturer is not None and slices != []:

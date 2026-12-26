@@ -32,7 +32,6 @@ class FieldCaptureContext:
 
     hidden_states: torch.Tensor | None = None
     row_slices: list[slice] | None = None
-    compact: bool = False
 
 
 FieldSnapshot = Callable[
@@ -59,11 +58,10 @@ def snapshot_field_tensor(
     tensor: torch.Tensor,
     num_rows: int,
     row_slices: list[slice] | None = None,
-    *,
-    compact: bool = False,
 ) -> tuple[torch.Tensor, dict[str, str]]:
     """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
 
+    When `row_slices` is set, copies only those rows into a compact tensor.
     NumPy has no native bfloat16 dtype, so bfloat16 rows travel as contiguous
     int16 bit patterns paired with `f"{field}_dtype"` metadata for generic
     restoration by `read_aux_tensors(_batch)`.
@@ -74,12 +72,10 @@ def snapshot_field_tensor(
         rows = rows.view(torch.int16)
     if row_slices is None:
         snapshot = rows.clone(memory_format=torch.contiguous_format)
-    elif compact:
+    elif row_slices:
         snapshot = torch.cat([rows[span] for span in row_slices])
     else:
-        snapshot = torch.empty_like(rows, memory_format=torch.contiguous_format)
-        for selected in row_slices:
-            snapshot[selected].copy_(rows[selected])
+        snapshot = rows[:0].clone(memory_format=torch.contiguous_format)
     return snapshot, {f"{field}_dtype": dtype_name}
 
 
@@ -90,7 +86,7 @@ def _snapshot_hidden_states(
     if ctx.hidden_states is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
     tensor, meta = snapshot_field_tensor(
-        HIDDEN_STATES, ctx.hidden_states, num_rows, ctx.row_slices, compact=ctx.compact
+        HIDDEN_STATES, ctx.hidden_states, num_rows, ctx.row_slices
     )
     return {HIDDEN_STATES: tensor}, meta
 
@@ -201,15 +197,6 @@ def _bind_topk_logprobs(
             parts = [rows[span] for span in selected]
             rows = torch.cat(parts) if parts else rows[:0]
         tensors = _compute_topk_logprobs(logits_processor, lm_head, rows, k, chunk_size)
-        if selected is not None and not ctx.compact:
-            for name, values in tensors.items():
-                expanded = values.new_empty((num_rows, k))
-                offset = 0
-                for span in selected:
-                    count = span.stop - span.start
-                    expanded[span].copy_(values[offset : offset + count])
-                    offset += count
-                tensors[name] = expanded
         return tensors, {}
 
     return _snapshot
@@ -252,10 +239,14 @@ class AuxFieldCapturer:
         metadata: dict[str, str] = {}
         for take in self._snapshots.values():
             field_tensors, meta = take(num_rows, capture_ctx)
-            if capture_ctx.compact and capture_ctx.row_slices is not None:
+            if capture_ctx.row_slices is not None:
                 # Existing custom binders can keep returning full-batch tensors.
                 field_tensors = {
-                    name: torch.cat([tensor[span] for span in capture_ctx.row_slices])
+                    name: (
+                        torch.cat([tensor[span] for span in capture_ctx.row_slices])
+                        if capture_ctx.row_slices
+                        else tensor[:0]
+                    )
                     if tensor.shape[0] == num_rows
                     else tensor
                     for name, tensor in field_tensors.items()
