@@ -40,6 +40,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakePushSpec,
     ECMooncakeWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metrics import (
+    ECMooncakeConnectorStats,
+    ECMooncakeMetricName,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
     SchedulerTransferTable,
@@ -123,6 +127,20 @@ class ECMooncakeScheduler:
         self._released: dict[str, None] = {}
         self._request_users: dict[str, dict[str, Request]] = {}
         self._push_users: dict[tuple[str, str], dict[str, tuple[Any, int]]] = {}
+        self._collect_stats = True
+        self._stats = ECMooncakeConnectorStats()
+
+    def set_collect_stats(self, collect_stats: bool) -> None:
+        if self._collect_stats == collect_stats:
+            return
+        self._collect_stats = collect_stats
+        if not collect_stats:
+            self._stats.reset()
+
+    def get_ec_connector_stats(self) -> ECMooncakeConnectorStats | None:
+        if not self._collect_stats:
+            return None
+        return self._stats.clone_and_reset()
 
     def _cancel_remote(self, consumer_zmq: str, transfer_id: str) -> bool:
         pending = None
@@ -192,7 +210,12 @@ class ECMooncakeScheduler:
 
     def take_unavailable_requests(self) -> set[str]:
         failed, self._failed_saves = self._failed_saves, set()
-        return failed | self._transfers.take_unavailable_requests()
+        unavailable = failed | self._transfers.take_unavailable_requests()
+        if self._collect_stats and unavailable:
+            self._stats.increase_counter(
+                ECMooncakeMetricName.UNAVAILABLE_REQUESTS, len(unavailable)
+            )
+        return unavailable
 
     def _poll_pending_cancels(self) -> None:
         pending = {}
@@ -271,6 +294,10 @@ class ECMooncakeScheduler:
     def _expire_transfers(self) -> None:
         now = time.monotonic()
         expired = self._transfers.expire(now, _MAX_TERMINAL_TRANSFER_RECORDS)
+        if self._collect_stats and expired:
+            self._stats.increase_counter(
+                ECMooncakeMetricName.EXPIRED_TRANSFERS, len(expired)
+            )
         for record in expired:
             self._queue_cancel(record.transfer_id)
 
@@ -612,7 +639,8 @@ class ECMooncakeScheduler:
         for transfer_id in self._transfers.drain_orphaned():
             self._queue_cancel(transfer_id)
         meta = ECMooncakeConnectorMetadata(
-            freed=scheduler_output.free_encoder_mm_hashes
+            freed=scheduler_output.free_encoder_mm_hashes,
+            collect_stats=self._collect_stats,
         )
         # Held while a live request needs the hash again.
         held: dict[str, None] = {}
