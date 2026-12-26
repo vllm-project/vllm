@@ -457,6 +457,7 @@ steps:
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
+    - vllm/envs.py
     - vllm/inputs/
     - vllm/lora/
     - vllm/multimodal/
@@ -985,6 +986,7 @@ steps:
   commands:
   - pytest -v -s -m 'cpu_test' tests/multimodal
   - pytest -v -s tests/config
+  - pytest -v -s tests/test_envs.py
   - >-
     pytest -v -s
     tests/test_pcp_dp.py
