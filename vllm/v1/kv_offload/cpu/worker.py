@@ -21,6 +21,7 @@ from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
     CanonicalPageMapping,
+    ComputeFence,
     DevicePointers,
     LoadStoreSpec,
     OffloadingWorker,
@@ -471,11 +472,15 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def _mark_fatal(self, error: Exception) -> None:
         self._fatal = self._fatal or error
 
+    def record_compute_fence(self) -> ComputeFence | None:
+        return self._engine.record_compute_fence()
+
     def transfer_async(
         self,
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        compute_fence: ComputeFence | None = None,
     ) -> bool:
         if self._fatal is not None:
             return False
@@ -503,8 +508,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # destination blocks: the scheduler leaves a block unzeroed only in
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
-        # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_for_compute()
+        # scheduling nothing else orders that zeroing against this copy. A
+        # fence recorded before forward covers those writes, so a load that
+        # passes one can overlap the forward pass.
+        stream.wait_for_compute(compute_fence)
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             # assure job will start only after the previous one completes
@@ -718,9 +725,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
 class CPUOffloadingWorker(OffloadingWorker):
     """OffloadingWorker for CPU offloading.
 
-    Composes two SingleDirectionOffloadingHandler instances (one for each
-    direction) and exposes them through the explicit submit_store /
-    submit_load API.
+    Composes three SingleDirectionOffloadingHandler instances (store, regular
+    load, and expedited load) and exposes them through the explicit
+    submit_store / submit_load API.
     """
 
     def __init__(self, endpoint: "CPUEndpoint"):
@@ -751,6 +758,9 @@ class CPUOffloadingWorker(OffloadingWorker):
     def is_ready(self) -> bool:
         return self._endpoint.is_ready()
 
+    def record_compute_fence(self) -> ComputeFence | None:
+        return self._load_handler.record_compute_fence()
+
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -763,12 +773,22 @@ class CPUOffloadingWorker(OffloadingWorker):
         job_id: int,
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
+        *,
         expedited: bool = False,
+        compute_fence: ComputeFence | None = None,
     ) -> bool:
         """Async CPU -> device."""
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
-        handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        if expedited:
+            assert compute_fence is None, (
+                "expedited loads run before forward and do not accept a compute_fence"
+            )
+            return self._expedited_load_handler.transfer_async(
+                job_id, device_ptrs, src_spec
+            )
+        return self._load_handler.transfer_async(
+            job_id, device_ptrs, src_spec, compute_fence=compute_fence
+        )
 
     def get_finished(self) -> list[TransferResult]:
         return (

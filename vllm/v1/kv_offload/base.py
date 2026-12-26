@@ -874,6 +874,14 @@ class IOCompletion(Protocol):
     def result(self, timeout: float | None = None) -> object: ...
 
 
+class ComputeFence:
+    """Opaque handle representing a compute-stream ordering point.
+
+    Produced by a worker or engine and handed back unchanged to order loads
+    after at least the compute-stream work queued when it was recorded.
+    """
+
+
 @dataclass(slots=True)
 class TransferResult:
     job_id: int
@@ -890,6 +898,14 @@ class OffloadingWorker(ABC):
     submit_load, so there is no (src_medium, dst_medium) routing."""
 
     @abstractmethod
+    def record_compute_fence(self) -> ComputeFence | None:
+        """Capture work already queued on the compute stream.
+
+        The returned fence is valid for non-expedited loads on this worker.
+        Returns None when those loads must stay ordered at submission time.
+        """
+
+    @abstractmethod
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -901,12 +917,20 @@ class OffloadingWorker(ABC):
         job_id: int,
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
+        *,
         expedited: bool = False,
+        compute_fence: ComputeFence | None = None,
     ) -> bool:
         """Async offloaded medium -> device.
 
-        An expedited load is waited on within the step, so it should not queue
-        behind regular loads. Submission itself must still not block.
+        When `compute_fence` is None, the load waits for compute-stream work
+        queued at submission time. When `compute_fence` is provided (from
+        `record_compute_fence`), a non-expedited load waits for at least the
+        captured compute work.
+
+        An expedited load is waited on within the step before forward, so it
+        should not queue behind regular loads and passes `compute_fence=None`.
+        Submission itself must still not block.
         """
 
     @abstractmethod

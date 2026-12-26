@@ -9,6 +9,7 @@ CUDA API surface that both implement, with NVIDIA defaults.
 import ctypes
 import functools
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -165,6 +166,13 @@ def _host_unregister(ptr: int) -> None:
         logger.warning("cudaHostUnregister failed (code=%d)", result)
 
 
+class CopySelection(NamedTuple):
+    """Copy callable and compute-unit usage for a transfer direction."""
+
+    copy_fn: Callable[..., None]
+    may_use_compute_units: bool = False
+
+
 class CudaRuntime(DeviceRuntime):
     """Platform services for NVIDIA GPUs."""
 
@@ -172,29 +180,35 @@ class CudaRuntime(DeviceRuntime):
         cpu_offload=True, shared_region=True, async_init=True
     )
 
-    def _select_copy_fn(
+    def _select_copy(
         self,
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
-    ) -> Callable[..., None]:
+    ) -> CopySelection:
+        """Return the copy callable and compute-unit flag for this direction."""
         # device->CPU is bandwidth-bound; the dedicated copy engine beats
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
         # which is only valid for pinned host memory.
         if device_to_cpu or not host_memory_is_pinned:
-            return ops.swap_blocks_batch
+            return CopySelection(ops.swap_blocks_batch)
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
-            return ops.swap_blocks_batch
+            return CopySelection(ops.swap_blocks_batch)
         # Triton wins only on small, 8-byte-aligned payloads.
         if (
             not page_sizes
             or max(page_sizes) >= THRESHOLD_BYTES
             or any(s % 8 for s in page_sizes)
         ):
-            return ops.swap_blocks_batch
+            return CopySelection(ops.swap_blocks_batch)
         chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
-        return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
+        # Conservatively mark may_use_compute_units=True even though tiny
+        # batches (< MIN_N) fall back to DMA inside swap_blocks_batch.
+        return CopySelection(
+            functools.partial(swap_blocks_batch, bytes_per_chunk=chunk),
+            may_use_compute_units=True,
+        )
 
     def create_copy_engine(
         self,
@@ -203,18 +217,18 @@ class CudaRuntime(DeviceRuntime):
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
     ) -> CopyEngine:
+        selection = self._select_copy(device_to_cpu, host_memory_is_pinned, page_sizes)
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
                 device_module=torch.cuda,
-                copy_fn=self._select_copy_fn(
-                    device_to_cpu, host_memory_is_pinned, page_sizes
-                ),
+                copy_fn=selection.copy_fn,
                 clear_error=_clear_pending_device_error,
                 # Event timing fails under NVIDIA Confidential Computing
                 # (vLLM replaces torch.Event there) and is not reliable, so
                 # transfers are not timed.
                 enable_timing=not current_platform.is_confidential_compute(),
+                may_use_compute_units=selection.may_use_compute_units,
             ),
             device_to_cpu=device_to_cpu,
         )

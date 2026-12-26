@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import torch
 
 from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -36,23 +37,27 @@ class _DoneCompletion:
         return None
 
 
+def _make_file_mapper(blocks_per_file: int) -> FileMapper:
+    return FileMapper(
+        root_dir="/tmp/test",
+        model_name="test",
+        tokens_per_hash=16,
+        blocks_per_file=blocks_per_file,
+        tp_size=1,
+        pp_size=1,
+        pcp_size=1,
+        dcp_size=1,
+        rank=0,
+        dtype="float16",
+        kv_cache_layout="LBNHC",
+    )
+
+
 class RecordingFSWorker(FSOffloadingWorker):
     """Concrete FSOffloadingWorker that records I/O ops instead of doing I/O."""
 
     def __init__(self, blocks_per_file: int):
-        mapper = FileMapper(
-            root_dir="/tmp/test",
-            model_name="test",
-            tokens_per_hash=16,
-            blocks_per_file=blocks_per_file,
-            tp_size=1,
-            pp_size=1,
-            pcp_size=1,
-            dcp_size=1,
-            rank=0,
-            dtype="float16",
-            kv_cache_layout="LBNHC",
-        )
+        mapper = _make_file_mapper(blocks_per_file)
         super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
@@ -93,12 +98,8 @@ def _make_device_ptrs(
     )
 
 
-def test_offset_within_single_file(monkeypatch):
+def test_offset_within_single_file():
     """blocks_per_file=3, block_indices=(1,), 2 blocks → 1 file at positions 1,2."""
-    import torch
-
-    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
-
     worker = RecordingFSWorker(blocks_per_file=3)
     block_size = 64
     device_ptrs = _make_device_ptrs(
@@ -106,7 +107,9 @@ def test_offset_within_single_file(monkeypatch):
     )
     keys = _keys(1)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    completions, total_bytes = worker._submit_io(
+        device_ptrs, keys, is_store=True, ready_event=MagicMock()
+    )
     for c in completions:
         c.result()
 
@@ -118,16 +121,12 @@ def test_offset_within_single_file(monkeypatch):
     assert ops[1].file_offset == 2 * block_size
 
 
-def test_offset_spanning_two_files(monkeypatch):
+def test_offset_spanning_two_files():
     """blocks_per_file=3, block_indices=(2,), 3 blocks → 2 files.
 
     First file: 1 block at position 2.
     Second file: 2 blocks at positions 0,1.
     """
-    import torch
-
-    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
-
     worker = RecordingFSWorker(blocks_per_file=3)
     block_size = 64
     device_ptrs = _make_device_ptrs(
@@ -135,7 +134,9 @@ def test_offset_spanning_two_files(monkeypatch):
     )
     keys = _keys(2)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    completions, total_bytes = worker._submit_io(
+        device_ptrs, keys, is_store=True, ready_event=MagicMock()
+    )
     for c in completions:
         c.result()
 
@@ -378,3 +379,101 @@ def test_shutdown_drains_remaining_io_after_failed_transfer(monkeypatch):
 
     # Second shutdown is a clean no-op.
     worker.shutdown()
+
+
+def test_thread_pool_fs_worker_waits_for_compute_fence_on_io_thread(monkeypatch):
+    """Stores and unfenced expedited loads record fresh events synced on the
+    I/O thread; fenced async loads share one pre-recorded event without
+    blocking the caller, and expedited loads reject a fence."""
+    events: list[tuple[str, int, int]] = []
+
+    class FakeEvent:
+        def __init__(self) -> None:
+            self.ev_id = len(created) + 1
+            self.sync_entered = threading.Event()
+            self.allow_sync = threading.Event()
+            created.append(self)
+
+        def record(self, stream=None) -> None:
+            events.append(("record", self.ev_id, threading.get_ident()))
+
+        def synchronize(self) -> None:
+            events.append(("sync", self.ev_id, threading.get_ident()))
+            self.sync_entered.set()
+            assert self.allow_sync.wait(timeout=5.0)
+
+    created: list[FakeEvent] = []
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+
+    class _FakePoolFSWorker(ThreadPoolFSWorker):
+        def write_block(self, file_path: str, ops: list[FileOp]) -> None:
+            events.append(("write", len(ops), threading.get_ident()))
+
+        def read_block(self, file_path: str, ops: list[FileOp]) -> None:
+            events.append(("read", len(ops), threading.get_ident()))
+
+    worker = _FakePoolFSWorker(
+        file_mapper=_make_file_mapper(blocks_per_file=3),
+        blocks_per_file=3,
+        max_io_threads=1,
+    )
+    device_ptrs = _make_device_ptrs(
+        n_blocks=1, n_data_refs=1, block_size=64, block_indices=(0,)
+    )
+    spec = FSLoadStoreSpec(keys=_keys(1))
+    caller_tid = threading.get_ident()
+    try:
+        # Store records a fresh readiness event synced on the I/O thread.
+        assert worker.submit_store(1, device_ptrs, spec)
+        assert len(created) == 1
+        assert created[0].sync_entered.wait(timeout=5.0)
+        created[0].allow_sync.set()
+        worker.wait({1})
+
+        # Unfenced expedited load records a fresh readiness event on the caller.
+        assert worker.submit_load(2, spec, device_ptrs, expedited=True)
+        assert len(created) == 2
+        assert created[1].sync_entered.wait(timeout=5.0)
+        created[1].allow_sync.set()
+        worker.wait({2})
+
+        # Shared pre-recorded fence covers multiple regular loads without
+        # allocating or re-recording, and expedited loads reject a fence.
+        fence = worker.record_compute_fence()
+        assert len(created) == 3
+        assert events[-1] == ("record", 3, caller_tid)
+        with pytest.raises(AssertionError):
+            worker.submit_load(
+                99, spec, device_ptrs, expedited=True, compute_fence=fence
+            )
+        assert worker.submit_load(3, spec, device_ptrs, compute_fence=fence)
+        assert worker.submit_load(4, spec, device_ptrs, compute_fence=fence)
+        assert len(created) == 3
+        # submit_load must return without waiting for ready_event.synchronize().
+        assert created[2].sync_entered.wait(timeout=5.0)
+        created[2].allow_sync.set()
+        worker.wait({3, 4})
+    finally:
+        for ev in created:
+            ev.allow_sync.set()
+        worker.shutdown()
+
+    assert [(op, arg) for op, arg, _ in events] == [
+        ("record", 1),
+        ("sync", 1),
+        ("write", 1),
+        ("record", 2),
+        ("sync", 2),
+        ("read", 1),
+        ("record", 3),
+        ("sync", 3),
+        ("read", 1),
+        ("sync", 3),
+        ("read", 1),
+    ]
+    for op, _, tid in events:
+        if op == "record":
+            assert tid == caller_tid
+        else:
+            assert tid != caller_tid
