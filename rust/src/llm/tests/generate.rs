@@ -504,6 +504,13 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collect_output_aggregates_raw_tokens_logprobs_and_terminal_metadata() {
     init_tracing();
+    for progress_count in 0..=2 {
+        check_collected_output(progress_count).await;
+    }
+}
+
+async fn check_collected_output(progress_count: u64) {
+    let prompt_scores = || WireNdArray::from_f32(vec![2, 1], vec![-0.2, -0.5]).unwrap();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-collect-output".to_vec();
@@ -511,25 +518,42 @@ async fn collect_output_aggregates_raw_tokens_logprobs_and_terminal_metadata() {
     let (shutdown_tx, engine_task) = spawn_mock_engine_task(
         handshake_address.clone(),
         engine_id.clone(),
-        |dealer, push| {
+        move |dealer, push| {
             Box::pin(async move {
                 let add = recv_engine_message(dealer).await;
                 let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
                 assert_eq!(request.external_req_id.as_deref(), Some("req-collect"));
                 assert!(request.request_id.starts_with("req-collect-"));
 
+                let mut prefill_stats = Some(Box::new(PrefillStats {
+                    num_prompt_tokens: 2,
+                    num_cached_tokens: 1,
+                    num_local_cached_tokens: 1,
+                    num_cache_creation_tokens: 1,
+                    ..Default::default()
+                }));
+                for remaining in (1..=progress_count).rev() {
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![EngineCoreOutput {
+                                remaining_prefill_tokens: Some(remaining),
+                                prefill_stats: prefill_stats.take(),
+                                ..request_output(&request.request_id, vec![], None)
+                            }],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                }
                 send_outputs(
                     push,
                     RequestBatchOutputs {
                         outputs: vec![
                             EngineCoreOutput {
-                                prefill_stats: Some(Box::new(PrefillStats {
-                                    num_prompt_tokens: 2,
-                                    num_cached_tokens: 1,
-                                    num_local_cached_tokens: 1,
-                                    num_cache_creation_tokens: 1,
-                                    ..Default::default()
-                                })),
+                                prompt_token_id_logprobs: Some(Box::new(prompt_scores())),
+                                prefill_stats,
                                 new_sampling_mask: Some(MaybeWireSamplingMask::Direct(
                                     SamplingMask {
                                         rows: vec![vec![1, 33, 99]],
@@ -578,7 +602,14 @@ async fn collect_output_aggregates_raw_tokens_logprobs_and_terminal_metadata() {
     engine_task.await.unwrap();
 
     assert_eq!(collected.request_id, internal_id);
-    assert_eq!(collected.prompt_token_ids, vec![11, 22]);
+    assert_eq!(
+        collected.prompt_token_ids,
+        vec![11, 22],
+        "progress count: {progress_count}"
+    );
+    assert_eq!(collected.usage.prompt_token_count, 2);
+    assert_eq!(collected.usage.output_token_count, 2);
+    assert_eq!(collected.prompt_token_id_logprobs, Some(prompt_scores()));
     assert_eq!(collected.token_ids, vec![33, 44]);
     assert_eq!(collected.finish_reason, FinishReason::stop_eos());
     assert_eq!(collected.usage.prompt_cache_usage.cached_token_count, 1);
