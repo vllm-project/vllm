@@ -77,7 +77,7 @@ def _padded_prompt_logprobs(
     if prompt_logprobs is not None and len(prompt_logprobs) == num_prompt_tokens:
         return prompt_logprobs
     logprobs = list(prompt_logprobs or [])
-    return logprobs + [None] * (num_prompt_tokens - len(logprobs))
+    return (logprobs + [None] * (num_prompt_tokens - len(logprobs)))[:num_prompt_tokens]
 
 
 def _get_echoed_prompt_logprobs(
@@ -1350,8 +1350,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
             fallback = prompt_text_offsets
             prompt_text_offsets = None
         for i, token_id in enumerate(token_ids):
-            step_top_logprobs = top_logprobs[i]
-            if step_top_logprobs is None:
+            # A step can be missing outright when a resumed request kept its
+            # token ids but lost its logprobs to a prefix-cache reset (#61490).
+            # Treat it as a step with no candidates rather than indexing past
+            # the end of the list, which is what the chat path already does.
+            step_top_logprobs = top_logprobs[i] if i < len(top_logprobs) else None
+            if step_top_logprobs is None or step_top_logprobs.get(token_id) is None:
                 if should_return_as_token_id:
                     token = format_token_id_placeholder(token_id)
                 else:

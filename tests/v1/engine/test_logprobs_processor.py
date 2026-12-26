@@ -211,6 +211,58 @@ def test_prompt_logprob_start_pads_unscored_positions(flat_logprobs):
     assert prompt_logprobs[4][8].logprob == -1.5
 
 
+def test_prompt_logprobs_tolerate_an_invalid_id_before_a_byte_fallback_token():
+    """An unwritten row's padding id must not crash byte-level correction of
+    the rows after it (#61490)."""
+    from tokenizers import Tokenizer, decoders, models
+
+    tokenizer = Tokenizer(
+        models.WordLevel(
+            {"<unk>": 0, "a": 1, "Ã": 2, "©": 3, "b": 4}, unk_token="<unk>"
+        )
+    )
+    tokenizer.decoder = decoders.ByteLevel()
+    processor = LogprobsProcessor(
+        tokenizer=tokenizer,
+        logprobs=None,
+        prompt_logprobs=create_prompt_logprobs(False),
+        cumulative_logprob=None,
+        num_logprobs=None,
+        num_prompt_logprobs=1,
+    )
+
+    processor.update_from_output(
+        EngineCoreOutput(
+            request_id="req",
+            new_token_ids=[],
+            new_prompt_logprobs_tensors=LogprobsTensors(
+                logprob_token_ids=torch.tensor(
+                    [[-1, 4], [2, 4], [3, 4]], dtype=torch.int64
+                ),
+                logprobs=torch.tensor(
+                    [[-0.5, -1.0], [-0.2, -1.0], [-0.3, -1.0]], dtype=torch.float32
+                ),
+                selected_token_ranks=torch.tensor([1, 1, 1], dtype=torch.int64),
+            ),
+        )
+    )
+
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    assert len(prompt_logprobs) == 4 and prompt_logprobs[0] is None
+    decoded = [
+        {token_id: entry.decoded_token for token_id, entry in row.items()}
+        for row in prompt_logprobs[1:]
+    ]
+    # The padding id decodes to empty text; the next byte still completes
+    # "é" from the valid byte before it.
+    assert decoded == [
+        {-1: "", 4: "b"},
+        {2: "", 4: "b"},
+        {3: "é", 4: "b"},
+    ]
+
+
 class _ByteFallbackTokenizer:
     """Ids 11 then 12 are the two bytes of "é", each alone U+FFFD; any other
     id is one letter."""

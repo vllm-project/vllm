@@ -248,6 +248,14 @@ class LogprobsProcessor:
                 result.append(next(iter(entry)))
         return result
 
+    def _safe_decode(self, token_ids: list[int]) -> str | None:
+        """Decode ids, returning None when the tokenizer rejects an id."""
+        assert self.tokenizer is not None
+        try:
+            return self.tokenizer.decode(token_ids)
+        except (OverflowError, ValueError, RuntimeError):
+            return None
+
     def _correct_decoded_token(
         self, token_id: int, context_token_ids: list[int]
     ) -> str:
@@ -275,9 +283,8 @@ class LogprobsProcessor:
 
         for num_ctx in range(1, max_ctx + 1):
             context = context_token_ids[-num_ctx:]
-            full_decoded = self.tokenizer.decode(context + [token_id])
-
-            if full_decoded.endswith("�"):
+            full_decoded = self._safe_decode(context + [token_id])
+            if full_decoded is None or full_decoded.endswith("�"):
                 continue
 
             # Find the boundary between "clean" context tokens and
@@ -287,15 +294,17 @@ class LogprobsProcessor:
             # this completing token.
             clean_end = len(context)
             for j in range(len(context) - 1, -1, -1):
-                if self.tokenizer.decode([context[j]]).endswith("�"):
+                single = self._safe_decode([context[j]])
+                if single is None or single.endswith("�"):
                     clean_end = j
                 else:
                     break
 
             # Decode only the clean (non-byte-fallback) prefix.
-            if clean_end > 0:
-                clean_prefix = self.tokenizer.decode(context[:clean_end])
-            else:
+            clean_prefix = (
+                self._safe_decode(context[:clean_end]) if clean_end > 0 else ""
+            )
+            if clean_prefix is None:
                 clean_prefix = ""
 
             if full_decoded.startswith(clean_prefix):
