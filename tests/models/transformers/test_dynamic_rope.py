@@ -11,7 +11,6 @@ from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
 from transformers.models.phi3.modeling_phi3 import Phi3RotaryEmbedding
 
 from vllm.model_executor.models.transformers.utils import (
-    can_enable_torch_compile,
     maybe_disable_dynamic_rope_update,
 )
 
@@ -53,33 +52,11 @@ def forbid_sync(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "rope_parameters,max_model_len,compilable",
-    [
-        (DYNAMIC, MAX_POSITION_EMBEDDINGS, True),
-        (DYNAMIC, MAX_POSITION_EMBEDDINGS + 1, False),
-        # Longrope is frozen at init, so only dynamic rope matters
-        (
-            {"full_attention": DYNAMIC, "sliding_attention": {"rope_type": "longrope"}},
-            MAX_POSITION_EMBEDDINGS,
-            True,
-        ),
-    ],
-)
-def test_can_enable_torch_compile(rope_parameters, max_model_len, compilable):
-    """Dynamic rope only blocks compilation when it can still rescale."""
-    config = SimpleNamespace(
-        max_position_embeddings=MAX_POSITION_EMBEDDINGS,
-        rope_parameters=rope_parameters,
-    )
-    config.get_text_config = lambda: config
-    vllm_config = make_vllm_config(config, max_model_len)
-    assert can_enable_torch_compile(vllm_config) is compilable
-
-
-@pytest.mark.parametrize(
     "config,rotary_cls,max_model_len,ref_len",
     [
         (LLAMA_CONFIG, LlamaRotaryEmbedding, MAX_POSITION_EMBEDDINGS, 8),
+        # Dynamic rope never rescales, even past `max_position_embeddings`
+        (LLAMA_CONFIG, LlamaRotaryEmbedding, 2 * MAX_POSITION_EMBEDDINGS, 8),
         # Longrope uses the long factors iff `max_model_len` exceeds the original
         (PHI3_CONFIG, Phi3RotaryEmbedding, ORIGINAL, 8),
         (PHI3_CONFIG, Phi3RotaryEmbedding, ORIGINAL + 1, ORIGINAL + 1),

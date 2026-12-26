@@ -84,7 +84,6 @@ from vllm.model_executor.models.transformers.fusers.attention import (
 )
 from vllm.model_executor.models.transformers.utils import (
     attrsetter,
-    can_enable_torch_compile,
     decoder_mutates_inputs_embeds,
     get_feature_request_tip,
     get_tp_style,
@@ -272,7 +271,7 @@ class Base(
         # Remove layers not on this pipeline parallel rank
         self.start_layer, self.end_layer = self._pp_indices()
         self.pipeline_parallel()
-        # Skip the device sync of rope updates where `inv_freq` can be fixed
+        # Skip the device sync of rope updates by fixing `inv_freq`
         maybe_disable_dynamic_rope_update(self.model.get_decoder(), vllm_config)
         # Substitute remaining layers with vLLM's layers as needed
         self.replace_modules()
@@ -383,7 +382,6 @@ class Base(
         self,
         cls: type["PreTrainedModel"],
         dynamic_arg_dims: DynamicArgDims | None,
-        enable_if: Callable[["VllmConfig"], bool],
         is_encoder: bool,
     ):
         """Decorate `cls` to indicate to vLLM that it supports torch compile.
@@ -394,8 +392,6 @@ class Base(
                 of the argument. If None, default dynamic arg dims will be used. See
                 [`support_torch_compile`][vllm.compilation.decorators.support_torch_compile]
                 for more details.
-            enable_if: A function which takes in the vLLM config and returns whether
-                torch compile should be enabled for this class.
             is_encoder: Whether the class being decorated is an encoder.
 
         """
@@ -408,14 +404,13 @@ class Base(
 
         support_torch_compile(
             dynamic_arg_dims=dynamic_arg_dims,
-            enable_if=enable_if,
             is_encoder=is_encoder,
             use_aot_compile=False,
         )(cls)
 
     def _decorate_for_torch_compile(self):
         """Decorate the model's decoder class to indicate to vLLM that it
-        supports torch compile if `can_enable_torch_compile` is True."""
+        supports torch compile."""
         decoder_cls = self._pre_trained_model_classes.decoder
         # Applied to a PreTrainedModel so every input has a batch dimension
         dynamic_arg_dims = infer_dynamic_arg_dims(decoder_cls, dim=1)
@@ -428,7 +423,6 @@ class Base(
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
             dynamic_arg_dims=dynamic_arg_dims,
-            enable_if=can_enable_torch_compile,
             is_encoder=False,
         )
 
