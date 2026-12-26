@@ -796,11 +796,13 @@ def _start_shared(
     if not isinstance(shared, nn.Module):
         return shared, None
     stream = aux_stream()
-    fork.record(current_stream())
+    cur = current_stream()
+    fork.record(cur)
     with torch.cuda.stream(stream):
         fork.wait(stream)
         out = shared(x)
         join.record(stream)
+    out.record_stream(cur)
     return out, join
 
 
