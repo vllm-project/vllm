@@ -92,6 +92,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 ## Coding Styles
 
 - Always use workspace dependencies for Cargo crates.
+- Cargo does not resolve to versions published less than 7 days ago (`.cargo/config.toml`). To take a newer one deliberately, set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` and justify it in the PR description.
 - Split code into modules by what they own. Every new file, helper, wrapper, and parameter needs a responsibility you can name; inline helpers that only forward a call, and widen visibility only as far as actual callers require. A separate crate needs a heavy dependency to isolate or a real transport boundary; self-contained logic gets its own module in the crate that owns the concept, with its tests beside it.
 - When refactoring or reconstructing code, always preserve the original comments and documentation VERBATIM, if applicable.
 - If not specified, default to writing concise Rust documentation and comments that match the style of the existing codebase when generating code. Comments explain contracts, non-obvious invariants, and reasons; they do not narrate the code.

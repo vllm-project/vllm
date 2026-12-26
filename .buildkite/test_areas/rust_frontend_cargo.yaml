@@ -10,6 +10,7 @@ steps:
   source_file_dependencies:
   - rust/
   - rust-toolchain.toml
+  - .cargo/
   - .buildkite/test_areas/rust_frontend_cargo.yaml
   - .buildkite/scripts/run-rust-frontend-cargo-ci.sh
   commands:
@@ -24,6 +25,7 @@ steps:
   source_file_dependencies:
   - rust/
   - rust-toolchain.toml
+  - .cargo/
   - tests/benchmarks/stream_cases.json
   - .buildkite/test_areas/rust_frontend_cargo.yaml
   - .buildkite/scripts/run-rust-frontend-cargo-ci.sh
