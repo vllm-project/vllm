@@ -263,11 +263,6 @@ CHECKPOINTS = [
         "thinkingmachines/Inkling-2-Small",
         ("image",),
         pixel_step=1 / 64,
-        known={
-            "image vision_pixels: values": (
-                "Rust composites a transparent image on white, Python on a checkerboard"
-            )
-        },
     ),
     Checkpoint(
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
