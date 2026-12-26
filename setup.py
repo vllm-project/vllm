@@ -1125,6 +1125,7 @@ class precompiled_wheel_utils:
                             "vllm/_flashkda_C.abi3.so",
                             "vllm/_sparse_flashmla_C.abi3.so",
                             "vllm/_deepselect_C.abi3.so",
+                            "vllm/_octave_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so",
                             "vllm/cumem_allocator.abi3.so",
@@ -1578,6 +1579,9 @@ if _is_cuda():
         ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
         ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
     ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
+    # Octave KV cache kernels; optional since they are only built for
+    # sm_80/86/89/90 (cmake/octave_cuda.cmake).
+    ext_modules.append(CMakeExtension(name="vllm._octave_C", optional=True))
     # fmha_sm100 is a Python/CuTe-DSL package installed into vllm.third_party.
     ext_modules.append(CMakeExtension(name="vllm.fmha_sm100", optional=True))
     # tml-fa4 is copied into an isolated vllm.third_party package.

@@ -162,6 +162,8 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.FLEX_ATTENTION,
                 AttentionBackendEnum.TURBOQUANT,
+                # Only valid for octave_* KV dtypes.
+                AttentionBackendEnum.CUDA_OCTAVE,
             ]
         else:
             return [
@@ -175,6 +177,8 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TRITON_ATTN,
                 AttentionBackendEnum.FLEX_ATTENTION,
                 AttentionBackendEnum.TURBOQUANT,
+                # Only valid for octave_* KV dtypes.
+                AttentionBackendEnum.CUDA_OCTAVE,
             ]
 
 
