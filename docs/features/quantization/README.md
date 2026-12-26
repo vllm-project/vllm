@@ -31,6 +31,15 @@ To choose the kernel backend of quantized linear layers, for all of them with
 `--linear-backend` or per quantization type with `linear_backend_per_quant`,
 see [Kernel Backends](kernels.md#selecting-a-backend).
 
+On Hopper (compute capability 9.0), automatic selection gives weight-only
+layers with 4-bit integer weights and FP16/BF16 activations (GPTQ, AWQ and
+compressed-tensors W4A16 checkpoints) to Humming first, then Machete and
+Marlin: Humming's 4-bit GEMM is faster than Machete at decode-sized batches
+and on par at prefill sizes. Layers with 8-bit integer weights keep Machete
+first. To use Machete for the 4-bit layers, pass
+`--kernel-config '{"linear_backend_per_quant":{"mixed_precision":"machete"}}'`
+or `--linear-backend machete`.
+
 ### RDNA4 MXFP4 with FlyDSL
 
 The `flydsl` linear backend supports dense MXFP4 weights on ROCm

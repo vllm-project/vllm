@@ -907,6 +907,15 @@ def choose_mp_linear_kernel(
         platform_kernels.insert(
             platform_kernels.index(MarlinLinearKernel), HummingLinearKernel
         )
+    elif (
+        compute_capability == 90
+        and config.weight_type.size_bits == 4
+        and config.act_type in (torch.float16, torch.bfloat16)
+    ):
+        # Humming beats Machete at decode sizes on SM90 for 4-bit weights.
+        platform_kernels = prioritize_humming(
+            platform_kernels, compute_capability, ahead_of="machete"
+        )
 
     prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
     if prefer_batch_invariant:
