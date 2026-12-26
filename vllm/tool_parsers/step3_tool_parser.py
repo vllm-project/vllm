@@ -85,15 +85,23 @@ class Step3ToolParser(ToolParser):
                 if final:
                     return marker_pos
                 unclosed_span = text[param_body:marker_pos]
-                if (
-                    cls.TOOL_CALLS_BEGIN not in unclosed_span
-                    and cls.TOOL_CALL_BEGIN not in unclosed_span
-                ):
-                    after = text[marker_pos + len(marker) :].lstrip()
+                after = text[marker_pos + len(marker) :].lstrip()
+                if unclosed_span.rstrip().endswith(cls._INVOKE_CLOSE):
                     if after.startswith(
                         (cls.TOOL_CALL_BEGIN, cls.TOOL_CALLS_END, cls.TOOL_SEP)
                     ):
                         return marker_pos
+                elif (
+                    cls.TOOL_CALLS_BEGIN not in unclosed_span
+                    and cls.TOOL_CALL_BEGIN not in unclosed_span
+                ):
+                    next_call = after
+                    if next_call.startswith(cls.TOOL_SEP):
+                        next_call = next_call[len(cls.TOOL_SEP) :].lstrip()
+                    if next_call.startswith(cls.TOOL_CALL_BEGIN):
+                        after_begin = next_call[len(cls.TOOL_CALL_BEGIN) :].lstrip()
+                        if after_begin.startswith(f"function{cls.TOOL_SEP}"):
+                            return marker_pos
                 return -1
 
             idx = close_pos + len(cls._PARAM_CLOSE)

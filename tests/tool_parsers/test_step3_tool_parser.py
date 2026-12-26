@@ -307,7 +307,8 @@ class TestStep3ToolParser(ToolParserTests):
         if streaming:
             reconstructor = run_tool_extraction_streaming(tool_parser, model_output)
             remaining = tool_parser.get_remaining_unstreamed_args()
-            assert remaining == ""
+            if include_invoke_close:
+                assert remaining == ""
             assert len(reconstructor.tool_calls) == 1
             full_args = reconstructor.tool_calls[0].function.arguments + remaining
             assert json.loads(full_args) == {"path": "a.txt"}
@@ -318,6 +319,47 @@ class TestStep3ToolParser(ToolParserTests):
             assert content is None
             assert len(tool_calls) == 1
             assert json.loads(tool_calls[0].function.arguments) == {"path": "a.txt"}
+
+    @pytest.mark.parametrize(
+        "quoted_seq",
+        [
+            "see <｜tool_call_end｜>\n<｜tool_calls_end｜> here",
+            "see <｜tool_call_end｜>\n<｜tool_call_begin｜> here",
+        ],
+    )
+    def test_quoted_adjacent_end_and_block_markers_inside_closed_parameter(
+        self,
+        tool_parser: Any,
+        streaming: bool,
+        quoted_seq: str,
+    ):
+        model_output = (
+            "<｜tool_calls_begin｜>\n"
+            "<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">a.txt</steptml:parameter>'
+            f'<steptml:parameter name="text">{quoted_seq}</steptml:parameter>'
+            "</steptml:invoke><｜tool_call_end｜>\n"
+            "<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">b.txt</steptml:parameter>'
+            '<steptml:parameter name="text">ok</steptml:parameter>'
+            "</steptml:invoke><｜tool_call_end｜>\n"
+            "<｜tool_calls_end｜>"
+        )
+        content, tool_calls = run_tool_extraction(
+            tool_parser, model_output, streaming=streaming
+        )
+        assert content is None
+        assert len(tool_calls) == 2
+        assert json.loads(tool_calls[0].function.arguments) == {
+            "path": "a.txt",
+            "text": quoted_seq,
+        }
+        assert json.loads(tool_calls[1].function.arguments) == {
+            "path": "b.txt",
+            "text": "ok",
+        }
 
 
 _SCHEMA_PROPERTIES = {
