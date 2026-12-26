@@ -11,6 +11,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [EAGLE](eagle.md)
 - [LiLiCorr](lilicorr.md)
 - [DSpine](#dspine)
+- [DSpine2](#dspine2)
 - [Multi-Token Prediction (MTP)](mtp.md)
 - [DFly](dfly.md)
 - [Single- and Double-Forward Drafting](single_forward.md)
@@ -73,6 +74,34 @@ vllm serve Qwen/Qwen3.8-27B \
 ```
 
 Set `num_speculative_tokens` to the checkpoint's block size minus one.
+
+## DSpine2
+
+Use the same `dflash` method as DSpine. The checkpoint architecture selects
+the experimental Qwen4 DSpine2 b8 drafter. It reads selected QSA rows and accepted
+GDN states from the target. Each round uses one sampled anchor and proposes
+seven tokens. The target retains ownership of its caches. Explicitly set
+`model` and `num_speculative_tokens` as shown below.
+
+```bash
+vllm serve Qwen/Qwen4-35B-A3B \
+  --language-model-only --enforce-eager --no-enable-prefix-caching \
+  --no-async-scheduling --max-num-seqs 1 \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "tencent/Qwen4-35B-A3B-DSpine2-b8",
+    "num_speculative_tokens": 7,
+    "draft_sample_method": "greedy",
+    "enable_adaptive_verification": false
+  }'
+```
+
+Use Model Runner V2, text inputs, BF16 target KV on CUDA and matching target
+and draft tensor parallel sizes. Keep pipeline, context and data parallel
+sizes at one. Set the request temperature to zero for greedy comparisons.
+The eager implementation reconstructs the target embedding and output
+matrices on each tensor parallel rank. Allow approximately 1.9 GiB per rank
+for these two matrices when using sharded target weights.
 
 ## DFlash query layouts
 
