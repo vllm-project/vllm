@@ -1070,8 +1070,9 @@ class ParserEngine(Parser):
             slot.append_args(event.value)
 
         if not slot.name_sent:
-            if slot.name:
-                self._emit_name_delta(idx, deltas, slot.name)
+            name = slot.name.strip()
+            if name:
+                self._emit_name_delta(idx, deltas, name)
             elif event.value:
                 # Name not yet known — try to extract from accumulated args
                 name = self._try_extract_name(idx)
@@ -1100,7 +1101,7 @@ class ParserEngine(Parser):
         slot = self._tool_slots[idx]
 
         if not slot.name_sent:
-            name = slot.name or self._try_extract_name(idx) or ""
+            name = slot.name.strip() or self._try_extract_name(idx) or ""
             if self._accept_tool_name(name):
                 slot.name = name
                 slot.name_sent = True
