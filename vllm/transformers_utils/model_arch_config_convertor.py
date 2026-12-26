@@ -676,13 +676,26 @@ class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         if getattr(hf_config, "architectures", None) == [
             "Qwen3_5ForConditionalGeneration"
         ]:
-            if (
-                not _select_joint_schema_head(
-                    hf_config, revision, "ClefFlashForJointSchema"
-                )
-                and getattr(hf_config, "modeling_overrides", None) is not None
+            if not _select_joint_schema_head(
+                hf_config, revision, "ClefFlashForJointSchema"
             ):
-                hf_config.architectures = ["Qwen3_5ForSlotDecision"]
+                model_path = hf_config.name_or_path
+                if (
+                    model_path
+                    and file_or_path_exists(
+                        model_path, "decision_config.json", revision
+                    )
+                    and (
+                        decision := get_hf_file_to_dict(
+                            "decision_config.json", model_path, revision
+                        )
+                    )
+                    and decision.get("template") == "karpo-joint-preview-v1"
+                ):
+                    hf_config.architectures = ["KarpoForTokenClassification"]
+                    hf_config.decision_config = decision
+                elif getattr(hf_config, "modeling_overrides", None) is not None:
+                    hf_config.architectures = ["Qwen3_5ForSlotDecision"]
         elif getattr(hf_config, "architectures", None) == ["Qwen3_5Model"]:
             # Decision 3.0 checkpoints are a bare backbone plus a code readout
             # described by decision_config.json.

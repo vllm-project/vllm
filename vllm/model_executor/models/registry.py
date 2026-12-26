@@ -306,6 +306,7 @@ _TOKEN_CLASSIFICATION_MODELS = {
     "Clef2ForJointSchema": ("clef2", "Clef2ForJointSchema"),
     "ClefFlashForJointSchema": ("clef_flash", "ClefFlashForJointSchema"),
     "ClefOmniForJointSchema": ("clef_omni", "ClefOmniForJointSchema"),
+    "KarpoForTokenClassification": ("karpo_decision", "KarpoForTokenClassification"),
     "ModernBertForTokenClassification": (
         "modernbert",
         "ModernBertForTokenClassification",
