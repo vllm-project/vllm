@@ -8,7 +8,7 @@ This document will introduce how CustomOp works in vLLM and how to implement a n
 
 `CustomOp` manages two dictionaries of all custom ops (i.e., op classes, indexed by registered name) in its class, for vLLM and OOT plugins respectively.
 
-We can use `@CustomOp.register("op_name")` to register an op class to the `CustomOp` system. After this, the `op_name` and its class will be added into the `op_registry` dictionary. In addition, We can also register an OOT op by `@CustomOp.register_oot("op_name")`. We will introduce this mechanism in detail later.
+We can use `@CustomOp.register("op_name")` to register an op class to the `CustomOp` system. After this, the `op_name` and its class will be added into the `op_registry` dictionary. In addition, we can also register an OOT op by `@CustomOp.register_oot(name="OriginalClassName")`. We will introduce this mechanism in detail later.
 
 When a `CustomOp` is called (i.e., call its `forward()` method), if it is enabled (i.e., with `--compilation-config.custom_ops '["+op_name"]'`), it will automatically dispatch the forward method to the appropriate backend according to `current_platform`. Otherwise (i.e., it is disabled), it will only call the `forward_native()` method to use PyTorch-native implementation of this forward method.
 
@@ -45,6 +45,54 @@ For example:
 - Use `--compilation-config.custom_ops '["none"]'` to disable all custom ops.
 - Use `--compilation-config.custom_ops '["all", "-op1"]'` to enable all custom ops except op1 (i.e., prefixed with a `-` means "disable").
 - Use `--compilation-config.custom_ops '["none", "+op1", "+op2"]'` to only enable op1 and op2 (i.e., prefixed with a `+` means "enable").
+
+### Worked Example: Registration and Dispatch
+
+This example uses CPU tensors and needs no model weights.
+
+```python
+import torch
+
+from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.custom_op import CustomOp
+
+
+@CustomOp.register("example_relu")
+class ExampleReLU(CustomOp):
+    def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(x)
+
+    def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
+        return x.clamp_min(0)
+
+    def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        return x.clamp_min(0)
+
+
+x = torch.tensor([-1.0, 0.0, 2.0])
+for custom_ops in (["none"], ["none", "+example_relu"]):
+    config = VllmConfig(
+        compilation_config=CompilationConfig(mode=0, custom_ops=custom_ops),
+    )
+    with set_current_vllm_config(config):
+        op = ExampleReLU()
+        torch.testing.assert_close(op(x), torch.tensor([0.0, 0.0, 2.0]))
+        print(custom_ops, op.enabled())
+```
+
+`mode=0` disables compilation. The loop prints `False` (native), then `True`
+(platform implementation). Use the registered name, `example_relu`, in
+`custom_ops`, not `ExampleReLU`; the defining module must already be imported.
+Construct instances under the intended `set_current_vllm_config` context:
+dispatch is bound at construction, so later config changes do not rebind it.
+
+### Troubleshooting Dispatch
+
+| Symptom | What to check |
+| --- | --- |
+| Unexpected native dispatch | Check `compilation_config.custom_ops`; use `+op_name` to enable the registered op. |
+| `NotImplementedError` | Implement `forward_native` when disabled, or the selected platform method when enabled. The base `forward_cuda` raises; HIP delegates to CUDA. |
+| OOT replacement is not instantiated | Register it before constructing the original op, using the original **class name** as the OOT key, as shown below. |
 
 ## Types of Supported CustomOp in vLLM
 
@@ -278,7 +326,7 @@ Taking `MMEncoderAttention` as an example:
     from vllm.model_executor.custom_op import CustomOp
 
 
-    @CustomOp.register_oot("MMEncoderAttention")
+    @CustomOp.register_oot(name="MMEncoderAttention")
     class CustomMMEncoderAttention(MMEncoderAttention):
 
         def __init__(...):
