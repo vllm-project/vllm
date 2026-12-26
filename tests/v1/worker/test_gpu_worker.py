@@ -162,6 +162,8 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
     from torch._dynamo.testing import CompileCounter
 
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    # The CPU backend keeps its bound thread count; this is the other devices' path.
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     loading_threads = []
     worker = _loading_worker(
         monkeypatch,
@@ -182,6 +184,23 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         assert counter.frame_count == 1
     finally:
         torch.set_num_threads(original_threads)
+
+
+@pytest.mark.parametrize("is_cpu", [True, False])
+def test_load_model_keeps_cpu_worker_threads(monkeypatch, is_cpu):
+    """The CPU backend binds and sizes its OpenMP threads per worker, so loading
+    must not drop them to the serving count (and must not warn about the
+    OMP_NUM_THREADS value vLLM itself set)."""
+    calls: list[str] = []
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: is_cpu)
+    monkeypatch.setattr(
+        gpu_worker, "set_torch_threads_for_runtime", lambda: calls.append("runtime")
+    )
+    worker = _loading_worker(monkeypatch, load_model=lambda **kwargs: None)
+
+    gpu_worker.Worker.load_model(worker)
+
+    assert calls == ([] if is_cpu else ["runtime"])
 
 
 @pytest.mark.parametrize(
