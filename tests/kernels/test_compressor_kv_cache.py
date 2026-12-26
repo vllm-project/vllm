@@ -3101,6 +3101,68 @@ def test_fused_kv_insert_indexer(
                 )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm kernel")
+@torch.inference_mode()
+def test_fused_kv_insert_indexer_writes_no_fnuz_nan(monkeypatch):
+    """-0 (0x80) is NaN to FNUZ readers: only that byte changes, to +0."""
+    device = "cuda"
+    torch.manual_seed(0)
+    head_dim, rope_dim, ratio, block_size, num_tokens = 128, 64, 4, 16, 64
+    num_blocks = num_tokens // block_size
+    # Every token closes a group of 4, so each one stores a key.
+    positions = torch.arange(1, num_tokens + 1, device=device) * ratio - 1
+    slots = torch.arange(num_tokens, device=device)
+    num_pages = num_tokens * ratio // block_size
+    state_cache = torch.randn(
+        num_pages, block_size, 4 * head_dim, dtype=torch.bfloat16, device=device
+    )
+    norm_weight = torch.ones(head_dim, dtype=torch.bfloat16, device=device)
+    # Component 5 of every key rounds to zero.
+    norm_weight[5] = 2.0**-24
+    cos_sin_cache = torch.randn(num_tokens * ratio, rope_dim, device=device)
+
+    def store(fnuz_readers: bool) -> torch.Tensor:
+        monkeypatch.setattr(current_platform, "is_fp8_fnuz", lambda: fnuz_readers)
+        cache = torch.zeros(
+            num_blocks, block_size, head_dim + 4, dtype=torch.uint8, device=device
+        )
+        compress_norm_rope_store_triton(
+            state_cache=state_cache,
+            num_actual=num_tokens,
+            token_to_req_indices=torch.zeros_like(slots, dtype=torch.int32),
+            positions=positions,
+            slot_mapping=slots,
+            block_table=torch.arange(num_pages, dtype=torch.int32, device=device)[None],
+            block_size=block_size,
+            state_width=2 * head_dim,
+            cos_sin_cache=cos_sin_cache,
+            kv_cache=cache,
+            k_cache_metadata=SimpleNamespace(slot_mapping=slots),
+            pdl_kwargs={},
+            head_dim=head_dim,
+            rope_head_dim=rope_dim,
+            compress_ratio=ratio,
+            overlap=True,
+            use_fp4_cache=False,
+            rms_norm_weight=norm_weight,
+            rms_norm_eps=1e-6,
+            quant_block=head_dim,
+            token_stride=head_dim,
+            scale_dim=4,
+        )
+        return cache.view(num_blocks, -1)
+
+    ocp = store(fnuz_readers=False)
+    stored = store(fnuz_readers=True)
+
+    values = block_size * head_dim
+    assert (ocp[:, :values] == 0x80).any()
+    assert not (stored[:, :values] == 0x80).any()
+    expected = ocp.clone()
+    expected[:, :values][ocp[:, :values] == 0x80] = 0
+    torch.testing.assert_close(stored, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("compress_ratio", [4, 128])
 @pytest.mark.parametrize("store_fp8", [False, True])
 def test_cutedsl_full_cache_store(compress_ratio: int, store_fp8: bool):
