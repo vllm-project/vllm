@@ -1302,6 +1302,17 @@ class EngineCore:
                 request.mm_features
             )
 
+        # The lookup above only runs with the engine-side LRU cache. Requests
+        # that bypass it can still arrive with missing multimodal data.
+        if request.mm_features:
+            missing_mm_hashes = [
+                feature.mm_hash or feature.identifier
+                for feature in request.mm_features
+                if feature.data is None
+            ]
+            if missing_mm_hashes:
+                raise MultiModalCacheMissError(missing_mm_hashes)
+
         # The sender cache has already been updated, even for rejected requests.
         if (pooling_params := request.pooling_params) is not None:
             supported_pooling_tasks = [
