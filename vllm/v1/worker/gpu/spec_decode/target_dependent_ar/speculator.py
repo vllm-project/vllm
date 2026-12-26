@@ -216,13 +216,19 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._prepare_eplb_forward(num_tokens)
 
         if not skip_attn_for_dummy_run:
+            # Keep runtime staging during context-length AV probes so Triton/ROCm
+            # builders do not overwrite seq_lens with 1.
+            has_dummy_ctx = dummy_run and bool(input_batch.num_computed_tokens_np.any())
             attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
                 input_batch,
                 attn_metadata,
                 slot_mappings,
                 prefill_batch_desc.cg_mode,
-                for_capture=dummy_run
-                and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL,
+                for_capture=(
+                    dummy_run
+                    and prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
+                    and not has_dummy_ctx
+                ),
             )
 
         self.on_prefill_begin(num_reqs)

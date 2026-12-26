@@ -2009,10 +2009,17 @@ def test_resolve_cudagraph_mode_skips_mamba_block_check_while_profiling():
 )
 def test_adaptive_verification_requires_full_cudagraphs(graph_mode, should_raise):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+        speculative_config=SimpleNamespace(
+            enable_adaptive_verification=True,
+            speculator_config=SimpleNamespace(supports_adaptive_verification=True),
+        ),
         lora_config=None,
         compilation_config=CompilationConfig(cudagraph_mode=graph_mode),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+        ),
     )
 
     if should_raise:
