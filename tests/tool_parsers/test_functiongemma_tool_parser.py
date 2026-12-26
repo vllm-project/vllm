@@ -317,6 +317,37 @@ class TestBufferDeltaText:
         result = parser._buffer_delta_text("call>")
         assert "<start_function_call>" in result
 
+    @pytest.mark.parametrize(
+        "deltas",
+        [
+            [
+                "<start_function_call>",
+                "call:get_weather{",
+                "city:<escape>Paris<escape>,",
+                "days:3}",
+                "<end_",
+                "function_call>",
+            ],
+            [
+                "<start_",
+                "function_call>",
+                "call:get_weather{",
+                "city:<escape>Paris<escape>,",
+                "days:3}",
+                "<",
+                "end_",
+                "function_",
+                "call>",
+            ],
+        ],
+    )
+    def test_streaming_split_tag_does_not_duplicate_buffered_prefix(
+        self, parser, mock_request, deltas
+    ):
+        assert _stream_deltas(parser, mock_request, deltas) == [
+            ("get_weather", {"city": "Paris", "days": 3})
+        ]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -324,7 +324,10 @@ class FunctionGemmaToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
+        prev_buffered = self.buffered_delta_text
         delta_text = self._buffer_delta_text(delta_text)
+        if prev_buffered and previous_text.endswith(prev_buffered):
+            previous_text = previous_text[: -len(prev_buffered)]
         current_text = previous_text + delta_text
 
         if self.tool_call_start_token not in current_text:
