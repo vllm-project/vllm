@@ -758,6 +758,19 @@ class SingleTypeKVCacheManager(ABC):
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 
+    def pop_protected_blocks_for_free(
+        self, request_id: str
+    ) -> list[tuple[int, KVCacheBlock]]:
+        """End the request's protection of free blocks outside its table.
+
+        Returns:
+            `(num_tokens, block)` for each such block that the caller must free
+            with the request's table, where `num_tokens` is the token position
+            of the block's contents.
+
+        """
+        return []
+
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache blocks retained until the request stops computing."""
         return None
@@ -2192,6 +2205,13 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval == 0
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Per running request, `(num_tokens, block)` of its latest reusable
+        # prompt state. The block pool keeps it in the protected free region
+        # once the request no longer references it, until a newer prompt state
+        # replaces it or the request is freed.
+        self._protected_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Prompt length of requests with a pending detached checkpoint.
+        self._num_prompt_tokens: dict[str, int] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2756,6 +2776,7 @@ class MambaManager(SingleTypeKVCacheManager):
             ):
                 self._record_cached_boundary(request.request_id, block)
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
+            self._num_prompt_tokens[request.request_id] = request.num_prompt_tokens
         return (offset, block)
 
     def take_pending_prefill_checkpoints(
@@ -2764,6 +2785,12 @@ class MambaManager(SingleTypeKVCacheManager):
         """Drain pending detached prefill checkpoints for this step."""
         pending = self._pending_prefill_checkpoints
         self._pending_prefill_checkpoints = {}
+        # Drained checkpoints run with this step, so they can be protected
+        # now; an un-drained one may still be rolled back.
+        for request_id, (_, block) in pending.items():
+            num_prompt_tokens = self._num_prompt_tokens.pop(request_id)
+            if block.block_hash_num_tokens is not None:
+                self._protect_checkpoint(request_id, block, num_prompt_tokens)
         return pending
 
     def estimate_cached_tokens(self, request_id: str) -> int:
@@ -2804,7 +2831,94 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return self.kv_cache_group_id, source_block, boundary_tokens
 
+    def pop_protected_blocks_for_free(
+        self, request_id: str
+    ) -> list[tuple[int, KVCacheBlock]]:
+        # The protected prompt state leaves the protected region with the
+        # request's other blocks, at its own token position, so the attention
+        # blocks it pairs with are not evicted before it.
+        protected = self._protected_checkpoints.pop(request_id, None)
+        if protected is not None and self.block_pool.unprotect_block(
+            protected[1], (request_id, self.kv_cache_group_id), take=True
+        ):
+            return [protected]
+        return []
+
+    def _shared_checkpoint_copy(self, block: KVCacheBlock) -> KVCacheBlock:
+        """The copy of checkpoint `block` to protect: the one a prefix lookup
+        returns, so duplicates share one protected block, if that copy is
+        durable; else `block` itself."""
+        key = block.block_hash
+        num_tokens = block.block_hash_num_tokens
+        # A state inside a block may be a running table block's partial tail,
+        # which a CoW later moves to a copy before overwriting it.
+        if key is None or num_tokens is None or num_tokens % self.block_size:
+            return block
+        shared = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+        if (
+            shared is None
+            or shared.block_hash_num_tokens != num_tokens
+            # Cached this step by another request, which may still be
+            # preempted before the step runs and never compute it.
+            or self.block_pool.is_block_unmaterialized(shared)
+        ):
+            return block
+        return shared
+
+    def _share_protected_checkpoint(self, request_id: str) -> None:
+        """Move the request's protection to the shared copy of its state, once
+        that copy is materialized (a copy cached in the same step as the
+        request's own is not usable before the next step)."""
+        current = self._protected_checkpoints.get(request_id)
+        if current is None:
+            return
+        owner = (request_id, self.kv_cache_group_id)
+        if not self.block_pool.is_protected_by(current[1], owner):
+            return
+        shared = self._shared_checkpoint_copy(current[1])
+        if shared is current[1]:
+            return
+        self.block_pool.protect_block(shared, owner)
+        self._protected_checkpoints[request_id] = (current[0], shared)
+        self.block_pool.unprotect_block(current[1], owner)
+
+    def _protect_checkpoint(
+        self, request_id: str, block: KVCacheBlock, num_prompt_tokens: int
+    ) -> bool:
+        """Protect `block`, a cached state of the request, in place of the
+        state it supersedes. Duplicate copies share one protected block (see
+        `_shared_checkpoint_copy`).
+
+        Returns:
+            False, protecting nothing, unless `block` is a prompt state at a
+            cache-hit-aligned position.
+
+        """
+        num_tokens = block.block_hash_num_tokens
+        assert num_tokens is not None and block.block_hash is not None
+        if (
+            num_tokens > num_prompt_tokens
+            or num_tokens % self.cache_hit_alignment_tokens != 0
+        ):
+            return False
+        owner = (request_id, self.kv_cache_group_id)
+        current = self._protected_checkpoints.get(request_id)
+        if current is not None and not self.block_pool.is_protected_by(
+            current[1], owner
+        ):
+            # Evicted since: protect this state instead.
+            current = None
+        if current is not None and current[0] >= num_tokens:
+            return True
+        block = self._shared_checkpoint_copy(block)
+        self.block_pool.protect_block(block, owner)
+        self._protected_checkpoints[request_id] = (num_tokens, block)
+        if current is not None and current[1] is not block:
+            self.block_pool.unprotect_block(current[1], owner)
+        return True
+
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._num_prompt_tokens.pop(request_id, None)
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
@@ -2864,6 +2978,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
+            self._share_protected_checkpoint(request.request_id)
             self._cache_partial_tail_block(request, num_tokens)
             if num_cached_blocks_after > num_cached_blocks_before:
                 blocks = self.req_to_blocks[request.request_id]
@@ -2876,6 +2991,27 @@ class MambaManager(SingleTypeKVCacheManager):
                     if block.is_null or block.block_hash is None:
                         continue
                     self._record_cached_boundary(request.request_id, block)
+            # Protect the newest prompt state this step cached in the table, or
+            # else the last one cached before it (on the first call, the local
+            # prefix-cache hit). A block not cached at its own block end is a
+            # sub-block partial tail, the running state: a CoW later moves its
+            # cache entry to a copy, so it is not a durable checkpoint.
+            blocks = self.req_to_blocks[request.request_id]
+            num_prompt_blocks = (
+                min(num_tokens, request.num_prompt_tokens) // self.block_size
+            )
+            for idx in range(
+                min(num_prompt_blocks, len(blocks)) - 1,
+                max(num_cached_blocks_before - 1, 0) - 1,
+                -1,
+            ):
+                block = blocks[idx]
+                if block.block_hash_num_tokens == (
+                    idx + 1
+                ) * self.block_size and self._protect_checkpoint(
+                    request.request_id, block, request.num_prompt_tokens
+                ):
+                    break
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2994,6 +3130,7 @@ class MambaManager(SingleTypeKVCacheManager):
             }
 
     def reset_prefix_cache(self) -> None:
+        self._protected_checkpoints.clear()
         if self.prefix_caching:
             self._tips.clear()
             self._req_hit.clear()

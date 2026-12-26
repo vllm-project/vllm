@@ -1119,6 +1119,84 @@ def test_block_pool_free_and_deprioritize_blocks_ordering():
     assert d1.block_hash is not None
 
 
+def test_free_kv_cache_block_queue_protected_tier():
+    """Protected blocks sit behind every other region; each region's head
+    only advances within its own region."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(9)]
+    queue = FreeKVCacheBlockQueue(blocks[:2])  # [0, 1] (uncached)
+    queue.append_protected_n([blocks[2]])
+    queue.append_n([blocks[3]])
+    queue.insert_before_cached([blocks[4]])
+    queue.prepend_n([blocks[5]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [5, 0, 1, 4, 3, 2]
+
+    # Removing the only cached block empties its region; the next cached block
+    # still goes before the protected one.
+    queue.remove(blocks[3])
+    queue.append(blocks[6])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [5, 0, 1, 4, 6, 2]
+
+    # Popping through the demoted and cached regions leaves only the protected
+    # one; new demoted and cached blocks still go before it.
+    assert [b.block_id for b in queue.popleft_n(5)] == [5, 0, 1, 4, 6]
+    queue.append(blocks[8])
+    queue.insert_before_cached([blocks[7]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [7, 8, 2]
+    assert queue.num_free_blocks == 3
+
+
+def test_block_pool_protected_blocks_are_free_and_evicted_last():
+    """A protected cached block counts as free and is evicted after every
+    other free block, until its last owner drops it."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    a, b, c, d = pool.get_new_blocks(4)
+    for idx, blk in enumerate((a, b, c, d)):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"h{idx}".encode()), 0)
+        )
+    # Protecting a referenced block takes effect when it is freed.
+    pool.protect_block(a, "r0")
+    pool.protect_block(a, "r1")
+    pool.free_blocks([a, b])
+    assert pool.get_num_free_blocks() == 5
+    queue = pool.free_block_queue
+    assert queue.get_all_free_blocks()[-2:] == [b, a]
+    assert pool.is_block_protected(a) and a.ref_cnt == 0
+    # Neither a later cached block nor demotion moves it ahead.
+    pool.free_blocks([c])
+    pool.deprioritize_blocks([a])
+    assert queue.get_all_free_blocks()[-3:] == [b, c, a]
+
+    # It stays protected until the last owner drops it, then rejoins the end
+    # of the cached region as if just freed.
+    assert not pool.unprotect_block(a, "r0")
+    assert pool.is_block_protected(a)
+    assert not pool.unprotect_block(a, "r1")
+    assert not pool.is_block_protected(a)
+    pool.free_blocks([d])
+    assert queue.get_all_free_blocks()[-4:] == [b, c, a, d]
+
+    # Protecting a free block moves it to the protected region now; `take` hands
+    # the caller a reference instead of re-queueing it.
+    pool.protect_block(b, "r0")
+    assert queue.get_all_free_blocks()[-1] is b
+    assert pool.unprotect_block(b, "r0", take=True)
+    assert b.ref_cnt == 1 and b not in queue.get_all_free_blocks()
+    pool.free_blocks([b])
+
+    # Eviction drops protection.
+    pool.protect_block(c, "r0")
+    taken = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    assert c not in taken and pool.is_block_protected(c)
+    taken += pool.get_new_blocks(1)
+    assert taken[-1] is c
+    assert c.block_hash is None and not pool.is_block_protected(c)
+    assert not pool.unprotect_block(c, "r0")
+    pool.free_blocks(taken)
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",

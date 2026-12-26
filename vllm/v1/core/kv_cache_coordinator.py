@@ -13,7 +13,6 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     null_head_len,
     partial_hash_hits_enabled,
-    trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -92,6 +91,31 @@ def replay_boundaries(
         num_prompt_tokens, num_hash_lookahead_tokens=num_hash_lookahead_tokens
     )
     return resend, num_prompt_tokens
+
+
+def _merge_tail_first(
+    base_table: list[KVCacheBlock],
+    base_start: int,
+    base_size: int,
+    inserts: list[tuple[int, KVCacheBlock]],
+) -> list[KVCacheBlock]:
+    """Merge `(end token position, block)` inserts into the reversed
+    `base_table[base_start:]`, whose block `i` ends at `(i + 1) * base_size`,
+    later positions first."""
+    if not inserts:
+        return list(reversed(base_table[base_start:]))
+    inserts = sorted(inserts, key=itemgetter(0), reverse=True)
+    ordered: list[KVCacheBlock] = []
+    hi = len(base_table)
+    for end, block in inserts:
+        # Emit base blocks ending strictly after this block.
+        lo = max(base_start, end // base_size)
+        if lo < hi:
+            ordered.extend(reversed(base_table[lo:hi]))
+            hi = lo
+        ordered.append(block)
+    ordered.extend(reversed(base_table[base_start:hi]))
+    return ordered
 
 
 class KVCacheCoordinator(ABC):
@@ -433,15 +457,28 @@ class KVCacheCoordinator(ABC):
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
         tables = []
+        protected = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
             tables.append(manager.pop_blocks_for_free(request.request_id))
-        return self._order_blocks_for_free(tables)
+            protected.append(manager.pop_protected_blocks_for_free(request.request_id))
+        return self._order_blocks_for_free(tables, protected)
 
     def _order_blocks_for_free(
-        self, tables: list[list[KVCacheBlock]]
+        self,
+        tables: list[list[KVCacheBlock]],
+        extra: list[list[tuple[int, KVCacheBlock]]],
     ) -> list[KVCacheBlock]:
-        return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
+        """Evict later token positions first within each group, including
+        `(num_tokens, block)` blocks outside the tables at their positions."""
+        return list(
+            chain.from_iterable(
+                _merge_tail_first(table, null_head_len(table), block_size, inserts)
+                for table, block_size, inserts in zip(
+                    tables, self.group_block_sizes, extra
+                )
+            )
+        )
 
     def remove_skipped_blocks(
         self,
@@ -771,9 +808,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
     def _order_blocks_for_free(
-        self, tables: list[list[KVCacheBlock]]
+        self,
+        tables: list[list[KVCacheBlock]],
+        extra: list[list[tuple[int, KVCacheBlock]]],
     ) -> list[KVCacheBlock]:
-        """Evict later token positions first across all groups.
+        """Evict later token positions first across all groups, including
+        `(num_tokens, block)` blocks outside the tables at their positions.
 
         A hybrid hit needs every group. Evicting one entire group first can
         lose the whole prefix while other groups still cache its tail.
@@ -791,19 +831,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             for i in range(starts[group], len(table))
             if not table[i].is_null
         ]
-        inserts.sort(key=itemgetter(0), reverse=True)
-
-        ordered: list[KVCacheBlock] = []
-        hi = len(base_table)
-        for end, block in inserts:
-            # Emit base blocks ending strictly after this block.
-            lo = max(base_start, end // base_size)
-            if lo < hi:
-                ordered.extend(reversed(base_table[lo:hi]))
-                hi = lo
-            ordered.append(block)
-        ordered.extend(reversed(base_table[base_start:hi]))
-        return ordered
+        inserts.extend(chain.from_iterable(extra))
+        return _merge_tail_first(base_table, base_start, base_size, inserts)
 
     def find_longest_cache_hit(
         self,
