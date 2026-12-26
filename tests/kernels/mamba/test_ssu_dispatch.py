@@ -1035,6 +1035,122 @@ def test_shared_prefill_selected_slots_and_reuse(dtype):
     assert torch.all(scale_pages[1::2] == 7)
 
 
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("d_state", [48, 80, 96])
+def test_quantize_dequantize_non_power_of_two_d_state(dtype, d_state):
+    """Non-power-of-2 d_state rows quantize and dequantize without padded-lane leak."""
+    _require_cuda()
+    from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+        dequantize_ssm_state,
+        quantize_ssm_state,
+    )
+
+    qmax = 127 if dtype == torch.int8 else 448
+    factors = torch.exp2(torch.arange(6, device="cuda").reshape(2, 3) % 3 - 2)
+    source = (
+        torch.full((3, 2, 3, d_state), 0.25, device="cuda") * factors[None, ..., None]
+    )
+    source[..., -1] = qmax * factors
+    source[0, 0, 0].zero_()
+    source[1, 1, 2].fill_(-0.125)
+
+    payload = torch.zeros(4, 2, 3, d_state, dtype=dtype, device="cuda")
+    scale = torch.ones(4, 2, 3, device="cuda")
+    ids = torch.tensor([1, 2, 3], dtype=torch.int32, device="cuda")
+    quantize_ssm_state(source, payload, scale, ids)
+
+    for slot, src_idx in zip((1, 2, 3), (0, 1, 2)):
+        _assert_rows(source[src_idx], payload[slot], scale[slot])
+
+    decoded = dequantize_ssm_state(
+        payload,
+        scale,
+        torch.tensor([3, 1, -1], dtype=torch.int32, device="cuda"),
+        torch.tensor([True, False, True], device="cuda"),
+    )
+    expected = torch.zeros_like(decoded)
+    expected_payload, expected_scale = _encode_rows(source[2], dtype)
+    expected[0] = (expected_payload.float() * expected_scale[..., None]).cuda()
+    torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(0, 2, 3, 48), (2, 0, 3, 48), (2, 2, 3, 0)])
+def test_quantize_dequantize_empty_dimensions(shape):
+    """Empty batch or zero-sized inner/d_state dimensions return cleanly."""
+    _require_cuda()
+    from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+        dequantize_ssm_state,
+        quantize_ssm_state,
+    )
+
+    batch = shape[0]
+    source = torch.empty(shape, dtype=torch.float32, device="cuda")
+    state = torch.empty((4, *shape[1:]), dtype=torch.int8, device="cuda")
+    scale = torch.empty((4, *shape[1:3]), dtype=torch.float32, device="cuda")
+    ids = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+    has_init = torch.ones(batch, dtype=torch.bool, device="cuda")
+
+    quantize_ssm_state(source, state, scale, ids)
+    out = dequantize_ssm_state(state, scale, ids, has_init)
+    assert out.shape == shape
+    assert out.dtype == torch.float32
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("d_state", [48, 64])
+def test_quantize_dequantize_strided_views_preserve_gaps(dtype, d_state):
+    """Strided views on dims 1..3 match contiguous output and leave gaps untouched."""
+    _require_cuda()
+    from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+        dequantize_ssm_state,
+        quantize_ssm_state,
+    )
+
+    set_random_seed(0)
+    states_backing = torch.full((4, 5, 7, d_state * 2 + 5), 999.0, device="cuda")
+    states_view = states_backing[:, 1:5:2, 1:7:2, 1 : d_state * 2 : 2]
+    states_view.copy_(torch.randn(4, 2, 3, d_state, device="cuda"))
+
+    state_backing = torch.full(
+        (6, 5, 7, d_state * 2 + 5), 42, dtype=torch.uint8, device="cuda"
+    ).view(dtype)
+    state_view = state_backing[:, 1:5:2, 1:7:2, 1 : d_state * 2 : 2]
+    scale_backing = torch.full((6, 5, 7), 77.0, device="cuda")
+    scale_view = scale_backing[:, 1:5:2, 1:7:2]
+
+    dst_ids = torch.tensor([2, 0, -1, 4], dtype=torch.int32, device="cuda")
+    src_ids = torch.tensor([3, -1, 1, 0], dtype=torch.int32, device="cuda")
+    quantize_ssm_state(
+        states_view, state_view, scale_view, dst_ids, source_indices=src_ids
+    )
+
+    active_state = torch.zeros_like(state_backing, dtype=torch.bool)
+    active_state[[2, 4], 1:5:2, 1:7:2, 1 : d_state * 2 : 2] = True
+    assert torch.all(state_backing[~active_state].view(torch.uint8) == 42)
+
+    active_scale = torch.zeros_like(scale_backing, dtype=torch.bool)
+    active_scale[[2, 4], 1:5:2, 1:7:2] = True
+    assert torch.all(scale_backing[~active_scale] == 77.0)
+
+    ref_state = torch.zeros(6, 2, 3, d_state, dtype=dtype, device="cuda")
+    ref_scale = torch.ones(6, 2, 3, device="cuda")
+    quantize_ssm_state(
+        states_view.contiguous(),
+        ref_state,
+        ref_scale,
+        dst_ids,
+        source_indices=src_ids,
+    )
+    assert torch.equal(_bytes(state_view[[2, 4]]), _bytes(ref_state[[2, 4]]))
+    assert torch.equal(scale_view[[2, 4]], ref_scale[[2, 4]])
+
+    read_ids = torch.tensor([4, 2, -1, 4], dtype=torch.int32, device="cuda")
+    has_init = torch.tensor([True, True, True, False], device="cuda")
+    out_strided = dequantize_ssm_state(state_view, scale_view, read_ids, has_init)
+    out_ref = dequantize_ssm_state(ref_state, ref_scale, read_ids, has_init)
+    assert torch.equal(out_strided, out_ref)
+
+
 @pytest.mark.parametrize(
     ("dtype", "philox_rounds"),
     [(torch.int8, 0), (torch.float8_e4m3fn, 0), (torch.int8, 5)],
