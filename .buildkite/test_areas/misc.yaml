@@ -1011,6 +1011,7 @@ steps:
   commands:
   - pytest -v -s tests/reasoning
   - pytest -v -s tests/renderers
+  - pytest -v -s tests/parser/engine/test_ripple.py
 
 - label: ":computer: (CPU) Tool Parsers"
   key: cpu-tool-parsers
