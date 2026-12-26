@@ -4,6 +4,7 @@
 from typing import TYPE_CHECKING
 
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -171,21 +172,67 @@ class INCWna16Scheme(INCScheme):
             if backend not in XPU_ONEDNN_BACKENDS:
                 is_ark_available, ark_error, ark, _ = get_ark_state()
                 xpu_lib = getattr(ark, "xpu_lib", None) if ark is not None else None
-                is_ark_moe_available = (
-                    is_ark_available
+                ark_moe_error = ark_error or "ARK MoE kernels are unavailable"
+                method_cls: type[INCARKWNA16MoEMethod] | None = None
+
+                if backend == "ark":
+                    from .inc_w4a8_moe import (
+                        INCARKW4A8MoEMethod,
+                        check_ark_moe_w4a8_supported,
+                        has_ark_w4a8_moe_kernel,
+                    )
+
+                    if not has_ark_w4a8_moe_kernel(is_ark_available, ark):
+                        logger.debug(
+                            "ARK W4A8 MoE kernels are unavailable for layer %s; "
+                            "falling back to ARK WNA16 MoE. Error: %s",
+                            prefix,
+                            ark_moe_error,
+                        )
+                    else:
+                        try:
+                            check_ark_moe_w4a8_supported(layer, layer_config, prefix)
+                        except NotImplementedError as exc:
+                            logger.debug(
+                                "ARK W4A8 MoE is unsupported for layer %s; "
+                                "falling back to ARK WNA16 MoE. Error: %s",
+                                prefix,
+                                exc,
+                            )
+                        else:
+                            from vllm.model_executor.offloader.base import (
+                                NoopOffloader,
+                                get_offloader,
+                            )
+
+                            vllm_config = get_current_vllm_config_or_none()
+                            sleep_enabled = (
+                                vllm_config is not None
+                                and vllm_config.model_config is not None
+                                and vllm_config.model_config.enable_sleep_mode
+                            )
+                            if sleep_enabled or not isinstance(
+                                get_offloader(), NoopOffloader
+                            ):
+                                logger.debug(
+                                    "ARK W4A8 MoE is unavailable with sleep mode "
+                                    "or CPU weight offloading; falling back to "
+                                    "ARK WNA16 MoE for layer %s.",
+                                    prefix,
+                                )
+                            else:
+                                method_cls = INCARKW4A8MoEMethod
+
+                if (
+                    method_cls is None
+                    and is_ark_available
                     and ark is not None
                     and hasattr(ark, "MoeSymmetricGemm")
                     and xpu_lib is not None
-                )
-                ark_moe_error = ark_error or "ARK MoE kernels are unavailable"
-                if backend == "ark" and not is_ark_moe_available:
-                    raise NotImplementedError(
-                        "VLLM_XPU_INC_WNA16_BACKEND=ark was requested but "
-                        f"ARK MoE kernels are unavailable: {ark_moe_error}. "
-                        f"Layer: {prefix}."
-                    )
+                ):
+                    method_cls = INCARKWNA16MoEMethod
 
-                if is_ark_moe_available:
+                if method_cls is not None:
                     from vllm.model_executor.layers.quantization.moe_wna16 import (
                         MoeWNA16Config,
                     )
@@ -199,7 +246,14 @@ class INCWna16Scheme(INCScheme):
                             "lm_head": False,
                         }
                     )
-                    return INCARKWNA16MoEMethod(moe_config, layer.moe_config)
+                    return method_cls(moe_config, layer.moe_config)
+
+                if backend == "ark":
+                    raise NotImplementedError(
+                        "VLLM_XPU_INC_WNA16_BACKEND=ark was requested but "
+                        f"ARK MoE kernels are unavailable: {ark_moe_error}. "
+                        f"Layer: {prefix}."
+                    )
 
                 logger.info(
                     "ARK backend is unavailable for MoE layer %s; "
