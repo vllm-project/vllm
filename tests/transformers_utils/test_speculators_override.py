@@ -271,3 +271,41 @@ def test_local_file_model_skips_speculators_detection(tmp_path):
     assert maybe_override_with_speculators(
         model=str(gguf), tokenizer="org/tok", trust_remote_code=False
     ) == (str(gguf), "org/tok", None)
+
+
+def _dflash_config_dict(**speculators_config_extras):
+    """A dflash speculators config dict with the fields `update_dflash` needs."""
+    config_dict = deepcopy(_SPECULATORS_CONFIG_DICT)
+    config_dict["mask_token_id"] = 128
+    config_dict["aux_hidden_state_layer_ids"] = [1, 2, 3]
+    config_dict["speculators_config"].update(speculators_config_extras)
+    return config_dict
+
+
+def test_speculators_config_lifts_draft_temperature_scale():
+    """`speculators_config` is dropped when the drafter config is built, so a
+    calibrated `draft_temperature_scale` has to be lifted out of it or
+    `SpeculativeConfig` can never see it."""
+    from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+
+    without = SpeculatorsConfig.extract_transformers_pre_trained_config(
+        _dflash_config_dict()
+    )
+    assert "draft_temperature_scale" not in without
+
+    with_scale = SpeculatorsConfig.extract_transformers_pre_trained_config(
+        _dflash_config_dict(draft_temperature_scale=0.6)
+    )
+    assert with_scale["draft_temperature_scale"] == 0.6
+    # The raw speculators block is still not carried over.
+    assert "speculators_config" not in with_scale
+
+
+def test_speculators_config_lifts_zero_draft_temperature_scale():
+    """Zero is meaningful (it selects greedy drafting), so it must survive."""
+    from vllm.transformers_utils.configs.speculators.base import SpeculatorsConfig
+
+    config = SpeculatorsConfig.extract_transformers_pre_trained_config(
+        _dflash_config_dict(draft_temperature_scale=0.0)
+    )
+    assert config["draft_temperature_scale"] == 0.0
