@@ -853,6 +853,33 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
         )
 
+        if (
+            self.mxfp4_backend == Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16
+            and not layer.moe_w4a16_ready
+            and self.moe.moe_backend == "auto"
+        ):
+            # The kernels cannot hold these scales. The weights are untouched:
+            # set the layer up on the Triton experts if they are available. Else,
+            # and on request, it runs on the base class of the aiter experts.
+            triton_cls = backend_to_kernel_cls(Mxfp4MoeBackend.TRITON_UNFUSED)[0]
+            if triton_cls.is_supported_config(
+                triton_cls,
+                self.moe,
+                kMxfp4Static,
+                None,
+                triton_cls.activation_format(),
+            )[0]:
+                logger.warning_once(
+                    "Expert weight scales are out of range for aiter's moe_w4a16; "
+                    "using %s for these layers.",
+                    triton_cls.__name__,
+                )
+                self.mxfp4_backend = Mxfp4MoeBackend.TRITON_UNFUSED
+                self.experts_cls = triton_cls
+                return self._setup_kernel(
+                    layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
+                )
+
         # For TRITON backends, weights are wrapped tensors from triton_kernels
         # that don't support .detach(). Manually assign parameters.
         if self.mxfp4_backend not in TRITON_BACKENDS:

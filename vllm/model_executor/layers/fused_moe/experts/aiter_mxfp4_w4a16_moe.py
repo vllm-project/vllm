@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.triton_utils import triton
 
 __all__ = [
+    "AiterAsmW4A16Experts",
     "AiterW4A16Experts",
     "AiterW4A16ExpertsMonolithic",
     "aiter_triton_kernel_w4a16_moe_forward",
@@ -879,4 +880,125 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
                 gemm2, topk_weights, topk_ids, expert_map, scatter_indx
             ),
             output,
+        )
+
+
+class AiterAsmW4A16Experts(AiterW4A16Experts):
+    """SiLU MXFP4 W4A16 experts on aiter's precompiled `moe_w4a16`, for the
+    shapes it has. Weights it cannot hold keep the checkpoint layout and run on
+    the base class.
+    """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from aiter.ops.asm.moe_w4a16 import moe_w4a16_prepare
+
+        layer.moe_w4a16_ready = moe_w4a16_prepare(
+            w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
+        # The new layout has the checkpoint's names and shapes. Mark it in the
+        # state dict, so that loading a saved one fails instead of converting twice.
+        mark = w13_weight.new_ones(1) if layer.moe_w4a16_ready else None
+        layer.register_buffer("moe_w4a16_layout", mark)
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.moe_w4a16_ready = layer.moe_w4a16_ready
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation == MoEActivation.SILU
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        supported, reason = super().is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+        if not supported:
+            return supported, reason
+        try:
+            from aiter.ops.asm.moe_w4a16 import moe_w4a16_supports
+        except ImportError:
+            return False, "installed aiter has no moe_w4a16 kernels"
+        if not moe_w4a16_supports(
+            moe_config.hidden_dim,
+            moe_config.intermediate_size_per_partition,
+            moe_config.experts_per_token,
+            moe_config.num_experts,
+            moe_config.swiglu_limit,
+        ):
+            return False, "kernel does not support this expert shape"
+        return True, None
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        if not self.moe_w4a16_ready:
+            return super().apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+            )
+        from aiter.ops.asm.moe_w4a16 import moe_w4a16
+
+        moe_w4a16(
+            hidden_states,
+            w1,
+            self.w1_scale,
+            w2,
+            self.w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_map,
+            output,
+            use_index_add=True,
         )

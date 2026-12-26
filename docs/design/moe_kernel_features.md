@@ -117,6 +117,7 @@ To be used with a particular `FusedMoEPrepareAndFinalizeModular` subclass, MoE k
 | rocm aiter triton mxfp8 | standard | mxfp8 | G(32) | silu,</br>swigluoai | Y | N | [`AiterTritonMxfp8ExpertsMonolithic`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe.AiterTritonMxfp8ExpertsMonolithic] |
 | rocm aiter triton mxfp4 (MXFP8 act.) | standard | mxfp4 | G(32) | relu2_no_mul | N | Y | [`AiterTritonMxfp4Mxfp8Experts`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe.AiterTritonMxfp4Mxfp8Experts] |
 | rocm aiter triton mxfp4 (BF16 act.) | standard | mxfp4 | G(32) | relu2_no_mul | N | Y | [`AiterW4A16Experts`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe.AiterW4A16Experts] |
+| rocm aiter asm mxfp4 (BF16 act.) | standard | mxfp4 | G(32) | silu | N | Y | [`AiterAsmW4A16Experts`][vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe.AiterAsmW4A16Experts] |
 | cpu_moe | standard | N/A | N/A | silu, gelu,</br>gelu_tanh,</br>swigluoai | Y | N | [`X86CPUUnquantizedExperts`][vllm.model_executor.layers.fused_moe.experts.cpu_moe.X86CPUUnquantizedExperts],</br>[`ArmCPUUnquantizedExperts`][vllm.model_executor.layers.fused_moe.experts.cpu_moe.ArmCPUUnquantizedExperts],</br>[`CPUUnquantizedExperts`][vllm.model_executor.layers.fused_moe.experts.cpu_moe.CPUUnquantizedExperts] |
 | naive batched<sup>4</sup> | batched | int8,</br>fp8 | G,A,T | silu, gelu | <sup>6</sup> | Y | [`NaiveBatchedExperts`][vllm.model_executor.layers.fused_moe.experts.fused_batched_moe.NaiveBatchedExperts] |
 
