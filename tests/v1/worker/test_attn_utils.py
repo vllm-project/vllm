@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+from transformers import LlamaConfig
 
 import vllm.v1.hisparse.binding as attn_utils_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
@@ -30,9 +31,15 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
 )
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.config.attention import HiSparseConfig
-from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
 from vllm.v1.attention.backend import (
@@ -42,10 +49,12 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     subclass_attention_backend,
 )
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    FullAttentionManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
@@ -62,6 +71,7 @@ from vllm.v1.kv_cache_interface import (
     HiSparseHotPageSpec,
     HiSparsePageSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheTensor,
@@ -78,6 +88,8 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -1745,3 +1757,85 @@ def test_kv_cache_dtype_recipe_warns_without_interleaved_layers(
         mock_logger.warning_once.assert_not_called()
     else:
         assert mock_logger.warning_once.call_args.args[-1] == suggested_dtype
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+@pytest.mark.parametrize("window", [None, 128])
+@pytest.mark.parametrize("has_prompt_lens", [False, True])
+def test_prepare_attn_stages_missing_rswa_lengths_for_capture(
+    tmp_path, for_capture: bool, window: int | None, has_prompt_lens: bool
+) -> None:
+    seq_len, head_size, block_size = 192, 128, 16
+    model_path = tmp_path / "rswa-llama"
+    model_path.mkdir()
+    LlamaConfig(
+        vocab_size=128,
+        hidden_size=head_size,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        max_position_embeddings=seq_len,
+        architectures=["LlamaForCausalLM"],
+    ).save_pretrained(model_path)
+
+    device = torch.device("cpu")
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(model_path),
+            dtype="float16",
+            hf_overrides={"rswa_window": window},
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=seq_len,
+            is_encoder_decoder=False,
+            max_num_seqs=2,
+            max_num_batched_tokens=seq_len,
+        ),
+        cache_config=CacheConfig(block_size=block_size),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE,
+            cudagraph_mode=CUDAGraphMode.NONE,
+            use_breakable_cudagraph=False,
+        ),
+    )
+    state = DefaultModelState(config, torch.nn.Identity(), None, device)
+    buffers = InputBuffers(2, 2, device)
+    batch = InputBatch.make_dummy(2, 2, buffers, max_query_len=1)
+    if has_prompt_lens:
+        batch.prompt_lens = torch.tensor([32, 64], dtype=torch.int32, device=device)
+
+    layer_name = "model.layers.0.self_attn.attn"
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.float16,
+    )
+    kv_group = KVCacheGroup.from_layers(
+        {layer_name: FullAttentionManager.layer_config(spec)}
+    )
+    kv_config = KVCacheConfig(1, [], [kv_group])
+    group = AttentionGroup(TritonAttentionBackend, [layer_name], spec, 0)
+    group.create_metadata_builders(config, device)
+    table = torch.zeros(2, seq_len // block_size, dtype=torch.int32, device=device)
+    slots = torch.full((1, 2), -1, dtype=torch.int64, device=device)
+    metadata = state.prepare_attn(
+        batch,
+        CUDAGraphMode.FULL,
+        (table,),
+        slots,
+        [[group]],
+        kv_config,
+        for_capture=for_capture,
+    )[layer_name]
+
+    if window is None or (not for_capture and not has_prompt_lens):
+        assert metadata.rswa_prefix_lens is None
+    else:
+        assert metadata.rswa_prefix_lens is not None
+        expected = [32, 64] if has_prompt_lens else [0, 0]
+        torch.testing.assert_close(
+            metadata.rswa_prefix_lens,
+            torch.tensor(expected, dtype=torch.int32, device=device),
+        )
