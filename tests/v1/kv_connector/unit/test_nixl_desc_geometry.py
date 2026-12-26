@@ -17,7 +17,7 @@ import dataclasses
 import math
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -37,6 +37,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+    NixlBaseConnectorScheduler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlConnectorMetadata,
@@ -50,6 +53,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
@@ -102,6 +106,7 @@ class _RecordingNixl:
         self.dlists: dict[int, np.ndarray] = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
+        self.remote_agents: list[bytes] = []
         self._next_handle = 1
 
     def get_reg_descs(self, caches_data, mem_type):
@@ -127,6 +132,7 @@ class _RecordingNixl:
         return handle
 
     def add_remote_agent(self, metadata):
+        self.remote_agents.append(metadata)
         return "remote-agent"
 
     def make_prepped_xfer(
@@ -1934,11 +1940,21 @@ def test_dcp_rejects_different_logical_block_sizes():
 
 
 def _make_csa_linear_ple_worker(
-    scratch_aliases: str = "compressed", ple_page_size: int = 256
+    scratch_aliases: str = "compressed",
+    ple_page_size: int = 256,
+    total_kv_heads: int = 1,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    engine_id: str = "local-engine",
+    block_size: int = 4,
+    ring_size: int = 2,
 ):
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
-    with (block-outer layout: both start at byte 0 of the block)."""
+    with (block-outer layout: both start at byte 0 of the block). The main
+    KV has `total_kv_heads` heads, sharded across `tp_size` ranks as GQA
+    shards them, as is the Mamba state; the worker is rank `tp_rank` of
+    engine `engine_id`."""
     from unittest.mock import MagicMock
 
     from vllm.config import set_current_vllm_config
@@ -1957,8 +1973,8 @@ def _make_csa_linear_ple_worker(
 
     main_kv_specs = {
         f"main_kv.{index}": AttentionSpec(
-            block_size=4,
-            num_kv_heads=1,
+            block_size=block_size,
+            num_kv_heads=max(1, total_kv_heads // tp_size),
             head_size=16,
             dtype=torch.float16,
         )
@@ -1966,7 +1982,7 @@ def _make_csa_linear_ple_worker(
     }
     compressed_specs = {
         f"compressed.{index}": MLAAttentionSpec(
-            block_size=4,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=64,
             dtype=torch.float16,
@@ -1976,7 +1992,7 @@ def _make_csa_linear_ple_worker(
     }
     compressor_state_specs = {
         f"compressor_state.{index}": AttentionSpec(
-            block_size=2,
+            block_size=ring_size,
             num_kv_heads=1,
             head_size=32,
             dtype=torch.float16,
@@ -1985,7 +2001,7 @@ def _make_csa_linear_ple_worker(
     }
     sharded_mamba_spec = gdn_spec(
         block_size=1,
-        shapes=((8, 3), (2, 2, 4)),
+        shapes=((8 // tp_size, 3), (2 // tp_size, 2, 4)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=256,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
@@ -2026,7 +2042,11 @@ def _make_csa_linear_ple_worker(
             ("compressed.0",),
             ("compressed.1",),
         )
-    page_size = 256
+    page_size = max(
+        256,
+        main_kv_specs["main_kv.0"].page_size_bytes,
+        compressor_state_specs["compressor_state.0"].page_size_bytes,
+    )
     # Region 0 hosts the PLE page: its blocks are as wide as the widest page.
     block_strides = [max(page_size, ple_page_size)] + [page_size] * (
         len(tensor_regions) - 1
@@ -2048,18 +2068,20 @@ def _make_csa_linear_ple_worker(
         ],
         kv_cache_groups=[
             group(compressed_sparse_specs),
-            group(compressor_state_specs),
+            group(compressor_state_specs, CircularBufferManager),
             KVCacheGroupSpec(["mamba.sharded"], sharded_mamba_spec),
             KVCacheGroupSpec(["mamba.ple"], ple_spec),
         ],
     )
 
-    vllm_config = create_vllm_config(block_size=4)
+    vllm_config = create_vllm_config(
+        block_size=block_size, hf_overrides={"num_key_value_heads": total_kv_heads}
+    )
     vllm_config.cache_config.enable_prefix_caching = False
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     fake_backend = MagicMock()
-    fake_backend.get_supported_kernel_block_sizes.return_value = [4]
+    fake_backend.get_supported_kernel_block_sizes.return_value = [block_size]
     fake_backend.get_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
@@ -2068,8 +2090,8 @@ def _make_csa_linear_ple_worker(
 
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
         patch.object(bw, "current_platform", fake_platform),
         patch(
@@ -2079,7 +2101,7 @@ def _make_csa_linear_ple_worker(
         set_current_vllm_config(vllm_config),
     ):
         worker = NixlConnectorWorker(
-            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+            vllm_config, engine_id, as_single_stage(kv_cache_config)
         )
         worker.register_kv_caches(
             allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
@@ -2149,6 +2171,112 @@ def test_csa_linear_ple_moves_whole_from_one_rank(ple_page_size):
     assert sorted(sharded) == [0, 1]
     state_bytes = worker._layer_specs["mamba.sharded"].state_content_size_bytes
     assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("tp_size", "tp_rank", "remote_tp_size"),
+    [(1, 0, 2), (2, 0, 1), (2, 1, 1)],
+)
+def test_csa_linear_handshakes_across_the_kv_head_boundary(
+    tp_size, tp_rank, remote_tp_size
+):
+    """With 2 KV heads, a TP 1 rank holds both heads in each main-KV page and
+    a TP 2 rank one. A consumer handshakes with a producer across that
+    boundary and pulls the main KV head by head, token by token (heads are
+    innermost), the replicated pages (compressed keys, compressor ring, PLE)
+    from one rank, and the sharded Mamba state from the ranks holding it."""
+
+    def make(engine_id, tp_size, tp_rank):
+        worker = _make_csa_linear_ple_worker(
+            total_kv_heads=2, tp_size=tp_size, tp_rank=tp_rank, engine_id=engine_id
+        )
+        assert worker._is_csa_linear
+        assert worker.transfer_topo.total_num_kv_heads == 2
+        return worker
+
+    consumer = make("consumer", tp_size, tp_rank)
+    encoded = {
+        (0, rank): msgspec.msgpack.encode(
+            make("producer", remote_tp_size, rank).xfer_handshake_metadata
+        )
+        for rank in range(remote_tp_size)
+    }
+    ready, stop, port = Event(), Event(), get_open_port()
+    listener = Thread(
+        target=NixlBaseConnectorScheduler._nixl_handshake_listener,
+        args=(encoded, ready, stop, "127.0.0.1", port),
+        daemon=True,
+    )
+    listener.start()
+    try:
+        assert ready.wait(timeout=5)
+        with patch.object(bw, "current_platform", MagicMock()):
+            agents, _ = consumer._nixl_handshake(
+                "127.0.0.1", port, remote_tp_size, "producer"
+            )
+    finally:
+        stop.set()
+        listener.join(timeout=5)
+    assert sorted(agents) == [(0, rank) for rank in range(remote_tp_size)]
+
+    stage = consumer._remote_stages["producer"][0]
+    ranges = dict(zip(pair_locals(stage.pairs), stage.byte_ranges))
+    # A head of a token: K and V of 16 fp16 values each. A page: 4 tokens.
+    head, tokens = 2 * 16 * 2, 4
+    if tp_size == 1:
+        # Head h of each token comes from remote rank h, which holds it alone.
+        main = {
+            rank: [(t * 2 * head + rank * head, t * head, head) for t in range(tokens)]
+            for rank in range(remote_tp_size)
+        }
+    else:
+        # This rank's head of each token, out of the remote's two.
+        main = {
+            0: [(t * head, t * 2 * head + tp_rank * head, head) for t in range(tokens)]
+        }
+    for index in range(2):
+        assert ranges[_region_of(consumer, f"main_kv.{index}")] == main
+    # Blocks differ in width across the boundary, so replicated pages move
+    # their content, without their padding.
+    for name in ("compressed.0", "compressed.1", "compressor_state.0", "mamba.ple"):
+        content = consumer._layer_specs[name].real_page_size_bytes
+        assert ranges[_region_of(consumer, name)] == {0: [(0, 0, content)]}
+    sharded = ranges[_region_of(consumer, "mamba.sharded")]
+    assert sorted(sharded) == sorted(main)
+    state_bytes = consumer._layer_specs["mamba.sharded"].state_content_size_bytes
+    assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("p_block", "d_block", "p_ring", "d_ring", "error"),
+    [
+        (4, 8, 2, 2, "identical P/D block sizes"),
+        (8, 4, 2, 2, "identical P/D block sizes"),
+        (8, 8, 4, 8, "identical P/D ring capacities"),
+        (8, 8, 8, 4, "identical P/D ring capacities"),
+    ],
+)
+def test_csa_linear_rejects_incompatible_sizes(p_block, d_block, p_ring, d_ring, error):
+    """Reject mismatched token blocks or ring capacities before registering P."""
+    producer = _make_csa_linear_ple_worker(
+        total_kv_heads=2, engine_id="producer", block_size=p_block, ring_size=p_ring
+    )
+    consumer = _make_csa_linear_ple_worker(
+        total_kv_heads=2, tp_size=2, block_size=d_block, ring_size=d_ring
+    )
+    metadata = msgspec.msgpack.decode(
+        producer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    with pytest.raises(NotImplementedError, match=error):
+        consumer.add_remote_agent(metadata)
+    # Push receivers register the same peer for notifications only.
+    with pytest.raises(NotImplementedError, match=error):
+        consumer._add_notif_only_remote_agent(metadata, 0, 1)
+    assert metadata.engine_id not in consumer.remote_group_ids
+    assert not consumer.nixl_wrapper.remote_agents
+    assert not consumer.nixl_wrapper.dlists
 
 
 def _make_ring_worker():

@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.distributed.nixl_utils import is_nixl_available
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -148,9 +149,7 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
         assert len(result.outputs[0].token_ids) == 2
 
 
-@requires_qsa_kernels
-def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
-    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+def _tiny_qsa_runner(tmp_path, vllm_runner, **kwargs):
     from transformers import Qwen4ExpTextConfig
 
     Qwen4ExpTextConfig(
@@ -165,22 +164,69 @@ def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
         output_gate_type="sigmoid",
         hc_lowrank=28,
     ).save_pretrained(tmp_path)
-    with vllm_runner(
+    return vllm_runner(
         str(tmp_path),
         skip_tokenizer_init=True,
         load_format="dummy",
-        block_size=48,
-        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
         enable_prefix_caching=False,
         additional_config={"gdn_prefill_backend": "triton"},
         enforce_eager=True,
         max_model_len=128,
         max_num_seqs=2,
         kv_cache_memory_bytes=128 * 1024**2,
+        **kwargs,
+    )
+
+
+@requires_qsa_kernels
+def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
+    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+    with _tiny_qsa_runner(
+        tmp_path,
+        vllm_runner,
+        block_size=48,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
     ) as runner:
         cache_config = runner.llm.llm_engine.vllm_config.cache_config
         effective_size = cache_config.effective_attention_block_size
         assert effective_size is not None and effective_size % 32 == 0
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(not is_nixl_available(), reason="requires NIXL")
+def test_qsa_nixl_checksum_after_ring_wrap(tmp_path, vllm_runner, monkeypatch):
+    """P exports the position of the ring's last turn, not the first one."""
+    import pybase64
+
+    from vllm import SamplingParams
+    from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumPayload
+
+    # Only P runs here, so ZMQ can choose a port at bind time.
+    monkeypatch.setenv("UCX_NET_DEVICES", "lo")
+    monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_PORT", "0")
+    with _tiny_qsa_runner(
+        tmp_path,
+        vllm_runner,
+        kv_transfer_config={
+            "kv_connector": "NixlConnector",
+            "kv_role": "kv_producer",
+            "enable_kv_checksum": True,
+        },
+    ) as runner:
+        (result,) = runner.llm.generate(
+            {"prompt_token_ids": list(range(22))},
+            SamplingParams(
+                temperature=0,
+                max_tokens=1,
+                detokenize=False,
+                extra_args={"kv_transfer_params": {"do_remote_decode": True}},
+            ),
+        )
+    assert result.kv_transfer_params is not None
+    data = pybase64.b64decode(result.kv_transfer_params["kv_checksums"])
+    payload = KVChecksumPayload.from_bytes(data)
+    # P leaves the last token to D. 21 tokens wrap the four-slot ring five times.
+    assert [start for _, size, start, _ in payload.groups.values() if size == 4] == [5]
 
 
 @requires_qsa_kernels

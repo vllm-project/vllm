@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum import checksum
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
@@ -44,7 +44,10 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
+from vllm.models.qwen4_exp.common.qsa_indexer import QSARawKeyCache
 from vllm.platforms import current_platform
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -63,6 +66,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
+from .test_kv_checksum_scheduler import _cpu_scheduler
 from .utils import MAMBA_LAYERS, mamba_rank_pages
 
 # KV checksums are computed by a Triton kernel, on CUDA, ROCm or XPU.
@@ -710,6 +714,40 @@ def test_replicated_indexer_cache_sums_across_tp(tp_size, declared):
     assert len(checks) == tp_size
     for check in checks:
         np.testing.assert_array_equal(check, expected)
+
+
+@_NEEDS_TRITON
+def test_qsa_raw_key_ring_sums_across_tp():
+    """Both ranks hold the same five new keys after a 16-token prefix hit.
+    The three unwritten slots of the eight-row ring may differ."""
+    name = "model.layers.0.self_attn.indexer.raw_key_cache"
+    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=BLOCK_SIZE))
+    ring = QSARawKeyCache(
+        head_size=CELL_BYTES // 2,
+        dtype=torch.bfloat16,
+        cache_config=vllm_config.cache_config,
+        prefix=name,
+        vllm_config=vllm_config,
+        compress_ratio=8,
+    )
+    config = _config(
+        KVCacheGroup.from_layers({name: ring.get_kv_cache_config(vllm_config)})
+    )
+    page = KVCacheBlocks(([KVCacheBlock(block_id=3)],))
+    blocks = _cpu_scheduler(config)._blocks(page, 0, 21)
+    logical = _logical_kv(heads=1, tokens=8, seed=3)
+    cache = _cache(logical)
+    expected = _reference({0: logical}, blocks)
+    for size, rank in ((1, 0), (2, 0), (2, 1)):
+        if rank:
+            cache.view(torch.uint8)[3, :, 5:] ^= 1
+        worker = _worker(config, {name: cache}, tp_rank=rank, tp_size=size)
+        sent = _send(worker, blocks)
+        if rank:
+            assert not sent
+        else:
+            np.testing.assert_array_equal(sent[0].values[:, 0], expected)
+        np.testing.assert_array_equal(_recv(worker, blocks)[0].values[:, 0], expected)
 
 
 _LOGICAL = _logical_kv(heads=2)

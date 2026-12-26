@@ -74,7 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     check_remote_pp_supported,
-    validate_csa_linear_tp_layout,
+    validate_circular_buffer_sizes,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
@@ -1109,12 +1109,6 @@ class NixlBaseConnectorWorker:
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
-        if self._is_csa_linear:
-            assert self.transfer_topo is not None
-            validate_csa_linear_tp_layout(
-                self.world_size, remote_tp_size, self.transfer_topo.total_num_kv_heads
-            )
-
         # the first time we connect to a remote agent.
         # be careful, the handshake happens in a background thread.
         # it does not have an active cuda context until any cuda runtime
@@ -1280,6 +1274,7 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
+        validate_circular_buffer_sizes(self, metadata)
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         regions = {
             (self._region_by_layer[name], group_by_layer[name])
@@ -2095,6 +2090,7 @@ class NixlBaseConnectorWorker:
 
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
+        validate_circular_buffer_sizes(self, nixl_agent_meta)
         if (
             self._supports_pp_hma
             and self.pp_size > 1
