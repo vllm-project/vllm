@@ -49,6 +49,64 @@ def test_grouped_conv_matches_reference(block_size: int):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_grouped_conv_reference_masks_inf_without_nan() -> None:
+    """The PyTorch fallback must use torch.where rather than multiplicative
+    masking so non-finite values in cross-block padded taps never yield 0 * inf = NaN.
+    """
+    torch.manual_seed(0)
+    batch, num_groups, group_size, block_size, taps = 2, 4, 8, 4, 3
+    rows = batch * block_size
+    hidden = torch.randn(
+        rows, num_groups * group_size, device="cuda", dtype=torch.bfloat16
+    )
+    # Inject +/-inf in later rows; F.pad shifts these across block boundaries
+    # where position < tap must mask them out cleanly without producing NaNs.
+    hidden[block_size - 1, :group_size] = float("inf")
+    hidden[rows - 1, :group_size] = float("-inf")
+    base = torch.randn(
+        taps, num_groups * group_size, device="cuda", dtype=torch.bfloat16
+    )
+    delta = torch.randn(rows, 2, taps, num_groups, device="cuda", dtype=torch.bfloat16)[
+        :, 1
+    ]
+
+    cuda_out = _grouped_conv(
+        hidden, delta, base, block_size, num_groups, group_size, taps
+    )
+    ref_out = _grouped_conv(
+        hidden.cpu(), delta.cpu(), base.cpu(), block_size, num_groups, group_size, taps
+    )
+
+    assert not torch.isnan(ref_out).any()
+    assert ref_out.dtype == cuda_out.dtype == torch.bfloat16
+    torch.testing.assert_close(ref_out, cuda_out.cpu(), rtol=0.01, atol=0.015625)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_fused_score_edges_bf16_argmax_matches_reference() -> None:
+    """Quantizing weighted predecessor-hidden products to BF16 before FP32
+    einsum keeps candidate edge selection (argmax) aligned with Triton tl.dot.
+    """
+    torch.manual_seed(1)
+    vocab, batch, steps, top_k, rank = 257, 8, 12, 16, 128
+    predecessors = torch.randn(vocab, rank, device="cuda", dtype=torch.bfloat16)
+    successors = torch.randn_like(predecessors)
+    candidates = torch.randint(vocab, (batch, steps, top_k), device="cuda")
+    unary = torch.randn(batch, steps, top_k, device="cuda", dtype=torch.bfloat16)
+    hidden = torch.randn(batch, steps, rank, device="cuda", dtype=torch.bfloat16)
+    anchors = torch.randint(2 * vocab, (batch * 8,), device="cuda", dtype=torch.int64)[
+        ::8
+    ]
+
+    args = (predecessors, successors, candidates, unary, hidden, anchors, top_k)
+    expected = _score_edges_reference(*args)
+    actual = _score_edges(*args)
+
+    assert actual.dtype == expected.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.015625)
+    assert torch.equal(actual.argmax(dim=-1), expected.argmax(dim=-1))
+
+
 @pytest.mark.parametrize(
     "rows,width,query,group,taps",
     [
