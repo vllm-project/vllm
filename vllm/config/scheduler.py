@@ -108,7 +108,9 @@ class SchedulerConfig:
     Ignored when chunked prefill is disabled.
 
     The cap is not applied when the request is the only one in the batch,
-    since there is no other request for it to starve."""
+    since there is no other request for it to starve. The final prefill chunk
+    may exceed this cap if splitting it would leave fewer tokens than the
+    drafter's lookahead and prevent progress."""
 
     enable_prefill_progress: bool = False
     """Report per-request prefill progress to the frontend, so a router can
