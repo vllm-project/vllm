@@ -18,6 +18,7 @@ from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.fp8 import nvfp4_fp8_mm
 from vllm.model_executor.kernels.linear.nvfp4.pytorch import TorchNvFp4LinearKernel
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -203,3 +204,17 @@ def test_nvfp4_gemm(
     )
 
     torch.testing.assert_close(out, expected_out.to(dtype=dtype), atol=1e-1, rtol=1e-1)
+
+
+def test_nvfp4_fp8_mm():
+    set_random_seed(42)
+    x = torch.randn(65, 512, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(192, 512, device=x.device, dtype=x.dtype)
+    scale = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / weight.float().abs().max()
+    packed, block_scale = ops.scaled_fp4_quant(weight, scale)
+    actual = nvfp4_fp8_mm(x, packed, block_scale, scale.reciprocal())
+
+    x8, x_scale = ops.scaled_fp8_quant(x, use_per_token_if_dynamic=True)
+    w = dequantize_nvfp4_to_dtype(packed, block_scale, scale, torch.float32, x.device)
+    expected = (x8.float() * x_scale) @ w.T
+    assert (actual.float() - expected).norm() < 0.01 * expected.norm()
