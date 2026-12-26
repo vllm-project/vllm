@@ -191,7 +191,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     monkeypatch.setattr(
         dsv41_quant_config, "get_current_vllm_config", lambda: vllm_config
     )
-    monkeypatch.setattr(mxfp4_oracle, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
         mxfp4_oracle, "get_current_vllm_config_or_none", lambda: vllm_config
     )
@@ -489,3 +488,32 @@ def test_dispatch_modes_are_mutually_exclusive(monkeypatch, modes):
             num_dispatchers=1,
             **modes,
         )
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_relu2_mxfp8_request_falls_back_to_bf16(monkeypatch, strict):
+    """AITER's non-gated ReLU² MXFP4 experts compute with BF16 activations: an
+    explicit `moe.activation=mxfp8` gets that higher-precision fallback, which
+    backend selection logs, unless VLLM_STRICT_QUANT_SCHEME forbids it."""
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    moe = make_dummy_moe_config(
+        num_experts=32,
+        experts_per_token=8,
+        hidden_dim=HIDDEN_DIM,
+        intermediate_size=512,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    backend = mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_BF16
+    with layer_target_spec_scope(QuantSpec(activation="mxfp8")):
+        if strict:
+            with pytest.raises(ValueError, match="cannot run on AITER_MXFP4_BF16"):
+                mxfp4_oracle._aiter_deferred_activation_key(backend, moe, kMxfp8Dynamic)
+        else:
+            key = mxfp4_oracle._aiter_deferred_activation_key(
+                backend, moe, kMxfp8Dynamic
+            )
+            assert key is None

@@ -91,7 +91,7 @@ variants:
 
 kv_offload_support:
   simple: unsupported
-  lmcache: unsupported
+  lmcache: verified
 
 compatible_strategies:
   - single_node_tp

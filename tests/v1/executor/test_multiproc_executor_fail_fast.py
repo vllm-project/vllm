@@ -183,7 +183,9 @@ def _run_monitored_worker(handle, death_reader, ready, blocked):
     worker.rpc_broadcast_mq = reader
     worker.worker_response_mq = None
     shutdown_requested = threading.Event()
-    worker.monitor_death_pipe(death_reader, shutdown_requested)
+    worker.monitor_death_pipe(
+        death_reader, shutdown_requested, dump_on_termination=False
+    )
     reader.wait_until_ready()
     ready.set()
     # Model code can be stuck in a collective and cannot service shutdown.

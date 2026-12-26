@@ -480,17 +480,6 @@ class MusePostExpertFinalize:
         out.copy_(contrib.view(num_tokens, top_k, -1).sum(dim=1))
 
 
-def _attach_post_expert_finalize(
-    quant_method: "MuseSparkModelOptNvFp4FusedMoE | MuseSparkUnquantizedFusedMoE "
-    "| MuseSparkFp8FusedMoE",
-) -> None:
-    """Hand the layer's finalizer to its experts, which exist only now."""
-    assert quant_method.moe_kernel is not None
-    quant_method.moe_kernel.fused_experts.post_gemm2_hook = (
-        quant_method.muse_post_expert_finalize
-    )
-
-
 @dataclass
 class MuseSparkNvFp4MoEQuantConfig(FusedMoEQuantConfig):
     """`FusedMoEQuantConfig` that also carries the w3-side GEMM1 scale."""
@@ -880,6 +869,18 @@ class MuseSparkFp8FusedMoE(Fp8PtpcOnlineMoEMethod):
         # FP8 tensors unscaled; the layerwise reload restores its own loaders.
         layer.w13_weight.weight_loader = _reject_direct_reload
         layer.w2_weight.weight_loader = _reject_direct_reload
+
+
+def _attach_post_expert_finalize(
+    quant_method: MuseSparkModelOptNvFp4FusedMoE
+    | MuseSparkUnquantizedFusedMoE
+    | MuseSparkFp8FusedMoE,
+) -> None:
+    """Hand the layer's finalizer to its experts, which exist only now."""
+    assert quant_method.moe_kernel is not None
+    quant_method.moe_kernel.fused_experts.post_gemm2_hook = (
+        quant_method.muse_post_expert_finalize
+    )
 
 
 class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):

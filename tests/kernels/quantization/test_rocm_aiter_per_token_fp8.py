@@ -8,8 +8,8 @@ import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-    AiterPerTokenFp8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterPerTokenFp8LinearKernel,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -111,7 +111,7 @@ def test_forward_matches_reference(
     if tuned:
         # The accuracy check cannot tell kernels apart; the tuned shapes are
         # meant for AITER's per-token GEMM.
-        assert isinstance(kernel, AiterPerTokenFp8ScaledMMLinearKernel)
+        assert isinstance(kernel, AiterPerTokenFp8LinearKernel)
     layer = _make_layer(weight_shape)
     w_dq = layer.weight.t().float() * layer.weight_scale
     kernel.process_weights_after_loading(layer)
@@ -150,7 +150,7 @@ def test_rocm_aiter_triton_per_token_fp8_gemm_fake_implementation(num_tokens: in
             x_s,
             layer.weight_scale,
             None,
-            AiterPerTokenFp8ScaledMMLinearKernel.TRITON_MAX_M,
+            AiterPerTokenFp8LinearKernel.TRITON_MAX_M,
         ),
         test_utils=("test_faketensor",),
     )

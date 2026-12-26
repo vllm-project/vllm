@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 import weakref
 from collections import deque
+from multiprocessing import Pipe
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -621,3 +623,62 @@ def test_collective_rpc_poll_completes_after_response_queue_shutdown(case):
     finally:
         for mq in readers + writers:
             mq.shutdown()
+
+
+class _TrackingQueue:
+    remote_socket = None
+
+    def __init__(self, log: list[Any], done: threading.Event) -> None:
+        self.log = log
+        self.done = done
+
+    def shutdown(self) -> None:
+        self.log.append(self)
+        if len(self.log) == 2:
+            self.done.set()
+
+
+@pytest.mark.parametrize("dump_on_termination", [True, False])
+def test_monitor_death_pipe_dump_on_termination_only_when_enabled(dump_on_termination):
+    done = threading.Event()
+    log: list[Any] = []
+    worker_proc: Any = WorkerProc.__new__(WorkerProc)
+    worker_proc.rpc_broadcast_mq = _TrackingQueue(log, done)
+    worker_proc.worker_response_mq = _TrackingQueue(log, done)
+    shutdown_requested = threading.Event()
+    watchdog = MagicMock()
+
+    death_reader, death_writer = Pipe(duplex=False)
+    death_writer.close()
+    with (
+        death_reader,
+        patch(
+            "vllm.v1.executor.multiproc_executor.get_watch_dog",
+            return_value=watchdog,
+        ),
+    ):
+        worker_proc.monitor_death_pipe(
+            death_reader, shutdown_requested, dump_on_termination
+        )
+        assert done.wait(timeout=5), "worker queues were not shut down"
+
+    assert shutdown_requested.is_set()
+    assert log == [worker_proc.rpc_broadcast_mq, worker_proc.worker_response_mq]
+    if dump_on_termination:
+        watchdog.handle_failure.assert_called_once_with("shutdown")
+    else:
+        watchdog.handle_failure.assert_not_called()
+
+
+def test_monitor_death_pipe_without_pipe_does_nothing():
+    worker_proc: Any = WorkerProc.__new__(WorkerProc)
+    worker_proc.rpc_broadcast_mq = MagicMock()
+    worker_proc.worker_response_mq = MagicMock()
+    shutdown_requested = threading.Event()
+
+    with patch("vllm.v1.executor.multiproc_executor.get_watch_dog") as get_watch_dog:
+        worker_proc.monitor_death_pipe(None, shutdown_requested, True)
+
+    get_watch_dog.assert_not_called()
+    assert not shutdown_requested.is_set()
+    worker_proc.rpc_broadcast_mq.shutdown.assert_not_called()
