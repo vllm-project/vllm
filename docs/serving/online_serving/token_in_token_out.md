@@ -31,6 +31,8 @@ A full client is in [examples/scale_out/token_generation_client.py](../../../exa
 | `features` / `content_parts` | Multimodal input, mutually exclusive. |
 | `request_id`, `model`, `cache_salt`, `priority`, `kv_transfer_params`, `ec_transfer_params` | Optional. |
 
+Send custom arguments in `sampling_params.extra_args`. The HTTP render endpoints put the `vllm_xargs` from an OpenAI-compatible request in this field.
+
 ## Response fields
 
 | `choices[i]` field | Notes |
