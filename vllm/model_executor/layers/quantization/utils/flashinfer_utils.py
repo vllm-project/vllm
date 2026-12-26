@@ -5,18 +5,19 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
     from flashinfer.fused_moe.core import ActivationType
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 logger = init_logger(__name__)
 
 NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE = 1.0 / (448.0 * 6.0)
 
 
-def activation_to_flashinfer_int(activation: MoEActivation) -> int:
+def activation_to_flashinfer_int(activation: "MoEActivation") -> int:
     return activation_to_flashinfer_type(activation).value
 
 
@@ -36,8 +37,10 @@ def has_flashinfer_swiglustep_activation() -> bool:
     return hasattr(ActivationType, "SwigluStep")
 
 
-def activation_to_flashinfer_type(activation: MoEActivation) -> "ActivationType":
+def activation_to_flashinfer_type(activation: "MoEActivation") -> "ActivationType":
     from flashinfer.fused_moe.core import ActivationType
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
     if activation == MoEActivation.SITU:
         situ = getattr(ActivationType, "Situ", None)
