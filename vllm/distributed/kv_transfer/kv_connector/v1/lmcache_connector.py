@@ -104,10 +104,18 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             cls = _adapter.LMCacheConnectorV1Impl
         else:
             logger.info("Initializing latest dev LMCache connector")
-            # lazy import
-            from lmcache.integration.vllm.vllm_v1_adapter import (
-                LMCacheConnectorV1Impl as LMCacheConnectorLatestImpl,
-            )
+            try:
+                from lmcache.integration.vllm.vllm_v1_adapter import (
+                    LMCacheConnectorV1Impl as LMCacheConnectorLatestImpl,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name != "lmcache.integration.vllm.vllm_v1_adapter":
+                    raise
+                raise ImportError(
+                    "The installed LMCache package does not provide the in-process "
+                    "adapter required by LMCacheConnectorV1. "
+                    "Use LMCacheMPConnector instead."
+                ) from exc
 
             cls = LMCacheConnectorLatestImpl
 
