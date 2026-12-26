@@ -271,6 +271,9 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        # Waiting-queue heads blocked by a cross-step KV load cap:
+        # queue_key -> (req_id, num_tokens, block_aligned_local, loads_only).
+        self._load_cap_heads: dict[str, tuple[str, int, int, bool]] = {}
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -1272,6 +1275,12 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                block_aligned_local = 0
+                load_cap_key = (
+                    "async_kv_waiting"
+                    if request_queue is self.async_kv_waiting
+                    else ("waiting" if request_queue is self.waiting else None)
+                )
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1308,6 +1317,34 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
+                        defers_local_hit = (
+                            num_new_local_computed_tokens > 0
+                            and self.kv_cache_manager.defers_hit(new_computed_blocks)
+                        )
+                        if self._is_load_capped_head(
+                            load_cap_key,
+                            request,
+                            block_aligned_local,
+                            defers_local_hit,
+                            loads_only,
+                        ):
+                            if request_queue is not self.async_kv_waiting:
+                                break
+                            take_async_kv = False
+                            continue
+                        if self._lacks_full_sequence_blocks(
+                            request,
+                            request_queue,
+                            new_computed_blocks,
+                            block_aligned_local,
+                            defers_local_hit,
+                            loads_only,
+                            num_async_kv_loads < max_async_kv_loads
+                            and self._admits_inflight_kv_load(),
+                        ):
+                            stopped_on_kv = True
+                            break
+
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, block_aligned_local
@@ -1485,6 +1522,27 @@ class Scheduler(SchedulerInterface):
                 ) or (loads_only and not load_kv_async):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
+                    # Gate cross-step caps only; max_async_kv_loads resets next step.
+                    if (
+                        self.connector is not None
+                        and load_cap_key is not None
+                        and did_prefix_cache_lookup
+                        and not request.has_encoder_inputs
+                        and (
+                            (
+                                load_kv_async
+                                and num_async_kv_loads < max_async_kv_loads
+                                and not self._admits_inflight_kv_load()
+                            )
+                            or (loads_only and not load_kv_async)
+                        )
+                    ):
+                        self._load_cap_heads[load_cap_key] = (
+                            request_id,
+                            request.num_tokens,
+                            block_aligned_local,
+                            loads_only and not load_kv_async,
+                        )
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
@@ -3325,6 +3383,65 @@ class Scheduler(SchedulerInterface):
             < limit
         )
 
+    def _is_load_capped_head(
+        self,
+        queue_key: str | None,
+        request: Request,
+        block_aligned_local: int,
+        defers_local_hit: bool,
+        loads_only: bool,
+    ) -> bool:
+        """Whether `request` is still blocked by a cross-step KV load cap."""
+        if queue_key is None:
+            return False
+        capped = self._load_cap_heads.get(queue_key)
+        if capped is None:
+            return False
+        cap_req_id, cap_num_tokens, cap_local_tokens, cap_loads_only = capped
+        if (
+            not defers_local_hit
+            and cap_req_id == request.request_id
+            and cap_num_tokens == request.num_tokens
+            and cap_local_tokens == block_aligned_local
+            and (loads_only if cap_loads_only else not self._admits_inflight_kv_load())
+        ):
+            return True
+        self._load_cap_heads.pop(queue_key, None)
+        return False
+
+    def _lacks_full_sequence_blocks(
+        self,
+        request: Request,
+        request_queue: RequestQueue,
+        new_computed_blocks: KVCacheBlocks,
+        block_aligned_local: int,
+        defers_local_hit: bool,
+        loads_only: bool,
+        can_start_async_load: bool,
+    ) -> bool:
+        """Whether free GPU blocks are guaranteed below full-sequence demand."""
+        if (
+            not self.scheduler_reserve_full_isl
+            or request.has_encoder_inputs
+            or defers_local_hit
+        ):
+            return False
+        # Do not break out of async_kv_waiting if a load cap would instead
+        # fall through to self.waiting.
+        if (
+            request_queue is self.async_kv_waiting
+            and not loads_only
+            and self.waiting
+            and not can_start_async_load
+        ):
+            return False
+        return not self.kv_cache_manager.has_min_blocks_for_full_sequence(
+            request=request,
+            new_computed_blocks=new_computed_blocks,
+            num_new_computed_tokens=block_aligned_local,
+            has_scheduled_reqs=bool(self.running),
+        )
+
     def _handle_stopped_request(self, request: Request) -> bool:
         """Return True if finished (can be False for resumable requests)."""
         if not request.resumable:
@@ -3874,6 +3991,9 @@ class Scheduler(SchedulerInterface):
         if reset_successful and self.aux_output_connector is not None:
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
+        if reset_successful:
+            self._load_cap_heads.clear()
+
         return reset_successful
 
     def reset_connector_cache(self) -> bool:
@@ -3896,6 +4016,7 @@ class Scheduler(SchedulerInterface):
             assert self.connector_prefix_cache_stats is not None
             self.connector_prefix_cache_stats.reset = True
 
+        self._load_cap_heads.clear()
         return True
 
     def reset_encoder_cache(self) -> None:
