@@ -90,8 +90,10 @@ class BeamSearchOnlineMixin(ABC):
             )
         ]
         completed = []
+        num_cached_tokens = None
+        num_cache_creation_tokens = None
 
-        for _ in range(max_tokens):
+        for step in range(max_tokens):
             tasks = []
             request_id_batch = f"{request_id}-{random_uuid()}"
 
@@ -124,6 +126,10 @@ class BeamSearchOnlineMixin(ABC):
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+
+            if step == 0:
+                num_cached_tokens = output[0].num_cached_tokens
+                num_cache_creation_tokens = output[0].num_cache_creation_tokens
 
             for result in output:
                 # check for error finish reason and abort beam search
@@ -270,4 +276,6 @@ class BeamSearchOnlineMixin(ABC):
             finished=True,
             prompt_token_ids=prompt_token_ids,
             prompt_logprobs=None,
+            num_cached_tokens=num_cached_tokens,
+            num_cache_creation_tokens=num_cache_creation_tokens,
         )
