@@ -32,6 +32,8 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     # resolve_draft_dtype). DFlashSpeculator casts at the target/draft
     # boundary; drafts loaded without load_dflash_model opt out.
     runs_bf16_draft_with_fp16_target = True
+    # Layout used when the checkpoint sets `sample_from_anchor` nowhere.
+    default_sample_from_anchor: bool = False
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
         from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
@@ -134,11 +136,12 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     def sample_from_anchor(self) -> bool:
         """Whether the anchor query also predicts a draft token.
 
-        False (the default) is the fill-in layout: the anchor is the bonus token
-        and one mask query per draft token follows it. True is the anchor-first
-        layout, where every query predicts the next token. Read from
+        False (the default for DFlash) is the fill-in layout: the anchor is the
+        bonus token and one mask query per draft token follows it. True is the
+        anchor-first layout, where every query predicts the next token. Read from
         `dflash_config`, falling back to the top level of the HF config, where
-        some checkpoints set it as DSpark does. False without a draft model config.
+        some checkpoints set it as DSpark does. A subclass can change the
+        fallback with `default_sample_from_anchor`.
 
         Raises:
             ValueError: If `dflash_config` and the top level set different values.
@@ -146,7 +149,7 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
         """
         draft_model_config = self.spec_config.draft_model_config
         if draft_model_config is None:
-            return False
+            return self.default_sample_from_anchor
         hf_config = draft_model_config.hf_config
         dflash_config = getattr(hf_config, "dflash_config", None) or {}
         nested = dflash_config.get("sample_from_anchor")
@@ -160,6 +163,8 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
                 f"Conflicting sample_from_anchor: dflash_config has {nested!r} "
                 f"but the top-level config has {top_level!r}."
             )
+        if nested is None and top_level is None:
+            return self.default_sample_from_anchor
         return bool(nested if nested is not None else top_level)
 
     @property

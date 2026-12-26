@@ -227,12 +227,11 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             spec.target_model_config, draft, spec.num_speculative_tokens
         )
 
-    @property
-    def sample_from_anchor(self) -> bool:
-        # DSpark checkpoints default to anchor-first; speculators-format
-        # checkpoints set the flag explicitly.
-        hf_config = self.spec_config.draft_model_config.hf_config
-        return bool(getattr(hf_config, "sample_from_anchor", True))
+    # DSpark checkpoints default to anchor-first; speculators-format
+    # checkpoints set the flag explicitly. Resolution (nested `dflash_config`
+    # first, top-level fallback, conflict raise) is inherited from
+    # DFlashSpeculatorConfig.
+    default_sample_from_anchor = True
 
     def hash_factors(self) -> list[Any]:
         # Adaptive verification and draft TP both change the draft graph.
