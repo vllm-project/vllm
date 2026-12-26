@@ -408,6 +408,20 @@ def test_streaming_name_after_parameters(parser, mock_request, chunk_size):
     assert json.loads(_collect_args(results)[0]) == json.loads(text)["parameters"]
 
 
+@pytest.mark.parametrize("chunk_size", [1, 7, 16, 1000])
+def test_nested_name_before_outer_name(mock_tokenizer, mock_request, chunk_size):
+    text = '{"parameters": {"name": "Alice"}, "name": "create_contact"}'
+    non_stream = LlamaJsonParser(mock_tokenizer).extract_tool_calls(text, mock_request)
+    assert non_stream.tools_called is True
+    assert len(non_stream.tool_calls) == 1
+    assert non_stream.tool_calls[0].function.name == "create_contact"
+    assert json.loads(non_stream.tool_calls[0].function.arguments) == {"name": "Alice"}
+
+    results = _stream(LlamaJsonParser(mock_tokenizer), mock_request, text, chunk_size)
+    assert _collect_names(results) == ["create_contact"]
+    assert json.loads(_collect_args(results)[0]) == {"name": "Alice"}
+
+
 class _CountingPattern:
     """Wraps the name pattern and counts the characters it is asked to scan."""
 
