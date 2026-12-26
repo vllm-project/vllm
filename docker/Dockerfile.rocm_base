@@ -2,24 +2,32 @@ ARG BASE_IMAGE=ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035b
 # Bump to rebuild the stack (changes its key and busts every layer); upstream drift alone never does.
 ARG REFRESH=2026-12-03
 ARG PYTHON_VERSION=3.14
-ARG TORCH_VERSION=2.14.0+rocm10.1.0
-ARG TORCHVISION_VERSION=0.29.2+rocm10.1.0
-ARG TORCHAUDIO_VERSION=2.11.1+rocm10.1.0
-ARG TRITON_BRANCH="669b31ac" # release/internal/3.8.x as of 09/29/2026
-ARG TRITON_VERSION=3.8.0+git669b31ac.rocm10.1.0
+ARG TORCH_VERSION=2.14.0+rocm10.2.0
+ARG TORCHVISION_VERSION=0.29.2+rocm10.2.0
+ARG TORCHAUDIO_VERSION=2.11.1+rocm10.2.0
+# Triton is rebuilt from ROCm/triton rather than taking the wheel torch pins (0a6e13e6):
+# release/internal/3.9.x at b0c312698 adds the revert of triton-lang/triton#7143 (default
+# coalesce order changed to row major) that ROCm's 3.8 carried and 3.9 dropped. Without it
+# the Triton paged-attention decode kernel gets a worse layout and decode slows by ~40%
+# on affected models (ROCM-36425, ROCm/triton#994).
+# TRITON_VERSION stays the string torch 2.14.0+rocm10.2.0 pins, so that `pip check` holds.
+# TODO: drop the build_triton stage once TheRock's pinned triton wheel carries the revert.
+ARG TRITON_REPO="https://github.com/ROCm/triton.git"
+ARG TRITON_BRANCH="b0c312698c817f4a6f5fef7bf1f03be45347e843"
+ARG TRITON_VERSION=3.9.0+git0a6e13e6.rocm10.2.0
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
 ARG AITER_BRANCH="v0.1.32"
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
-ARG MORI_BRANCH="v1.2.4"
+ARG MORI_BRANCH="v1.2.5"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="4baa0670543683461635633d59c1f665c82a9fd8" # users/rasmith/10.1/hsa_gpu_edge_signal: the therock-10.1 tag plus the hsa_gpu_edge_signal series
+ARG ROCM_RUNTIME_COMMIT="d90ce21d395045d973cd566f33130ea2eb97c60b" # users/rasmith/10.2/completion_signal_backport: the 10.2.0 release base plus the completion signal work from develop
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
 ARG ROCM_RELEASE_WHEELS_MULTIARCH_URL="https://stable.repo.amd.com/rocm/whl-next/" # For pre-built GPU images, packages, etc.
-ARG ROCM_SDK_VERSION=10.1.0
+ARG ROCM_SDK_VERSION=10.2.0
 
 # Build configuration
 ARG PYTORCH_ROCM_ARCH="gfx90a;gfx942;gfx950;gfx1100;gfx1101;gfx1200;gfx1201;gfx1150;gfx1151"
@@ -203,6 +211,29 @@ RUN mkdir -p /app/install && cp /app/aiter/dist/*.whl /app/install
 
 
 ###
+### Triton Build
+###
+FROM base AS build_triton
+ARG TRITON_REPO
+ARG TRITON_BRANCH
+ARG TRITON_VERSION
+# setup.py prefixes "+git<hash>" to the version of any git checkout that is not on a
+# release branch, so drop .git: the wheel then carries exactly TRITON_VERSION, which is
+# what torch pins. TRITON_WHEEL_VERSION_SUFFIX is what follows the base version (3.9.0).
+RUN git init triton \
+    && git -C triton remote add origin ${TRITON_REPO} \
+    && git -C triton fetch --depth 1 origin ${TRITON_BRANCH} \
+    && git -C triton checkout --detach FETCH_HEAD \
+    && rm -rf triton/.git
+RUN --mount=type=cache,target=/root/.cache/pip cd triton \
+    && pip install 'nanobind==2.10.2' \
+    && TRITON_WHEEL_VERSION_SUFFIX="${TRITON_VERSION#3.9.0}" \
+       python3 setup.py bdist_wheel --dist-dir=dist \
+    && ls /app/triton/dist/*.whl
+RUN mkdir -p /app/install && cp /app/triton/dist/*.whl /app/install
+
+
+###
 ### AMD SMI Build
 ###
 # rocm-sdk-core ships the amdsmi bindings as sources only, without packaging metadata.
@@ -229,13 +260,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ libdw-dev xxd libgl-dev libglx-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir CppHeaderParser
+# projects/hrr: 10.2's clr includes hrr/hrr_api_args.h from it.
 RUN git init -q /src && cd /src \
     && git remote add origin ${ROCM_SYSTEMS_REPO} \
     && git config core.sparseCheckout true \
     && git config remote.origin.promisor true \
     && git config remote.origin.partialclonefilter blob:none \
     && git sparse-checkout init --cone \
-    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip shared cmake \
+    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip projects/hrr shared cmake \
     && git fetch --filter=blob:none --depth 1 origin ${ROCM_RUNTIME_COMMIT} \
     && git checkout -q FETCH_HEAD
 # libelf is taken from the SDK's own vendored sysdeps rather than apt -- the wheel image has no
@@ -284,14 +316,15 @@ RUN --mount=type=bind,from=build_aiter,src=/app/install/,target=/install \
     cp /install/*.whl /app/debs
 RUN --mount=type=bind,from=build_amdsmi,src=/app/install/,target=/install \
     cp /install/*.whl /app/debs
-# The wheel index also serves TheRock's torch and the triton it pins.
+RUN --mount=type=bind,from=build_triton,src=/app/install/,target=/install \
+    cp /install/*.whl /app/debs
+# The wheel index also serves TheRock's torch.
 ARG TORCH_VERSION
-ARG TRITON_VERSION
 ARG ROCM_RELEASE_WHEELS_MULTIARCH_URL
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip download --no-deps --dest /app/debs \
         --index-url ${ROCM_RELEASE_WHEELS_MULTIARCH_URL} \
-        "torch==${TORCH_VERSION}" "triton==${TRITON_VERSION}" \
+        "torch==${TORCH_VERSION}" \
     && ls -l /app/debs
 
 FROM scratch AS wheels
@@ -299,7 +332,7 @@ COPY --from=wheels-build /app/debs /
 
 FROM base AS final
 ARG TRITON_VERSION
-LABEL ai.vllm.rocm.variant=rocm101
+LABEL ai.vllm.rocm.variant=rocm102
 
 # torch 2.13 implicitly attaches rocprofiler-sdk; its queue interposition hangs at HSA
 # teardown, so disable it. TODO: drop once ROCm's stock rocprofiler carries the fix.
@@ -330,6 +363,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgrpc++1 libprotobuf23 \
     && rm -rf /var/lib/apt/lists/*
 
+# The rebuilt triton has the same version as the pinned wheel base installed, so it is
+# reinstalled explicitly: pip would otherwise treat it as already satisfied.
+RUN --mount=type=bind,from=build_triton,src=/app/install,target=/i/triton \
+    --mount=type=cache,target=/root/.cache/pip \
+    pip install --force-reinstall --no-deps /i/triton/*.whl
 RUN --mount=type=bind,from=build_fa,src=/app/install,target=/i/fa \
     --mount=type=bind,from=build_aiter,src=/app/install,target=/i/aiter \
     --mount=type=bind,from=build_mori,src=/app/install,target=/i/mori \
@@ -373,6 +411,8 @@ ARG MORI_BRANCH
 ARG MORI_REPO
 ARG ROCM_SYSTEMS_REPO
 ARG ROCM_RUNTIME_COMMIT
+ARG TRITON_REPO
+ARG TRITON_BRANCH
 ARG TRITON_VERSION
 RUN echo "BASE_IMAGE: ${BASE_IMAGE}" > /app/versions.txt \
     && echo "PYTHON_VERSION: ${PYTHON_VERSION}" >> /app/versions.txt \
@@ -391,4 +431,6 @@ RUN echo "BASE_IMAGE: ${BASE_IMAGE}" > /app/versions.txt \
     && echo "ROCM_SYSTEMS_REPO: ${ROCM_SYSTEMS_REPO}" >> /app/versions.txt \
     && echo "ROCM_RUNTIME_COMMIT: ${ROCM_RUNTIME_COMMIT}" >> /app/versions.txt \
     && echo "TRITON_VERSION: $(pip show triton | awk '/^Version:/ {print $2}')" >> /app/versions.txt \
+    && echo "TRITON_REPO: ${TRITON_REPO}" >> /app/versions.txt \
+    && echo "TRITON_BRANCH: ${TRITON_BRANCH}" >> /app/versions.txt \
     && echo "PYBIND11_VERSION: $(pip show pybind11 | awk '/^Version:/ {print $2}')" >> /app/versions.txt
