@@ -288,7 +288,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             base_model_name: None,
             is_3d_lora_weight: false,
         };
-        let adapter = self.state.load_lora(module, false).await.map_err(load_lora_status)?;
+        let adapter = self.state.load_lora(module, false, None).await.map_err(load_lora_status)?;
         Ok(Response::new(pb::LoadLoraResponse {
             adapter: Some(lora_to_proto(&adapter)),
         }))
