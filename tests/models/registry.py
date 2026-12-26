@@ -441,6 +441,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "Llama4ForCausalLM": _HfExamplesInfo(
         "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+        {
+            # Gated checkpoints (FAIR Noncommercial license); dense
+            # llama4_text models served by the Llama4 implementation.
+            "mobilellm-r1": "facebook/MobileLLM-R1-950M",
+            "mobilellm-r1.5": "facebook/MobileLLM-R1.5-950M",
+        },
     ),
     "LongcatFlashForCausalLM": _HfExamplesInfo("meituan-longcat/LongCat-Flash-Chat"),
     "LongcatFlashNgramForCausalLM": _HfExamplesInfo(
