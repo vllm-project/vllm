@@ -260,7 +260,7 @@ def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
 
 def _prompt_renderer(tokenizer):
     renderer = SimpleNamespace(
-        chat_template_config=None, get_tokenizer=lambda: tokenizer
+        chat_template_config=ChatTemplateConfig(), get_tokenizer=lambda: tokenizer
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     return renderer
@@ -1265,13 +1265,12 @@ def test_systemone_enforces_request_template_trust(decision_server, template_kwa
             + server.tokenizer.chat_template,
         }
     response = server.client.post("/v1/systemone", json=body)
-    invalid = untrusted or template_kwargs == {"chat_template": ""}
-    assert response.status_code == (400 if invalid else 200), response.text
+    assert response.status_code == (400 if untrusted else 200), response.text
     if untrusted:
         assert "--trust-request-chat-template" in response.json()["error"]["message"]
         assert not server.engine.admitted
         assert not server.engine.generated
-    elif response.status_code == 200 and (template_kwargs or {}).get("chat_template"):
+    elif (template_kwargs or {}).get("chat_template"):
         prompt = server.tokenizer.decode(server.engine.generated[0]["prompt_token_ids"])
         assert prompt.startswith("MARKER-42-EVAL")
 

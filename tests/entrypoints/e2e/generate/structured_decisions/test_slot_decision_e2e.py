@@ -19,7 +19,9 @@ pytestmark = [
     pytest.mark.skipif(
         not current_platform.is_cuda(), reason="block attention needs a CUDA GPU"
     ),
-    pytest.mark.skip_rust_frontend("not triaged yet"),
+    pytest.mark.skip_rust_frontend(
+        "supports only the NextTokenStrategy decisions read strategy"
+    ),
 ]
 
 MODEL_NAME = "tiny-slot-decision"
