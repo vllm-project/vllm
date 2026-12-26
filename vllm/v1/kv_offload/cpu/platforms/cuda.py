@@ -10,6 +10,7 @@ import ctypes
 import functools
 from collections.abc import Callable, Sequence
 
+import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
@@ -37,6 +38,8 @@ logger = init_logger(__name__)
 NUM_SMS = 12
 THRESHOLD_BYTES = 28 * 1024
 MIN_N = 16
+# Splitting a mixed load also pays for host partitioning and a second submission.
+MIN_SMALL_COPIES_FOR_SPLIT = 4096
 
 
 @triton.jit
@@ -92,6 +95,48 @@ def swap_blocks_batch(
         sizes.to("cuda", non_blocking=True),
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
+    )
+
+
+def _load_mixed_batch(
+    src_addrs: torch.Tensor,
+    dst_addrs: torch.Tensor,
+    sizes: torch.Tensor,
+    is_src_access_order_any: bool = False,
+) -> None:
+    """Split a canonical load on the host before submitting to the same stream."""
+    args = (src_addrs, dst_addrs, sizes)
+    # A split also needs at least one DMA copy. Skip even the host scan here.
+    if sizes.numel() <= MIN_SMALL_COPIES_FOR_SPLIT:
+        ops.swap_blocks_batch(*args, is_src_access_order_any=is_src_access_order_any)
+        return
+
+    lengths = sizes.numpy()
+    if lengths.min() >= THRESHOLD_BYTES:
+        ops.swap_blocks_batch(*args, is_src_access_order_any=is_src_access_order_any)
+        return
+
+    # The kernel copies whole 64-bit words. A page-aligned base does not
+    # guarantee that both offsets of a mapped fragment are aligned.
+    aligned = ((src_addrs.numpy() | dst_addrs.numpy() | lengths) & 7) == 0
+    small = aligned & (lengths < THRESHOLD_BYTES)
+    count = np.count_nonzero(small)
+    if count < MIN_SMALL_COPIES_FOR_SPLIT or count == len(lengths):
+        ops.swap_blocks_batch(*args, is_src_access_order_any=is_src_access_order_any)
+        return
+
+    # Enqueue the descriptor uploads first. Indexing a pinned CPU tensor
+    # produces pageable storage, which may block behind outstanding DMA.
+    small_idx = torch.from_numpy(np.flatnonzero(small))
+    swap_blocks_batch(
+        *(t.index_select(0, small_idx) for t in args),
+        is_src_access_order_any=is_src_access_order_any,
+        bytes_per_chunk=8192,
+    )
+    large_idx = torch.from_numpy(np.flatnonzero(~small))
+    ops.swap_blocks_batch(
+        *(t.index_select(0, large_idx) for t in args),
+        is_src_access_order_any=is_src_access_order_any,
     )
 
 
@@ -177,6 +222,7 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        canonical_layout: bool = False,
     ) -> Callable[..., None]:
         # device->CPU is bandwidth-bound; the dedicated copy engine beats
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
@@ -186,6 +232,8 @@ class CudaRuntime(DeviceRuntime):
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
             return ops.swap_blocks_batch
+        if canonical_layout and page_sizes and max(page_sizes) >= THRESHOLD_BYTES:
+            return _load_mixed_batch
         # Triton wins only on small, 8-byte-aligned payloads.
         if (
             not page_sizes
@@ -202,13 +250,14 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        canonical_layout: bool = False,
     ) -> CopyEngine:
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
                 device_module=torch.cuda,
                 copy_fn=self._select_copy_fn(
-                    device_to_cpu, host_memory_is_pinned, page_sizes
+                    device_to_cpu, host_memory_is_pinned, page_sizes, canonical_layout
                 ),
                 clear_error=_clear_pending_device_error,
                 # Event timing fails under NVIDIA Confidential Computing
