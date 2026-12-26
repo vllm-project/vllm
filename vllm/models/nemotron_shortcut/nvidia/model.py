@@ -455,6 +455,7 @@ class ShortcutMoELayer(nn.Module):
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
         wide_residual: bool = True,
+        overlaps_mixer: bool = False,
     ) -> None:
         super().__init__()
         # The MTP head reuses this block outside the residual streams, where the
@@ -481,6 +482,7 @@ class ShortcutMoELayer(nn.Module):
             quant_config=quant_config,
             parallel_config=parallel_config,
             prefix=f"{prefix}.moe",
+            overlaps_mixer=overlaps_mixer,
         )
         self.shortcut_post_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -617,6 +619,11 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
             quant_config,
             parallel_config,
             prefix=prefix,
+            # Full CUDA graphs run the routed experts beside the GDP op.
+            # Attention blocks keep them after the mixer: FlashInfer's SDSA
+            # token-sparse compact_number_kernel (<= 0.7.7) has an intra-CTA
+            # read-after-write race that a memory-heavy stream beside it exposes.
+            overlaps_mixer=True,
         )
         self.mixer = NemotronShortcutGDPMixer(
             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
