@@ -35,6 +35,11 @@ class ZeroExpertRouter(BaseRouter):
         routed_scaling_factor: float = 1.0,
         eplb_state: EplbLayerState | None = None,
     ):
+        if zero_expert_type != "identity":
+            raise ValueError(
+                f"Unsupported zero_expert_type {zero_expert_type!r}. "
+                "Only 'identity' is supported."
+            )
         super().__init__(
             top_k=top_k,
             global_num_experts=global_num_experts,
