@@ -56,7 +56,7 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
 )
-from vllm.v1.engine.coordinator import DPCoordinator
+from vllm.v1.engine.coordinator import KV_CACHE_PENALTY_THRESHOLD, DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
@@ -1935,7 +1935,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                     # low KV usage the queue is transient (e.g. mid-burst) and
                     # the penalty stays off, preserving exact round-robin.
                     # Ramps from 0 at <=50% usage to 3x waiting at 100%.
-                    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
+                    pressure = max(0.0, kv_cache_usage - KV_CACHE_PENALTY_THRESHOLD)
+                    score += waiting * 6.0 * pressure
                 if score < min_score:
                     min_score = score
                     eng_index = idx
