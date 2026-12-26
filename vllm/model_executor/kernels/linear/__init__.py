@@ -280,10 +280,6 @@ from vllm.model_executor.kernels.linear.requantization_source import (
     FakeMxFp8LinearKernel,
     FakeNvFp4LinearKernel,
 )
-from vllm.model_executor.layers.quantization.utils.humming import (
-    prefers_humming,
-    prioritize_humming,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt8DynamicTokenAsym,
@@ -297,7 +293,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
-from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
 
@@ -340,9 +335,8 @@ def _resolve_backend_kernels(
     layer_desc: str,
     *,
     quantization: str,
-    compute_capability: int | None = None,
 ) -> list[type[_LinearKernelT]]:
-    """Apply device priorities and --linear-backend filtering to a kernel list.
+    """Apply --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
     to the unfiltered list (with a WARNING log) instead of failing engine
@@ -351,7 +345,6 @@ def _resolve_backend_kernels(
     layer types (e.g. NVFP4 MoE projections next to FP8 attention
     projections).
     """
-    kernels = prioritize_humming(kernels, compute_capability)
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend == "auto":
         return kernels
@@ -390,8 +383,8 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         B12xTensorFp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
-        MarlinFp8LinearKernel,
         HummingFp8LinearKernel,
+        MarlinFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
         AiterHipbMMPerTokenFp8LinearKernel,
@@ -430,8 +423,8 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         FlashInferTrtllmFp8BlockLinearKernel,
         CutlassFp8BlockLinearKernel,
         B12xFp8BlockLinearKernel,
-        MarlinFp8LinearKernel,
         HummingFp8LinearKernel,
+        MarlinFp8LinearKernel,
         TritonFp8BlockLinearKernel,
         BlockWiseTorchFp8LinearKernel,
     ],
@@ -474,9 +467,9 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.CUDA: [
         CutlassW4A8LinearKernel,
         MacheteLinearKernel,
+        HummingLinearKernel,
         MarlinLinearKernel,
         ConchLinearKernel,
-        HummingLinearKernel,
         TritonW4A16LinearKernel,
     ],
     PlatformEnum.ROCM: [
@@ -505,10 +498,10 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
     PlatformEnum.CUDA: [
         FlashInferCutedslMxfp8LinearKernel,
         FlashInferCutlassMxfp8LinearKernel,
+        HummingMxfp8LinearKernel,
         MarlinMxfp8LinearKernel,
         B12xMxfp8LinearKernel,
         EmulationMxfp8LinearKernel,
-        HummingMxfp8LinearKernel,
         FlashInferTrtllmMxfp8LinearKernel,
         TorchMxFp8LinearKernel,
     ],
@@ -536,6 +529,7 @@ _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
         CutlassNvFp4LinearKernel,
         # Weight-only: a fallback on a W4A4-capable checkpoint, not a preference.
         FlashInferCuteDslNvFp4W4A16LinearKernel,
+        HummingNvFp4LinearKernel,
         MarlinNvFp4LinearKernel,
         FlashInferTrtllmNvFp4LinearKernel,
         FlashInferCudnnNvFp4LinearKernel,
@@ -544,7 +538,6 @@ _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
         B12xNvFp4W4A16LinearKernel,
         TorchNvFp4LinearKernel,
         EmulationNvFp4LinearKernel,
-        HummingNvFp4LinearKernel,
     ],
     PlatformEnum.ROCM: [
         EmulationNvFp4LinearKernel,
@@ -564,8 +557,8 @@ _POSSIBLE_MXFP6_KERNELS: dict[PlatformEnum, list[type[MxFp6LinearKernel]]] = {
 _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
     PlatformEnum.CUDA: [
         FlashInferMxFp4LinearKernel,
-        MarlinMxFp4LinearKernel,
         HummingMxFp4LinearKernel,
+        MarlinMxFp4LinearKernel,
         B12xMxFp4LinearKernel,
         EmulationMxfp4LinearKernel,
     ],
@@ -679,7 +672,6 @@ def choose_scaled_mm_linear_kernel(
         platform_kernels,
         "scaled-mm",
         quantization=quantization,
-        compute_capability=compute_capability,
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
@@ -892,21 +884,7 @@ def choose_mp_linear_kernel(
         platform_kernels,
         "mixed-precision",
         quantization="mixed_precision",
-        compute_capability=compute_capability,
     )
-    if (
-        compute_capability in (120, 121)
-        and config.weight_type == scalar_types.uint4b8
-        and config.group_size == 128
-        and not config.zero_points
-        and config.act_type == torch.bfloat16
-        and HummingLinearKernel in platform_kernels
-        and MarlinLinearKernel in platform_kernels
-    ):
-        platform_kernels = [k for k in platform_kernels if k is not HummingLinearKernel]
-        platform_kernels.insert(
-            platform_kernels.index(MarlinLinearKernel), HummingLinearKernel
-        )
 
     prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
     if prefer_batch_invariant:
@@ -967,7 +945,6 @@ def init_mxfp8_linear_kernel(
         and platform is PlatformEnum.CUDA
         and bmm_batch_size is None
     ):
-        possible = prioritize_humming(possible)
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.
@@ -1232,27 +1209,13 @@ def init_nvfp4_linear_kernel(
     elif linear_backend == "auto" and use_a16:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
-        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103, Humming
-        # on SM120/121, Humming then Marlin where Humming is preferred, and Marlin
-        # elsewhere.
-        cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
-            compute_capability
-        )
-        cutedsl_ok = (
-            cutedsl_ok
-            and FlashInferCuteDslNvFp4W4A16LinearKernel.can_implement(config)[0]
-        )
-        humming_ok = (
+        # Weight-only: prefer Humming to FlashInfer CuTe-DSL W4A16 on SM120/121.
+        if (
             compute_capability in (120, 121)
             and HummingNvFp4LinearKernel.is_supported(compute_capability)[0]
             and HummingNvFp4LinearKernel.can_implement(config)[0]
-        )
-        if compute_capability in (100, 103) and cutedsl_ok:
-            force_kernel = FlashInferCuteDslNvFp4W4A16LinearKernel
-        elif humming_ok:
+        ):
             force_kernel = HummingNvFp4LinearKernel
-        elif not prefers_humming(compute_capability):
-            force_kernel = MarlinNvFp4LinearKernel
 
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:

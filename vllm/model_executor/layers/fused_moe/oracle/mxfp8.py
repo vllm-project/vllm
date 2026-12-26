@@ -8,7 +8,6 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     backend_to_kernel_cls,
 )
-from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
@@ -19,6 +18,7 @@ _SUPPORTED_BACKENDS = (
     Fp8MoeBackend.FLASHINFER_TRTLLM,
     Fp8MoeBackend.DEEPGEMM,
     Fp8MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
+    Fp8MoeBackend.HUMMING,
     Fp8MoeBackend.MARLIN,
     Fp8MoeBackend.XPU,
     # AITER FlyDSL (gfx950): auto-picked by select_mxfp8_moe_backend when
@@ -27,7 +27,6 @@ _SUPPORTED_BACKENDS = (
     Fp8MoeBackend.AITER_MXFP8,
     # AITER moe_gemm_a8w8 (gfx942): FP8 MFMA with per-32-K E8M0 scaling.
     Fp8MoeBackend.AITER_TRITON_MXFP8_MXFP8,
-    Fp8MoeBackend.HUMMING,
     Fp8MoeBackend.TRITON_MXFP8,
     Fp8MoeBackend.EMULATION,
 )
@@ -143,8 +142,7 @@ def select_mxfp8_moe_backend(
         return backend, _select_kernel_cls(backend, config)
 
     # Auto-select: pick the first supported backend.
-    backends = prioritize_humming(list(_SUPPORTED_BACKENDS))
-    for backend in backends:
+    for backend in _SUPPORTED_BACKENDS:
         try:
             experts_cls = _select_kernel_cls(backend, config)
         except ValueError:

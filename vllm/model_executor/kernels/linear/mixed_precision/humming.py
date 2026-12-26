@@ -5,6 +5,9 @@
 import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.humming import (
+    check_humming_linear_shape,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
     kInt8DynamicTokenSym,
@@ -36,7 +39,10 @@ class HummingLinearKernel(MPLinearKernel):
             return False, "Humming is not installed"
         if c.act_type not in (torch.float16, torch.bfloat16, *_ACT_QUANT_KEYS):
             return False, f"Activation type ({c.act_type}) not supported by Humming"
-        return True, None
+        size_k, size_n = c.partition_weight_shape
+        return check_humming_linear_shape(
+            size_n, size_k, activation_bits=8 if c.act_type in _ACT_QUANT_KEYS else 16
+        )
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:

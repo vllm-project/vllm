@@ -224,6 +224,11 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
     quant_config: "HummingMoEQuantConfig"
 
+    kept_constants = ("locks",)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.keep_constants(layer)
+
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -803,6 +808,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        if weight_key == kFp8Static128BlockSym and moe_config.hidden_dim % 128:
+            return False, "Humming does not support partial FP8 scale blocks"
         # Check the gemm type first: the base check warns about activation
         # quantization fallbacks of kernels it accepts.
         if cls._supports_current_device():

@@ -7,6 +7,7 @@ from vllm.model_executor.layers.quantization.utils.humming.activation import (
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     HummingLinearForward,
+    check_humming_linear_shape,
     convert_linear_layer_to_humming_standard,
     prepare_humming_linear,
 )
@@ -18,10 +19,6 @@ from vllm.model_executor.layers.quantization.utils.humming.moe import (
     make_humming_moe_quant_config,
     select_humming_moe_experts,
     stage_moe_weights_for_humming,
-)
-from vllm.model_executor.layers.quantization.utils.humming.priority import (
-    prefers_humming,
-    prioritize_humming,
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
@@ -46,10 +43,9 @@ __all__ = [
     "humming_update_schema_hadamard_block_size",
     "make_humming_moe_quant_config",
     "HummingLinearForward",
+    "check_humming_linear_shape",
     "convert_linear_layer_to_humming_standard",
     "prepare_humming_linear",
-    "prefers_humming",
-    "prioritize_humming",
     "make_humming_moe_kernel",
     "select_humming_moe_experts",
     "input_schema_to_quant_key",

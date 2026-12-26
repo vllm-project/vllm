@@ -32,6 +32,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferCuteDslNvFp4W4A16LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.humming import (
+    HummingNvFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.nvfp4.marlin import (
     MarlinNvFp4LinearKernel,
 )
@@ -813,13 +816,13 @@ def test_b12x_backend_selects_w4a16(monkeypatch) -> None:
     ("act_dtype", "expected"),
     [
         (torch.bfloat16, FlashInferCuteDslNvFp4W4A16LinearKernel),
-        (torch.float16, MarlinNvFp4LinearKernel),
+        (torch.float16, HummingNvFp4LinearKernel),
     ],
 )
 def test_nvfp4_w4a16_auto_selection_follows_act_dtype(
     monkeypatch, act_dtype, expected
 ) -> None:
-    """The SM100 W4A16 default only takes BF16 inputs, so FP16 gets Marlin."""
+    """The SM100 W4A16 default only takes BF16 inputs, so FP16 gets Humming."""
     import vllm.model_executor.kernels.linear as linear_mod
 
     monkeypatch.setattr(
@@ -832,7 +835,7 @@ def test_nvfp4_w4a16_auto_selection_follows_act_dtype(
     )
     for kernel_cls in (
         FlashInferCuteDslNvFp4W4A16LinearKernel,
-        MarlinNvFp4LinearKernel,
+        HummingNvFp4LinearKernel,
     ):
         monkeypatch.setattr(
             kernel_cls,

@@ -16,8 +16,13 @@ import torch
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _POSSIBLE_FP8_BLOCK_KERNELS,
+    _POSSIBLE_FP8_KERNELS,
     _POSSIBLE_KERNELS,
+    _POSSIBLE_MXFP4_KERNELS,
+    _POSSIBLE_MXFP8_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    _POSSIBLE_WFP8A16_KERNELS,
     AiterInt8LinearKernel,
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
@@ -28,6 +33,7 @@ from vllm.model_executor.kernels.linear import (
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    MarlinFp8LinearKernel,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
@@ -39,9 +45,9 @@ from vllm.model_executor.kernels.linear import (
     _resolve_backend_kernels,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
+    init_wfp8_a16_linear_kernel,
     register_linear_kernel,
 )
-from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
@@ -124,6 +130,35 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@pytest.mark.parametrize(
+    "weight_quant_key,weight_shape,expected",
+    [
+        (kFp8Static128BlockSym, (512, 512), HummingFp8LinearKernel),
+        (kFp8Static128BlockSym, (576, 512), MarlinFp8LinearKernel),
+        (kFp8Static128BlockSym, (512, 576), MarlinFp8LinearKernel),
+        (kFp8StaticChannelSym, (520, 520), HummingFp8LinearKernel),
+        (kFp8StaticChannelSym, (500, 512), MarlinFp8LinearKernel),
+        (kFp8StaticChannelSym, (512, 500), MarlinFp8LinearKernel),
+    ],
+)
+@patch.object(MarlinFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch.object(HummingFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_shapes_humming_rejects_fall_back_to_marlin(
+    platform_mock, _humming, _marlin, weight_quant_key, weight_shape, expected
+):
+    platform_mock._enum = PlatformEnum.CUDA
+    with set_current_vllm_config(VllmConfig()):
+        kernel = init_wfp8_a16_linear_kernel(
+            weight_quant_key=weight_quant_key,
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_shape=weight_shape,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+        )
+    assert type(kernel) is expected
 
 
 def test_is_supported_is_abstract():
@@ -677,21 +712,20 @@ def test_register_oot_fp8_block_linear_kernel(platform_mock, default_vllm_config
 
 
 @pytest.mark.parametrize(
-    "possible_kernels", [_POSSIBLE_KERNELS, _POSSIBLE_NVFP4_KERNELS]
+    "possible_kernels",
+    [
+        _POSSIBLE_FP8_BLOCK_KERNELS,
+        _POSSIBLE_FP8_KERNELS,
+        _POSSIBLE_KERNELS,
+        _POSSIBLE_MXFP4_KERNELS,
+        _POSSIBLE_MXFP8_KERNELS,
+        _POSSIBLE_NVFP4_KERNELS,
+        _POSSIBLE_WFP8A16_KERNELS,
+    ],
 )
-def test_humming_priority_only_reorders_humming_and_marlin(possible_kernels):
-    """Preferring Humming must not demote Marlin below unrelated kernels."""
-    kernels = possible_kernels[PlatformEnum.CUDA]
-    original = list(kernels)
-
-    assert prioritize_humming(kernels, compute_capability=80) == original
-
-    names = [k.__name__ for k in prioritize_humming(kernels, compute_capability=90)]
-    humming = next(i for i, name in enumerate(names) if "Humming" in name)
-    assert "Marlin" in names[humming + 1]
-    del names[humming]
-    assert names == [k.__name__ for k in original if "Humming" not in k.__name__]
-    assert kernels == original
+def test_humming_precedes_marlin(possible_kernels):
+    backends = [kernel.backend for kernel in possible_kernels[PlatformEnum.CUDA]]
+    assert backends.index("humming") + 1 == backends.index("marlin")
 
 
 def _stub_xpu_ops(monkeypatch, native_fp8: bool) -> None:
