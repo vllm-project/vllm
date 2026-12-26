@@ -19,8 +19,9 @@ class TestAdaptivePrefill(unittest.TestCase):
         self.assertEqual(blocked.limit("long", 2048, 0), 0)
         self.assertEqual(controller.begin(1, 0, 2048, {"short"}).drain_grant_tokens, 0)
         self.assertEqual(
-            controller.begin(1, 1, 2048, {"long"}, allow_drain_recovery=True)
-            .drain_grant_tokens,
+            controller.begin(
+                1, 1, 2048, {"long"}, allow_drain_recovery=True
+            ).drain_grant_tokens,
             0,
         )
         controller.complete(1, 311)
@@ -32,7 +33,9 @@ class TestAdaptivePrefill(unittest.TestCase):
         controller.step_ms = 117.94
         controller.scale = 0.1
         for step in range(6):
-            budget = controller.begin(step, 0, 2048, {"long"}, allow_drain_recovery=True)
+            budget = controller.begin(
+                step, 0, 2048, {"long"}, allow_drain_recovery=True
+            )
             controller.commit(step, budget, {"long": 30}, {"long": 0}, 0, step)
             controller.complete(step, 226)
         controller.commit(6, budget, {"long": 30}, {"long": 0}, 0, 6)
@@ -252,9 +255,7 @@ class TestAdaptivePrefill(unittest.TestCase):
     def test_escape_priority_does_not_restrict_when_nobody_is_waiting(self):
         # With no budget-deferred waiter this step, escape_priority_ids is
         # empty and a running candidate may still use the escape as before.
-        budget = PrefillBudget(
-            5, 10, 100, aged_prefill_ids=frozenset({"running"})
-        )
+        budget = PrefillBudget(5, 10, 100, aged_prefill_ids=frozenset({"running"}))
         self.assertEqual(budget.limit("running", 100, 0), 1)
 
     def test_escape_priority_does_not_apply_with_no_free_running_slot(self):

@@ -130,10 +130,14 @@ class TestStreamingBenchmark(unittest.TestCase):
         self.assertEqual(short_ids["mismatch_rate"], 1 / 3)
         self.assertEqual(short_ids["unavailable_requests"], 1)
         changed_rows[0]["output_tokens"] -= 1
-        with self.assertRaisesRegex(ValueError, "output token counts or finish reasons"):
+        with self.assertRaisesRegex(
+            ValueError, "output token counts or finish reasons"
+        ):
             compare(result, {**result, "requests": changed_rows})
         with self.assertRaisesRegex(ValueError, "Invalid request ID"):
-            compare(result, {**result, "requests": [changed_rows[0]] * len(changed_rows)})
+            compare(
+                result, {**result, "requests": [changed_rows[0]] * len(changed_rows)}
+            )
 
     def test_multitoken_chunks_are_not_token_latency(self):
         Handler.mode = "multi"

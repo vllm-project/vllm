@@ -258,9 +258,7 @@ class AdaptivePrefillController:
             drain_only=drain_only,
             drain_grant_tokens=drain_grant_tokens,
             calibration_cap=(
-                _SCALED_DRAIN_PROBE_TOKENS
-                if len(self._prefill_costs) < 3
-                else None
+                _SCALED_DRAIN_PROBE_TOKENS if len(self._prefill_costs) < 3 else None
             ),
         )
 

@@ -789,7 +789,8 @@ class Scheduler(SchedulerInterface):
                 prefill_ids,
                 running_prefill_ids={r.request_id for r in self.running},
                 allow_drain_recovery=all(
-                    request.num_prompt_tokens > 512 for request in self.requests.values()
+                    request.num_prompt_tokens > 512
+                    for request in self.requests.values()
                 ),
                 # A waiting request can be given escape priority over a
                 # running one only if the waiting-admission loop could

@@ -81,7 +81,9 @@ async def request(client, args, index, kind, delay, *, deadline=None):
             if not done or finish_reason is None:
                 raise RuntimeError("Stream ended without completion")
             if not arrivals or output_tokens != payload["max_tokens"]:
-                raise RuntimeError("Missing output/usage or unexpected output token count")
+                raise RuntimeError(
+                    "Missing output/usage or unexpected output token count"
+                )
     except TimeoutError:
         error = "Workload deadline reached"
     except (httpx.HTTPError, ValueError, RuntimeError) as exc:
