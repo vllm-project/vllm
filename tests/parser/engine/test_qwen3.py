@@ -1534,3 +1534,278 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+def _cumulative_tool_arguments(results) -> list[str]:
+    """Arguments accumulated after each chunk (same length as *results*)."""
+    acc = ""
+    per_chunk: list[str] = []
+    for delta, _ in results:
+        if delta and delta.tool_calls:
+            for tc in delta.tool_calls:
+                if tc.function and tc.function.arguments:
+                    acc += tc.function.arguments
+        per_chunk.append(acc)
+    return per_chunk
+
+
+class TestStreamingArrayArguments:
+    """Element-by-element streaming for top-level array-typed arguments.
+
+    Opt-in via ``stream_array_arg_elements`` (enabled in ``qwen3_config``).
+    Elements are emitted soon after they close and are strict JSON, coerced
+    with the array's ``items`` schema; the streamed result must match the
+    non-streaming result and every intermediate delta must be a prefix of it.
+    """
+
+    @pytest.fixture
+    def array_tools(self):
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionToolsParam,
+        )
+
+        def tool(name: str, properties: dict) -> ChatCompletionToolsParam:
+            return ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": name,
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            )
+
+        return [
+            tool(
+                "execute_trajectory",
+                {"phases": {"type": "array", "items": {"type": "string"}}},
+            ),
+            tool(
+                "update_steps",
+                {"steps": {"type": "array", "items": {"type": "integer"}}},
+            ),
+            tool(
+                "update_steps_no_items",
+                {"steps": {"type": "array"}},
+            ),
+            tool(
+                "apply_edits",
+                {
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "line": {"type": "integer"},
+                            },
+                        },
+                    }
+                },
+            ),
+            tool(
+                "plan",
+                {
+                    "steps": {"type": "array", "items": {"type": "integer"}},
+                    "label": {"type": "string"},
+                },
+            ),
+        ]
+
+    def _streaming_parser(self, mock_tokenizer, tools, **config_kwargs):
+        return ParserEngine(
+            mock_tokenizer,
+            tools=tools,
+            parser_engine_config=qwen3_config(thinking=False, **config_kwargs),
+        )
+
+    def _assert_stream_matches_nonstream(
+        self, mock_tokenizer, mock_request, tools, chunks, expected
+    ):
+        text = "".join(chunks)
+        stream_parser = self._streaming_parser(mock_tokenizer, tools)
+        results = simulate_tool_streaming(stream_parser, mock_request, chunks)
+        accumulated = _cumulative_tool_arguments(results)
+        final = accumulated[-1] if accumulated else ""
+        assert final, "expected streamed arguments"
+        assert all(final.startswith(prefix) for prefix in accumulated), (
+            "every intermediate delta must be a prefix of the final arguments"
+        )
+        assert json.loads(final) == expected
+
+        nonstream_parser = self._streaming_parser(mock_tokenizer, tools)
+        result = nonstream_parser.extract_tool_calls(text, mock_request)
+        assert result.tools_called is True
+        nonstream_args = result.tool_calls[0].function.arguments
+        assert json.loads(nonstream_args) == expected
+        assert final == nonstream_args
+        return accumulated, final
+
+    def test_string_array_elements_stream_before_parameter_end(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=execute_trajectory>\n",
+            '<parameter=phases>["step0", ',
+            '"step1", ',
+            '"step2"]</parameter>\n',
+            "</function>\n",
+            "</tool_call>",
+        ]
+        accumulated, final = self._assert_stream_matches_nonstream(
+            mock_tokenizer,
+            mock_request,
+            array_tools,
+            chunks,
+            {"phases": ["step0", "step1", "step2"]},
+        )
+        # step0 has closed by chunk 2 (and the parameter is still open); it must
+        # already be emitted instead of waiting for </parameter>.
+        assert '"step0"' in accumulated[2]
+        assert '"step1"' not in accumulated[2]
+        assert '"step1"' in accumulated[3]
+        assert final == '{"phases": ["step0", "step1", "step2"]}'
+
+    def test_integer_array_elements_are_coerced_and_streamed(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=update_steps>\n",
+            '<parameter=steps>["1", ',
+            '"2"]</parameter>\n',
+            "</function>\n",
+            "</tool_call>",
+        ]
+        accumulated, final = self._assert_stream_matches_nonstream(
+            mock_tokenizer,
+            mock_request,
+            array_tools,
+            chunks,
+            {"steps": [1, 2]},
+        )
+        assert "[1" in accumulated[2]
+        assert final == '{"steps": [1, 2]}'
+        assert all(isinstance(v, int) for v in json.loads(final)["steps"])
+
+    def test_array_without_items_schema_streams_parsed_elements(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=update_steps_no_items>\n",
+            '<parameter=steps>["1", ',
+            '"2"]</parameter>\n',
+            "</function>\n",
+            "</tool_call>",
+        ]
+        accumulated, final = self._assert_stream_matches_nonstream(
+            mock_tokenizer,
+            mock_request,
+            array_tools,
+            chunks,
+            {"steps": ["1", "2"]},
+        )
+        assert '"1"' in accumulated[2]
+        assert final == '{"steps": ["1", "2"]}'
+
+    def test_non_strict_json_array_falls_back_to_buffering(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=update_steps>\n",
+            "<parameter=steps>['1', ",
+            "'2']</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        ]
+        text = "".join(chunks)
+        stream_parser = self._streaming_parser(mock_tokenizer, array_tools)
+        results = simulate_tool_streaming(stream_parser, mock_request, chunks)
+        accumulated = _cumulative_tool_arguments(results)
+        final = accumulated[-1]
+        # No element is emitted before the value closes for non-strict JSON.
+        assert accumulated[2] == '{"steps": '
+        assert all(final.startswith(prefix) for prefix in accumulated)
+
+        nonstream_parser = self._streaming_parser(mock_tokenizer, array_tools)
+        result = nonstream_parser.extract_tool_calls(text, mock_request)
+        nonstream_args = result.tool_calls[0].function.arguments
+        assert json.loads(final) == json.loads(nonstream_args)
+        assert final == nonstream_args
+
+    def test_opt_out_keeps_baseline_buffering_and_types(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=update_steps>\n",
+            '<parameter=steps>["1", ',
+            '"2"]</parameter>\n',
+            "</function>\n",
+            "</tool_call>",
+        ]
+        text = "".join(chunks)
+        parser = self._streaming_parser(
+            mock_tokenizer, array_tools, stream_array_arg_elements=False
+        )
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        accumulated = _cumulative_tool_arguments(results)
+        final = accumulated[-1]
+        # Baseline behavior: no element-level deltas and Qwen3's string value
+        # is not recursively coerced with items.
+        assert accumulated[2] == '{"steps": '
+        assert json.loads(final) == {"steps": ["1", "2"]}
+        assert all(final.startswith(prefix) for prefix in accumulated)
+
+        nonstream_parser = self._streaming_parser(
+            mock_tokenizer, array_tools, stream_array_arg_elements=False
+        )
+        result = nonstream_parser.extract_tool_calls(text, mock_request)
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "steps": ["1", "2"]
+        }
+
+    def test_nested_object_elements_in_array_stream_and_coerce(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=apply_edits>\n",
+            '<parameter=edits>[{"path": "a.py", "line": "10"}, ',
+            '{"path": "b.py", "line": "20"}]</parameter>\n',
+            "</function>\n",
+            "</tool_call>",
+        ]
+        accumulated, final = self._assert_stream_matches_nonstream(
+            mock_tokenizer,
+            mock_request,
+            array_tools,
+            chunks,
+            {"edits": [{"path": "a.py", "line": 10}, {"path": "b.py", "line": 20}]},
+        )
+        assert '"a.py"' in accumulated[2]
+        assert '"b.py"' not in accumulated[2]
+        assert '"b.py"' in accumulated[3]
+
+    def test_array_followed_by_another_parameter(
+        self, mock_tokenizer, mock_request, array_tools
+    ):
+        chunks = [
+            "<tool_call>\n",
+            "<function=plan>\n",
+            '<parameter=steps>["1", ',
+            '"2"]</parameter>\n',
+            "<parameter=label>done</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        ]
+        accumulated, final = self._assert_stream_matches_nonstream(
+            mock_tokenizer,
+            mock_request,
+            array_tools,
+            chunks,
+            {"steps": [1, 2], "label": "done"},
+        )
+        assert "[1" in accumulated[2]
+        assert final == '{"steps": [1, 2], "label": "done"}'
