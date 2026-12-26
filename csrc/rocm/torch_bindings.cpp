@@ -142,6 +142,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "rdna35_gdn_chunked(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
       "Tensor? initial_state, Tensor cu_seqlens, Tensor! out, "
       "Tensor! final_state, float scale) -> ()");
+
+  // W4A16 MoE prefill WMMA GEMM (GEMM1, top_k == 8) for the RDNA hybrid
+  // backend.
+  rocm_ops.def(
+      "fused_moe_wmma_int4_gemm(Tensor a, Tensor w, Tensor scales, Tensor! c, "
+      "Tensor sorted_token_ids, Tensor expert_ids, int n_valid_tokens, "
+      "int top_k, int block_size_m) -> ()");
 #endif
 }
 
@@ -174,6 +181,8 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #endif
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
+  rocm_ops.impl("fused_moe_wmma_int4_gemm",
+                TORCH_BOX(&fused_moe_wmma_int4_gemm));
 #endif
 }
 
