@@ -151,20 +151,30 @@ def _cap_num_warmup_reqs(
 
 
 def _run_step(
+    model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any] | None,
     scheduler_output: SchedulerOutput,
+    grammar_output: GrammarOutput | None = None,
 ) -> None:
-    """Run one synthetic step and wait for the GPU to finish it.
+    """Run one synthetic step and wait for its main-stream work and D2H copies.
 
-    UvaBufferPool reuses a staging slot two writes later, which is safe in
-    serving because the engine waits on each step's output. Warmup discards
-    the outputs, so without this a slow GPU reads slots already overwritten.
+    Retain the returned outputs until the current stream and
+    `output_copy_stream` finish so staging buffers and async-output source
+    tensors are not reused while in flight. Avoid device-wide synchronization
+    between steps while `PPHandler` receives may be deferred.
     """
-    worker_execute_model(scheduler_output)
-    if worker_sample_tokens is not None:
-        worker_sample_tokens(None)
-    torch.accelerator.synchronize()
+    exec_output = worker_execute_model(scheduler_output)
+    sample_output = (
+        worker_sample_tokens(grammar_output)
+        if worker_sample_tokens is not None
+        else None
+    )
+    torch.accelerator.current_stream().synchronize()
+    output_copy_stream = getattr(model_runner, "output_copy_stream", None)
+    if output_copy_stream is not None:
+        output_copy_stream.synchronize()
+    del exec_output, sample_output
 
 
 class _WarmupBlockIds:
@@ -475,11 +485,19 @@ def run_mixed_prefill_decode_warmup(
         with fixed_drafts:
             if with_decode:
                 _run_step(
-                    worker_execute_model, worker_sample_tokens, decode_prefill_output
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    decode_prefill_output,
                 )
             with context:
-                _run_step(worker_execute_model, worker_sample_tokens, mixed_output)
-            _run_step(worker_execute_model, None, cleanup_output)
+                _run_step(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    mixed_output,
+                )
+            _run_step(model_runner, worker_execute_model, None, cleanup_output)
     finally:
         model_runner.kv_connector.set_disabled(False)
     return True
@@ -546,8 +564,10 @@ def run_context_prefill_warmup(
 
     model_runner.kv_connector.set_disabled(True)
     try:
-        _run_step(worker_execute_model, worker_sample_tokens, prefill_output)
-        _run_step(worker_execute_model, None, cleanup_output)
+        _run_step(
+            model_runner, worker_execute_model, worker_sample_tokens, prefill_output
+        )
+        _run_step(model_runner, worker_execute_model, None, cleanup_output)
     finally:
         model_runner.kv_connector.set_disabled(False)
     return True
@@ -800,11 +820,11 @@ def _warmup_kernels(
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
-    worker_execute_model(prefill_output)
 
-    if not model_runner.is_pooling_model:
-        # Warm up sampler and perform a decode step for non-pooling models.
-
+    if model_runner.is_pooling_model:
+        _run_step(model_runner, worker_execute_model, None, prefill_output)
+    else:
+        # Warm up sampler and perform decode steps for non-pooling models.
         grammar_output = None
         if model_runner.is_last_pp_rank:
             # Build a GrammarOutput to exercise the structured output bitmask
@@ -820,7 +840,13 @@ def _warmup_kernels(
                 structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
             )
 
-        worker_sample_tokens(grammar_output)
+        _run_step(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            prefill_output,
+            grammar_output,
+        )
 
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
@@ -862,8 +888,9 @@ def _warmup_kernels(
                 step_num_scheduled_tokens.values()
             )
 
-            worker_execute_model(decode_output)
-            worker_sample_tokens(None)
+            _run_step(
+                model_runner, worker_execute_model, worker_sample_tokens, decode_output
+            )
 
             for i, use_spec in zip(indices, spec_flags):
                 req_computed[i] += decode_query_len if use_spec else 1
@@ -898,7 +925,7 @@ def _warmup_kernels(
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
-    worker_execute_model(cleanup_output)
+    cleanup_result = worker_execute_model(cleanup_output)
     if model_runner.speculator is not None:
         # Reset state for drafters that learn across requests.
         model_runner.speculator.reset_state()
@@ -906,3 +933,4 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
+    del cleanup_result
