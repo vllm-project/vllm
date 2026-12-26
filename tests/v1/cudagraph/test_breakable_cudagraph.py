@@ -42,21 +42,21 @@ def _enable_breakable_cudagraph(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("use_breakable", [False, True])
 def test_piecewise_capture_rebuilds_metadata_only_for_breakable_graphs(use_breakable):
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import (
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
 
-    manager = CudaGraphManager.__new__(CudaGraphManager)
-    manager.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
-    manager.max_num_reqs = 8
+    config = create_test_vllm_config()
+    config.compilation_config.use_breakable_cudagraph = use_breakable
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = [8]
+    with patch("vllm.v1.worker.gpu.cudagraph_utils.get_pp_group"):
+        manager = CudaGraphManager(
+            config, torch.device("cpu"), CUDAGraphMode.PIECEWISE, {1: 8}
+        )
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None)
-    manager.device = torch.device("cpu")
-    manager._capture_descs = {CUDAGraphMode.PIECEWISE: [desc]}
-    manager._graphs_captured = False
-    manager.use_breakable_cg = use_breakable
-    manager.ubatch_runner = None
 
     forward_calls = []
 
@@ -71,6 +71,7 @@ def test_piecewise_capture_rebuilds_metadata_only_for_breakable_graphs(use_break
 
     capture_stream = object()
     with (
+        patch.object(current_platform, "get_global_graph_pool", return_value=None),
         patch(
             "vllm.v1.worker.gpu.cudagraph_utils.graph_capture",
             return_value=nullcontext(SimpleNamespace(stream=capture_stream)),
@@ -723,6 +724,70 @@ def test_nested_decorated_op_runs_inline(cuda_capture_stream):
 # ---------------------------------------------------------------------------
 # BreakableCUDAGraphWrapper: runtime_mode dispatch gating
 # ---------------------------------------------------------------------------
+
+
+def test_target_release_preserves_draft_replay(dist_init, cuda_capture_stream):
+    """Each manager releases its own graphs and picks up the new shared pool."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor, set_forward_context
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    config = create_test_vllm_config()
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = [4]
+    pw = CUDAGraphMode.PIECEWISE
+    desc = BatchDescriptor(num_tokens=4)
+    x = torch.zeros(4, device=DEVICE_TYPE)
+    target = CudaGraphManager(config, x.device, pw, {1: 4})
+    draft = CudaGraphManager(config, x.device, pw, {1: 4})
+
+    class Increment(torch.nn.Module):
+        calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            return x.add_(1)
+
+    model = Increment()
+    target.init_breakable_cg_runner(model)
+    draft.init_breakable_cg_runner(model)
+    runner = GPUModelRunner(config, x.device)
+    runner.model_state = DefaultModelState(config, model, None, x.device)
+    runner.cudagraph_manager = target
+
+    def capture(manager):
+        def forward(mode):
+            with set_forward_context(
+                None, config, cudagraph_runtime_mode=mode, batch_descriptor=desc
+            ):
+                manager.run_pw_graph(model, {"x": x})
+
+        manager.capture(lambda _: forward, stream=cuda_capture_stream)
+        graph = manager.breakable_cg_runner.entries[desc].capture
+        assert graph.pool == current_platform.get_global_graph_pool()
+        return forward
+
+    for _ in range(2):
+        pool = current_platform.get_global_graph_pool()
+        run_target = capture(target)
+        run_draft = capture(draft)
+        calls = model.calls
+        x.zero_()
+        run_target(pw)
+        assert x.tolist() == [1] * 4
+        target.release_graphs()
+        assert current_platform.get_global_graph_pool() == pool
+        assert not target.breakable_cg_runner.entries
+        assert desc in draft.breakable_cg_runner.entries
+        run_draft(pw)
+        assert model.calls == calls
+        assert x.tolist() == [2] * 4
+
+        draft.release_graphs()
+        runner.release_graphs()
+        assert current_platform.get_global_graph_pool() != pool
 
 
 def _mock_vllm_config():
