@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash specialized decode.
 
-Supported Blackwell and Hopper deployments use specialized decode by default.
+Blackwell TP2 requires explicit selection. Other supported deployments use
+specialized decode by default.
 `decode_backend=stock` disables specialized decode.
 """
 
@@ -31,6 +32,9 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         raise ValueError(
             "Supported decode_backend values are auto/stock/latency_specialized"
         )
+    if backend == "auto" and vllm_config.parallel_config.tensor_parallel_size == 2:
+        return None
+
     from ..policy import platform_policy, unsupported_platform
 
     policy = dict(extra.get("policy", {}))
@@ -100,7 +104,7 @@ def _unsupported_deployment(vllm_config) -> list[str]:
     ]
     compilation = vllm_config.compilation_config
     graphs = compilation.cudagraph_mode
-    tp_sizes = (4, 8)
+    tp_sizes = (2, 4, 8)
     checks = (
         (not has_cutedsl(), "missing CuTe DSL"),
         (model.dtype != torch.bfloat16, "activation dtypes other than BF16"),
