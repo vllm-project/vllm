@@ -2010,7 +2010,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
-            if not batch_req_state.decode_graph_eligible:
+            if not self.model_state.allow_full_decode_cudagraph(
+                batch_req_state, self.req_states
+            ):
+                # Exclude decode graphs while retaining token-keyed stock graphs.
+                uniform_tok_count = None
+                max_query_len = None
+            elif not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
@@ -2629,7 +2635,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 
-        return self.kv_connector.add_kv_checksums(async_output)
+        output = self.model_state.wrap_async_output(async_output)
+        return self.kv_connector.add_kv_checksums(output)
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch
