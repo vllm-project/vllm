@@ -158,18 +158,19 @@ vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
 
 `--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
 
-`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
+`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. A released prefill step that finishes during the next hold counts as one decode step, however long it ran, so a `T` shorter than a decode step holds prefills for a single step. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
 
 Tuning:
 
 - **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
 - **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
-- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
+- **Check whether `T` is binding** in the summary logged every 30 s (`Prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
 
 Notes and limitations:
 
-- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
-- Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
+- Also works without data parallelism, and on the DP ranks of a dense model, which run independently: there each engine holds its own prefills, with no DP all-reduce, to run them in fewer mixed steps.
+- Cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`, or with data parallelism in an in-process engine core (`VLLM_ENABLE_V1_MULTIPROCESSING=0` or `--distributed-executor-backend external_launcher`).
+- With data parallelism on a MoE model, performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
 - Has no effect on prefill-only or decode-only instances of disaggregated serving.

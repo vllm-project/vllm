@@ -442,7 +442,7 @@ class Scheduler(SchedulerInterface):
         self.prefill_estimator = WaitingPrefillEstimator(
             self.kv_cache_manager, self.prefix_replay_tokens
         )
-        # Cross-DP prefill hold; replaces `throttle_prefills` when set.
+        # Prefill hold; replaces `throttle_prefills` when set.
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
@@ -857,6 +857,9 @@ class Scheduler(SchedulerInterface):
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         hold = self.prefill_hold
+        if hold is not None and hold.local:
+            # No DP state sync updates the hold between steps.
+            hold.update_local()
         defer_prefills = (
             hold.hold
             if hold is not None
@@ -2062,7 +2065,7 @@ class Scheduler(SchedulerInterface):
             self.sched_step_seq += 1
 
         if hold is not None:
-            hold.on_scheduled(scheduler_output, self.requests)
+            hold.on_scheduled(scheduler_output, self.requests, scheduled_timestamp)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (

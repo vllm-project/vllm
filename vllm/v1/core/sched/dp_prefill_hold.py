@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cost-based cross-DP prefill hold for MoE models with DP attention + EP.
+"""Cost-based prefill hold, across DP ranks where they step together.
 
-Because all DP ranks step in lockstep, a prefill on any rank slows the step
-for every rank's running decodes. Each rank reports a compact `_RankRow`
-piggybacked on the DP state sync all-reduce; every rank runs the same
-deterministic `PrefillHoldPolicy.update` so all ranks hold or release prefills
-together without extra RPCs.
+With DP attention + EP on a MoE model all DP ranks step in lockstep, so a
+prefill on any rank slows the step for every rank's running decodes. Each rank
+reports a compact `_RankRow` piggybacked on the DP state sync all-reduce; every
+rank runs the same deterministic `PrefillHoldPolicy.update` so all ranks hold
+or release prefills together without extra RPCs. Anywhere else an engine steps
+alone, and its scheduler feeds the policy its own row before each step.
 
 The hold fits an online non-negative 3-parameter mixed-step overhead model
 `extra_ms(M, S) = F + a * M + b * S` (fixed overhead, slowest-rank tokens `M`,
-total tokens `S`), then applies Online Ski-Rental against the amortizable waste
-`(F, a)`, with no hold lasting longer than `T`.
+total tokens `S`; `F + a * M` on a single rank, where `M == S`), then applies
+Online Ski-Rental against the amortizable waste `(F, a)`, with no hold lasting
+longer than `T`.
 """
 
 import heapq
@@ -54,6 +56,11 @@ class _RankRow(NamedTuple):
 
     # 1 if a step of this rank finished since its previous row, else 0.
     done: float
+    # Seconds a step took. Ranks that step together report `period`, the time
+    # between their syncs. A rank that steps alone reports the step it finished,
+    # from its scheduling or the previous step's finish if later, which leaves
+    # out any time it sat idle.
+    step_time: float
     # Seconds since this rank's previous row.
     period: float
     # Prefill tokens that finished step ran, full prefix hits excluded.
@@ -126,10 +133,24 @@ class _Cost3D:
         self.b = 0.0
         self.sig: float | None = None
         self.s_minus_m_sq = 0.0
+        self.has_2d = False
+        self.wide_2d = False
         self.has_3d = False
 
     def predict_ms(self, m_ktok: float, s_ktok: float) -> float:
         return self.f + self.a * m_ktok + self.b * s_ktok
+
+    def _rescale(self, m_bar: float, s_bar: float) -> None:
+        """Scale the fit to `mean_y`, preserving its ratios; a zero fit has
+        none, so it becomes `F = mean_y`."""
+        pred_bar = self.predict_ms(m_bar, s_bar)
+        if pred_bar <= 1e-6:
+            self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
+        elif self.mean_y > 0.0:
+            scale = self.mean_y / pred_bar
+            self.f *= scale
+            self.a *= scale
+            self.b *= scale
 
     def update(self, m_ktok: float, s_ktok: float, y_ms: float) -> None:
         y_ms = max(0.0, y_ms)
@@ -168,18 +189,19 @@ class _Cost3D:
         if self.has_3d:
             # Steady-state collinearity (e.g. repeated full batches): preserve
             # the learned (F, a, b) ratios and rescale gently to mean_y.
-            pred_bar = self.predict_ms(m_bar, s_bar)
-            if pred_bar > 1e-6 and self.mean_y > 0.0:
-                scale = self.mean_y / pred_bar
-                self.f *= scale
-                self.a *= scale
-                self.b *= scale
+            self._rescale(m_bar, s_bar)
             return
 
-        # Cold-start fallback before multi-rank variation: 2D (F + a * M) -> 1D (F).
+        # A single rank, or before multi-rank variation: 2D (F + a * M) -> 1D (F).
         var_m = self.a_mat[1][1] / self.w - m_bar * m_bar
-        if self.w < 2.0 or var_m <= 1e-4:
-            self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
+        # Sizes within ~3% of their mean tell F from a too poorly to replace
+        # a fit from wider ones that needed no clipping.
+        wide = var_m > 1e-3 * m_bar * m_bar
+        if self.w < 2.0 or var_m <= 1e-4 or (self.wide_2d and not wide):
+            if self.has_2d:
+                self._rescale(m_bar, s_bar)
+            else:
+                self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
             return
         cov_my = self.b_vec[1] / self.w - m_bar * self.mean_y
         a = max(0.0, cov_my / var_m)
@@ -188,6 +210,8 @@ class _Cost3D:
             f = 0.0
             a = max(0.0, self.b_vec[1] / max(self.a_mat[1][1], 1e-12))
         self.f, self.a, self.b = f, a, 0.0
+        self.has_2d = True
+        self.wide_2d = self.wide_2d or (wide and f > 0.0 and a > 0.0)
 
     def _nnls_active_set(self) -> tuple[float, float, float]:
         """Exact non-negative least squares over 1- and 2-variable subsets."""
@@ -232,7 +256,7 @@ class _Cost3D:
 
 class PrefillHoldPolicy:
     """Decides from every DP rank's `_RankRow` whether all ranks hold their
-    prefills on the next step.
+    prefills on the next step; an engine that steps alone is the only rank.
 
     Its state advances only from the rows, so every rank that feeds `update`
     the same rows reaches the same decision.
@@ -276,10 +300,10 @@ class PrefillHoldPolicy:
         self._t_dec_at = 0.0
         self._t_dec_rejects = 0
         self._mix_rejects = 0
+        self._mix_fast = 0
         self._num_ranks: int | None = None
         self._clock = 0.0
-        # How long the current hold has lasted, or None when not holding. A
-        # period that ran prefill on any rank is not part of it.
+        # How long the current hold has lasted, or None when not holding.
         self._held: float | None = None
         self._rent = 0.0
         self._prev_queued = 0.0
@@ -331,18 +355,22 @@ class PrefillHoldPolicy:
             self._t_dec_warm = False
             self._t_dec_rejects = 0
             self._mix_rejects = 0
+            self._mix_fast = 0
         self._num_ranks = num_ranks
 
         parsed = [_RankRow(*r) for r in rows]
         period = sum(r.period for r in parsed) / num_ranks
         self._clock += period
-        self._learn(parsed, period)
+        self._learn(parsed)
 
-        # With async scheduling a released step runs after the next hold has
-        # started; a period that ran prefill on any rank is not time held.
-        if self._held is not None and not any(r.done_tokens > 0.0 for r in parsed):
-            self._held += period
-            self._rent += self.ttft_weight * self._prev_queued * period
+        if self._held is not None:
+            # With async scheduling a released step finishes after the next hold
+            # has started. Count it as one decode step: a long prefill must not
+            # use up the hold, but every decision to wait has to advance it.
+            ran_prefill = any(r.done_tokens > 0.0 for r in parsed)
+            held = (self._t_dec or 0.0) if ran_prefill else period
+            self._held += held
+            self._rent += self.ttft_weight * self._prev_queued * held
 
         reason = self._decide(parsed)
         self.hold = reason in ("wait", "idle")
@@ -358,11 +386,12 @@ class PrefillHoldPolicy:
             self._log(reason)
         return reason
 
-    def _learn(self, rows: list[_RankRow], period: float) -> None:
+    def _learn(self, rows: list[_RankRow]) -> None:
         if self._skip_sample:
             self._skip_sample = False
             return
-        if period <= 0.0 or not any(r.done for r in rows):
+        step = sum(r.step_time for r in rows) / len(rows)
+        if step <= 0.0 or not any(r.done for r in rows):
             return
         max_tok = max(r.done_tokens for r in rows)
         if max_tok > 0.0:
@@ -371,18 +400,27 @@ class PrefillHoldPolicy:
             m_ktok = max_tok / 1e3
             s_ktok = sum(r.done_tokens for r in rows) / 1e3
             extra_s = self._cost.predict_ms(m_ktok, s_ktok) / 1e3
-            if self._cost.w < 1.0 or period < _STALL_FACTOR * (self._t_dec + extra_s):
+            # Whole steps this much shorter than the extra time predicted, this
+            # many in a row: the fit is off (it began on warmup steps, say).
+            if _STALL_FACTOR * step < extra_s:
+                self._mix_fast += 1
+                if self._mix_fast >= _MAX_STALL_REJECTS:
+                    self._mix_fast = 0
+                    self._cost.reset()
+            else:
+                self._mix_fast = 0
+            if self._cost.w < 1.0 or step < _STALL_FACTOR * (self._t_dec + extra_s):
                 self._mix_rejects = 0
-                self._cost.update(m_ktok, s_ktok, (period - self._t_dec) * 1e3)
+                self._cost.update(m_ktok, s_ktok, (step - self._t_dec) * 1e3)
             else:
                 self._mix_rejects += 1
                 if self._mix_rejects >= _MAX_STALL_REJECTS:
                     self._mix_rejects = 0
-                    self._cost.update(m_ktok, s_ktok, (period - self._t_dec) * 1e3)
+                    self._cost.update(m_ktok, s_ktok, (step - self._t_dec) * 1e3)
             return
 
         if not self._t_dec_warm:
-            self._t_dec_init.append(period)
+            self._t_dec_init.append(step)
             ordered = sorted(self._t_dec_init)
             # Index (n - 1) // 2 takes min on sample 2 (drops compile spike)
             # and median on sample 3.
@@ -391,15 +429,15 @@ class PrefillHoldPolicy:
             if len(self._t_dec_init) >= _DEC_INIT_SAMPLES:
                 self._t_dec_warm = True
                 self._t_dec_init.clear()
-        elif self._t_dec is not None and period < _STALL_FACTOR * self._t_dec:
+        elif self._t_dec is not None and step < _STALL_FACTOR * self._t_dec:
             self._t_dec_rejects = 0
             w = math.exp(-(self._clock - self._t_dec_at) / _DEC_TAU_S)
-            self._t_dec = w * self._t_dec + (1.0 - w) * period
+            self._t_dec = w * self._t_dec + (1.0 - w) * step
             self._t_dec_at = self._clock
         else:
             self._t_dec_rejects += 1
             if self._t_dec_rejects >= _MAX_STALL_REJECTS:
-                self._t_dec = period
+                self._t_dec = step
                 self._t_dec_at = self._clock
                 self._t_dec_rejects = 0
 
@@ -461,7 +499,7 @@ class PrefillHoldPolicy:
         self._logged_at = self._clock
         c = self._cost
         logger.info(
-            "DP prefill hold: %s | t_dec=%.1fms F=%.1fms a=%.1fms/ktok "
+            "Prefill hold: %s | t_dec=%.1fms F=%.1fms a=%.1fms/ktok "
             "b=%.1fms/ktok w=%.0f",
             " ".join(f"{k}={v}" for k, v in sorted(self._reasons.items())),
             (self._t_dec or 0.0) * 1e3,
@@ -477,8 +515,9 @@ class PrefillHold:
     """Holds a scheduler's prefills as `PrefillHoldPolicy` decides.
 
     Reports what this rank's scheduler would prefill next as its `_RankRow`,
-    and takes the decision on every rank's rows from the DP state sync; the
-    DP engine core drives both each step, and without it this never holds.
+    and takes the decision on every rank's rows. Where DP ranks step together
+    the DP engine core drives both each step through the DP state sync;
+    otherwise (`local`) the scheduler does before each step.
 
     Args:
         scheduler: The scheduler whose queues and configuration the hold reads.
@@ -501,17 +540,26 @@ class PrefillHold:
             log_stats=scheduler.parallel_config.data_parallel_rank == 0,
         )
         self.hold = False
+        # Only a MoE model's DP ranks share a hold, through the DP engine
+        # core's state sync; a dense model's ranks are each set to DP size 1.
+        self.local = scheduler.parallel_config.data_parallel_size == 1
 
         self._last_sync: float | None = None
-        # `(output, prefill_tokens)` of scheduled steps awaiting their output,
-        # and the prefill tokens of the last finished step not yet reported.
-        self._pending: deque[tuple[SchedulerOutput, int]] = deque()
+        # `(output, prefill_tokens, scheduled_at)` of scheduled steps awaiting
+        # their output; when the last step finished; and the prefill tokens and
+        # duration of the last finished step not yet reported.
+        self._pending: deque[tuple[SchedulerOutput, int, float]] = deque()
+        self._last_finish: float | None = None
         self._done_tokens: int | None = None
+        self._done_time = 0.0
 
     def on_scheduled(
-        self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
+        self,
+        output: "SchedulerOutput",
+        requests: Mapping[str, "Request"],
+        scheduled_at: float,
     ) -> None:
-        """Records a scheduled step's prefill tokens.
+        """Records a scheduled step's prefill tokens and when `schedule` began.
 
         Must run before the scheduler advances `num_computed_tokens`, so that
         `is_prefill_chunk` reflects the pre-step state.
@@ -529,15 +577,26 @@ class PrefillHold:
         for req_id in output.scheduled_cached_reqs.req_ids:
             if requests[req_id].is_prefill_chunk:
                 tokens += num_scheduled[req_id]
-        self._pending.append((output, tokens))
+        self._pending.append((output, tokens, scheduled_at))
 
     def on_step_finished(self, output: "SchedulerOutput") -> None:
-        """Marks a step recorded by `on_scheduled` as finished, to time it."""
-        for i, (pending, tokens) in enumerate(self._pending):
+        """Marks a step recorded by `on_scheduled` as finished and times it.
+
+        A step scheduled while the previous one ran starts when that one
+        finishes; any other starts when scheduled, which keeps the time the
+        engine sat idle before it out of its duration.
+        """
+        for i, (pending, tokens, scheduled_at) in enumerate(self._pending):
             if pending is output:
                 for _ in range(i + 1):
                     self._pending.popleft()
+                now = time.monotonic()
+                started = scheduled_at
+                if self._last_finish is not None:
+                    started = max(started, self._last_finish)
+                self._last_finish = now
                 self._done_tokens = tokens
+                self._done_time = now - started
                 return
 
     def local_row(self) -> _RankRow:
@@ -547,10 +606,12 @@ class PrefillHold:
         period = 0.0 if self._last_sync is None else now - self._last_sync
         self._last_sync = now
 
-        done = 0.0
-        done_tokens = 0.0
+        done = done_tokens = 0.0
+        step_time = 0.0 if self.local else period
         if self._done_tokens is not None:
             done = 1.0
+            if self.local:
+                step_time = self._done_time
             done_tokens = float(self._done_tokens)
             self._done_tokens = None
 
@@ -561,11 +622,15 @@ class PrefillHold:
         num_running, num_waiting = sched.get_request_counts()
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
-            return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
+            return _RankRow(
+                done, step_time, period, done_tokens, 0.0, 0.0, decodes, 0.0
+            )
 
         budget = self.policy.prefill_budget(decodes)
         if budget <= 0:
-            return _RankRow(done, period, done_tokens, 1.0, 0.0, decodes, 0.0)
+            return _RankRow(
+                done, step_time, period, done_tokens, 1.0, 0.0, decodes, 0.0
+            )
 
         # Per-request prefill token cap for the next step (0 = uncapped).
         cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
@@ -580,7 +645,14 @@ class PrefillHold:
                 x += min(step_cap, budget - x)
             queued += 1
         return _RankRow(
-            done, period, done_tokens, work, float(x), decodes, float(queued)
+            done,
+            step_time,
+            period,
+            done_tokens,
+            work,
+            float(x),
+            decodes,
+            float(queued),
         )
 
     def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int | None]:
@@ -647,8 +719,19 @@ class PrefillHold:
     def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
         """Apply all ranks' rows from a DP state sync, resetting if all idle."""
         self.policy.update(rows)
-        if idle:
-            self.policy.reset()
-            self._pending.clear()
-            self._done_tokens = None
         self.hold = self.policy.hold
+        if idle:
+            self.reset()
+
+    def update_local(self) -> None:
+        """Decide from this rank's row alone, as a DP state sync would."""
+        self.policy.update([self.local_row()])
+        self.hold = self.policy.hold
+
+    def reset(self) -> None:
+        """Called when every rank goes idle, so that ranks that step together
+        do not time the idle gap as a step."""
+        self.policy.reset()
+        self._pending.clear()
+        self._done_tokens = None
+        self.hold = False
