@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -93,6 +94,45 @@ class TestHasModule:
             side_effect=ModuleNotFoundError("No module named 'fake_parent'"),
         ):
             assert _has_module("fake_parent.child") is False
+
+    def test_missing_parent_package_does_not_warn(self, caplog):
+        """Probing a dotted optional module whose parent is absent (``torchcodec.decoders``
+        without ``torchcodec``) is the normal "not installed" case, not a broken install,
+        so it must not emit a warning.
+        """
+        with (
+            patch(
+                "vllm.utils.import_utils.importlib.util.find_spec",
+                side_effect=ModuleNotFoundError(
+                    "No module named 'torchcodec'", name="torchcodec"
+                ),
+            ),
+            caplog.at_level(logging.WARNING, logger="vllm.utils.import_utils"),
+        ):
+            assert _has_module("torchcodec.decoders") is False
+
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_installed_module_with_missing_dependency_still_warns(self, caplog):
+        """An installed module whose own dependency is missing is a broken install and
+        must still warn (behaviour introduced for native-library failures).
+        """
+        with (
+            patch(
+                "vllm.utils.import_utils.importlib.util.find_spec",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "vllm.utils.import_utils.importlib.import_module",
+                side_effect=ModuleNotFoundError(
+                    "No module named 'missing_dep'", name="missing_dep"
+                ),
+            ),
+            caplog.at_level(logging.WARNING, logger="vllm.utils.import_utils"),
+        ):
+            assert _has_module("installed_but_broken") is False
+
+        assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
     def test_result_is_cached(self):
         """Verify the @cache decorator prevents repeated imports."""
