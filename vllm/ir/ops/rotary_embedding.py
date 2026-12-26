@@ -7,6 +7,8 @@ kernel. Keeping it out of the signature lets fusion patterns match partial
 rotary layers.
 """
 
+import math
+
 import torch
 from torch import Tensor
 
@@ -33,11 +35,17 @@ def _rotate(x: Tensor, cos: Tensor, sin: Tensor, is_neox: bool) -> Tensor:
 
 
 def _apply_rope(
-    x: Tensor, cos: Tensor, sin: Tensor, head_size: int, is_neox: bool
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    head_size: int,
+    is_neox: bool,
+    positions_ndim: int,
 ) -> Tensor:
     rotary_dim = 2 * cos.shape[-1]
     shape = x.shape
-    x = x.view(cos.shape[0], -1, head_size)
+    num_heads = math.prod(shape[positions_ndim:]) // head_size
+    x = x.reshape(cos.shape[0], num_heads, head_size)
     x_rot = _rotate(x[..., :rotary_dim], cos, sin, is_neox)
     return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1).reshape(shape)
 
@@ -65,10 +73,11 @@ def rotary_embedding(
     is_neox: bool,
 ) -> tuple[Tensor, Tensor]:
     """Rotate the first `cos_sin_cache.shape[-1]` channels of each head."""
+    positions_ndim = positions.dim()
     cos, sin = _lookup_cos_sin(positions, query, cos_sin_cache)
     return (
-        _apply_rope(query, cos, sin, head_size, is_neox),
-        _apply_rope(key, cos, sin, head_size, is_neox),
+        _apply_rope(query, cos, sin, head_size, is_neox, positions_ndim),
+        _apply_rope(key, cos, sin, head_size, is_neox, positions_ndim),
     )
 
 
@@ -97,8 +106,9 @@ def rotary_embedding_query_only(
     is_neox: bool,
 ) -> Tensor:
     """RoPE over query only, for layers that reuse another layer's KV cache."""
+    positions_ndim = positions.dim()
     cos, sin = _lookup_cos_sin(positions, query, cos_sin_cache)
-    return _apply_rope(query, cos, sin, head_size, is_neox)
+    return _apply_rope(query, cos, sin, head_size, is_neox, positions_ndim)
 
 
 rotary_embedding_query_only.override_tolerance(torch.float16, atol=5e-3, rtol=2e-3)

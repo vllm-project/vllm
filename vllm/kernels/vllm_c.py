@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+
 import torch
 from torch import Tensor
 
@@ -114,9 +116,12 @@ def rotary_embedding_functional(
 ) -> tuple[Tensor, Tensor]:
     from vllm import _custom_ops as ops
 
+    positions_ndim = positions.dim()
     num_tokens = positions.numel()
-    q = query.reshape(num_tokens, -1, head_size)
-    k = key.reshape(num_tokens, -1, head_size)
+    num_heads = math.prod(query.shape[positions_ndim:]) // head_size
+    num_kv_heads = math.prod(key.shape[positions_ndim:]) // head_size
+    q = query.reshape(num_tokens, num_heads, head_size)
+    k = key.reshape(num_tokens, num_kv_heads, head_size)
     query_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     key_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
     ops.rotary_embedding_out(
@@ -167,7 +172,8 @@ def rotary_embedding_query_only_functional(
 ) -> Tensor:
     from vllm import _custom_ops as ops
 
-    q = query.reshape(positions.numel(), -1, head_size)
+    num_heads = math.prod(query.shape[positions.dim() :]) // head_size
+    q = query.reshape(positions.numel(), num_heads, head_size)
     query_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     ops.rotary_embedding_out(
         positions.flatten(), q, None, query_out, None, head_size, cos_sin_cache, is_neox
