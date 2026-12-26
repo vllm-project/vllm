@@ -215,6 +215,9 @@ class DFlash2Speculator(DFlashSpeculator):
         super().__init__(vllm_config, device)
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.top_k = int(draft_config[self._candidate_top_k_key])
+        # Candidates are target tokens; the draft's vocabulary may have padding.
+        target_vocab_size = vllm_config.model_config.get_vocab_size()
+        self.vocab_size = min(self.vocab_size, target_vocab_size)
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
