@@ -312,6 +312,42 @@ class SchedulerTransferTable:
         if record.request_id:
             self._notify_unavailable(record, record.request_id)
 
+    def observe_failed(
+        self,
+        transfer_id: str,
+        now: float,
+        mm_hash: str = "",
+    ) -> bool:
+        """Record that a consumer shard rejected or abandoned a push.
+
+        Transitions a waiting transfer to UNAVAILABLE immediately (or inserts
+        an UNAVAILABLE tombstone if the decode request has not yet arrived) so
+        the Scheduler fails the request fast instead of waiting for the full
+        push timeout.
+        """
+        record = self._records.get(transfer_id)
+        if record is None:
+            record = SchedulerTransfer(
+                transfer_id=transfer_id,
+                request_id="",
+                mm_hash=mm_hash,
+                state=SchedulerTransferState.WAITING_EVENT,
+                spec=None,
+                deadline=None,
+            )
+            self._insert(record)
+        elif mm_hash and not self._identity_matches(record, mm_hash):
+            return False
+        if record.state not in {
+            SchedulerTransferState.WAITING_EVENT,
+            SchedulerTransferState.AVAILABLE,
+        }:
+            return False
+        self._transition(record, SchedulerTransferState.UNAVAILABLE, now=now)
+        if record.request_id:
+            self._notify_unavailable(record, record.request_id)
+        return True
+
     def cancel(
         self,
         transfer_id: str,
