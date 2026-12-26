@@ -227,6 +227,8 @@ class _WarmupBlockIds:
 def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
     """Verify fixed draft counts: adaptive costs are calibrated during
     capture, after the warmups."""
+    dp_draft_schedule = model_runner.dp_draft_schedule
+    model_runner.dp_draft_schedule = None
     adaptive_verification = model_runner.adaptive_verification
     model_runner.adaptive_verification = None
     rejection_sampler = model_runner.rejection_sampler
@@ -239,6 +241,7 @@ def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
     try:
         yield
     finally:
+        model_runner.dp_draft_schedule = dp_draft_schedule
         model_runner.adaptive_verification = adaptive_verification
         if adaptive_sampling:
             assert rejection_sampler is not None

@@ -1293,9 +1293,20 @@ class VllmConfig:
         ):
             return
 
+        # Async scheduling reserves draft slots before the GPU runner can
+        # agree on a common width across ranks.
+        if (
+            self.model_config is not None
+            and current_platform.is_cuda_alike()
+            and self.parallel_config.pipeline_parallel_size == 1
+            and self.scheduler_config.async_scheduling is False
+            and speculative_config.method in ("mtp", "eagle", "eagle3", "dspark")
+        ):
+            return
+
         logger.warning_once(
             "Dynamic speculative decoding is not supported with data "
-            "parallelism for MoE models because data-parallel ranks can select "
+            "parallelism for this MoE configuration because ranks can select "
             "different speculative-token counts, causing DP divergence and "
             "deadlocks. Disabling num_speculative_tokens_per_batch_size and "
             "falling back to static num_speculative_tokens=%d.",
