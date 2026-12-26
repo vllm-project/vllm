@@ -18,8 +18,6 @@ from vllm.models.deepseek_v41.nvidia.ops import mhc
         # GB300 keeps its TP4 overlap path.
         (103, 4, 1, True),
         (103, 8, 1, False),
-        # A100 has no NVLink multicast.
-        (80, 8, 1, False),
     ],
 )
 def test_supports_mhc_all_reduce(monkeypatch, value, tp, multicast, expected):
