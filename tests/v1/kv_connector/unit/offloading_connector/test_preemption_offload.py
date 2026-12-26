@@ -181,8 +181,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
     )
     assert runner.connector_scheduler.config.offload_prompt_only is False
     cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
-    free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    saved_free = free_q.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     # Step 1: prefill 2 chunks (16t) + decode 9 tokens -> 24t committed (3 chunks,
     # blocks 0..5). Zero eager stores occur.
@@ -193,7 +192,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
 
     # Step 2: force OOM preemption -> spills all 3 chunks (blocks 0..5)
     # asynchronously without flushing since no block is overwritten this step.
-    free_q.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     runner.run(
         decoded_tokens=[],
         expected_flushed=(),
@@ -204,7 +203,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
 
     # Step 3: restore GPU blocks and clear GPU prefix cache -> preempted req
     # reloads all 3 chunks (prompt + decode) from CPU and finishes.
-    free_q.num_free_blocks = saved_free
+    pool.free_blocks(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
@@ -240,13 +239,12 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
     _attach_cpu_manager(runner, num_chunks=16)
-    free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    saved_free = free_q.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     # First run: 16 prompt + 9 decoded -> 3 chunks (blocks 0..5), preempt.
     runner.new_request(token_ids=[5] * (tokens_per_chunk * 2))
     runner.run(decoded_tokens=[6] * (tokens_per_chunk + 1), expected_stored=())
-    free_q.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     runner.run(
         decoded_tokens=[],
         expected_flushed=(),
@@ -255,14 +253,14 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
 
     # First resume: reload blocks 0..5, then decode 8 more tokens -> 4 chunks
     # (blocks 0..7). Second preemption must copy ONLY the delta chunk (6, 7).
-    free_q.num_free_blocks = saved_free
+    pool.free_blocks(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.run(
         decoded_tokens=[7] * tokens_per_chunk,
         expected_loaded=(0, 1, 2, 3, 4, 5),
         expected_stored=(),
     )
-    free_q.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     runner.run(
         decoded_tokens=[],
         expected_flushed=(),
@@ -270,7 +268,7 @@ def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(
     )
 
     # Second resume: reloads all 4 chunks (blocks 0..7) from CPU.
-    free_q.num_free_blocks = saved_free
+    pool.free_blocks(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
@@ -295,20 +293,19 @@ def test_preemption_partial_cpu_capacity_stores_earliest_prefix(request_runner):
     )
     # Only 2 CPU chunks available, while the request has 3 computed chunks.
     _attach_cpu_manager(runner, num_chunks=2)
-    free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    saved_free = free_q.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     runner.new_request(token_ids=[3] * (tokens_per_chunk * 2))
     runner.run(decoded_tokens=[4] * (tokens_per_chunk + 1), expected_stored=())
 
-    free_q.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     runner.run(
         decoded_tokens=[],
         expected_flushed=(),
         expected_stored=(0, 1, 2, 3),
     )
 
-    free_q.num_free_blocks = saved_free
+    pool.free_blocks(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
@@ -418,9 +415,9 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     # Record req2's active SWA spill window (blocks 3..4 for sliding_window=8 at
     # 20 committed tokens) before Step 6 preemption.
-    req2_swa_window_blocks = (
-        runner.connector_scheduler._req_status[req2_id].group_states[0].block_ids[3:5]
-    )
+    swa_state, full_state = runner.connector_scheduler._req_status[req2_id].group_states
+    req2_swa_window_blocks = swa_state.block_ids[3:5]
+    req2_full_blocks = set(full_state.block_ids[:5])
     assert len(req2_swa_window_blocks) == 2 and 0 not in req2_swa_window_blocks
 
     # Step 6: req0+req1 need 4 new blocks while only 2 skipped SWA blocks are
@@ -437,7 +434,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
 
     meta = output.kv_connector_metadata
     assert isinstance(meta, OffloadingConnectorMetadata)
-    # Only the reused SWA block is flushed synchronously; the remaining
+    # Only the reused blocks are flushed synchronously; the remaining
     # untouched SWA + Full blocks run in an async background job.
     (flushed_id,) = meta.jobs_to_flush or ()
     (bg_id,) = set(meta.store_jobs) - {flushed_id}
@@ -446,16 +443,18 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert isinstance(flushed_job.src_spec, GPULoadStoreSpec)
     assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
     # Together both jobs spill both active SWA window blocks and all 5 Full
-    # blocks, while only the same-step reused SWA block is flushed immediately.
-    flushed_swa = flushed_job.src_spec.block_ids[
-        : flushed_job.src_spec.group_sizes[0]
-    ].tolist()
-    bg_swa = bg_job.src_spec.block_ids[: bg_job.src_spec.group_sizes[0]].tolist()
+    # blocks, while only the same-step reused blocks are flushed immediately.
+    num_swa = flushed_job.src_spec.group_sizes[0]
+    flushed_swa = flushed_job.src_spec.block_ids[:num_swa].tolist()
+    flushed_full = flushed_job.src_spec.block_ids[num_swa:].tolist()
+    num_swa = bg_job.src_spec.group_sizes[0]
+    bg_swa = bg_job.src_spec.block_ids[:num_swa].tolist()
+    bg_full = bg_job.src_spec.block_ids[num_swa:].tolist()
     window = set(req2_swa_window_blocks)
     assert set(flushed_swa) == window & reallocated_same_step
     assert set(bg_swa) == window - reallocated_same_step
-    assert flushed_job.src_spec.group_sizes[1] == 0
-    assert bg_job.src_spec.group_sizes[1] == 5
+    assert set(flushed_full) == req2_full_blocks & reallocated_same_step
+    assert set(bg_full) == req2_full_blocks - reallocated_same_step
 
     # Complete both transfers and verify resumed req2 reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.
@@ -576,8 +575,7 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     )
     manager = _attach_cpu_manager(runner)
     scheduler = runner.scheduler
-    free_q = scheduler.kv_cache_manager.block_pool.free_block_queue
-    saved_free = free_q.num_free_blocks
+    pool = scheduler.kv_cache_manager.block_pool
 
     # Re-admission recomputes 20 tokens in one step and fills the fifth block.
     runner.new_request(token_ids=[4] * 19)
@@ -592,12 +590,12 @@ def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner
     assert manager.seen_store_triggers == []
 
     # The next token needs another block. Spill the two complete 8-token chunks.
-    free_q.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     blocks = (0, 1, 2, 3)
     runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=())
     assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
-    free_q.num_free_blocks = saved_free
+    pool.free_blocks(held)
     assert scheduler.reset_prefix_cache()
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
 

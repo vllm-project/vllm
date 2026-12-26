@@ -310,6 +310,7 @@ class UMBPStoreConnectorScheduler:
         )
         self._lookup_coordinator = (
             get_kv_cache_coordinator(
+                enable_snapshot_cache=vllm_config.cache_config.enable_snapshot_cache,
                 kv_cache_config=lookup_config,
                 max_model_len=max_model_len,
                 max_in_flight_tokens=vllm_config.max_in_flight_tokens,

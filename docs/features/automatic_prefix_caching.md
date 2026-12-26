@@ -12,6 +12,10 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+On supported models, APC uses [prefix snapshots](../design/hybrid_kv_cache_manager.md#prefix-snapshots) by default. Each snapshot identifies a prefix that all required KV cache groups can reuse.
+
+To use the previous block-based implementation while keeping APC enabled, pass `--no-enable-snapshot-cache` to `vllm serve` or set `enable_snapshot_cache=False` in Python.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
@@ -31,11 +35,13 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
-### Decode checkpoint alignment
+### Block-based APC [deprecated]
+
+#### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
-### Superseded Mamba state eviction
+#### Superseded Mamba state eviction
 
 With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
 

@@ -13,7 +13,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
-    replay_boundaries,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -23,9 +22,9 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
     trim_null_head,
 )
+from vllm.v1.core.prefix_cache_lookup import extend_full_context_hit
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
-    FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
 )
@@ -191,6 +190,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        enable_snapshot_cache: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -219,7 +219,10 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            index_snapshots=True,
+            enable_snapshot_cache=enable_snapshot_cache,
         )
+        self.uses_snapshots = self.coordinator.snapshot_cache is not None
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -246,8 +249,7 @@ class KVCacheManager:
         self.prefix_probe_group_ids = [
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
-            if isinstance(manager, FullAttentionManager)
-            and manager.block_size == hash_block_size
+            if manager.requires_full_context and manager.block_size == hash_block_size
         ]
         # Alignment of the prefix-cached Mamba states, or None without one.
         self.state_checkpoint_alignment = next(
@@ -295,6 +297,12 @@ class KVCacheManager:
     def get_num_free_blocks(self) -> int:
         """Return the number of free blocks in the pool."""
         return self.block_pool.get_num_free_blocks()
+
+    @property
+    def max_snapshot_tokens(self) -> int:
+        """Largest prefix seen since the snapshot index was last empty."""
+        cache = self.coordinator.snapshot_cache
+        return cache.max_tokens if cache is not None else 0
 
     @property
     def hash_block_size(self) -> int:
@@ -363,13 +371,9 @@ class KVCacheManager:
 
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
         """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
-        if max_blocks <= 0:
-            return
         pool = self.block_pool
         aliases = pool.cached_block_hashes_by_block
-        for block in itertools.islice(
-            pool.free_block_queue.iter_blocks_after(None), max_blocks
-        ):
+        for block in pool.get_blocks_near_eviction(max(max_blocks, 0)):
             bid = block.block_id
             secondary = aliases.get(bid) if aliases else None
             yield BlockHashInfo(
@@ -514,7 +518,9 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -523,6 +529,24 @@ class KVCacheManager:
         shared_prefix_boundary = (
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
+
+        # The scheduler's local hit limit doesn't bound a connector load.
+        # Keep the extra blocks until allocation without extending the local hit.
+        if self.retained_hit_group_ids and not self.block_pool.use_block_based_apc:
+            for group in self.coordinator.attention_groups:
+                if not group.manager_cls.retains_longer_hit:
+                    continue
+                gid = group.group_ids[0]
+                manager = self.coordinator.single_type_managers[gid]
+                extend_full_context_hit(
+                    group,
+                    manager.block_pool,
+                    request.block_hashes,
+                    len(computed_blocks[gid]) * group.block_size,
+                    request.get_max_cache_hit_length(),
+                    group.block_size,
+                    computed_blocks,
+                )
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
@@ -562,23 +586,31 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
-            hit < per_group_hits[fa_group_id]
+        params = request.kv_transfer_params
+        if params and params.get("do_remote_prefill"):
+            request.has_remote_recurrent_state = True
+
+        num_local = per_group_hits[coordinator.full_attention_group_id]
+        lagging = [
+            group
             for hit, group in zip(
                 per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
             )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
+            if group.prefix_cacheable and hit < num_local
+        ]
+        if (
+            any(hit > num_local for hit in per_group_hits)
+            or not all(issubclass(g.manager_cls, MambaManager) for g in lagging)
+            # Snapshot lookup also finds the shared prefix.
+            or (self.uses_snapshots and not lagging)
         ):
             # Attention KV must cover the local boundary; only a shorter Mamba
             # state can be supplied by the connector.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
@@ -739,12 +771,7 @@ class KVCacheManager:
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-        boundaries = (
-            *replay_boundaries(
-                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
-            ),
-            request.shared_prefix_boundary,
-        )
+        boundaries = self.coordinator.get_replay_boundaries(request)
 
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
@@ -829,6 +856,9 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            if num_new_computed_tokens and self.coordinator.snapshot_cache is not None:
+                end = num_local_computed_tokens // self.block_pool.hash_block_size
+                self.coordinator.snapshot_cache.touch(request.block_hashes[end - 1])
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -873,7 +903,9 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.coordinator.cache_blocks(
+            request, num_tokens_to_cache, scheduled_from=num_local_computed_tokens
+        )
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -1103,17 +1135,29 @@ class KVCacheManager:
 
         return cached_tokens or 0
 
-    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+    def cache_blocks(
+        self, request: Request, num_computed_tokens: int | None = None
+    ) -> None:
         """Cache the blocks for the request, if enabled.
 
         Args:
             request: The request to cache the blocks.
             num_computed_tokens: The number of computed tokens, including tokens
-                that are already cached and tokens to be cached.
+                that are already cached and tokens to be cached. Defaults to the
+                completed prefix, excluding any steps still in flight.
 
         """
-        if self.enable_caching:
-            self.coordinator.cache_blocks(request, num_computed_tokens)
+        if not self.enable_caching:
+            return
+        if num_computed_tokens is None:
+            num_computed_tokens = (
+                request.num_computed_tokens - request.num_in_flight_tokens
+            )
+        self.coordinator.cache_blocks(request, num_computed_tokens)
+
+    def cache_snapshots(self, request: Request, start: int, end: int) -> None:
+        """Index prefixes after their host blocks finish copying."""
+        self.coordinator.cache_snapshots(request, start, end)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

@@ -369,9 +369,7 @@ def test_scheduler_projects_nonprefix_groups_and_mamba_ids():
             kv_role="kv_both", kv_connector_extra_config={}
         ),
         kv_events_config=None,
-        cache_config=SimpleNamespace(
-            block_size=800, enable_prefix_caching=True, prefix_match_unit=None
-        ),
+        cache_config=CacheConfig(block_size=800),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )
 

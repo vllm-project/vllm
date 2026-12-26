@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -189,6 +190,24 @@ def test_coordinator_hybrid_full_plus_swa_all_hit():
     # (ceil((32-1)/16) = 2 trailing blocks).
     assert masks[0] == [True, True, True, True]
     assert masks[1][-2:] == [True, True]
+
+
+def test_load_mask_matches_lookup_when_prefill_refills_draft_window():
+    # After a 64-token hit, prefill supplies 17 of 31 previous draft tokens.
+    draft = DFlashSlidingWindowManager.layer_config(
+        _attn_spec(16), sliding_window=32, num_speculative_tokens=3
+    )
+    groups = [_group(["target"], _full()), _group(["draft"], draft)]
+    coord = _make_coord(groups, hash_block_size=16, retention_interval=0)
+    hashes = _hashes(5)
+    keys = {(0, h) for h in hashes[:4]} | {(1, hashes[3])}
+    pool = ExternalCachedBlockPool(16, keys)
+    masks, hit = coord.find_longest_cache_hit(hashes, 80, pool, num_request_tokens=81)
+    assert hit == 64
+    assert masks[1] == [False, False, False, True]
+    assert coord.load_mask(hashes, hit, num_request_tokens=81) == masks
+    # The default request length stays at 80 even when the hit shrinks to 64.
+    assert coord.find_longest_cache_hit(hashes, 80, pool) == (masks, hit)
 
 
 def test_coordinator_hybrid_hole_in_full_clips_both():

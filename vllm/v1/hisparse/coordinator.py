@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -25,9 +26,6 @@ from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
     HiSparseRowMirror,
     HiSparseTransferCommand,
-)
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
 )
 from vllm.v1.request import Request
 
@@ -100,13 +98,14 @@ class HiSparseCoordinator:
 
     def __init__(
         self,
-        kv_cache_config: KVCacheConfig,
+        kv_cache_manager: "KVCacheManager",
         managers: tuple[SingleTypeKVCacheManager, ...],
-        max_model_len: int,
         *,
         num_reprefillable_tokens: int,
     ) -> None:
         self.num_reprefillable_tokens = num_reprefillable_tokens
+        self.kv_cache_manager = weakref.proxy(kv_cache_manager)
+        kv_cache_config = kv_cache_manager.kv_cache_config
         groups = kv_cache_config.kv_cache_groups
 
         device_managers: list[HiSparseDeviceManager] = []
@@ -138,6 +137,9 @@ class HiSparseCoordinator:
                 self.host_manager = manager
                 manager.coordinator = self
                 manager.bind_host_pool(num_host_blocks)
+                cache = kv_cache_manager.coordinator.snapshot_cache
+                if cache is not None:
+                    cache.block_pools[group_id] = weakref.proxy(manager.block_pool)
         self.read_from_host_watermark = 0
         if self.device_managers:
             assert self.host_manager is not None
@@ -154,7 +156,9 @@ class HiSparseCoordinator:
             device_block_size = device_block_sizes.pop()
             if self.host_manager.block_size != device_block_size:
                 raise ValueError("HiSparse host and device block sizes must match.")
-            self.max_transfers_per_step = max_model_len // device_block_size
+            self.max_transfers_per_step = (
+                kv_cache_manager.max_model_len // device_block_size
+            )
             # Requests start reading from host once the shared pool runs this
             # low, so admissions find evictable pages rather than pinned ones.
             hot_cost = sum(manager.blocks_per_request for manager in hot_managers)
@@ -647,12 +651,17 @@ class HiSparseCoordinator:
             publication.num_computed_tokens,
             state.num_host_synced_prefix_pages * self.host_manager.block_size,
         )
+        start = (
+            self.host_manager.num_cached_block.get(request_id, 0)
+            * self.host_manager.block_size
+        )
         self.host_manager.publish_blocks(
             publication.request,
             num_tokens,
             retention_interval=publication.retention_interval,
             replay_boundaries=publication.replay_boundaries,
         )
+        self.kv_cache_manager.cache_snapshots(publication.request, start, num_tokens)
         self._record_gpu_copies(request_id, num_tokens)
         if state.num_host_synced_prefix_pages >= publication.num_pages:
             state.pending_publication = None
@@ -1075,15 +1084,19 @@ class HiSparseCoordinator:
             state.num_host_synced_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
         # completed copies can outlive the request, including on cancellation.
+        num_full_blocks = min(state.num_host_synced_prefix_pages, publication.num_pages)
         self.host_manager.block_pool.cache_full_blocks(
             request=publication.request,
             blocks=blocks,
             num_cached_blocks=publication.num_cached_blocks,
-            num_full_blocks=min(
-                state.num_host_synced_prefix_pages, publication.num_pages
-            ),
+            num_full_blocks=num_full_blocks,
             block_size=self.host_manager.block_size,
             kv_cache_group_id=self.host_manager.kv_cache_group_id,
+        )
+        self.kv_cache_manager.cache_snapshots(
+            publication.request,
+            publication.num_cached_blocks * self.host_manager.block_size,
+            num_full_blocks * self.host_manager.block_size,
         )
         self.host_manager.block_pool.free_blocks(reversed(blocks))
         state.pending_publication = None
@@ -1175,9 +1188,8 @@ def get_hisparse_coordinator(
             )
             return coordinator
     coordinator = HiSparseCoordinator(
-        kv_cache_manager.kv_cache_config,
+        kv_cache_manager,
         managers,
-        kv_cache_manager.max_model_len,
         num_reprefillable_tokens=num_reprefillable_tokens or 0,
     )
     if coordinator.host_manager is None:

@@ -290,6 +290,9 @@ class CacheConfig:
     `ModelConfig` and that value should be manually duplicated here."""
     enable_prefix_caching: bool = True
     """Whether to enable prefix caching."""
+    enable_snapshot_cache: bool = True
+    """Use snapshots for prefix caching. Disable to use the previous
+    block-based cache while keeping prefix caching enabled."""
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
     """Set the hash algorithm for prefix caching:
 
@@ -308,9 +311,9 @@ class CacheConfig:
       reproducible hashing. Requires the optional `xxhash` package."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
-    checkpoints. `0` retains only semantic checkpoints, including the latest
-    replay boundary and shared-prefix junctions. `None` retains checkpoints
-    densely. Positive values additionally retain periodic checkpoints at the
+    snapshots. During prefill, `0` keeps prompt replay boundaries and
+    shared-prefix junctions. `None` keeps every eligible boundary.
+    Positive values additionally retain periodic snapshots at the
     specified interval, which must be a multiple of the scheduler block size;
     positive values apply only to sliding-window cache groups (Mamba and hybrid
     Mamba models only allow `0` or `None`)."""
@@ -472,6 +475,7 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "enable_snapshot_cache",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
