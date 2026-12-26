@@ -40,17 +40,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        prefill_cudagraph_mode = cudagraph_mode
-        if self.pcp_manager is not None:
-            # PCP draft prefill runs on each rank's local slice of the target
-            # batch and all-gathers its hidden states afterwards. FULL graphs
-            # capture neither, and only the rank owning a lone decode request
-            # would match one, leaving the other ranks' all-gather unpaired.
-            prefill_cudagraph_mode = cudagraph_mode.mixed_mode()
+        # PCP restores hidden states with an all-gather outside the captured model.
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            prefill_cudagraph_mode,
+            cudagraph_mode.mixed_mode() if self.pcp_manager else cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.num_speculative_steps + 1
             ),
@@ -180,17 +174,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs,
         )
 
-        # When all requests are decoding (no true prefills), each has
-        # num_speculative_steps + 1 tokens, enabling FULL graph replay.
-        uniform_token_count = get_uniform_decode_token_count(
-            num_reqs,
-            # Use the actual number of tokens without padding added by
-            # the target model during FULL cudagraph.
-            num_tokens,
-            max_query_len,
-            input_batch.decode_graph_eligible,
-        )
-
         if self.pcp_manager is not None:
             self.pcp_manager.prepare_draft_prefill(
                 input_batch, self.input_buffers.input_ids[:num_tokens_padded]
@@ -200,6 +183,17 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
         self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+
+        # When all requests are decoding (no true prefills), each has
+        # num_speculative_steps + 1 tokens, enabling FULL graph replay.
+        uniform_token_count = get_uniform_decode_token_count(
+            num_reqs,
+            # Use the actual number of tokens without padding added by
+            # the target model during FULL cudagraph.
+            input_batch.num_tokens,
+            max_query_len,
+            input_batch.decode_graph_eligible,
+        )
 
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
@@ -213,12 +207,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             ),
             need_eager=is_profile,
             dp_sync_state=dp_sync_state,
+            # Gathered KV slots and restore indices use the target's PCP stride.
+            allow_padding=self.pcp_manager is None,
             parallel_config=self.vllm_config.parallel_config,
         )
-        if prefill_batch_desc.num_tokens > num_tokens_padded:
-            self.hidden_states[
-                num_tokens_padded : prefill_batch_desc.num_tokens
-            ].zero_()
         num_tokens_across_dp = (
             prefill_batch_sync.num_tokens_across_dp
             if prefill_batch_sync is not None

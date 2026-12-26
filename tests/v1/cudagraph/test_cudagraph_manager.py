@@ -18,11 +18,12 @@ from vllm.config import (
 )
 from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.autoregressive import (
     cudagraph_utils as spec_cudagraph_utils,
@@ -393,6 +394,7 @@ def _make_spec_decode_manager(
     max_num_seqs: int = 8,
     use_kda_recoverssm: bool = False,
     varlen_decode: bool = False,
+    mode: CUDAGraphMode = CUDAGraphMode.FULL_AND_PIECEWISE,
 ) -> gpu_cudagraph_utils.CudaGraphManager:
     if num_speculative_tokens is None:
         num_speculative_tokens = decode_query_len - 1
@@ -416,7 +418,7 @@ def _make_spec_decode_manager(
     manager = gpu_cudagraph_utils.CudaGraphManager(
         vllm_config=vllm_config,
         device=torch.device("cpu"),
-        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        cudagraph_mode=mode,
         decode_query_lens=VllmConfig.get_decode_cudagraph_query_lens(
             vllm_config, decode_query_len
         ),
@@ -424,6 +426,59 @@ def _make_spec_decode_manager(
     )
     manager._graphs_captured = True
     return manager
+
+
+@pytest.mark.parametrize(("query_len", "num_reqs"), [(3, 2), (4, 1)])
+def test_pcp_draft_prefill_preserves_target_stride(monkeypatch, query_len, num_reqs):
+    device = torch.device("cpu")
+    target = _make_spec_decode_manager(monkeypatch, query_len)
+    draft = _make_spec_decode_manager(
+        monkeypatch, query_len, mode=CUDAGraphMode.PIECEWISE
+    )
+    batch = InputBatch.make_dummy(
+        num_reqs, num_reqs * query_len, InputBuffers(2, 8, device)
+    )
+    pcp = PCPManager(
+        2, 1, device, shard_decode_requests=True, max_num_reqs=2, max_num_tokens=8
+    )
+    nreqs, ntokens = pcp.get_dispatch_size(
+        batch.num_scheduled_tokens, batch.is_prefilling_np
+    )
+    with skip_dp_coordination():
+        desc, sync = dispatch_cg_and_sync_dp(
+            target,
+            nreqs,
+            ntokens,
+            query_len,
+            dp_size=2,
+            dp_rank=0,
+            num_reqs_for_dp=batch.num_reqs,
+        )
+    assert desc.cg_mode == CUDAGraphMode.FULL and desc.num_reqs == 1
+    assert sync is not None and sync.num_reqs == num_reqs
+    local = pcp.partition_batch(batch, desc)
+    pcp.prepare_draft_prefill(batch, torch.ones_like(batch.input_ids))
+    # Rank 1 has only padding when rank 0 owns the sole request.
+    assert local.max_query_len == query_len
+    assert local.input_ids.tolist() == [num_reqs - 1] * query_len
+    slots = pcp._convert_to_gathered_slot_mappings(torch.arange(batch.num_tokens)[None])
+    # A 3-token target would round up to a 4-token draft graph on each rank.
+    assert draft.dispatch(num_reqs, query_len, query_len, 0).num_tokens == 4
+    draft_desc, draft_sync = dispatch_cg_and_sync_dp(
+        draft,
+        batch.num_reqs,
+        local.num_tokens_after_padding,
+        query_len,
+        dp_size=2,
+        dp_rank=0,
+        dp_sync_state=sync,
+        allow_padding=False,
+    )
+    expected = CUDAGraphMode.NONE if query_len == 3 else CUDAGraphMode.PIECEWISE
+    assert draft_desc.cg_mode == expected
+    assert draft_desc.num_tokens * pcp.pcp_world_size == slots.shape[1] == 2 * query_len
+    assert draft_sync is not None
+    assert draft_sync.num_tokens_across_dp.tolist() == [query_len, query_len]
 
 
 @pytest.mark.parametrize("decode_query_len", [1, 3])
