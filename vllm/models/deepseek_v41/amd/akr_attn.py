@@ -16,11 +16,17 @@ Routes:
   of a kv-source layer in one launch (`attention.compressor_insert`).
 - `rope_insert`: q RoPE + fp8 cast and the KV RoPE + fp8 SWA insert, for a
   plain per-tensor fp8 KV cache (`attention.rope_fp8_kv_insert`).
+- `wq_b_rope`: the attention wq_b on `norm_dual`'s MXFP8 rows with the q RoPE +
+  fp8 cast in its epilogue, then the KV RoPE + fp8 SWA insert
+  (`attention.mxfp8_q_rope_fp8_kv_insert`); replaces `wq_b` + `rope_insert`
+  where it serves. `norm_dual` then also writes the scales in the GEMM's
+  shuffled layout, carried with its rows (`ShuffledScaleActivation`).
 
 Every function returns None (or False) without any work done where the route
 does not serve the call, and the caller runs the stock code.
 """
 
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -40,6 +46,7 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
 # the routes this module binds; `create` also serves akr_indexer's and akr_mla's
 INPUT_ROUTES = (
     "rope_insert",
+    "wq_b_rope",
     "norm_dual",
     "compressor",
     "kv_score",
@@ -47,6 +54,17 @@ INPUT_ROUTES = (
     "wq_b",
 )
 _ROUTES = (*INPUT_ROUTES, "indexer", "sparse_mla", "wo_a", "wo_b")
+
+
+@dataclass(slots=True)
+class ShuffledScaleActivation(QuantizedActivation):
+    """`norm_dual`'s MXFP8 rows that also carry their E8M0 scales in the
+    shuffled layout route `wq_b_rope`'s GEMM reads
+    (`[ceil(rows / 32) * 32, K / 32]`). Every other consumer takes it as the
+    plain `QuantizedActivation` it is."""
+
+    # keyword-only, so it can follow defaulted fields of QuantizedActivation
+    scale_shuffled: torch.Tensor = field(kw_only=True)
 
 
 class LayerState:
@@ -57,6 +75,10 @@ class LayerState:
         self.rope_insert = (
             layer._plain_fp8_kv and not layer.use_pcp and ROUTES.on("rope_insert")
         )
+        self.wq_b_rope_on = (
+            layer._plain_fp8_kv and not layer.use_pcp and ROUTES.on("wq_b_rope")
+        )
+        self.wq_b_rope: Any = None  # the prepared handle, bound at load
         # both wq_b linears take MXFP8 input (decided on the first call)
         self.norm_dual: bool | None = None
         self.dense_gemm: Any = None  # fused wq_a + wkv
@@ -161,13 +183,23 @@ def norm_dual(layer, qr_kv: torch.Tensor):
         return None
     # The scales as the first rows of a buffer with a multiple of 32 rows, which
     # the wq_b entry moves to its layout in one launch.
+    padded = (m + 31) // 32 * 32
     scale = torch.empty(
-        ((m + 31) // 32 * 32, layer.q_lora_rank // 32),
-        dtype=torch.uint8,
-        device=qr_kv.device,
+        (padded, layer.q_lora_rank // 32), dtype=torch.uint8, device=qr_kv.device
     )[:m]
-    codes, scale, kv_out = rmsnorm_dual_mxfp8(*args, scale=scale)
-    return quant_activation(codes, scale, qr_kv.dtype), kv_out
+    kw = {}
+    if st.wq_b_rope is not None:
+        # route `wq_b_rope` reads the scales in its GEMM's shuffled layout
+        kw["scale_shuffled"] = torch.empty(
+            (padded, layer.q_lora_rank // 32), dtype=torch.uint8, device=qr_kv.device
+        )
+    codes, scale, kv_out = rmsnorm_dual_mxfp8(*args, scale=scale, **kw)
+    qr = quant_activation(codes, scale, qr_kv.dtype)
+    if kw:
+        qr = ShuffledScaleActivation(
+            codes, scale, qr.orig_dtype, qr.orig_shape, qr.quant_key, **kw
+        )
+    return qr, kv_out
 
 
 # ---------------------------------------------------------------- kv_score
@@ -315,6 +347,53 @@ def rope_insert(layer, q, kv, positions, attn_metadata) -> torch.Tensor | None:
     return q_fp8
 
 
+# ---------------------------------------------------------------- wq_b_rope
+
+
+def wq_b_rope_insert(layer, qr, kv, positions, attn_metadata) -> torch.Tensor | None:
+    """fp8 q `[T, H, D]` from `norm_dual`'s MXFP8 rows, having inserted the fp8
+    KV rows; None for the stock wq_b + `_fused_qnorm_rope_kv_insert`."""
+    handle = layer.akr.wq_b_rope
+    if (
+        handle is None
+        or not isinstance(qr, ShuffledScaleActivation)
+        or not decode_rows(qr.data.shape[0])
+    ):
+        return None
+    m = qr.data.shape[0]
+    swa_md = attn_metadata.get(layer.swa_cache_layer.prefix)
+    cache = layer.swa_cache_layer.kv_cache
+    if (
+        swa_md is None
+        or cache.dtype != torch.float8_e4m3fn
+        or not kv.is_contiguous()
+        or swa_md.slot_mapping.numel() < m
+        or swa_md.slot_mapping.dtype != torch.int64
+    ):
+        return None
+    q_fp8 = torch.empty(
+        (m, layer.n_local_heads, layer.head_dim),
+        dtype=torch.float8_e4m3fn,
+        device=kv.device,
+    )
+    args = (
+        qr.data,
+        qr.scale_shuffled,
+        kv,
+        q_fp8,
+        cache,
+        swa_md.slot_mapping,
+        positions,
+        layer.rotary_emb.cos_sin_cache,
+        layer._flashinfer_fp8_kv_scale,
+        layer._flashinfer_fp8_q_scale_inv,
+    )
+    if not covered("mxfp8_q_rope_fp8_kv_insert", handle.blocker(*args)):
+        return None
+    handle(*args)
+    return q_fp8
+
+
 # ---------------------------------------------------------------- load
 
 
@@ -337,6 +416,8 @@ def post_load(model, draft: bool) -> None:
         st, ind, comp = layer.akr, layer.indexer, layer.compressor
         if ROUTES.on("wq_b"):
             st.wq_b = prepared("wq_b", mxfp8_linear(layer.wq_b))
+        if st.wq_b_rope_on:
+            st.wq_b_rope = prepared("wq_b_rope", _prepare_wq_b_rope(layer))
         if ROUTES.on("dense_gemm"):
             st.dense_gemm = prepared("dense_gemm", mxfp8_linear(layer.fused_wqa_wkv))
             if ind is not None:
@@ -356,6 +437,33 @@ def post_load(model, draft: bool) -> None:
             comp.akr.wk = compressor_shuffle_wk(ind.wk.weight.data)
     if layers and ROUTES.on("norm_dual"):
         layer = layers[0]
+        # the variant that also writes route `wq_b_rope`'s shuffled scales
+        shuffled = any(lay.akr.wq_b_rope is not None for lay in layers)
         warmup_rmsnorm_dual_mxfp8(
-            layer.q_lora_rank, layer.head_dim, layer.q_norm.weight.device
+            layer.q_lora_rank,
+            layer.head_dim,
+            layer.q_norm.weight.device,
+            **({"shuffled": True} if shuffled else {}),
         )
+
+
+def _prepare_wq_b_rope(layer) -> Any:
+    """`attention.prepare_mxfp8_q_rope_fp8_kv_insert` on the stock wq_b's
+    MXFP8 weight (its preshuffled weight as is): the handle or the reason."""
+    from vllm.models.deepseek_v41.amd.akr_routes import stock_mxfp8
+
+    try:
+        from amd_kernels.attention import prepare_mxfp8_q_rope_fp8_kv_insert
+    except ImportError:
+        return "amd_kernels has no mxfp8_q_rope_fp8_kv_insert"
+    stock = stock_mxfp8(layer.wq_b)
+    if stock is None:
+        return "wq_b is not a ROCm MXFP8 linear"
+    w, scale, shuffled = stock
+    return prepare_mxfp8_q_rope_fp8_kv_insert(
+        w,
+        scale,
+        heads=layer.n_local_heads,
+        rotary_dim=layer.rotary_emb.cos_sin_cache.shape[1],
+        weight_preshuffled=shuffled,
+    )

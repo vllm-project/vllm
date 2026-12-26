@@ -11,6 +11,7 @@ These tests cover:
   F) Indexer fused two-stage Triton kernel: head=512 cr>=128 (no-overlap)
 """
 
+import functools
 import importlib
 import math
 from types import SimpleNamespace
@@ -1525,6 +1526,9 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
         _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
         _sparse_indexer_and_attn=lambda *args: None,
     )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
+    )
     rows = torch.zeros(2, 4)
     positions = torch.arange(2)
     with override_forward_context(ForwardContext({}, metadata, {})):
@@ -1633,6 +1637,9 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         _wq_b_proj=lambda qr, scale: qr.clone(),
         _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
         _sparse_indexer_and_attn=observe,
+    )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
     )
 
     def run():
@@ -3381,6 +3388,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch, projects):
     """
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 
     torch.manual_seed(43)
@@ -3470,6 +3478,9 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch, projects):
         _wq_b_proj=wq_b,
         _fused_qnorm_rope_kv_insert=qnorm_insert,
     )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
+    )
 
     context = ForwardContext({}, {}, {})
     with override_forward_context(context):
@@ -3511,6 +3522,7 @@ def test_v41_rocm_csa2_reindex_pipeline(projects):
     """_forward_csa2_reindex: serial projections, then SWA q path vs q-side."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 
     torch.manual_seed(45)
     num_tokens = 19
@@ -3574,6 +3586,9 @@ def test_v41_rocm_csa2_reindex_pipeline(projects):
         _split_qkv_and_norm=lambda qr_kv_: (qr, None, kv),
         _wq_b_proj=wq_b,
         _fused_qnorm_rope_kv_insert=qnorm_insert,
+    )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
     )
 
     context = ForwardContext({}, {}, {})
