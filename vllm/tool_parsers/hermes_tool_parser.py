@@ -229,16 +229,11 @@ class Hermes2ProToolParser(ToolParser):
 
             for i, (tc_json, is_complete) in enumerate(tool_call_jsons):
                 if i >= len(self.prev_tool_call_arr):
-                    self.prev_tool_call_arr.append({})
-                    self.streamed_args_for_tool.append("")
-
-                # Stream back tool name.
-                if "name" not in self.prev_tool_call_arr[i]:
                     name = self._extract_tool_name(tc_json)
                     if not name:
-                        # Can't skip to tool i+1 if i isn't ready
                         break
-                    self.prev_tool_call_arr[i]["name"] = name
+                    self.prev_tool_call_arr.append({"name": name})
+                    self.streamed_args_for_tool.append("")
                     tool_call_deltas.append(
                         DeltaToolCall(
                             index=i,

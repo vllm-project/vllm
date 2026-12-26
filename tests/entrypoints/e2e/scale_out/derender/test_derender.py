@@ -1547,6 +1547,46 @@ async def test_e2e_parsed_tool_call(parser_client, parser_tokenizer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_hermes_cut_second_name(parser_client, parser_tokenizer, finish_reason):
+    """Finalizing a cut name must not append arguments to the previous call."""
+    messages = [{"role": "user", "content": "Weather in Paris?"}]
+    prompt = await _e2e_render_chat(parser_client, PARSER_MODEL, messages)
+    output = (
+        '</think><tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}'
+        '</tool_call><tool_call>{"name":"get'
+    )
+    ids = _encode(parser_tokenizer, output)
+    resp = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": PARSER_MODEL,
+            "prompt_token_ids": prompt["token_ids"],
+            "chat_request": {
+                "model": PARSER_MODEL,
+                "messages": messages,
+                "tools": _E2E_TOOLS,
+            },
+            "stream": True,
+            "generate_chunk": _make_generate_response(ids, finish_reason=finish_reason),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    choice = resp.json()["chunk"]["choices"][0]
+    assert choice["finish_reason"] == (
+        "length" if finish_reason == "length" else "tool_calls"
+    )
+    assert not choice["delta"].get("content")
+    calls = choice["delta"]["tool_calls"]
+    assert {call["index"] for call in calls} == {0}
+    functions = [call["function"] for call in calls]
+    assert [f["name"] for f in functions if f.get("name")] == ["get_weather"]
+    assert json.loads("".join(f.get("arguments") or "" for f in functions)) == {
+        "city": "Paris"
+    }
+
+
+@pytest.mark.asyncio
 async def test_hermes_tool_tag_in_prose(parser_client, parser_tokenizer):
     text = "Wrap each call in a <tool_call> tag, then close it."
     ids = _encode(parser_tokenizer, "</think>" + text)
