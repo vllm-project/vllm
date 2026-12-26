@@ -17,6 +17,10 @@ from transformers.tokenization_utils_base import (
 )
 
 from vllm.multimodal.image import convert_image_mode
+from vllm.transformers_utils.tokenizer import (
+    InvalidTokenizerConfig,
+    validate_tokenizer_config,
+)
 
 __all__ = ["Moondream3Processor"]
 
@@ -186,6 +190,7 @@ class Moondream3Processor(ProcessorMixin):
         super().__init__(tokenizer, chat_template=chat_template)
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(
         cls,
         pretrained_model_name_or_path,
@@ -231,6 +236,8 @@ class Moondream3Processor(ProcessorMixin):
         def load_tokenizer(repo_or_path):
             try:
                 return AutoTokenizer.from_pretrained(repo_or_path, **tokenizer_kwargs)
+            except InvalidTokenizerConfig:
+                raise
             except Exception:
                 tokenizer_file = cached_file(
                     repo_or_path,
@@ -250,6 +257,8 @@ class Moondream3Processor(ProcessorMixin):
             # back to moondream's dedicated tokenizer repository.
             try:
                 tokenizer = load_tokenizer(pretrained_model_name_or_path)
+            except InvalidTokenizerConfig:
+                raise
             except Exception:
                 tokenizer = load_tokenizer(cls._tokenizer_repo)
 

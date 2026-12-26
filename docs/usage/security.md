@@ -500,6 +500,13 @@ An attacker who can reach the gRPC port can:
 - Consider deploying the gRPC interface on a dedicated internal network interface
 - With KV cache events and `--grpc-port` both enabled, the Rust frontend also has each engine publish them on private addresses: IPC sockets when every engine it connects to runs on its node, and otherwise a TCP port on each engine's node IP (under `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes). Restrict those ports like the gRPC port; they carry the same token IDs
 
+## Tokenizer Repository Files
+
+Tokenizer loading rejects non-empty `init_inputs` and string file arguments
+(`vocab`, `merges`, `vocab_file`, `merges_file`, `tokenizer_file`, and
+`gguf_file`) in a repository's `tokenizer_config.json`. Store tokenizer
+assets as repository files so Transformers resolves their paths.
+
 ## Cache Directory Security
 
 vLLM assumes that its cache directories are **private and trusted**. Cache contents are loaded without cryptographic integrity verification, including formats that support arbitrary code execution. If an untrusted user or process can write to vLLM's cache directories, they may be able to crash vLLM or cause it to execute arbitrary code.

@@ -881,6 +881,7 @@ steps:
   timeout_in_minutes: 35
   source_file_dependencies: &cpu-async-engine-deps
   - vllm/assets/
+  - vllm/benchmarks/datasets/create_txt_slices_dataset.py
   - vllm/config/
   - vllm/device_allocator/
   - vllm/connections.py
@@ -902,6 +903,10 @@ steps:
   - vllm/logprobs.py
   - vllm/model_executor/layers/quantization/quark/
   - vllm/model_executor/model_loader/tensorizer.py
+  - vllm/model_executor/models/funaudiochat.py
+  - vllm/model_executor/models/llava_onevision2.py
+  - vllm/models/deepseek_v41/common/engram.py
+  - vllm/models/mistral/clipstral/processing.py
   - vllm/models/muse_spark/
   - vllm/multimodal/
   - vllm/outputs.py
@@ -985,6 +990,7 @@ steps:
   commands:
   - pytest -v -s -m 'cpu_test' tests/multimodal
   - pytest -v -s tests/config
+  - pytest -v -s tests/tokenizers_/test_hf.py
   - >-
     pytest -v -s
     tests/test_pcp_dp.py

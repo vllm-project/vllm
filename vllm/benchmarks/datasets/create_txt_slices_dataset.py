@@ -38,6 +38,7 @@ import numpy as np
 from transformers import AutoTokenizer
 
 from vllm.benchmarks.datasets.utils import RangeRatio, get_sampling_params
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 logger = logging.getLogger(__name__)
@@ -66,9 +67,10 @@ def create_txt_slices_jsonl(
 ) -> None:
     """Read *input_path*, slice it into prompts, and write JSONL to
     *output_path*."""
-    tokenizer = AutoTokenizer.from_pretrained(
-        tokenizer_name, trust_remote_code=trust_remote_code
-    )
+    with validate_tokenizer_config():
+        tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_name, trust_remote_code=trust_remote_code
+        )
 
     text = load_text(input_path)
     if not text:
