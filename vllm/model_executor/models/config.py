@@ -2350,6 +2350,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
     "Inkling2ForConditionalGeneration": Inkling2Config,
     "Inkling2LoopForConditionalGeneration": Inkling2Config,
+    "InternS2MobiusForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "InternS2PreviewForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
