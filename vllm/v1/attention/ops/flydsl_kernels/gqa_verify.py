@@ -138,6 +138,17 @@ def _half(vec4, hi):
     )
 
 
+def _pair_sum(pair, acc):
+    """Add both BF16 values of the i32 `pair` to `acc`, in FP32."""
+    a, ones = (
+        _raw(fx.Vector.from_elements([x], fx.Int32).bitcast(fx.BFloat16))
+        for x in (pair, fx.Int32(0x3F803F80))
+    )
+    return fx.Float32(
+        _rocdl.fdot2_f32_bf16(T.f32, a, ones, _raw(acc), clamp=False).result
+    )
+
+
 def _max4(vec):
     return arith.maximumf(
         arith.maximumf(_raw(vec[0]), _raw(vec[1])),
@@ -551,16 +562,17 @@ def _launcher(
                             fx.Float32(fx.rocdl.exp2(T.f32, _raw(z[j])))
                             for j in range(2)
                         )
-                t = fx.Vector.from_elements(
-                    ps[:4], fx.Float32
-                ) + fx.Vector.from_elements(ps[4:], fx.Float32)
-                l_out.append(
-                    _raw(
-                        fx.Vector(l_run[nt], shape=2, dtype=fx.Float32)
-                        + (_half(t, False) + _half(t, True))
-                    )
-                )
-                pf.append(_raw(fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)))
+                p16 = fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)
+                pf.append(_raw(p16))
+                # l sums the rounded P: where one key holds most of the weight, its
+                # rounding error cancels in O / l
+                pairs = p16.bitcast(fx.Int32)
+                l_prev = fx.Vector(l_run[nt], shape=2, dtype=fx.Float32)
+                l_pair = [
+                    _pair_sum(pairs[i + 2], _pair_sum(pairs[i], l_prev[i]))
+                    for i in range_constexpr(2)
+                ]
+                l_out.append(_raw(fx.Vector.from_elements(l_pair, fx.Float32)))
             # O^T += V^T P^T, V^T fragments read transposed from LDS just in time
             out = [_raw(x) for x in o_acc]
             kp = g * 8 + li // 2
