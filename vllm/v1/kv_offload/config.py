@@ -127,6 +127,8 @@ class OffloadingParallelConfig:
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
+    # Number of layers with KV in each pipeline stage, by PP rank.
+    layers_per_stage: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

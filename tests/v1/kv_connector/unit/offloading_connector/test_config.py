@@ -463,6 +463,7 @@ def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
     for kv_cache_config in (scheduler_config, *worker_configs):
         offloading_config = build_offloading_config(config, kv_cache_config)
         assert offloading_config.worker_kv_bytes_per_block == largest
+        assert offloading_config.parallel.layers_per_stage == stage_layers
 
 
 def test_offloading_skips_scratch_group():
