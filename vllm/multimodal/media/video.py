@@ -173,7 +173,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             # Charge what the decoder did not charge up front, e.g. a custom
             # loader or frames a loader duplicated after decoding.
             frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
-        return MediaWithBytes(video, data, self._io_config())
+        return MediaWithBytes(video, data, self._io_config(), decoded_budget=budget)
 
     def load_base64(
         self, media_type: str, data: str
@@ -265,6 +265,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
                         ),
                     }
                 ),
+                decoded_budget=budget,
             )
 
         return self.load_bytes(pybase64.b64decode(data, validate=True))

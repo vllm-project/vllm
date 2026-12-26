@@ -738,7 +738,12 @@ class MultiModalDataParser:
         if isinstance(video, MediaWithBytes):
             new_video, metadata = self._get_video_with_metadata(video.media)
             return (
-                MediaWithBytes(new_video, video.original_bytes, video.io_config),
+                MediaWithBytes(
+                    new_video,
+                    video.original_bytes,
+                    video.io_config,
+                    decoded_budget=video.decoded_budget,
+                ),
                 metadata,
             )
         if isinstance(video, tuple):
