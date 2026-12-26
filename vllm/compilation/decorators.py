@@ -299,6 +299,8 @@ def _try_load_aot_compiled_fn(
             with (
                 set_current_vllm_config(model.vllm_config),
                 open(aot_compilation_path, "rb") as f,
+                # Mega artifacts restore Inductor partitions during deserialization.
+                maybe_use_cudagraph_partition_wrapper(model.vllm_config),
             ):
                 loaded_fn = torch.compiler.load_compiled_function(
                     f, f_globals=model.forward.__globals__
@@ -787,11 +789,9 @@ def maybe_use_cudagraph_partition_wrapper(
         torch._inductor.utils.set_customized_partition_wrappers(
             customized_cudagraph_wrapper
         )
-
-    yield
-
-    if (
-        compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
-        and compilation_config.use_inductor_graph_partition
-    ):
-        torch._inductor.utils.set_customized_partition_wrappers(None)
+        try:
+            yield
+        finally:
+            torch._inductor.utils.set_customized_partition_wrappers(None)
+    else:
+        yield

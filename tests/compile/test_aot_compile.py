@@ -481,6 +481,53 @@ def test_partition_wrapper_applied_on_aot_load(
         )
 
 
+@pytest.mark.parametrize("mega_artifact", ["0", "1"])
+def test_piecewise_cudagraph_on_aot_load(
+    monkeypatch: pytest.MonkeyPatch, vllm_tmp_cache: Path, mega_artifact: str
+):
+    """Reloaded Inductor partitions must capture and replay CUDA graphs."""
+    from vllm.config import CUDAGraphMode
+
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_artifact)
+
+    def make_config():
+        return VllmConfig(
+            compilation_config=CompilationConfig(
+                mode=CompilationMode.VLLM_COMPILE,
+                use_inductor_graph_partition=True,
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+            )
+        )
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.ones(10, 10, device="cuda")
+        config = make_config()
+        with use_vllm_config(config):
+            CompiledMod(vllm_config=config)(x)
+
+        disable_envs_cache()
+        monkeypatch.setenv("VLLM_FORCE_AOT_LOAD", "1")
+        config = make_config()
+        with use_vllm_config(config):
+            compiled_mod = CompiledMod(vllm_config=config)
+            compiled_mod(x)
+            assert compiled_mod.was_aot_compile_fn_loaded_from_disk
+
+            with (
+                set_forward_context(
+                    None,
+                    config,
+                    num_tokens=x.shape[0],
+                    cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+                ),
+                compilation_counter.expect(num_cudagraph_captured=1),
+            ):
+                compiled_mod(x)
+                x.fill_(3)
+                torch.testing.assert_close(compiled_mod(x), reference_fn(x))
+
+
 @create_new_process_for_each_test("spawn")
 def test_standalone_compile_correctness():
     """Outputs must match regardless of VLLM_USE_STANDALONE_COMPILE."""
