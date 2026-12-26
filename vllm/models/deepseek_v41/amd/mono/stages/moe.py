@@ -29,8 +29,9 @@ Stages, with TP4's task counts:
             ``RouteShape.ug_groups``; w13 gate / up interleaved a 16-row tile):
             the MXFP4 x MXFP8 GEMV, a wave the gate and up 16-row tiles of one
             32-row scale block over a half (the draft's: a quarter) of K (each
-            B operand from LDS read once for both), the slices summed
-            pairwise; then its epilogue:
+            B operand from LDS read once for both) -- or one of the two tiles
+            over a half of K (``RouteShape.ug_wave_tiles``) --, the slices
+            summed pairwise; then its epilogue:
             clamp, silu x up, bf16,
             and the stage-2 input quant to MXFP8 (amax seeded 1e-10, the ceil
             code) -> MID (plain words at device scope, then the task's flag, UGF)
@@ -114,6 +115,7 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
     WAVES,
     first_task,
     pair_layout,
+    wide_tiles,
 )
 from vllm.models.deepseek_v41.amd.mono.common.sync import (
     dense_poll,
@@ -474,15 +476,20 @@ def stage_router(c, task, wvs=None):
         gpu.barrier()
 
 
-# K2's tuned seam at one token tile with the attention's RS / AG
-# (``layer.run_ffn``'s ``sq``): the router tasks on CTAs no seam task holds,
-# which make their x from LIN and the norm's square partials themselves
+# K2's tuned seam of up to two token tiles with the attention's RS / AG, and a
+# gfx942 draft layer's FFN launch's at one token tile (``layer.run_ffn``'s
+# ``sq``): the router tasks on CTAs no seam task holds, which make their x
+# from LIN and the norm's square partials themselves
 def router_sq_ctas(s, ctas, owners):
-    """`router_sq_task`'s CTAs: the seam's gate CTAs (SLICES ..; the sq
-    seam runs its gates on the attention all-reduce's owners, `layer.run_ffn`),
-    those past its norms (SLICES + 2 s ..) to BLOCKS, then those past the
-    `owners` (none of them: an owner's sums end late)."""
-    return s + (BLOCKS - (SLICES + 2 * s)) + (ctas - (BLOCKS + owners))
+    """`router_sq_task`'s CTAs: the seam's gate CTAs (SLICES ..) where there
+    are `owners` (K2's sq seam runs its gates on the attention all-reduce's
+    owners, `layer.run_ffn`; the FFN launch's, without owners, on these),
+    those past its norms (SLICES + 2 s ..) to BLOCKS, those past the `owners`,
+    then the owners past the route's and the gates' 2 s (last: an owner's
+    sums end late)."""
+    g = s if owners else 0
+    free = g + (BLOCKS - (SLICES + 2 * s)) + (ctas - (BLOCKS + owners))
+    return free + max(owners - 2 * s, 0)
 
 
 def router_sq_task(bid, n, s, ctas, owners):
@@ -491,26 +498,34 @@ def router_sq_task(bid, n, s, ctas, owners):
     a1 = SLICES + 2 * s
     n1 = BLOCKS - a1
     a2 = BLOCKS + owners
+    g = s if owners else 0
     assert 0 < n <= router_sq_ctas(s, ctas, owners), (n, s, ctas, owners)
     r = bid - SLICES
-    r = (bid >= a1).select(bid - a1 + s, r)
-    r = (bid >= a2).select(bid - a2 + s + n1, r)
+    r = (bid >= a1).select(bid - a1 + g, r)
+    r = (bid >= a2).select(bid - a2 + g + n1, r)
     ok = (
         (bid >= SLICES)
-        & ((bid < SLICES + s) | (bid >= a1))
+        & ((bid < SLICES + g) | (bid >= a1))
         & ((bid < BLOCKS) | (bid >= a2))
         & (r < n)
     )
+    n3 = g + n1 + ctas - a2
+    if n > n3:
+        # the tasks past those CTAs' share: on the first owners past the gates'
+        a3 = BLOCKS + 2 * s
+        own = (bid >= a3) & (bid < a3 + n - n3)
+        return (ok | own).select(own.select(bid - a3 + n3, r), fx.Int32(1 << 20))
     return ok.select(r, fx.Int32(1 << 20))
 
 
 def router_sq_tasks(c):
-    """The tasks of `run_moe`'s sq router: a tile of a K part each, a task at
-    most a CTA (`router_sq_ctas`)."""
+    """The tasks of `run_moe`'s sq router: a tile of a K part each, with every
+    token (not `RouteShape.router_tasks`' token groups), a task at most a CTA
+    (`router_sq_ctas`)."""
     s, rs = c["S"], c["rs"]
-    assert rs.router_tasks == rs.experts // ROWS * ROUTER_PARTS
-    assert rs.router_tasks <= router_sq_ctas(s, rs.ctas, c["rs_owners"])
-    return rs.router_tasks
+    n = rs.experts // ROWS * ROUTER_PARTS
+    assert n <= router_sq_ctas(s, rs.ctas, c["rs_owners"])
+    return n
 
 
 ROUTER_SQ_KSTEPS = HIDDEN // 32 // WAVES // ROUTER_PARTS  # a wave's K steps a tile
@@ -647,11 +662,12 @@ def row16_sum(x):
 
 @traced
 def stage_router_sq(c, task, wvs, nwv):
-    """`stage_router` of K2's `sq` seam (one token tile; `wvs`, `nwv`: the
-    gate and norm weights, `router_sq_early`): the part's x made
-    here from the layer input (LIN) and the norm's square partials (NSQ,
-    `seam.stage_reduce_slice_sq`), one hop past the slices. Each wave sums a
-    token's 64 partials in the norm's remaining butterfly levels -> its rstd
+    """`stage_router` of K2's `sq` seam (every token in one task, an MFMA's 16
+    at most; `wvs`, `nwv`: the gate and norm weights, `router_sq_early`): the
+    part's x made here from the layer input (LIN) and the norm's square
+    partials (NSQ, `seam.stage_reduce_slice_sq`), one hop past the slices. A
+    wave sums the 64 partials of token wave (and of wave + WAVES) in the
+    norm's remaining butterfly levels -> its rstd
     (`seam.stage_norm`'s, bit for bit); every thread then normalizes 8
     columns of a token at a time as the norm does (bf16((x rstd) w)) into LDS
     (a token a row), where the waves read their MFMA operands: a wave the
@@ -704,32 +720,37 @@ def stage_router_sq(c, task, wvs, nwv):
     )
     pk = fx.min(lane, kp // SLICE_COLS - 1) * SLICE_COLS + SLICE_COLS - 4
     poll([(lin, ((s - 1) * HIDDEN + part * kp + pk) // 2, 1)])
-    specs = [(nsq, fx.min(wave, s - 1) * SQ_TASKS + lane, 1)]
+    # the tokens whose rstd this wave makes
+    wts = [wave] + [wave + WAVES * k for k in range(1, -(-s // WAVES))]
+    specs = [(nsq, fx.min(wt, s - 1) * SQ_TASKS + lane, 1) for wt in wts]
     for i in range_constexpr(len(chs)):
         at = (tcs[i] * HIDDEN + cols[i]) // 2
         specs += [(lin, at, 2), (lin, at + 2, 2)]
     got = poll(specs)
-    # the norm's levels: a 16-lane row a wave's sum (butterfly), then
-    # (W0 + W1) + (W2 + W3) of the rows' (lanes 0, 16, 32, 48)
-    rows = row16_sum(got[0][0].bitcast(fx.Float32))
-    wsum = [
-        fx.Int32(
-            rocdl.readlane(
-                T.i32, rows.bitcast(fx.Int32).ir_value(), fx.Int32(16 * k).ir_value()
-            )
-        ).bitcast(fx.Float32)
-        for k in range(4)
-    ]
-    tot = (wsum[0] + wsum[1]) + (wsum[2] + wsum[3])
-    rstd = hw_rsq(fma_f32(tot, fx.Float32(1.0 / HIDDEN), fx.Float32(EPS)))
-    if (lane == 0) & (wave < s):
-        fx.ptr_store(rstd, rr + wave)
+    for k in range_constexpr(len(wts)):
+        # the norm's levels: a 16-lane row a wave's sum (butterfly), then
+        # (W0 + W1) + (W2 + W3) of the rows' (lanes 0, 16, 32, 48)
+        rows = row16_sum(got[k][0].bitcast(fx.Float32))
+        wsum = [
+            fx.Int32(
+                rocdl.readlane(
+                    T.i32,
+                    rows.bitcast(fx.Int32).ir_value(),
+                    fx.Int32(16 * q).ir_value(),
+                )
+            ).bitcast(fx.Float32)
+            for q in range(4)
+        ]
+        tot = (wsum[0] + wsum[1]) + (wsum[2] + wsum[3])
+        rstd = hw_rsq(fma_f32(tot, fx.Float32(1.0 / HIDDEN), fx.Float32(EPS)))
+        if (lane == 0) & (wts[k] < s):
+            fx.ptr_store(rstd, rr + wts[k])
     gpu.barrier()
     # every chunk's rstd read in flight before the first waits
     rv = [fx.ptr_load(rr + tcs[i]) for i in range(len(chs))]
     for i in range_constexpr(len(chs)):
         r = rv[i]
-        words = got[1 + 2 * i] + got[2 + 2 * i]
+        words = got[len(wts) + 2 * i] + got[len(wts) + 1 + 2 * i]
         xs = []
         for k in range_constexpr(4):
             xs += [bf_lo(words[k]), bf_hi(words[k])]
@@ -1240,7 +1261,8 @@ def load_route(c, tab):
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     rs = c["rs"]
     if const_expr(c.get("route_fast", False)):
-        # K2 at TP8, one token tile: every pick fits a wave
+        # the sq seam (K2 at TP8, a draft layer's FFN launch beside it), one
+        # token tile: every pick fits a wave
         route_table_one(c, tab)
         return
     # TP8: the prefix sums and lane 63's values without LDS round trips
@@ -1817,7 +1839,9 @@ def take_ug_task(c):
     (`ugq`, a word a tag, counting from 0): the CTAs that ran a shared,
     router or route task come to it late and so take fewer, where a fixed
     placement gave every CTA the same count and down waited on theirs. A
-    task's result is the same whichever CTA runs it."""
+    task's result is the same whichever CTA runs it. gfx942's fast build at
+    one token tile takes its first round here too (`run_moe`): each CTA one
+    number, so the numbers are a permutation of the CTAs."""
     if c["tid"] == 0:
         at = c["ugq"].value + fx.Int64(c["tag"] * 4)
         ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), at)
@@ -1866,7 +1890,8 @@ def ug_wave_pair(c, part0):
     wave / 2 % slices (`gemv_fp4_pair`): (p, 2 b, ks, whether the group is in
     the real width)."""
     wave, slices, tuned = c["wave"], c["rs"].ug_k_slices, c["rs"].tuned
-    p = udiv(wave, 2 * slices, tuned)
+    # (`ug_wave_tiles` 1: one group, and these bits of the wave its tile)
+    p = 0 if c["rs"].ug_wave_tiles == 1 else udiv(wave, 2 * slices, tuned)
     b = (part0 + p) * 2 + umod(wave, 2, tuned)
     two_b = 2 * b
     return (
@@ -1875,6 +1900,12 @@ def ug_wave_pair(c, part0):
         umod(udiv(wave, 2, tuned), slices, tuned),
         part0 + p < c["d"].inter_real // UG_PART,
     )
+
+
+def ug_wave_tile(c):
+    """At `RouteShape.ug_wave_tiles` 1, the wave's tile of its pair (0: the
+    pair's first, 1: its second). Wave-uniform."""
+    return udiv(c["wave"], 2 * c["rs"].ug_k_slices, c["rs"].tuned)
 
 
 def ug_red_slot(rs, p, bb, ks, t):
@@ -1938,9 +1969,10 @@ def ug_pass(c, e, part0, first, count, col):
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     a, d, rs = c["args"], c["d"], c["rs"]
     p, rg0, ks, real = ug_wave_pair(c, part0)
+    tiles = rs.ug_wave_tiles
     # a group past the real width (the padding to inter) has zero weights:
     # its GEMV is zero unread, and the epilogue still writes its zero MID
-    acc = fx.Vector.filled(8, 0.0, fx.Float32)
+    acc = fx.Vector.filled(4 * tiles, 0.0, fx.Float32)
     if const_expr(GFX942):
         gemv_942 = gemv_fp4_pair_fast if rs.fast else gemv_fp4_pair_942
         if real:
@@ -1974,8 +2006,12 @@ def ug_pass(c, e, part0, first, count, col):
             HIDDEN // 32,
             col,
         )
-    for t in range_constexpr(2):
-        slot = ug_red_slot(rs, p, umod(wave, 2, rs.tuned), ks, t)
+    for t in range_constexpr(tiles):
+        # (one tile a wave: its own of the pair, to the slot the epilogue
+        # reads it from, `ug_gate_up_942`)
+        slot = ug_red_slot(
+            rs, p, umod(wave, 2, rs.tuned), ks, t if tiles == 2 else ug_wave_tile(c)
+        )
         fx.ptr_store(
             fx.Vector.from_elements([acc[4 * t + q] for q in range(4)], fx.Float32),
             red + (slot * 64 + lane) * 4,
@@ -1992,18 +2028,19 @@ def ug_pass(c, e, part0, first, count, col):
 
 
 @traced
-def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live):
+def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live, ahead=False):
     """MXFP8 rows `token_of(j)`, j < `live` (<= TILE; traced or int), of
     scratch `words_mb` / `codes_mb` into LDS rows j of `xl` / `xsl`:
     the first `live` lanes wait on their token's X8RDY, then plain 16-byte
-    loads (half the bytes of the tagged pairs a poll would read)."""
+    loads (half the bytes of the tagged pairs a poll would read). `ahead`:
+    `load_x8_rows_all` at a traced `live` too."""
     tid = c["tid"]
     if tid < TILE:
         c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
     gpu.barrier()
     tuned = c["rs"].tuned
     batched = tuned or (c["push_bases"] is not None and not GFX942)
-    if const_expr(batched and isinstance(live, int)):
+    if const_expr(ahead or (batched and isinstance(live, int))):
         load_x8_rows_all(c, words_mb, codes_mb, xl, xsl, token_of, live)
         gpu.barrier()
         return
@@ -2030,13 +2067,15 @@ def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live):
 
 @traced
 def load_x8_rows_all(c, words_mb, codes_mb, xl, xsl, token_of, live):
-    """`load_x8_rows` of every token (`live` a Python int): every load
-    issued before the first store, not one round trip a branch in series."""
+    """`load_x8_rows` of every token: every load issued before the first
+    store, not one round trip a branch in series. At a traced `live` a lane
+    past the live rows loads the last one's last quad, unstored."""
     tid = c["tid"]
+    rows = live if isinstance(live, int) else TILE
     got = []
     for mb, width, dst in ((words_mb, X8_WORDS, xl), (codes_mb, HIDDEN // 32, xsl)):
         quads = width // 4
-        for i in range_constexpr(-(-live * quads // THREADS)):
+        for i in range_constexpr(-(-rows * quads // THREADS)):
             q = fx.min(tid + THREADS * i, live * quads - 1)
             at = token_of(udiv(q, quads)) * width + umod(q, quads) * 4
             v = ld_vec(c[mb].value, at, 4, cm=CM_DEV)
@@ -2050,14 +2089,16 @@ def load_x8_rows_all(c, words_mb, codes_mb, xl, xsl, token_of, live):
 def gather_x8r(c, first, count):
     """The X8R rows and codes of the slot's picks first .. first +
     min(count, TILE) into LDS rows 0 .. (only those rows: an ug pass reads a
-    pick's row, the columns past them repeat the last one's)."""
+    pick's row, the columns past them repeat the last one's). gfx942's fast
+    build issues every load before the first store."""
     tab, topk = c["tab"], c["rs"].topk
 
     def token(j):
         pick = c["rs"].pick_at(tab, first + fx.min(j, count - 1))
         return udiv(pick, topk, c["rs"].tuned)
 
-    load_x8_rows(c, "x8r", "x8rs", c["x8rl"], c["x8rsl"], token, fx.min(count, TILE))
+    live = fx.min(count, TILE)
+    load_x8_rows(c, "x8r", "x8rs", c["x8rl"], c["x8rsl"], token, live, c["rs"].fast)
 
 
 @traced
@@ -2140,6 +2181,9 @@ UG_AHEAD_942 = 2
 # both paths in 256 VGPRs at every width.
 UG_FOLD_AHEAD_942 = 2
 UG_EXACT_AHEAD_942 = 1
+# a wave of one tile (`RouteShape.ug_wave_tiles` 1) loads half as much a
+# round: its exact path too holds two rounds in flight
+UG_EXACT_AHEAD_942_ONE = 2
 
 
 def ug_load_bases_942(c, e, n_rows, k, rg0, kb0):
@@ -2159,7 +2203,7 @@ def ug_load_bases_942(c, e, n_rows, k, rg0, kb0):
     return wb, cb
 
 
-def ug_weight_loads_942(c, w, wb, k, r):
+def ug_weight_loads_942(c, w, wb, k, r, tiles=2):
     """gfx942 ug: round r's weight loads (`UG_ROUND_942` K blocks from block
     kb0 + UG_ROUND_942 r, `ug_load_bases_942`' wb) for tiles rg0 and rg0 + 1
     of expert e's MXFP4 weight: [experts * n_rows, k / 2] bytes in
@@ -2167,10 +2211,11 @@ def ug_weight_loads_942(c, w, wb, k, r):
     (`weights942.fp4_fold_encode`). A lane (row lane % 16 of a tile, K chunk
     j = lane / 16) needs a dword a block, the 8 e2m1 of K 32 b + 8 j .. + 8,
     and gets the dwords of 4 blocks with one 16-byte load. The 64 lanes of
-    such a load read 1 KB that is contiguous. Loads only."""
+    such a load read 1 KB that is contiguous. Loads only. `tiles` 1: tile
+    rg0 alone."""
     kd = k // 8
     wds = []
-    for t in range_constexpr(2):
+    for t in range_constexpr(tiles):
         # tile t: 16 rows on; round r: UG_ROUND_942 / 4 steps on
         so = (t * 16 * kd + r * UG_ROUND_942 * 64) * 4
         steps = [
@@ -2200,7 +2245,7 @@ def ug_code_base_942(c, e, n_rows, k, rg0, kb0):
     return fresh(tile_row * (kc // 4) + UG_ROUND_942 * (c["lane"] // 16)) + kb0 * 4
 
 
-def ug_code_loads_942(c, ws, sb, k, r):
+def ug_code_loads_942(c, ws, sb, k, r, tiles=2):
     """The exact path's codes of round r (`ug_weight_loads_942`; sb:
     `ug_code_base_942`): e8m0 codes [experts * n_rows, k / 32] in
     `weights942.codes_tile_rounds` order. A lane loads the round's codes of
@@ -2209,7 +2254,7 @@ def ug_code_loads_942(c, ws, sb, k, r):
     kc = k // 32
     per_row = UG_ROUND_942 // 4
     scs = []
-    for t in range_constexpr(2):
+    for t in range_constexpr(tiles):
         so = (t * 16 * (kc // 4) + r * UG_ROUND_942 * 4) * 4
         words = []
         for h in range_constexpr(per_row):
@@ -2228,13 +2273,13 @@ def ug_code_loads_942(c, ws, sb, k, r):
     return scs
 
 
-def ug_fold_code_loads_942(c, ws, cb, k, r):
+def ug_fold_code_loads_942(c, ws, cb, k, r, tiles=2):
     """The folded path's codes of round r (cb: `ug_load_bases_942`): the
     UG_ROUND_942 codes of the lane's A operand row (row lane % 16 of each
     tile), 8 contiguous bytes of the same `codes_tile_rounds` copy."""
     kc = k // 32
     cws = []
-    for t in range_constexpr(2):
+    for t in range_constexpr(tiles):
         so = (t * 16 * (kc // 4) + r * UG_ROUND_942 * 4) * 4
         v = fx.Vector(
             bo.buffer_load(
@@ -2292,7 +2337,9 @@ def gemv_fp4_pair_fast(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, col):
     A block's B operand and code, read once from LDS, feed both tiles' MFMAs.
     A wave whose 32 rows all have a fold base for its K half runs the folded
     path (`ug_gemv_fold_942`), any other the exact one (`ug_gemv_exact_942`):
-    the same sums, a wave-uniform branch."""
+    the same sums, a wave-uniform branch. At `RouteShape.ug_wave_tiles` 1 the
+    wave runs its own tile of the pair (`ug_wave_tile`: a Vector of 4), on the
+    path both tiles' bases choose."""
     slices = c["rs"].ug_k_slices
     per = k // 32 // slices
     # (a K slice within one K half: one fold base a row)
@@ -2303,21 +2350,28 @@ def gemv_fp4_pair_fast(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, col):
     x_row = lds_row(k // 4)
     assert x_row % 2 == 0, x_row
     xb = col * (x_row // 2)
-    acc = fx.Vector.filled(8, 0.0, fx.Float32)
+    one = c["rs"].ug_wave_tiles == 1
+    acc = fx.Vector.filled(4 if one else 8, 0.0, fx.Float32)
+    rg = rg0 + ug_wave_tile(c) if one else rg0
     # the loads' lane offsets, then the bases, before the bases decide the
     # path; each path loads its own rounds
-    lb = ug_load_bases_942(c, e, n_rows, k, rg0, kb0)
+    lb = ug_load_bases_942(c, e, n_rows, k, rg, kb0)
     ba, bq = ug_fold_bases_942(c, ws, e, n_rows, k, rg0, ks // (slices // 2))
     # every load out before the wait on the bases
     rocdl.sched_barrier(0)
     ba = [fold_base_a(c, a) for a in ba]
-    if ballot((ba[0] == FOLD_NONE) | (ba[1] == FOLD_NONE)) == 0:
+    fold = ballot((ba[0] == FOLD_NONE) | (ba[1] == FOLD_NONE)) == 0
+    if const_expr(one):
+        second = ug_wave_tile(c) != 0
+        ba = [second.select(ba[1], ba[0])]
+        bq = [second.select(bq[1], bq[0])]
+    if fold:
         acc = ug_gemv_fold_942(
-            c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, lb, ba, bq
+            c, w, ws, e, n_rows, k, rg, kb0, xl, xsl, col, xb, lb, ba, bq
         )
     else:
         acc = ug_gemv_exact_942(
-            c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, lb[0]
+            c, w, ws, e, n_rows, k, rg, kb0, xl, xsl, col, xb, lb[0], len(ba)
         )
     return acc
 
@@ -2335,17 +2389,19 @@ def ug_gemv_fold_942(c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, lb, ba,
     per = k // 32 // slices
     rounds = per // UG_ROUND_942
     s_row = lds_row(k // 32)
+    # the wave's tiles: both of the pair, or (`ug_wave_tiles` 1) its own
+    tiles = len(ba)
     # FOLD_T1 - 8 base in every byte: the tables at d = code - base
-    t1s = [fx.Int32(FOLD_T1) - ba[t] * 0x08080808 for t in range(2)]
+    t1s = [fx.Int32(FOLD_T1) - ba[t] * 0x08080808 for t in range(tiles)]
     # the high table's mantissa bits in a VGPR: one v_and_or_b32 a table
     mant = fresh(FOLD_MANT)
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(tiles)]
     ahead = min(UG_FOLD_AHEAD_942, rounds)
     wb, cb = lb
     ops = [
         (
-            ug_weight_loads_942(c, w, wb, k, r),
-            ug_fold_code_loads_942(c, ws, cb, k, r),
+            ug_weight_loads_942(c, w, wb, k, r, tiles),
+            ug_fold_code_loads_942(c, ws, cb, k, r, tiles),
         )
         for r in range(ahead)
     ]
@@ -2353,8 +2409,8 @@ def ug_gemv_fold_942(c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, lb, ba,
         if const_expr(r + ahead < rounds):
             ops.append(
                 (
-                    ug_weight_loads_942(c, w, wb, k, r + ahead),
-                    ug_fold_code_loads_942(c, ws, cb, k, r + ahead),
+                    ug_weight_loads_942(c, w, wb, k, r + ahead, tiles),
+                    ug_fold_code_loads_942(c, ws, cb, k, r + ahead, tiles),
                 )
             )
         wds, cws = ops[r]
@@ -2376,7 +2432,7 @@ def ug_gemv_fold_942(c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, lb, ba,
         # below this round's pinned accumulators
         rocdl.sched_barrier(0)
     out = []
-    for t in range_constexpr(2):
+    for t in range_constexpr(tiles):
         for q in range_constexpr(4):
             # 2^(base - 121): the f32 exponent field base + 6
             g = byte_exp2(bq[t], q, 6)
@@ -2408,7 +2464,7 @@ def ug_round_fold_942(accs, wds, cws, t1s, mant, kr, xl, xsl, col, xb, s_row, j)
             bx = pair_i64(xv[0], xv[1])
             # 2^(sx - 127): the activation block's scale
             f = (fx.Int32(sx4[i]) << 23).bitcast(fx.Float32)
-            for t in range_constexpr(2):
+            for t in range_constexpr(len(accs)):
                 t0d, t1d = fold_tables(cws[t], b, t1s[t], mant)
                 lo, hi = fp4x8_lut(wds[t][b], t0d, t1d)
                 d = mfma_fp8(pair_i64(lo, hi), bx, zero)
@@ -2416,34 +2472,37 @@ def ug_round_fold_942(accs, wds, cws, t1s, mant, kr, xl, xsl, col, xb, s_row, j)
     return accs
 
 
-def ug_gemv_exact_942(c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, wb):
+def ug_gemv_exact_942(c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, wb, tiles=2):
     """The exact gfx942 ug GEMV, for a wave with a row half the fold cannot
     take: the FP4 values at d = 0 (`fp4x8_lut`, the value times 2^-6), the
     MFMA with a zero accumulator, then each of a lane's 4 rows times its own
     2^(code + sx - 248). `wb`: the weight loads' lane offsets
-    (`ug_load_bases_942`)."""
+    (`ug_load_bases_942`). `tiles` 1: tile rg0 alone."""
     lane = c["lane"]
     j = lane // 16
     slices = c["rs"].ug_k_slices
     per = k // 32 // slices
     rounds = per // UG_ROUND_942
     s_row = lds_row(k // 32)
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
-    ahead = min(UG_EXACT_AHEAD_942, rounds)
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(tiles)]
+    ahead = min(UG_EXACT_AHEAD_942 if tiles == 2 else UG_EXACT_AHEAD_942_ONE, rounds)
     # shares nothing with the folded paths' lane math, which LLVM would
     # otherwise hoist above the branch and hold all at once (spills)
     wb = fresh(wb)
     sb = ug_code_base_942(c, e, n_rows, k, rg0, kb0)
     ops = [
-        (ug_weight_loads_942(c, w, wb, k, r), ug_code_loads_942(c, ws, sb, k, r))
+        (
+            ug_weight_loads_942(c, w, wb, k, r, tiles),
+            ug_code_loads_942(c, ws, sb, k, r, tiles),
+        )
         for r in range(ahead)
     ]
     for r in range_constexpr(rounds):
         if const_expr(r + ahead < rounds):
             ops.append(
                 (
-                    ug_weight_loads_942(c, w, wb, k, r + ahead),
-                    ug_code_loads_942(c, ws, sb, k, r + ahead),
+                    ug_weight_loads_942(c, w, wb, k, r + ahead, tiles),
+                    ug_code_loads_942(c, ws, sb, k, r + ahead, tiles),
                 )
             )
         wds, scs = ops[r]
@@ -2457,11 +2516,11 @@ def ug_gemv_exact_942(c, w, ws, e, n_rows, k, rg0, kb0, xl, xsl, col, xb, wb):
         # earlier.
         rocdl.sched_barrier(0)
     return fx.Vector.from_elements(
-        [accs[t][q] for t in range(2) for q in range(4)], fx.Float32
+        [accs[t][q] for t in range(tiles) for q in range(4)], fx.Float32
     )
 
 
-def fp4_round_loads_942(c, w, ws, e, n_rows, k, rg0, kb0):
+def fp4_round_loads_942(c, w, ws, e, n_rows, k, rg0, kb0, tiles=2):
     """gfx942 ug: one round's loads (`UG_ROUND_942` K blocks from block kb0,
     a multiple of UG_ROUND_942) for tiles rg0 and rg0 + 1 of expert e's MXFP4
     weight: [experts * n_rows, k / 2] bytes (two e2m1 a byte, the lower K in
@@ -2472,13 +2531,14 @@ def fp4_round_loads_942(c, w, ws, e, n_rows, k, rg0, kb0):
     with one 16-byte load. The 64 lanes of such a load read 1 KB that is
     contiguous. A lane also loads the round's codes of rows 4 j .. 4 j + 3 of
     each tile, the rows of its accumulator values, which are 4 UG_ROUND_942
-    contiguous bytes. Loads only, nothing waits on them here."""
+    contiguous bytes. Loads only, nothing waits on them here. `tiles` 1: tile
+    rg0 alone."""
     lane = c["lane"]
     j = lane // 16
     kd, kc = k // 8, k // 32
     per_row = UG_ROUND_942 // 4
     wds, scs = [], []
-    for t in range_constexpr(2):
+    for t in range_constexpr(tiles):
         tile_row = e * n_rows + (rg0 + t) * 16
         # A 64-byte step of the tile's 16 rows is 256 dwords, and the round
         # starts at step kb0 / 4.
@@ -2583,7 +2643,9 @@ def gemv_fp4_pair_942(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, col):
     `ks` -> both tiles' partial C, a Vector of 8 (tile t's rows
     4 (lane / 16) + q, column lane % 16, whose LDS row is `col`). The
     activations hold each 8-value chunk even K first (`put_mxfp8_group`).
-    A block's B operand and code, read once from LDS, feed both tiles' MFMAs."""
+    A block's B operand and code, read once from LDS, feed both tiles' MFMAs.
+    At `RouteShape.ug_wave_tiles` 1 the wave runs its own tile of the pair
+    (`ug_wave_tile`: a Vector of 4)."""
     lane = c["lane"]
     j = lane // 16
     slices = c["rs"].ug_k_slices
@@ -2592,16 +2654,19 @@ def gemv_fp4_pair_942(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, col):
     rounds = per // UG_ROUND_942
     kb0 = ks * per
     x_row, s_row = lds_row(k // 4), lds_row(k // 32)
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+    tiles = c["rs"].ug_wave_tiles
+    rg = rg0 + ug_wave_tile(c) if tiles == 1 else rg0
+    ahead = min(UG_AHEAD_942, rounds)
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(tiles)]
     ops = [
-        fp4_round_loads_942(c, w, ws, e, n_rows, k, rg0, kb0 + UG_ROUND_942 * r)
-        for r in range(min(UG_AHEAD_942, rounds))
+        fp4_round_loads_942(c, w, ws, e, n_rows, k, rg, kb0 + UG_ROUND_942 * r, tiles)
+        for r in range(ahead)
     ]
     for r in range_constexpr(rounds):
-        if const_expr(r + UG_AHEAD_942 < rounds):
+        if const_expr(r + ahead < rounds):
             ops.append(
                 fp4_round_loads_942(
-                    c, w, ws, e, n_rows, k, rg0, kb0 + UG_ROUND_942 * (r + UG_AHEAD_942)
+                    c, w, ws, e, n_rows, k, rg, kb0 + UG_ROUND_942 * (r + ahead), tiles
                 )
             )
         wds, scs = ops[r]
@@ -2615,7 +2680,7 @@ def gemv_fp4_pair_942(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, col):
         # earlier.
         rocdl.sched_barrier(0)
     return fx.Vector.from_elements(
-        [accs[t][q] for t in range(2) for q in range(4)], fx.Float32
+        [accs[t][q] for t in range(tiles) for q in range(4)], fx.Float32
     )
 
 
@@ -2654,7 +2719,7 @@ def ug_round_942(accs, wds, scs, kr, xl, xsl, col, x_row, s_row, j):
             )
             bx = pair_i64(xv[0], xv[1])
             sxm = sx4[i] - 120
-            for t in range_constexpr(2):
+            for t in range_constexpr(len(accs)):
                 codes = [code_byte(scs[t][q], b) for q in range(4)]
                 accs[t] = fp4_mfma_942(accs[t], wds[t][b], bx, codes, sxm)
     return [pin_acc(a) for a in accs]
@@ -2684,7 +2749,7 @@ def ug_round_fast(accs, wds, scs, kr, xl, xsl, col, xb, s_row, j):
             bx = pair_i64(xv[0], xv[1])
             # the FP4 values times 2^-6: 2^(code + 6 + sx - 254)
             sxm = sx4[i] - 121
-            for t in range_constexpr(2):
+            for t in range_constexpr(len(accs)):
                 lo, hi = fp4x8_lut(wds[t][b], FOLD_T0, FOLD_T1)
                 d = mfma_fp8(pair_i64(lo, hi), bx, zero)
                 vals = []
@@ -3174,7 +3239,7 @@ def stage_down_fast(c, tasks):
     down_shared(c, tasks)
     down_round_loop_942(c, tasks, nu)
     gpu.barrier()
-    for t0, nn in token_tiles(s):
+    for t0, nn in down_tiles(s, c["rs"]):
         for jt in range_constexpr(n):
             down_combine(c, tasks[jt], jt, t0, nn)
 
@@ -3560,8 +3625,9 @@ def down_slot(c, tasks, sls, avs, first, count, live, r0=None):
 @traced
 def take_down_rank(c):
     """This CTA's arrival rank at the down stage (DQ, a word a tag): which
-    CTAs take the extra tiles. A tile's result is the same whichever CTA
-    computes it."""
+    CTAs take the extra tiles, or (gfx942's fast build past one token tile)
+    which tiles each takes (`run_moe`). A tile's result is the same
+    whichever CTA computes it."""
     if c["tid"] == 0:
         at = c["dq"].value + fx.Int64(c["tag"] * 4)
         ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), at)
@@ -3728,6 +3794,15 @@ def _down_ug_flag(c, ucs, f, per_slot):
     )
 
 
+def down_tiles(s, rs):
+    """The token tiles of the down stage's shared rows and its combine
+    (`down_shared`, `down_combine`): in gfx942's fast build wide ones
+    (`plan.wide_tiles`), as the attention's wqkv and wo_b take. Their LDS rows
+    are short (the shared intermediate's K = sh_inter, a token's 16 sums), and
+    a token's sums are the same in any tile and column."""
+    return wide_tiles(s, TILE) if rs.fast else token_tiles(s)
+
+
 @traced
 def down_shared(c, tasks, put_unit=None):
     """Each of `tasks`' rows of the shared expert's down projection
@@ -3741,7 +3816,7 @@ def down_shared(c, tasks, put_unit=None):
         gemv_fp8_loads(c, a["sw2"], a["sw2_s"], d.sh_inter, task, row_major=True)
         for task in tasks
     ]
-    for t0, nn in token_tiles(s):
+    for t0, nn in down_tiles(s, c["rs"]):
         load_smid_tile(c, t0, nn, d.sh_inter // 32)
         for j in range_constexpr(len(tasks)):
             gemv_fp8_mfmas(
@@ -4364,6 +4439,8 @@ def reduce_pair(c, task, idx):
 
 def moe_smem(s, rs, timeline):
     """The MoE stages' LDS (`timeline`: with its own stamp record)."""
+    # (gfx942: the combine's tile, ``down_tiles``, the wider of the two)
+    pair_rows = down_tiles(s, rs)[0][1] if GFX942 else s
 
     @fx.struct
     class Smem:
@@ -4375,7 +4452,7 @@ def moe_smem(s, rs, timeline):
         # gfx942 sizes it for one tile, which is all a stage uses. Sized for
         # every token, the gfx942 kernels need more than 64 KB of LDS at 42
         # rows.
-        pair: fx.Array[fx.Float32, ROWS * (tile_rows(s) if GFX942 else s), 16]
+        pair: fx.Array[fx.Float32, ROWS * pair_rows, 16]
         # one stage's buffers at a time (``stage_lds``)
         stage: fx.Array[fx.Int32, sum(stage_lds(s, rs)["words"].values()), 16]
         tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
@@ -4410,8 +4487,10 @@ def stage_lds(s, rs):
     groups = rows * lds_row(HIDDEN // 32)
     # gfx942 loads the routed weights' scale codes straight into registers.
     wsl = 0 if GFX942 else WAVES * wsl_words(d)
-    shared_xl = rows * lds_row(d.sh_inter // 4) + lds_tail(d.sh_inter)
-    shared_xsl = rows * lds_row(d.sh_inter // 32)
+    # the down stage's tile of the shared intermediate (``down_tiles``)
+    drows = down_tiles(s, rs)[0][1]
+    shared_xl = drows * lds_row(d.sh_inter // 4) + lds_tail(d.sh_inter)
+    shared_xsl = drows * lds_row(d.sh_inter // 32)
     # Two down tasks' at most. A pick's 16 rows take 16 f32 words, or 8 words
     # of bf16 pairs on gfx942 (``contrib_store_942``).
     contrib = 2 * rs.picks * (8 if GFX942 else 16)
@@ -4569,7 +4648,7 @@ def run_moe(c, key, bid, tls, tl0):
             publish(c["put"], c["x8rdy"], t, 1, tid == 0)
     stamp(timeline, tls, tid, tl0 + 1)
     multi = len(token_tiles(s)) > 1
-    # tuned, and K2's tuned FFN seam on gfx942 (``router_early``): the gate
+    # tuned, and gfx942's tuned FFN seam (``router_early``): the gate
     # weights in flight before x's wait (the same operands, so the same sums)
     early_w = key.tuned or c.get("router_early", False)
     sq = c.get("nsq")
@@ -4590,13 +4669,16 @@ def run_moe(c, key, bid, tls, tl0):
                 await_x(c, list(range(s)))
             stage_router(c, task, wvs)
     stamp(timeline, tls, tid, tl0 + 2)
-    if const_expr(sq is not None):
+    if const_expr(sq is not None and c["rs_owners"] > 0):
         # the first owners' CTAs: their sums long done by the logits
         assert s <= c["rs_owners"]
         route_first = (bid >= BLOCKS).select(bid - BLOCKS, fx.Int32(1 << 20))
     else:
+        # (also the sq seam without owners, `layer._ffn_sq`: the route's CTAs)
         route_first = core_task(c, bid, route0)
-    route = stage_route_fast if c["rs"].fast else stage_route
+    # (``route_fast``: K2's route in the FFN launch on the sq seam too)
+    fast_route = c["rs"].fast or c.get("route_fast", False)
+    route = stage_route_fast if fast_route else stage_route
     for t in range(route_first, s, BLOCKS):
         route(c, t)
     after_route = c.get("after_route")
@@ -4646,9 +4728,13 @@ def run_moe(c, key, bid, tls, tl0):
         while task < ug_total:
             task = stage_ug_tile(c, task, ug_total)
     else:
-        # one token tile: every task placed (its x in LDS once a CTA)
+        # one token tile: every task placed (its x in LDS once a CTA). gfx942's
+        # fast build takes the first round by arrival (`take_ug_task`), so that
+        # a CTA a route or gate task held back gets one of the last tasks
         loaded = fx.Int32(0)
-        for task in range(launch_task(bid, c["rs"].ug0, ctas), ug_tasks, ctas):
+        by_arrival = c["rs"].fast
+        first = take_ug_task(c) if by_arrival else launch_task(bid, c["rs"].ug0, ctas)
+        for task in range(first, ug_tasks, ctas):
             if loaded == 0:
                 # X8R (ready long before the routing) first: after the routing
                 # lands only its own poll remains
@@ -4668,7 +4754,8 @@ def run_moe(c, key, bid, tls, tl0):
         load_route(c, c["tab"])
     # every CTA its tile; the first DOWN_TASKS - BLOCKS to get here an extra
     # one too: the CTAs whose ug ended first (by bid, those ending last held
-    # two tiles and ended the stage)
+    # two tiles and ended the stage). gfx942's fast build past one token tile
+    # places none: every tile by arrival, below
     down_task = launch_task(bid, DOWN0, ctas)
     if const_expr(c["rs"].down_y):
         rank, unit0 = take_down_rank_unit(c)
@@ -4676,6 +4763,25 @@ def run_moe(c, key, bid, tls, tl0):
         cy = dict(c)
         cy["second_live"] = has_second
         run_down_y(cy, [down_task, has_second.select(BLOCKS + rank, down_task)], unit0)
+    elif const_expr(c["rs"].fast and multi):
+        # gfx942's fast build past one token tile: the tiles by arrival alone,
+        # two to each of the first `pairs` CTAs. A CTA whose ug ends a round
+        # late (a shared unit's, whose ug task follows it, or one that took a
+        # task from the queue) would run its whole down after the others': with
+        # as many more pairs, those `late` CTAs take none. An estimate past two
+        # token tiles, where the shared units wrap past CTA BLOCKS: who takes
+        # a tile is a matter of speed alone
+        extra = DOWN_TASKS - ctas
+        late = fx.max(ug_total - (ctas - c["rs"].shared_units), 0)
+        late = fx.min(late, ctas - extra)
+        # (one value a CTA each: the tiles' numbers stay scalars, as a placed
+        # tile's is)
+        pairs = uniform(fx.min(late + extra, ctas - late))
+        rank = uniform(take_down_rank(c))
+        if rank < pairs:
+            stage_down(c, [2 * rank, 2 * rank + 1])
+        if (rank >= pairs) & (rank + pairs < DOWN_TASKS):
+            stage_down(c, [rank + pairs])
     else:
         rank = take_down_rank(c)
         dsh = rank if key.tuned else None

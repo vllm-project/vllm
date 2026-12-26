@@ -8,9 +8,9 @@
 # atom/mono/plan/shard.py
 # atom/mono/plan/build_key.py
 """Plain-Python planning of the mono kernels: the execution model (one CTA a CU,
-all resident), mailbox layouts, arithmetic that runs on ints and traced values
-alike, TP shards, and build keys (every build parameter, and this package's
-sources, in FlyDSL's JIT cache key)."""
+all resident), a step's wide token tiles, mailbox layouts, arithmetic that runs
+on ints and traced values alike, TP shards, and build keys (every build
+parameter, and this package's sources, in FlyDSL's JIT cache key)."""
 
 import enum
 import functools
@@ -71,6 +71,16 @@ def first_task(bid, base):
     CTAs past 0: placements that add task counts run past the grid), then every
     BLOCKS-th."""
     return (bid - base % BLOCKS + BLOCKS) % BLOCKS
+
+
+def wide_tiles(s, tile):
+    """A step's `s` tokens in the GEMV passes of a stage whose rows are short
+    enough for two token tiles' to fit the LDS, [(first token, tokens)]: two
+    tiles of `tile` tokens a pass (at most an MFMA's N, 16) in a step of up to
+    three tiles, a tile a pass in a wider one. A token's sums are the same in
+    any tile and column."""
+    wide = min(2 * tile, 16) if s <= 3 * tile else tile
+    return [(t0, min(wide, s - t0)) for t0 in range(0, s, wide)]
 
 
 # ---------------------------------------------------------------- mailbox layouts

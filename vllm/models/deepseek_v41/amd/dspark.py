@@ -488,8 +488,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         returns True. For a step that
         these launches do not take, it returns False, having done nothing,
         and the speculator runs its own loop."""
-        from vllm.platforms.rocm import get_cdna_version
-
         from .mono import draft_head, draft_head_sampled
         from .ops import fused_markov
 
@@ -498,10 +496,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # probabilistic drafts, vocab-sharded (gfx950, TP8)
         if draft_head_sampled.sample_sequential(speculator, num_reqs, head_hidden):
             return True
-        # gfx950: slice the sampled rows instead of gathering where possible
+        # Slice the sampled rows instead of gathering where possible.
         rows = (
             draft_head.sampled_rows(speculator, num_reqs, head_hidden)
-            if get_cdna_version() == 4
+            if glue.step_glue_on()
             else None
         )
         return fused_markov.sample_sequential(speculator, num_reqs, head_hidden, rows)

@@ -12,7 +12,7 @@ Each stage is compared on its own input, so a failure names the stage; the MoE
 is checked on the kernels' own FFN input, where routing cannot differ.
 
 On gfx942 at TP4 and TP8, `test_mono_decode_942_replays` runs the composed runner on
-the copies of the weights that the model makes at load, at steps of 6, 8 and 42
+the copies of the weights that the model makes at load, at steps of 6, 8, 12 and 42
 rows, and replays the steps in one CUDA graph. `test_largestep_hook_matches_moe`
 runs one MoE layer's large-step block (`largestep.moe.LargeStepHook.forward`)
 against `DeepseekV4MoE.forward` at 48, 144 and 256 rows. The real model's
@@ -58,11 +58,18 @@ HC = 4
 DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
 # `test_mono_fast_build_matches_main_942`'s steps, as (requests, tokens a
 # request, compress ratio): one and two rows, the widest step of one token tile
-# in every ratio and the first step past it, full tiles and a row more, both
-# sides of 24 rows, the widest step. Each runs on this many inputs.
+# in every ratio and the first step past it, 8, 9 and 11 rows (the attention
+# back's first token group full, then one and three tokens in its second), full
+# tiles and a row more, 17 rows (two tiles and five tokens, the last one in the
+# back's third token group), the widest step of one FP4 group an ug task
+# (`runner.UG_ONE_GROUP_ROWS_942`), both sides of 24 rows, 36 rows (the graph
+# width a step of five requests is padded to), the widest step; and the widths
+# of a DSpark draft layer's FFN launch at one and two requests (5 rows a
+# request). Each runs on this many inputs.
 EXACT_STEPS = (
-    (1, 1, 2), (2, 1, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2), (2, 6, 2),
-    (13, 1, 2), (4, 6, 2), (5, 5, 2), (7, 6, 2),
+    (1, 1, 2), (2, 1, 2), (1, 5, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2),
+    (8, 1, 2), (9, 1, 2), (2, 5, 2), (11, 1, 2), (2, 6, 2), (13, 1, 2), (17, 1, 2),
+    (3, 6, 2), (4, 6, 2), (5, 5, 2), (6, 6, 2), (7, 6, 2),
 )  # fmt: skip
 EXACT_INPUTS = int(os.environ.get("DSV41_MONO_EXACT_INPUTS", "4"))
 # More steps of that test, on key lists that the indexer's selection ops wrote
@@ -88,6 +95,11 @@ EXACT_KEY_STEPS = (
     (2, 2, 6, (1021, 32765), "dense"),
     (2, 7, 6, (600, 1021, 4000, 32765, 33000, 50000, 60000), "dense"),
 )  # fmt: skip
+# That test's chains of two whole layers at one token tile, the second on the
+# first's outputs, as (the first layer's compress ratio, the second's, which
+# of the two run as index sources). The fast build runs the first's K2 and the
+# second's K1 as one launch (`DSV41MonoLayer.merges`), main's kernels as two.
+EXACT_CHAINS = ((0, 1, ()), (1, 2, (0,)), (2, 2, (1,)))
 # the indexer's candidate blocks of the model: 2048 blocks of 8 entries
 CAND_BLOCKS, CAND_BLOCK = 2048, 8
 # Scratch regions that test compares too: values before a rounding that the
@@ -1025,16 +1037,21 @@ def _routed_experts(regions: dict, M: int) -> int:
 def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
     """The composed gfx942 runner at TP4 or TP8 on the copies of the weights
     that the model makes at load. The steps have 6 rows (one GEMV pass), 8 rows (two
-    passes, the second one padded) and 42 rows (seven passes, the most that
-    the gfx942 kernels take). The padded pass must leave the real rows alone,
-    and the steps alternating in one CUDA graph must give the first run's
-    outputs bit for bit at every replay.
+    passes, the second one padded), 12 rows (two requests) and 42 rows (seven
+    passes, the most that the gfx942 kernels take). The padded pass must leave
+    the real rows alone, and the steps alternating in one CUDA graph must give
+    the first run's outputs bit for bit at every replay. The fast build's
+    graph also holds three 6-row layers end to end, the K2 of each but the
+    last and the next's K1 as one launch (`DSV41MonoLayer.merges`): two merged
+    launches in a row, an index source's selection between them.
 
     `digests`: a directory. The steps of `EXACT_STEPS` instead, each on
     `EXACT_INPUTS` inputs, and into the directory a digest of every output of
     every launch (a layer with compressed keys once more as an index source,
-    with what K1 hands the top-k selection), of the window cache after it and
-    of the scratch regions of `EXACT_REGIONS`."""
+    with what K1 hands the top-k selection; the ratio 2 steps of 6 and 12 rows
+    once more on a settled residual, K1 without its fold), of the window cache
+    after it and of the scratch regions of `EXACT_REGIONS`; then the two-layer
+    chains of `EXACT_CHAINS`, every output of both layers."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import get_tp_group
     from vllm.engine.arg_utils import EngineArgs
@@ -1149,14 +1166,12 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         pre = (torch.sigmoid(torch.randn(M, HC, generator=gi)) + 1e-6).to(device)
         return x, res, post, comb.to(device), pre
 
-    def launch(
-        ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, select=None
-    ):
+    def launch(ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, **kw):
         """One step's launches as the model orders them: (`whole`) the whole
-        layer (K1 + K2; `select`: as an index source), then (`ffn`) the FFN
-        launch of that layer and of a DSpark draft layer (`ws`: the three
-        layers' weights). The FFN launches take the step's inputs as their
-        attention seam's outputs."""
+        layer (K1 + K2; `kw`: `runner.forward`'s `select`, as an index source,
+        and `fold`), then (`ffn`) the FFN launch of that layer and of a DSpark
+        draft layer (`ws`: the three layers' weights). The FFN launches take
+        the step's inputs as their attention seam's outputs."""
         mw, fw, dw = ws
         x, res, post, comb, pre = ins
         outs = []
@@ -1165,7 +1180,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
                 s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
                 topk_indices=s["topk"], comp_cache=s["comp_cache"],
-                comp_block_table=s["comp_block_table"], outs=bufs[0], select=select,
+                comp_block_table=s["comp_block_table"], outs=bufs[0], **kw,
             )  # fmt: skip
         if ffn:
             outs += runner.ffn(fw, part, res, post, comb, pre, outs=bufs[1])
@@ -1180,7 +1195,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         torch.Generator(device=device).manual_seed(3000),
     )
 
-    def layers(ratio: int, R: int, T: int, ctx=None, lists=None):
+    def layers(ratio: int, R: int, T: int, ctx=None, lists=None, layer_id: int = 21):
         """A decode step of R requests x T tokens, and the weights of the
         three layers `launch` runs on it. `ctx`, `lists`: the requests'
         contexts and the tokens' key lists (`_decode_step`)."""
@@ -1196,7 +1211,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             ctx=ctx, lists=lists,
         )  # fmt: skip
         attn = AttnWeights(
-            layer_id=21, wqkv=wqkv[0], wqkv_scale=wqkv[1], q_norm=q_norm,
+            layer_id=layer_id, wqkv=wqkv[0], wqkv_scale=wqkv[1], q_norm=q_norm,
             kv_norm=kv_norm, wq_b=wq_b[0], wq_b_scale=wq_b[1], wo_a=wo_a[0],
             wo_a_scale=wo_a[1], wo_b=wo_b[0], wo_b_scale=wo_b[1], attn_sink=sink,
             cos_sin=cos_sin, ratio=ratio,
@@ -1223,9 +1238,43 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         dw.check_942(tp, DRAFT_ROUTING[0])
         return s, (mw, fw, dw)
 
+    # the chains' runner, which merges a 6-row step's boundaries where the
+    # build does (`DSV41MonoLayer.merges`: the fast build, on a runner of its
+    # own -- one that merges a width keeps that width's layer outputs in
+    # buffers of its own)
+    merger = runner
+    if runner.build(6, 0).fast:
+        merger = DSV41MonoLayer(
+            tp, rank, get_tp_group().cpu_group, device, merge_widths=(6,)
+        )
+        assert merger.merges(6)
+
+    def run_chain(ws, ss, ins, selects, bufs=None):
+        """Whole layers end to end on `merger`, each on the outputs of the one
+        before (`ws`, `ss`: their weights and steps, each layer with caches of
+        its own and layer ids of alternating parity: K1's buffers and a
+        layer's outputs go by it): where the runner merges the width, a
+        layer's K2 and the next's K1 as one launch. `selects`: layer -> its
+        `select`, as an index source. -> every layer's outputs."""
+        outs = []
+        for li, (w, s) in enumerate(zip(ws, ss)):
+            ins = merger.forward(
+                w, *ins, s["positions"], s["slot_mapping"], s["swa_cache"],
+                s["swa_indices"], s["swa_lens"], s["token_to_req"],
+                topk_indices=s["topk"], comp_cache=s["comp_cache"],
+                comp_block_table=s["comp_block_table"],
+                outs=bufs[li] if bufs else None, select=selects.get(li),
+                defer=li + 1 < len(ws) and merger.merges(s["M"]),
+            )  # fmt: skip
+            outs += ins
+        return outs
+
     if digests is not None:
         from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, _k2_sq
+        from vllm.models.deepseek_v41.amd.mono.runner import UG_ONE_GROUP_ROWS_942
+        from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims as MoeDims
 
+        d = MoeDims(tp)
         found, zero, experts = {}, {}, 0
         key_lists = torch.load(os.path.join(os.path.dirname(digests), "lists.pt"))
         steps = [(ratio, R, T, None, None, "") for R, T, ratio in EXACT_STEPS]
@@ -1258,10 +1307,20 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 # the router's logit partial sums: the sq seam's router has a
                 # region of its own
                 vals["router logits"] = scratch["rlogit" if _k2_sq(b) else "logit"]
-                # the routed mid values' codes: the fast build keeps a code
-                # as the f32 2^(code - 120), a positive power of two; a word
-                # no group wrote is 0
+                # the routed mid values' codes, a row a pick. Past an odd
+                # count of real groups an ug task of two groups also writes
+                # the first padding group's code, which nothing reads, and one
+                # of one group does not: at the widths where the fast build
+                # takes one group its padding words are 0, and the real
+                # groups' codes are compared. The fast build keeps a code as
+                # the f32 2^(code - 120), a positive power of two; a word no
+                # group wrote is 0
                 mids = scratch["mids"]
+                if M <= UG_ONE_GROUP_ROWS_942:
+                    real = d.inter_real // 32
+                    mids = mids.view(-1, d.inter // 32)
+                    assert not (b.fast and bool(mids[:, real:].any())), step
+                    mids = mids[:, :real]
                 if b.fast:
                     assert bool((mids >= 0).all()), step
                     assert not bool((mids & 0x7FFFFF).any()), step
@@ -1277,10 +1336,17 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 if ctx is None:
                     outs = launch(ws, s, ins, part, whole=False)
                     vals = {f"FFN launches {j}": t for j, t in enumerate(outs)}
+                if (M, ratio) in ((6, 2), (12, 2)) and ctx is None:
+                    # once more on a settled residual, as the first layer
+                    # takes it: K1 without its fold
+                    settled = launch(ws, s, ins, part, ffn=False, fold=False)
+                    outs += settled
+                    vals |= {f"settled residual {j}": t for j, t in enumerate(settled)}
                 if ratio:
                     # once more as an index source: K1 also hands its normed
                     # input and qr to the top-k selection (the top-k stays),
-                    # and the keys are listed by a launch of their own
+                    # and the keys are listed by a launch of their own or, in
+                    # the fast build, by K2's split units
                     seen: list = []
                     index = launch(
                         ws, s, ins, part, ffn=False,
@@ -1295,10 +1361,39 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 vals["window cache"] = s["swa_cache"]
                 found[step] |= {name: _digest(t) for name, t in vals.items()}
                 zero[step] += [name for name, t in vals.items() if not bool(t.any())]
+        # every chain's second layer, alive to the end: a merged launch takes
+        # that layer's K1 arguments as a block, then no two chains' equal
+        held = []
+        for ra, rb, index in EXACT_CHAINS:
+            sa, (wa, _, _) = layers(ra, 1, 6, layer_id=20)
+            sb, (wb, _, _) = layers(rb, 1, 6)
+            held += [sb, wb]
+            for i in range(EXACT_INPUTS):
+                step = f"6 rows, ratio {ra} then {rb}, index {list(index)}, inputs {i}"
+                kept: list = []
+
+                def keep(normed, qr, qx=None, kept=kept):
+                    # what K1 hands an index source's selection (the top-k stays)
+                    kept.extend((normed.clone(), qr.clone()))
+
+                selects = dict.fromkeys(index, keep)
+                outs = run_chain((wa, wb), (sa, sb), inputs(6, seed=200 + i), selects)
+                torch.accelerator.synchronize()
+                outs += kept
+                assert all(bool(t.isfinite().all()) for t in outs), step
+                # (here: the fast build's outputs are the runner's own buffers,
+                # which the next chain writes)
+                vals = {f"two layers {j}": t for j, t in enumerate(outs)}
+                vals["window cache"] = sb["swa_cache"]
+                found[step] = {name: _digest(t) for name, t in vals.items()}
+                zero[step] = [name for name, t in vals.items() if not bool(t.any())]
         # what tells the fast build's pass from main's kernels'
         b = MonoBuild(6, tp, 2)
         report = dict(
             build=[b.ctas, b.fast, bool(bases)],
+            # the chains whose boundary `merger` ran as one launch: their
+            # argument blocks (`held`: one a chain)
+            merged=len(merger._arg_blocks),
             experts=experts,
             steps=found,
             zero={step: names for step, names in zero.items() if names},
@@ -1308,7 +1403,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         return
 
     steps = []  # each case's launches, on fixed buffers, for the replay stress
-    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
+    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 2, 6), (2, 7, 6)):
         s, ws = layers(ratio, R, T)
         M = s["M"]
         ins = inputs(M)
@@ -1346,10 +1441,40 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             )
         )
 
-    # the hand-off protocol: the three step widths alternating in one graph,
+    if merger.merges(6):
+        # the fast build's merged launches in the graph too: three layers end
+        # to end, the K2 of each but the last and the next's K1 as one launch
+        # (two in a row, as the model's run, the second behind an index
+        # source's selection), then FFN launches on that runner's peer buffer
+        ss, wss = zip(*(layers(1, 1, 6, layer_id=20 + j) for j in range(3)))
+        fw, dw = wss[-1][1:]
+        ins = inputs(6)
+        part = (torch.randn(6, HIDDEN, generator=gs) * 0.1).to(bf).to(device)
+        bufs = tuple(merger._outs(6, ins[1]) for _ in range(5))
+        handed: list = []
+
+        def copy_handed(normed, qr, qx=None):
+            # what K1 hands the selection, into the first run's copies
+            if handed:
+                handed[0].copy_(normed)
+                handed[1].copy_(qr)
+            else:
+                handed.extend((normed.clone(), qr.clone()))
+
+        def merged_step():
+            outs = run_chain([w[0] for w in wss], ss, ins, {1: copy_handed}, bufs[:3])
+            outs += merger.ffn(fw, part, *ins[1:], outs=bufs[3])
+            outs += merger.ffn(dw, part, *ins[1:], outs=bufs[4], topk=DRAFT_ROUTING[1])
+            return outs + handed
+
+        steps.append(merged_step)
+
+    # the hand-off protocol: the four step widths alternating in one graph,
     # each a K2 and two FFN launches on one peer buffer (a fast build's K2
     # keeps its RS and AG regions past the halves, `layer.peer_alloc_bytes`)
     _replay_skewed(steps, rank, tp)
+    # the graph holds the merged launches: their argument blocks were captured
+    assert len(merger._captured_blocks) == 2 * merger.merges(6)
 
 
 @pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
@@ -1376,7 +1501,11 @@ def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_p
     step leaves in the scratch before its roundings (`EXACT_REGIONS`), at the
     step widths of `EXACT_STEPS` on every rank, against the same tree's
     256-CTA kernels (the ones it compiles under VLLM_BATCH_INVARIANT, which
-    are main's). One of the 6-row steps routes to at least 32 experts.
+    are main's). One of the 6-row steps routes to at least 32 experts. A 6-row
+    and a 12-row step also run the whole layer on a settled residual, without
+    K1's fold (the first layer's K1). The chains of `EXACT_CHAINS` run two
+    layers end to end at 6 rows, where the fast build merges the first's K2
+    and the second's K1 into one launch and main's kernels stay two.
 
     The steps of `EXACT_STEPS` take random key lists of 512 keys a row. The
     steps of `EXACT_KEY_STEPS` take lists that the indexer's selection ops
@@ -1418,6 +1547,9 @@ def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_p
         # [K2's CTAs, `MonoBuild.fast`, the whole layer's w13 folded]
         assert fast["build"] == [plan.FAST_CTAS, True, True], fast["build"]
         assert main["build"] == [plan.BLOCKS, False, False], main["build"]
+        # the fast build ran every chain's boundary as one launch, main's none
+        merged = (fast["merged"], main["merged"])
+        assert merged == (len(EXACT_CHAINS), 0), merged
         assert fast["steps"].keys() == main["steps"].keys() and fast["steps"]
         differ = [
             (step, name)

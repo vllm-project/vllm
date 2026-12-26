@@ -29,14 +29,16 @@ from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942, k2_ctas
 from .common.numa import numa_k
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, FAST_CTAS
 from .layer import (
+    DRAFT_ROUTING,
     DUAL_EXTRA,
     EPOCH_WORDS,
     K2_POINTS,
     MAX_TOKENS,
     ZONE_ALIGN,
     MonoBuild,
+    _k1_split,
     _layout,
     build_mono_ffn,
     build_mono_k1,
@@ -65,12 +67,20 @@ UG_GROUPS_DEFAULT = 2
 UG_GROUPS_AT: dict[int, dict[int, int]] = {
     8: {12: 1},
 }
+# gfx942's fast build (`arch.k2_ctas`) takes 1 at steps of up to this many rows
+# (three token tiles), a w13 tile a wave (`RouteShape.ug_wave_tiles`): the
+# block chains of 2 groups, on nine tasks an expert in place of five. So does
+# a DSpark draft layer's FFN launch beside it, at every width; a target
+# layer's keeps 2, as its MoE regions at 1 do not fit that launch's scratch
+# (`layer.run_ffn`).
+UG_ONE_GROUP_ROWS_942 = 18
 
 
 def ug_groups_at(tp: int, rows: int) -> int:
     """The target runner's FP4 groups an ug task at step width `rows`."""
     if GFX942:
-        return UG_GROUPS_DEFAULT
+        one = k2_ctas(tp) == FAST_CTAS and rows <= UG_ONE_GROUP_ROWS_942
+        return 1 if one else UG_GROUPS_DEFAULT
     return UG_GROUPS_AT.get(tp, {}).get(rows, UG_GROUPS_DEFAULT)
 
 
@@ -389,16 +399,32 @@ class DSV41MonoLayer:
             return self.ug_groups
         return ug_groups_at(self.tp, tokens)
 
+    @staticmethod
+    def _keylist(b: MonoBuild) -> bool:
+        """Whether keylist.launch writes an index source's keys between
+        vLLM's indexer and K2 (`forward`): on gfx942, except in the fast
+        build, whose K2 lists them itself (`back.kt_word`)."""
+        return GFX942 and not b.back_fast
+
+    def _k2_build(self, b: MonoBuild) -> MonoBuild:
+        """K2's build of a layer whose K1's is `b`: without the key-table
+        build where keylist.launch writes the keys."""
+        return replace(b, index=False) if self._keylist(b) else b
+
     def merged_kernel(self, key: MonoBuild, nkey: MonoBuild):
-        k = ("k2k1", key, nkey)
+        k = ("k2k1", self._k2_build(key), nkey)
         if k not in self._kernels:
-            self._kernels[k] = build_mono_k2k1(key, nkey)
+            self._kernels[k] = build_mono_k2k1(k[1], nkey)
         return self._kernels[k]
 
     def merges(self, tokens: int) -> bool:
-        if GFX942 or tokens not in self.merge_widths:
+        if tokens not in self.merge_widths:
             return False
-        return self.build(tokens, 0).tuned_front
+        b = self.build(tokens, 0)
+        if GFX942:
+            # the fast build's merge width on K1's split plan: 6 rows
+            return _k1_split(b) is not None
+        return b.tuned_front
 
     @property
     def pending(self) -> bool:
@@ -586,28 +612,28 @@ class DSV41MonoLayer:
                 ixp_kv=ixp[0],
                 ixp_w=ixp[1],
             )
-            # On gfx942, keylist.launch writes an index source's keys between
-            # vLLM's indexer and K2 (forward), so its K2 is the one without
-            # the key-table build.
-            k2 = replace(b, index=False) if GFX942 else b
-            self._kernels[key] = (build_mono_k1(b), build_mono_k2(k2), b)
+            k2 = build_mono_k2(self._k2_build(b))
+            self._kernels[key] = (build_mono_k1(b), k2, b)
         return self._kernels[key]
 
     def ffn_kernel(self, tokens: int, experts: int, topk: int):
         key = (tokens, "ffn", experts, topk)
         if key not in self._kernels:
-            self._kernels[key] = build_mono_ffn(
-                MonoBuild(
-                    tokens,
-                    self.tp,
-                    0,
-                    timeline=self.timeline,
-                    experts=experts,
-                    topk=topk,
-                    generic=self.generic,
-                    ffn=True,
-                )
+            b = MonoBuild(
+                tokens,
+                self.tp,
+                0,
+                timeline=self.timeline,
+                experts=experts,
+                topk=topk,
+                generic=self.generic,
+                ffn=True,
             )
+            # one FP4 group an ug task in a draft layer's launch beside
+            # gfx942's fast K2
+            if b.k2 == FAST_CTAS and (experts, topk) == DRAFT_ROUTING:
+                b = replace(b, ug_groups=1)
+            self._kernels[key] = build_mono_ffn(b)
         return self._kernels[key]
 
     @staticmethod
@@ -805,8 +831,8 @@ class DSV41MonoLayer:
                 kb["qr"][:M],
                 None if GFX942 else self.index_qx(M, b, scratch),
             )
-            if GFX942:
-                # K1 of an index source writes no keys. The gfx942 K2 has no
+            if self._keylist(b):
+                # K1 of an index source writes no keys. This K2 has no
                 # key-table build, so the keys of the top-k that select just
                 # wrote are listed here, as K1's stage_kt lists them.
                 from .keylist import launch as keylist_launch
@@ -884,7 +910,27 @@ class DSV41MonoLayer:
         )
         if defer:
             outp = [t_.data_ptr() for t_ in (out, res_out, post_out, comb_out, pre_out)]
-            self._pending = {"k2": k2, "key": b, "M": M, "args": k2_args, "ins": outp}
+            self._pending = {
+                "k2": k2,
+                "key": b,
+                "M": M,
+                "args": k2_args,
+                "ins": outp,
+                # the caller's tensors `args` points into, alive until the
+                # launch is queued
+                "hold": (
+                    positions,
+                    slot_mapping,
+                    swa_cache,
+                    swa_indices,
+                    swa_lens,
+                    token_to_req,
+                    comp,
+                    topk,
+                    bt,
+                    outs,
+                ),
+            }
         else:
             _run_compiled(k2, *k2_args, st)
         return outs
