@@ -1084,10 +1084,13 @@ def tokenize_prompt(
     # the tokenizer and keeps the tokens that the mask marks as added, so the
     # mask is needed only if the tokenizer adds special tokens. Echoes use it
     # with or without a side: it identifies truncated text inputs even when no
-    # tokens were added.
-    want_special_tokens_mask = params.truncate_prompt_tokens is not None and (
-        params.needs_detokenization
-        or (params.truncation_side is not None and params.add_special_tokens)
+    # tokens were added. Chunked embeddings also need the added-token positions.
+    want_special_tokens_mask = params.retain_added_token_mask or (
+        params.truncate_prompt_tokens is not None
+        and (
+            params.needs_detokenization
+            or (params.truncation_side is not None and params.add_special_tokens)
+        )
     )
     text = prompt["prompt"]
     explicit = want_offsets and params.return_token_offsets
@@ -1113,8 +1116,10 @@ def tokenize_prompt(
     )
     token_ids = tokenized["prompt_token_ids"]
     if (
-        want_offsets
-        and params.retain_token_offsets
+        (
+            params.retain_added_token_mask
+            or (want_offsets and params.retain_token_offsets)
+        )
         and (added := get_encoding_added_token_mask(encoding))
         and any(added)
     ):

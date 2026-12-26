@@ -510,6 +510,14 @@ More examples can be found here: [examples/pooling/embed](../../../examples/pool
 
 You can enable or disable normalize via `use_activation`.
 
+### Long-document embeddings
+
+Enable `enable_chunked_processing` in `--pooler-config` to embed text longer
+than the model's maximum input length. vLLM encodes each chunk separately and
+combines the embeddings with a token-count-weighted average. When the tokenizer
+reports added boundary tokens, each chunk includes them within its length limit.
+Explicit token-ID inputs are split as supplied.
+
 ### Matryoshka Embeddings
 
 [Matryoshka Embeddings](https://sbert.net/examples/sentence_transformer/training/matryoshka/README.html#matryoshka-embeddings) or [Matryoshka Representation Learning (MRL)](https://arxiv.org/abs/2205.13147) is a technique used in training embedding models. It allows users to trade off between performance and cost.

@@ -284,6 +284,9 @@ class TokenizeParams:
     retain_token_offsets: bool = field(default=False, kw_only=True)
     """Retain source offsets internally for completion echoes."""
 
+    retain_added_token_mask: bool = field(default=False, kw_only=True)
+    """Retain the tokenizer's added-token mask for independent embedding chunks."""
+
     @property
     def max_input_tokens(self) -> int | None:
         """Maximum allowed number of input tokens.
