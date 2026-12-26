@@ -33,6 +33,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
     CompressedTensorsKVCacheMethod,
@@ -842,6 +843,106 @@ def test_get_scheme_dict_returns_none_on_no_match():
         layer_name="model.layers.0.unmatched_layer",
     )
     assert result is None
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_k_eq_v_qkv_proj_without_v_proj_target_matches_quant_scheme():
+    weight_quant = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+        dynamic=False,
+    )
+    scheme = {
+        "weights": weight_quant,
+        "input_activations": None,
+        "format": "pack-quantized",
+    }
+    targets = [
+        r"re:^model\.language_model\.layers\.(?:4|5)\.self_attn\.q_proj\Z",
+        r"re:^model\.language_model\.layers\.(?:4|5)\.self_attn\.k_proj\Z",
+        r"re:^model\.language_model\.layers\.4\.self_attn\.v_proj\Z",
+    ]
+    config = CompressedTensorsConfig(
+        target_scheme_map={target: dict(scheme) for target in targets},
+        ignore=[],
+        quant_format="pack-quantized",
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+    }
+    prefix = "model.language_model.layers.{}.self_attn.qkv_proj"
+
+    complete = QKVParallelLinear(
+        8, 2, 4, 2, bias=False, quant_config=None, prefix=prefix.format(4)
+    )
+    assert config.get_scheme_dict(complete, complete.prefix) is not None
+
+    k_eq_v = QKVParallelLinear(
+        8, 2, 4, 2, bias=False, quant_config=None, prefix=prefix.format(5)
+    )
+    assert config.get_scheme_dict(k_eq_v, k_eq_v.prefix) is None
+
+    k_eq_v = QKVParallelLinear(
+        8,
+        2,
+        4,
+        2,
+        bias=False,
+        quant_config=None,
+        prefix=prefix.format(5),
+        quant_packed_modules={"qkv_proj": ["q_proj", "k_proj", "k_proj"]},
+    )
+    assert config.get_scheme_dict(k_eq_v, k_eq_v.prefix) is not None
+
+    config.ignore = [
+        prefix.format(5).replace("qkv_proj", "q_proj"),
+        prefix.format(5).replace("qkv_proj", "k_proj"),
+    ]
+    assert config.get_scheme_dict(k_eq_v, k_eq_v.prefix) is None
+
+
+@pytest.mark.parametrize("location", ["input", "output"])
+@override_parallel_groups(SingleRankGroup())
+def test_k_eq_v_qkv_proj_transform_covers_v_partition(location):
+    config = CompressedTensorsConfig(
+        target_scheme_map={},
+        ignore=[],
+        quant_format="pack-quantized",
+        transform_config={
+            "config_groups": {
+                "hadamard": {
+                    "type": "hadamard",
+                    "apply": [
+                        {
+                            "targets": [
+                                r"re:^model\.language_model\.layers\.5\.self_attn\.q_proj\Z",
+                                r"re:^model\.language_model\.layers\.5\.self_attn\.k_proj\Z",
+                            ],
+                            "location": location,
+                        }
+                    ],
+                }
+            }
+        },
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+    }
+    layer = QKVParallelLinear(
+        8,
+        2,
+        4,
+        2,
+        bias=False,
+        quant_config=config,
+        prefix="model.language_model.layers.5.self_attn.qkv_proj",
+        quant_packed_modules={"qkv_proj": ["q_proj", "k_proj", "k_proj"]},
+    )
+    method = layer.quant_method
+    transforms = method.input_tfms if location == "input" else method.output_tfms
+    assert set(transforms) == {0, 1, 2}
 
 
 def test_apply_vllm_mapper_rewrites_regex_literals_and_keeps_fusion():

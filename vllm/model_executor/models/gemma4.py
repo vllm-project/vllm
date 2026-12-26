@@ -514,6 +514,8 @@ class Gemma4Attention(nn.Module):
             # QKVParallelLinear handles GQA correctly for all layer types.
             # k_eq_v layers load K weights into both K and V slots via
             # hf_to_vllm_mapper — no structural difference needed.
+            k_eq_v = attention_k_eq_v and not self.is_sliding
+            k_eq_v_packed_modules = ["q_proj", "k_proj", "k_proj"] if k_eq_v else None
             self.qkv_proj = QKVParallelLinear(
                 hidden_size,
                 self.head_dim,
@@ -522,10 +524,17 @@ class Gemma4Attention(nn.Module):
                 bias=config.attention_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                # k_eq_v layers ship no v_proj target; their V shard is
+                # loaded from k_proj, so reuse k_proj for the V partition.
+                quant_packed_modules=(
+                    {"qkv_proj": k_eq_v_packed_modules}
+                    if k_eq_v_packed_modules is not None
+                    else None
+                ),
             )
-            if attention_k_eq_v and not self.is_sliding:
+            if k_eq_v_packed_modules is not None:
                 # k_proj LoRA must be applied to the V slice
-                self.qkv_proj.lora_packed_modules = ["q_proj", "k_proj", "k_proj"]
+                self.qkv_proj.lora_packed_modules = k_eq_v_packed_modules
             self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
             # V norm: no learnable scale (pure normalization only)
             self.v_norm = RMSNorm(

@@ -298,6 +298,11 @@ class CompressedTensorsConfig(QuantizationConfig):
         if self.kv_cache_scheme is not None:
             self.kv_cache_scheme = _apply_dict(self.kv_cache_scheme)
 
+    def _packed_modules_mapping(self, layer: torch.nn.Module) -> dict[str, list[str]]:
+        return (
+            getattr(layer, "quant_packed_modules", None) or self.packed_modules_mapping
+        )
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -307,7 +312,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             # collect schemes
             quant_scheme = self.get_scheme(layer=layer, layer_name=prefix)
             input_tfms, output_tfms = get_linear_transform_schemes(
-                layer, prefix, self.transform_config, self.packed_modules_mapping
+                layer,
+                prefix,
+                self.transform_config,
+                self._packed_modules_mapping(layer),
             )
 
             # choose quantization method
@@ -1146,8 +1154,9 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         """
         # TODO (@kylesayrs): support ignore module names with ct matching utils
+        fused_mapping = self._packed_modules_mapping(layer)
         if should_ignore_layer(
-            layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
+            layer_name, ignore=self.ignore, fused_mapping=fused_mapping
         ):
             return None
 
@@ -1157,7 +1166,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 layer_name=layer_name,
                 module=layer,
                 targets=self.target_scheme_map.keys(),
-                fused_mapping=self.packed_modules_mapping,
+                fused_mapping=fused_mapping,
             )
             if matched_target is not None:
                 scheme_dict = self.target_scheme_map[matched_target]
