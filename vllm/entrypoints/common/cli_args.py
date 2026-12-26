@@ -254,6 +254,12 @@ class BaseFrontendArgs:
     disable the limit.
     Currently enforced on standard template rendering paths
     in the Python frontend (GPT-OSS Harmony rendering is not yet covered)."""
+    pooling_preprocessing_timeout: float = 0.0
+    """Maximum wall-clock seconds for pooling API preprocessing, including time
+    waiting for preprocessing workers. An expired request receives HTTP 500
+    before model execution. A running worker can finish after the deadline.
+    Synchronous IOProcessor plugin hooks finish before the deadline is checked.
+    Non-positive values disable the deadline."""
 
     @classmethod
     def _customize_cli_kwargs(

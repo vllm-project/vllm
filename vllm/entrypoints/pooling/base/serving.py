@@ -46,6 +46,7 @@ class PoolingBaseServing(ABC, BaseServing):
         chat_template_config: ChatTemplateConfig | None = None,
         return_tokens_as_token_ids: bool = False,
         log_error_stack: bool = False,
+        pooling_preprocessing_timeout: float = 0.0,
     ):
         super().__init__(
             models=models,
@@ -59,11 +60,12 @@ class PoolingBaseServing(ABC, BaseServing):
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
         self.chat_template_config = chat_template_config
+        self.pooling_preprocessing_timeout = pooling_preprocessing_timeout
 
         self._executor: Executor = self.renderer._executor
         postprocessing_executor = (
             self.renderer.pooling_postprocessing_executor
-            if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0
+            if self.pooling_preprocessing_timeout > 0
             else self._executor
         )
         self._postprocessing_async = make_async(
@@ -90,7 +92,7 @@ class PoolingBaseServing(ABC, BaseServing):
     async def _preprocess_request(
         self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
     ) -> None:
-        timeout = envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S
+        timeout = self.pooling_preprocessing_timeout
         if timeout <= 0:
             await self._preprocessing(io_processor, ctx)
             return
@@ -126,7 +128,7 @@ class PoolingBaseServing(ABC, BaseServing):
     ):
         budgets = MediaRequestBudgets()
         # Plugin preprocessing runs serially on the serving thread.
-        if envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0 and not isinstance(
+        if self.pooling_preprocessing_timeout > 0 and not isinstance(
             ctx.request, IOProcessorRequest
         ):
             requests = await asyncio.get_running_loop().run_in_executor(
