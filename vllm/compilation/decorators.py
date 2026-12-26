@@ -29,6 +29,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.mem_utils import active_peak_tracker
 
 from .monitor import monitor_profiling_run, monitor_torch_compile
 
@@ -684,17 +685,22 @@ def _support_torch_compile(
             else:
                 with monitor_torch_compile(
                     self.vllm_config,
-                    "%storch.compile and initial profiling/warmup "
-                    "run together took %.2f s in total",
                     is_encoder=self._is_encoder,
                     tag=self._compile_tag,
-                    discard_peak=False,
                 ):
                     output = TorchCompileWithNoGuardsWrapper.__call__(
                         self,  # type: ignore[arg-type]
                         *args,
                         **kwargs,
                     )
+                if active_peak_tracker.get() is not None:
+                    del output
+                    with monitor_profiling_run(tag=self._compile_tag):
+                        output = TorchCompileWithNoGuardsWrapper.__call__(
+                            self,  # type: ignore[arg-type]
+                            *args,
+                            **kwargs,
+                        )
 
         self.compiled = True
         return output
