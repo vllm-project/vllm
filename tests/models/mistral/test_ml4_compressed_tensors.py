@@ -231,6 +231,15 @@ def ml4_compressed_tensors_checkpoint(tmp_path_factory) -> Path:
     return path
 
 
+def _moe_metadata(model):
+    from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
+
+    moe = get_mixture_of_experts_model(model)
+    assert moe is not None
+    return len(moe.moe_layers), moe.num_logical_experts, moe.num_local_physical_experts
+
+
+@pytest.mark.usefixtures("enable_pickle")
 def test_compressed_tensors_without_kv_cache_scheme_loads(
     vllm_runner, ml4_compressed_tensors_checkpoint
 ):
@@ -252,4 +261,6 @@ def test_compressed_tensors_without_kv_cache_scheme_loads(
                 temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
             ),
         )
+        # The dense prefix must not be registered as an MoE layer for EPLB.
+        assert llm.llm.apply_model(_moe_metadata) == [(1, _EXPERTS, _EXPERTS)]
     assert len(outputs[0].outputs[0].token_ids) == 4

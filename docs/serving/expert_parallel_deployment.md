@@ -240,6 +240,13 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+### Mistral Large 4
+
+The NVIDIA Mistral Large 4 implementation exposes its locally owned routed
+expert layers and expert-count metadata through the `MixtureOfExperts`
+interface. EPLB discovers these routed layers while excluding the dense prefix
+and pipeline placeholders.
+
 ### Multimodel EPLB with speculative decoding
 
 When speculative decoding uses a draft model that implements `MixtureOfExperts`
