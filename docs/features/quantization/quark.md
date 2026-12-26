@@ -296,6 +296,8 @@ python quantize_quark.py --model_dir Qwen/Qwen1.5-MoE-A2.7B-Chat \
 
 The current integration supports [all combination of FP4, FP6_E3M2, FP6_E2M3](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/utils/ocp_mx_utils.py) used for either weights or activations.
 
+On AMD Instinct MI300 and MI325, the MXFP4 shared experts of the MoE models timed so far are not simulated: their weights are dequantized to BF16 once, at load, and their activations are not quantized. `VLLM_STRICT_QUANT_SCHEME=1` keeps the simulation.
+
 ## Using Quark Quantized layerwise Auto Mixed Precision (AMP) Models
 
 vLLM also supports loading layerwise mixed precision model quantized using AMD Quark. Currently, mixed scheme of {MXFP4, FP8} is supported, where FP8 here denotes for FP8 per-tensor scheme. More mixed precision schemes are planned to be supported in a near future, including

@@ -24,12 +24,17 @@ class MxFp4LinearLayerConfig:
         has_static_input_scale: Whether the scheme loads a checkpoint input scale.
         activation_override_is_set: Whether the user explicitly set the activation,
             including `None` for unquantized activations.
+        is_shared_expert: Whether the layer belongs to the shared experts of a MoE
+            layer.
+        weight_shape: The `(out, in)` features of the layer on this rank.
 
     """
 
     activation_quant_key: QuantKey | None = None
     has_static_input_scale: bool = False
     activation_override_is_set: bool = False
+    is_shared_expert: bool = False
+    weight_shape: tuple[int, int] | None = None
 
 
 class MxFp4LinearKernel(LinearKernel[MxFp4LinearLayerConfig]):

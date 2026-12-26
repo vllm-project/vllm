@@ -50,6 +50,12 @@ from .quark_scheme import QuarkScheme
 logger = init_logger(__name__)
 
 
+def _is_shared_expert(layer: torch.nn.Module) -> bool:
+    """Whether the linear layer belongs to the shared experts of a MoE layer."""
+    parts = getattr(layer, "prefix", "").split(".")
+    return "shared_expert" in parts or "shared_experts" in parts
+
+
 class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
     ocp_mx_linear: MxFp6LinearKernel | MxFp4LinearKernel | Mxfp8LinearKernel
     supported_activation_quant_keys = [*_ACTIVATION_QUANT_KEY_MAP.values(), None]
@@ -250,6 +256,8 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
         if self.weight_quant_key == kMxfp4Static:
             self.ocp_mx_linear = init_mxfp4_linear_kernel(
                 activation_quant_key=self.activation_quant_key,
+                is_shared_expert=_is_shared_expert(layer),
+                weight_shape=(output_size_per_partition, input_size_per_partition),
             )
         elif self.weight_quant_key in [kMxfp6E2M3Static, kMxfp6E3M2Static]:
             self.ocp_mx_linear = init_mxfp6_linear_kernel(
