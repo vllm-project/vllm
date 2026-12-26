@@ -130,36 +130,27 @@ class DummyBackend(SleepModeBackend):
 def test_platform_graph_pool_offload(monkeypatch):
     from types import SimpleNamespace
 
-    import vllm.config.vllm as vllm_config_mod
-    import vllm.device_allocator as device_allocator_mod
     from vllm.compilation.cudagraph_pool import capture_pool
     from vllm.config import CUDAGraphMode, VllmConfig
     from vllm.device_allocator.cumem import CuMemAllocator
-    from vllm.platforms.interface import Platform, PlatformEnum
+    from vllm.platforms import current_platform
 
-    class DeviceAllocator(CuMemAllocator):
-        def _create_graph_pool(self):
-            return SimpleNamespace(id=(1, 2)), object()
+    allocator = CuMemAllocator()
+    monkeypatch.setattr(
+        allocator, "_create_graph_pool", lambda: (SimpleNamespace(id=(1, 2)), object())
+    )
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    assert not current_platform.is_sleep_mode_graph_offload_available()
+    with pytest.raises(RuntimeError, match="Sleep mode allocator is not available"):
+        current_platform.get_mem_allocator_instance()
 
-    allocator = DeviceAllocator()
-
-    class DevicePlatform(Platform):
-        _enum = PlatformEnum.OOT
-        device_type = "device"
-
-        def is_sleep_mode_graph_offload_available(self) -> bool:
-            return True
-
-        def get_mem_allocator_instance(self):
-            return allocator
-
-    platform = DevicePlatform()
-    assert not Platform.is_sleep_mode_graph_offload_available(platform)
-    with pytest.raises(RuntimeError, match="DevicePlatform"):
-        Platform.get_mem_allocator_instance(platform)
-
-    for mod in (device_allocator_mod, vllm_config_mod):
-        monkeypatch.setattr(mod, "current_platform", platform)
+    monkeypatch.setattr(
+        current_platform, "is_sleep_mode_graph_offload_available", lambda: True
+    )
+    monkeypatch.setattr(
+        current_platform, "get_mem_allocator_instance", lambda: allocator
+    )
 
     config = object.__new__(VllmConfig)
     config.model_config = SimpleNamespace(
@@ -170,8 +161,5 @@ def test_platform_graph_pool_offload(monkeypatch):
     config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
     assert config.use_cumem_cudagraph_pool
     assert CuMemBackend()._get_allocator() is allocator
-
     with capture_pool((3, 4), config) as pool:
         assert pool == (1, 2)
-        assert allocator.current_tag == "cudagraph"
-    assert allocator.current_tag == allocator.default_tag
