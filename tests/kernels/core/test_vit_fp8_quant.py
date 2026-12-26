@@ -124,3 +124,117 @@ def test_4d_input() -> None:
     result = quantize_fp8_pad_head_dim_triton(tensor, scale)
     padded_dim = (D + 15) // 16 * 16
     assert result.shape == (B, S, H, padded_dim)
+
+
+def _skip_if_low_memory(need: int) -> None:
+    free, _ = torch.accelerator.get_memory_info()
+    if free < need + (1 << 30):
+        pytest.skip("not enough free device memory")
+
+
+def _assert_quantized_token_rows(
+    result: torch.Tensor,
+    tensor: torch.Tensor,
+    scale: torch.Tensor,
+    rows: tuple[int, ...],
+    head_dim: int,
+) -> None:
+    padded_dim = result.shape[-1]
+    for row in rows:
+        ref = _naive_fp8_quantize(tensor[row], scale, skip_scale=False)
+        torch.testing.assert_close(result[row, :, :head_dim].float(), ref.float())
+        if padded_dim > head_dim:
+            assert (result[row, :, head_dim:].float() == 0).all()
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton not available")
+def test_quantize_as_strided_large_token_stride() -> None:
+    """Quantize a non-contiguous view whose token stride exceeds packed H*D."""
+    seq_len, num_heads, head_dim = 64, 16, 72
+    token_stride = 4096
+    storage_len = (seq_len - 1) * token_stride + num_heads * head_dim
+    storage = torch.randn(storage_len, device="cuda", dtype=torch.bfloat16)
+    tensor = torch.as_strided(
+        storage,
+        size=(seq_len, num_heads, head_dim),
+        stride=(token_stride, head_dim, 1),
+    )
+    assert not tensor.is_contiguous()
+    assert tensor.stride(0) == token_stride
+
+    scale = torch.tensor([0.1], dtype=torch.float32, device="cuda").view(1, 1, 1, 1)
+    result = quantize_fp8_pad_head_dim_triton(tensor, scale)
+
+    padded_dim = (head_dim + 15) // 16 * 16
+    assert result.shape == (seq_len, num_heads, padded_dim)
+    ref = _naive_fp8_quantize(tensor.contiguous(), scale, skip_scale=False)
+    torch.testing.assert_close(result[:, :, :head_dim].float(), ref.float())
+    assert (result[:, :, head_dim:].float() == 0).all()
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton not available")
+def test_quantize_int32_offset_overflow_contiguous() -> None:
+    """Contiguous (S, 32, 72) overflows int32 y-stride offsets at S=838862.
+
+    Output stride_ys = 32 * 80 = 2560, so (S - 1) * stride_ys >= 2^31.
+    Only the first and last tokens are filled; addressing the last token
+    is what wraps when offsets stay int32.
+    """
+    num_heads, head_dim = 32, 72
+    padded_dim = (head_dim + 15) // 16 * 16
+    stride_ys = num_heads * padded_dim
+    # Smallest S whose last token offset (S - 1) * stride_ys is >= 2^31.
+    seq_len = (2**31 + stride_ys - 1) // stride_ys + 1
+    assert seq_len == 838862
+    assert (seq_len - 1) * stride_ys >= 2**31
+    assert (seq_len - 2) * stride_ys < 2**31
+
+    need = seq_len * num_heads * (head_dim * 2 + padded_dim)
+    _skip_if_low_memory(need)
+
+    tensor = torch.empty(
+        seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    tensor[0].fill_(2.0)
+    tensor[-1].fill_(1.0)
+    scale = torch.tensor([1.0], dtype=torch.float32, device="cuda").view(1, 1, 1, 1)
+
+    result = quantize_fp8_pad_head_dim_triton(tensor, scale)
+
+    assert result.shape == (seq_len, num_heads, padded_dim)
+    _assert_quantized_token_rows(result, tensor, scale, (0, seq_len - 1), head_dim)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton not available")
+def test_quantize_int32_offset_overflow_interleaved_qkv() -> None:
+    """Interleaved QKV views overflow int32 x-stride offsets at S=310691.
+
+    Q stride_xs = 3 * 32 * 72 = 6912, so overflow starts ~3x earlier than
+    the contiguous output case. Uses a Q slice of a packed QKV buffer
+    and checks the first and last tokens.
+    """
+    num_heads, head_dim = 32, 72
+    stride_xs = 3 * num_heads * head_dim
+    # Smallest S whose last token offset (S - 1) * stride_xs is >= 2^31.
+    seq_len = (2**31 + stride_xs - 1) // stride_xs + 1
+    assert (seq_len - 1) * stride_xs >= 2**31
+    assert (seq_len - 2) * stride_xs < 2**31
+
+    padded_dim = (head_dim + 15) // 16 * 16
+    need = seq_len * (3 * num_heads * head_dim * 2 + num_heads * padded_dim)
+    _skip_if_low_memory(need)
+
+    qkv = torch.empty(
+        seq_len, 3 * num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    q = qkv[:, 0::3, :]
+    assert not q.is_contiguous()
+    assert q.stride(0) == stride_xs
+    q[0].fill_(2.0)
+    q[-1].fill_(1.0)
+    scale = torch.tensor([1.0], dtype=torch.float32, device="cuda").view(1, 1, 1, 1)
+
+    result = quantize_fp8_pad_head_dim_triton(q, scale)
+
+    assert result.shape == (seq_len, num_heads, padded_dim)
+    _assert_quantized_token_rows(result, q, scale, (0, seq_len - 1), head_dim)

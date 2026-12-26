@@ -41,11 +41,13 @@ def _quantize_pad_fp8_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    # program_id is int32; promote before any stride multiply so
+    # s * stride_{x,y}s cannot wrap past 2^31 on large ViT batches.
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
     mask_m = offs_m < n_rows
     mask_out = mask_m[:, None] & (offs_n[None, :] < n_cols_padded)
     mask_in = mask_m[:, None] & (offs_n[None, :] < n_cols)
@@ -54,11 +56,13 @@ def _quantize_pad_fp8_kernel(
     s = offs_m // num_heads
     h = offs_m % num_heads
 
+    # int64 tensor * scalar/int32 stride promotes to int64; keep the
+    # multiply in 64-bit even if a stride argument is still int32.
     x_ptrs = (
         x_ptr
-        + s[:, None] * stride_xs
-        + h[:, None] * stride_xh
-        + offs_n[None, :] * stride_xd
+        + s[:, None] * tl.cast(stride_xs, tl.int64)
+        + h[:, None] * tl.cast(stride_xh, tl.int64)
+        + offs_n[None, :] * tl.cast(stride_xd, tl.int64)
     )
     x = tl.load(x_ptrs, mask=mask_in, other=0.0).to(tl.float32)
     if SKIP_SCALE:
@@ -70,9 +74,9 @@ def _quantize_pad_fp8_kernel(
 
     y_ptrs = (
         y_ptr
-        + s[:, None] * stride_ys
-        + h[:, None] * stride_yh
-        + offs_n[None, :] * stride_yd
+        + s[:, None] * tl.cast(stride_ys, tl.int64)
+        + h[:, None] * tl.cast(stride_yh, tl.int64)
+        + offs_n[None, :] * tl.cast(stride_yd, tl.int64)
     )
     tl.store(y_ptrs, x_q, mask=mask_out)
 
