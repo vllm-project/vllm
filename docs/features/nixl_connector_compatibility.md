@@ -67,7 +67,17 @@ what may differ.
 
 <sup>4</sup> MLA KV cache is replicated across TP workers, so heterogeneous TP works but there is no head-splitting. When P TP > D TP, only a single read is executed (redundant ranks are skipped). D TP > P TP also works.
 
-<sup>5</sup> Hybrid SSM/Mamba models (including GDN) support heterogeneous TP in both directions, provided one TP size is an integer multiple of the other and the conv state uses the DS layout (set `VLLM_SSM_CONV_STATE_LAYOUT=DS`). Mamba2 additionally requires both TP sizes to divide `n_groups`; otherwise the handshake fails.
+<sup>5</sup> Hybrid SSM/Mamba models support heterogeneous TP in either direction
+when one TP size is an integer multiple of the other. Both TP sizes must also
+be valid for the model. The following cases were verified with `NixlConnector`
+(pull) for both TP1 → TP2 and TP2 → TP1.
+
+- **GDN** supports both `DS` and the default `SD` convolution state layout.
+  The Qwen3.5-0.8B-Base test used `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both P and D.
+- **Mamba2** requires each TP size to divide `n_groups` when `n_groups > 1`.
+  With `n_groups=1`, TP ranks can replicate the single group while sharding
+  the heads. The Granite 4.0 H Micro test used this configuration with
+  `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both P and D.
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
@@ -111,7 +121,10 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 ### KV cache layout
 
 - NixlConnector defaults to **`LBHNC`** (head-major, formerly `HND`) layout for optimal transfer performance (non-MLA models).
-- `LBNHC` (token-major, formerly `NHD`) layout is supported but does **not** allow heterogeneous TP head splitting.
+- With `LBNHC` (token-major, formerly `NHD`) on both P and D, `NixlConnector`
+  (pull) can [split KV heads across ranks](../design/spec_driven_tp_slicing.md).
+  On Qwen3-0.6B, TP1 → TP2 splits eight KV heads into four per decode rank.
+  TP2 → TP1 gathers all eight heads on one decode rank.
 - Experimental `LBHNC` ↔ `LBNHC` permute: enable via `--kv-transfer-config '{"enable_permute_local_kv": true}'`. Not supported with HMA.
 
 ### Pipeline parallelism
