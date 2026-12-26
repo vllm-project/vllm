@@ -43,6 +43,12 @@ class SelfAddressed:
 class SdsaCoreSpec(SelfAddressed, AttentionSpec):
     """The SDSA core's K/V cache."""
 
+    compact_kernel_pages: bool = False
+
+    @property
+    def requires_compact_kernel_pages(self) -> bool:
+        return self.compact_kernel_pages
+
 
 @dataclass(frozen=True, kw_only=True)
 class SdsaIndexerSpec(SelfAddressed, MLAAttentionSpec):

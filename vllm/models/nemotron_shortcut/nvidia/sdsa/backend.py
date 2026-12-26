@@ -39,12 +39,14 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _sample_offsets,
     union_columns,
     union_group,
+    validate_dense_prefill_budget,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     SdsaCoreSpec,
     SdsaIndexerSpec,
     sdsa_core_cache_dtypes,
 )
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
@@ -663,11 +665,19 @@ class SdsaAttentionBackend(AttentionBackend):
         spec = SdsaCoreSpec.from_spec(spec)
         # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
         # of its tokens, then their V, each its values, then their block scales.
-        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
-            return spec
-        return replace(
-            spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
-        )
+        if spec.state_content_bytes is None and spec.kv_quant_mode.is_nvfp4:
+            spec = replace(
+                spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
+            )
+        if current_platform.is_device_capability(90):
+            # FA4 on Hopper uses the per-token view of the packed cache.
+            page_bytes = spec.copy_with_new_block_size(PAGE).page_size_bytes
+            spec = replace(
+                spec,
+                block_stride_alignment=page_bytes,
+                compact_kernel_pages=True,
+            )
+        return spec
 
     # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update,
     # at SdsaPagesMetadata.slot_mapping.
@@ -701,7 +711,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major == 10
+        return capability.major == 10 or capability.to_int() == 90
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -913,6 +923,11 @@ class SdsaAttentionImpl(AttentionImpl):
         # converted to FP8); nvfp4_kv adds the packed layout and the conversion.
         self.fp8_kv = is_quantized_kv_cache(kv_cache_dtype)
         self.nvfp4_kv = kv_cache_dtype == "nvfp4"
+        self.sm90 = current_platform.is_device_capability(90)
+        if self.sm90 and self.dcp_world_size > 1:
+            raise NotImplementedError(
+                "Hopper SDSA does not support decode context parallelism"
+            )
         if self.nvfp4_kv and not has_nvfp4_kv_conversion():
             raise NotImplementedError(
                 "SDSA with NVFP4 K/V needs FlashInfer's conversion by key position "
@@ -924,6 +939,8 @@ class SdsaAttentionImpl(AttentionImpl):
         self.indexer_name = indexer_name
         self.counter_bytes: int | None = None  # needs the device, known in forward
         vllm_config = get_current_vllm_config()
+        if self.sm90:
+            validate_dense_prefill_budget(vllm_config.model_config.max_model_len)
         drafts = vllm_config.num_speculative_tokens
         self.decode_core = sdsa_config.decode(
             heads=num_heads, drafts=drafts, kv_cache_dtype=kv_cache_dtype
@@ -1031,30 +1048,41 @@ class SdsaAttentionImpl(AttentionImpl):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("SDSA does not support fused output quantization")
-        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.token_sparse import token_sparse_kv_indices
 
         from vllm.models.nemotron_shortcut.nvidia.sdsa.mask import sdsa_mask_mod
         from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
 
-        # Requested before the profiling run returns, so their memory is counted.
         manager = current_workspace_manager()
-        workspace = manager.get_persistent(
-            "sdsa_core_workspace", (_CORE_WORKSPACE_BYTES,), torch.uint8, zero_init=True
-        )
-        # Zeroed once; the kernel leaves its split-KV semaphores zeroed.
-        if self.counter_bytes is None:
-            from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
-
-            self.counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-                _CORE_MAX_ROWS, self.num_heads, num_compute_units(query.device.index)
+        workspace = counters = None
+        token_decode = None
+        if not self.sm90:
+            from flashinfer.decode import (
+                trtllm_batch_decode_with_kv_cache as token_decode,
             )
-        counters = manager.get_persistent(
-            ("sdsa_core_counters", self.num_heads),
-            (self.counter_bytes,),
-            torch.uint8,
-            zero_init=True,
-        )
+
+            # Requested before the profiling run returns, so their memory is counted.
+            workspace = manager.get_persistent(
+                "sdsa_core_workspace",
+                (_CORE_WORKSPACE_BYTES,),
+                torch.uint8,
+                zero_init=True,
+            )
+            # Zeroed once; the kernel leaves its split-KV semaphores zeroed.
+            if self.counter_bytes is None:
+                from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+
+                self.counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                    _CORE_MAX_ROWS,
+                    self.num_heads,
+                    num_compute_units(query.device.index),
+                )
+            counters = manager.get_persistent(
+                ("sdsa_core_counters", self.num_heads),
+                (self.counter_bytes,),
+                torch.uint8,
+                zero_init=True,
+            )
         # The kernel reads a K and a V slot list per request; ours are one list
         # per token, repeated for each of its requests.
         max_tokens, top_k = self.topk_indices_buffer.shape
@@ -1156,6 +1184,7 @@ class SdsaAttentionImpl(AttentionImpl):
             bmm1_scale *= 6.0
             bmm2_scale *= 6.0
         if dcp is not None:
+            assert workspace is not None
             nvfp4: _Nvfp4Scratch | None = None
             if self.nvfp4_kv:
                 assert block_scales is not None
@@ -1216,9 +1245,18 @@ class SdsaAttentionImpl(AttentionImpl):
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
             out = output[tokens].view_as(q)
             if core == "fa4":
-                flash(q[:, None], out[:, None], slots, lengths, num_splits=0)
+                # FA4 does not support split-KV on Hopper.
+                flash(
+                    q[:, None],
+                    out[:, None],
+                    slots,
+                    lengths,
+                    num_splits=1 if self.sm90 else 0,
+                )
                 return
-            trtllm_batch_decode_with_kv_cache(
+            assert token_decode is not None
+            assert workspace is not None and counters is not None
+            token_decode(
                 q,
                 (key_cache, value_cache),
                 workspace,
@@ -1242,6 +1280,7 @@ class SdsaAttentionImpl(AttentionImpl):
             keys, values = converted.chunk(2, dim=-1)
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
             out = output[tokens].view_as(q)
+            assert workspace is not None and counters is not None
             launcher = SparseDecodeLauncher(
                 keys, values, workspace, counters, top_k, bmm1_scale, bmm2_scale
             )
