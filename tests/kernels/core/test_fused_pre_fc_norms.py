@@ -73,6 +73,58 @@ def test_fused_pre_fc_norms_correctness(
 
 @requires_cuda
 @torch.inference_mode()
+@pytest.mark.parametrize("hidden_size", [256, 300])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fused_pre_fc_norms_strided_inputs(dtype: torch.dtype, hidden_size: int):
+    """Regression for #70758: column-strided, transposed, row-strided, and
+    strided-weight inputs must match the contiguous kernel bit-for-bit without
+    extra copies."""
+    set_random_seed(0)
+    num_tokens = 8
+    embeds = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda")
+    hidden = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda")
+    emb_w = torch.randn(hidden_size, dtype=dtype, device="cuda") * 0.2
+    hid_w = torch.randn(hidden_size, dtype=dtype, device="cuda") * 0.2
+
+    ref = fused_pre_fc_norms(embeds, hidden, emb_w, hid_w, EPS)
+
+    # Column-strided view (inner stride = 4)
+    big_e = torch.randn(num_tokens, hidden_size * 4, dtype=dtype, device="cuda")
+    col_strided_e = big_e[..., ::4]
+    col_strided_e.copy_(embeds)
+    out = fused_pre_fc_norms(col_strided_e, hidden, emb_w, hid_w, EPS)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # Transposed view (inner stride != 1)
+    transposed_h = hidden.T.contiguous().T
+    out = fused_pre_fc_norms(embeds, transposed_h, emb_w, hid_w, EPS)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # Row-strided view (outer stride != H, inner stride == 1)
+    big_row = torch.randn(num_tokens * 2, hidden_size, dtype=dtype, device="cuda")
+    row_strided_h = big_row[::2]
+    row_strided_h.copy_(hidden)
+    out = fused_pre_fc_norms(embeds, row_strided_h, emb_w, hid_w, EPS)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # Non-contiguous 1D weights combined with strided 2D inputs
+    strided_ew = torch.randn(hidden_size * 2, dtype=dtype, device="cuda")[::2]
+    strided_ew.copy_(emb_w)
+    strided_hw = torch.randn(hidden_size * 2, dtype=dtype, device="cuda")[::2]
+    strided_hw.copy_(hid_w)
+    out = fused_pre_fc_norms(col_strided_e, transposed_h, strided_ew, strided_hw, EPS)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # Empty batch returns empty (0, 2H) tensor without launching a 0-block grid
+    empty_out = fused_pre_fc_norms(
+        col_strided_e[:0], transposed_h[:0], strided_ew, strided_hw, EPS
+    )
+    assert empty_out.shape == (0, 2 * hidden_size)
+    assert empty_out.dtype == dtype
+
+
+@requires_cuda
+@torch.inference_mode()
 @pytest.mark.parametrize("strided_hidden", [False, True])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("dtype", DTYPES)
