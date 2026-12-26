@@ -8,6 +8,7 @@ import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from vllm.benchmarks.datasets import (
+    PrefixRepetitionRandomDataset,
     RandomDataset,
     RandomMultiModalDataset,
     SampleRequest,
@@ -519,3 +520,22 @@ def test_random_token_prompt_helpers(hf_tokenizer: PreTrainedTokenizerBase) -> N
     assert build(seed=0, offset=len(allowed) - 3) == (prompt, total_len, mismatch)
     assert build(seed=1, offset=0)[0] != prompt
     assert gen_random_prefix(hf_tokenizer, allowed, 0, np.random.default_rng()) == []
+
+
+@pytest.mark.parametrize(
+    "num_requests,num_prefixes", [(10, 3), (11, 3), (12, 3), (7, 1)]
+)
+def test_prefix_repetition_keeps_every_requested_prompt(
+    hf_tokenizer: PreTrainedTokenizerBase, num_requests: int, num_prefixes: int
+) -> None:
+    dataset = PrefixRepetitionRandomDataset(random_seed=0, disable_shuffle=True)
+    samples = dataset.sample(
+        tokenizer=hf_tokenizer,
+        num_requests=num_requests,
+        num_prefixes=num_prefixes,
+        prefix_len=8,
+        suffix_len=8,
+        output_len=4,
+    )
+    assert len(samples) == num_requests
+    assert all(sample.expected_output_len == 4 for sample in samples)
