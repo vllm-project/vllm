@@ -107,14 +107,23 @@ def _tier(tiers, num_state_heads):
 def _gdn_verify(
     is_blackwell, num_state_heads, head_k_dim, head_v_dim, query_len, state_fp32
 ):
+    on_cdna4 = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import get_cdna_version
+
+        on_cdna4 = get_cdna_version() == 4
     # The fp32 kernel reads the history keys in K chunks of 16.
     if state_fp32 and query_len <= GDN_VERIFY_FP32_MAX_TOKENS and head_k_dim >= 16:
         cfg = _tier(GDN_VERIFY_FP32_TIERS[is_blackwell], num_state_heads)
+        if cfg is None and on_cdna4:
+            # CDNA4 has no small-grid cut-off: the fp32 kernel wins at every
+            # head-tile count there.
+            cfg = (128, 8, 8, 3)
         if cfg is not None:
             block_v, block_k, block_k_fold, num_stages = cfg
             return ("fp32", min(block_v, head_v_dim), block_k, block_k_fold, num_stages)
-    tiers = GDN_VERIFY_TILE_TIERS[state_fp32]
-    return ("tile", min(_tier(tiers, num_state_heads) or head_v_dim, head_v_dim))
+    block_v = _tier(GDN_VERIFY_TILE_TIERS[state_fp32], num_state_heads) or head_v_dim
+    return ("tile", min(block_v, head_v_dim), 1 if on_cdna4 else 4)
 
 
 def get_replayssm_config(kernel: str, **shape) -> tuple:
@@ -126,7 +135,7 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     heads; for "gdn_verify", `num_state_heads` = verify rows x value heads,
     `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
     returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
-    `("tile", block_v)`); hardware is auto-detected.
+    `("tile", block_v, num_warps)`); hardware is auto-detected.
     """
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":

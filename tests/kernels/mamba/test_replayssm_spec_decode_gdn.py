@@ -14,7 +14,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.model_executor.layers.mamba.ops import gdn_replayssm
+from vllm.model_executor.layers.mamba.ops import gdn_replayssm, replayssm_config
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    get_replayssm_config,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -38,15 +41,15 @@ CASES = [
     *(
         pytest.param(torch.float32, variant, v_scale, id=f"fp32-{name}-v{v_scale:g}")
         for name, variant in [
-            ("tile32", ("tile", 32)),
-            ("tile64", ("tile", 64)),
+            ("tile32", ("tile", 32, 4)),
+            ("tile64", ("tile", 64, 4)),
             ("fp32kernel64", ("fp32", 64, 8, 8, 3)),
             ("fp32kernel128", ("fp32", 128, 8, 8, 3)),
         ]
         for v_scale in (1.0, 1e-3)
     ),
     *(
-        pytest.param(dtype, ("tile", block_v), 1.0, id=f"{name}-tile{block_v}")
+        pytest.param(dtype, ("tile", block_v, 4), 1.0, id=f"{name}-tile{block_v}")
         for name, dtype in [("bf16", torch.bfloat16), ("fp16", torch.float16)]
         for block_v in (32, 64, 128)
     ),
@@ -235,3 +238,44 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+def _pin_platform(monkeypatch, cdna_version: int | None):
+    """Pretend to be CDNA of the given version, or a non-ROCm GPU for None."""
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: cdna_version is not None)
+    monkeypatch.setattr(replayssm_config, "_is_blackwell", lambda: False)
+    if cdna_version is not None:
+        monkeypatch.setattr(
+            "vllm.platforms.rocm.get_cdna_version", lambda: cdna_version
+        )
+
+
+def _verify_variant(num_state_heads, state_fp32=True, query_len=4):
+    return get_replayssm_config(
+        "gdn_verify",
+        num_state_heads=num_state_heads,
+        head_k_dim=128,
+        head_v_dim=128,
+        query_len=query_len,
+        state_fp32=state_fp32,
+    )
+
+
+@pytest.mark.parametrize("heads", [1, 32, 256, 2048])
+def test_cdna4_fp32_state_uses_the_fp32_kernel(monkeypatch, heads):
+    _pin_platform(monkeypatch, 4)
+    assert _verify_variant(heads) == ("fp32", 128, 8, 8, 3)
+
+
+def test_cdna4_tile_kernel_uses_one_warp(monkeypatch):
+    _pin_platform(monkeypatch, 4)
+    assert _verify_variant(256, state_fp32=False) == ("tile", 128, 1)
+    assert _verify_variant(256, query_len=8) == ("tile", 64, 1)
+
+
+@pytest.mark.parametrize("cdna_version", [None, 3])
+def test_other_platforms_keep_the_default_tiers(monkeypatch, cdna_version):
+    _pin_platform(monkeypatch, cdna_version)
+    assert _verify_variant(256) == ("tile", 64, 4)
+    assert _verify_variant(512) == ("fp32", 64, 8, 8, 3)
+    assert _verify_variant(256, state_fp32=False) == ("tile", 128, 4)
