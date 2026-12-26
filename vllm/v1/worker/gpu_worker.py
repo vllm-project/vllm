@@ -2074,7 +2074,9 @@ class Worker(WorkerBase):
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft:
+        if self._weight_update_is_draft:
+            self.model_runner.on_draft_weights_replaced()
+        else:
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:

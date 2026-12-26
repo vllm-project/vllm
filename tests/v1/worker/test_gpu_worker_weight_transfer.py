@@ -67,12 +67,16 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
+        self.draft_hook_calls = 0
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
 
     def get_model(self) -> nn.Module:
         return nn.Module()
+
+    def on_draft_weights_replaced(self) -> None:
+        self.draft_hook_calls += 1
 
     def on_target_weights_replaced(self) -> None:
         self.target_hook_calls += 1
@@ -285,7 +289,7 @@ def test_rank_local_update_uses_data_parallel_index_after_reconfigure():
     assert worker._weight_update_active is True
 
 
-def test_finish_draft_session_skips_the_target_hook(monkeypatch):
+def test_finish_draft_session_only_runs_the_draft_hook(monkeypatch):
     engine = _RecordingEngine()
     engine.supports_draft_weight_update = True
     worker = _make_worker(engine)
@@ -297,6 +301,7 @@ def test_finish_draft_session_skips_the_target_hook(monkeypatch):
 
     assert isinstance(worker.model_runner, _RecordingModelRunner)
     assert worker.model_runner.target_hook_calls == 0
+    assert worker.model_runner.draft_hook_calls == 1
 
 
 def test_refused_draft_start_keeps_weights_complete(monkeypatch):
@@ -348,6 +353,8 @@ def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
         Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+    assert isinstance(worker.model_runner, _RecordingModelRunner)
+    assert worker.model_runner.draft_hook_calls == 0
 
 
 def test_double_start_raises():

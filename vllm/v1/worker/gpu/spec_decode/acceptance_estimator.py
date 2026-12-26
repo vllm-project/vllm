@@ -510,13 +510,26 @@ class OnlineAcceptanceEstimator:
         self._refit()
         self._refits += 1
 
-    def warmup(self) -> None:
-        """Drop warmup statistics and compile the refit kernel. A refit on
-        zeroed statistics leaves the coefficients unchanged."""
+    def reset(self) -> None:
+        """Discard the previous drafter's fit without rebinding captured buffers."""
+        self.slope.fill_(_INIT_SLOPE)
+        self.intercepts.fill_(_INIT_BIAS)
+        self.features.zero_()
+        self.predictions.zero_()
+        self.valid.zero_()
+        self._refits = 0
+        self._clear_round()
+
+    def _clear_round(self) -> None:
         self.info.zero_()
         self.grad.zero_()
         self.counts.zero_()
         self._steps_since_refit = 0
+
+    def warmup(self) -> None:
+        """Drop warmup statistics and compile the refit kernel. A refit on
+        zeroed statistics leaves the coefficients unchanged."""
+        self._clear_round()
         self._refit()
 
     def _refit(self) -> None:

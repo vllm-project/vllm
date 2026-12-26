@@ -330,6 +330,11 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
     # Copied after the add: the new request's own confidences.
     assert record_and_read(7) == pytest.approx([0.5, 0.5])
 
+    manager.reset_confidences()
+    assert record_and_read(8) == [1.0, 1.0]
+    assert record_and_read(9) == [1.0, 1.0]
+    assert record_and_read(10) == pytest.approx([0.8, 0.8])
+
 
 def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     # Only the high-confidence request has drafts. Its confidence lives in
@@ -464,6 +469,11 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
     assert manager._undrafted is not None
     assert manager._undrafted.counts.tolist() == [[1, 0], [1, 1]]
     assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [1, 2]
+
+    manager.reset_confidences()
+    manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+    assert not manager._undrafted.population_counts.any()
+    assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [2, 2]
 
 
 def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):

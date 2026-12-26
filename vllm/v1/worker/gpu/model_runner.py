@@ -666,6 +666,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
             yield
 
+    @torch.inference_mode()
+    def on_draft_weights_replaced(self) -> None:
+        if self.adaptive_verification is not None:
+            self.adaptive_verification.reset_confidences()
+        if (
+            isinstance(self.speculator, DraftModelSpeculator)
+            and self.speculator.acceptance_estimator is not None
+        ):
+            self.speculator.acceptance_estimator.reset()
+
     def on_target_weights_replaced(self) -> None:
         # Called whenever the target's weights are replaced (reload, weight
         # transfer), so draft weights derived from them must follow.
@@ -712,6 +722,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_config=draft_config,
                     load_config=get_draft_load_config(draft_vllm_config),
                 )
+            self.on_draft_weights_replaced()
         reload_weights(
             vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
         )

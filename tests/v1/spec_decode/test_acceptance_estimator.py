@@ -194,6 +194,29 @@ def _drive_round(estimator, features, num_accepted, slots):
     )
 
 
+def test_reset_discards_fit_and_partial_round_in_place():
+    device = current_platform.device_type
+    estimator = OnlineAcceptanceEstimator(MAX_NUM_REQS, NUM_STEPS, device)
+    fresh = OnlineAcceptanceEstimator(MAX_NUM_REQS, NUM_STEPS, device)
+    slots = torch.arange(MAX_NUM_REQS, device=device, dtype=torch.int32)
+    features = torch.ones_like(estimator.features)
+    for _ in range(estimator.REFIT_INTERVAL + 1):
+        _drive_round(estimator, features, torch.zeros_like(slots), slots)
+    assert not torch.equal(estimator.intercepts, fresh.intercepts)
+    assert estimator.counts.any()
+
+    pointers = {
+        k: v.data_ptr() for k, v in vars(estimator).items() if torch.is_tensor(v)
+    }
+    estimator.reset()
+
+    for name, pointer in pointers.items():
+        buffer = getattr(estimator, name)
+        assert buffer.data_ptr() == pointer
+        assert torch.equal(buffer, getattr(fresh, name))
+    assert estimator._refits == estimator._steps_since_refit == 0
+
+
 def test_refit_recovers_a_shared_slope_and_per_position_intercepts():
     """The fit must find the logistic that generated the observations.
 
