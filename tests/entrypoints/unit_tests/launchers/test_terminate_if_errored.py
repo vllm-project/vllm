@@ -95,6 +95,7 @@ async def test_serve_http_tolerates_app_without_init_app_state(monkeypatch):
     try:
         await asyncio.sleep(0.5)
         assert not serve_task.done()
+        assert app.state.keep_alive_on_engine_death is True
     finally:
         serve_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
