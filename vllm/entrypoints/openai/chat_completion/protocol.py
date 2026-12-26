@@ -1272,9 +1272,10 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
             remaining -= len(item)
             if remaining < 0:
                 raise VLLMValidationError(
-                    f"Batch chat completions allow at most {max_shared_items} "
-                    "shared items across all conversations.",
-                    parameter="messages",
+                    f"This batch would copy more than {max_shared_items} shared "
+                    f"items across {len(messages)} conversations. Send fewer "
+                    "conversations, reduce the shared fields, or ask the server "
+                    "operator to raise VLLM_MAX_BATCH_CHAT_SHARED_ITEMS."
                 )
             pending.extend(item.values() if isinstance(item, dict) else item)
         return data

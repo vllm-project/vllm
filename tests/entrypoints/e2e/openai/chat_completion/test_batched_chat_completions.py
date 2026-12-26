@@ -166,7 +166,10 @@ async def test_batch_rejects_excess_shared_items(server: RemoteOpenAIServer) -> 
         )
 
     assert response.status_code == 400, response.text
-    assert "shared items" in response.json()["error"]["message"]
+    error = response.json()["error"]
+    assert "128 shared items across 2 conversations" in error["message"]
+    assert "VLLM_MAX_BATCH_CHAT_SHARED_ITEMS" in error["message"]
+    assert error.get("param") is None
 
 
 @pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")

@@ -279,6 +279,18 @@ def test_batch_shared_item_limit(monkeypatch, fields):
 
 
 @pytest.mark.skip_global_cleanup
+def test_batch_default_allows_shared_choices(monkeypatch):
+    monkeypatch.delenv("VLLM_MAX_BATCH_CHAT_SHARED_ITEMS", raising=False)
+    messages = [[{"role": "user", "content": "Hello"}]] * 1024
+    choices = [str(i) for i in range(1100)]
+    request = BatchChatCompletionRequest(
+        messages=messages, structured_outputs={"choice": choices}
+    )
+    assert request.structured_outputs is not None
+    assert request.structured_outputs.choice == choices
+
+
+@pytest.mark.skip_global_cleanup
 def test_batch_rejects_kv_transfer_prompt_token_ids():
     """One pre-tokenized prompt cannot stand in for every conversation."""
     with pytest.raises(
