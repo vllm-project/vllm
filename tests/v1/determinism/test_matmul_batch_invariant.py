@@ -115,7 +115,17 @@ def test_matmul_batch_invariance(dtype):
 @skip_unsupported
 @pytest.mark.parametrize("m", [8, 32, 256, 2048])
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
-@pytest.mark.parametrize("n,k", [(2048, 2048), (3840, 4096), (8192, 3840)])
+@pytest.mark.parametrize(
+    "n,k",
+    [
+        (2048, 2048),
+        (3840, 4096),
+        (8192, 3840),
+        (6144, 1024),
+        (1024, 3072),
+        (151936, 1024),
+    ],
+)
 def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     # Tuned M buckets must preserve each row's K-reduction order.
     capability = (

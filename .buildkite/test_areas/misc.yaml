@@ -1106,6 +1106,21 @@ steps:
       - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
       - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_ATTN
 
+- label: ":nvidia: (DGX Spark) [Nightly] Matmul Batch Invariance"
+  key: matmul-batch-invariance-dgx-spark
+  timeout_in_minutes: 30
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+    - arm64-image-build
+  source_file_dependencies:
+    - vllm/model_executor/determinism
+    - tests/v1/determinism/test_matmul_batch_invariant.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+
 - label: ":nvidia: (B200) Batch Invariance"
   key: batch-invariance-b200
   automatic_shard: true
