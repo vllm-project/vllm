@@ -36,6 +36,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.auto_scheduler import (
+    NixlAutoConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.auto_worker import (
+    NixlAutoConnectorWorker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
 )
@@ -498,11 +504,48 @@ class NixlPushConnector(NixlBaseConnector):
         self.connector_worker.wait_for_save(self._connector_metadata)
 
 
+class NixlAutoConnector(NixlBaseConnector):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        role: KVConnectorRole,
+        kv_cache_config: "KVCacheConfig",
+    ):
+        super().__init__(vllm_config, role, kv_cache_config)
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.decode_context_parallel_size > 1:
+            raise NotImplementedError(
+                "NixlAutoConnector does not support decode_context_parallel_size > 1."
+            )
+        if parallel_config.pipeline_parallel_size > 1:
+            raise NotImplementedError(
+                "NixlAutoConnector does not support pipeline_parallel_size > 1."
+            )
+        self.connector_scheduler: NixlAutoConnectorScheduler | None = None
+        self.connector_worker: NixlAutoConnectorWorker | None = None
+        if role == KVConnectorRole.SCHEDULER:
+            self.connector_scheduler = NixlAutoConnectorScheduler(
+                vllm_config, self.engine_id, kv_cache_config
+            )
+        elif role == KVConnectorRole.WORKER:
+            self.connector_worker = NixlAutoConnectorWorker(
+                vllm_config, self.engine_id, kv_cache_config
+            )
+        else:
+            raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.start_load_kv(self._connector_metadata)
+
+
 # Backward compatibility: NixlConnector is the pull-based connector.
 NixlConnector = NixlPullConnector
 
 
 __all__ = [
+    "NixlAutoConnector",
     "NixlBaseConnector",
     "NixlConnector",
     "NixlPullConnector",

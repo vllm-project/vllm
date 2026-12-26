@@ -633,35 +633,35 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     continue
 
                 req_id, expected_consumers = msg.rsplit(":", 1)
-                if (
-                    req_id not in self._reqs_to_send
-                    and req_id not in self._reqs_to_process
-                ):
-                    self.xfer_stats.record_notification_after_expiry()
-                    logger.error(
-                        "Potentially invalid KV blocks for "
-                        "unrecognized request %s were retrieved by "
-                        "a decode worker. They may have expired.",
-                        req_id,
-                    )
-                    continue
-
-                # Every reader of this req_id reports the same count (it's
-                # derived from aggregate topology, not the specific rank),
-                # so repeated notifications never disagree on it.
-                self.expected_consumer_notifications_by_req[req_id] = int(
-                    expected_consumers
-                )
-
-                self.consumer_notification_counts_by_req[req_id] += 1
-                # Wait all consumers (D) to be done reading before freeing.
-                if (
-                    self.consumer_notification_counts_by_req[req_id]
-                    == self.expected_consumer_notifications_by_req[req_id]
-                ):
+                if self._on_read_completion(req_id, int(expected_consumers)):
                     notified_req_ids.add(req_id)
-                    del self.consumer_notification_counts_by_req[req_id]
-                    del self.expected_consumer_notifications_by_req[req_id]
-                    self._reqs_to_process.remove(req_id)
-                    self._reqs_to_send.pop(req_id, None)
         return notified_req_ids
+
+    def _on_read_completion(self, req_id: str, expected_consumers: int) -> bool:
+        if req_id not in self._reqs_to_send and req_id not in self._reqs_to_process:
+            self.xfer_stats.record_notification_after_expiry()
+            logger.error(
+                "Potentially invalid KV blocks for "
+                "unrecognized request %s were retrieved by "
+                "a decode worker. They may have expired.",
+                req_id,
+            )
+            return False
+
+        # Every reader of this req_id reports the same count (it's
+        # derived from aggregate topology, not the specific rank),
+        # so repeated notifications never disagree on it.
+        self.expected_consumer_notifications_by_req[req_id] = expected_consumers
+
+        self.consumer_notification_counts_by_req[req_id] += 1
+        # Wait all consumers (D) to be done reading before freeing.
+        if (
+            self.consumer_notification_counts_by_req[req_id]
+            != self.expected_consumer_notifications_by_req[req_id]
+        ):
+            return False
+        del self.consumer_notification_counts_by_req[req_id]
+        del self.expected_consumer_notifications_by_req[req_id]
+        self._reqs_to_process.remove(req_id)
+        self._reqs_to_send.pop(req_id, None)
+        return True
