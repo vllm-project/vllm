@@ -11,6 +11,8 @@ class Gemma4MTPSpeculatorConfig(MTPSpeculatorConfig):
     # Draft early exit needs draft steps that advance their positions.
     supported_options = MTPSpeculatorConfig.supported_options - {
         "draft_lm_head_quantization",
+        "draft_token_map_static_rows",
+        "draft_token_map_dynamic_rows",
         "draft_early_exit",
     }
     # The Q-only drafter reads the target's KV and writes none of its own.

@@ -12,6 +12,7 @@ from transformers import NemotronHConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.model_executor.layers.draft_vocab import DraftVocab
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -397,8 +398,13 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbed
                 )
             if vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("Hierarchical Nemotron head requires TP=1")
+            if speculative_config.draft_token_map_static_rows is not None:
+                raise ValueError(
+                    "The hierarchical head does not support a draft token map"
+                )
 
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
 
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -459,7 +465,7 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbed
         )
         if self.masked_embedding is not None:
             return self.masked_embedding(hidden_states, self.lm_head.weight)
-        return self.logits_processor(self.lm_head, hidden_states)
+        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
 
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.lm_head is not None
@@ -467,7 +473,7 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbed
             return self.masked_embedding.get_top_tokens(
                 hidden_states, self.lm_head.weight
             )
-        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+        return self.draft_vocab.get_top_tokens(self.lm_head, hidden_states)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Load MTP and router weights; embeddings and head are target-shared."""
