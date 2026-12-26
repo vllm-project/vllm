@@ -53,7 +53,7 @@ use llm_multimodal::{
 };
 
 use super::round_half_to_even;
-use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt, rgb_image};
 
 const DEFAULT_PATCH_SIZE: usize = 16;
 const DEFAULT_MERGE_SIZE: usize = 2;
@@ -556,7 +556,7 @@ impl HyV4VLVideoProcessor {
     /// `HYV4VLVideoProcessor._preprocess` for one video.
     fn preprocess_clip(
         &self,
-        frames: &[RgbImage],
+        frames: &[RgbFrameRef<'_>],
         clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let params = &self.params;
@@ -579,8 +579,8 @@ impl HyV4VLVideoProcessor {
 
         let first = &frames[0];
         let (h, w) = adaptive_resize(
-            first.height(),
-            first.width(),
+            first.height,
+            first.width,
             t,
             params.patch_size,
             params.merge_size,
@@ -599,8 +599,7 @@ impl HyV4VLVideoProcessor {
         let mut pixels = Vec::new();
         let table = self.norm.table_f32();
         for frame in frames {
-            let resized =
-                resize_bicubic_torch_aa_rgb(frame.as_raw(), frame.width(), frame.height(), w, h)?;
+            let resized = resize_bicubic_torch_aa_rgb(frame.data, frame.width, frame.height, w, h)?;
             append_patchified(&resized, params.patch_size, &table, &mut pixels);
         }
 
@@ -625,7 +624,7 @@ impl HyV4VLVideoProcessor {
         Ok(PreprocessedEncoderInputs::new(
             encoder_input,
             vec![vision_token_count(params, t, grid_h, grid_w, true)?],
-            vec![(first.width(), first.height())],
+            vec![(first.width, first.height)],
         )
         .with_extra(
             "video_grid_thw",
@@ -677,8 +676,16 @@ impl VisionPreProcessor for HyV4VLVideoProcessor {
         clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         // Reference `do_convert_rgb`: alpha is dropped, not composited.
-        let rgb_frames: Vec<RgbImage> = frames.iter().map(DynamicImage::to_rgb8).collect();
-        self.preprocess_clip(&rgb_frames, clip)
+        let rgb_frames: Vec<_> = frames.iter().map(rgb_image).collect();
+        let frame_refs: Vec<_> = rgb_frames
+            .iter()
+            .map(|frame| RgbFrameRef {
+                width: frame.width(),
+                height: frame.height(),
+                data: frame.as_raw(),
+            })
+            .collect();
+        self.preprocess_clip(&frame_refs, clip)
     }
 
     fn preprocess_video_rgb(
@@ -686,20 +693,7 @@ impl VisionPreProcessor for HyV4VLVideoProcessor {
         frames: &[RgbFrameRef<'_>],
         clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let mut rgb_frames = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let rgb = RgbImage::from_raw(frame.width, frame.height, frame.data.to_vec())
-                .ok_or_else(|| {
-                    TransformError::ShapeError(format!(
-                        "invalid RGB frame buffer: {} bytes for {}x{}",
-                        frame.data.len(),
-                        frame.width,
-                        frame.height
-                    ))
-                })?;
-            rgb_frames.push(rgb);
-        }
-        self.preprocess_clip(&rgb_frames, clip)
+        self.preprocess_clip(frames, clip)
     }
 
     fn calculate_num_tokens(&self, _width: u32, _height: u32) -> Result<usize, TransformError> {

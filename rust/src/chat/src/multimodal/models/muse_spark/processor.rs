@@ -29,7 +29,7 @@ use llm_multimodal::{
 };
 
 use super::transform::resize_lanczos_pil_rgb;
-use crate::multimodal::models::PreProcessorConfigExt;
+use crate::multimodal::models::{PreProcessorConfigExt, rgb_image};
 
 /// 80ms @ 24kHz per latent token (mirrors vLLM `WAVEFORM_PER_TOKEN`).
 pub(crate) const WAVEFORM_PER_TOKEN: usize = 1920;
@@ -467,7 +467,7 @@ impl MuseSparkVisionProcessor {
     /// alignment.
     fn preprocess_video_frames(
         &self,
-        frames: &[RgbImage],
+        frames: &[RgbFrameRef<'_>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let params = &self.params;
         if frames.is_empty() {
@@ -514,7 +514,7 @@ impl MuseSparkVisionProcessor {
 
         // One shared resize grid for all frames, from frame 0's dimensions.
         let first = &frames[indices[0]];
-        let (frame_w, frame_h) = (first.width() as usize, first.height() as usize);
+        let (frame_w, frame_h) = (first.width as usize, first.height as usize);
         let ((target_h, target_w), (nph, npw)) = find_resize_target(
             frame_h,
             frame_w,
@@ -530,9 +530,9 @@ impl MuseSparkVisionProcessor {
         for &index in &indices {
             let frame = &frames[index];
             let resized = resize_lanczos_pil_rgb(
-                frame.as_raw(),
-                frame.width(),
-                frame.height(),
+                frame.data,
+                frame.width,
+                frame.height,
                 target_w as u32,
                 target_h as u32,
             )?;
@@ -666,9 +666,17 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
                         .to_string(),
                 ));
             }
-            rgb_frames.push(frame.to_rgb8());
+            rgb_frames.push(rgb_image(frame));
         }
-        self.preprocess_video_frames(&rgb_frames)
+        let frame_refs: Vec<_> = rgb_frames
+            .iter()
+            .map(|frame| RgbFrameRef {
+                width: frame.width(),
+                height: frame.height(),
+                data: frame.as_raw(),
+            })
+            .collect();
+        self.preprocess_video_frames(&frame_refs)
     }
 
     fn preprocess_video_rgb(
@@ -676,20 +684,7 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         frames: &[RgbFrameRef<'_>],
         _clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let mut rgb_frames = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let rgb = RgbImage::from_raw(frame.width, frame.height, frame.data.to_vec())
-                .ok_or_else(|| {
-                    TransformError::ShapeError(format!(
-                        "invalid RGB frame buffer: {} bytes for {}x{}",
-                        frame.data.len(),
-                        frame.width,
-                        frame.height
-                    ))
-                })?;
-            rgb_frames.push(rgb);
-        }
-        self.preprocess_video_frames(&rgb_frames)
+        self.preprocess_video_frames(frames)
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {

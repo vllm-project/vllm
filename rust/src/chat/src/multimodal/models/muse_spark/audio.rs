@@ -73,7 +73,7 @@ impl MuseSparkAudioProcessor {
 
     pub fn preprocess_decoded_clips(
         &self,
-        clips: Vec<DecodedAudio>,
+        clips: &[&DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if self.params.sample_rate == 0 || self.params.waveform_per_token == 0 {
             return Err(TransformError::ShapeError(
@@ -84,8 +84,11 @@ impl MuseSparkAudioProcessor {
             return Err(TransformError::EmptyBatch);
         }
 
-        let mut waveforms = Vec::with_capacity(clips.len());
-        for clip in &clips {
+        let mut samples = Vec::new();
+        let mut sample_counts = Vec::with_capacity(clips.len());
+        let mut token_counts = Vec::with_capacity(clips.len());
+        let mut item_sizes = Vec::with_capacity(clips.len());
+        for clip in clips {
             if clip.sample_rate == 0 {
                 return Err(TransformError::ShapeError(
                     "decoded audio sample rate must be positive".to_string(),
@@ -103,25 +106,22 @@ impl MuseSparkAudioProcessor {
             }
             // Decoded clips are already mono (`decode_audio_mono_f32`),
             // matching the reference's multi-channel mean downmix.
-            let samples = if clip.sample_rate == self.params.sample_rate {
-                clip.samples.clone()
+            let start = samples.len();
+            if clip.sample_rate == self.params.sample_rate {
+                samples.extend_from_slice(&clip.samples);
             } else {
-                bandlimited_resample(&clip.samples, clip.sample_rate, self.params.sample_rate)?
-            };
-            waveforms.push(samples);
+                samples.extend(bandlimited_resample(
+                    &clip.samples,
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                )?);
+            }
+            let len = samples.len() - start;
+            sample_counts.push(len as i64);
+            token_counts.push(len.div_ceil(self.params.waveform_per_token));
+            item_sizes.push((len as u32, self.params.sample_rate as u32));
         }
-
-        let total_samples: usize = waveforms.iter().map(Vec::len).sum();
-        let mut samples = Vec::with_capacity(total_samples);
-        let mut sample_counts = Vec::with_capacity(waveforms.len());
-        let mut token_counts = Vec::with_capacity(waveforms.len());
-        let mut item_sizes = Vec::with_capacity(waveforms.len());
-        for waveform in waveforms {
-            sample_counts.push(waveform.len() as i64);
-            token_counts.push(waveform.len().div_ceil(self.params.waveform_per_token));
-            item_sizes.push((waveform.len() as u32, self.params.sample_rate as u32));
-            samples.extend(waveform);
-        }
+        let total_samples = samples.len();
 
         let encoder_input =
             ndarray::ArrayD::from_shape_vec(vec![total_samples], samples).map_err(|error| {
@@ -149,7 +149,8 @@ impl AudioPreProcessor for MuseSparkAudioProcessor {
         &self,
         clips: &[Arc<AudioClip>],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        self.preprocess_decoded_clips(clips.iter().map(|clip| clip.decoded().clone()).collect())
+        let decoded: Vec<_> = clips.iter().map(|clip| clip.decoded()).collect();
+        self.preprocess_decoded_clips(&decoded)
     }
 }
 
@@ -171,7 +172,7 @@ mod tests {
         }))
         .unwrap();
         let processor = MuseSparkAudioProcessor::from_config(&feature_extractor);
-        let output = processor.preprocess_decoded_clips(vec![decoded(160, 16000)]).unwrap();
+        let output = processor.preprocess_decoded_clips(&[&decoded(160, 16000)]).unwrap();
         assert_eq!(output.encoder_input.as_f32().len(), 80);
         assert_eq!(output.feature_token_counts, vec![1]);
     }
@@ -180,7 +181,7 @@ mod tests {
     fn waveform_passthrough_counts_tokens_per_1920_samples() {
         let processor = MuseSparkAudioProcessor::default();
         let output = processor
-            .preprocess_decoded_clips(vec![decoded(24000, 24_000), decoded(1921, 24_000)])
+            .preprocess_decoded_clips(&[&decoded(24000, 24_000), &decoded(1921, 24_000)])
             .unwrap();
 
         assert_eq!(output.encoder_input.shape(), &[24000 + 1921]);
@@ -200,7 +201,7 @@ mod tests {
     #[test]
     fn resamples_to_target_rate() {
         let processor = MuseSparkAudioProcessor::default();
-        let output = processor.preprocess_decoded_clips(vec![decoded(16000, 16_000)]).unwrap();
+        let output = processor.preprocess_decoded_clips(&[&decoded(16000, 16_000)]).unwrap();
 
         // 1s at 16kHz -> 1s at 24kHz -> 24000 samples -> 13 tokens.
         assert_eq!(output.feature_token_counts, vec![13]);
@@ -210,11 +211,11 @@ mod tests {
     #[test]
     fn rejects_empty_and_nonfinite() {
         let processor = MuseSparkAudioProcessor::default();
-        assert!(processor.preprocess_decoded_clips(vec![decoded(0, 24_000)]).is_err());
+        assert!(processor.preprocess_decoded_clips(&[&decoded(0, 24_000)]).is_err());
         let bad = DecodedAudio {
             samples: vec![f32::NAN],
             sample_rate: 24_000,
         };
-        assert!(processor.preprocess_decoded_clips(vec![bad]).is_err());
+        assert!(processor.preprocess_decoded_clips(&[&bad]).is_err());
     }
 }
