@@ -243,6 +243,51 @@ class TestStep3ToolParser(ToolParserTests):
             "text": "second",
         }
 
+    @pytest.mark.parametrize(
+        ("missing_in_first", "expected_args"),
+        [
+            (
+                True,
+                [{"path": "a.txt"}, {"path": "b.txt", "text": "bye"}],
+            ),
+            (
+                False,
+                [{"path": "a.txt", "text": "hello"}, {"path": "b.txt"}],
+            ),
+        ],
+    )
+    def test_missing_parameter_close_does_not_corrupt_sibling_calls(
+        self,
+        tool_parser: Any,
+        streaming: bool,
+        missing_in_first: bool,
+        expected_args: list[dict[str, str]],
+    ):
+        first_close = "" if missing_in_first else "</steptml:parameter>"
+        second_close = "</steptml:parameter>" if missing_in_first else ""
+        model_output = (
+            "<｜tool_calls_begin｜>\n"
+            "<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">a.txt</steptml:parameter>'
+            f'<steptml:parameter name="text">hello{first_close}'
+            "</steptml:invoke><｜tool_call_end｜>\n"
+            "<｜tool_call_begin｜>\n"
+            'function<｜tool_sep｜><steptml:invoke name="write_file">'
+            '<steptml:parameter name="path">b.txt</steptml:parameter>'
+            f'<steptml:parameter name="text">bye{second_close}'
+            "</steptml:invoke><｜tool_call_end｜>\n"
+            "<｜tool_calls_end｜>After."
+        )
+        content, tool_calls = run_tool_extraction(
+            tool_parser, model_output, streaming=streaming
+        )
+
+        assert content is not None and "After." in content
+        assert len(tool_calls) == 2
+        assert [tc.function.name for tc in tool_calls] == ["write_file", "write_file"]
+        assert [json.loads(tc.function.arguments) for tc in tool_calls] == expected_args
+
 
 _SCHEMA_PROPERTIES = {
     "count": {"type": "integer"},

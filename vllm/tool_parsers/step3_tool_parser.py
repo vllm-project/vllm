@@ -43,39 +43,65 @@ class Step3ToolParser(ToolParser):
     TOOL_CALL_END = "<｜tool_call_end｜>"
     TOOL_SEP = "<｜tool_sep｜>"
     SPECIAL_TOKENS = [TOOL_CALLS_BEGIN, TOOL_CALLS_END, TOOL_CALL_BEGIN, TOOL_CALL_END]
+    _INVOKE_OPEN_RE = re.compile(r'<steptml:invoke name="[^"]+">')
+    _INVOKE_CLOSE = "</steptml:invoke>"
     _PARAM_OPEN_RE = re.compile(r'<steptml:parameter name="[^"]+">')
     _PARAM_CLOSE = "</steptml:parameter>"
 
     @classmethod
-    def _find_outside_parameter(cls, text: str, marker: str) -> int:
-        """Return first ``marker`` index outside an open ``<steptml:parameter>``."""
+    def _find_outside_parameter(
+        cls, text: str, marker: str, *, final: bool = True
+    ) -> int:
+        """Return first ``marker`` index outside a closed ``<steptml:parameter>``."""
         idx = 0
-        in_param = False
         while idx <= len(text):
-            if in_param:
-                close_pos = text.find(cls._PARAM_CLOSE, idx)
-                if close_pos == -1:
-                    return -1
-                idx = close_pos + len(cls._PARAM_CLOSE)
-                in_param = False
-            else:
-                marker_pos = text.find(marker, idx)
-                if marker_pos == -1:
-                    return -1
-                open_match = cls._PARAM_OPEN_RE.search(text, idx)
-                if open_match is None or marker_pos < open_match.start():
+            marker_pos = text.find(marker, idx)
+            if marker_pos == -1:
+                return -1
+            open_match = cls._PARAM_OPEN_RE.search(text, idx)
+            if open_match is None or marker_pos < open_match.start():
+                return marker_pos
+
+            param_body = open_match.end()
+            close_pos = text.find(cls._PARAM_CLOSE, param_body)
+            next_param = cls._PARAM_OPEN_RE.search(text, param_body)
+            next_invoke = cls._INVOKE_OPEN_RE.search(text, param_body)
+            reopen_pos = -1
+            for match in (next_param, next_invoke):
+                if match is not None and (
+                    reopen_pos == -1 or match.start() < reopen_pos
+                ):
+                    reopen_pos = match.start()
+
+            # If a sibling parameter or another invoke opens before any
+            # </steptml:parameter>, the current parameter forgot its closing tag.
+            if reopen_pos != -1 and (close_pos == -1 or reopen_pos < close_pos):
+                if marker_pos < reopen_pos:
                     return marker_pos
-                idx = open_match.end()
-                in_param = True
+                idx = reopen_pos
+                continue
+
+            if close_pos == -1:
+                if final:
+                    return marker_pos
+                if text[param_body:marker_pos].rstrip().endswith(cls._INVOKE_CLOSE):
+                    after = text[marker_pos + len(marker) :].lstrip()
+                    if after.startswith(
+                        (cls.TOOL_CALL_BEGIN, cls.TOOL_CALLS_END, cls.TOOL_SEP)
+                    ):
+                        return marker_pos
+                return -1
+
+            idx = close_pos + len(cls._PARAM_CLOSE)
         return -1
 
     @classmethod
     def _split_outside_parameter(cls, text: str, marker: str) -> list[str]:
-        """Split ``text`` on ``marker`` outside open ``<steptml:parameter>``."""
+        """Split ``text`` on ``marker`` outside closed ``<steptml:parameter>``."""
         parts: list[str] = []
         remaining = text
         while True:
-            pos = cls._find_outside_parameter(remaining, marker)
+            pos = cls._find_outside_parameter(remaining, marker, final=True)
             if pos == -1:
                 parts.append(remaining)
                 break
@@ -217,7 +243,7 @@ class Step3ToolParser(ToolParser):
                 self.current_tool_id
             ].get("finished", False):
                 end_tool_pos = self._find_outside_parameter(
-                    unprocessed_text, self.TOOL_CALL_END
+                    unprocessed_text, self.TOOL_CALL_END, final=False
                 )
                 if end_tool_pos == -1:
                     tool_body = unprocessed_text
