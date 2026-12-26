@@ -1855,9 +1855,9 @@ class VllmConfig:
                 or self.cache_config.kv_offloading_size is not None
             ):
                 raise ValueError(
-                    f"{self.model_config.architecture} does not support KV transfer "
-                    "connectors or --kv-offloading-size: it attends bidirectionally "
-                    "over the whole prompt."
+                    f"{self.model_config.hf_config.model_type} does not support KV "
+                    "transfer connectors or --kv-offloading-size: it attends "
+                    "bidirectionally over the whole prompt."
                 )
             if (
                 self.scheduler_config.enable_chunked_prefill
@@ -1866,7 +1866,7 @@ class VllmConfig:
                 logger.warning(
                     "Disabling chunked prefill and prefix caching: %s attends "
                     "bidirectionally over the whole prompt.",
-                    self.model_config.architecture,
+                    self.model_config.hf_config.model_type,
                 )
             self.scheduler_config.enable_chunked_prefill = False
             self.cache_config.enable_prefix_caching = False
