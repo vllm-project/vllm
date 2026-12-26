@@ -972,37 +972,29 @@ class TestPromptSeededLeadingSpace:
     "stream_method",
     ["derender_chat_stream", "derender_completion_stream"],
 )
-async def test_streaming_detokenization_runs_off_event_loop(
-    derenderer, monkeypatch, stream_method
+@pytest.mark.parametrize("operation", ["detokenize_incrementally", "decode_token_ids"])
+async def test_streaming_decoding_runs_off_event_loop(
+    derenderer, monkeypatch, stream_method, operation
 ):
-    """Streaming detokenization runs on the renderer executor."""
-    event_loop_thread_id = threading.get_ident()
+    """Streaming text and logprob decoding run on the renderer executor."""
     executor_thread_id = derenderer.renderer._executor.submit(
         threading.get_ident
     ).result()
+    thread_ids = set()
+    original = getattr(online_derenderer_module, operation)
 
-    detokenize_thread_id = None
-    original_detokenize = online_derenderer_module.detokenize_incrementally
+    def record_thread(*args, **kwargs):
+        thread_ids.add(threading.get_ident())
+        return original(*args, **kwargs)
 
-    def record_detokenize_thread(*args, **kwargs):
-        nonlocal detokenize_thread_id
-        detokenize_thread_id = threading.get_ident()
-        return original_detokenize(*args, **kwargs)
-
-    monkeypatch.setattr(
-        online_derenderer_module,
-        "detokenize_incrementally",
-        record_detokenize_thread,
-    )
-
+    monkeypatch.setattr(online_derenderer_module, operation, record_thread)
     await getattr(derenderer, stream_method)(
         model=MODEL_NAME,
-        generate_chunk=_make_stream_chunk([10]),
+        generate_chunk=_make_stream_chunk([10], logprobs=_generate_logprobs([10])),
     )
 
-    assert detokenize_thread_id is not None
-    assert detokenize_thread_id == executor_thread_id
-    assert detokenize_thread_id != event_loop_thread_id
+    assert thread_ids == {executor_thread_id}
+    assert executor_thread_id != threading.get_ident()
 
 
 class TestDerenderCompletionStream:
