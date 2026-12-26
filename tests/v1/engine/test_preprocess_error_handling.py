@@ -160,11 +160,7 @@ def test_transferred_mrope_delta_fits_loaded_table(vllm_runner, mrope_model: str
         language_model_only=True,
         enforce_eager=True,
         kv_cache_memory_bytes=8 * 1024**2,
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="ExampleConnector",
-            kv_role="kv_consumer",
-            kv_connector_extra_config={"shared_storage_path": mrope_model},
-        ),
+        kv_offloading_size=1,
     ) as runner:
         # With 4 * 32 positions, four prompt and two output tokens allow delta 122.
         for delta, reason in [

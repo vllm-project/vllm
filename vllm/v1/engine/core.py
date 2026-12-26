@@ -37,6 +37,7 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    MROPE_POSITION_DELTA_KEY,
     measure_mrope_position_limit,
     validate_transferred_mrope_position_delta,
 )
@@ -1343,7 +1344,17 @@ class EngineCore:
             request, self.request_block_hasher, frontend_hashes
         )
         if req.kv_transfer_params:
-            validate_transferred_mrope_position_delta(self.vllm_config, req)
+            req.transferred_mrope_position_delta = (
+                validate_transferred_mrope_position_delta(self.vllm_config, req)
+            )
+            if req.skip_shared_kv_cache:
+                connector = self.scheduler.get_kv_connector()
+                if connector is None or not connector.supports_mrope_kv_cache_isolation:
+                    raise VLLMValidationError(
+                        "The KV connector cannot isolate transferred M-RoPE positions "
+                        "from the shared KV cache.",
+                        parameter=f"kv_transfer_params.{MROPE_POSITION_DELTA_KEY}",
+                    )
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For

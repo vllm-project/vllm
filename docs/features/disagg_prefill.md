@@ -127,7 +127,18 @@ If `messages` has non-text content, or `echo` or `return_prompt_text` is set, th
 !!! warning "Behavior change for aggregated servers without a KV connector"
     Forwarded `prompt_token_ids` used to be honored on any server. They are now ignored unless the server has a connector that supports prompt-id reuse or is started with `--enable-prompt-token-ids`. Offload-only configurations are included in the ignore path. A deployment that forwards ids to an aggregated server, such as a KV-cache-aware router that tokenizes once, goes back to rendering and tokenizing `messages` after the upgrade. The request still succeeds, but `usage.prompt_tokens` can differ from the forwarded list, and a one-time warning names `--enable-prompt-token-ids`. Start the server with that flag to keep reusing the ids.
 
+## Transferred M-RoPE positions
+
 When the decode server uses transferred M-RoPE positions for a text-only prompt, the offset must keep the requested positions within the decode workers' supported range.
+
+A decode request that applies a nonzero transferred M-RoPE position offset
+skips shared KV cache reads and writes. Supported connectors can still
+transfer KV explicitly for that request. A connector that cannot provide
+this isolation rejects requests that would apply such an offset.
+
+If you used a persistent KV offload store with an affected build, use a fresh
+cache namespace when upgrading. Entries written by an earlier build can
+persist across server restarts.
 
 ## Generate API output modes
 
