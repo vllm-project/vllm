@@ -42,7 +42,7 @@ struct Counters {
 /// Admission state shared by every request of one [`crate::EngineCoreLlm`].
 #[derive(Debug)]
 pub(crate) struct Admission {
-    limits: AdmissionLimits,
+    pub(super) limits: AdmissionLimits,
     counters: Arc<Counters>,
     rejections: AdmissionRejectionCounters,
 }

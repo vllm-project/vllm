@@ -61,6 +61,7 @@ message ServerInfo {
   uint32 max_model_len = 5;
   uint32 kv_block_size = 6;
   uint64 total_kv_blocks = 7;
+  // Per-rank sequence capacity (--max-num-seqs).
   uint64 max_running_requests = 8;
   uint64 max_batched_tokens = 9;
   uint32 max_loras = 10;
@@ -70,6 +71,16 @@ message ServerInfo {
   optional uint64 effective_attention_block_size = 14;
   // Tokens after each block that its hash also covers; absent if engines don't hash or disagree.
   optional uint32 num_hash_lookahead_tokens = 15;
+  // Shared by all DP ranks served by this frontend. Absent on older servers.
+  AdmissionLimits admission_limits = 18;
+}
+
+// An unset limit disables that check. An explicit zero rejects all requests.
+message AdmissionLimits {
+  // Maximum unfinished engine requests (waiting or running). Each sample counts once.
+  optional uint64 max_num_queued_reqs = 1;
+  // Reject new requests when the prefill backlog reaches this many prompt tokens.
+  optional uint64 max_num_queued_tokens = 2;
 }
 
 message RlCapabilities {

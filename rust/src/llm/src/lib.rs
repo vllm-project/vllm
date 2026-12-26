@@ -262,6 +262,11 @@ impl EngineCoreLlm {
         self
     }
 
+    /// Queue limits shared by all engines served by this frontend.
+    pub fn admission_limits(&self) -> AdmissionLimits {
+        self.admission.limits
+    }
+
     /// Count the handles from `cache` in each engine request sent, as the
     /// engine's workers read them, so the cache keeps each item until read.
     pub fn with_mm_handouts(mut self, cache: Option<Arc<dyn MmHandouts>>) -> Self {

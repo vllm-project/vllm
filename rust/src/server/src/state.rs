@@ -163,10 +163,7 @@ impl AppState {
     ///
     /// Panics if the `Llm` is not an [`EngineCoreLlm`].
     pub(crate) fn with_engine_core_client(mut self) -> Self {
-        assert!(
-            self.engine_core_llm().is_some(),
-            "the server's `Llm` is not an `EngineCoreLlm`"
-        );
+        self.engine_core_llm();
         self.has_engine_core_client = true;
         self
     }
@@ -327,9 +324,15 @@ impl AppState {
         self.chat.text().llm()
     }
 
-    /// The [`EngineCoreLlm`] under the chat facade, if that is what it runs.
-    fn engine_core_llm(&self) -> Option<&EngineCoreLlm> {
-        (self.llm() as &dyn Any).downcast_ref()
+    /// The [`EngineCoreLlm`] under the chat facade.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the server does not run an [`EngineCoreLlm`].
+    pub(crate) fn engine_core_llm(&self) -> &EngineCoreLlm {
+        (self.llm() as &dyn Any)
+            .downcast_ref()
+            .expect("the server's `Llm` is not an `EngineCoreLlm`")
     }
 
     /// Whether the `Llm` is an [`EngineCoreLlm`] the server connected itself,
@@ -348,7 +351,7 @@ impl AppState {
     /// services that call this are only built when
     /// [`Self::has_engine_core_client`] holds.
     pub(crate) fn engine_core_client(&self) -> &EngineCoreClient {
-        (self.engine_core_llm().expect("route requires an `EngineCoreLlm`")).engine_core_client()
+        self.engine_core_llm().engine_core_client()
     }
 
     /// Runtime used by middleware to isolate heavyweight request handlers from
