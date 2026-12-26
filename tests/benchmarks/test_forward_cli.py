@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import argparse
 import json
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from tests.v1.core.utils import new_kv_cache_group
 from vllm.benchmarks.forward.batch import build_batch
 from vllm.benchmarks.forward.capture import write_input_ids
 from vllm.benchmarks.forward.kv_init import touched_kv_views, zero_kv_blocks
-from vllm.benchmarks.forward.main import run_case
+from vllm.benchmarks.forward.main import _get_cases, run_case
 from vllm.benchmarks.forward.profile import summarize
 from vllm.benchmarks.forward.routing import RoutingFixture, zipf_topk_ids
 from vllm.benchmarks.forward.shapes import jitter_kv_lens, parse_case
@@ -677,6 +678,28 @@ def test_bench_forward_rejects_oversized_verify(capacity):
         match=rf"Case 'verify' needs 3 draft tokens.*supports {capacity}",
     ):
         run_case(runner, case, SimpleNamespace(), SamplingParams())
+
+
+@pytest.mark.parametrize("second_source", ["cli", "shapes"])
+def test_duplicate_case_names_with_profile_dir(tmp_path, second_source):
+    args = argparse.Namespace(case=["decode=1@64"], shapes=None, profile_dir=None)
+    if second_source == "cli":
+        args.case.append("decode=8*1@64")
+    else:
+        shapes = tmp_path / "shapes.json"
+        requests = [{"count": 8, "query_len": 1, "kv_len": 64}]
+        shapes.write_text(
+            json.dumps({"cases": [{"name": "decode", "requests": requests}]})
+        )
+        args.shapes = str(shapes)
+
+    assert [(c.name, c.num_tokens) for c in _get_cases(args)] == [
+        ("decode", 1),
+        ("decode", 8),
+    ]
+    args.profile_dir = str(tmp_path / "profiles")
+    with pytest.raises(ValueError, match="Duplicate case name 'decode'.*--profile-dir"):
+        _get_cases(args)
 
 
 def test_profile_summary():
