@@ -217,7 +217,15 @@ def null_head_len(blocks: Sequence[KVCacheBlock]) -> int:
     """Number of leading null blocks, e.g. a sliding-window table's skipped prefix."""
     if not blocks or not blocks[0].is_null:
         return 0
-    lo, hi = 1, len(blocks)
+    null = blocks[0]
+    n = len(blocks)
+    if n == 1:
+        return 1
+    if blocks[-2].is_null:
+        expected = n if blocks[-1].is_null else n - 1
+        if blocks.count(null) == expected:
+            return expected
+    lo, hi = 1, n
     while lo < hi:
         mid = (lo + hi) // 2
         if blocks[mid].is_null:
@@ -225,9 +233,9 @@ def null_head_len(blocks: Sequence[KVCacheBlock]) -> int:
         else:
             hi = mid
     # All null entries are one shared object, so count() checks the run at C speed.
-    if blocks[:lo].count(blocks[0]) == lo:
+    if blocks[:lo].count(null) == lo:
         return lo
-    return next(i for i, b in enumerate(blocks) if not b.is_null)
+    return next((i for i, b in enumerate(blocks) if not b.is_null), n)
 
 
 _BlockSeq = TypeVar("_BlockSeq", list[KVCacheBlock], Sequence[KVCacheBlock])
