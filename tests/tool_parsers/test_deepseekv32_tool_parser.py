@@ -85,7 +85,7 @@ class TestExtractToolCalls:
         assert result.tool_calls == []
         assert result.content == "just some text"
 
-    @pytest.mark.parametrize("ending", [f">\n{INV_END}", "/>"])
+    @pytest.mark.parametrize("ending", [f">\n{INV_END}", "/>", " />"])
     def test_single_tool_no_params(self, parser, ending):
         model_output = f'{FC_START}\n{INV_START}get_time"{ending}\n{FC_END}'
         result = parser.extract_tool_calls(model_output, None)

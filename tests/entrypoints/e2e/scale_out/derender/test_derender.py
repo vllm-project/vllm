@@ -104,9 +104,12 @@ async def test_derender_chat_roundtrip(client):
     [["--enable-auto-tool-choice", "--tool-call-parser", "deepseek_v4"]],
     indirect=True,
 )
-async def test_derender_self_closing_invoke(client, tokenizer):
+@pytest.mark.parametrize("ending", ["/>", " />"])
+async def test_derender_self_closing_invoke(client, tokenizer, ending):
     text = (
-        '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="submit"/>\n</｜DSML｜tool_calls>'
+        "<｜DSML｜tool_calls>\n"
+        f'<｜DSML｜invoke name="submit"{ending}\n'
+        "</｜DSML｜tool_calls>"
     )
     resp = await client.post(
         "/v1/chat/completions/derender",

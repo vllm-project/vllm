@@ -47,7 +47,7 @@ DSML_TOOL_START = f"<{_DSML}tool_calls>"
 DSML_TOOL_END = f"</{_DSML}tool_calls>"
 DSML_INVOKE_PREFIX = f'<{_DSML}invoke name="'
 DSML_INVOKE_NAME_END = '">'
-DSML_INVOKE_SELF_CLOSE = '"/>'
+DSML_INVOKE_SELF_CLOSE = ('"/>', '" />')
 DSML_INVOKE_END = f"</{_DSML}invoke>"
 DSML_PARAM_START = f"<{_DSML}parameter"
 DSML_PARAM_CLOSE = f"</{_DSML}parameter>"
