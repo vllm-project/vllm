@@ -269,7 +269,6 @@ class PendingAuxOutput:
     # Object delivery: the run each request's rows go to.
     runs: dict[str, _ObjectRun] = field(default_factory=dict)
     copy_slices: list[slice] | None = None
-    compact: bool = False
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -280,18 +279,17 @@ class PendingAuxOutput:
         if self.copy_slices == []:
             return
         slot = self.connector._next_d2h_slot()
-        copy_slices = None if self.compact else self.copy_slices
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
-                self.routed_experts_gpu, "routed_experts", slot, copy_slices
+                self.routed_experts_gpu, "routed_experts", slot
             )
         for name, tensor in self.field_tensors_gpu.items():
             self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
-                tensor, name, slot, copy_slices
+                tensor, name, slot
             )
         if self.input_ids_gpu is not None:
             self.input_ids = self.connector._copy_to_pinned_cpu(
-                self.input_ids_gpu, "input_ids", slot, copy_slices
+                self.input_ids_gpu, "input_ids", slot
             )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
@@ -399,11 +397,7 @@ class AuxOutputWorkerConnector(ABC):
         return slot
 
     def _copy_to_pinned_cpu(
-        self,
-        src: torch.Tensor,
-        field_name: str,
-        slot: int,
-        slices: list[slice] | None = None,
+        self, src: torch.Tensor, field_name: str, slot: int
     ) -> np.ndarray:
         slabs = self._pinned_slabs
         if slabs is None:
@@ -431,11 +425,7 @@ class AuxOutputWorkerConnector(ABC):
             )
             slabs[key] = slab
         dst = slab[:need_rows]
-        if slices is None:
-            dst.copy_(src, non_blocking=src.is_cuda)
-        else:
-            for selected in slices:
-                dst[selected].copy_(src[selected], non_blocking=src.is_cuda)
+        dst.copy_(src, non_blocking=src.is_cuda)
         if src.is_cuda:
             src.record_stream(torch.cuda.current_stream())
         return dst.numpy()
@@ -486,7 +476,6 @@ class AuxOutputWorkerConnector(ABC):
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
         slices = self._capture_slices(input_batch)
-        compact = bool(slices)
         capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
@@ -501,7 +490,7 @@ class AuxOutputWorkerConnector(ABC):
             if self._capturer is not None and slices != []
             else None
         )
-        if routed_experts_gpu is not None and compact:
+        if routed_experts_gpu is not None and slices:
             routed_experts_gpu = torch.cat([routed_experts_gpu[s] for s in slices])
         pending_output = PendingAuxOutput(
             connector=self,
@@ -512,7 +501,6 @@ class AuxOutputWorkerConnector(ABC):
             field_tensors_gpu=field_tensors_gpu,
             extra_metadata=extra_metadata,
             copy_slices=slices,
-            compact=compact,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -525,7 +513,7 @@ class AuxOutputWorkerConnector(ABC):
             # this copy.
             ids = input_batch.input_ids[:num_rows]
             pending_output.input_ids_gpu = (
-                torch.cat([ids[s] for s in slices]) if compact else ids.clone()
+                torch.cat([ids[s] for s in slices]) if slices else ids.clone()
             )
         return pending_output
 
@@ -973,7 +961,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         objects.extend(run.take_ready(recyclable=recyclable))
                         continue
                     selected, row_start = kept, 0
-                    if pending.compact:
+                    if slices:
                         selected = slice(0, 0)
                         while (
                             slice_index < len(slices)
