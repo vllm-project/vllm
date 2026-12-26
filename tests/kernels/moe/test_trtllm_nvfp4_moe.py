@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsModular,
+    TrtLlmNvFp4ExpertsMonolithic,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_static_weights_for_trtllm_fp4_moe,
@@ -319,6 +320,84 @@ def test_trtllm_fp4_moe_no_graph(
         )
         assert isinstance(trtllm_output, torch.Tensor)
 
+        if activation == MoEActivation.RELU2_NO_MUL:
+            seen: list[torch.Tensor | None] = []
+
+            def capture(routes, output):
+                seen.append(routes.topk_ids)
+
+            trtllm_experts.fused_experts.post_gemm2_hook = capture
+            trtllm_experts.apply(
+                hidden_states=a,
+                w1=w1_q,
+                w2=w2_q,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+            assert len(seen) == 1 and torch.equal(seen.pop().long(), topk_ids.long())
+
+            if not per_token_activation:
+                # Ergo's MiniMax2 routing. Each token favors a 16-expert window
+                # whose even experts lead on logits; the bias on odd experts
+                # flips the winners to the window's 8 odd experts.
+                j = torch.arange(e, device=a.device)
+                start = torch.arange(m, device=a.device)[:, None] * 16 % e
+                window = (j >= start) & (j < start + 16)
+                odd = j % 2 == 1
+                logits = torch.where(window, 3.0 - odd.float(), -2.0)
+                bias = odd.float()
+                expected = start + 1 + 2 * torch.arange(topk, device=a.device)
+                mono = TrtLlmNvFp4ExpertsMonolithic(
+                    replace(moe_config, routing_method=RoutingMethodType.MiniMax2),
+                    quant_config,
+                )
+                mono.post_gemm2_hook = capture
+                assert quant_config.a1_gscale is not None
+                packed, sf = ops.scaled_fp4_quant(
+                    a, quant_config.a1_gscale[0], is_sf_swizzled_layout=False
+                )
+
+                def run_mono(replay):
+                    mono.apply(
+                        hidden_states=packed,
+                        w1=w1_q,
+                        w2=w2_q,
+                        router_logits=logits,
+                        activation=activation,
+                        global_num_experts=e,
+                        expert_map=None,
+                        a1q_scale=sf,
+                        apply_router_weight_on_input=False,
+                        e_score_correction_bias=bias,
+                        routed_scaling_factor=1.0,
+                        routing_replay_out=replay,
+                    )
+
+                def new_replay():
+                    return torch.full((m, topk), -1, device=a.device, dtype=torch.int16)
+
+                # Default off: the hook runs without ids; caller replay still fills.
+                replay = new_replay()
+                run_mono(None)
+                run_mono(replay)
+                assert seen == [None, None]
+                torch.testing.assert_close(replay.sort().values.long(), expected)
+
+                seen.clear()
+                mono.include_topk_ids = True
+                opted = new_replay()
+                run_mono(None)
+                run_mono(opted)
+                assert len(seen) == 2
+                # Winners tie, so only a launch's own replay fixes their order.
+                for ids in seen:
+                    torch.testing.assert_close(ids.sort().values.long(), expected)
+                assert torch.equal(seen[1], opted)
+
         # Reference: round-trip activations and weights through FP4
         # quant/dequant so the comparison isolates kernel/activation behavior
         # from quantization error.
@@ -382,6 +461,205 @@ def test_trtllm_fp4_moe_no_graph(
             )
             assert cosine > 0.99
         torch.testing.assert_close(torch_output, trtllm_output, atol=2e-1, rtol=2e-1)
+
+
+def _run_fp4_padded(
+    kernel: mk.FusedMoEKernel,
+    hidden_states: torch.Tensor,
+    a1q_scale: torch.Tensor | None,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Drive `TrtLlmNvFp4ExpertsModular.apply` on a padded layout.
+
+    `topk_ids` already carries the padding tail (rows whose ids are -1).
+    FlashInfer manages the workspaces, so pass the (0,)-shaped stand-ins that
+    `workspace_shapes` advertises.
+    """
+    experts = kernel.fused_experts
+    assert isinstance(experts, TrtLlmNvFp4ExpertsModular)
+    output = torch.empty(
+        (hidden_states.shape[0], experts.hidden_dim_unpadded),
+        device=hidden_states.device,
+        dtype=torch.bfloat16,
+    )
+    empty_ws = torch.empty((0,), device=hidden_states.device, dtype=torch.bfloat16)
+    experts.apply(
+        output=output,
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=experts.moe_config.num_experts,
+        expert_map=None,
+        a1q_scale=a1q_scale,
+        a2_scale=None,
+        workspace13=empty_ws,
+        workspace2=empty_ws,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    return output
+
+
+@pytest.mark.parametrize("per_token_activation", [False, True])
+@pytest.mark.parametrize("m,n,k", [(64, 1024, 1024)])
+@pytest.mark.parametrize("e", [128])
+@pytest.mark.parametrize("topk", [8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+@torch.inference_mode()
+def test_trtllm_fp4_moe_padding_robust(
+    m: int,
+    n: int,
+    k: int,
+    e: int,
+    topk: int,
+    dtype: torch.dtype,
+    per_token_activation: bool,
+    workspace_init,
+):
+    """Padding rows (topk_ids == -1) must be skipped, never fed into results.
+
+    DeepEP v2 hands these experts a PaddedStandard buffer whose tail rows are
+    inactive. Construct that layout directly, poison the padding rows with
+    NaN, and check the valid outputs are finite, bit-identical to a
+    zero-padding run, and bit-identical to the unpadded kernel run.
+    """
+    set_random_seed(7)
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        pad = 64
+        a = torch.randn((m, k), device="cuda", dtype=dtype) / 10
+        w1_q, w2_q, quant_config = make_test_quant_config(
+            e,
+            n,
+            k,
+            in_dtype=dtype,
+            quant_dtype="nvfp4",
+            block_shape=None,
+            per_act_token_quant=False,
+            make_gate=True,
+            is_scale_swizzled=False,
+        )
+        assert quant_config.w1_scale is not None
+        assert quant_config.w2_scale is not None
+        w1_scale_linear = torch.stack(
+            [
+                convert_swizzled_to_linear(scale, w1_q.size(1), k, 16)
+                for scale in quant_config.w1_scale
+            ]
+        )
+        w2_scale_linear = torch.stack(
+            [
+                convert_swizzled_to_linear(scale, w2_q.size(1), n, 16)
+                for scale in quant_config.w2_scale
+            ]
+        )
+        w1_q_kernel, w1_scale_linear = reorder_w1w3_to_w3w1(
+            w1_q.clone(), w1_scale_linear
+        )
+        w1_q, w1_scale, w2_q, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
+            w1_q_kernel,
+            w2_q,
+            w1_scale_linear,
+            w2_scale_linear,
+            hidden_size=k,
+            intermediate_size=n,
+            num_experts=e,
+            is_gated_activation=True,
+        )
+        quant_config._w1.scale = w1_scale
+        quant_config._w2.scale = w2_scale
+
+        score = torch.randn((m, e), device="cuda", dtype=dtype)
+        scores = torch.softmax(score, dim=-1, dtype=torch.float32)
+        topk_weights, topk_ids = torch.topk(scores, topk)
+        topk_ids = topk_ids.to(torch.int32)
+
+        moe_config = FusedMoEConfig(
+            num_experts=e,
+            experts_per_token=topk,
+            hidden_dim=k,
+            intermediate_size=n,
+            num_local_experts=e,
+            num_logical_experts=e,
+            activation=MoEActivation.SILU,
+            device="cuda",
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=dtype,
+            routing_method=RoutingMethodType.TopK,
+            max_num_tokens=next_power_of_2(m + pad),
+        )
+        kernel = _make_trtllm_fp4_moe_kernel(
+            moe_config,
+            quant_config,
+            per_token_activation=per_token_activation,
+        )
+
+        topk_ids_padded = torch.full(
+            (m + pad, topk), -1, device="cuda", dtype=torch.int32
+        )
+        topk_ids_padded[:m] = topk_ids
+        topk_weights_padded = torch.zeros(
+            (m + pad, topk), device="cuda", dtype=topk_weights.dtype
+        )
+        topk_weights_padded[:m] = topk_weights
+
+        a_clean = torch.zeros((m + pad, k), device="cuda", dtype=dtype)
+        a_clean[:m] = a
+        a_poison = a_clean.clone()
+        a_poison[m:] = float("nan")
+
+        def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            if per_token_activation:
+                return x, None
+            assert quant_config.a1_gscale is not None
+            return ops.scaled_fp4_quant(
+                x, quant_config.a1_gscale[0], is_sf_swizzled_layout=False
+            )
+
+        hs_clean, scale_clean = quantize(a_clean)
+        hs_poison, scale_poison = quantize(a_poison)
+        hs_unpadded, scale_unpadded = quantize(a)
+
+        out_clean = _run_fp4_padded(
+            kernel,
+            hs_clean,
+            scale_clean,
+            w1_q,
+            w2_q,
+            topk_weights_padded,
+            topk_ids_padded,
+        )
+        out_poison = _run_fp4_padded(
+            kernel,
+            hs_poison,
+            scale_poison,
+            w1_q,
+            w2_q,
+            topk_weights_padded,
+            topk_ids_padded,
+        )
+        out_unpadded = _run_fp4_padded(
+            kernel,
+            hs_unpadded,
+            scale_unpadded,
+            w1_q,
+            w2_q,
+            topk_weights,
+            topk_ids,
+        )
+
+        assert torch.isfinite(out_poison[:m]).all(), (
+            "padding garbage leaked into valid outputs"
+        )
+        torch.testing.assert_close(out_poison[:m], out_clean[:m], rtol=0, atol=0)
+        torch.testing.assert_close(out_clean[:m], out_unpadded, rtol=0, atol=0)
 
 
 @torch.inference_mode()

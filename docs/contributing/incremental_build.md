@@ -9,7 +9,7 @@ Before setting up the incremental build:
 1. **vLLM Editable Install:** Ensure you have vLLM installed from source in an editable mode. Using pre-compiled wheels for the initial editable setup can be faster, as the CMake workflow will handle subsequent kernel recompilations.
 
     ```console
-    uv venv --python 3.12 --seed
+    uv venv --python 3.14 --seed
     source .venv/bin/activate
     VLLM_USE_PRECOMPILED=1 uv pip install -U -e . --torch-backend=auto
     ```
@@ -135,15 +135,29 @@ After a successful build, you will find a populated build directory (e.g., `cmak
 > ls cmake-build-release/
 bin             cmake_install.cmake      _deps                                machete_generation.log
 build.ninja     CPackConfig.cmake        detect_cuda_compute_capabilities.cu  marlin_generation.log
-_C.abi3.so      CPackSourceConfig.cmake  detect_cuda_version.cc               _moe_C.abi3.so
+_C.abi3.so      CPackSourceConfig.cmake  detect_cuda_version.cc
 CMakeCache.txt  ctest                    _flashmla_C.abi3.so                  moe_marlin_generation.log
 CMakeFiles      cumem_allocator.abi3.so  install_local_manifest.txt           vllm-flash-attn
 ```
 
-The `cmake --build ... --target install` command copies the compiled shared libraries (like `_C.abi3.so`, `_moe_C.abi3.so`, etc.) into the appropriate `vllm` package directory within your source tree. This updates your editable installation with the newly compiled kernels.
+The `install` target copies the compiled libraries into the `vllm` package in your
+source tree. On CUDA and ROCm, `vllm._C` registers both general and MoE operators.
+If you changed only those kernels, rebuild and install just that extension using
+the example preset above.
+
+```bash
+cmake --build --preset release --target _C
+cmake --install cmake-build-release --component _C
+```
+
+Check both operator namespaces in a fresh Python process so it loads the rebuilt
+library.
+
+```bash
+python -c "import torch, vllm._C; print(torch.ops._C.silu_and_mul, torch.ops._moe_C.topk_softmax)"
+```
 
 ## Additional Tips
 
 - **Adjust Parallelism:** Fine-tune the `CMAKE_JOB_POOLS` in `configurePresets` and `jobs` in `buildPresets` in your `CMakeUserPresets.json`. Too many jobs can overload systems with limited RAM or CPU cores, leading to slower builds or system instability. Too few won't fully utilize available resources.
 - **Clean Builds When Necessary:** If you encounter persistent or strange build errors, especially after significant changes or switching branches, consider removing the CMake build directory (e.g., `rm -rf cmake-build-release`) and re-running the `cmake --preset` and `cmake --build` commands.
-- **Specific Target Builds:** For even faster iterations when working on a specific module, you can sometimes build a specific target instead of the full `install` target, though `install` ensures all necessary components are updated in your Python environment. Refer to CMake documentation for more advanced target management.

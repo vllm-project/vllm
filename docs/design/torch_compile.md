@@ -1,11 +1,12 @@
 # `torch.compile` integration
 
-In vLLM's V1 architecture, `torch.compile` is enabled by default and is a critical part of the framework. This document gives a simple walk-through example to show how to understand the `torch.compile` usage.
+!!! warning
+    vLLM no longer actively develops the `torch.compile` path.
 
-Throughout the example, we will run a common Llama model, and turn on debug level logging to show all the details. The command to be used is `VLLM_LOGGING_LEVEL=DEBUG vllm serve meta-llama/Llama-3.2-1B`.
+This guide covers models that still use `torch.compile`. The example runs Llama with debug logging enabled using `VLLM_LOGGING_LEVEL=DEBUG vllm serve meta-llama/Llama-3.2-1B`.
 
 !!! note
-    For more information and the latest progress of `torch.compile` integration, see this [Blog Post](https://blog.vllm.ai/2025/08/20/torch-compile.html).
+    For background on the design, see the [vLLM blog post on `torch.compile`](https://blog.vllm.ai/2025/08/20/torch-compile.html).
 
 ## Compilation Cache
 
@@ -19,8 +20,8 @@ vLLM will take all the available factors into consideration, and decide a direct
 
 The factors considered include:
 
-- All the related configs (see the `compute_hash` functions in their respective configs in the [config folder](../../vllm/config))
-- PyTorch configs (see the `compute_hash` functions in the [compiler_interface.py](../../vllm/compilation/compiler_interface.py))
+- All the related configs (see the `compile_factors` methods in their respective configs in the [config folder](../../vllm/config))
+- PyTorch configs (see the `compile_factors` methods in the [compiler_interface.py](../../vllm/compilation/compiler_interface.py))
 - The model's forward function and the relevant functions called by the forward function (see below)
 
 With all these factors taken into consideration, usually we can guarantee that the cache is safe to use, and will not cause any unexpected behavior. Therefore, the cache is enabled by default. If you want to debug the compilation process, or if you suspect the cache is causing some issues, you can disable it by setting the environment variable `VLLM_DISABLE_COMPILE_CACHE=1`.
@@ -217,7 +218,7 @@ The above example just uses Inductor to compile for a general shape (i.e. symbol
 
 ```bash
 vllm serve meta-llama/Llama-3.2-1B \
-  --compilation_config '{"compile_sizes": [1, 2, 4, 8]}'
+  --compilation-config '{"compile_sizes": [1, 2, 4, 8]}'
 ```
 
 Then it will also compile a specific kernel just for batch size `1, 2, 4, 8`. At this time, all of the shapes in the computation graph are static and known, and we will turn on auto-tuning to tune for max performance. This can be slow when you run it for the first time, but the next time you run it, we can directly bypass the tuning and run the tuned kernel.
@@ -247,21 +248,28 @@ Unfortunately, because auto-tuning takes quite a long time (from seconds to minu
 
 ## Cudagraph Capture
 
-vLLM's V1 architecture uses piecewise cudagraph that aligns with the piecewise compilation. The full computation graph is split as mentioned above, and we only capture the cudagraph for the piece of graph between attention operations (including the first graph before any attention operation, and the last graph after all the attention operation). This is based on a common observation: computation between attentions are usually token-wise and easy to deal with for cudagraph; while the attention operation is non-trivial to be cudagraph compatible. Thus, by running the attention operation in eager mode while the rest operations in cudagraph, we keep the flexibility of the attention operation.
+For the compiled model in this example, vLLM can use the boundaries between compiled subgraphs to capture piecewise CUDA graphs. When attention is a splitting operation, vLLM replays the compiled work before attention, calls attention eagerly, then replays the work that consumes its output. Attention writes into a preallocated buffer so the next graph can read from the same address on every replay.
 
-The piecewise cudagraph also has fine-grained memory management. The purpose is to only exclude the attention kernel from cudagraph, while keeping all the rest modules and the memory allocation operations in the cudagraph. This is why the attention operation in V1 has the output tensor as the input of the attention.
+Models using [breakable CUDA graphs](cuda_graphs.md#how-piecewise-replay-works-without-compilation) mark these boundaries directly in the forward pass. Both paths use the same [capture size settings](cuda_graphs.md#usage-guide).
 
-The cudagraphs are captured and managed by the compiler backend, and replayed when the batch size has corresponding cudagraph captured. The caller of the model (model runner) only needs to make sure it manages the input buffers correctly. All of the intermediate buffers are managed automatically by the compiler backend.
+Model Runner V2 deprecates `cudagraph_capture_sizes` and `max_cudagraph_capture_size`. It uses two independent sets of sizes.
 
-By default, vLLM will try to determine a set of sizes to capture cudagraph. You can also override it using the config `cudagraph_capture_sizes`:
+- `prefill_cudagraph_capture_token_sizes` and `max_prefill_cudagraph_capture_tokens`, in **tokens**: graphs for batches with a prefill, and for any batch whose requests have different query lengths.
+- `decode_cudagraph_capture_request_sizes` and `max_decode_cudagraph_capture_requests`, in **requests**: FULL graphs for uniform decode batches, whose requests all have the same query length `q` (1 + `num_speculative_tokens` for the target model; K or K + 1 for DSpark, DFlash and multi-module MTP drafters). A graph of `n` requests holds `n * q` tokens.
+
+`max_decode_cudagraph_capture_tokens` (default 8192 on SM100, the default prefill ceiling; no budget elsewhere) also bounds each uniform decode graph at `n * q` tokens, so a large `num_speculative_tokens` does not spend KV cache memory on very wide decode graphs. Wider decode batches take the prefill graphs.
+
+One-token draft decodes (the EAGLE, EAGLE3 and MTP draft steps after the first) take the default request-count grid up to `max_num_seqs`, whatever the decode request sizes are (`[]` still turns them off): their graphs are small, and an eager draft step costs its host launch time.
+
+With adaptive verification, the target model's decode batches mix query lengths, so they take token-keyed graphs. Those graphs reach `max_decode_cudagraph_capture_requests * (1 + num_speculative_tokens)` tokens, within `max_decode_cudagraph_capture_tokens`; the decode request sizes then set only the draft decode graphs.
+
+Set either a list or a cap; a cap captures the default grid of sizes up to it. Larger caps and longer lists capture more and wider graphs, which take memory from the KV cache and lengthen startup. Decode graphs no wider than the widest prefill graph mostly reuse its memory in the shared graph pool. For example, a prefill instance of a disaggregated deployment can skip decode graphs:
 
 ```bash
 vllm serve meta-llama/Llama-3.2-1B \
-  --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8]}'
+  --compilation-config '{"decode_cudagraph_capture_request_sizes": []}'
 ```
-
-Then it will only capture cudagraph for the specified sizes. It can be useful to have fine-grained control over the cudagraph capture.
 
 ### Full Cudagraph capture
 
-It is possible to include attention as part of the cudagraph if using an attention backend that is cudagraph compatible. This can improve performance in some cases such as decode speed for smaller models or MOEs. See [CUDA Graphs](cuda_graphs.md) for more details.
+When the attention backend supports the batch shape, the runner can capture the entire forward pass, including attention, in one CUDA graph. See [configuration and runtime modes](cuda_graphs.md#configuration-and-runtime-modes) for how vLLM chooses between full and piecewise replay.

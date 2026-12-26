@@ -4,7 +4,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.1 refreshed version of GLM-5 — frontier-scale MoE language model (~744B total parameters) with MTP speculative decoding and thinking mode"
   date_added: 2026-03-28
-  date_updated: 2026-10-05
+  date_updated: 2026-11-04
   tasks:
     - text
   performance_headline: "Refreshed GLM-5 series MoE with improved reasoning, coding, and agentic performance"
@@ -55,8 +55,27 @@ features:
           - "--speculative-config.num_speculative_tokens"
           - "3"
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 202,752-token context on each GPU; under PD, on decode."
+    args:
+      - "--max-model-len"
+      - "202752"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    pd_roles: [decode]
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, pd_cluster]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 68 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 204 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 662 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 815 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 764 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 764 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
@@ -68,11 +87,6 @@ variants:
     precision: fp8
     vram_minimum_gb: 893
     description: "Native FP8 checkpoint — 8xH200/H20 (141GB × 8) single-node serving"
-    hardware_overrides:
-      mi325x:
-        docker_image: "vllm/vllm-openai-rocm:nightly-92044241a02f05de51420d654daf669de20b4691"
-      mi350x:
-        docker_image: "vllm/vllm-openai-rocm:nightly-92044241a02f05de51420d654daf669de20b4691"
   nvfp4:
     model_id: "nvidia/GLM-5.1-NVFP4"
     precision: nvfp4
@@ -135,8 +149,8 @@ hardware_overrides:
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
       VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "1"
-      # Loading the FP8 checkpoint on 8x MI325X can outlast the Rust
-      # frontend's 600 s default wait for the engine.
+      # Loading the FP8 checkpoint on 8x MI325X can take a long time; allow up
+      # to an hour.
       VLLM_ENGINE_READY_TIMEOUT_S: "3600"
 
 strategy_overrides: {}
@@ -157,8 +171,7 @@ guide: |
   - **vLLM version:** >= 0.24.0 for the `glm47` reasoning parser.
     Use the latest main branch if you need tool calling + MTP simultaneously.
   - **Hardware (FP8):** 8xH200 or 8xH20 (141GB × 8)
-  - **DeepGEMM (FP8, NVIDIA):** install via `install_deepgemm.sh` from vLLM repo
-  - **Hardware (FP8, AMD):** 8x MI325X (256GB × 8) or 8x MI350X (288GB × 8), `vllm/vllm-openai-rocm:nightly-92044241a02f05de51420d654daf669de20b4691`; uses AITER, not DeepGEMM
+  - **Hardware (FP8, AMD):** 8x MI325X (256GB × 8) or 8x MI350X (288GB × 8), vLLM >= 0.32.0, `vllm/vllm-openai-rocm:latest`; uses AITER, not DeepGEMM
   - **Hardware (MXFP4):** 8x MI355X (gfx950), vLLM >= 0.24.0, `vllm/vllm-openai-rocm:latest`
 
   ### Using Docker
@@ -208,10 +221,9 @@ guide: |
 
   Select **MI325X** or **MI350X** and the **FP8** variant in the command builder above. The
   generated command adds `VLLM_ROCM_USE_AITER=1`, `VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1`,
-  `--linear-backend aiter` and `--moe-backend aiter`, and raises `VLLM_ENGINE_READY_TIMEOUT_S`
-  because loading the weights can take longer than the Rust frontend's 600 s default. The
-  Docker command uses the nightly build
-  `vllm/vllm-openai-rocm:nightly-92044241a02f05de51420d654daf669de20b4691`.
+  `--linear-backend aiter` and `--moe-backend aiter`, and sets `VLLM_ENGINE_READY_TIMEOUT_S=3600`
+  so a slow weight load is not cut off. The Docker command uses `vllm/vllm-openai-rocm:latest`;
+  images before v0.32.0 fail to load the shared experts.
 
   On 8x MI325X that command, with MTP enabled, serves the full 202,752-token context with a
   1,292,544-token KV cache (6.38x maximum concurrency) and an MTP mean acceptance length of
@@ -287,4 +299,3 @@ guide: |
   - [Model card](https://huggingface.co/zai-org/GLM-5.1)
   - [FP8 checkpoint](https://huggingface.co/zai-org/GLM-5.1-FP8)
   - [MXFP4 checkpoint](https://huggingface.co/amd/GLM-5.1-MXFP4)
-  - [DeepGEMM install script](https://github.com/vllm-project/vllm/blob/v0.16.0rc0/tools/install_deepgemm.sh)

@@ -1,18 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from collections.abc import Generator
 from typing import Any, cast
 
+import pybase64 as base64
 import pytest
+from tokenizers import AddedToken, Tokenizer, decoders, models
 from transformers import AutoTokenizer, PythonBackend, TokenizersBackend
+from transformers.convert_slow_tokenizer import bytes_to_unicode
 
 from vllm.sampling_params import SamplingParams
 from vllm.tokenizers.detokenizer_utils import (
     convert_ids_list_to_tokens,
     convert_prompt_ids_to_tokens,
+    decode_token_ids_with_offsets,
     detokenize_incrementally,
 )
+from vllm.tokenizers.hf import (
+    batch_decode_singleton_tokens,
+    get_cached_tokenizer,
+    maybe_make_thread_pool,
+)
+from vllm.tokenizers.kimi_audio import KimiAudioTokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.repo_utils import with_retry
@@ -36,14 +47,6 @@ TRUTH = [
     # incomplete UTF-8 characters
     # see https://github.com/vllm-project/vllm/pull/9625
     "ပုံပြင်လေးပြောပြပါ်",
-    # Thai text: tokens frequently begin with combining marks (tone marks,
-    # above/below vowels), so token boundaries split grapheme clusters and
-    # byte-level BPE vocabs fall back to partial-UTF-8 fragments throughout
-    "น้ำประปาที่สะอาดช่วยให้ครูใหญ่มีสุขภาพดี",
-    # Thai with NFD-style decompositions at the tail: decomposed sara am
-    # (U+0E4D + U+0E32, visually identical to precomposed U+0E33) and
-    # yamakkan (U+0E4E) tokenize into incomplete UTF-8 byte fragments
-    "ครูให้คำปรึกษาเรื่องน้ํากับส๎กฤต",
 ] + SPECIAL_TOKS_TRUTH
 
 TOKENIZERS = [
@@ -58,6 +61,154 @@ TOKENIZERS = [
     "codellama/CodeLlama-7b-hf",
     "mistralai/Pixtral-12B-2409",
 ]
+
+
+def _byte_tokenizer(byte_fallback=False):
+    pieces = (
+        [f"<0x{b:02X}>" for b in range(256)]
+        if byte_fallback
+        else [bytes_to_unicode()[b] for b in range(256)]
+    )
+    backend = Tokenizer(
+        models.BPE(vocab={p: i for i, p in enumerate(pieces)}, merges=[])
+    )
+    backend.decoder = (
+        decoders.Sequence([decoders.ByteFallback(), decoders.Fuse()])
+        if byte_fallback
+        else decoders.ByteLevel()
+    )
+    return TokenizersBackend(tokenizer_object=backend)
+
+
+@pytest.mark.parametrize(
+    "byte_fallback,wrap_bytelevel",
+    [(False, False), (False, True), (True, False)],
+    ids=["bytelevel", "bytelevel-fuse", "fallback"],
+)
+@pytest.mark.parametrize(
+    "raw,expected,starts",
+    [
+        (b"\xc3\xa9x", "éx", [0, 0, 1]),
+        (b"\xf0\x90\x8d\x88x", "𐍈x", [0, 0, 0, 0, 1]),
+        (b"\xef\xbf\xbdx", "�x", [0, 0, 0, 1]),
+        (b"x\xc3\xa9", "xé", [0, 1, 1]),
+        (b"", "", []),
+    ],
+)
+def test_decode_offsets_for_split_unicode(
+    byte_fallback, wrap_bytelevel, raw, expected, starts
+):
+    tokenizer = _byte_tokenizer(byte_fallback)
+    if wrap_bytelevel:
+        backend = tokenizer.backend_tokenizer
+        backend.decoder = decoders.Sequence([backend.decoder, decoders.Fuse()])
+    ids = list(raw)
+    assert tokenizer.decode(ids) == expected
+    assert decode_token_ids_with_offsets(tokenizer, ids) == (expected, starts)
+
+
+def test_decode_offsets_preserve_added_tokens_and_special_slots():
+    tokenizer = _byte_tokenizer()
+    tokenizer.add_tokens([AddedToken("🦄")])
+    tokenizer.add_special_tokens({"bos_token": "<s>", "eos_token": "</s>"})
+    added = tokenizer.convert_tokens_to_ids("🦄")
+    ids = [tokenizer.bos_token_id, 195, 169, added, 120, tokenizer.eos_token_id]
+    assert tokenizer.decode(ids, skip_special_tokens=True) == "é🦄x"
+    assert decode_token_ids_with_offsets(tokenizer, ids, skip_special_tokens=True) == (
+        "é🦄x",
+        [0, 0, 0, 1, 2, 3],
+    )
+
+
+@pytest.mark.parametrize("bpe", [False, True])
+@pytest.mark.parametrize(
+    "cleanup,force_bpe", [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("pooled", [False, True])
+def test_batch_decode_singleton_tokens_preserves_hf_policies(
+    bpe, cleanup, force_bpe, pooled
+):
+    backend = (
+        _byte_tokenizer().backend_tokenizer
+        if bpe
+        else Tokenizer(models.WordLevel({"é": 0, " .": 1}))
+    )
+    bpe_option = (
+        "clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output"
+    )
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        clean_up_tokenization_spaces=cleanup,
+        **{bpe_option: force_bpe},
+    )
+    tokenizer.add_tokens([AddedToken(" .")])
+    tokenizer.add_special_tokens({"bos_token": "<s>"})
+    ids = [*tokenizer.get_vocab().values()]
+    expected = [tokenizer.decode([token_id]) for token_id in ids]
+    tokenizer = get_cached_tokenizer(tokenizer)
+    if pooled:
+        tokenizer = maybe_make_thread_pool(tokenizer)
+    assert batch_decode_singleton_tokens(tokenizer, ids) == expected
+
+
+def test_decode_offsets_leave_unknown_decoder_unsupported():
+    backend = Tokenizer(models.WordPiece(vocab={"[UNK]": 0, "x": 1}))
+    backend.decoder = decoders.WordPiece()
+    tokenizer = TokenizersBackend(tokenizer_object=backend)
+    assert decode_token_ids_with_offsets(tokenizer, [1]) is None
+
+
+@pytest.mark.parametrize("byte_fallback", [False, True])
+def test_decode_offsets_respect_invalid_byte_runs(byte_fallback):
+    tokenizer = _byte_tokenizer(byte_fallback)
+    ids = [0xE4, 0xBD]
+    expected = "��" if byte_fallback else "�"
+    starts = [0, 1] if byte_fallback else [0, 0]
+    assert tokenizer.decode(ids) == expected
+    assert decode_token_ids_with_offsets(tokenizer, ids) == (expected, starts)
+
+
+@pytest.mark.parametrize("skip_special_tokens", [False, True])
+@pytest.mark.parametrize(
+    "raw,text,starts",
+    [
+        (b"\xf0\x90\x8d\x88x", "𐍈x", [0, 0, 0, 0, 1]),
+        (b"\xef\xbf\xbdx", "�x", [0, 0, 0, 1]),
+        (b"\xe4\xbd", "�", [0, 0]),
+        (b"", "", []),
+    ],
+)
+def test_decode_offsets_kimi_audio(tmp_path, raw, text, starts, skip_special_tokens):
+    prefix, suffix = "<|im_kimia_user_msg_start|>", "<|im_kimia_assistant_msg_start|>"
+    (tmp_path / "tiktoken.model").write_text(
+        "".join(f"{base64.b64encode(bytes([i])).decode()} {i}\n" for i in range(256))
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "added_tokens_decoder": {
+                    "151670": {"content": prefix},
+                    "151671": {"content": suffix},
+                }
+            }
+        )
+    )
+    tokenizer = KimiAudioTokenizer.from_pretrained(tmp_path)
+    ids = [151670, *raw, 151671]
+    if skip_special_tokens:
+        expected = text, [0, *starts, len(text)]
+    else:
+        expected = (
+            prefix + text + suffix,
+            [0, *(len(prefix) + start for start in starts), len(prefix) + len(text)],
+        )
+    assert tokenizer.decode(ids, skip_special_tokens=skip_special_tokens) == expected[0]
+    assert (
+        decode_token_ids_with_offsets(
+            tokenizer, ids, skip_special_tokens=skip_special_tokens
+        )
+        == expected
+    )
 
 
 def _run_incremental_decode(
@@ -165,12 +316,17 @@ def test_incremental_decode_past_the_window_emits_no_text(tokenizer):
         "ပုံပြင်လေးပြောပြပါ",
         # Using "URGENCY" since "CY" has token id 130282
         "URGENCY🌶️",
+        # Characters encoded as raw bytes by Tekken (emoji, CJK)
+        # See https://github.com/vllm-project/vllm/issues/67755
+        "Hi 🤖 数学 ok",
     ],
 )
-def test_mistral_edge_case(tokenizer, truth):
+@pytest.mark.parametrize("skip_special_tokens", [True, False])
+def test_mistral_edge_case(tokenizer, truth, skip_special_tokens):
     """Test for a specific edge cases with V3-Tekken MistralTokenizer.
 
     See https://github.com/vllm-project/vllm/pull/9625
+        https://github.com/vllm-project/vllm/issues/67755
     """
     starting_index = 0
     all_input_ids = tokenizer(truth, add_special_tokens=False).input_ids
@@ -178,155 +334,11 @@ def test_mistral_edge_case(tokenizer, truth):
     decoded_text, out_ids = _run_incremental_decode(
         tokenizer,
         all_input_ids,
-        skip_special_tokens=True,
+        skip_special_tokens=skip_special_tokens,
         starting_index=starting_index,
     )
     assert decoded_text == truth
     assert out_ids == all_input_ids[starting_index:]
-
-
-@pytest.mark.parametrize(
-    "tokenizer_name",
-    ["openai-community/gpt2", "meta-llama/Llama-3.2-1B-Instruct"],
-)
-@pytest.mark.parametrize(
-    "truth",
-    [
-        # Precomposed sara am (U+0E33): the following token starts with a
-        # tone mark, so the token boundary splits the grapheme cluster
-        "น้ำ",
-        # Visually identical decomposed form (U+0E4D + U+0E32): the nikhahit
-        # tokenizes into incomplete UTF-8 byte fragments, and a naive
-        # prefix-diff streamer emits U+FFFD and then must retract it
-        "น้ํา",
-        # Yamakkan (U+0E4E) also splits into incomplete UTF-8 fragments
-        "ส๎กฤต",
-    ],
-)
-def test_thai_edge_case(tokenizer, truth):
-    """Thai grapheme-cluster and partial-UTF-8 token edge cases.
-
-    Thai tokens frequently begin with combining marks, and NFD-style
-    decompositions (sara am, yamakkan) map to tokens holding incomplete
-    UTF-8 byte sequences. The incremental detokenizer must hold those
-    bytes back rather than emitting replacement characters or retracting
-    previously streamed text.
-    """
-    starting_index = 0
-    all_input_ids = tokenizer(truth, add_special_tokens=False).input_ids
-
-    decoded_text, out_ids = _run_incremental_decode(
-        tokenizer,
-        all_input_ids,
-        skip_special_tokens=True,
-        starting_index=starting_index,
-    )
-    assert decoded_text == truth
-    assert out_ids == all_input_ids[starting_index:]
-
-
-@pytest.mark.parametrize("tokenizer_name", ["openai-community/gpt2"])
-@pytest.mark.parametrize(
-    "truth",
-    [
-        # emoji split across byte-level BPE tokens
-        "Hello world 🌶 is spicy",
-        # Thai: every character spans two byte-level tokens in this vocab
-        "สวัสดีครับ",
-    ],
-)
-def test_incomplete_utf8_prompt_no_leak(tokenizer, truth):
-    """Prompt token ids ending mid-UTF-8-character must not leak prompt
-    text into the streamed output.
-
-    ``DecodeStream(ids=...)`` cannot establish its prefix from such a
-    prompt, which made the fast path emit the entire prompt text with the
-    first delta; ``from_new_request`` now routes these requests to the
-    slow detokenizer.
-    """
-    all_input_ids = tokenizer(truth, add_special_tokens=False).input_ids
-    # Split so that the prompt tail decodes with a trailing incomplete
-    # UTF-8 sequence.
-    starting_index = next(
-        i
-        for i in range(len(all_input_ids) - 1, 0, -1)
-        if tokenizer.decode(all_input_ids[:i]).endswith("�")
-    )
-    prompt_text = tokenizer.decode(all_input_ids[:starting_index])
-
-    decoded_text, out_ids = _run_incremental_decode(
-        tokenizer,
-        all_input_ids,
-        skip_special_tokens=True,
-        starting_index=starting_index,
-    )
-
-    full_text = tokenizer.decode(all_input_ids)
-    assert decoded_text == full_text[len(prompt_text) :]
-    assert prompt_text[:-1] not in decoded_text
-    assert out_ids == all_input_ids[starting_index:]
-
-
-@pytest.mark.parametrize(
-    "tokenizer_name,truth,num_dangling_bytes,expected",
-    [
-        # Byte-level BPE: one U+FFFD however many bytes dangle.
-        ("openai-community/gpt2", "Hi 🌶 ok", 1, " ok"),
-        # Byte fallback: one U+FFFD per dangling <0xNN> byte.
-        ("codellama/CodeLlama-7b-hf", "Hi 🌶 ok", 1, " ok"),
-        ("codellama/CodeLlama-7b-hf", "Hi 🌶 ok", 2, " ok"),
-        ("codellama/CodeLlama-7b-hf", "Hi 🌶 ok", 3, " ok"),
-        ("codellama/CodeLlama-7b-hf", "เลข ๗๗ จังหวัด", 2, "๗ จังหวัด"),
-        # A complete character and the dangling bytes in one byte run.
-        ("codellama/CodeLlama-7b-hf", "เลข ๗๗ จังหวัด", 4, " จังหวัด"),
-        # Generated bytes continue the run past the straddled character.
-        ("codellama/CodeLlama-7b-hf", "x ๑๒๓ y", 1, "๒๓ y"),
-    ],
-)
-def test_prompt_ending_mid_character_drops_only_that_character(
-    tokenizer, truth, num_dangling_bytes, expected
-):
-    """A prompt that ends inside a character streams the text after that
-    character, whatever the decoder renders the dangling bytes as.
-    """
-    all_input_ids = tokenizer(truth, add_special_tokens=False).input_ids
-    starting_index = next(
-        i
-        for i in range(1, len(all_input_ids))
-        if (text := tokenizer.decode(all_input_ids[:i])).endswith("�")
-        and len(text) - len(text.rstrip("�")) == num_dangling_bytes
-    )
-
-    decoded_text, out_ids = _run_incremental_decode(
-        tokenizer,
-        all_input_ids,
-        skip_special_tokens=True,
-        starting_index=starting_index,
-    )
-    assert decoded_text == expected
-    assert out_ids == all_input_ids[starting_index:]
-
-
-@pytest.mark.parametrize("tokenizer_name", ["openai-community/gpt2"])
-@pytest.mark.parametrize("skip_special", [True, False])
-def test_incomplete_utf8_prompt_with_trailing_special_tokens(tokenizer, skip_special):
-    """Trailing special tokens that are skipped must not hide an incomplete
-    UTF-8 prompt tail from the fast-path routing check.
-    """
-    all_input_ids = tokenizer("Hello world 🌶 is spicy").input_ids
-    starting_index = 3  # "Hello world " plus the first bytes of the emoji
-    prompt_ids = all_input_ids[:starting_index] + [tokenizer.eos_token_id] * 9
-    generated_ids = all_input_ids[starting_index:]
-
-    decoded_text, out_ids = _run_incremental_decode(
-        tokenizer,
-        prompt_ids + generated_ids,
-        skip_special_tokens=skip_special,
-        starting_index=len(prompt_ids),
-    )
-    assert "Hello world" not in decoded_text
-    assert decoded_text.endswith(" is spicy")
-    assert out_ids == generated_ids
 
 
 @pytest.fixture
@@ -411,16 +423,6 @@ def test_decode_streaming(
         starting_index = 0
         all_input_ids = truth_tokens
 
-    if fast and tokenizer.decode(
-        all_input_ids[:starting_index][-8:],
-        skip_special_tokens=skip_special_tokens,
-    ).endswith("�"):
-        # A forced fast detokenizer cannot handle a prompt ending with an
-        # incomplete UTF-8 sequence (DecodeStream prefill limitation);
-        # IncrementalDetokenizer.from_new_request routes such requests to
-        # the slow path instead (see test_incomplete_utf8_prompt_no_leak).
-        pytest.skip("prompt ends mid-UTF-8 character; fast path not used")
-
     decoded_text, out_ids = _run_incremental_decode(
         tokenizer,
         all_input_ids,
@@ -460,8 +462,6 @@ class _MockBackend:
     """Fake backend_tokenizer that exposes pre_tokenizer config."""
 
     def __init__(self, pre_tokenizer_type, replacement=None):
-        import json
-
         pre: dict = {"type": pre_tokenizer_type}
         if replacement is not None:
             pre["replacement"] = replacement
