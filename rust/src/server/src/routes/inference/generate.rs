@@ -129,7 +129,8 @@ pub async fn generate(
     let text = state.chat.text();
     let text_streams = async {
         let text_request = text.request_processor().prepare(prepared.text_request)?;
-        text.generate_prepared_n(text_request, prepared.n).await
+        let permit = text.llm().admit(prepared.n.get() as usize)?;
+        text.generate_prepared_n(text_request, prepared.n, permit).await
     }
     .instrument(request_span.clone())
     .await

@@ -2324,6 +2324,7 @@ where
     test_admin_state_on_engine(
         b"engine-openai-admin".to_vec(),
         ready,
+        Default::default(),
         backend,
         mm_cache,
         configure,
@@ -2333,10 +2334,11 @@ where
 }
 
 /// [`test_admin_state_with_backend_and_engine_script`] with the engine's
-/// identity, such as a data parallel rank.
+/// identity, such as a data parallel rank, and the frontend's queue limits.
 async fn test_admin_state_on_engine<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
+    admission_limits: crate::AdmissionLimits,
     backend: Arc<FakeChatBackend>,
     mm_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
     configure: impl FnOnce(AppState) -> AppState,
@@ -2368,6 +2370,7 @@ where
     .expect("connect client");
 
     let llm = test_llm(client)
+        .with_admission_limits(admission_limits)
         .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
     let chat = ChatLlm::from_shared_backend(llm, backend).with_mm_processor_cache(mm_cache);
     (
@@ -3530,6 +3533,96 @@ async fn requests_over_a_queue_limit_return_503() {
         /v1/completions -> 503 Service Unavailable {"error":{"message":"The engine is currently busy and cannot accept new requests. Please try again later or on a different instance.","type":"ServiceUnavailableError","param":null,"code":503}}
         /v1/chat/completions -> 503 Service Unavailable {"error":{"message":"The engine is currently busy and cannot accept new requests. Please try again later or on a different instance.","type":"ServiceUnavailableError","param":null,"code":503}}"#]].assert_eq(&results.join("\n"));
     engine_task.abort_and_join().await;
+}
+
+/// A completion's prompts are admitted together with all their samples: over
+/// the limit, none of them reaches the engine. A prompt failing after
+/// admission aborts the prompts submitted before it and frees every slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completion_prompts_are_admitted_together() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
+    let script_requests = Arc::clone(&requests);
+    let (state, engine_task) = test_admin_state_on_engine(
+        b"engine-completion-admission".to_vec(),
+        default_ready_response(),
+        crate::AdmissionLimits {
+            max_num_queued_reqs: Some(4),
+            max_num_queued_tokens: None,
+        },
+        Arc::new(FakeChatBackend::new()),
+        None,
+        |state| state,
+        move |dealer, push| {
+            boxed_test_future(async move {
+                let first = decode_add_request(&recv_engine_message(dealer).await);
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), [0x01], "abort of the submitted prompt");
+                script_requests.lock().unwrap().push(format!("{} (aborted)", first.request_id));
+                aborted_tx.send(()).unwrap();
+
+                let mut outputs = Vec::new();
+                for _ in 0..4 {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    script_requests.lock().unwrap().push(request.request_id.clone());
+                    outputs.push(request_output(
+                        &request.request_id,
+                        vec![u32::from(b'o')],
+                        Some(EngineCoreFinishReason::Length),
+                    ));
+                }
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs,
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router(state);
+
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    let mut statuses = Vec::new();
+    for (name, body) in [
+        // Six samples over a limit of four.
+        (
+            "over",
+            json!({"model": model, "prompt": ["a", "b", "c"], "n": 2, "max_tokens": 1}),
+        ),
+        // The empty second prompt fails once the first one is submitted.
+        (
+            "failing",
+            json!({"model": model, "prompt": ["a", ""], "max_tokens": 1,
+                   "add_special_tokens": false, "request_id": "failing"}),
+        ),
+    ] {
+        let (status, _) = post_json(&mut app, "/v1/completions", body).await;
+        statuses.push(format!("{name}={}", status.as_u16()));
+    }
+    // The aborted prompt's slot is freed before its abort reaches the engine.
+    aborted_rx.await.unwrap();
+    // All four slots are free again.
+    let (status, _) = post_json(
+        &mut app,
+        "/v1/completions",
+        json!({"model": model, "prompt": ["a", "b", "c", "d"], "max_tokens": 1,
+               "request_id": "fitting"}),
+    )
+    .await;
+    statuses.push(format!("fitting={}", status.as_u16()));
+    engine_task.finish().await;
+
+    let requests = requests.lock().unwrap().join(", ");
+    expect_test::expect![[r#"
+        over=503, failing=400, fitting=200
+        cmpl-failing-0 (aborted), cmpl-fitting-0, cmpl-fitting-1, cmpl-fitting-2, cmpl-fitting-3"#]]
+    .assert_eq(&format!("{}\n{requests}", statuses.join(", ")));
 }
 
 /// The render route lowers the same request, so it rejects a missing prompt
@@ -15709,6 +15802,7 @@ impl Llm for UnavailableLlm {
         &self,
         _request: GenerateRequest,
         _n: NonZeroU32,
+        _permit: vllm_llm::AdmissionPermit,
     ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
         Err(vllm_llm::Error::Unavailable {
             message: "no engine can take the request".to_string(),
@@ -15793,6 +15887,7 @@ impl Llm for StreamErrorLlm {
         &self,
         _request: GenerateRequest,
         n: NonZeroU32,
+        _permit: vllm_llm::AdmissionPermit,
     ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
         Ok((0..n.get())
             .map(|_| {
@@ -20019,16 +20114,21 @@ mod beam_search {
             self.llm.check_health_generate(timeout).await
         }
 
+        fn admit(&self, n: usize) -> vllm_llm::Result<vllm_llm::AdmissionPermit> {
+            Llm::admit(&self.llm, n)
+        }
+
         async fn generate_n(
             &self,
             request: GenerateRequest,
             n: NonZeroU32,
+            permit: vllm_llm::AdmissionPermit,
         ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
             if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
                 self.entered.notify_one();
                 std::future::pending::<()>().await;
             }
-            Llm::generate_n(&self.llm, request, n).await
+            Llm::generate_n(&self.llm, request, n, permit).await
         }
 
         async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<usize> {

@@ -101,6 +101,7 @@ impl Llm for TestLlm {
         &self,
         _request: GenerateRequest,
         _n: NonZeroU32,
+        _permit: vllm_llm::AdmissionPermit,
     ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
         Err(vllm_llm::Error::Unavailable {
             message: "no engine can take the request".to_string(),

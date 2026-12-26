@@ -660,7 +660,10 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let sampling = prepared.effective_sampling();
-        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
+        // Admitted after rendering, so that a request fetching media holds no
+        // request slots meanwhile.
+        let permit = (self.text.llm().admit(n.get() as usize)).map_err(vllm_text::Error::from)?;
+        let decoded_streams = self.text.generate_prepared_n(prepared, n, permit).await?;
 
         output_processors
             .into_iter()

@@ -31,7 +31,7 @@ mod request;
 mod request_metrics;
 mod weight_versions;
 
-pub use admission::AdmissionLimits;
+pub use admission::{AdmissionLimits, AdmissionPermit};
 pub use aux_output::AuxOutputRows;
 pub use encode::{EncodeOutput, EncodeRequest, PoolingOutput, PoolingParams};
 pub use error::{Error, Result};
@@ -124,21 +124,33 @@ pub trait Llm: Any + Send + Sync {
     // can serve now, one pushed without a reason, one pulled from a fresh probe.
     async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
 
-    /// Submit one tokenized request and stream its outputs. Dropping the
-    /// stream before the terminal output aborts the request.
+    /// Admit `n` engine requests under this `Llm`'s queue limits, the only
+    /// place a request is rejected for exceeding them. A request that fans
+    /// out admits all its engine requests here before submitting any, then
+    /// splits each submission's slots off the permit. An `Llm` without
+    /// frontend admission limits keeps the default, which counts nothing.
+    fn admit(&self, n: usize) -> Result<AdmissionPermit> {
+        Ok(AdmissionPermit::unmetered(n))
+    }
+
+    /// Admit and submit one tokenized request, and stream its outputs.
+    /// Dropping the stream before the terminal output aborts the request.
     async fn generate(&self, request: GenerateRequest) -> Result<BoxGenerateOutputStream> {
-        let mut streams = self.generate_n(request, NonZeroU32::MIN).await?;
+        let permit = self.admit(1)?;
+        let mut streams = self.generate_n(request, NonZeroU32::MIN, permit).await?;
         Ok(streams.pop().expect("one output stream per sample"))
     }
 
-    /// Submit one tokenized request as `n` parallel samples, returning exactly
-    /// `n` output streams in index order. Dropping a stream before its
+    /// Submit one tokenized request as `n` parallel samples, admitted by
+    /// `permit`, which holds exactly `n` slots from [`Self::admit`]. Returns
+    /// exactly `n` output streams in index order. Dropping a stream before its
     /// terminal output aborts that sample; an abort by the request's external
     /// ID reaches every sample.
     async fn generate_n(
         &self,
         request: GenerateRequest,
         n: NonZeroU32,
+        permit: AdmissionPermit,
     ) -> Result<Vec<BoxGenerateOutputStream>>;
 
     /// Submit one tokenized pooling request and collect its final output.
@@ -275,10 +287,16 @@ impl EngineCoreLlm {
         &self.client
     }
 
-    /// Submit one tokenized generate request and return a per-request output
-    /// stream.
+    /// Admit `n` engine requests under the queue limits; see [`Llm::admit`].
+    pub fn admit(&self, n: usize) -> Result<AdmissionPermit> {
+        self.admission.admit(n)
+    }
+
+    /// Admit and submit one tokenized generate request, and return a
+    /// per-request output stream.
     pub async fn generate(&self, req: GenerateRequest) -> Result<GenerateOutputStream> {
-        let mut streams = self.generate_n(req, NonZeroU32::MIN).await?;
+        let permit = self.admit(1)?;
+        let mut streams = self.generate_n(req, NonZeroU32::MIN, permit).await?;
         Ok(streams.pop().expect("one output stream per sample"))
     }
 
@@ -327,7 +345,8 @@ impl EngineCoreLlm {
         Ok(())
     }
 
-    /// Submit one request as `n` parallel samples, returning one output stream
+    /// Submit one request as `n` parallel samples, admitted by `permit`, which
+    /// holds exactly `n` slots from [`Self::admit`]. Returns one output stream
     /// per sample in index order.
     ///
     /// Like Python's `ParentRequest`, each sample is its own engine request:
@@ -342,6 +361,7 @@ impl EngineCoreLlm {
         &self,
         mut req: GenerateRequest,
         n: NonZeroU32,
+        permit: AdmissionPermit,
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
@@ -360,8 +380,9 @@ impl EngineCoreLlm {
         let prompt_token_ids = prepared.prompt_token_ids;
         let engine_request = prepared.engine_request;
         // An unsubmitted sample's guard drops with the error, freeing its slot.
-        let mut admissions =
-            (self.admission).admit(n.get(), prompt_token_ids.len() as u64)?.into_iter();
+        let mut admissions = (self.admission)
+            .take(permit, n.get(), prompt_token_ids.len() as u64)
+            .into_iter();
 
         if n == NonZeroU32::MIN {
             let stream = self
@@ -448,7 +469,8 @@ impl EngineCoreLlm {
             .expect("prepare always sets external_req_id");
         let arrival_time = engine_request.arrival_time;
         let prompt_len = prepared.prompt_token_ids.len() as u32;
-        let admission = (self.admission).admit(1, prompt_len.into())?.pop();
+        let permit = self.admit(1)?;
+        let admission = (self.admission).take(permit, 1, prompt_len.into()).pop();
         let admission = admission.expect("one admission per request");
 
         let (stream, _guard) = self.call_tracked(engine_request, admission).await?;
@@ -546,12 +568,17 @@ impl Llm for EngineCoreLlm {
         self.client.check_health_generate(timeout).await
     }
 
+    fn admit(&self, n: usize) -> Result<AdmissionPermit> {
+        EngineCoreLlm::admit(self, n)
+    }
+
     async fn generate_n(
         &self,
         request: GenerateRequest,
         n: NonZeroU32,
+        permit: AdmissionPermit,
     ) -> Result<Vec<BoxGenerateOutputStream>> {
-        let streams = EngineCoreLlm::generate_n(self, request, n).await?;
+        let streams = EngineCoreLlm::generate_n(self, request, n, permit).await?;
         Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
     }
 

@@ -679,6 +679,9 @@ impl TextLlm {
         // Like Python, each step request has its own ID; an abort by the
         // request's ID reaches the search through `BeamSearches` instead.
         let step_id = format!("{}-{}", template.request_id, Uuid::new_v4().simple());
+        // Admit the step's beams together, so that a step never runs with some
+        // of its beams rejected.
+        let mut permit = self.llm.admit(search.live.len())?;
         try_join_all(search.live.iter().enumerate().map(|(index, beam)| {
             let mut prompt_token_ids =
                 Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
@@ -693,7 +696,12 @@ impl TextLlm {
                 // a routed request stays on its rank and reuses its prefix cache.
                 ..template.clone()
             };
-            async move { Ok(self.llm.generate(request).await?.collect_output().await?) }
+            let permit = permit.split(1).expect("one slot per beam");
+            async move {
+                let mut streams = self.llm.generate_n(request, NonZeroU32::MIN, permit).await?;
+                let stream = streams.pop().expect("one output stream per sample");
+                Ok(stream.collect_output().await?)
+            }
         }))
         .await
     }
