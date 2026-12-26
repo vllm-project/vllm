@@ -4,7 +4,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -28,6 +28,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
@@ -980,3 +981,88 @@ def test_pcp_draft_prefill_graph_replays_the_partition(monkeypatch):
     captured, replayed = (call.args[1] for call in run_graph.call_args_list)
     for name in ("input_ids", "positions"):
         assert captured[name].data_ptr() == replayed[name].data_ptr()
+
+
+@pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("dummy_run", [True, False])
+def test_pcp_draft_steps_mask_only_padding(monkeypatch, dummy_run, cg_mode):
+    """Capture leaves the draft's padding mask all True. The later draft steps
+    must unmask the real rows, in the buffer a captured graph reads."""
+    device = torch.device("cpu")
+    batch = InputBatch.make_dummy(
+        2, 6, InputBuffers(4, 8, device), is_padding=dummy_run
+    )
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=64), parallel_config=None
+    )
+    speculator.hidden_states = torch.zeros(8, 3)
+    speculator.draft_tokens = torch.zeros(4, 3)
+    speculator.last_token_indices = torch.tensor([2, 5, 0, 0])
+    speculator.sample_src_positions = torch.zeros(4, dtype=torch.int64)
+    speculator.current_draft_step = torch.zeros((), dtype=torch.int32)
+    speculator.input_buffers = InputBuffers(4, 8, device)
+    speculator.input_buffers.is_padding.fill_(True)
+    speculator.idx_mapping = torch.arange(4)
+    speculator.max_num_reqs = 4
+    speculator.supports_decode_metadata_update = False
+    speculator.early_exit = None
+    speculator.prefill_cudagraph_manager = None
+    speculator.dp_size, speculator.dp_rank = 1, 0
+    speculator.pcp_manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=8,
+    )
+    speculator.block_tables = Mock()
+    speculator.kv_cache_config = None
+    for name in (
+        "_copy_request_inputs",
+        "_prepare_eplb_forward",
+        "_build_drafter_attn_metadata",
+        "_build_uniform_attn_metadata",
+    ):
+        setattr(speculator, name, Mock(return_value=({}, {})))
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", Mock())
+    monkeypatch.setattr(spec_module, "_prepare_decode_inputs_kernel", MagicMock())
+    monkeypatch.setattr(ar_module, "build_slot_mappings_by_layer", Mock())
+    # Two requests in a decode graph of four rows.
+    prefill = BatchExecutionDescriptor(CUDAGraphMode.NONE, 6, 2)
+    decode = BatchExecutionDescriptor(cg_mode, 4, 4)
+    for module, desc in ((spec_module, prefill), (ar_module, decode)):
+        monkeypatch.setattr(
+            module, "dispatch_cg_and_sync_dp", lambda *_, desc=desc, **__: (desc, None)
+        )
+    # A graph keeps the mask tensor of its capture, taken before the step.
+    _, captured = speculator.pcp_manager.get_draft_input_buffers(
+        speculator.input_buffers, 4
+    )
+    seen = []
+
+    def run_decode(*args, **kwargs):
+        is_padding = captured
+        if cg_mode == CUDAGraphMode.NONE:
+            _, is_padding = speculator.pcp_manager.get_draft_input_buffers(
+                speculator.input_buffers, 4
+            )
+        seen.append(is_padding.tolist())
+
+    prefill_mask = []
+    speculator._prefill = lambda *_, **__: prefill_mask.extend(
+        speculator.input_buffers.is_padding.tolist()
+    )
+    speculator._decode = run_decode
+    speculator.decode_cudagraph_manager = SimpleNamespace(
+        run_fullgraph=run_decode, specialize_spec_tokens=lambda desc, _: desc
+    )
+
+    speculator.propose(
+        batch, {}, {}, torch.zeros(6, 3), *([None] * 7), dummy_run=dummy_run
+    )
+
+    assert prefill_mask == [dummy_run] * 6 + [True] * 2
+    assert seen == [[dummy_run, dummy_run, True, True]] * 2

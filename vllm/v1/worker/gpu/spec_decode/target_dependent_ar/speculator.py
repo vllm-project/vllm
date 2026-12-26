@@ -75,6 +75,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
         return self.target_input_buffers, attn_groups
 
+    def _mark_padding(self, is_padding: torch.Tensor) -> None:
+        """Mark the rows of a draft batch that is not partitioned. PCP passes the
+        mask to the draft MoE, and captured graphs read this buffer. The rows
+        after `is_padding` are graph or DP padding."""
+        self.input_buffers.is_padding.fill_(True)
+        self.input_buffers.is_padding[: is_padding.shape[0]] = is_padding
+
     def _prepare_decode_inputs(
         self,
         input_batch: InputBatch,
@@ -83,6 +90,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         skip_attn: bool,
         batch_desc: Any,
     ) -> None:
+        if self.pcp_manager is not None:
+            self._mark_padding(
+                input_batch.is_padding[self.last_token_indices[:num_reqs]]
+            )
         _prepare_decode_inputs_kernel[(num_reqs + 1,)](
             self.draft_tokens[:num_reqs, 0],
             self.draft_tokens.stride(0),
@@ -195,6 +206,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
+            else:
+                self._mark_padding(input_batch.is_padding[:num_tokens_padded])
         self.hidden_states[:num_tokens_padded].copy_(hidden_states)
 
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
