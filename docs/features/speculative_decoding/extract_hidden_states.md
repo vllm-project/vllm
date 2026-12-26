@@ -2,6 +2,8 @@
 
 The Hidden State Extraction feature allows vLLM to save intermediate layer activations from a target model during inference. This is useful for training [EAGLE](eagle.md)-style draft models, knowledge distillation, or offline analysis of model internals.
 
+vLLM exports each layer in `eagle_aux_hidden_state_layer_ids` once, in ascending order. For example, `[5, 2, 5]` exports layers 2 and 5, in that order.
+
 !!! note
     It is possible to save the last-layer's output hidden states by passing `num_hidden_layers` as a layer id. Note that these are _not_ normalized using the output norm.
 

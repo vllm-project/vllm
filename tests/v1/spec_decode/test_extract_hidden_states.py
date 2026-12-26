@@ -46,6 +46,17 @@ def test_extract_hidden_states_text_only_config_regression():
     )
 
 
+def test_extract_hidden_states_config_deduplicates_layer_ids():
+    layer_ids = [5, 2, 5, 0]
+    config = ExtractHiddenStatesConfig(
+        LlamaConfig(num_hidden_layers=5),
+        eagle_aux_hidden_state_layer_ids=layer_ids,
+    )
+
+    assert config.eagle_aux_hidden_state_layer_ids == [0, 2, 5]
+    assert layer_ids == [5, 2, 5, 0]
+
+
 def test_extract_hidden_states_config_preserves_vlm_text_config():
     """A real VLM config (LLaVA) with nested text_config must be preserved."""
     text_config = LlamaConfig(
