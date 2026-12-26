@@ -18,7 +18,7 @@ from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed
 
 from .lifecycle import finish_reload, start_reload
-from .types import WeightReloadValidator
+from .types import validate_weight_reload
 
 logger = init_logger(__name__)
 
@@ -70,9 +70,7 @@ def reload_weights(
         load_config: optional override for `vllm_config.load_config`.
 
     """
-    for module in model.modules():
-        if isinstance(module, WeightReloadValidator):
-            module.validate_weight_reload()
+    validate_weight_reload(model)
 
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:

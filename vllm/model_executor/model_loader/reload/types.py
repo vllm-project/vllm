@@ -6,7 +6,12 @@ from inspect import BoundArguments
 
 import torch
 
-__all__ = ["LayerTensors", "LayerReloadingInfo", "WeightReloadValidator"]
+__all__ = [
+    "LayerTensors",
+    "LayerReloadingInfo",
+    "WeightReloadValidator",
+    "validate_weight_reload",
+]
 
 # encodes both parameters and buffers separately
 LayerTensors = tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]
@@ -18,6 +23,13 @@ class WeightReloadValidator(ABC):
     @abstractmethod
     def validate_weight_reload(self) -> None:
         """Raise if reloading is unsupported, before any weights are written."""
+
+
+def validate_weight_reload(model: torch.nn.Module) -> None:
+    """Run every module's reload validation, before any weights are written."""
+    for module in model.modules():
+        if isinstance(module, WeightReloadValidator):
+            module.validate_weight_reload()
 
 
 @dataclass(slots=True)

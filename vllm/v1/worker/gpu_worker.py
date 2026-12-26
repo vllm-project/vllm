@@ -77,6 +77,7 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
+from vllm.model_executor.model_loader.reload import validate_weight_reload
 from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
 from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.model_executor.model_loader.weight_utils import (
@@ -1972,6 +1973,12 @@ class Worker(WorkerBase):
             )
 
         draft_model = self.get_draft_model() if is_draft else None
+        # Let modules that cannot be reloaded reject the update before the engine
+        # or the draft retargeting changes any state (the same helper reload_weights()
+        # uses on the in-place path).
+        update_model = draft_model if is_draft else self.get_model()
+        if update_model is not None:
+            validate_weight_reload(update_model)
         try:
             if is_draft:
                 self._set_draft_weight_update_target()
