@@ -68,7 +68,11 @@ def _prune_configs(configs, named_args, **kwargs):
 )
 @triton.jit(
     do_not_specialize=["T"],
-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+    ],
 )
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -99,6 +103,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     IS_VARLEN: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
     USE_EXP2: tl.constexpr,
+    DUAL_CHECKPOINT: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -143,9 +148,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if STORE_CHECKPOINT:
         # The state after o_c tokens is the one entering chunk o_c / BT. Only
         # offsets on a chunk boundary strictly inside the sequence are stored.
-        o_c = tl.load(checkpoint_offsets + i_n).to(tl.int32)
+        slots: tl.constexpr = 2 if DUAL_CHECKPOINT else 1
+        o_c = tl.load(checkpoint_offsets + i_n * slots).to(tl.int32)
         i_c = tl.where((o_c > 0) & (o_c % BT == 0) & (o_c < T), o_c // BT, -1)
-        checkpoint_state = checkpoint_state + i_nh.to(tl.int64) * V * K
+        i_fallback = -1
+        if DUAL_CHECKPOINT:
+            o_f = tl.load(checkpoint_offsets + i_n * slots + 1).to(tl.int32)
+            i_fallback = tl.where(
+                (o_f > 0) & (o_f % BT == 0) & (o_f < T), o_f // BT, -1
+            )
+        checkpoint_state = (
+            checkpoint_state + (i_n * slots * H + i_h).to(tl.int64) * V * K
+        )
 
     # load initial state
     o_v = i_v * BV + tl.arange(0, BV)
@@ -195,18 +209,24 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             m_h4 = m_v[:, None] & m_k4[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
         if STORE_CHECKPOINT:
-            if i_t == i_c:
-                # From the fp32 accumulator, unlike h.
-                p_c = checkpoint_state + o_v[:, None] * K + o_k1[None, :]
+            store = i_t == i_c
+            if DUAL_CHECKPOINT:
+                store = store | (i_t == i_fallback)
+            if store:
+                # Both snapshots come from the same fp32 accumulator, unlike h.
+                dest = checkpoint_state
+                if DUAL_CHECKPOINT:
+                    dest += (i_t == i_fallback).to(tl.int64) * H * V * K
+                p_c = dest + o_v[:, None] * K + o_k1[None, :]
                 tl.store(p_c, b_h1.to(p_c.dtype.element_ty), mask=m_h1)
                 if K > 64:
-                    p_c = checkpoint_state + o_v[:, None] * K + o_k2[None, :]
+                    p_c = dest + o_v[:, None] * K + o_k2[None, :]
                     tl.store(p_c, b_h2.to(p_c.dtype.element_ty), mask=m_h2)
                 if K > 128:
-                    p_c = checkpoint_state + o_v[:, None] * K + o_k3[None, :]
+                    p_c = dest + o_v[:, None] * K + o_k3[None, :]
                     tl.store(p_c, b_h3.to(p_c.dtype.element_ty), mask=m_h3)
                 if K > 192:
-                    p_c = checkpoint_state + o_v[:, None] * K + o_k4[None, :]
+                    p_c = dest + o_v[:, None] * K + o_k4[None, :]
                     tl.store(p_c, b_h4.to(p_c.dtype.element_ty), mask=m_h4)
 
         p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
@@ -349,9 +369,8 @@ def chunk_gated_delta_rule_fwd_h(
     """Run the chunk-state recurrence.
 
     Args:
-        checkpoint_state: Contiguous `[N, H, V, K]` buffer; row `n` receives
-            sequence `n`'s state after `checkpoint_offsets[n]` tokens.
-        checkpoint_offsets: `[N]` token offset into each sequence; `0` for
+        checkpoint_state: Contiguous `[N * slots, H, V, K]` buffer in sequence order.
+        checkpoint_offsets: `[N]` or `[N, 2]` offsets per sequence; `0` for
             none. Only multiples of `chunk_size` below the sequence length are
             stored, and other rows are left untouched.
 
@@ -407,6 +426,7 @@ def chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         USE_EXP2=use_exp2,
+        DUAL_CHECKPOINT=checkpoint_offsets is not None and checkpoint_offsets.ndim == 2,
     )
     if use_cdna3_launchers:
         from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3

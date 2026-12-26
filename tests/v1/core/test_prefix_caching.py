@@ -5275,7 +5275,7 @@ def test_lookahead_checkpoint_has_available_hash(
     if checkpoint_blocks:
         ckpts, retained = manager.take_mamba_prefill_checkpoints()
         assert ckpts == {
-            1: {request.request_id: (expected_boundary, blocks[0].block_id)}
+            1: {request.request_id: [(expected_boundary, blocks[0].block_id)]}
         }
         assert blocks[0].block_id not in manager.get_block_ids(request.request_id)[1]
         manager.block_pool.free_blocks(retained)

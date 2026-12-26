@@ -717,6 +717,10 @@ class MambaSpec(MultiComponentSpec):
         )
 
 
+# Per-request (offset, block ID) pairs, most recent first.
+MambaPrefillCheckpoints = list[tuple[int, int]]
+
+
 def get_reusable_prefix_length(
     num_tokens: int,
     num_hash_lookahead_tokens: int,

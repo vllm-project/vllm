@@ -107,6 +107,8 @@ class MambaBase(AttentionLayerBase):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         pass
 
+    supports_dual_prefill_checkpoints: bool = False
+
     def get_cache_checkpoint_alignment(self) -> int | None:
         """Token alignment of the prefill checkpoint offsets this layer can
         export from inside a single forward pass, or `None` if it cannot.
@@ -147,9 +149,32 @@ class MambaBase(AttentionLayerBase):
             spec,
             enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
             num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
-            num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
+            num_prefill_checkpoint_blocks=(
+                self.prefill_checkpoint_slots(vllm_config)
+                if checkpoint_alignment is not None
+                else 0
+            ),
             prefill_checkpoint_alignment=checkpoint_alignment,
             prefill_chunk_alignment=self.get_prefill_chunk_alignment(),
+        )
+
+    @staticmethod
+    def prefill_checkpoint_slots(vllm_config: VllmConfig) -> int:
+        """A fallback state is reusable only if every recurrent layer stores it."""
+        cache = vllm_config.cache_config
+        if not (
+            cache.enable_mamba_shared_prefix_checkpoint and cache.prefix_match_unit
+        ):
+            return 1
+        layers = get_layers_from_vllm_config(
+            vllm_config,
+            MambaBase,  # type: ignore[type-abstract]
+        ).values()
+        return (
+            2
+            if layers
+            and all(layer.supports_dual_prefill_checkpoints for layer in layers)
+            else 1
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:

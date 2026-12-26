@@ -10,6 +10,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_cache_interface import MambaPrefillCheckpoints
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -133,8 +134,10 @@ class InputBatch:
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
 
     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
-    # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
-    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+    # group_id -> {row_idx: [(offset, block_id), ...]}.
+    mamba_prefill_checkpoints: dict[int, dict[int, MambaPrefillCheckpoints]] | None = (
+        None
+    )
 
     @classmethod
     def make_dummy(

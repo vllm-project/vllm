@@ -1086,6 +1086,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
+        self.supports_dual_prefill_checkpoints = (
+            current_platform.is_cuda() and self.gdn_prefill_backend == "triton"
+        )
         self._prefill_kernels_warmed_up = False
         self.use_aiter_fused_gdn_decode = False
         if GDN_AITER_FUSED_DECODE_AVAILABLE:
@@ -1316,9 +1319,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_k_dim,
         )
         if self.gdn_prefill_backend != "flashinfer":
-            # One state per sequence, in the cache dtype.
+            slots = self.prefill_checkpoint_slots(self.vllm_config)
             return (
-                (self.vllm_config.scheduler_config.max_num_seqs, *state_shape),
+                (self.vllm_config.scheduler_config.max_num_seqs * slots, *state_shape),
                 self.get_state_dtype()[1],
             )
         # Offsets on the grid emit at most one state per grid step of a batch.
@@ -3217,7 +3220,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         checkpoint_state = checkpoint_state[:num_rows]
         # The prefill kernel runs the trailing checkpoint rows.
-        first = num_rows - initial_state.shape[0]
+        slots = checkpoint.slots_per_sequence
+        first = num_rows - initial_state.shape[0] * slots
+        offsets = checkpoint.checkpoint_offsets[first:]
+        if slots == 2:
+            offsets = offsets.view(-1, 2)
         core_out, final_state = fla_chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -3231,7 +3238,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             chunk_offsets=attn_metadata.chunk_offsets,
             use_qk_l2norm_in_kernel=False,
             checkpoint_state=checkpoint_state[first:],
-            checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
+            checkpoint_offsets=offsets,
         )
         self._checkpoint_exporter.export(
             checkpoint,

@@ -978,7 +978,7 @@ def test_mamba_prefill_split_declarative_matrix(
             .get(MAMBA_GROUP_ID, {})
             .get(target.request_id)
         )
-        ckpt_pos = start + ckpt[0] if ckpt is not None else None
+        ckpt_pos = start + ckpt[0][0] if ckpt is not None else None
         actual_steps.append((start, end, ckpt_pos))
         scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
         if end >= prefill_end:

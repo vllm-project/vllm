@@ -31,6 +31,8 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
+With the CUDA Triton GDN prefill backend, if all recurrent layers support two checkpoints, the shared-prefix option can also retain the preceding full block boundary. A sibling request that diverges before the fine-grained checkpoint can reuse that boundary. Both positions must be valid inside the same prefill chunk. This uses up to one extra state block per recurrent cache group for that chunk without splitting the prefill. Siblings scheduled together can share the same fallback export while keeping separate fine checkpoints. If the exporting request is preempted before execution, the optional fallback can be lost. This does not affect the other requests' computation. The cache does not store every intermediate block boundary.
+
 ### Decode checkpoint alignment
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.

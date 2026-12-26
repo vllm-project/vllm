@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheViews,
+    MambaPrefillCheckpoints,
     MambaSpec,
 )
 from vllm.v1.worker.utils import (
@@ -261,7 +262,8 @@ def build_attn_metadata(
     rswa_prefix_lens: torch.Tensor | None = None,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
-    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None,
+    mamba_prefill_checkpoints: Mapping[int, dict[int, MambaPrefillCheckpoints]]
+    | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:

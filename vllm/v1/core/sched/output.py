@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
+from vllm.v1.kv_cache_interface import MambaPrefillCheckpoints
 from vllm.v1.metrics.iteration_workload import ScheduledWorkload
 
 if TYPE_CHECKING:
@@ -366,9 +367,11 @@ class SchedulerOutput:
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
     # Explicit per-Mamba-group prefill checkpoint exports:
-    # group_id -> {req_id: (query_offset, block_id)}.
+    # Each request maps to a list of (offset, block ID) pairs.
     # None when no request exports a prefill checkpoint in this step.
-    mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
+    mamba_prefill_checkpoints: dict[int, dict[str, MambaPrefillCheckpoints]] | None = (
+        None
+    )
 
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None

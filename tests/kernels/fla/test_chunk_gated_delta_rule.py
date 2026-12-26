@@ -87,6 +87,32 @@ def test_checkpoints_are_states_at_their_offsets(
     o_ref, final_ref = _run(inputs, seq_lens, initial_state=initial_state)
     torch.testing.assert_close(o, o_ref, atol=0, rtol=0)
     torch.testing.assert_close(final_state, final_ref, atol=0, rtol=0)
+    # Mixed rows include two checkpoints, just the tail, and no checkpoint.
+    if current_platform.is_cuda():
+        fallback = [64, 0, 192, 0, 0, 0]
+        dual = snapshots.new_full((len(seq_lens) * 2, *snapshots.shape[1:]), 7.0)
+        out, state = _run(
+            inputs,
+            seq_lens,
+            initial_state=initial_state,
+            checkpoint_state=dual,
+            checkpoint_offsets=torch.tensor(
+                list(zip(offsets, fallback)), dtype=torch.int32
+            ),
+        )
+        torch.testing.assert_close(out, o_ref, atol=0, rtol=0)
+        torch.testing.assert_close(state, final_ref, atol=0, rtol=0)
+        torch.testing.assert_close(dual[::2], snapshots, atol=0, rtol=0)
+        expected = torch.full_like(snapshots, 7.0)
+        _run(
+            inputs,
+            seq_lens,
+            initial_state=initial_state,
+            checkpoint_state=expected,
+            checkpoint_offsets=torch.tensor(fallback, dtype=torch.int32),
+        )
+        torch.testing.assert_close(dual[1::2], expected, atol=0, rtol=0)
+
     skipped = [i for i in range(len(seq_lens)) if i not in stored]
     assert (snapshots[skipped] == 7.0).all()
     starts = [0, *torch.tensor(seq_lens).cumsum(0).tolist()]

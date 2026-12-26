@@ -2302,8 +2302,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
 
         for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
-            for _, block_id in group_ckpts.values():
-                self._current_batch_write_candidate_block_ids.add(block_id)
+            for row in group_ckpts.values():
+                for _, block_id in row:
+                    self._current_batch_write_candidate_block_ids.add(block_id)
 
         # Zero out stale block_ids in pending-store positions.
         # A running request keeps its other blocks, so only groups that free

@@ -531,7 +531,7 @@ def _create_checkpoint_builder_and_batch(
         table = torch.cat([table, torch.zeros(3, num_spec, dtype=table.dtype)], dim=1)
     common = common.replace(
         block_table_tensor=table,
-        mamba_prefill_checkpoints={1: (checkpoint_offset, checkpoint_block_id)},
+        mamba_prefill_checkpoints={1: [(checkpoint_offset, checkpoint_block_id)]},
     )
     kwargs = {}
     if num_spec:
@@ -567,6 +567,21 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     torch.testing.assert_close(
         actual.checkpoint.state_indices, torch.tensor(slots, dtype=torch.int32)
     )
+
+
+def test_checkpoint_metadata_pads_mixed_rows():
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(0)
+    common = common.replace(
+        mamba_prefill_checkpoints={1: [(96, 41), (64, 42)], 2: [(64, 43)]}
+    )
+    checkpoint = builder.build(0, common, **kwargs).checkpoint
+    assert checkpoint is not None
+    assert checkpoint.slots_per_sequence == 2
+    assert checkpoint.checkpoint_offsets.tolist() == [0, 0, 96, 64, 64, 0]
+    null = NULL_BLOCK_ID
+    assert checkpoint.state_indices.tolist() == [null, null, 41, 42, 43, null]
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
@@ -761,7 +776,10 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         )
     common = common.replace(
         block_table_tensor=table,
-        mamba_prefill_checkpoints={1: (3 * block_size, 41), 2: (4 * block_size, 42)},
+        mamba_prefill_checkpoints={
+            1: [(3 * block_size, 41)],
+            2: [(4 * block_size, 42)],
+        },
     )
 
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
