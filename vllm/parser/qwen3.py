@@ -381,10 +381,22 @@ class Qwen3Parser(ParserEngine):
                 _qwen3_arg_value_extender, closed=closed
             )
 
+    def adjust_request(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatCompletionRequest | ResponsesRequest:
+        has_tools = bool(
+            getattr(request, "tools", None)
+            and getattr(request, "tool_choice", None) != "none"
+        )
+        if not self.thinking_enabled and not has_tools:
+            return request
+        request.skip_special_tokens = False
+        return request
+
     def extract_reasoning(
         self,
         model_output: str,
-        request: ChatCompletionRequest | ResponsesRequest,
+        request: ChatCompletionRequest | ResponsesRequest | None = None,
     ) -> tuple[str | None, str | None]:
         if not self.thinking_enabled:
             return None, model_output

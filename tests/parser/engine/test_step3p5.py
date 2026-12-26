@@ -9,6 +9,7 @@ and the `step3p5` names resolve to the engine adapters.
 """
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -63,6 +64,21 @@ def test_enable_thinking_false_is_ignored(mock_tokenizer):
     )
     assert parser.extract_reasoning("plan</think>answer", None) == ("plan", "answer")
     assert not parser.is_reasoning_end([_IM_START_ID, _TEXT_ID, _THINK_START_ID])
+
+
+def test_enable_thinking_false_in_request_is_ignored(mock_tokenizer):
+    parser = Step3p5Parser(
+        mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+    )
+    req = MagicMock()
+    req.chat_template_kwargs = {"enable_thinking": False}
+    req.tools = None
+    req.tool_choice = "none"
+    req.skip_special_tokens = True
+
+    adjusted = parser.adjust_request(req)
+    assert adjusted.skip_special_tokens is False
+    assert parser.extract_reasoning("plan</think>answer", req) == ("plan", "answer")
 
 
 def test_newline_before_think_end_dropped(parser):
