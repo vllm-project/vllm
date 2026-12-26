@@ -218,6 +218,7 @@ def chunk_gated_delta_rule_fwd_h_cdna3(
         args["gk"] is None,
         args["h0"] is None,
         args["checkpoint_state"] is None,
+        args["ssm_state_indices"] is None,
     )
     cfg = _fwd_h_cdna3_config(args["V"], num_seq_heads, k.device.index, key)
     if cfg is not None:
