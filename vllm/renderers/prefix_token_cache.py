@@ -17,10 +17,11 @@ every request; 98% of the characters are reused at the median.
 
 Used only when every added token matches the raw text (no `lstrip` / `rstrip`
 / `single_word`; `normalized` only under an identity normalizer and when no two
-added tokens can overlap in a text), for prompts of at least `MIN_CHARS` encoded
-without special tokens and without offsets. The first `VERIFY_FIRST` prompts it
-serves are also encoded whole and compared; a mismatch turns it off for the
-process.
+added tokens can overlap in a text) and the pre-tokenizer treats every piece the
+same (no Metaspace with `prepend_scheme="first"`), for prompts of at least
+`MIN_CHARS` encoded without special tokens and without offsets. The first
+`VERIFY_FIRST` prompts it serves are also encoded whole and compared; a mismatch
+turns it off for the process.
 """
 
 import array
@@ -47,6 +48,18 @@ def _is_identity(normalizer: dict | None) -> bool:
         return True
     return normalizer.get("type") == "Sequence" and all(
         _is_identity(n) for n in normalizer.get("normalizers", [])
+    )
+
+
+def _prepends_to_first_split(pre_tokenizer: dict | None) -> bool:
+    """Whether a tokenizer.json pre-tokenizer prefixes only the input's first
+    split (Metaspace "first"), which a piece encoded on its own would be."""
+    if pre_tokenizer is None:
+        return False
+    if pre_tokenizer.get("type") == "Metaspace":
+        return pre_tokenizer.get("prepend_scheme") == "first"
+    return pre_tokenizer.get("type") == "Sequence" and any(
+        _prepends_to_first_split(p) for p in pre_tokenizer.get("pretokenizers", [])
     )
 
 
@@ -98,6 +111,9 @@ class PrefixTokenCache:
         if not added or any(a.lstrip or a.rstrip or a.single_word for a in added):
             return None
         spec = backend.to_str()
+        spec_dict = json.loads(spec)
+        if _prepends_to_first_split(spec_dict.get("pre_tokenizer")):
+            return None
         contents = sorted({a.content for a in added}, key=len, reverse=True)
         # The backend splits the raw text on the non-normalized added tokens,
         # normalizes the pieces, then splits them on the normalized ones. With
@@ -105,8 +121,7 @@ class PrefixTokenCache:
         # added tokens can overlap in a text (DeepSeek-V4.1 marks its chat
         # tokens normalized under an empty normalizer).
         if any(a.normalized for a in added) and (
-            not _is_identity(json.loads(spec).get("normalizer"))
-            or _may_overlap(contents)
+            not _is_identity(spec_dict.get("normalizer")) or _may_overlap(contents)
         ):
             return None
         own = Tokenizer.from_str(spec)

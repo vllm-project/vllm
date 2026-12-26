@@ -142,6 +142,40 @@ def test_overlap_check():
     assert ptc._may_overlap(["<x>", "a<x>b"])
 
 
+def _metaspace_tokenizer(pre_tokenizer) -> TokenizersBackend:
+    vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
+    vocab["▁"] = len(vocab)
+    bpe = Tokenizer(models.BPE(vocab=vocab, merges=[], unk_token=" "))
+    bpe.pre_tokenizer = pre_tokenizer
+    bpe.add_special_tokens([AddedToken(s, normalized=False) for s in SPECIALS])
+    return TokenizersBackend(tokenizer_object=bpe)
+
+
+FIRST_SPLIT = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="first")
+
+
+@pytest.mark.parametrize(
+    "pre_tokenizer, cached",
+    [
+        (FIRST_SPLIT, False),
+        (pre_tokenizers.Sequence([pre_tokenizers.Punctuation(), FIRST_SPLIT]), False),
+        (pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always"), True),
+    ],
+    ids=["first", "first-in-sequence", "always"],
+)
+def test_metaspace_prepend_scheme(pre_tokenizer, cached):
+    """prepend_scheme "first" adds "▁" to the first split of the whole input
+    only; a piece encoded on its own would get it too ("</s>foo" would become
+    "</s>▁foo"), so such a tokenizer gets no cache. "always" treats every
+    piece alike."""
+    tok = _metaspace_tokenizer(pre_tokenizer)
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert (cache is not None) == cached
+    if cache is not None:
+        for text in _turns(6):
+            assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+
+
 CHAT_TEMPLATE = (
     "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}"
     "<|im_end|>{% endfor %}{% if add_generation_prompt %}"
