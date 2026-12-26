@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm import LLM, SamplingParams
+from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs import hf3fs_connector
@@ -259,6 +259,34 @@ def _shutdown(llm: LLM, connectors: list) -> None:
     llm.llm_engine.engine_core.shutdown()
     for connector in connectors:
         connector.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_hf3fs_loads_contiguous_blocks_after_local_hit(tmp_path, in_process_metadata):
+    llm = _hf3fs_llm(tmp_path)
+    scheduler, worker, _ = _engine_parts(llm)
+    tokens = list(range(100, 100 + 5 * BLOCK_SIZE + 1))
+    params = SamplingParams(temperature=0, max_tokens=1)
+
+    def generate(ids):
+        (output,) = llm.generate(
+            TokensPrompt(prompt_token_ids=ids), params, use_tqdm=False
+        )
+        return output.num_cached_tokens
+
+    try:
+        # Store A-E, then bring only A back into the local cache.
+        assert generate(tokens) == 0
+        _reset_prefix_cache(llm)
+        assert generate(tokens[: BLOCK_SIZE + 1]) == BLOCK_SIZE
+
+        # Only B, C and E remain in HF3FS. The gap at D must stop the hit.
+        hashes = worker._generate_block_hashes(tokens, 0)
+        del in_process_metadata.state.key_metadata[hashes[0]]
+        del in_process_metadata.state.key_metadata[hashes[3]]
+        assert generate(tokens) == 3 * BLOCK_SIZE
+    finally:
+        _shutdown(llm, [scheduler.connector, worker])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
