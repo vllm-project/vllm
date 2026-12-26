@@ -5067,6 +5067,7 @@ steps:
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/muse_glimmer/test_decoder.py
   - tests/models/test_muse_spark_fp32_rope.py
+  - tests/models/test_muse_spark_rocm_ulysses_sp.py
   - tests/models/test_utils.py
   - tests/models/ergo/test_amd_moe.py
   - tests/models/ergo/test_mega_moe.py
@@ -5082,6 +5083,7 @@ steps:
     tests/models/test_muse_spark_fp32_rope.py
     tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
+  - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
   - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
 

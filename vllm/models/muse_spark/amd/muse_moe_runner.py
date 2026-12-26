@@ -275,9 +275,12 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
             and (tp_size := get_tensor_model_parallel_world_size()) > 1
         )
         chunk_size = max_padded_tokens = self._chunk_size(top_k, hidden_dim)
-        if token_sharded and routed.dtype == self.reduce_dtype:
-            # The chunks only bound the reduce-dtype copy of ``routed``; with no
-            # copy, one reduce-scatter and all-gather beat one pair per chunk.
+        if (token_sharded and routed.dtype == self.reduce_dtype) or (
+            not self.pre_norm_all_reduce and self.fused_norm is not None
+        ):
+            # The chunks only bound a reduce-dtype or fp32 copy of ``routed``;
+            # with no copy, one launch (or one reduce-scatter and all-gather)
+            # beats one per chunk.
             chunk_size = max(num_tokens, 1)
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
@@ -596,13 +599,21 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
         # One pre-quantized row per token (Ulysses FP4 gather), or None.
         prequant = take_prequant(hidden_states)
         if prequant is not None:
-            a1, a1_scale = prequant
+            a1, a1_scale, local_index = prequant
             if expert_map is not None:
+                assert local_index is not None
                 routes = prequant_routes_experts(
-                    a1, a1_scale, topk_ids, w1, w2, self.quant_config, expert_map
+                    a1,
+                    a1_scale,
+                    topk_ids,
+                    w1,
+                    w2,
+                    self.quant_config,
+                    expert_map,
+                    local_index,
                 )
                 if routes is not None:
-                    self._park_route_output(*routes)
+                    self._park_route_output(routes, local_index)
                     return
             expanded_hidden_states = expand_rows(a1.view(torch.uint8), top_k).view(
                 a1.dtype
