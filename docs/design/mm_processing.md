@@ -83,6 +83,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `bee`                      | `BeeForConditionalGeneration`                 | `Open-Bee/Bee-8B-RL`                                  |
 | `blip-2`                   | `Blip2ForConditionalGeneration`               | `Salesforce/blip2-opt-2.7b`, etc.                     |
 | `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
+| `cohere2-vision`           | `Cohere2VisionForConditionalGeneration`       | `CohereLabs/command-a-vision-07-2025`, etc.           |
 | `cohere-compass`           | `CohereCompassForConditionalGeneration`       | `CohereLabs/North-Micro-Vision-Instruct`              |
 | `colmodernvbert`           | `ColModernVBertForRetrieval`                  | `ModernVBERT/colmodernvbert-merged`                   |
 | `colqwen3`                 | `ColQwen3`                                    | `TomoroAI/tomoro-colqwen3-embed-4b`, etc.             |

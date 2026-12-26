@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import cast
+from typing import Any, cast
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
+from transformers import (
+    AutoModelForImageTextToText,
+    AutoProcessor,
+    AutoTokenizer,
+)
 
 import tests.ci_envs as ci_envs
 from tests.models.utils import (
@@ -30,6 +34,7 @@ def vqa_ppl_test(
     chat_template_kwargs: dict | None = None,
     processor=None,
     vllm_image_prefix_len: int | None = None,
+    hf_model_kwargs: dict[str, Any] | None = None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -109,6 +114,7 @@ def vqa_ppl_test(
         mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
         requested = vllm_extra_kwargs.get("mm_device_do_normalize")
         assert requested is None or mm_device_do_normalize == requested
+        print("mm_device_do_normalize:", mm_device_do_normalize)
 
         # Confirm whether vllm is using the correct architecture
         if model_info.architecture:
@@ -154,15 +160,20 @@ def vqa_ppl_test(
         vllm_ppl = float(torch.exp(nll_sum / n_tokens))
         vllm_dtype = model_config.dtype
         head_dtype = model_config.head_dtype
+        print("VLLM:", f"dtype:{vllm_dtype}", f"head_dtype:{head_dtype}", vllm_ppl)
 
     # Accelerate the PPL test by setting the Transformers PPL score to a
     # constant, if provided in model_info.
     if model_info.hf_ppl is None:
         with hf_runner(
             model_info.name,
+            revision=model_info.revision,
             dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
             trust_remote_code=model_info.trust_remote_code,
             auto_cls=AutoModelForImageTextToText,
+            processor=processor,
+            skip_tokenizer_init=True,
+            model_kwargs=hf_model_kwargs,
         ) as hf_model:
             nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
             n_tokens = 0
@@ -195,6 +206,7 @@ def vqa_ppl_test(
                 nll_sum += neg_log_likelihood * num_loss_tokens
                 n_tokens += num_loss_tokens
 
+            print("Transformers scored tokens:", n_tokens)
             hf_ppl = float(torch.exp(nll_sum / n_tokens))
             hf_dtype = next(hf_model.model.parameters()).dtype
     else:
@@ -203,8 +215,6 @@ def vqa_ppl_test(
 
     differ = (vllm_ppl - hf_ppl) / hf_ppl
     print("Model:", model_info.name)
-    print("mm_device_do_normalize:", mm_device_do_normalize)
-    print("VLLM:", f"dtype:{vllm_dtype}", f"head_dtype:{head_dtype}", vllm_ppl)
     print("Transformers:", hf_dtype, hf_ppl)
     print("Difference (%):", differ * 100)
 
