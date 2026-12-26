@@ -225,9 +225,9 @@ def _dequantize_and_gather_k_kernel(
     n_quant_blocks: tl.constexpr,  # 7 real blocks
     use_fnuz: tl.constexpr = False,
 ):
-    batch_idx = tl.program_id(0)
-    worker_id = tl.program_id(1)
-    num_workers = tl.num_programs(1)
+    worker_id = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    num_workers = tl.num_programs(0)
 
     seq_len = tl.load(seq_lens_ptr + batch_idx)
     if gather_lens_ptr is not None:  # noqa: SIM108
@@ -346,9 +346,9 @@ def _dequantize_and_gather_k_one_pass_kernel(
     form's bounds never bite and its twenty-two memory operations per token
     reduce to four. Selected on ROCm; CUDA keeps the per-block kernel.
     """
-    batch_idx = tl.program_id(0)
-    worker_id = tl.program_id(1)
-    num_workers = tl.num_programs(1)
+    worker_id = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    num_workers = tl.num_programs(0)
 
     seq_len = tl.load(seq_lens_ptr + batch_idx)
     if gather_lens_ptr is not None:  # noqa: SIM108
@@ -645,7 +645,9 @@ def dequantize_and_gather_k_cache_triton(
         if current_platform.is_rocm()
         else _dequantize_and_gather_k_kernel
     )
-    kernel[(num_reqs, gather_workers)](
+    # Workers first: an Instinct GPU deals consecutive programs to its 8 dies in
+    # turn. Requests first, each of 8 requests would be copied by one die alone.
+    kernel[(gather_workers, num_reqs)](
         out,
         out.stride(0),
         out.stride(1),
