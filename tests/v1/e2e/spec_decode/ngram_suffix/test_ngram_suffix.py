@@ -203,3 +203,48 @@ def test_ngram_verification_applies_logit_bias_and_min_p(
         unfiltered, _ = generate(prompts, SamplingParams(**stochastic))
         num_unfiltered_below = num_below_min_p(unfiltered)
         assert num_unfiltered_below > 0
+
+
+@single_gpu_only
+def test_synthetic_rejection_keeps_only_top_p_token(
+    model_name: str,
+    vllm_runner,
+):
+    """Synthetic acceptance rejects drafts without looking at the target. The
+    prompt repeats one token and logit_bias makes it the one token top_p keeps,
+    so every n-gram draft is that token and rejecting it empties the residual.
+    The rejected draft must still be emitted."""
+    with vllm_runner(
+        model_name,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_max": 5,
+            "prompt_lookup_min": 2,
+            "num_speculative_tokens": 3,
+            "rejection_sample_method": "synthetic",
+            # Reject every draft, so every step resamples from the residual.
+            "synthetic_acceptance_length": 1.0,
+        },
+        max_model_len=2048,
+        enforce_eager=True,
+        disable_log_stats=False,
+    ) as runner:
+        llm = runner.llm
+        [token] = llm.get_tokenizer().encode(" fox", add_special_tokens=False)
+        params = SamplingParams(
+            temperature=1.0,
+            top_p=1e-6,
+            logit_bias={token: 100},
+            max_tokens=64,
+            ignore_eos=True,
+        )
+
+        def metric(name: str) -> float:
+            return get_spec_decode_metric_value(llm.get_metrics(), name)
+
+        [output] = llm.generate({"prompt_token_ids": [token] * 32}, params)
+        num_drafts = metric("vllm:spec_decode_num_draft_tokens")
+        num_accepted = metric("vllm:spec_decode_num_accepted_tokens")
+    assert num_drafts > 0
+    assert num_accepted == 0
+    assert list(output.outputs[0].token_ids) == [token] * 64
