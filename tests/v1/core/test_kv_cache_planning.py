@@ -2668,3 +2668,9 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+
+
+def test_group_size_within_padding_budget():
+    assert kv_cache_planning._group_size_within_padding_budget([24, 4, 4, 1]) == 4
+    assert kv_cache_planning._group_size_within_padding_budget([8, 8, 8]) == 8
+    assert kv_cache_planning._group_size_within_padding_budget([3, 5, 7]) == 1
