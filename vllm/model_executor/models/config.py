@@ -1788,7 +1788,9 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         spec_config = vllm_config.speculative_config
         if spec_config is not None:
             supports_aux_spec = (
-                current_platform.is_cuda_alike() or current_platform.is_out_of_tree()
+                current_platform.is_cuda_alike()
+                or current_platform.is_xpu()
+                or current_platform.is_out_of_tree()
             )
             supported_methods = {"mtp", "ngram", "ngram_gpu"}
             if supports_aux_spec:

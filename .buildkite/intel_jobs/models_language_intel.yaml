@@ -25,6 +25,7 @@ steps:
       tests/models/qwen4_exp/test_qsa_xpu.py
       tests/models/qwen4_exp/test_ple_xpu.py
       tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
+      tests/models/qwen4_exp/test_config.py::test_qwen4_training_extraction_source
 
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
