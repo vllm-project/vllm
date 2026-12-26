@@ -19,6 +19,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.models.hy_v4.amd.attention import HYV4MLAAttention
+from vllm.models.hy_v4.common.mrope import fused_mrope_norm, rope_into
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
 from .compressed_indexer import FlashCompressedIndexer
@@ -196,27 +197,30 @@ class HYV4FlashAttention(HYV4MLAAttention):
         )
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
-        q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
-        q = self.q_b_proj(q_c)[0].reshape(-1, self.num_local_heads, self.qk_head_dim)
+        q_c = self.q_a_proj(hidden_states)[0]
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
-        kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
-        kv_c = self.kv_a_layernorm(kv_c)
+        q_shape = (-1, self.num_local_heads, self.qk_head_dim)
         if positions.ndim == 2:
-            q_pe, k_pe = self.rotary_emb(
+            q_c, kv_c, k_pe, rope_pos, cos_sin = fused_mrope_norm(
+                self.rotary_emb,
                 positions,
-                q[..., self.qk_nope_head_dim :].reshape(q.shape[0], -1),
-                k_pe,
+                q_c,
+                kv,
+                self.q_a_layernorm,
+                self.kv_a_layernorm,
             )
-            q[..., self.qk_nope_head_dim :] = q_pe.reshape(
-                -1, self.num_local_heads, self.qk_rope_head_dim
-            )
-            k_pe = k_pe.reshape(-1, 1, self.qk_rope_head_dim)
+            q = self.q_b_proj(q_c)[0].reshape(q_shape)
+            q_pe = q[..., self.qk_nope_head_dim :]
+            rope_into(rope_pos, q_pe, cos_sin, q_pe)
         else:
-            k_pe = k_pe.unsqueeze(1)
+            q_c = self.q_a_layernorm(q_c)
+            q = self.q_b_proj(q_c)[0].reshape(q_shape)
+            kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
+            kv_c = self.kv_a_layernorm(kv_c)
             q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
                 positions,
                 q[..., self.qk_nope_head_dim :],
-                k_pe,
+                k_pe.unsqueeze(1),
             )
         if llama_4_scaling is not None:
             q *= llama_4_scaling
