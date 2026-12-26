@@ -355,6 +355,17 @@ class BailingMRotaryEmbedding(MRotaryEmbedding):
             )
         return self.forward_native(positions, query, key, offsets)
 
+    def forward_hip(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # MRotaryEmbedding.forward_hip runs the shared kernel, which does not
+        # know the alternating H/W layout or MLA's [tokens, heads, dim] views.
+        return self.forward_cuda(positions, query, key, offsets)
+
     def forward_cpu(
         self,
         positions: torch.Tensor,

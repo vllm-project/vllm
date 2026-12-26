@@ -81,6 +81,16 @@ class Ernie4_5_VLRotaryEmbedding(MRotaryEmbedding):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return self.forward_native(positions, query, key)
 
+    def forward_hip(  # type: ignore[override]
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # MRotaryEmbedding.forward_hip runs the shared kernel, which reads
+        # mrope_section as [t, h, w] instead of alternating h/w then t.
+        return self.forward_native(positions, query, key)
+
     def forward_xpu(  # type: ignore[override]
         self,
         positions: torch.Tensor,
