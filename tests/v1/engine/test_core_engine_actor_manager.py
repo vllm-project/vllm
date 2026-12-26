@@ -66,6 +66,11 @@ class _StubEngineCoreActor(EngineCoreActorMixin):
         return list(self.addresses.inputs), list(self.addresses.outputs)
 
 
+class _FailingEngineCoreActor(_StubEngineCoreActor):
+    def run(self) -> None:
+        raise RuntimeError("Executor failed.")
+
+
 # Module-level stub worker for the Ray-DP regression test. Must be importable
 # by ``multiprocessing.spawn`` (no closures, no nesting).
 def _adopt_listener_worker(listen_address, sock, args, client_config):
@@ -256,6 +261,45 @@ def test_driver_nixl_side_channel_host_does_not_leak_to_engine_core_actor(
 
         assert actor_host != driver_marker
         assert actor_host == node_host
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        else:
+            for pg in created_placement_groups:
+                ray.util.remove_placement_group(pg)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.usefixtures("ray_context")
+def test_monitor_stops_when_engine_actor_run_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An engine whose busy loop raises is reported like one whose process died."""
+    created_placement_groups: list[Any] = []
+    manager: CoreEngineActorManager | None = None
+
+    def create_dp_placement_groups(vllm_config: Any):
+        pg = _make_cpu_placement_group()
+        created_placement_groups.append(pg)
+        return [pg], [0]
+
+    monkeypatch.setattr("vllm.v1.engine.core.EngineCoreActor", _FailingEngineCoreActor)
+    monkeypatch.setattr(
+        CoreEngineActorManager,
+        "create_dp_placement_groups",
+        staticmethod(create_dp_placement_groups),
+    )
+
+    try:
+        manager = CoreEngineActorManager(
+            vllm_config=_make_vllm_config(),
+            addresses=_make_addresses(),
+            executor_class=_DummyExecutor,
+            collect_stats=False,
+        )
+        manager.monitor_engine_liveness()
+
+        assert manager.failed_proc_name is not None
     finally:
         if manager is not None:
             manager.shutdown()
