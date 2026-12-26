@@ -55,6 +55,7 @@ class PythonicToolParser(ToolParser):
         tools: list[Tool] | None = None,
     ):
         super().__init__(tokenizer, tools)
+        self._rejected_text_sent = False
 
     # Rename for readability. This is NOT a tool id.
     @property
@@ -133,7 +134,21 @@ class PythonicToolParser(ToolParser):
                 isinstance(e, ast.Call) for e in parsed.elts
             ):
                 raise UnexpectedAstError("Tool output must be a list of function calls")
-            tool_calls = [handle_single_tool(e) for e in parsed.elts]
+            try:
+                tool_calls = [handle_single_tool(e) for e in parsed.elts]
+            except UnexpectedAstError:
+                # A complete reply that is only a rejected call (e.g.
+                # positional arguments) falls back to plain text in the
+                # non-streaming path; emit the original text once here
+                # instead of dropping it.
+                if (
+                    not added_text
+                    and not self.prev_tool_call_arr
+                    and not self._rejected_text_sent
+                ):
+                    self._rejected_text_sent = True
+                    return DeltaMessage(content=current_text)
+                raise
 
             tool_deltas = []
             for index, new_call in enumerate(tool_calls):

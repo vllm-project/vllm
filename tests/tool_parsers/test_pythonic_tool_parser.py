@@ -231,3 +231,22 @@ def test_regex_timeout_handling(streaming: bool, default_tokenizer: TokenizerLik
         assert content == fake_problematic_input
         assert len(tool_calls) == 0
         mock_regex.match.assert_called_once()
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_positional_args_fall_back_to_text(
+    streaming: bool, default_tokenizer: TokenizerLike
+):
+    # A rejected call (positional arguments have no parameter names)
+    # must surface as plain text in both modes, not vanish when streamed.
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("pythonic")(
+        default_tokenizer
+    )
+    model_output = '[get_weather("Paris", 3)]'
+
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming
+    )
+
+    assert content == model_output
+    assert len(tool_calls) == 0

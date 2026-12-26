@@ -665,7 +665,9 @@ def handle_single_tool(call: ast.Call) -> ToolCall:
 
     Raises:
         UnexpectedAstError: If the call target is neither a simple name
-            nor a chain of attribute accesses bottoming out in a name.
+            nor a chain of attribute accesses bottoming out in a name, or
+            the call uses positional arguments or ``**`` unpacking, which
+            have no parameter names to map onto JSON arguments.
 
     """
     if not isinstance(call.func, (ast.Name, ast.Attribute)):
@@ -674,6 +676,14 @@ def handle_single_tool(call: ast.Call) -> ToolCall:
             ast.dump(call.func),
         )
         raise UnexpectedAstError("Invalid tool call name")
+    if call.args or any(keyword.arg is None for keyword in call.keywords):
+        # Positional values have no parameter name here (no schema is
+        # available to map them), and ``**`` unpacking would otherwise
+        # surface as a bogus "null" argument key. Reject the call so
+        # callers fall back to plain text instead of silently dropping
+        # or corrupting the arguments.
+        logger.warning("Tool call uses positional or unpacked arguments")
+        raise UnexpectedAstError("Tool call arguments must be named keyword arguments")
     function_name = _ast_callable_dotted_name(call.func)
     arguments = {}
     for keyword in call.keywords:
