@@ -1368,12 +1368,7 @@ class Platform:
 
     @classmethod
     def get_vmm_driver_cls(cls) -> str | None:
-        """Qualified class name of a platform VmmDriver, or None.
-
-        Platforms returning a driver class must also expose
-        `set_per_process_memory_fraction(fraction, device)` on their PyTorch
-        device module (resolved via `torch.get_device_module`).
-        """
+        """Qualified class name of a platform VmmDriver, or None."""
         return None
 
     @classmethod
