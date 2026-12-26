@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     VLLM_POOLING_PREPROCESSING_TIMEOUT_S: float = 0.0
     VLLM_CHAT_TEMPLATE_FUEL: int = 500000
     VLLM_API_KEY: str | None = None
+    VLLM_SNAPSHOT_TIMEOUT_S: float = 900.0
     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
@@ -874,6 +875,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # API key for vLLM API server
     "VLLM_API_KEY": lambda: os.environ.get("VLLM_API_KEY", None),
+    # Timeout in seconds for snapshot operations (CRIU checkpoints). Must be a
+    # positive finite number; see LocalSnapshotTools in vllm/snapshot/runtime.py.
+    "VLLM_SNAPSHOT_TIMEOUT_S": lambda: float(
+        os.environ.get("VLLM_SNAPSHOT_TIMEOUT_S", "900")
+    ),
     # Whether to log responses from API Server for debugging
     "VLLM_DEBUG_LOG_API_SERVER_RESPONSE": lambda: (
         os.environ.get("VLLM_DEBUG_LOG_API_SERVER_RESPONSE", "False").lower() == "true"
@@ -1237,7 +1243,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when the prompt field is a list. Prevents unbounded fan-out of engine
     # requests from a single API call. Default: 1024.
     "VLLM_MAX_COMPLETION_PROMPTS": lambda: int(
-        os.environ.get("VLLM_MAX_COMPLETION_PROMPTS", "1024")
+ os.environ.get("VLLM_MAX_COMPLETION_PROMPTS", "1024")
     ),
     # Maximum number of stop strings allowed in a single request.
     "VLLM_MAX_STOP_STRINGS": lambda: int(os.environ.get("VLLM_MAX_STOP_STRINGS", "4")),
@@ -1677,7 +1683,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_V1_OUTPUT_PROC_CHUNK_SIZE": lambda: int(
         os.getenv("VLLM_V1_OUTPUT_PROC_CHUNK_SIZE", "128")
     ),
-    # If set, vLLM will disable the MLA attention optimizations.
+    # If set, vllM will disable the MLA attention optimizations.
     "VLLM_MLA_DISABLE": lambda: bool(int(os.getenv("VLLM_MLA_DISABLE", "0"))),
     # Number of GPUs per worker in Ray, if it is set to be a fraction,
     # it allows ray to schedule multiple actors on a single GPU,

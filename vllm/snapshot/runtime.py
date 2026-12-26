@@ -208,13 +208,15 @@ class LocalSnapshotTools:
     """Host-owned CRIU and cuda-checkpoint implementation."""
 
     def __init__(self) -> None:
+        from vllm import envs
+
         self.criu = shutil.which("criu") or "criu"
         self.cuda_checkpoint = shutil.which("cuda-checkpoint") or "cuda-checkpoint"
         self.nvidia_smi = shutil.which("nvidia-smi") or "nvidia-smi"
         plugin_dir = os.environ.get("CRIU_CUDA_PLUGIN_DIR", "")
         self.plugin_dir = Path(plugin_dir) if plugin_dir else None
         self.shm_dir = Path("/dev/shm")
-        self.timeout_s = float(os.environ.get("VLLM_SNAPSHOT_TIMEOUT_S", "900"))
+        self.timeout_s = envs.VLLM_SNAPSHOT_TIMEOUT_S
         if not 0 < self.timeout_s < float("inf"):
             raise ValueError("VLLM_SNAPSHOT_TIMEOUT_S must be a positive finite number")
         self._children: dict[int, subprocess.Popen[bytes]] = {}
