@@ -396,7 +396,11 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        for config in (scheduler_kv_cache_config, *worker_configs):
+        for config in (
+            vllm_config.cache_config,
+            scheduler_kv_cache_config,
+            *worker_configs,
+        ):
             config.hash_block_size = hash_block_size
             config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
@@ -2242,6 +2246,10 @@ class EngineCoreProc(EngineCore):
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
             block_size=self.vllm_config.cache_config.block_size,
             mamba_block_size=self.vllm_config.cache_config.mamba_block_size,
+            hash_block_size=self.vllm_config.cache_config.hash_block_size,
+            cache_hit_alignment_tokens=(
+                self.vllm_config.cache_config.cache_hit_alignment_tokens
+            ),
             effective_attention_block_size=(
                 self.vllm_config.cache_config.effective_attention_block_size
             ),

@@ -328,6 +328,8 @@ async def test_metrics_exist(
     for sample in cache_config_samples:
         assert sample.labels.get("kv_cache_size_tokens") not in (None, "None", "")
         assert sample.labels.get("kv_cache_max_concurrency") not in (None, "None", "")
+        assert int(sample.labels["hash_block_size"]) > 0
+        assert int(sample.labels["cache_hit_alignment_tokens"]) > 0
 
 
 @pytest.mark.asyncio

@@ -504,6 +504,8 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
             max_model_len=8192,
             num_gpu_blocks=100,
             block_size=1056,
+            hash_block_size=1056,
+            cache_hit_alignment_tokens=4224,
             dp_stats_address=None,
             dtype="bfloat16",
             vllm_version="test",
@@ -527,6 +529,8 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
     fields = msgspec.msgpack.decode(payload)
     if effective_size is None:
         del fields["effective_attention_block_size"]
+        del fields["hash_block_size"]
+        del fields["cache_hit_alignment_tokens"]
     else:
         fields["effective_attention_block_size"] = effective_size
     client._apply_ready_response(msgspec.msgpack.encode(fields))
@@ -534,6 +538,10 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
     assert client.get_kv_cache_group_metadata() == groups
     cache_config = client.vllm_config.cache_config
     assert cache_config.effective_attention_block_size == effective_size
+    assert cache_config.hash_block_size == fields.get("hash_block_size")
+    assert cache_config.cache_hit_alignment_tokens == fields.get(
+        "cache_hit_alignment_tokens"
+    )
 
     fields["effective_attention_block_size"] = other_size
     client._apply_ready_response(msgspec.msgpack.encode(fields))

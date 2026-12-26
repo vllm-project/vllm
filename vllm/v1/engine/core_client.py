@@ -949,6 +949,8 @@ class MPClient(EngineCoreClient):
         cache_config = vllm_config.cache_config
         cache_config.block_size = response.block_size
         cache_config.mamba_block_size = response.mamba_block_size
+        cache_config.hash_block_size = response.hash_block_size
+        cache_config.cache_hit_alignment_tokens = response.cache_hit_alignment_tokens
         # Keep these as per-engine cache_config_info values; do not sum across DP.
         cache_config.kv_cache_size_tokens = (
             getattr(cache_config, "kv_cache_size_tokens", None)

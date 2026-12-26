@@ -392,6 +392,13 @@ for [unclear reasons](gh-pr:7279#discussion_r1710417152). We
 simply use a `Gauge` metric set to 1 and
 `multiprocess_mode="mostrecent"` instead.
 
+With prefix caching enabled, check two labels on `vllm:cache_config_info` when
+a shared prefix produces fewer hits than expected. `hash_block_size` is the
+number of tokens per prefix hash. `cache_hit_alignment_tokens` is the token
+interval between possible local cache hit boundaries. For example, a hybrid
+model can hash every 384 tokens but require hits to align to 6144 tokens.
+In that case a shared prefix of 4096 tokens is too short for a local hit.
+
 ### LoRA Metrics
 
 The `vllm:lora_requests_info` `Gauge` is somewhat similar, except the
