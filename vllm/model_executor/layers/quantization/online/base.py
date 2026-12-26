@@ -73,8 +73,8 @@ from vllm.model_executor.layers.quantization.online.mxfp8 import (
     Mxfp8OnlineMoEMethod,
 )
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    Nvfp4OnlineLinearMethod,
     Nvfp4OnlineMoEMethod,
-    Nvfp4WeightOnlyOnlineLinearMethod,
 )
 from vllm.model_executor.layers.quantization.utils.config_utils import (
     find_matching_patterns,
@@ -117,7 +117,7 @@ _ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
     kFp8StaticChannelSym: Fp8PtpcOnlineLinearMethod,
     kMxfp8Static: Mxfp8OnlineLinearMethod,
     kMxfp4Static: Mxfp4OnlineLinearMethod,
-    kNvfp4Static: Nvfp4WeightOnlyOnlineLinearMethod,
+    kNvfp4Static: Nvfp4OnlineLinearMethod,
     # lm_head only (`OnlineLMHeadMethodBase`).
     kInt4Static32Asym: Int4PerGroup32AsymLMHeadMethod,
     kInt8StaticChannelSym: Int8PerChannelLMHeadMethod,
@@ -430,8 +430,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "lm_head (not validated on its padded, sharded vocab), use "
                 "`fp8_per_channel` (or `fp8_per_channel_static` "
                 "with `activation: null`), `nvfp4_weight_only`, "
-                "`int4_per_group_32_asym`, `int8_per_channel_static` or "
-                "`int8_per_group_32`."
+                "`nvfp4_per_token`, `int4_per_group_32_asym`, "
+                "`int8_per_channel_static` or `int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(

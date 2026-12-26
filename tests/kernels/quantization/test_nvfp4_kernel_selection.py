@@ -131,8 +131,8 @@ def test_null_activation_override_selects_weight_only_kernel():
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("override", [kMxfp8Dynamic, kNvfp4DynamicToken])
 def test_unsupported_activation_override_is_rejected(override, batch_invariant):
-    """No NVFP4 linear kernel runs MXFP8 or per-token FP4 activations, also
-    when VLLM_BATCH_INVARIANT forces the kernel."""
+    """No NVFP4 linear kernel runs MXFP8 activations and CUTLASS does not run
+    per-token FP4 ones, also when VLLM_BATCH_INVARIANT forces the kernel."""
     with (
         _linear_activation_override(override),
         _cuda_selection(),
@@ -157,8 +157,8 @@ def test_fp4_activation_override_on_weight_only_layer_is_rejected(override):
 def test_engine_args_per_token_override_is_rejected(
     tmp_path, checkpoint_activation_key
 ):
-    """`nvfp4_per_token` from the CLI reaches selection and is rejected for
-    both W4A4 and weight-only NVFP4 checkpoints."""
+    """`nvfp4_per_token` from the CLI reaches selection and is rejected
+    without a kernel for it, and for weight-only NVFP4 checkpoints."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.engine.arg_utils import EngineArgs
 

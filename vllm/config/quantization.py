@@ -327,9 +327,15 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "int8_per_channel_weight_only": QuantizationConfigArgs(
         moe=QuantSpec(weight=kInt8StaticChannelSym),
     ),
-    # Online NVFP4 on MoE with per-token dynamic activation scales (Blackwell +
-    # FlashInfer TRTLLM only); linear stays unquantized (no `linear` field).
+    # NVFP4 weights and activations, with a dynamic global activation scale per
+    # token. The linear spec names the activation because NVFP4 linear weights
+    # default to unquantized activations.
     "nvfp4_per_token": QuantizationConfigArgs(
+        linear=QuantSpec(weight=kNvfp4Static, activation=kNvfp4DynamicToken),
+        moe=QuantSpec(weight=kNvfp4Static),
+    ),
+    # `nvfp4_per_token` on MoE only; linear stays unquantized (no `linear` field).
+    "nvfp4_per_token_moe": QuantizationConfigArgs(
         moe=QuantSpec(weight=kNvfp4Static),
     ),
     # Weight-only NVFP4 (W4A16) linear on the platform's W4A16 kernel; MoE
@@ -426,8 +432,12 @@ def merge_quantization_config(
                 "use --quantization online and set `hadamard_size` on the spec "
                 "instead."
             )
+        base_fields = base_spec.fields_set
+        if "weight" in override_spec.fields_set:
+            # The base activation belongs to the scheme being replaced.
+            base_fields -= {"activation"}
         return QuantSpec(
-            **{name: getattr(base_spec, name) for name in base_spec.fields_set}
+            **{name: getattr(base_spec, name) for name in base_fields}
             | {name: getattr(override_spec, name) for name in override_spec.fields_set}
         )
 
@@ -469,6 +479,10 @@ def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, b
         args = model_config.quantization_config if model_config else None
         is_args = isinstance(args, QuantizationConfigArgs)
         spec = getattr(args, kind) if is_args else None
+        if kind == "linear" and spec is not None and spec.weight is not None:
+            # An online scheme: its activation is for the layers it quantizes,
+            # whose methods request it themselves.
+            return None, False
     if spec is None:
         return None, False
     return spec.activation, "activation" in spec.fields_set

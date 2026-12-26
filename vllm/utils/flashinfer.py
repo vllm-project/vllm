@@ -1202,6 +1202,47 @@ if has_flashinfer():
         "flashinfer_mxfp4_quantize", _flashinfer_mxfp4_quantize
     )
 
+    def _flashinfer_nvfp4_quantize_per_token(
+        a: torch.Tensor, base_scale: torch.Tensor, out_scale: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize each row of `a` with its own global scale. Returns the packed
+        values, the 128x4-swizzled block scales and the row dequantization scales,
+        multiplied by `out_scale` if given."""
+        from flashinfer import SfLayout, nvfp4_quantize
+
+        return nvfp4_quantize(
+            a,
+            base_scale,
+            sfLayout=SfLayout.layout_128x4,
+            per_token_activation=True,
+            backend="cute-dsl",
+            out_scale=out_scale,
+        )
+
+    def flashinfer_nvfp4_quantize_per_token_fake(
+        a: torch.Tensor, base_scale: torch.Tensor, out_scale: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, k = a.shape
+        return (
+            torch.empty(m, k // 2, dtype=torch.uint8, device=a.device),
+            torch.empty(
+                cdiv(m, 128) * 128,
+                cdiv(k // 16, 4) * 4,
+                dtype=torch.uint8,
+                device=a.device,
+            ),
+            torch.empty(m, dtype=torch.float32, device=a.device),
+        )
+
+    direct_register_custom_op(
+        op_name="flashinfer_nvfp4_quantize_per_token",
+        op_func=_flashinfer_nvfp4_quantize_per_token,
+        fake_impl=flashinfer_nvfp4_quantize_per_token_fake,
+    )
+    flashinfer_nvfp4_quantize_per_token = eager_bypass_custom_op(
+        "flashinfer_nvfp4_quantize_per_token", _flashinfer_nvfp4_quantize_per_token
+    )
+
     def _bmm_fp8(
         A: torch.Tensor,
         B: torch.Tensor,

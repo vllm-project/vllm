@@ -109,6 +109,7 @@ def usable(up_proj, down_proj) -> bool:
     fmt = getattr(qm, "fmt", None)
     return (
         type(kernel) is FlashInferCuteDslNvFp4LinearKernel
+        and not kernel.per_token_activation
         and fmt is not None
         and type(fmt).apply is FormatScheme.apply
         and getattr(up_proj, "bias", None) is None

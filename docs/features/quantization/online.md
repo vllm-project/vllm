@@ -41,6 +41,7 @@ vllm serve meta-llama/Llama-3.1-8B --quantization fp8_per_block
 vllm serve meta-llama/Llama-3.1-8B --quantization mxfp8
 vllm serve meta-llama/Llama-3.1-8B --quantization mxfp4
 vllm serve meta-llama/Llama-3.1-8B --quantization nvfp4_weight_only
+vllm serve meta-llama/Llama-3.1-8B --quantization nvfp4_per_token
 
 vllm serve Qwen/Qwen3.5-35B-A3B --quantization mxfp4 \
     --quantization-config '{"linear":{"activation":null,"weight":null}}'
@@ -52,9 +53,9 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
     `--cpu-offload-gb` does not offload the weights that online quantization
     creates: they stay in GPU memory. Only layers that are not quantized online
     are offloaded. When `--cpu-offload-gb` offloads the MoE experts
-    (`--cpu-offload-params` empty or matching them), `nvfp4_per_token` stages
-    the full-precision experts on the CPU and moves them to the GPU one expert
-    at a time to quantize them.
+    (`--cpu-offload-params` empty or matching them), `nvfp4_per_token` and
+    `nvfp4_per_token_moe` stage the full-precision experts on the CPU and move
+    them to the GPU one expert at a time to quantize them.
 
 ## Supported Schemes
 
@@ -66,7 +67,8 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
-| `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
+| `nvfp4_per_token` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 global scale per weight matrix (per expert for MoE) | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, dynamic fp32 global scale per token (per routed row at the MoE FC2) | Native on Blackwell (MoE: SM 10.x only). Elsewhere linear layers are emulated, which is slow; MoE layers are emulated on ROCm and raise an error on other GPUs. Linear layers do not support `VLLM_BATCH_INVARIANT=1` on Blackwell. Pin the linear backend with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a4":"flashinfer_cutlass"}}'`. |
+| `nvfp4_per_token_moe` | `nvfp4_per_token` | `nvfp4_per_token` | MoE only; dense layers stay unquantized. Use it on ROCm to avoid the emulated linear layers, or with `VLLM_BATCH_INVARIANT=1`. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 
 ## ROCm Gemma 4 GELU + FP8 fusion
@@ -89,7 +91,7 @@ With the `VLLM_RELOAD_MODE` environment variable set to `direct`, each tensor
 is quantized as it is loaded;
 `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel` and `mxfp8` are supported
 on linear and MoE layers, and `mxfp4` (`--quantization-config.moe mxfp4`)
-and `nvfp4_per_token` on MoE layers. See
+and `nvfp4_per_token_moe` on MoE layers. See
 [Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization)
 for the refused schemes and the NVFP4 delivery rule.
 
@@ -147,8 +149,9 @@ vllm serve <model> --quantization-config.moe.activation mxfp8
 `quantization_config` lets you select an activation format independently of
 the weight format. For online quantization, it can be used to override the
 default activation quantization of MXFP4 layers. Online MXFP8 MoE layers accept
-only `"activation": "mxfp8"`, their default; other online weight formats reject
-an activation override.
+only `"activation": "mxfp8"`, their default, and online NVFP4 linear layers
+`"nvfp4_per_token"` or `null`; other online weight formats reject an activation
+override.
 
 For example, to enable MXFP4 MoE weights along MXFP8 activations:
 
@@ -176,10 +179,12 @@ quantization:
 vllm serve <mxfp4-model> --quantization-config.linear.activation int8_per_group_32
 ```
 
-For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only:
+For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only, and
+`nvfp4_per_token` replaces their static activation scales with per-token ones:
 
 ```bash
 vllm serve <nvfp4-model> --quantization-config '{"linear":{"activation":null}}'
+vllm serve <nvfp4-model> --quantization-config.linear.activation nvfp4_per_token
 ```
 
 Likewise, for int4 (GPTQ, AWQ, compressed-tensors WNA16) MoE checkpoints on
@@ -314,7 +319,7 @@ multimodal wrappers. Both accept these values:
 | Value | Recipe | Notes |
 | ----- | ------ | ----- |
 | `{"weight": "fp8_per_channel_static", "activation": null}` | fp8_e4m3 data, per-output-channel scale, BF16 activations | `"fp8_per_channel"` (W8A8) is also accepted; other FP8 schemes are not. CUDA and XPU only, use `"fp8_per_channel"` on ROCm. |
-| `"nvfp4_weight_only"` | NVFP4 data, BF16 activations | Runs on the platform's W4A16 linear kernel. |
+| `"nvfp4_weight_only"` | NVFP4 data, BF16 activations | Runs on the platform's W4A16 linear kernel. `"nvfp4_per_token"` (W4A4) is also accepted. |
 | `{"weight": "int4_per_group_32_asym"}` | uint4 data, one scale and zero point per 32 input channels, BF16 activations | lm_head only. Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W4A16) linear kernel, e.g. `RDNAHybridW4A16LinearKernel` on gfx11/gfx12. |
 | `{"weight": "int8_per_channel_static"}` | int8 data, per-output-channel scale, BF16 activations | lm_head only, weight-only like `int4_per_group_32_asym`. Twice its bytes, with logits much closer to the BF16 lm_head. Runs on the platform's mixed-precision (W8A16) linear kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
 | `{"weight": "int8_per_group_32"}` | int8 data, one scale per 32 input channels, BF16 activations | lm_head only, weight-only. Closer to the BF16 lm_head than `int8_per_channel_static`, for 1/16 more bytes. Same kernels. |
@@ -435,7 +440,7 @@ llm = LLM(
 
 ### Fine-Grained Per-Layer Quantization Schemes
 
-Use the `targets` parameter to apply different online shorthands to different layers, instead of one scheme applied everywhere via `linear`/`moe`. Keys are exact layer names, regex patterns (prefixed with `re:`), or patterns understood by [`fnmatch.fnmatch`](https://docs.python.org/3/library/fnmatch.html#fnmatch.fnmatch); values are shorthand names (`fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel`, `mxfp8`, `mxfp4`, `mxfp4_hadamard32`, `int8_per_channel_weight_only`, `nvfp4_per_token`, `nvfp4_weight_only`) or a `{weight, activation}` spec, which allows overriding the activation quantization of a single layer.
+Use the `targets` parameter to apply different online shorthands to different layers, instead of one scheme applied everywhere via `linear`/`moe`. Keys are exact layer names, regex patterns (prefixed with `re:`), or patterns understood by [`fnmatch.fnmatch`](https://docs.python.org/3/library/fnmatch.html#fnmatch.fnmatch); values are shorthand names (`fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel`, `mxfp8`, `mxfp4`, `mxfp4_hadamard32`, `int8_per_channel_weight_only`, `nvfp4_per_token`, `nvfp4_per_token_moe`, `nvfp4_weight_only`) or a `{weight, activation}` spec, which allows overriding the activation quantization of a single layer.
 
 Example:
 
