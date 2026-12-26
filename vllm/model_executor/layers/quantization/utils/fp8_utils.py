@@ -1195,14 +1195,12 @@ def requant_weight_ue8m0_inplace(
 
 
 def _upcast_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
-    """Upcast E8M0 (exponent-only) scale to float32.
-
-    E8M0 stores only the 8-bit biased exponent (bias=127). To convert
-    to float32 we place those 8 bits into the exponent field of an
-    IEEE-754 float32 (bits 23-30) with sign=0 and mantissa=0.
-    """
+    """Decode E8M0 scales, including the subnormal and NaN endpoints."""
     exp_bits = scale.view(torch.uint8).to(torch.int32)
     fp32_bits = exp_bits << 23
+    # E8M0 has neither zero nor infinity. The endpoint bytes encode 2^-127 and NaN.
+    fp32_bits = torch.where(exp_bits == 0, 0x00400000, fp32_bits)
+    fp32_bits = torch.where(exp_bits == 0xFF, 0x7FC00000, fp32_bits)
     return fp32_bits.view(torch.float32)
 
 
