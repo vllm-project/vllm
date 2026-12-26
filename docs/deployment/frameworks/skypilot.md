@@ -90,25 +90,26 @@ HF_TOKEN="your-huggingface-token" \
 
 ## Scale up to multiple replicas
 
-SkyPilot can scale up the service to multiple service replicas with built-in autoscaling, load-balancing and fault-tolerance. You can do it by adding a services section to the YAML file.
+SkyPilot supports load balancing, fault tolerance, and autoscaling across replicas.
+To run two replicas, add the following top-level `service` section to `serving.yaml`.
+SkyPilot checks each replica's readiness by sending the request body in `post_data` to `/v1/chat/completions`.
 
-??? code "Yaml"
+??? code "Service section"
 
     ```yaml
     service:
       replicas: 2
-      # An actual request for readiness probe.
       readiness_probe:
         path: /v1/chat/completions
         post_data:
-        model: $MODEL_NAME
-        messages:
-          - role: user
-            content: Hello! What is your name?
-      max_completion_tokens: 1
+          model: $MODEL_NAME
+          messages:
+            - role: user
+              content: Hello! What is your name?
+          max_completion_tokens: 1
     ```
 
-??? code "Yaml"
+??? code "Complete serving.yaml"
 
     ```yaml
     service:
