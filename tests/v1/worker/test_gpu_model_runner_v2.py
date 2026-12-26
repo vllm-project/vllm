@@ -836,6 +836,54 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
 
 
+def test_profile_run_enables_aux_hidden_outputs_via_connector(monkeypatch):
+    from vllm.model_executor.models.interfaces import SupportsEagle3
+
+    class _FakeEagle3(torch.nn.Module, SupportsEagle3):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers: tuple[int, ...] = ()
+
+        def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+            self.layers = layers
+
+        def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+            return (1, 2)
+
+    model = _FakeEagle3()
+    vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            intermediate_hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
+        ),
+        max_concurrent_batches=1,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=4)
+        ),
+        speculative_config=None,
+    )
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.model = model
+    runner.aux_output_connector = None
+    runner.use_aux_hidden_state_outputs = False
+    runner.supports_mm_inputs = False
+    runner.is_last_pp_rank = False
+    runner.max_num_tokens = 8
+    runner.encoder_cache = None
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    monkeypatch.setattr(runner, "_dummy_run", lambda *a, **kw: (None, None))
+
+    runner.profile_run()
+
+    assert runner.aux_output_connector is not None
+    assert runner.aux_output_connector.uses_aux_hidden_states is True
+    assert runner.use_aux_hidden_state_outputs is True
+    assert model.layers == (1, 2)
+
+
 def test_aux_hidden_export_preserves_generation_and_cached_rows(
     vllm_runner, monkeypatch
 ):
@@ -855,7 +903,7 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             enforce_eager=True,
             aux_output_config=AuxOutputConfig(
                 enable_return_hidden_states=True,
-                aux_hidden_state_layer_ids=layers,
+                intermediate_hidden_state_layer_ids=layers,
                 object_key_prefix="aux-e2e",
                 object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
             ),
@@ -874,7 +922,7 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             assert output.token_ids == baseline_tokens
             assert torch.equal(hidden, baseline_hidden)
             aux, _, aux_positions = read_aux_tensors(
-                store, output.aux_objects, "aux_hidden_states"
+                store, output.aux_objects, "intermediate_hidden_states"
             )
             assert aux.shape == (47, len(layers), hidden.shape[-1])
             assert aux.dtype == hidden.dtype
@@ -884,7 +932,7 @@ def test_aux_hidden_export_preserves_generation_and_cached_rows(
             assert repeated.num_cached_tokens > 0
             assert repeated.outputs[0].token_ids == output.token_ids
             cached, _, cached_positions = read_aux_tensors(
-                store, repeated.outputs[0].aux_objects, "aux_hidden_states"
+                store, repeated.outputs[0].aux_objects, "intermediate_hidden_states"
             )
             assert cached_positions.tolist() == positions.tolist()
             assert torch.equal(cached, aux)

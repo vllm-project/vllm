@@ -59,21 +59,32 @@ def test_aux_output_config_defaults():
 
 
 @pytest.mark.parametrize("layers", [[], [-1], [2, 1], [1, 1]])
-def test_aux_hidden_layers_reject_invalid_order_or_indices(layers):
+def test_intermediate_hidden_layers_reject_invalid_order_or_indices(layers):
     with pytest.raises(ValueError):
-        AuxOutputConfig(aux_hidden_state_layer_ids=layers, object_key_prefix="aux")
+        AuxOutputConfig(
+            intermediate_hidden_state_layer_ids=layers, object_key_prefix="aux"
+        )
 
 
-def test_aux_hidden_layers_require_objects_and_change_compilation_hash():
+def test_intermediate_hidden_layers_validation_and_pp_compatibility():
     with pytest.raises(ValueError, match="require object_key_prefix"):
-        AuxOutputConfig(aux_hidden_state_layer_ids=[1, 2])
-    config = AuxOutputConfig(aux_hidden_state_layer_ids=[1, 2], object_key_prefix="aux")
+        AuxOutputConfig(intermediate_hidden_state_layer_ids=[1, 2])
+    config = AuxOutputConfig(
+        intermediate_hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
+    )
     assert config.enabled
-    assert config.aux_fields == frozenset({"aux_hidden_states"})
+    assert config.aux_fields == frozenset({"intermediate_hidden_states"})
     assert hash_config(config) != hash_config(AuxOutputConfig())
     assert hash_config(config) != hash_config(
-        AuxOutputConfig(aux_hidden_state_layer_ids=[1], object_key_prefix="aux")
+        AuxOutputConfig(
+            intermediate_hidden_state_layer_ids=[1], object_key_prefix="aux"
+        )
     )
+
+    pp_cfg = _config(is_moe=False, pp=2)
+    pp_cfg.aux_output_config = config
+    with pytest.raises(ValueError, match="pipeline parallelism"):
+        VllmConfig._verify_aux_output_compatibility(pp_cfg)
 
 
 def test_aux_output_capture_changes_compilation_hash():

@@ -26,6 +26,7 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     AuxFieldCapturer,
     FieldCaptureContext,
+    configure_intermediate_hidden_state_export,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjects,
@@ -327,6 +328,7 @@ class AuxOutputWorkerConnector(ABC):
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
+    _uses_aux_hidden_states: bool = False
 
     def __init__(
         self,
@@ -346,6 +348,9 @@ class AuxOutputWorkerConnector(ABC):
             if aux_cfg.compact_layers:
                 capturer.set_capture_layers(layer_ids)
             self._capturer = capturer
+        self._uses_aux_hidden_states = configure_intermediate_hidden_state_export(
+            model, vllm_config
+        )
         # Field binders are bound on the owning output rank in
         # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
         # free of capture hooks.
@@ -363,6 +368,28 @@ class AuxOutputWorkerConnector(ABC):
         # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
         self._d2h_slot_cursor = 0
         self._pinned_slabs = {}
+
+    @property
+    def uses_aux_hidden_states(self) -> bool:
+        """Whether the model forward must return auxiliary hidden states."""
+        return self._uses_aux_hidden_states
+
+    def validate_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor] | None
+    ) -> None:
+        """Fail fast during profiling if the model tap count disagrees."""
+        if not self._uses_aux_hidden_states:
+            return
+        expected = (
+            self._vllm_config.aux_output_config.intermediate_hidden_state_layer_ids
+        )
+        assert expected is not None
+        actual = 0 if aux_hidden_states is None else len(aux_hidden_states)
+        if actual != len(expected):
+            raise ValueError(
+                f"Model returned {actual} intermediate hidden-state layer(s) for "
+                f"intermediate_hidden_state_layer_ids={expected}."
+            )
 
     def _next_d2h_slot(self) -> int:
         slot = self._d2h_slot_cursor
