@@ -1464,11 +1464,6 @@ def test_models_fse_init(
         vllm_config.additional_config = {"decode_backend": "stock"}
         for attention in ("Glm5NextLinearAttention", "Glm5NextMLAAttention"):
             monkeypatch.setattr(glm5_next_model, attention, _StubGlm5NextAttention)
-        # The gate allows fusion only at TP4/TP8 on gfx950, and this test
-        # runs at TP1; the gate has its own test.
-        monkeypatch.setattr(
-            glm5_next_model, "_fused_shared_experts_tuned", lambda _: True
-        )
         from vllm.models.glm5next.common import mtp as glm5_next_mtp_model
 
         # The MTP predictor asserts on the concrete MLA attention class and
@@ -1816,17 +1811,13 @@ def test_modelopt_mxfp8_shared_expert_fse_keeps_the_stored_format(
 @pytest.mark.parametrize(
     ("setting", "value", "reason"),
     [
-        ("tensor_parallel_size", 4, None),
-        ("tensor_parallel_size", 8, None),
-        ("tensor_parallel_size", 2, "tensor_parallel_size is 2"),
+        ("tensor_parallel_size", 1, None),
         ("data_parallel_size", 2, "data_parallel_size is 2"),
         ("prefill_context_parallel_size", 2, "prefill_context_parallel_size is 2"),
         ("enable_expert_parallel", True, "expert parallelism is enabled"),
-        ("on_gfx950", False, "the GPU is not gfx950"),
     ],
 )
-def test_glm5_next_fuses_shared_experts_only_in_tuned_setups(
-    monkeypatch: pytest.MonkeyPatch,
+def test_glm5_next_fuses_shared_experts_only_in_supported_setups(
     setting: str,
     value: object,
     reason: str | None,
@@ -1839,17 +1830,14 @@ def test_glm5_next_fuses_shared_experts_only_in_tuned_setups(
         prefill_context_parallel_size=1,
         enable_expert_parallel=False,
     )
-    on_gfx950 = value if setting == "on_gfx950" else True
-    if setting != "on_gfx950":
-        setattr(parallel_config, setting, value)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: on_gfx950)
+    setattr(parallel_config, setting, value)
 
     with patch.object(glm5_next_model.logger, "warning_once") as warning:
-        tuned = glm5_next_model._fused_shared_experts_tuned(
+        supported = glm5_next_model._fused_shared_experts_supported(
             cast(ParallelConfig, parallel_config)
         )
 
-    assert tuned is (reason is None)
+    assert supported is (reason is None)
     if reason is None:
         warning.assert_not_called()
     else:

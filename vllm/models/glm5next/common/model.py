@@ -305,7 +305,7 @@ class Glm5NextMoE(nn.Module):
         if config.n_shared_experts is not None and not self.use_mega_moe:
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
-            ) and _fused_shared_experts_tuned(parallel_config)
+            ) and _fused_shared_experts_supported(parallel_config)
         # MegaMoE owns the shared-expert weights itself.
         if (
             config.n_shared_experts is None
@@ -1584,21 +1584,12 @@ def get_spec_layer_idx_from_weight_name(
     return None
 
 
-def _fused_shared_experts_tuned(parallel_config: ParallelConfig) -> bool:
-    """AITER has fused-MoE configs tuned for the fused shared-expert shape
-    (one more expert and one more top-k slot than the routed MoE) only on
-    gfx950, with every expert on each rank and its weights split by TP4 or
-    TP8. Data, prefill context and expert parallelism change that split, so
-    any other GPU or parallel layout would run untuned fallback kernels."""
-    from vllm.platforms.rocm import on_gfx950
-
+def _fused_shared_experts_supported(parallel_config: ParallelConfig) -> bool:
+    """The fused shared expert is validated only with the MoE sharded by tensor
+    parallelism alone. Data and prefill context parallelism shard it across
+    more ranks and expert parallelism splits the experts between ranks; fusion
+    is untested in those layouts, so they keep the separate shared-expert MLP."""
     reasons: list[str] = []
-    if not on_gfx950():
-        reasons.append("the GPU is not gfx950")
-    if parallel_config.tensor_parallel_size not in (4, 8):
-        reasons.append(
-            f"tensor_parallel_size is {parallel_config.tensor_parallel_size}"
-        )
     if parallel_config.data_parallel_size != 1:
         reasons.append(f"data_parallel_size is {parallel_config.data_parallel_size}")
     if parallel_config.prefill_context_parallel_size != 1:
@@ -1613,9 +1604,7 @@ def _fused_shared_experts_tuned(parallel_config: ParallelConfig) -> bool:
         return True
     logger.warning_once(
         "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS is ignored for GLM-5.3-Flash: "
-        "%s. AITER has tuned configs for its fused shared-expert MoE only on "
-        "gfx950 at TP4 and TP8, without data, prefill context or expert "
-        "parallelism. Running the shared experts as a separate MLP.",
+        "%s. Running the shared experts as a separate MLP.",
         "; ".join(reasons),
     )
     return False
