@@ -275,6 +275,60 @@ class TestHYV3ExtractToolCallsStreaming:
         assert json.loads(tc[0]["arguments"]) == {}
 
 
+class TestHYV3EndTokenInsideArgValue:
+    """An end token inside an open <arg_value> must not end the call (#78060).
+
+    A string argument that quotes the tool-call end token (for example a
+    value describing the tool-call format itself) was cut at that token:
+    non-streaming dropped the argument, streaming truncated its JSON.
+    """
+
+    def _output(self, end_token: str) -> str:
+        return (
+            "<tool_calls><tool_call>get_weather<tool_sep>"
+            "<arg_key>city</arg_key>"
+            f"<arg_value>The call ends with {end_token} and then stops.</arg_value>"
+            "<arg_key>date</arg_key><arg_value>2026-03-30</arg_value>"
+            "</tool_call></tool_calls>"
+        )
+
+    def _expected(self, end_token: str) -> dict:
+        return {
+            "city": f"The call ends with {end_token} and then stops.",
+            "date": "2026-03-30",
+        }
+
+    def test_extract_tool_calls(self, hy_v3_tool_parser, mock_request):
+        end_token = hy_v3_tool_parser.tool_call_end_token
+        r = hy_v3_tool_parser.extract_tool_calls(
+            self._output(end_token), request=mock_request
+        )
+        assert r.tools_called
+        assert len(r.tool_calls) == 1
+        assert json.loads(r.tool_calls[0].function.arguments) == self._expected(
+            end_token
+        )
+
+    def test_extract_tool_calls_streaming(self, hy_v3_tool_parser, mock_request):
+        end_token = hy_v3_tool_parser.tool_call_end_token
+        deltas = [
+            "<tool_calls>",
+            "<tool_call>get_weather<tool_sep>",
+            "<arg_key>city</arg_key>",
+            "<arg_value>The call ends with </",
+            end_token[2:],
+            " and then stops.</arg_value>",
+            "<arg_key>date</arg_key>",
+            "<arg_value>2026-03-30</arg_value>",
+            "</tool_call>",
+            "</tool_calls>",
+        ]
+        results = _simulate_streaming(hy_v3_tool_parser, deltas, mock_request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 1 and tc[0]["name"] == "get_weather"
+        assert json.loads(tc[0]["arguments"]) == self._expected(end_token)
+
+
 def _malformed_properties_request(properties) -> ChatCompletionRequest:
     request = Mock(spec=ChatCompletionRequest)
     request.tools = [
