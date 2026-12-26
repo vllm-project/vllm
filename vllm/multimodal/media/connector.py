@@ -5,10 +5,12 @@ import asyncio
 import atexit
 import contextlib
 import errno
+import fcntl
 import hashlib
 import os
 import tempfile
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
@@ -51,6 +53,8 @@ global_thread_pool = ThreadPoolExecutor(
     max_workers=envs.VLLM_MEDIA_LOADING_THREAD_COUNT
 )
 atexit.register(global_thread_pool.shutdown)
+
+_MEDIA_CACHE_TMP_PREFIX = "vllm-media-tmp-"
 
 MEDIA_CONNECTOR_REGISTRY = ExtensionManager()
 
@@ -195,6 +199,31 @@ def merge_media_io_kwargs(
     return merged or None
 
 
+@contextlib.contextmanager
+def _media_cache_lock(directory: Path, mode: int) -> Iterator[None]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _evict_if_unchanged(path: Path, observed: os.stat_result) -> None:
+    # Skip busy entries. Recheck and unlink under one lock against rename/utime.
+    with (
+        contextlib.suppress(OSError),
+        _media_cache_lock(path.parent, fcntl.LOCK_EX | fcntl.LOCK_NB),
+    ):
+        current = path.stat()
+        if (
+            os.path.samestat(observed, current)
+            and observed.st_mtime_ns == current.st_mtime_ns
+            and observed.st_size == current.st_size
+        ):
+            path.unlink()
+
+
 @MEDIA_CONNECTOR_REGISTRY.register("http")
 class MediaConnector:
     """Configuration values can be user-provided either by --media-io-kwargs or
@@ -294,15 +323,17 @@ class MediaConnector:
         cache_path = self._media_cache_path(url)
         # Check TTL
         try:
-            age = time.time() - cache_path.stat().st_mtime
+            observed = cache_path.stat()
+            age = time.time() - observed.st_mtime
         except OSError:
             return None
         if age > self._media_cache_ttl_secs:
-            cache_path.unlink(missing_ok=True)
+            _evict_if_unchanged(cache_path, observed)
             return None
         # Touch mtime for LRU ordering
         try:
-            os.utime(cache_path, None)
+            with _media_cache_lock(cache_path.parent, fcntl.LOCK_SH):
+                os.utime(cache_path, None)
             return cache_path.read_bytes()
         except OSError:
             return None
@@ -316,11 +347,15 @@ class MediaConnector:
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="wb", dir=self._media_cache_dir, delete=False
+                mode="wb",
+                dir=self._media_cache_dir,
+                prefix=_MEDIA_CACHE_TMP_PREFIX,
+                delete=False,
             ) as tmp_file:
-                tmp_file.write(data)
                 tmp_path = tmp_file.name
-            os.rename(tmp_path, str(cache_path))
+                tmp_file.write(data)
+            with _media_cache_lock(cache_path.parent, fcntl.LOCK_SH):
+                os.rename(tmp_path, str(cache_path))
         except OSError:
             # Another process beat us or disk issue
             if tmp_path is not None:
@@ -345,23 +380,26 @@ class MediaConnector:
                 continue
             age = now - stat.st_mtime
             if age > self._media_cache_ttl_secs:
-                expired.append(f)
+                expired.append((f, stat))
+                continue
+            # Staging files may still be in use. Only TTL cleans up leftovers.
+            if f.name.startswith(_MEDIA_CACHE_TMP_PREFIX):
                 continue
             total_size += stat.st_size
             # Never evict the file we just wrote
             if exclude is not None and f.name == exclude.name:
                 continue
-            entries.append((stat.st_mtime, stat.st_size, f))
+            entries.append((f, stat))
 
         # Evict items according to LRU policy
-        entries.sort(key=lambda e: e[0], reverse=True)
+        entries.sort(key=lambda e: e[1].st_mtime_ns, reverse=True)
         while total_size > self._media_cache_max_bytes and entries:
-            mtime, size, f = entries.pop()
-            expired.append(f)
-            total_size -= size
+            f, stat = entries.pop()
+            expired.append((f, stat))
+            total_size -= stat.st_size
 
-        for f in expired:
-            f.unlink(missing_ok=True)
+        for f, stat in expired:
+            _evict_if_unchanged(f, stat)
 
     def _media_cache_path(self, url: str) -> Path:
         url_hash = hashlib.sha256(url.encode()).hexdigest()[:20]
