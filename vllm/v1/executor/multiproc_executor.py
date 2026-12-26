@@ -78,6 +78,26 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 logger = init_logger(__name__)
 
 
+def _describe_exit_code(exitcode: int | None) -> str:
+    """Render a worker process exit status for logs.
+
+    ``multiprocessing.Process.exitcode`` is ``None`` until the child is reaped,
+    non-negative on a normal exit, and ``-signum`` when the child was killed by
+    a signal. Decoding the signal name turns an opaque negative number (or a
+    racy ``None``) into an actionable message, e.g. a worker aborted by the
+    device driver (SIGABRT/SIGSEGV) or killed by the OOM killer (SIGKILL).
+    """
+    if exitcode is None:
+        return "unknown"
+    if exitcode < 0:
+        signum = -exitcode
+        try:
+            return f"{exitcode} ({signal.Signals(signum).name})"
+        except ValueError:
+            return f"{exitcode} (signal {signum})"
+    return str(exitcode)
+
+
 class ExceptionWithKVConnectorOutput(Exception):
     """Carries a worker's KV connector output along with its failure."""
 
@@ -400,11 +420,19 @@ class MultiprocExecutor(Executor):
                 return
             _self.is_failed = True
             proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
+            # The sentinel can become readable a moment before the OS reaps the
+            # child, so ``proc.exitcode`` may still be ``None`` here. Reap the
+            # worker first so the reported status (e.g. the killing signal) is
+            # accurate instead of an opaque ``None``.
+            try:
+                proc.join(timeout=1.0)
+            except (AssertionError, ValueError):
+                pass
             logger.error(
                 "Worker proc %s died unexpectedly (exit code: %s), "
                 "shutting down executor.",
                 proc.name,
-                proc.exitcode,
+                _describe_exit_code(proc.exitcode),
             )
             _self.shutdown()
             callback = _self.failure_callback
