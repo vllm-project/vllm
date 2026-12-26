@@ -34,7 +34,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.parser.engine.adapters import ParserEngineToolAdapter
+from vllm.parser.engine.adapters import (
+    ParserEngineReasoningAdapter,
+    ParserEngineToolAdapter,
+)
 from vllm.parser.metrics import record_tool_parser_invocation
 from vllm.parser.utils import count_history_tool_calls
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
@@ -914,12 +917,19 @@ class DelegatingParser(Parser):
                 # Flush whenever the reasoning parser is engine-based (not only
                 # when _engine_based is True): it buffers the post-marker text
                 # (e.g. the "<" of "<tool_call>"), surfaced via finish_streaming().
-                flush_delta = (
-                    reasoning_parser.finish_streaming()  # type: ignore[union-attr, attr-defined]
-                    if reasoning_parser is not None
-                    and reasoning_parser.engine_based_streaming
-                    else None
-                )
+                if (
+                    self._engine_based
+                    and self._tool_parser is not None
+                    and isinstance(reasoning_parser, ParserEngineReasoningAdapter)
+                ):
+                    flush_delta = reasoning_parser.finish_reasoning_pass()
+                else:
+                    flush_delta = (
+                        reasoning_parser.finish_streaming()  # type: ignore[union-attr, attr-defined]
+                        if reasoning_parser is not None
+                        and reasoning_parser.engine_based_streaming
+                        else None
+                    )
                 current_text = (
                     (delta_message.content if delta_message else None) or ""
                 ) + ((flush_delta.content if flush_delta else None) or "")

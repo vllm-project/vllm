@@ -1111,6 +1111,31 @@ class TestDelegatingTwoPass:
         assert json.loads(args[0]) == {"city": "Seattle"}
         assert content == "intro"
 
+    def test_function_name_not_in_content_after_text_block(
+        self, mock_tokenizer, mock_request
+    ):
+        """The text block ends reasoning, so the delta holding it is split
+        between the passes. When that delta ends inside the next message's
+        header, the tool pass has to resume in the header rather than read
+        the function name as content."""
+        tools = [_function_tool()]
+        mock_request.tools = tools
+        text = (
+            f"{TEXT_START}Let me check.{END_MESSAGE}{MSG_MODEL}get_weather"
+            + _tool_block("get_weather", '{"city":"Paris"}')
+        )
+        for chunk_size in range(1, len(_tokenize(text)) + 1):
+            content, _, names, args = _stream_delegating(
+                _delegating(mock_tokenizer, tools),
+                mock_request,
+                text,
+                chunk_size,
+                self.GEN_PROMPT,
+            )
+            assert content == "Let me check.", chunk_size
+            assert names == ["get_weather"], chunk_size
+            assert json.loads(args[0]) == {"city": "Paris"}, chunk_size
+
 
 def test_content_tool_start_emits_reasoning_end_in_reasoning_pass():
     """(CONTENT, TOOL_START) must carry REASONING_END through the

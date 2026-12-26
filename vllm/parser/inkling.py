@@ -38,7 +38,10 @@ from xgrammar.structural_tag import (
     TokenFormat,
 )
 
-from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
+from vllm.entrypoints.generate.base.protocol import (
+    DeltaMessage,
+    ExtractedToolCallInformation,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.abstract_parser import structured_outputs_to_format
 from vllm.parser.engine.events import EventType
@@ -371,6 +374,20 @@ class InklingParser(ParserEngine):
                 return
             if token_id in special_ids:
                 break
+
+    def finish_reasoning_pass(self) -> DeltaMessage | None:
+        if self._engine.state is not ParserState.MESSAGE_HEADER:
+            return super().finish_reasoning_pass()
+        # The delta ended inside a message header, so the buffered text is a
+        # function name. Pass its opener on as well: the tool pass then
+        # resumes in the header and drops the name instead of emitting it.
+        deferred, self._deferred_content = self._deferred_content, ""
+        header = "".join(
+            event.value
+            for event in self._engine.finish()
+            if event.type is EventType.TEXT_CHUNK
+        )
+        return DeltaMessage(content=deferred + MESSAGE_MODEL + header)
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         if self._is_inkling2:
