@@ -78,6 +78,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
+    warn_if_mamba_prefill_exceeds_cudagraph_capture,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -389,6 +390,11 @@ class EngineCore:
 
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             scheduler_kv_cache_config, vllm_config
+        )
+        warn_if_mamba_prefill_exceeds_cudagraph_capture(
+            vllm_config,
+            scheduler_kv_cache_config,
+            scheduler_block_size,
         )
         cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
             scheduler_kv_cache_config,
