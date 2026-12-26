@@ -54,6 +54,10 @@ def start_async_worker(
 
     thread = threading.Thread(target=thread_target, daemon=True)
     try:
+        if policy_process is not None:
+            for ms in state.model_states.values():
+                if ms.resident is not None:
+                    ms.resident.warmup(policy_process.rebalance_experts)
         thread.start()
     except BaseException:
         if policy_process is not None:
@@ -153,17 +157,28 @@ def _transfer_cycle(
 
         t_start = time.perf_counter()
         physical_to_logical_map_cpu = None
+        resident = model_state.resident
+        active = None
         policy_error = None
         new_physical_to_logical_map = None
         if state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set():
             # Snapshot the physical_to_logical_map (synchronized with
             # rearrange_event) and copy it to CPU
             with device_stream(stream):
-                physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
+                physical_to_logical_map_cpu = (
+                    resident.host_map.clone()
+                    if resident is not None
+                    else model_state.physical_to_logical_map.cpu()
+                )
             try:
                 new_physical_to_logical_map = run_rebalance_experts(
                     model_state, state, physical_to_logical_map_cpu, stream
                 )
+                if resident is not None:
+                    new_physical_to_logical_map, mask = (
+                        new_physical_to_logical_map.chunk(2, dim=1)
+                    )
+                    active = mask.bool()
             except EplbPolicyProcessError as exc:
                 policy_error = exc
 
@@ -279,11 +294,19 @@ def _transfer_cycle(
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
                 consumed_event = CpuGpuEvent()
+                physical = new_physical_to_logical_map[layer_idx]
+                publish = None
+                if resident is not None:
+                    assert active is not None
+                    publish = resident.prepare(
+                        model_state, layer_idx, physical, active[layer_idx]
+                    )
                 model_state.pending_result = AsyncEplbLayerResult(
                     layer_idx=layer_idx,
-                    new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],
+                    new_physical_to_logical_map=physical,
                     transfer_metadata=transfer_metadata,
                     consumed_event=consumed_event,
+                    publish=publish,
                 )
                 model_state.worker_progress = 2 * layer_idx + 1
                 if state.ft_reset_epoch != reset_epoch:

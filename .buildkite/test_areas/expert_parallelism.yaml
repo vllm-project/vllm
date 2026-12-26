@@ -11,6 +11,15 @@ steps:
   source_file_dependencies:
   - vllm/distributed/eplb
   - tests/distributed/test_eplb_algo.py
+  - tests/distributed/test_resident_eplb.py
+  - tests/distributed/test_local_split_dispatch.py
+  - csrc/moe/eplb_local_split_dispatch.cu
+  - csrc/moe/moe_ops.h
+  - csrc/moe/torch_bindings.cpp
+  - vllm/models/inkling/nvidia/
+  - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/models/deepseek_v41/nvidia/model.py
+  - vllm/v1/worker/gpu/eplb_utils.py
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - vllm/v1/worker/sentinel/eplb_redistribute.py
@@ -19,6 +28,8 @@ steps:
   - vllm/platforms/interface.py
   commands:
   - pytest -v -s tests/distributed/test_eplb_algo.py
+  - pytest -v -s tests/distributed/test_resident_eplb.py
+  - pytest -v -s tests/distributed/test_local_split_dispatch.py
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py

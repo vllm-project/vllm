@@ -143,7 +143,10 @@ def test_moe_loads_calibrated_input_scale(projection: str, amax: float) -> None:
         w13_input_scale=torch.nn.Parameter(torch.empty(3, 2)),
         w2_input_scale=torch.nn.Parameter(torch.empty(3)),
     )
-    layer = SimpleNamespace(experts=SimpleNamespace(routed_experts=experts))
+    layer = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=experts),
+        validate_weight_reload=lambda: None,
+    )
 
     loaded = moe.InklingMoE.load_expert_weight(
         layer,
@@ -171,7 +174,8 @@ def test_moe_loads_compressed_tensors_global_scale(
     )
     layer = SimpleNamespace(
         experts=SimpleNamespace(routed_experts=experts),
-        _local_expert_slots=lambda: {0: 0, 1: 1, 2: 2},
+        validate_weight_reload=lambda: None,
+        _local_expert_slots=lambda _: [0, 1, 2],
     )
     checkpoint_scale = torch.tensor([[1.0], [2.0], [3.0]])
 
@@ -199,7 +203,8 @@ def test_moe_loads_channelwise_scale_for_tp(
     )
     layer = SimpleNamespace(
         experts=SimpleNamespace(routed_experts=experts),
-        _local_expert_slots=lambda: {0: 0, 2: 1},
+        validate_weight_reload=lambda: None,
+        _local_expert_slots=lambda _: [0, 2],
     )
     checkpoint_scale = torch.arange(3 * checkpoint_rows).reshape(3, checkpoint_rows, 1)
 

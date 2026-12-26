@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default", "lpt_2d"]
+EPLBPolicyOption = Literal["default", "lpt_2d", "resident"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -225,7 +225,8 @@ class EPLBConfig:
     ("default" on built-in platforms). Validated by the platform. "lpt_2d"
     balances the expert load of decode steps and of prefill-carrying steps as
     two objectives and, once a layer is close to balanced, moves only a few
-    replicas per rearrangement.
+    replicas per rearrangement. "resident" supports DeepSeek-V4.1 MegaMoE and
+    Inkling FP8 TP8, activating a second host for hot experts when space permits.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -1449,6 +1450,46 @@ class ParallelConfig:
             )
 
         if self.enable_eplb:
+            eplb = self.eplb_config
+            if eplb.policy == "resident":
+                if eplb.communicator is None:
+                    eplb.communicator = "torch_gloo"
+                dp_only = (
+                    self.tensor_parallel_size == 1
+                    and 2 <= self.data_parallel_size <= 8
+                    and (eplb.num_redundant_experts or 0) > 0
+                    and eplb.communicator in ("symm_mem", "torch_gloo")
+                )
+                local_tp8 = (
+                    self.tensor_parallel_size == 8
+                    and self.data_parallel_size == 1
+                    and self.decode_context_parallel_size == 1
+                    and self.all2all_backend == "allgather_reducescatter"
+                    and eplb.communicator == "symm_mem"
+                    and eplb.num_redundant_experts in (0, 8, 16)
+                )
+                if (
+                    not (dp_only or local_tp8)
+                    or not eplb.use_async
+                    or not eplb.rebalance
+                    or eplb.initial_placement is not None
+                    or eplb.enable_migration_batching
+                    or self.enable_elastic_ep
+                    or self.enable_fault_tolerance
+                    or self.use_ubatching
+                    or self.nnodes != 1
+                    or self.pipeline_parallel_size != 1
+                    or self.prefill_context_parallel_size != 1
+                    or self.expert_placement_strategy != "linear"
+                ):
+                    raise ValueError(
+                        "Resident EPLB requires single-node async rebalancing, "
+                        "linear placement and either DP-only EP (2-8 ranks, "
+                        "redundant experts, symm_mem or torch_gloo) or Inkling "
+                        "TP8 (DP1, allgather_reducescatter, symm_mem, 0/8/16 "
+                        "redundant experts). Disable elastic EP, "
+                        "fault tolerance, microbatching and migration batching."
+                    )
             current_platform.check_and_update_eplb_config(self)
 
     @property

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from collections.abc import Iterable
 from typing import Any, TypeAlias
 
@@ -12,11 +14,13 @@ import torch
 from torch import nn
 from transformers import InklingConfig, InklingTextConfig
 
-from vllm.config import VllmConfig
+import vllm.envs as envs
+from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
@@ -24,6 +28,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsLoRA,
     SupportsMultiModal,
@@ -51,7 +56,7 @@ from .attention import InklingAttention, compute_log_scaling_tau
 from .layernorm import InklingRMSNorm
 from .logits_processor import InklingLogitsProcessor
 from .mlp import InklingDenseMLP
-from .moe import InklingMoE
+from .moe import InklingGate, InklingMoE
 from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
 from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
@@ -367,7 +372,22 @@ class InklingModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
+def _verify_resident_gates(
+    gates: Iterable[InklingGate], group: torch.distributed.ProcessGroup
+) -> None:
+    """Check replicated gate parameters once before local dispatch begins."""
+    digest = hashlib.sha256()
+    for gate in gates:
+        digest.update(str(gate.route_scale).encode())
+        for param in gate.parameters():
+            digest.update(param.detach().cpu().view(torch.uint8).numpy())
+    peers = [None] * group.size()
+    torch.distributed.all_gather_object(peers, digest.digest(), group=group)
+    if len(set(peers)) != 1:
+        raise ValueError("Inkling gate parameters differ across TP ranks")
+
+
+class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
     """Shared text-backbone causal-LM scaffolding for both entry classes."""
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -450,6 +470,129 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
             self.model.make_empty_intermediate_tensors
         )
 
+        model = self.model
+        mlps = [
+            layer.mlp
+            for layer in model.layers[model.start_layer : model.end_layer]
+            if isinstance(layer.mlp, InklingMoE)
+        ]
+        self._init_moe(vllm_config, mlps)
+
+    def _init_moe(self, vllm_config: VllmConfig, mlps: list[InklingMoE]) -> None:
+        parallel = vllm_config.parallel_config
+        self.moe_layers = [
+            mlp.experts
+            for mlp in mlps
+            if not parallel.enable_eplb or mlp.experts.eplb_state is not None
+        ]
+        if parallel.enable_elastic_ep and len(self.moe_layers) != len(mlps):
+            raise ValueError(
+                "Inkling Elastic EP requires every routed MoE layer in EPLB"
+            )
+        # Weight transfer engines can start direct reload before model.load_weights.
+        if parallel.enable_eplb and vllm_config.weight_transfer_config is not None:
+            raise ValueError("Inkling EPLB does not support weight transfer")
+
+        self.expert_weights = []
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = 1
+        self.num_logical_experts = self.config.n_routed_experts
+        self.num_routed_experts = self.num_logical_experts
+        self.num_shared_experts = self.config.n_shared_experts
+        manager = mlps[0].experts.routed_experts.expert_map_manager if mlps else None
+        self.num_physical_experts = manager.global_num_experts if manager else 0
+        self.num_local_physical_experts = manager.local_num_experts if manager else 0
+        self.num_redundant_experts = (
+            self.num_physical_experts - self.num_logical_experts
+            if parallel.enable_eplb and self.moe_layers
+            else 0
+        )
+        self._resident_gates: list[InklingGate] = []
+        if parallel.enable_eplb and parallel.eplb_config.policy == "resident":
+            from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+            from vllm.utils.deep_gemm import (
+                get_mk_alignment_for_contiguous_layout,
+                is_deep_gemm_e8m0_used,
+            )
+
+            # The checkpoint excludes the first routed layer from quantization.
+            fp8_layers = [
+                mlp.experts
+                for mlp in mlps
+                if getattr(mlp.experts.routed_experts.quant_method, "fp8_backend", None)
+                == Fp8MoeBackend.DEEPGEMM
+            ]
+            if (
+                parallel.tensor_parallel_size != 8
+                or parallel.data_parallel_size != 1
+                or self.num_logical_experts != 256
+                or self.config.num_experts_per_tok != 6
+                or self.config.hidden_size != 6144
+                or not fp8_layers
+                or self.moe_layers != fp8_layers
+                or any(layer.moe_config.is_sequence_parallel for layer in fp8_layers)
+                or not is_deep_gemm_e8m0_used()
+                or get_mk_alignment_for_contiguous_layout()[0] != 128
+            ):
+                raise ValueError(
+                    "Inkling resident EPLB requires TP8 EP, 256 experts, top-6, "
+                    "hidden size 6144 and FP8 DeepGEMM E8M0 with M=128"
+                )
+            mm = vllm_config.model_config.multimodal_config
+            if (
+                vllm_config.model_config.dtype != torch.bfloat16
+                or (mm is not None and not mm.language_model_only)
+                or vllm_config.speculative_config is not None
+                or vllm_config.lora_config is not None
+                or vllm_config.scheduler_config.max_num_batched_tokens > 8192
+                or vllm_config.compilation_config.mode != CompilationMode.NONE
+                or not envs.VLLM_MOE_SKIP_PADDING
+                or os.getenv("CUBLAS_WORKSPACE_CONFIG") != ":4096:8"
+            ):
+                raise ValueError(
+                    "Inkling resident EPLB requires BF16 text-only prefill without "
+                    "LoRA or a draft, <=8192 tokens, compilation mode 0, "
+                    "VLLM_MOE_SKIP_PADDING=1 and CUBLAS_WORKSPACE_CONFIG=:4096:8"
+                )
+            for layer in self.moe_layers:
+                layer.eplb_plan_m = 128
+            self._resident_gates = [mlp.gate for mlp in mlps]
+            for gate in self._resident_gates:
+                gate.force_mm = True
+
+    def set_eplb_state(
+        self,
+        expert_load_view: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+    ) -> None:
+        # All layers reuse the first layer's transfer buffer. Check the runtime
+        # weights and scales before registration reinterprets byte dtypes.
+        layout = None
+        for layer in self.moe_layers:
+            tensors = [(w.shape, w.dtype) for w in layer.get_expert_weights()]
+            current = (type(layer.routed_experts.quant_method), tensors)
+            if not tensors or (layout is not None and current != layout):
+                raise ValueError(
+                    f"Incompatible Inkling EPLB layout at {layer.layer_name}: "
+                    f"expected {layout}, got {current}"
+                )
+            layout = current
+        super().set_eplb_state(
+            expert_load_view, logical_to_physical_map, logical_replica_count
+        )
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for layer in self.moe_layers:
+            layer.update_expert_map()
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
@@ -472,7 +615,10 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return _load_inkling_weights(self, weights, self.config)
+        loaded = _load_inkling_weights(self, weights, self.config)
+        if self._resident_gates:
+            _verify_resident_gates(self._resident_gates, get_tp_group().cpu_group)
+        return loaded
 
 
 class InklingForCausalLM(_TmlForCausalLMBase):
@@ -649,6 +795,8 @@ def _load_inkling_weights(
     moe_modules = {
         name: mod for name, mod in module.named_modules() if isinstance(mod, InklingMoE)
     }
+    for moe in moe_modules.values():
+        moe.validate_weight_reload()
     loaded: set[str] = set()
     tp_size = get_tensor_model_parallel_world_size()
     tp_rank = get_tensor_model_parallel_rank()
