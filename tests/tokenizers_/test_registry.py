@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from transformers import AutoConfig, Qwen3_5MoeConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import AutoConfig, Qwen3_5MoeConfig, TokenizersBackend
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from vllm.tokenizers import TokenizerLike, registry
@@ -167,6 +170,23 @@ def test_cached_tokenizer_from_config_registers_local_config(tmp_path: Path):
         CONFIG_MAPPING._extra_content.pop("qwen3_5_moe", None)
         if registered_config is not None:
             CONFIG_MAPPING._extra_content["qwen3_5_moe"] = registered_config
+
+
+def test_tokenizer_only_dir_loads_without_config_parse_errors(
+    tmp_path: Path, caplog_vllm
+):
+    # A local directory without config.json (e.g. a LoRA adapter or a separate
+    # tokenizer folder) has no model config, so loading its tokenizer must not
+    # go through get_config's retried parse, which logs each attempt as an error
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        unk_token="[UNK]",
+    ).save_pretrained(tmp_path)
+
+    tokenizer = get_tokenizer(tmp_path)
+
+    assert tokenizer.get_vocab() == {"[UNK]": 0}
+    assert [r for r in caplog_vllm.records if r.levelno >= logging.ERROR] == []
 
 
 def test_hub_id_tokenizer_class_survives_local_snapshot():
