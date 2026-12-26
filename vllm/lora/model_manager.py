@@ -46,6 +46,7 @@ from vllm.model_executor.models import (
     is_pooling_model,
     supports_multimodal,
 )
+from vllm.model_executor.models.interfaces import SupportsMultiModalTowerLoRA
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -285,11 +286,17 @@ class LoRAModelManager:
             "GitHub if you encounter them."
         )
 
+        model = self.model
+        if not isinstance(model, SupportsMultiModalTowerLoRA):
+            raise NotImplementedError(
+                f"{type(model).__name__} must implement get_mm_lora_token_counts "
+                "to support tower/connector LoRA."
+            )
         mm_budget = MultiModalBudget(vllm_config, mm_registry)
         limit_per_prompt = max(mm_budget.mm_max_items_per_prompt.values())
         max_lora_tokens = mm_budget.get_encoder_budget()
         lora_token_counts_by_modality = [
-            self.model.get_mm_lora_token_counts(
+            model.get_mm_lora_token_counts(
                 modality=modality,
                 mm_kwargs=None,
                 num_mm_embeds=max_lora_tokens,

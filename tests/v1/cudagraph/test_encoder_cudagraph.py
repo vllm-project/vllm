@@ -562,6 +562,9 @@ class SimpleMockViTModel(torch.nn.Module, SupportsEncoderCudaGraph):
         # For tests: min=4, max=128 (small values for fast capture)
         return (4, 128)
 
+    def get_max_frames_per_video(self) -> int:
+        return self.get_encoder_cudagraph_config().max_frames_per_video
+
     def get_encoder_cudagraph_item_specs(
         self,
         mm_kwargs: dict[str, Any],

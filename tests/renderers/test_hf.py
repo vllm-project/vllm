@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from vllm.config import ModelConfig, VllmConfig
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import MultiModalInput
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
@@ -97,12 +96,15 @@ The capital of""",
     ),
 ]
 
-TEST_MESSAGES = [
+TEST_MESSAGES: list[ConversationMessage] = [
     {"role": "user", "content": "Hello"},
     {"role": "assistant", "content": "Hi there!"},
     {"role": "user", "content": "What is the capital of"},
 ]
-ASSISTANT_MESSAGE_TO_CONTINUE = {"role": "assistant", "content": "The capital of"}
+ASSISTANT_MESSAGE_TO_CONTINUE: ConversationMessage = {
+    "role": "assistant",
+    "content": "The capital of",
+}
 
 
 def test_apply_prompt_embeds_keeps_engine_token_ids_in_vocabulary() -> None:
@@ -719,27 +721,20 @@ def test_get_gen_prompt(
     )
     template_content = load_chat_template(chat_template=template)
 
-    # Create a mock request object using keyword arguments
-    mock_request = ChatCompletionRequest(
-        model=model,
-        messages=TEST_MESSAGES + [ASSISTANT_MESSAGE_TO_CONTINUE]
+    conversation = (
+        TEST_MESSAGES + [ASSISTANT_MESSAGE_TO_CONTINUE]
         if continue_final_message
-        else TEST_MESSAGES,
-        add_generation_prompt=add_generation_prompt,
-        continue_final_message=continue_final_message,
+        else TEST_MESSAGES
     )
 
-    # Call the function and get the result. The plain role/content request
-    # messages are already in conversation shape, which mypy cannot see
-    # through ``ChatCompletionMessageParam``.
-    result = safe_apply_chat_template(  # type: ignore[call-overload]
+    result = safe_apply_chat_template(
         model_config,
         tokenizer,
-        mock_request.messages,
+        conversation,
         tools=None,
-        chat_template=mock_request.chat_template or template_content,
-        add_generation_prompt=mock_request.add_generation_prompt,
-        continue_final_message=mock_request.continue_final_message,
+        chat_template=template_content,
+        add_generation_prompt=add_generation_prompt,
+        continue_final_message=continue_final_message,
         tokenize=False,
     )
 

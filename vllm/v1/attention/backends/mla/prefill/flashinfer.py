@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 try:
     from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
 except ImportError:
-    BatchPrefillWithRaggedKVCacheWrapper = object  # type: ignore[misc,assignment]
+    if not TYPE_CHECKING:
+        BatchPrefillWithRaggedKVCacheWrapper = object
 
 _DEFAULT_NUM_CHUNKS = 32
 

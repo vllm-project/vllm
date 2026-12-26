@@ -574,11 +574,13 @@ class BertWithRope(nn.Module, SupportsQuant):
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 if name.endswith((".w1", ".w2")):
                     # Nomic-MoE has fused experts weights
-                    weight_loader(param, loaded_weight, name)
+                    param.weight_loader(param, loaded_weight, name)
                 else:
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params

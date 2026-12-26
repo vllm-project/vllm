@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDS offloading worker — direct GPU<->NVMe via cuFile sync API."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -46,7 +47,7 @@ class GDSOffloadingWorker(DirectIOFSWorker):
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
-        extra_config: dict[str, Any],
+        extra_config: Mapping[str, Any],
     ):
         if not current_platform.is_cuda():
             raise RuntimeError("GDS offloading requires an NVIDIA CUDA GPU.")

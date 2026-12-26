@@ -1153,6 +1153,7 @@ def test_qwen4_parser_decodes_without_spaces_around_special_tokens(
         model="m", messages=[{"role": "user", "content": "hi"}], **request_kwargs
     )
     request = parser_cls(make_mock_tokenizer(_VOCAB)).adjust_request(request)
+    assert isinstance(request, ChatCompletionRequest)
     params = request.to_sampling_params(max_tokens=8, default_sampling_params={})
     assert params.skip_special_tokens is False
     assert params.spaces_between_special_tokens is spaces

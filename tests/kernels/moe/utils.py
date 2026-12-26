@@ -303,11 +303,13 @@ def moe_quantize_weights_2d(
             raise RuntimeError(f"Unsupported quant type {quant_dtype}")
     else:
         if quant_dtype == torch.int8:
-            # Stale reference: scaled_int8_quant no longer accepts
-            # use_per_token_if_dynamic and returns (q, scale, azp).
-            w, w_s = ops.scaled_int8_quant(  # type: ignore[call-arg, misc]
-                w, w_s, use_per_token_if_dynamic=per_token_quant
-            )
+            if per_token_quant:
+                assert w_s is None, (
+                    "Per-token INT8 quantization requires a dynamic scale"
+                )
+            elif w_s is None:
+                w_s = (w.abs().amax().float() / 127.0).clamp_min(1e-10).reshape(1)
+            w, w_s, _ = ops.scaled_int8_quant(w, w_s)
         elif is_fp8_dtype:
             w, w_s = ops.scaled_fp8_quant(
                 w, w_s, use_per_token_if_dynamic=per_token_quant
