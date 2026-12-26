@@ -4,6 +4,7 @@
 
 import ast
 import contextlib
+import json
 import os
 import tempfile
 from collections import Counter
@@ -28,14 +29,18 @@ from transformers import (
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 from transformers.utils.generic import is_flash_attention_requested
 
+from vllm import PoolingParams
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
+    PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.engine.arg_utils import EngineArgs
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
@@ -84,6 +89,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from ...config_utils import create_test_model_config, create_test_vllm_config
 from ...conftest import HfRunner, VllmRunner
 from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
@@ -588,6 +594,369 @@ def test_pooling(
         name_0="hf",
         name_1="vllm",
     )
+
+
+@pytest.mark.parametrize("model_type,expected", [("bert", "CLS"), ("llama", "LAST")])
+def test_transformers_default_pooling(model_type, expected):
+    hf = dict(
+        model_type=model_type, num_hidden_layers=1, default_tok_pooling_type="STEP"
+    )
+    model = create_test_model_config(hf, model_impl="transformers", runner="pooling")
+    assert not model.enforce_eager
+    assert model.pooler_config.seq_pooling_type == expected
+    assert model.pooler_config.tok_pooling_type == "ALL"
+
+
+GLINER2_CONFIG = dict(
+    model_type="gliner2",
+    architectures=["Gliner2ForSchemaExtraction"],
+    architecture="span",
+    token_pooling="first",
+    attn_implementation="sdpa",
+    encoder_config=dict(
+        architectures=["DebertaV2ForMaskedLM"], hidden_size=128, num_attention_heads=4
+    ),
+)
+
+
+def _packed_engine_config(tmp_path, hf, **kwargs):
+    (tmp_path / "config.json").write_text(json.dumps(hf))
+    return EngineArgs(
+        model=str(tmp_path), skip_tokenizer_init=True, **kwargs
+    ).create_engine_config()
+
+
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
+@pytest.mark.parametrize(
+    "hf,backend",
+    [
+        # Microsoft checkpoints omit architectures.
+        (dict(model_type="deberta"), "TransformersEmbeddingModel"),
+        (dict(model_type="deberta-v2"), "TransformersEmbeddingModel"),
+        (GLINER2_CONFIG, "TransformersForTokenClassification"),
+        (
+            dict(
+                model_type="deberta-v2",
+                architectures=["DebertaV2ForSequenceClassification"],
+            ),
+            "TransformersForSequenceClassification",
+        ),
+    ],
+)
+def test_packed_encoder_backend(tmp_path, hf, backend, model_impl):
+    engine = _packed_engine_config(tmp_path, hf, model_impl=model_impl)
+    config = engine.model_config
+    cls, arch = config.registry.resolve_model_cls(config.architectures, config)
+    assert cls.__name__ == backend
+    expected = backend if model_impl == "transformers" else config.architectures[0]
+    assert arch == config.architecture == expected
+    assert config.using_transformers_backend()
+    assert config.enforce_eager
+    assert engine.compilation_config.mode == CompilationMode.NONE
+    assert engine.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    assert not engine.cache_config.enable_prefix_caching
+    assert not engine.scheduler_config.enable_chunked_prefill
+    assert config.attn_type == "encoder_only"
+    assert config.pooler_config.seq_pooling_type == "CLS"
+    if hf["model_type"] == "gliner2":
+        assert config.architectures == ["Gliner2ForSchemaExtraction"]
+        assert config.hf_text_config.hidden_size == 128
+        assert config.hf_text_config.num_attention_heads == 4
+        assert config.pooler_config.tok_pooling_type == "STEP"
+    elif backend == "TransformersForSequenceClassification":
+        assert config.score_type == "cross-encoder"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(tensor_parallel_size=2),
+        dict(pipeline_parallel_size=2),
+        dict(enable_chunked_prefill=True),
+        dict(enable_prefix_caching=True),
+    ],
+)
+def test_packed_encoder_rejects_unsupported_options(tmp_path, tp_init, options):
+    from vllm.model_executor.model_loader.utils import initialize_model
+
+    engine = _packed_engine_config(
+        tmp_path, GLINER2_CONFIG, distributed_executor_backend="mp", **options
+    )
+    with pytest.raises(NotImplementedError, match="Packed encoders require"):
+        initialize_model(engine)
+
+
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
+@pytest.mark.parametrize(
+    "architecture,pooling,error",
+    [("boundary", "first", "span checkpoint"), ("span", "learned", "subtoken pooling")],
+)
+def test_gliner2_rejects_unsupported_layout(architecture, pooling, error, model_impl):
+    hf = GLINER2_CONFIG | dict(architecture=architecture, token_pooling=pooling)
+    with pytest.raises(ValueError, match=error):
+        create_test_model_config(hf, model_impl=model_impl)
+
+
+def test_gliner2_rejects_unsupported_override():
+    config = create_test_model_config(
+        GLINER2_CONFIG, hf_overrides={"token_pooling": "learned"}
+    )
+    with torch.device("meta"), pytest.raises(ValueError, match="subtoken pooling"):
+        transformers.AutoModelForTokenClassification.from_config(config.hf_config)
+
+
+def test_gliner2_explicit_token_pooling():
+    config = create_test_model_config(
+        GLINER2_CONFIG, pooler_config=PoolerConfig(tok_pooling_type="ALL")
+    )
+    assert config.pooler_config.tok_pooling_type == "ALL"
+
+
+DEBERTA_CONFIG = dict(
+    vocab_size=64, hidden_size=32, intermediate_size=64, num_attention_heads=4
+)
+DEBERTA_V1 = dict(talking_head=True, max_relative_positions=8)
+DEBERTA_V2_BUCKETED = dict(
+    share_att_key=True,
+    position_buckets=8,
+    conv_kernel_size=3,
+    norm_rel_ebd="layer_norm",
+)
+
+
+@pytest.mark.parametrize(
+    "model_type,modes,options,lengths,dtype",
+    [
+        ("deberta", "p2c|c2p", {}, [32, 3, 3, 1], torch.float32),
+        ("deberta", "p2c|c2p", DEBERTA_V1, [32, 3, 3, 1], torch.float32),
+        ("deberta-v2", None, {}, [3, 3], torch.float32),
+        ("deberta-v2", "c2p", {}, [32], torch.float32),
+        ("deberta-v2", "p2c", {}, [3, 1], torch.float32),
+        ("deberta-v2", "p2c|c2p", {}, [32, 3, 3, 1], torch.float32),
+        *(
+            ("deberta-v2", "p2c|c2p", DEBERTA_V2_BUCKETED, [32, 3, 3, 1], dtype)
+            for dtype in (torch.float32, torch.float16, torch.bfloat16)
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_deberta_packed_encoder_matches_hf(
+    tmp_path, tp_init, mocker, model_type, modes, options, lengths, dtype
+):
+    """One packed encoder pass must match running each prompt in isolation."""
+    from tests.models.test_utils import raise_if_cuda_sync
+    from vllm.model_executor.model_loader import utils as loader
+    from vllm.platforms import current_platform
+
+    device = current_platform.device_type
+    if dtype != torch.float32 and device != "cuda":
+        pytest.skip("CUDA precision case")
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("bfloat16 is not supported on this GPU")
+    torch.manual_seed(42)
+    config = AutoConfig.for_model(
+        model_type,
+        **DEBERTA_CONFIG,
+        num_hidden_layers=2,
+        max_position_embeddings=32,
+        relative_attention=bool(modes),
+        pos_att_type=modes,
+        position_biased_input=model_type == "deberta",
+        **options,
+    )
+    hf = AutoModel.from_config(config).eval()
+    if model_type == "deberta":  # HF initializes both biases to zero.
+        for layer in hf.encoder.layer:
+            layer.attention.self.q_bias.normal_(std=0.2)
+            layer.attention.self.v_bias.normal_(std=0.2)
+    hf.to(device=device, dtype=dtype)
+    engine = _packed_engine_config(tmp_path, config.to_dict(), dtype=dtype)
+    with set_default_torch_dtype(dtype), torch.device(device):
+        model = loader.initialize_model(engine).eval()
+    model.load_weights(hf.state_dict().items())
+    loader.process_weights_after_loading(
+        model, engine.model_config, torch.device(device)
+    )
+
+    n = sum(lengths)
+    positions = torch.cat([torch.arange(k, device=device) for k in [*lengths, 2]])
+    ids = torch.randint(1, config.vocab_size, positions.shape, device=device)
+    rows = ids[:n].split(lengths)
+    expected = torch.cat([hf(x[None]).last_hidden_state[0] for x in rows])
+    forward = partial(model, ids, positions)
+    if model_type == "deberta-v2":
+        forward = partial(
+            model, None, positions, inputs_embeds=hf.get_input_embeddings()(ids)
+        )
+    shapes = []
+    model.model.encoder.register_forward_pre_hook(
+        lambda _, args: shapes.append(args[0].shape[:2])
+    )
+    sdpa = mocker.spy(nn.functional, "scaled_dot_product_attention")
+    with raise_if_cuda_sync() if device == "cuda" else contextlib.nullcontext():
+        actual = forward(sequence_lengths_cpu=torch.tensor(lengths, device="cpu"))
+    assert sdpa.called == (modes == "p2c|c2p" and not options.get("talking_head"))
+    assert shapes == [(1, n)]
+    atol = 1e-5 if device == "cpu" else 3e-2 if dtype == torch.bfloat16 else 3e-3
+    torch.testing.assert_close(actual[:n], expected, atol=atol, rtol=atol)
+    assert torch.count_nonzero(actual[n:]) == 0
+    if device == "cpu":
+        torch.testing.assert_close(forward()[:n], expected)
+
+    if device == "cpu" and model_type == "deberta":
+        from vllm.forward_context import set_forward_context
+        from vllm.v1.worker.cpu.input_batch import InputBatch, InputBuffers
+
+        # Standalone CPU memory profiling zeros even multi-token requests' positions.
+        num_reqs = model.vllm_config.scheduler_config.max_num_seqs
+        tokens = 2 * num_reqs + 1
+        buffers = InputBuffers(num_reqs, tokens, torch.device(device))
+        batch = InputBatch.make_dummy(num_reqs, tokens, buffers, is_padding=False)
+        ids = torch.randint(config.vocab_size, (tokens,))
+        expected = model(ids, batch.positions, sequence_lengths_cpu=batch.seq_lens)
+        with set_forward_context(None, model.vllm_config):
+            torch.testing.assert_close(model(ids, batch.positions), expected)
+
+
+@pytest.mark.parametrize("num_labels", [1, 3])
+@torch.inference_mode()
+def test_deberta_v2_classify_and_score_match_hf(tmp_path, vllm_runner, num_labels):
+    """Compare packed requests with the full HF head, including its CLS projection."""
+    torch.manual_seed(42)
+    config = AutoConfig.for_model(
+        "deberta-v2",
+        **DEBERTA_CONFIG,
+        num_hidden_layers=1,
+        num_labels=num_labels,
+        initializer_range=0.1,
+        relative_attention=True,
+        pos_att_type="p2c|c2p",
+        pooler_hidden_act="tanh",
+        **DEBERTA_V2_BUCKETED,
+    )
+    hf = transformers.AutoModelForSequenceClassification.from_config(config).eval()
+    hf.save_pretrained(tmp_path)
+    vocab = {"[PAD]": 0, "red": 1, "blue": 2, "sky": 3}
+    tokenizer = transformers.BertTokenizer(vocab=vocab)
+    tokenizer.save_pretrained(tmp_path)
+
+    def logits(*texts):
+        return hf(**tokenizer(*texts, return_tensors="pt")).logits[0]
+
+    docs = ["red", "blue sky"]
+    with vllm_runner(str(tmp_path), dtype="float32", max_model_len=32) as runner:
+        if num_labels == 1:
+            actual = runner.score("sky", docs)
+            expected = torch.cat([logits("sky", doc) for doc in docs]).sigmoid()
+        else:
+            actual = runner.classify(docs)
+            expected = torch.stack([logits(doc) for doc in docs]).softmax(-1)
+    torch.testing.assert_close(torch.tensor(actual), expected)
+
+
+@pytest.mark.parametrize(
+    "model_type,task",
+    [
+        ("bert", "token_classify"),
+        ("modernbert", "token_classify"),
+        ("llama", "token_classify"),
+        ("modernbert", "classify"),
+    ],
+)
+@torch.inference_mode()
+def test_classification_head_matches_hf(tmp_path, vllm_runner, model_type, task):
+    """Include ModernBERT's prediction transform and Llama's score bias."""
+    torch.manual_seed(42)
+    config = AutoConfig.for_model(
+        model_type,
+        vocab_size=VOCAB_SIZE,
+        pad_token_id=0,
+        hidden_size=128,
+        intermediate_size=160,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_labels=3,
+    )
+    auto_cls = (
+        transformers.AutoModelForTokenClassification
+        if task == "token_classify"
+        else transformers.AutoModelForSequenceClassification
+    )
+    hf = auto_cls.from_config(config).eval()
+    if model_type == "llama":
+        hf.score.bias.fill_(0.25)
+    hf.save_pretrained(tmp_path)
+    transformers.BertTokenizer(vocab={"test": 0}).save_pretrained(tmp_path)
+    rows = [[1, 2, 3], [4, 5]]
+    pooler_config = None
+    if task == "classify":
+        # Override the checkpoint's CLS pooling and match HF's mean-pooled logits.
+        pooler_config = PoolerConfig(seq_pooling_type="MEAN")
+        hf.config.classifier_pooling = "mean"
+    with vllm_runner(
+        str(tmp_path),
+        model_impl="transformers",
+        dtype="float32",
+        max_model_len=32,
+        pooler_config=pooler_config,
+    ) as runner:
+        outputs = runner.llm.encode(
+            [{"prompt_token_ids": ids} for ids in rows],
+            pooling_task=task,
+            pooling_params=PoolingParams(use_activation=False),
+        )
+    for ids, output in zip(rows, outputs, strict=True):
+        torch.testing.assert_close(
+            output.outputs.data.cpu(), hf(torch.tensor([ids])).logits[0]
+        )
+
+
+def test_sequence_head_rejects_incompatible_default_pooling(tp_init):
+    from vllm.model_executor.model_loader.utils import initialize_model
+
+    config = create_test_vllm_config(
+        dict(
+            model_type="modernbert",
+            architectures=["ModernBertForSequenceClassification"],
+            classifier_pooling="mean",
+            num_hidden_layers=1,
+            hidden_size=128,
+            num_attention_heads=2,
+        ),
+        model_config_kwargs=dict(model_impl="transformers", dtype="float32"),
+    )
+    with pytest.raises(ValueError, match="CLS pooling"):
+        initialize_model(config)
+
+
+def test_gliner2_decide_scores_label_markers(vllm_runner) -> None:
+    """STEP returns one raw scalar per [L] in prompt order, even in a mixed batch."""
+    prompts = [
+        "([P] intent ([L] refund [L] cancel)) [SEP_TEXT] cancel.",
+        "no labels",
+        "([P] intent ([L] refund)) [SEP_TEXT] I want a refund.",
+    ]
+    with vllm_runner(
+        "fastino/GLiNER2.5-Decide",
+        revision="9d1bfb848cd16d93ee56ccbc59cd92bf0f284d90",
+        dtype="half",
+        max_model_len=32,
+    ) as runner:
+        marker = runner.llm.get_tokenizer().convert_tokens_to_ids("[L]")
+        outputs = runner.llm.encode(
+            prompts,
+            pooling_task="token_classify",
+            pooling_params=PoolingParams(step_tag_id=marker, use_activation=False),
+        )
+
+    # CPU FP32 reference: score each prompt's [L] tokens with HF DeBERTa and the
+    # checkpoint's classifier.
+    reference = [[-3.691011, 3.755066], [], [4.195556]]
+    for output, logits in zip(outputs, reference, strict=True):
+        expected = torch.tensor(logits).reshape(-1, 1)
+        torch.testing.assert_close(
+            output.outputs.data.float(), expected, atol=0, rtol=1e-2
+        )
 
 
 VOCAB_SIZE = 64

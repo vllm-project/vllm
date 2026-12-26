@@ -875,11 +875,23 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "VaultGemmaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "YoutuForCausalLM": ("transformers", "TransformersForCausalLM"),
     # Embedding models
+    "DebertaModel": ("transformers", "TransformersEmbeddingModel"),
+    "DebertaV2Model": ("transformers", "TransformersEmbeddingModel"),
     "GteModel": ("transformers", "TransformersEmbeddingModel"),
     "JinaEmbeddingsV3Model": ("transformers", "TransformersEmbeddingModel"),
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),
+    # Sequence classification models
+    "DebertaV2ForSequenceClassification": (
+        "transformers",
+        "TransformersForSequenceClassification",
+    ),
+    # Token classification models
+    "Gliner2ForSchemaExtraction": (
+        "transformers",
+        "TransformersForTokenClassification",
+    ),
     # Multimodal models
     "AriaForConditionalGeneration": (
         "transformers",
@@ -933,6 +945,11 @@ _TRANSFORMERS_BACKEND_MODELS = {
     "TransformersMultiModalEmbeddingModel": (
         "transformers",
         "TransformersMultiModalEmbeddingModel",
+    ),
+    # Token classification models
+    "TransformersForTokenClassification": (
+        "transformers",
+        "TransformersForTokenClassification",
     ),
     # Sequence classification models
     "TransformersForSequenceClassification": (

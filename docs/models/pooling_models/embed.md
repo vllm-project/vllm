@@ -60,6 +60,7 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 
 | Architecture | Models | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
+| `DebertaModel`, `DebertaV2Model` | DeBERTa-based | `microsoft/deberta-base`, `microsoft/deberta-v3-xsmall`, etc. | | |
 | `GteModel` | mGTE-TRM, Arctic-Embed-2.0-M | `Alibaba-NLP/gte-multilingual-base`, `Snowflake/snowflake-arctic-embed-m-v2.0`, etc. | ✅︎ | |
 | `JinaEmbeddingsV3Model` | Jina Embeddings v3 (see note) | `jinaai/jina-embeddings-v3-hf` | | |
 

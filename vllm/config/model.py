@@ -816,13 +816,13 @@ class ModelConfig:
             and not model_info.supports_multimodal
             and self.using_transformers_backend()
         ):
-            from vllm.model_executor.models.transformers.utils import (
-                get_default_seq_pooling_type,
+            from vllm.model_executor.models.transformers.pooling import (
+                configure_pooling,
             )
 
-            seq_pooling_type = get_default_seq_pooling_type(self)
+            seq, tok = configure_pooling(self, model_info.default_tok_pooling_type)
             self._model_info = replace(
-                model_info, default_seq_pooling_type=seq_pooling_type
+                model_info, default_seq_pooling_type=seq, default_tok_pooling_type=tok
             )
 
         # Set default tokenizer modes based on model architecture
@@ -1253,6 +1253,8 @@ class ModelConfig:
         if runner == "pooling" and task in {"embed", "classify"}:
             if task == "embed":
                 cls += "EmbeddingModel"
+            elif self.architectures[0].endswith("ForTokenClassification"):
+                cls += "ForTokenClassification"
             elif task == "classify":
                 cls += "ForSequenceClassification"
         elif cls == "TransformersMultiModal" and processor_has_attr(
@@ -1270,6 +1272,11 @@ class ModelConfig:
     def using_transformers_backend(self) -> bool:
         """Check if the model is using the Transformers modeling backend class."""
         used_cls = self._model_info.architecture
+        # Pooling aliases need not have the task suffix of their resolved class.
+        if self._model_info.is_pooling_model and not self.is_submodel_config:
+            from vllm.model_executor.models.registry import _TRANSFORMERS_BACKEND_MODELS
+
+            return used_cls in _TRANSFORMERS_BACKEND_MODELS
         transformers_backend_cls = self._get_transformers_backend_cls()
         return used_cls == transformers_backend_cls
 

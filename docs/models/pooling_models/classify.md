@@ -31,6 +31,7 @@ The most fundamental application of classification models is to categorize input
 
 | Architecture | Models | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
+| `DebertaV2ForSequenceClassification` | DeBERTa-v2/v3 | `cross-encoder/nli-deberta-v3-base` | | |
 | `GPT2ForSequenceClassification` | GPT2 | `nie3e/sentiment-polish-gpt2-small` | | |
 | `Qwen2ForSequenceClassification`<sup>C</sup> | Qwen2-based | `jason9693/Qwen2.5-1.5B-apeach` | | |
 | `Qwen3_5TextForSequenceClassification`<sup>C</sup>, `Qwen3_5ForSequenceClassification`<sup>C</sup> | Qwen3.5-based | `rishanthrajendhran/IdeaLens-Qwen3.5-9B`, `ulises-c/socrates-state-classifier-qwen3.5-lora`, etc. | | |
