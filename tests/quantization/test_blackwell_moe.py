@@ -33,6 +33,11 @@ HF_OVERRIDE_TEXT = {
 HF_OVERRIDE_MM = {
     "text_config": {"num_layers": 4, "num_hidden_layers": 4},
 }
+# NemotronH derives num_hidden_layers and hybrid_override_pattern from
+# layers_block_type; keep one Mamba, one attention, and one MoE layer ("M*E").
+HF_OVERRIDE_NEMOTRON_H = {
+    "layers_block_type": ["linear_attention", "full_attention", "moe"],
+}
 
 
 def can_initialize(
@@ -247,7 +252,7 @@ def test_qwen3_next_bf16_moe_flashinfer_trtllm(monkeypatch: pytest.MonkeyPatch):
 def test_nemotron_fp8_moe_flashinfer_throughput(monkeypatch: pytest.MonkeyPatch):
     can_initialize(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8",
-        hf_overrides=HF_OVERRIDE_TEXT,
+        hf_overrides=HF_OVERRIDE_NEMOTRON_H,
         extra_args=["--moe-backend=flashinfer_cutlass"],
     )
 
@@ -262,7 +267,7 @@ def test_nemotron_fp8_moe_flashinfer_throughput(monkeypatch: pytest.MonkeyPatch)
 def test_nemotron_fp8_moe_flashinfer_latency(monkeypatch: pytest.MonkeyPatch):
     can_initialize(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8",
-        hf_overrides=HF_OVERRIDE_TEXT,
+        hf_overrides=HF_OVERRIDE_NEMOTRON_H,
         extra_args=["--moe-backend=flashinfer_trtllm"],
     )
 
@@ -277,7 +282,7 @@ def test_nemotron_fp8_moe_flashinfer_latency(monkeypatch: pytest.MonkeyPatch):
 def test_nemotron_fp8_moe_vllm_triton(monkeypatch: pytest.MonkeyPatch):
     can_initialize(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8",
-        hf_overrides=HF_OVERRIDE_TEXT,
+        hf_overrides=HF_OVERRIDE_NEMOTRON_H,
         extra_args=["--moe-backend=triton"],
     )
 
@@ -285,7 +290,7 @@ def test_nemotron_fp8_moe_vllm_triton(monkeypatch: pytest.MonkeyPatch):
 def test_nemotron_fp4_moe_flashinfer_cutlass(monkeypatch: pytest.MonkeyPatch):
     can_initialize(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
-        hf_overrides=HF_OVERRIDE_TEXT,
+        hf_overrides=HF_OVERRIDE_NEMOTRON_H,
         extra_args=["--moe-backend=flashinfer_cutlass"],
     )
 
@@ -293,7 +298,7 @@ def test_nemotron_fp4_moe_flashinfer_cutlass(monkeypatch: pytest.MonkeyPatch):
 def test_nemotron_fp4_moe_flashinfer_trtllm(monkeypatch: pytest.MonkeyPatch):
     can_initialize(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
-        hf_overrides=HF_OVERRIDE_TEXT,
+        hf_overrides=HF_OVERRIDE_NEMOTRON_H,
         extra_args=["--moe-backend=flashinfer_trtllm"],
     )
 
@@ -303,7 +308,7 @@ def test_nemotron_nvfp4_per_token_moe_flashinfer_trtllm(
 ):
     can_initialize(
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
-        hf_overrides=HF_OVERRIDE_TEXT,
+        hf_overrides=HF_OVERRIDE_NEMOTRON_H,
         extra_args=[
             "--moe-backend=flashinfer_trtllm",
             "--quantization-config.moe.activation=nvfp4_per_token",
