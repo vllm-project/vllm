@@ -198,7 +198,7 @@ class RerankResult(BaseModel):
     document: RerankDocument | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    relevance_score: float
+    relevance_score: float | None
 
 
 class RerankUsage(BaseModel):
@@ -216,7 +216,7 @@ class RerankResponse(OpenAIBaseModel):
 class ScoreResponseData(OpenAIBaseModel):
     index: int
     object: str = "score"
-    score: float
+    score: float | None
 
 
 class ScoreResponse(OpenAIBaseModel):

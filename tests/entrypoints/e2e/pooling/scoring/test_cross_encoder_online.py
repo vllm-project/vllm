@@ -265,6 +265,8 @@ async def test_rerank_api_texts(server: RemoteOpenAIServer, options):
     assert rerank.id is not None
     assert rerank.results is not None
     assert len(rerank.results) == 2
+    assert rerank.results[0].relevance_score is not None
+    assert rerank.results[1].relevance_score is not None
     assert rerank.results[0].relevance_score >= 0.9
     assert rerank.results[1].relevance_score <= 0.01
     for result in rerank_response.json()["results"]:
@@ -293,6 +295,8 @@ async def test_rerank_api_top_n(server: RemoteOpenAIServer):
     assert rerank.id is not None
     assert rerank.results is not None
     assert len(rerank.results) == 2
+    assert rerank.results[0].relevance_score is not None
+    assert rerank.results[1].relevance_score is not None
     assert rerank.results[0].relevance_score >= 0.9
     assert rerank.results[1].relevance_score <= 0.01
 

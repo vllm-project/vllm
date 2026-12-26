@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import math
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 
 from vllm import PoolingParams
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
+from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput, ScoringRequestOutput
 from vllm.tasks import SCORE_TYPE_MAP, SupportedTask
@@ -81,7 +83,7 @@ class ServingScores(PoolingServing):
     def _build_response(
         self,
         ctx: ScoringServeContext,
-    ) -> JSONResponse:
+    ) -> Response:
         final_res_batch = ctx.final_res_batch
         request_id = ctx.request_id
         created_time = ctx.created_time
@@ -120,7 +122,7 @@ class ServingScores(PoolingServing):
         created_time: int,
         model_name: str,
         num_prompt_tokens: int,
-    ) -> JSONResponse:
+    ) -> Response:
         items: list[ScoreResponseData] = []
 
         for idx, final_res in enumerate(final_res_batch):
@@ -145,7 +147,7 @@ class ServingScores(PoolingServing):
             usage=usage,
         )
 
-        return JSONResponse(content=response.model_dump())
+        return create_json_response(response)
 
     def _request_output_to_rerank_response(
         self,
@@ -157,13 +159,13 @@ class ServingScores(PoolingServing):
         num_prompt_tokens: int,
         *,
         return_documents: bool,
-    ) -> JSONResponse:
+    ) -> Response:
         if not isinstance(documents, list):
             documents = [documents]
 
         results: list[RerankResult] = []
         for idx, final_res in enumerate(final_res_batch):
-            classify_res = ScoringRequestOutput.from_base(final_res)
+            score = ScoringRequestOutput.from_base(final_res).outputs.score
 
             rerank_document = None
             if return_documents:
@@ -178,12 +180,15 @@ class ServingScores(PoolingServing):
             result = RerankResult(
                 index=idx,
                 document=rerank_document,
-                relevance_score=classify_res.outputs.score,
+                relevance_score=score if math.isfinite(score) else None,
             )
             results.append(result)
 
-        # sort by relevance, then return the top n if set
-        results.sort(key=lambda x: x.relevance_score, reverse=True)
+        # sort by relevance with null scores last, then return the top n if set
+        results.sort(
+            key=lambda x: -math.inf if x.relevance_score is None else x.relevance_score,
+            reverse=True,
+        )
         if top_n < len(documents):
             results = results[:top_n]
 
@@ -196,7 +201,7 @@ class ServingScores(PoolingServing):
             ),
         )
 
-        return JSONResponse(content=response.model_dump())
+        return create_json_response(response)
 
     ###################################################################################
     ### Run pooling score MaxSim on worker side (GPU) in the API server process
