@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 import inspect
+import mmap
 from types import SimpleNamespace
 
 import pytest
@@ -751,15 +752,31 @@ def _make_embedding(cpu_offload, rows=4096, dim=256, block=32, packed_fp4=False)
 
 
 @pytest.mark.parametrize(
-    "cpu_offload,use_thp", [(False, False), (True, False), (True, True)]
+    "cpu_offload,use_thp,hugetlb_page_size",
+    [
+        (False, False, None),
+        (True, False, None),
+        (True, True, None),
+        (True, False, "2MB"),
+    ],
 )
 @pytest.mark.parametrize("packed_fp4", [False, True])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_engram_meta_initialization_does_not_allocate_host_tables(
-    default_vllm_config, cpu_offload, use_thp, packed_fp4
+    default_vllm_config,
+    monkeypatch,
+    cpu_offload,
+    use_thp,
+    hugetlb_page_size,
+    packed_fp4,
 ):
     """Encoder-only language-model placeholders must not allocate host storage."""
+
+    def fail_allocation(*args, **kwargs):
+        pytest.fail("meta initialization attempted a host mapping")
+
+    monkeypatch.setattr(mmap, "mmap", fail_allocation)
     with torch.device("meta"):
         layer = ParallelEngramEmbedding(
             36,
@@ -767,6 +784,7 @@ def test_engram_meta_initialization_does_not_allocate_host_tables(
             (17, 19),
             cpu_offload=cpu_offload,
             use_thp=use_thp,
+            hugetlb_page_size=hugetlb_page_size,
             packed_fp4=packed_fp4,
         )
 

@@ -114,6 +114,38 @@ step's rows to the GPU before the forward, as
 [disk offload](#disk-offload-qwen4exp) does. Each DP replica then keeps its
 own table, even with `dp_shared_memory`.
 
+### Private host pages (DeepSeek V4.1)
+
+Leave `host_memory_backend` at `"default"` to preserve platform defaults.
+For best-effort transparent huge pages, set it to `"thp"` (equivalent to
+`use_thp=true`). For explicit HugeTLB on Linux with CUDA, choose `"hugetlb"`
+and set `hugetlb_page_size` to `"2MB"` (2 MiB) or `"1GB"` (1 GiB).
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --tensor-parallel-size 4 \
+  --engram-config '{"cpu_offload":true,"host_memory_backend":"hugetlb","hugetlb_page_size":"1GB"}'
+```
+
+HugeTLB requires private CPU tables. It disables automatic DP sharing and
+rejects explicit DP sharing, peer groups, disk offload and `use_thp=true`.
+vLLM maps anonymous pages, prefaults them and registers the full mapping
+with CUDA at startup. Failure stops initialization. vLLM never draws from
+another page size, THP or ordinary memory to cover a shortfall.
+
+Reserve pages on the host and allow anonymous HugeTLB mappings (for example,
+with `CAP_IPC_LOCK`). In Kubernetes, request `hugepages-2Mi` or `hugepages-1Gi`
+for the container. For **each table on each rank**, round the combined weight
+and scale bytes up to the selected page size, then sum those amounts across
+the container. The startup log reports allocation and padding per table.
+Budget separately for other users of the same pool, including KV offloading.
+
+For example, assume two FP8 tables of 384 million rows each, split evenly
+across four ranks. At 256 weight bytes and 8 scale bytes per row, each
+rank needs 23.60 GiB per table. With 1 GiB pages, reserve 24 pages per
+table per rank, or 192 GiB across all four ranks. Actual shard sizes
+depend on the checkpoint's hash heads.
+
 ## Disk offload (Qwen4Exp)
 
 `disk_offload` keeps Qwen4Exp PLE tables in the checkpoint files: no table
