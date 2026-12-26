@@ -443,10 +443,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     _warmup_flashinfer_attention(worker)
 
 
-def _flashinfer_deferred_moe_token_counts(
+def _flashinfer_bounded_moe_token_counts(
     runner: "GPUModelRunner",
 ) -> tuple[int, ...]:
-    """Return bounded token counts that exercise deferred MoE finalization."""
+    """Return bounded token counts whose MoE calls take a path that larger
+    batches skip: deferred MoE finalization, or experts run on the model's own
+    routing (`routed_moe_max_num_tokens`)."""
     from vllm.model_executor.layers.fused_moe import MoERunner
 
     max_tokens = runner.scheduler_config.max_num_batched_tokens
@@ -459,6 +461,8 @@ def _flashinfer_deferred_moe_token_counts(
         max_deferred_tokens = moe_config.defer_moe_finalize_max_num_tokens
         if moe_config.use_deferred_moe_finalize and max_deferred_tokens > 0:
             token_counts.append(min(max_tokens, max_deferred_tokens))
+        if moe_config.routed_moe_max_num_tokens > 0:
+            token_counts.append(min(max_tokens, moe_config.routed_moe_max_num_tokens))
 
     return tuple(dict.fromkeys(token_counts))
 
@@ -467,7 +471,7 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
     max_tokens = runner.scheduler_config.max_num_batched_tokens
     # Tune the widest bucket set first so bounded passes reuse its configs.
     token_counts = [max_tokens]
-    token_counts.extend(_flashinfer_deferred_moe_token_counts(runner))
+    token_counts.extend(_flashinfer_bounded_moe_token_counts(runner))
     return tuple(dict.fromkeys(token_counts))
 
 

@@ -1401,6 +1401,8 @@ class FusedMoEConfig:
     # experts that would split a larger call across kernel launches. Negative
     # means unbounded.
     defer_moe_finalize_max_num_tokens: int = -1
+    # Most tokens an MoE routed path covers. Negative means none.
+    routed_moe_max_num_tokens: int = -1
 
     # SwiGLU clamp limit. When set, backends that do not implement the clamp
     # are filtered out by `FusedMoEExperts.is_supported_config` so the oracle

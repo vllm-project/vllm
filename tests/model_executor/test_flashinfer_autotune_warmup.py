@@ -164,12 +164,18 @@ class _FakeMoERunner:
     moe_config: Any
 
 
-def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
-    """Create a fake MoE layer with a deferred-finalize token limit."""
+def _make_moe(
+    *,
+    max_deferred_tokens: int = 128,
+    enabled: bool = True,
+    max_routed_tokens: int = -1,
+):
+    """Create a fake MoE layer with deferred-finalize and routed token limits."""
     moe = _FakeMoERunner()
     moe.moe_config = SimpleNamespace(
         use_deferred_moe_finalize=enabled,
         defer_moe_finalize_max_num_tokens=max_deferred_tokens,
+        routed_moe_max_num_tokens=max_routed_tokens,
     )
     return moe
 
@@ -197,7 +203,7 @@ def _make_runner(modules, *, max_tokens: int = 8192):
     )
 
 
-def test_flashinfer_autotune_token_counts_include_deferred_moe_limits():
+def test_flashinfer_autotune_token_counts_include_bounded_moe_limits():
     runner = _make_runner(
         [
             object(),
@@ -205,13 +211,15 @@ def test_flashinfer_autotune_token_counts_include_deferred_moe_limits():
             _make_moe(max_deferred_tokens=128),
             _make_moe(max_deferred_tokens=64, enabled=False),
             _make_moe(max_deferred_tokens=-1),
+            _make_moe(enabled=False, max_routed_tokens=256),
+            _make_moe(max_deferred_tokens=64, enabled=True, max_routed_tokens=512),
         ]
     )
 
     with patch("vllm.model_executor.layers.fused_moe.MoERunner", _FakeMoERunner):
         token_counts = _flashinfer_autotune_token_counts(runner)
 
-    assert token_counts == (8192, 128)
+    assert token_counts == (8192, 128, 256, 64, 512)
 
 
 def test_flashinfer_autotune_token_counts_are_bounded_and_deduplicated():
