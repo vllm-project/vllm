@@ -165,6 +165,12 @@ class ServerProcess:
             for endpoint in self.VLLM_RESET_CACHE_ENDPOINTS:
                 res = requests.post(server_address + endpoint)
                 res.raise_for_status()
+                if (
+                    endpoint == "/reset_prefix_cache"
+                    and res.content
+                    and res.json()["success"] is not True
+                ):
+                    raise RuntimeError("The server could not reset the prefix cache.")
         elif server_cmd[0].endswith("infinity_emb"):
             if "--vector-disk-cache" in server_cmd:
                 raise NotImplementedError(

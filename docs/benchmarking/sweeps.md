@@ -105,6 +105,7 @@ cleanup scope.
 
     We only start the server once for each `--serve-params`, and keep it running for multiple `--bench-params`.
     Between each benchmark run, we call all `/reset_*_cache` endpoints to get a clean slate for the next run.
+    If the server reports that the prefix cache could not be reset, the sweep treats the run as failed.
     In case you are using a custom `--serve-cmd`, you can override the commands used for resetting the state by setting `--after-bench-cmd`.
 
 !!! note
