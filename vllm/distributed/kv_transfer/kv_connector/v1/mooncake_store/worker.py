@@ -1772,7 +1772,7 @@ class MooncakeStoreWorker:
         )
         self.store = MooncakeDistributedStore()
         self._setup_store(store_config)
-        self.store_service = MooncakeStoreService(self.store)
+        self.store_service = MooncakeStoreService(self.store, extra_config=extra_config)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -2451,10 +2451,16 @@ class MooncakeStoreWorker:
             return
 
         register_kv = not self._reuse_pd_transfer_engine
+        skip_device_register = getattr(self.store_service, "rocm_staged", False)
         if not register_kv:
             logger.info(
                 "Mooncake store skipping KV registration; "
                 "MooncakeConnector already registered the device buffers."
+            )
+        elif skip_device_register:
+            logger.info(
+                "Mooncake store skipping device KV registration; "
+                "ROCm staged host buffers will be registered per transfer thread."
             )
 
         assert self.store is not None
@@ -2483,7 +2489,9 @@ class MooncakeStoreWorker:
                 if addr in regions:
                     continue
                 regions[addr] = group.host_resident
-                if not register_kv:
+                if not register_kv or (
+                    skip_device_register and not group.host_resident
+                ):
                     continue
                 if (ret := self.store.register_buffer(addr, length)) != 0:
                     raise RuntimeError(
@@ -2974,6 +2982,9 @@ class MooncakeStoreWorker:
                     thread.name,
                     thread.request_queue.unfinished_tasks,
                 )
+        store_service = getattr(self, "store_service", None)
+        if store_service is not None:
+            store_service.close()
         try:
             store.close()
         except Exception as e:
