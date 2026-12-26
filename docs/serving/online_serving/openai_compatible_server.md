@@ -204,7 +204,9 @@ token sequence.
 With `echo=true` and `return_token_ids=true`, the prompt is returned as
 `prompt_token_ids` and left out of `text`, so `token_ids` and `logprobs` cover
 the generated tokens only. Non-streaming responses still return the prompt
-logprobs in `prompt_logprobs`.
+logprobs in `prompt_logprobs`. For streaming responses, the Python frontend
+can reuse a cached prefix when you request `logprobs` without specifying
+`prompt_logprobs`.
 
 ### Chat API
 
