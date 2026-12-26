@@ -1113,26 +1113,33 @@ def test_hisparse_prefill_mirrors_source_groups_and_flushes_partial_group(
 
 
 @pytest.mark.parametrize(
-    ("use_mha", "num_actual", "expected_events"),
+    ("use_mha", "use_pcp", "num_actual", "expected_events"),
     [
-        (True, 2, ["finish", "attn"]),
-        (False, 2, ["finish", "attn"]),
-        (False, 0, []),
-        (False, None, []),
+        (True, False, 2, ["finish", "attn"]),
+        (False, False, 2, ["finish", "attn"]),
+        (False, True, 2, ["gather", "kv_update", "finish", "attn"]),
+        (False, False, 0, []),
+        (False, False, None, []),
     ],
 )
 def test_deepseek_v32_attention_finishes_hisparse_kv_update(
-    monkeypatch, use_mha, num_actual, expected_events
+    monkeypatch, use_mha, use_pcp, num_actual, expected_events
 ):
     from vllm.models.deepseek_v32 import attention as dsv32_attn
 
     events: list[str] = []
+    impl = MagicMock()
+    impl.do_kv_cache_update.side_effect = lambda *a, **kw: events.append("kv_update")
     attn = object.__new__(dsv32_attn.DeepseekV32Attention)
     attn.__dict__.update(
         layer_name="layer.0",
         indexer=None,
         skip_topk=True,
-        use_pcp=False,
+        use_pcp=use_pcp,
+        pcp_shard_decode_requests=False,
+        kv_cache_dtype="auto",
+        _k_scale=None,
+        _k_scale_float=1.0,
         _fp8_kv_needs_view=False,
         _fp8_query=False,
         dcp_q_replicate=False,
@@ -1143,7 +1150,7 @@ def test_deepseek_v32_attention_finishes_hisparse_kv_update(
         hisparse_cache=SimpleNamespace(
             finish_kv_update=lambda: events.append("finish")
         ),
-        impl=MagicMock(),
+        impl=impl,
         reserve_profile_memory=MagicMock(),
         _use_sparse_mha=lambda _: use_mha,
         forward_impl=lambda *a, **kw: events.append("attn"),
@@ -1154,10 +1161,22 @@ def test_deepseek_v32_attention_finishes_hisparse_kv_update(
     metadata = (
         None
         if num_actual is None
-        else SimpleNamespace(num_actual_tokens=num_actual, shardq=None)
+        else SimpleNamespace(
+            num_actual_tokens=num_actual,
+            num_decode_tokens=0,
+            pcp_partitioned=False,
+            shardq=None,
+        )
     )
     monkeypatch.setattr(
         dsv32_attn, "get_attention_context", lambda _: (metadata, None, None, None)
+    )
+    monkeypatch.setattr(
+        dsv32_attn,
+        "maybe_gather_mla_latent_cache_inputs",
+        lambda kv_c, k_pe, slot, *a, **kw: (
+            events.append("gather") or (kv_c, k_pe, slot)
+        ),
     )
 
     x, out = torch.zeros(2, 1, 2), torch.zeros(2, 1, 2)
