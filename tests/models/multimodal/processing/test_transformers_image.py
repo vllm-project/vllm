@@ -342,7 +342,13 @@ def test_image_rows_counted_with_request_kwargs():
             [(640, 480)],
             {"target_sizes": [(3, 2)]},
         ),
-        # ERNIE 4.5 VL MoE's per-prompt token types belong to no image
+        # Per-prompt fields belong to no image: PaliGemma's labels, ERNIE 4.5 VL MoE's
+        # token types
+        (
+            "google/paligemma-3b-mix-224",
+            [(640, 480), (64, 64)],
+            {"pixel_values": [(1, 3, 224, 224), (1, 3, 224, 224)]},
+        ),
         (
             "hf-internal-testing/tiny-processor-ernie4_5_vl_moe",
             [(640, 480), (64, 64)],
