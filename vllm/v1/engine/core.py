@@ -79,6 +79,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.prefix_match_tuning import auto_tune_prefix_match_unit
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -387,6 +388,9 @@ class EngineCore:
 
         vllm_config.validate_block_size()
 
+        resolved_prefix_match_unit = auto_tune_prefix_match_unit(
+            scheduler_kv_cache_config, vllm_config
+        )
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             scheduler_kv_cache_config, vllm_config
         )
@@ -397,6 +401,7 @@ class EngineCore:
             hash_block_size,
         )
         for config in (scheduler_kv_cache_config, *worker_configs):
+            config.prefix_match_unit = resolved_prefix_match_unit
             config.hash_block_size = hash_block_size
             config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 

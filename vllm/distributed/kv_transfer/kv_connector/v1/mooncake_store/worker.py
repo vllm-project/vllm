@@ -1961,7 +1961,7 @@ class MooncakeStoreWorker:
         prefix_match_unit = self.cache_config.prefix_match_unit
         if (
             hybrid_store_requested
-            and prefix_match_unit is not None
+            and isinstance(prefix_match_unit, int)
             and not store_chunk_requested
         ):
             self.requested_store_chunk_size = prefix_match_unit
@@ -1972,7 +1972,7 @@ class MooncakeStoreWorker:
         fallback_reason: str | None = None
         if requested_store_tp_size is None:
             fallback_reason = "invalid Store TP configuration"
-        elif hybrid_store_requested and prefix_match_unit is None:
+        elif hybrid_store_requested and not isinstance(prefix_match_unit, int):
             fallback_reason = "Hybrid Store TP sharing requires prefix_match_unit"
         elif store_chunk_requested and self.requested_store_chunk_size is None:
             fallback_reason = "invalid Store chunk size"
