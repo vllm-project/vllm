@@ -218,6 +218,49 @@ def get_flash_attn_version(
         return None
 
 
+def requested_flash_attn_version_unsupported_reason(
+    head_size: int | None = None,
+    head_size_v: int | None = None,
+    has_sinks: bool = False,
+) -> str | None:
+    """Why an explicitly requested ``flash_attn_version`` cannot be used here,
+    or None when no version is requested or the request can be served.
+
+    The request goes through the same fallbacks as `get_flash_attn_version`
+    (FA3 on Blackwell, ALiBi, head sizes, batch invariance), so a request that
+    one of them turns into a supported version is accepted."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return None
+    requested = vllm_config.attention_config.flash_attn_version
+    if requested is None or current_platform.is_xpu() or current_platform.is_rocm():
+        return None
+    if (
+        get_flash_attn_version(
+            head_size=head_size, head_size_v=head_size_v, has_sinks=has_sinks
+        )
+        is not None
+    ):
+        return None
+    try:
+        from vllm.vllm_flash_attn.flash_attn_interface import (
+            fa_version_unsupported_reason,
+        )
+    except ImportError:
+        return (
+            f"flash_attn_version={requested} was requested, but FlashAttention "
+            "is not available"
+        )
+    supported = [v for v in (2, 3, 4) if is_fa_version_supported(v)]
+    return (
+        f"flash_attn_version={requested} was requested, but FlashAttention "
+        f"{requested} is not supported ({fa_version_unsupported_reason(requested)}); "
+        f"supported versions: {supported or 'none'}"
+    )
+
+
 def is_fa_version_supported(fa_version: int) -> bool:
     try:
         from vllm.vllm_flash_attn.flash_attn_interface import (
