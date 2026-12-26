@@ -1,0 +1,44 @@
+group: Decode Numerics
+depends_on:
+  - image-build-cpu
+steps:
+- label: ":computer: (CPU) Decode Numerics Coverage"
+  key: decode-numerics-coverage
+  automatic_shard: false
+  timeout_in_minutes: 10
+  device: cpu-small
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+    - .buildkite/check-decode-numerics.py
+    - .buildkite/decode_numerics_allowlist.txt
+    - tests/tools/test_check_decode_numerics.py
+  commands:
+    # The self-test only. The CPU test image ships tests/ and .buildkite/ but
+    # not the vllm/ source tree, so the scan itself cannot run here.
+    - pytest -v -s tests/tools/test_check_decode_numerics.py
+  mirror:
+    amd:
+      label: ":amd: (MI250) Decode Numerics Coverage"
+      automatic_shard: false
+      dind: false
+      device: mi250_1
+      # A static read of the source tree. No kernel is launched, so no GPU.
+      no_gpu: true
+      timeout_in_minutes: 15
+      depends_on:
+      - image-build-amd
+      working_dir: /vllm-workspace/
+      source_file_dependencies:
+      - .buildkite/check-decode-numerics.py
+      - .buildkite/decode_numerics_allowlist.txt
+      - tests/tools/test_check_decode_numerics.py
+      - tests/models/
+      - vllm/models/
+      commands:
+      - pytest -v -s tests/tools/test_check_decode_numerics.py
+      # Warn, do not block: an AMD specialized decode with no `DecodeNumerics`
+      # adapter is worth seeing on the PR, and is not yet worth refusing. The
+      # annotation is written from the shell because the check itself stays on
+      # the standard library and knows nothing about Buildkite. Making this
+      # blocking later is replacing the whole line with the bare `python3` call.
+      - if ! python3 /vllm-workspace/.buildkite/check-decode-numerics.py; then buildkite-agent annotate --style warning --context decode-numerics "An AMD specialized decode has no DecodeNumerics adapter. See this job's log and #68016." || true; fi
