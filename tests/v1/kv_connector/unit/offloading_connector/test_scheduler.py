@@ -12361,6 +12361,8 @@ def test_refused_offload_hit_still_stores_recomputed_prefix(request_runner):
     output = runner.scheduler.schedule()
 
     assert output.num_scheduled_tokens["0"] == prompt_chunks * block_size
+    # No load job means Core really refused the hit the lookup had committed.
+    assert not output.kv_connector_metadata.load_jobs
     assert list(commit_hits.call_args_list[0].args[0]) == list(
         group_state.offload_keys[:2]
     )
