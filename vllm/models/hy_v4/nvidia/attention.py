@@ -28,6 +28,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.model_executor.layers.hpc import hpc_gated_mla_gemm, hpc_gated_mla_supported
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -627,6 +628,7 @@ class HYV4MLAAttention(nn.Module):
             use_per_head_quant_scales=False,
             device_capability=capability,
             attn_type=AttentionType.DECODER,
+            mla_dims=MLADims.from_layer(self),
         )
         if invalid_reasons:
             logger.warning_once(

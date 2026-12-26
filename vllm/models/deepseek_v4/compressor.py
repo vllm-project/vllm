@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 logger = init_logger(__name__)
 
@@ -122,6 +123,11 @@ class CompressorBackend(AttentionBackend):
     def get_supported_head_sizes(cls) -> list[int]:
         return [512, 1024]
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Unifying the page sizes would resize the state blocks its kernels require
+        return (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC)
+
     @staticmethod
     def get_builder_cls() -> type["CompressorMetadataBuilder"]:
         return CompressorMetadataBuilder
@@ -203,7 +209,6 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
         assert self.dtype == torch.float32
-        assert compress_ratio in [4, 128]
         coff = 1 + (compress_ratio == 4)
         self.sliding_window = coff * compress_ratio
         # Block size is constrained by tensor sharing between compressor states

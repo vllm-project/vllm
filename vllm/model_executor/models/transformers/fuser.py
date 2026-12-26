@@ -13,6 +13,7 @@ from vllm.model_executor.models.transformers.fusers import (
     AttentionFuser,
     BaseFuser,
     GLUFuser,
+    KVCompressorFuser,
     MergedColumnParallelFuser,
     MLAFuser,
     MMEncoderAttentionFuser,
@@ -22,6 +23,7 @@ from vllm.model_executor.models.transformers.fusers import (
     RMSNormFuser,
 )
 from vllm.model_executor.models.transformers.fx_utils import trace
+from vllm.model_executor.models.transformers.utils import is_plain_linear
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -32,12 +34,18 @@ F = TypeVar("F", bound=BaseFuser)
 
 
 def key(module: nn.Module) -> tuple:
-    """Cache key for `get_fusers`. Considers module type and its immediate children."""
-    return (type(module), tuple(name for name, _ in module.named_children()))
+    """Key fusions on the module type, child names and dense linear eligibility."""
+    return (
+        type(module),
+        tuple(
+            (name, is_plain_linear(child)) for name, child in module.named_children()
+        ),
+    )
 
 
 FUSERS: tuple[type[BaseFuser], ...] = (
     # Order these by priority, e.g. QKV would be preferred over MergedColumnParallel
+    KVCompressorFuser,
     MLAFuser,
     GLUFuser,
     QKVFuser,
@@ -58,7 +66,7 @@ def get_fusers(module: nn.Module) -> list[BaseFuser]:
     # Projection fusions need >=2 sibling linears; the RMSNorm fusion needs a
     # leaf module (raw tensor math, no submodules). Nothing else can match, and
     # tracing is skipped for it.
-    n_linear = sum(isinstance(c, nn.Linear) for c in module.children())
+    n_linear = sum(is_plain_linear(child) for child in module.children())
     is_leaf = next(module.children(), None) is None
     graph = trace(module) if n_linear >= 2 or is_leaf else None
 

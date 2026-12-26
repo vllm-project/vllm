@@ -462,7 +462,7 @@ def test_hisparse_rejects_deepseek_v4():
         cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
     )
 
-    with pytest.raises(ValueError, match="does not support DeepSeek V4"):
+    with pytest.raises(ValueError, match="does not support compressed KV states"):
         get_hisparse_kv_cache_groups(
             config, {name: full_layer(spec) for name, spec in full_specs.items()}
         )

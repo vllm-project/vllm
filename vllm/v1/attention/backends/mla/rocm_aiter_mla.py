@@ -24,6 +24,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
+    MLADims,
     QueryLenSupport,
     accumulate_mla_context_chunk,
     init_mla_context_partial,
@@ -797,6 +798,7 @@ class AiterMLABackend(MLACommonBackend):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        mla_dims: MLADims | None = None,
     ) -> list[str]:
         invalid_reasons = super().validate_configuration(
             head_size=head_size,
@@ -819,6 +821,7 @@ class AiterMLABackend(MLACommonBackend):
             use_dcp=use_dcp,
             use_rswa=use_rswa,
             use_hisparse=use_hisparse,
+            mla_dims=mla_dims,
         )
         # Arch/signature cannot express this: the backend still advertises
         # fp16, so a DSpark draft with kv_cache_dtype="auto" would select

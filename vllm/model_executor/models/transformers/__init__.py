@@ -22,11 +22,11 @@ import torch
 import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.models.transformers.causal import CausalMixin
 from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_ATTR,
     VLLM_ATTN_IMPL,
-    VLLM_MLA_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
 from vllm.model_executor.models.transformers.legacy import LegacyMixin
@@ -45,15 +45,16 @@ from vllm.model_executor.models.transformers.pooling import (
 from vllm.model_executor.models.transformers.transcription import (
     TranscriptionMixin,
 )
+from vllm.models.deepseek_v4.attention import CompressedAttention
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention import Attention, MLAAttention
+    from vllm.model_executor.layers.attention import Attention
 
 
 def check_sinks(
     module: "torch.nn.Module",
-    self_attn: "Attention | MLAAttention",
+    self_attn: "Attention | MLAAttention | CompressedAttention",
     s_aux: "torch.Tensor | None",
 ):
     """Fail loudly if the model applies a sink the attention layer will not.
@@ -82,23 +83,31 @@ def vllm_attention_forward(
     **kwargs,
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
+    if isinstance(self_attn, MLAAttention):
+        return vllm_mla_attention_forward(
+            module, query, key, value, attention_mask, **kwargs
+        )
+    if isinstance(self_attn, CompressedAttention):
+        return vllm_compressed_attention_forward(
+            module, query, key, value, attention_mask, **kwargs
+        )
     check_sinks(module, self_attn, kwargs.get("s_aux"))
-    hidden = query.shape[-2]
-    head_dim_qk = query.shape[-1]
+    _, num_heads, num_tokens, head_dim_qk = query.shape
     head_dim_v = value.shape[-1]
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
-    query, key, value = (x.reshape(hidden, -1) for x in (query, key, value))
+    query, key, value = (x.reshape(num_tokens, -1) for x in (query, key, value))
     # Pad `value` up to the query/key head size when it is smaller (expanded
     # MLA). A larger last dim just means `value` isn't split per head, e.g.
     # packed grouped/multi-query projections, and needs no padding.
     pad_value = head_dim_v < head_dim_qk
     if pad_value:
         value = F.pad(value.view(-1, head_dim_v), (0, head_dim_qk - head_dim_v))
-        value = value.reshape(hidden, -1)
+        value = value.reshape(num_tokens, -1)
     attn_output = self_attn.forward(query, key, value)
+    # [batch=1, num_tokens, heads, head_dim], as the eager interface returns
+    attn_output = attn_output.view(1, num_tokens, num_heads, head_dim_qk)
     if pad_value:
-        attn_output = attn_output.view(-1, head_dim_qk)[..., :head_dim_v]
-        attn_output = attn_output.reshape(hidden, -1)
+        attn_output = attn_output[..., :head_dim_v].contiguous()
     return attn_output, None
 
 
@@ -126,7 +135,37 @@ def vllm_mla_attention_forward(
         k_pe,
         output_shape=(num_tokens, num_heads * self_attn.v_head_dim),
     )
-    return attn_output, None
+    # [batch=1, num_tokens, heads, v_head_dim], as the eager interface returns
+    return attn_output.view(1, num_tokens, num_heads, self_attn.v_head_dim), None
+
+
+def vllm_compressed_attention_forward(
+    # Transformers args
+    module: "torch.nn.Module",
+    query: "torch.Tensor",
+    key: "torch.Tensor",
+    value: "torch.Tensor",
+    attention_mask: "torch.Tensor",
+    **kwargs,
+):
+    self_attn = getattr(module, VLLM_ATTN_ATTR)
+    check_sinks(module, self_attn, kwargs.get("s_aux"))
+    if query.shape[1] != self_attn.n_local_heads:
+        raise ValueError(
+            f"{type(module).__name__} passes {query.shape[1]} query heads, but each "
+            f"tensor parallel rank has {self_attn.n_local_heads}. The tensor parallel "
+            "plan of the model needs to shard them."
+        )
+    if key is not value:
+        raise ValueError(
+            f"{type(module).__name__} has compressed KV states, for which vLLM caches "
+            "one tensor as key and value, but it passes two."
+        )
+    # [batch=1, heads, num_tokens, head_dim] -> [num_tokens, heads, head_dim]
+    query = query.transpose(1, 2).flatten(0, 1)
+    # [batch=1, heads=1, num_tokens, head_dim] -> [num_tokens, head_dim]
+    kv = key.reshape(-1, key.shape[-1])
+    return self_attn.attend(query, kv)[None], None
 
 
 def vllm_mm_encoder_attention_forward(
@@ -153,7 +192,6 @@ def vllm_mm_encoder_attention_forward(
 
 
 ALL_ATTENTION_FUNCTIONS.register(VLLM_ATTN_IMPL, vllm_attention_forward)
-ALL_ATTENTION_FUNCTIONS.register(VLLM_MLA_ATTN_IMPL, vllm_mla_attention_forward)
 ALL_ATTENTION_FUNCTIONS.register(
     VLLM_MM_ENCODER_ATTN_IMPL, vllm_mm_encoder_attention_forward
 )

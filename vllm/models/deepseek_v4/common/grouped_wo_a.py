@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Grouped `wo_a` output projection for DeepSeek-V4."""
 
+from typing import cast
+
 import torch
 
 from vllm.distributed.utils import divide
@@ -23,7 +25,19 @@ class DeepseekV4GroupedWoA(ColumnParallelLinear):
         self, input_size: int, output_size: int, *, n_groups: int, **kwargs
     ) -> None:
         super().__init__(input_size, output_size, **kwargs)
+        self.n_groups = n_groups
         self.n_local_groups = divide(n_groups, self.tp_size)
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        """Project the groups of this rank's heads, `[..., n_local_groups, rows]`.
+
+        Runs every output row for every group and keeps the group's own, so that any
+        quantization method applies. `grouped_forward` is the fused path.
+        """
+        x = input_.flatten(-2).unflatten(-1, (self.n_local_groups, self.input_size))
+        rows = cast(torch.Tensor, super().forward(x))
+        rows = rows.unflatten(-1, (self.n_local_groups, -1))
+        return rows.diagonal(dim1=-3, dim2=-2).transpose(-1, -2)
 
     def grouped_input(
         self,

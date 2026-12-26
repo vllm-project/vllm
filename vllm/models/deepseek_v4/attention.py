@@ -115,7 +115,7 @@ def _resolve_dsv4_kv_cache_dtype(
             kv_cache_dtype = "fp8"
         if not kv_cache_dtype.startswith("fp8"):
             raise ValueError(
-                "DeepseekV4 fp8_ds_mla layout only supports fp8 "
+                "The fp8_ds_mla layout only supports fp8 "
                 f"kv-cache, got {kv_cache_dtype}. Please set "
                 "`--kv-cache-dtype fp8` or select a backend that supports "
                 "bfloat16 KV cache."
@@ -134,16 +134,17 @@ def _resolve_dsv4_kv_cache_dtype(
     return kv_cache_dtype, torch.bfloat16
 
 
-class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
-    """DeepseekV4 MLA attention layer.
+class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
+    """Attention over a sliding window and the compressed history before it.
+
+    Owns the window and compressed KV caches, the compressor, the indexer that
+    selects compressed entries, the attention sink and the rotary embedding.
+    The projections, norms and RoPE of the queries and the shared KV belong to
+    the model.
 
     The platform-specific sparse-MLA forward (`forward_mqa` /
-    `get_padded_num_q_heads` / `_o_proj` / `backend_cls`) is provided by a
-    subclass — `DeepseekV4FlashMLAAttention` /
-    `DeepseekV4FlashInferSM120Attention` /
-    `DeepseekV4FlashInferMLAAttention` (CUDA) or
-    `DeepseekV4ROCMAiterMLAAttention` (ROCm) — selected by the platform-specific
-    deepseek_v4 model module. The base is never instantiated directly.
+    `get_padded_num_q_heads` / `backend_cls`) is provided by a subclass. The
+    base is never instantiated directly.
     """
 
     # Provided by the platform subclass.
@@ -183,17 +184,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """Platform-specific sparse MLA forward; writes attention into `output`."""
         raise NotImplementedError
 
-    @abstractmethod
-    def _o_proj(
-        self, o: "torch.Tensor | QuantizedActivation", positions: torch.Tensor
-    ) -> torch.Tensor:
-        """Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
-
-        `o` is the live heads of the bf16 attention output, or the
-        QuantizedActivation of a layer whose `_alloc_attn_out` returns one.
-        """
-        raise NotImplementedError
-
     def _uses_fp8_ds_mla_layout(self) -> bool:
         """Return whether this instance stores fp8 KV in fp8_ds_mla layout."""
         return self.use_fp8_ds_mla_layout
@@ -209,6 +199,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
+        scale: float | None = None,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -223,12 +214,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert self.n_heads % tp_size == 0
         self.n_local_heads = self.n_heads // tp_size
         self.q_lora_rank = config.q_lora_rank
-        self.o_lora_rank = config.o_lora_rank
         self.head_dim = config.head_dim
         self.rope_head_dim = config.qk_rope_head_dim
         self.nope_head_dim = self.head_dim - self.rope_head_dim
-        self.n_groups = config.o_groups
-        self.n_local_groups = self.n_groups // tp_size
         self.window_size = config.sliding_window
         # Vision variant: image spans are visible bidirectionally, widening
         # prefill SWA index rows by up to max_image_tokens columns.
@@ -246,52 +234,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         else:
             self.compress_ratio = 1
         self.eps = config.rms_norm_eps
-        self.scale = self.head_dim**-0.5
+        self.scale = self.head_dim**-0.5 if scale is None else scale
 
         # Padded Q head count is dictated by the platform subclass.
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
         self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
-
-        self.fused_wqa_wkv = MergedColumnParallelLinear(
-            self.hidden_size,
-            [self.q_lora_rank, self.head_dim],
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.fused_wqa_wkv",
-            disable_tp=True,  # fused ReplicatedLinear
-        )
-        self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
-        self.wq_b = ColumnParallelLinear(
-            self.q_lora_rank,
-            self.n_heads * self.head_dim,
-            bias=False,
-            quant_config=quant_config,
-            return_bias=False,
-            prefix=f"{prefix}.wq_b",
-        )
-
-        self.kv_norm = RMSNorm(self.head_dim, self.eps)
-        self.wo_a = DeepseekV4GroupedWoA(
-            self.n_heads * self.head_dim // self.n_groups,
-            self.n_groups * self.o_lora_rank,
-            n_groups=self.n_groups,
-            bias=False,
-            quant_config=quant_config,
-            return_bias=False,
-            prefix=f"{prefix}.wo_a",
-        )
-        self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = self.n_local_groups
-        self.wo_b = RowParallelLinear(
-            self.n_groups * self.o_lora_rank,
-            self.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            return_bias=False,
-            prefix=f"{prefix}.wo_b",
-        )
 
         # Initialize rotary embedding before the indexer/compressor consume it.
         self.rotary_emb = build_deepseek_v4_rope(
@@ -301,7 +250,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             max_position_embeddings=config.max_position_embeddings,
             compress_ratio=self.compress_ratio,
         )
-        self.indexer_rotary_emb = self.rotary_emb
         self.topk_indices_buffer = topk_indices_buffer
 
         self.indexer = None
@@ -327,12 +275,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
         self.aux_stream_list = aux_stream_list
-        # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
-        # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
-        # before post-GEMM starts.
-        self.ln_events = [torch.cuda.Event() for _ in range(4)]
 
-        assert cache_config is not None, "DeepseekV4 attention requires cache_config"
+        assert cache_config is not None, "Compressed attention requires cache_config"
         # ---- Attention / KV-cache setup ----
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens
@@ -431,16 +375,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
             from vllm.utils.import_utils import has_cutedsl
 
-            _FUSED_Q_KV_RMSNORM_KERNEL.register_warmup()
-
             backend_name = self.backend_cls.get_name()
             if current_platform.is_cuda():
-                from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (  # noqa: E501
-                    _FUSED_INV_ROPE_FP8_QUANT_KERNEL,
-                )
-
-                _FUSED_INV_ROPE_FP8_QUANT_KERNEL.register_warmup()
-
                 if self.compress_ratio == 128:
                     from vllm.models.deepseek_v4.sparse_mla import (
                         _BUILD_C128A_TOPK_METADATA_KERNEL,
@@ -471,6 +407,210 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
                     _COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS_KERNEL.register_warmup()
                     _BUILD_FLASHINFER_MIXED_SPARSE_INDICES_KERNEL.register_warmup()
+
+    @eager_break_during_capture
+    def _sparse_indexer_and_attn(
+        self,
+        hidden_states: torch.Tensor,
+        index_q: torch.Tensor | None,
+        index_q_scale: torch.Tensor | None,
+        index_weights: torch.Tensor | None,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        out: "torch.Tensor | QuantizedActivation",
+    ) -> None:
+        if self.indexer is not None and index_q is not None:
+            assert index_weights is not None
+            q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
+            self.indexer.indexer_op(
+                hidden_states,
+                q_quant,
+                None,
+                index_weights,
+            )
+
+        # MLA attention writes into the pre-allocated `out` buffer
+        # (see _alloc_attn_out).
+        self.forward_mqa(q, kv, positions, out)
+
+    def compress(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> None:
+        """Cache the compressed entries of the new tokens, before `attend` reads them.
+
+        For models that apply the norms and RoPE themselves (CUDA only).
+        """
+        kv_score = self.compressor.fused_wkv_wgate(hidden_states)
+        self.compressor(kv_score, positions, self.rotary_emb)
+
+    def attend(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        """Cache `kv` in the window and attend to the window and compressed history.
+
+        For models that apply the norms and RoPE themselves (CUDA only).
+
+        Args:
+            q: Queries of shape [num_tokens, n_local_heads, head_dim].
+            kv: Shared key and value of shape [num_tokens, head_dim].
+
+        Returns:
+            The attention output, in the shape of `q`.
+
+        """
+        # The insert applies RoPE, which is the identity at position 0. The attention
+        # only reads the length.
+        positions = torch.zeros(q.shape[0], dtype=torch.int64, device=q.device)
+        attn_metadata = get_forward_context().attn_metadata
+        # A profile run has no cache to insert into
+        if isinstance(attn_metadata, dict):
+            swa_metadata = cast(
+                "DeepseekSparseSWAMetadata",
+                attn_metadata[self.swa_cache_layer.prefix],
+            )
+            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                kv,
+                self.swa_cache_layer.kv_cache,
+                swa_metadata.slot_mapping,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                swa_metadata.block_size,
+                getattr(self, "_flashinfer_fp8_kv_scale", None),
+                False,
+            )
+        if missing_heads := self.padded_heads - self.n_local_heads:
+            q = F.pad(q, (0, 0, 0, missing_heads))
+        q = q.contiguous()
+        if self.kv_cache_torch_dtype == torch.float8_e4m3fn:
+            # The FP8 query scale is 1
+            fp8_max = torch.finfo(torch.float8_e4m3fn).max
+            q = q.clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+        out = kv.new_empty(kv.shape[0], self.padded_heads, self.head_dim)
+        self._sparse_indexer_and_attn(kv, None, None, None, q, kv, positions, out)
+        return out[:, : self.n_local_heads]
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        # [B, H=1, N, C] -> [B, N, C]
+        self.kv_cache = kv_cache.squeeze(1)
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return self.backend_cls
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        if (
+            self.compress_ratio <= 1
+        ):  # SWA part. Allocated separately as DeepseekV4SWACache.
+            return None
+        # fp8_ds_mla is a UE8M0 block-scaled uint8 layout and needs 576B
+        # alignment; plain bf16 / per-tensor fp8 rows use natural element-size
+        # pages.
+        uses_fp8_ds_mla_layout = self.kv_cache_dtype == "fp8_ds_mla"
+        spec = MLAAttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=self.head_dim,
+            dtype=torch.uint8 if uses_fp8_ds_mla_layout else self.kv_cache_torch_dtype,
+            tokens_per_state=self.compress_ratio,
+            cache_dtype_str=self.kv_cache_dtype,
+            alignment=576 if uses_fp8_ds_mla_layout else 512,
+            model_version="deepseek_v4",
+            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            # DeepseekV4: 448B NoPE + 128B RoPE + 8B fp8 scale = 584B per token;
+            # head_size stays semantic (512).
+            state_content_bytes=584 if uses_fp8_ds_mla_layout else None,
+        )
+        return FullAttentionManager.layer_config(spec)
+
+
+class DeepseekV4Attention(CompressedAttention):
+    """DeepseekV4 MLA attention layer.
+
+    The platform-specific parts of `CompressedAttention` and `_o_proj` are
+    provided by a subclass — `DeepseekV4FlashMLAAttention` /
+    `DeepseekV4FlashInferSM120Attention` /
+    `DeepseekV4FlashInferMLAAttention` (CUDA) or
+    `DeepseekV4ROCMAiterMLAAttention` (ROCm) — selected by the platform-specific
+    deepseek_v4 model module. The base is never instantiated directly.
+    """
+
+    @abstractmethod
+    def _o_proj(
+        self, o: "torch.Tensor | QuantizedActivation", positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
+
+        `o` is the live heads of the bf16 attention output, or the
+        QuantizedActivation of a layer whose `_alloc_attn_out` returns one.
+        """
+        raise NotImplementedError
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        topk_indices_buffer: torch.Tensor | None = None,
+        aux_stream_list: list[torch.cuda.Stream] | None = None,
+    ) -> None:
+        super().__init__(vllm_config, prefix, topk_indices_buffer, aux_stream_list)
+        config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        tp_size = get_tensor_model_parallel_world_size()
+
+        self.o_lora_rank = config.o_lora_rank
+        self.n_groups = config.o_groups
+        self.n_local_groups = self.n_groups // tp_size
+
+        self.fused_wqa_wkv = MergedColumnParallelLinear(
+            self.hidden_size,
+            [self.q_lora_rank, self.head_dim],
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.fused_wqa_wkv",
+            disable_tp=True,  # fused ReplicatedLinear
+        )
+        self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
+        self.wq_b = ColumnParallelLinear(
+            self.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wq_b",
+        )
+
+        self.kv_norm = RMSNorm(self.head_dim, self.eps)
+        self.wo_a = DeepseekV4GroupedWoA(
+            self.n_heads * self.head_dim // self.n_groups,
+            self.n_groups * self.o_lora_rank,
+            n_groups=self.n_groups,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_a",
+        )
+        self.wo_a.is_bmm = True
+        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_b = RowParallelLinear(
+            self.n_groups * self.o_lora_rank,
+            self.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_b",
+        )
+
+        self.indexer_rotary_emb = self.rotary_emb
+        # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
+        # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
+        # before post-GEMM starts.
+        self.ln_events = [torch.cuda.Event() for _ in range(4)]
+
+        if vllm_config.kernel_config.enable_jit_warmup:
+            _FUSED_Q_KV_RMSNORM_KERNEL.register_warmup()
+            if current_platform.is_cuda():
+                from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (  # noqa: E501
+                    _FUSED_INV_ROPE_FP8_QUANT_KERNEL,
+                )
+
+                _FUSED_INV_ROPE_FP8_QUANT_KERNEL.register_warmup()
 
     def forward(
         self,
@@ -696,32 +836,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         return qr_kv, kv_score, indexer_kv_score, indexer_weights
 
-    @eager_break_during_capture
-    def _sparse_indexer_and_attn(
-        self,
-        hidden_states: torch.Tensor,
-        index_q: torch.Tensor | None,
-        index_q_scale: torch.Tensor | None,
-        index_weights: torch.Tensor | None,
-        q: torch.Tensor,
-        kv: torch.Tensor,
-        positions: torch.Tensor,
-        out: "torch.Tensor | QuantizedActivation",
-    ) -> None:
-        if self.indexer is not None and index_q is not None:
-            assert index_weights is not None
-            q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
-            self.indexer.indexer_op(
-                hidden_states,
-                q_quant,
-                None,
-                index_weights,
-            )
-
-        # MLA attention writes into the pre-allocated `out` buffer
-        # (see _alloc_attn_out).
-        self.forward_mqa(q, kv, positions, out)
-
     def _fused_qnorm_rope_kv_insert(
         self,
         q: torch.Tensor,
@@ -811,39 +925,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             block_size,
         )
         return q_fp8
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
-
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        return self.backend_cls
-
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
-        if (
-            self.compress_ratio <= 1
-        ):  # SWA part. Allocated separately as DeepseekV4SWACache.
-            return None
-        # fp8_ds_mla is a UE8M0 block-scaled uint8 layout and needs 576B
-        # alignment; plain bf16 / per-tensor fp8 rows use natural element-size
-        # pages.
-        uses_fp8_ds_mla_layout = self.kv_cache_dtype == "fp8_ds_mla"
-        spec = MLAAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
-            num_kv_heads=1,
-            max_tp_shards=1,
-            head_size=self.head_dim,
-            dtype=torch.uint8 if uses_fp8_ds_mla_layout else self.kv_cache_torch_dtype,
-            tokens_per_state=self.compress_ratio,
-            cache_dtype_str=self.kv_cache_dtype,
-            alignment=576 if uses_fp8_ds_mla_layout else 512,
-            model_version="deepseek_v4",
-            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
-            # DeepseekV4: 448B NoPE + 128B RoPE + 8B fp8 scale = 584B per token;
-            # head_size stays semantic (512).
-            state_content_bytes=584 if uses_fp8_ds_mla_layout else None,
-        )
-        return FullAttentionManager.layer_config(spec)
 
 
 class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):

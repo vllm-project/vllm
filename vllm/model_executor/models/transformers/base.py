@@ -16,7 +16,6 @@
 # limitations under the License.
 """Transformers modeling backend base class."""
 
-import os
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -53,7 +52,6 @@ from vllm.model_executor.layers.attention import (
     EncoderOnlyAttention,
     MLAAttention,
 )
-from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import MoERunner, UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import (
@@ -76,11 +74,14 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.interfaces_base import VllmModel
 from vllm.model_executor.models.transformers.fuser import BaseFuser, Fusers
-from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    KVCompressor,
+    MLAFuser,
+)
 from vllm.model_executor.models.transformers.fusers.attention import (
     VLLM_ATTN_ATTR,
     VLLM_ATTN_IMPL,
-    VLLM_MLA_ATTN_IMPL,
 )
 from vllm.model_executor.models.transformers.utils import (
     attrsetter,
@@ -116,6 +117,9 @@ from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
     PerTensorScaleParameter,
 )
+from vllm.models.deepseek_v4.attention import CompressedAttention
+from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
@@ -647,11 +651,13 @@ class Base(
 
         - GLUs with a fused `MergedColumnParallelLinear` + `...AndMul`
         - Attention QKV projections with a fused `QKVParallelLinear` + split
-        - `nn.Linear` with vLLM's tensor parallel linear classes
+        - `nn.Linear` with vLLM's tensor parallel linear classes, except modules
+          with a custom forward, which are retained
         - `nn.Conv2d` / `nn.Conv3d` with vLLM's `Conv2d` / `Conv3d`
         - Vocab `nn.Embedding`s with vLLM's `VocabParallelEmbedding`
         - RMSNorm (detected from their dataflow) with vLLM's `RMSNorm`or `GemmaRMSNorm`
         - `nn.LayerNorm` with vLLM's `LayerNorm`
+        - KV compressors with a `KVCompressor` on vLLM's compressor and cache
         """
         tp_plan = self._tp_plan()
 
@@ -777,12 +783,32 @@ class Base(
             qual_name = maybe_prefix(prefix, child_name)
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
-                new_module = replace_linear_class(
-                    child_module,
-                    get_tp_style(tp_plan, qual_name),
-                    self.quant_config,
-                    prefix=qual_name,
-                )
+                style = get_tp_style(tp_plan, qual_name)
+                is_sharded = style == "colwise" and self.tp_group.world_size > 1
+                if (
+                    hasattr(child_module, "n_groups")
+                    and not list(child_module.children())
+                    and style in ("colwise", "replicate")
+                    and (is_sharded or self.quant_config is not None)
+                ):
+                    # One projection per head group, e.g. DeepSeek-V4's `o_a_proj`.
+                    # Transformers' own is faster, but can't be quantized or sharded.
+                    new_module = DeepseekV4GroupedWoA(
+                        child_module.in_features,
+                        child_module.out_features,
+                        n_groups=child_module.n_groups,
+                        bias=child_module.bias is not None,
+                        quant_config=self.quant_config,
+                        prefix=qual_name,
+                        return_bias=False,
+                        disable_tp=style == "replicate",
+                    )
+                else:
+                    new_module = replace_linear_class(
+                        child_module, style, self.quant_config, prefix=qual_name
+                    )
+                if new_module is child_module:
+                    _recursive_replace(child_module, prefix=qual_name)
             elif isinstance(child_module, (nn.Conv2d, nn.Conv3d)):
                 new_module = replace_conv_class(child_module)
             elif child_module in vocab_embeddings:
@@ -823,41 +849,61 @@ class Base(
     def _create_attention_instances(self, prefix: str = ""):
         """Create `Attention` instances to inform KV cache allocation."""
         text_config = self.text_config
-        attn_cls = self._get_attn_cls()
+        model_arch_config = self.model_config.model_arch_config
+        attn_classes = {i: self._get_attn_cls(i) for i in range(*self._pp_indices())}
+        # `[i]` is the whole-model config unless the checkpoint is heterogeneous, in
+        # which case it is this layer's own geometry.
+        arch_configs = {i: model_arch_config[i] for i in attn_classes}
 
-        # kv_lora_rank indicates that this is an MLA model
-        if getattr(text_config, "kv_lora_rank", None) is not None:
-            if attn_cls is MLAAttention:
-                text_config._attn_implementation = VLLM_MLA_ATTN_IMPL
-            else:
-                # MLA model not using MLAAttention: recompute head_size for full attn
-                qk_nope_head_dim = getattr(text_config, "qk_nope_head_dim", 0)
-                qk_rope_head_dim = getattr(text_config, "qk_rope_head_dim", 0)
-                if qk_head_dim := qk_nope_head_dim + qk_rope_head_dim:
-                    self.model_config.model_arch_config.head_size = qk_head_dim
+        # Full attention gets the latent of an MLA layer expanded for every head
+        expanded_head_sizes = {}
+        for i, attn_cls in attn_classes.items():
+            attn_module = self.get_submodule(self.attention_fusers[i][0])
+            is_mla = getattr(attn_module, "kv_lora_rank", None) is not None
+            if is_mla and issubclass(attn_cls, Attention):
+                expanded_head_sizes[i] = (
+                    attn_module.qk_nope_head_dim + attn_module.qk_rope_head_dim
+                )
+        full_layers = [i for i, c in attn_classes.items() if issubclass(c, Attention)]
+        if (
+            full_layers
+            and self.model_config.use_mla
+            and self.parallel_config.decode_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "Decode context parallelism needs every layer of an MLA model to keep "
+                f"a latent KV cache, but layers {full_layers} use full attention."
+            )
+        if len(full_layers) == len(attn_classes):
+            if expanded_head_sizes:
+                model_arch_config.head_size = max(expanded_head_sizes.values())
+            # Layers which aren't MLA by config say nothing about other pipeline ranks
+            if any(arch_configs[i].is_deepseek_mla for i in full_layers):
+                model_arch_config.is_deepseek_mla = False
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
         layer_types = getattr(text_config, "layer_types", None)
+        if (
+            full_layers
+            and self.model_config.use_mla
+            and self.vllm_config.kv_transfer_config is not None
+        ):
+            raise ValueError(
+                "KV connectors aren't supported for an MLA model whose layers "
+                f"{full_layers} use full attention."
+            )
 
-        start, end = self._pp_indices()
-
-        for i in range(start, end):
-            if i not in self.attention_fusers:
-                layer = (
-                    f"{i} ({layer_types[i]})"
-                    if layer_types and i < len(layer_types)
-                    else str(i)
-                )
-                raise ValueError(
-                    f"Layer {layer} does not dispatch through the Transformers "
-                    "attention interface and vLLM has no other way to handle it."
-                )
+        for i, attn_cls in attn_classes.items():
             attn_prefix, attn_fuser = self.attention_fusers[i]
             attn_module = self.get_submodule(attn_prefix)
 
             layer_type = layer_types[i] if layer_types else None
             # Any other type would silently run as full attention
-            if layer_type not in (None, "full_attention", "sliding_attention"):
+            if not issubclass(attn_cls, CompressedAttention) and layer_type not in (
+                None,
+                "full_attention",
+                "sliding_attention",
+            ):
                 field = FULL_ATTENTION_UP_TO.get(layer_type)
                 max_len = getattr(text_config, field, 0) if field else 0
                 if self.model_config.max_model_len > max_len:
@@ -879,9 +925,14 @@ class Base(
                     max_len,
                 )
 
-            # `[i]` is the whole-model config unless the checkpoint is
-            # heterogeneous, in which case it is this layer's own geometry.
-            arch_config = self.model_config.model_arch_config[i]
+            arch_config = arch_configs[i]
+            if i in expanded_head_sizes:
+                arch_config = replace(
+                    arch_config,
+                    is_deepseek_mla=False,
+                    head_size=expanded_head_sizes[i],
+                    total_num_kv_heads=arch_config.total_num_attention_heads,
+                )
             num_heads = self.model_config.get_num_attention_heads(
                 self.parallel_config, arch_config
             )
@@ -889,6 +940,9 @@ class Base(
             if (scale := attn_fuser.scale(attn_module)) is None:
                 # Default to Llama scale if AttentionFuser couldn't identify it
                 scale = head_size**-0.5
+            sliding_window = None
+            if layer_type == "sliding_attention":
+                sliding_window = text_config.sliding_window
 
             kwargs = dict(
                 num_heads=num_heads,
@@ -898,24 +952,26 @@ class Base(
                 prefix=maybe_prefix(prefix, f"{attn_prefix}.{VLLM_ATTN_ATTR}"),
             )
 
-            if attn_cls is MLAAttention:
-                mla_fuser = next(
-                    (f for f in self.fusers[attn_prefix] if isinstance(f, MLAFuser)),
-                    None,
+            if issubclass(attn_cls, CompressedAttention):
+                # Reads the rest from the config, like native DeepSeek-V4
+                kwargs = dict(
+                    vllm_config=self.vllm_config,
+                    prefix=kwargs["prefix"],
+                    scale=scale,
+                    topk_indices_buffer=self._topk_indices_buffer,
                 )
-                if mla_fuser is None:
-                    raise ValueError(
-                        f"Layer {i} ({attn_prefix}) did not fuse as MLA, but the rest "
-                        "of the model did, so its latent KV cache cannot be allocated."
-                    )
-                dims = get_mla_dims(self.model_config)
+            elif attn_cls is MLAAttention:
+                mla_fuser = next(
+                    f for f in self.fusers[attn_prefix] if isinstance(f, MLAFuser)
+                )
                 kwargs.update(
-                    qk_nope_head_dim=dims.qk_nope_head_dim,
-                    qk_rope_head_dim=dims.qk_rope_head_dim,
-                    v_head_dim=dims.v_head_dim,
-                    q_lora_rank=dims.q_lora_rank,
-                    kv_lora_rank=dims.kv_lora_rank,
+                    qk_nope_head_dim=attn_module.qk_nope_head_dim,
+                    qk_rope_head_dim=attn_module.qk_rope_head_dim,
+                    v_head_dim=attn_module.v_head_dim,
+                    q_lora_rank=getattr(attn_module, "q_lora_rank", None),
+                    kv_lora_rank=attn_module.kv_lora_rank,
                     kv_b_proj=attn_module.get_submodule(mla_fuser.kv_b_proj_name),
+                    sliding_window=sliding_window,
                 )
             else:
                 kwargs.update(
@@ -924,16 +980,16 @@ class Base(
                         self.parallel_config, arch_config
                     ),
                     logits_soft_cap=logits_soft_cap,
+                    per_layer_sliding_window=sliding_window,
                 )
 
-                # Handle interleaved sliding window attention
-                if layer_type == "sliding_attention":
-                    kwargs["per_layer_sliding_window"] = text_config.sliding_window
                 # Handle attention sinks
                 if (sinks := attn_fuser.sinks(attn_module)) is not None:
                     kwargs["sinks"] = sinks
 
             attn_instance = attn_cls(**kwargs)
+            if isinstance(attn_instance, CompressedAttention):
+                self._bind_compressed_attention(attn_module, attn_fuser, attn_instance)
 
             # Attach the instance to the module it serves, which is the only way it
             # is in the module tree at all: a plain dict is invisible to
@@ -949,28 +1005,83 @@ class Base(
         if any(p.endswith(f".{VLLM_ATTN_ATTR}") for p in attn_prefixes):
             self.hf_to_vllm_mapper |= NESTED_ATTN_SCALE_MAPPER
 
-    def _get_attn_cls(self) -> type[AttentionLayerBase]:
-        """Return the `Attention` class to use for this model's layers."""
+    @cached_property
+    def _topk_indices_buffer(self) -> torch.Tensor:
+        """The compressed entries selected for each token, shared by all layers."""
+        return torch.empty(
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            self.text_config.index_topk,
+            dtype=torch.int32,
+        )
+
+    def _bind_compressed_attention(
+        self, module: nn.Module, fuser: AttentionFuser, attn: CompressedAttention
+    ):
+        """Load the sinks and the compressor of `module` into `attn`."""
+        if fuser.sinks(module) is not None:
+            fuser.set_sinks(module, attn.attn_sink)
+            attn.has_sink = True
+        if attn.compressor is None:
+            return
+        compressors = [m for m in module.children() if isinstance(m, KVCompressor)]
+        if len(compressors) != 1:
+            raise ValueError(
+                f"vLLM replaces the KV compressor of {type(module).__name__}, which "
+                "needs to be a child with the Transformers kernel layer name "
+                f"`{KVCompressor.__name__}`, as DeepSeek-V4 has it from Transformers "
+                f"5.28 on. Found {len(compressors)} of them."
+            )
+        compressors[0].bind(attn)
+
+    @cached_property
+    def _is_bidirectional(self) -> bool:
+        """Whether this model's layers attend to later positions too."""
         # Some checkpoints make a decoder bidirectional in the config (gte-Qwen2)
         is_bidirectional = getattr(self.text_config, "is_causal", True) is False
         # A VLM's text model may be bidirectional over the multimodal prefix
         is_prefix_lm = self.model_config.is_multimodal_model
         has_encoder = has_bidirectional_attention(self.model) and not is_prefix_lm
-        if is_bidirectional or has_encoder:
-            return EncoderOnlyAttention
-        if self.model_config.use_mla:
-            if any(
-                isinstance(fuser, MLAFuser)
-                for fusers in self.fusers.values()
-                for fuser in fusers
-            ):
-                return MLAAttention
-            logger.warning_once(
-                "This model uses MLA but `MLAFuser` failed to match and/or fuse any "
-                "MLA attention layers. Falling back to full attention with a padded "
-                "`value` head dimension."
+        return is_bidirectional or has_encoder
+
+    def _get_attn_cls(self, layer_idx: int) -> type[AttentionLayerBase]:
+        """Return the attention class to use for layer `layer_idx`."""
+        layer_types = getattr(self.text_config, "layer_types", None) or []
+        layer_type = layer_types[layer_idx] if layer_idx < len(layer_types) else None
+        if layer_idx not in self.attention_fusers:
+            layer = f"{layer_idx} ({layer_type})" if layer_type else str(layer_idx)
+            raise ValueError(
+                f"Layer {layer} does not dispatch through the Transformers "
+                "attention interface and vLLM has no other way to handle it."
             )
-            os.environ["VLLM_MLA_DISABLE"] = "1"
+        if self._is_bidirectional:
+            return EncoderOnlyAttention
+        compress_rates = getattr(self.text_config, "compress_rates", None)
+        # The sliding window layers of these models share the KV states as well
+        if compress_rates and layer_type in (
+            "heavily_compressed_attention",
+            "sliding_attention",
+        ):
+            if not current_platform.is_cuda():
+                raise NotImplementedError(
+                    f"Layer {layer_idx} uses `{layer_type}` with compressed KV states, "
+                    "which the Transformers modeling backend only supports on CUDA."
+                )
+            from vllm.models.deepseek_v4.nvidia.compressed_attention import (
+                select_compressed_attn_cls,
+            )
+
+            return select_compressed_attn_cls(self.vllm_config)
+        attn_prefix, attn_fuser = self.attention_fusers[layer_idx]
+        if any(isinstance(fuser, MLAFuser) for fuser in self.fusers[attn_prefix]):
+            return MLAAttention
+        arch_config = self.model_config.model_arch_config[layer_idx]
+        if self.model_config.use_mla and arch_config.is_deepseek_mla:
+            logger.warning_once(
+                "This model uses MLA but `MLAFuser` failed to match and/or fuse %s. "
+                "Falling back to full attention with a padded `value` head dimension "
+                "for its layers.",
+                attn_fuser.source_cls,
+            )
         return Attention
 
     def init_parameters(self, module: nn.Module, dtype: torch.dtype | None = None):
@@ -1121,6 +1232,8 @@ class Base(
             module, shard_id = loaded_by(name) or (None, None)
             if isinstance(module, LinearBase) and shard_id is None:
                 size = module.output_size
+            elif isinstance(module, nn.Linear) and shard_id is None:
+                size = module.out_features
             elif isinstance(module, QKVParallelLinear) and isinstance(shard_id, str):
                 kv_heads = module.total_num_kv_heads
                 size = {

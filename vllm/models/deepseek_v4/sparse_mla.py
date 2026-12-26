@@ -454,10 +454,6 @@ class BuildC128ATopkMetadataKernel(
         return self.CompileKey(**compile_key_fields)
 
     def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
-        hf_config = vllm_config.model_config.hf_config
-        if getattr(hf_config, "model_type", None) != "deepseek_v4":
-            return []
-
         compress_ratio = 128
         max_model_len = vllm_config.model_config.max_model_len
         if max_model_len <= 0:
@@ -469,8 +465,8 @@ class BuildC128ATopkMetadataKernel(
         return self._trace_dispatch(self.dispatch)(
             compress_ratio=compress_ratio,
             max_compressed_tokens=max_compressed_tokens,
-            # DeepSeek V4 sparse MLA uses 256-token KV pages; C128A metadata
-            # works in compressed-token units.
+            # The backends only support 256-token KV pages; C128A metadata works in
+            # compressed-token units.
             block_size=256 // compress_ratio,
             triton_block_size=1024,
         )
