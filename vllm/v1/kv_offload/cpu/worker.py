@@ -32,7 +32,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyShutdownError,
     CopyStream,
 )
-from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.rows import HostBufferRegion, TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 if TYPE_CHECKING:
@@ -744,6 +744,17 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._load_handler = make_handler(device_to_cpu=False)
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(device_to_cpu=False)
+
+    @property
+    def cpu_rows(self) -> list[TensorRows]:
+        """Rows owned by the endpoint for this worker's CPU cache."""
+        return self._endpoint.cpu_rows
+
+    def host_buffer_regions(
+        self, max_chunk_bytes: int | None = None
+    ) -> tuple[HostBufferRegion, ...]:
+        """Host memory spans owned by this worker's endpoint."""
+        return self._endpoint.host_buffer_regions(max_chunk_bytes)
 
     def start_deferred_setup(self) -> None:
         self._endpoint.start()

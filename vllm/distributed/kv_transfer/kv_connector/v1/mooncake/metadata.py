@@ -7,6 +7,9 @@ from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.rd2h import (
+    MooncakeRD2HMetadata,
+)
 
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
@@ -38,6 +41,10 @@ class PullReqMeta:
     # A failure is sticky; still settle later peer results before releasing
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
+    # RD2H only: stage-1 pull job id and exact producer block indices. Pulls
+    # with a job id settle via RD2H worker metadata, never finished_recving.
+    rd2h_job_id: int | None = None
+    src_block_indices: list[list[int]] | None = None
     num_external_tokens: int = 0
 
 
@@ -86,6 +93,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.kv_checksums: dict[ReqId, bytes] = {}
         # D side: lease renewals to send this step, by remote P engine.
         self.lease_heartbeats: dict[EngineId, LeaseHeartbeat] = {}
+        # RD2H pulls into host DRAM and stage-2 host-to-device loads.
+        self.rd2h = MooncakeRD2HMetadata()
         self.requests: tuple[PushReqMeta, ...] = ()
         self.aborted_reqs: dict[ReqId, TransferId] = {}
         self.finished_req_ids: set[str] = set()

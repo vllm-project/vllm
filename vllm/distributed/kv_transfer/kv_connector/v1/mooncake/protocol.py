@@ -103,6 +103,13 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # RD2H pulls only (protocol_version == _PROTOCOL_VERSION_RD2H): exact
+    # logical producer block indices per transfer group, plus per-group block
+    # sizes sent with the layout so P validates block-size agreement once.
+    req_src_block_indices: dict[ReqId, list[list[int]]] = msgspec.field(
+        default_factory=dict
+    )
+    rd2h_block_sizes: list[int] = msgspec.field(default_factory=list)
 
     @property
     def worker_key(self) -> WorkerKey:

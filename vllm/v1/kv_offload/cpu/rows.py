@@ -2,9 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Where a CPU KV tensor's rows are, independent of who allocated them."""
 
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+
+
+@dataclass(frozen=True, slots=True)
+class HostBufferRegion:
+    """A contiguous span of a worker's host memory that a peer engine may
+    register with a transfer backend."""
+
+    base_addr: int
+    nbytes: int
 
 
 class TensorRows(NamedTuple):
