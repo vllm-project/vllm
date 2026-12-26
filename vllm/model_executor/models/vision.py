@@ -714,24 +714,20 @@ if HAS_TRITON:
         off11 = (hc * NUM_GRID + wc) * HIDDEN_DIM
         out_off = pid * HIDDEN_DIM
 
-        # Cast weights to output dtype so the multiply-accumulate stays
-        # in the same precision as the native PyTorch implementation.
+        # Accumulate in float32 and cast once on store to avoid precision loss
+        # and Triton interpreter bfloat16 scalar-vector multiply corruption.
         out_dtype = output_ptr.dtype.element_ty
-        w00_c = w00.to(out_dtype)
-        w01_c = w01.to(out_dtype)
-        w10_c = w10.to(out_dtype)
-        w11_c = w11.to(out_dtype)
 
         for d in tl.range(0, HIDDEN_DIM, BLOCK_D):
             cols = d + tl.arange(0, BLOCK_D)
             mask = cols < HIDDEN_DIM
 
-            e00 = tl.load(embed_ptr + off00 + cols, mask=mask)
-            e01 = tl.load(embed_ptr + off01 + cols, mask=mask)
-            e10 = tl.load(embed_ptr + off10 + cols, mask=mask)
-            e11 = tl.load(embed_ptr + off11 + cols, mask=mask)
+            e00 = tl.load(embed_ptr + off00 + cols, mask=mask).to(tl.float32)
+            e01 = tl.load(embed_ptr + off01 + cols, mask=mask).to(tl.float32)
+            e10 = tl.load(embed_ptr + off10 + cols, mask=mask).to(tl.float32)
+            e11 = tl.load(embed_ptr + off11 + cols, mask=mask).to(tl.float32)
 
-            val = w00_c * e00 + w01_c * e01 + w10_c * e10 + w11_c * e11
+            val = (w00 * e00 + w01 * e01 + w10 * e10 + w11 * e11).to(out_dtype)
 
             tl.store(output_ptr + out_off + cols, val, mask=mask)
 

@@ -121,3 +121,35 @@ def test_temporal_repeat(dtype: torch.dtype) -> None:
 
     expected = out_single.repeat(t_multi, 1)
     torch.testing.assert_close(out_multi, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton not available")
+def test_triton_interpret_bfloat16() -> None:
+    """Verify bfloat16 output stays finite and accurate under TRITON_INTERPRET=1."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import torch\n"
+        "from vllm.model_executor.models.vision import (\n"
+        "    pos_embed_interpolate_native,\n"
+        "    triton_pos_embed_interpolate,\n"
+        ")\n"
+        "torch.manual_seed(42)\n"
+        "w = torch.randn(48 * 48, 1152, device='cpu', dtype=torch.bfloat16) * 0.25\n"
+        "native = pos_embed_interpolate_native(w, 1, 4, 4, 48, 2, torch.bfloat16)\n"
+        "triton_out = triton_pos_embed_interpolate(w, 1, 4, 4, 48, 2, torch.bfloat16)\n"
+        "assert torch.isfinite(triton_out).all(), 'Found non-finite values'\n"
+        "torch.testing.assert_close(triton_out, native, atol=1e-2, rtol=1e-2)\n"
+    )
+    env = os.environ.copy()
+    env["TRITON_INTERPRET"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
