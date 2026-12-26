@@ -39,6 +39,9 @@ def make_manager(
     manager.req_states = SimpleNamespace(
         num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
+        prompt_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
+        max_seq_len=np.full(num_reqs, 1_000_000, dtype=np.int32),
+        min_num_output_tokens=np.zeros(num_reqs, dtype=np.int32),
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager.kv_cost_ms_per_token = 0.0
@@ -574,8 +577,7 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
     manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
     manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
     assert manager._batch_budget is not None
-    _, _, draft_budget = manager._batch_budget
-    assert draft_budget <= 1
+    assert manager._batch_budget.draft_budget <= 1
 
 
 @pytest.mark.parametrize(
@@ -628,8 +630,7 @@ def test_zero_budget_rebuilds_cpu_cu_num_logits():
     drafts = np.array([2, 2, 0], dtype=np.int32)
     manager.get_num_tokens(scheduled, drafts, np.arange(3))
     assert manager._batch_budget is not None
-    _, _, draft_budget = manager._batch_budget
-    assert draft_budget == 0
+    assert manager._batch_budget.draft_budget == 0
 
     scheduled_cu_num_logits = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, cu_num_logits_np = manager.compact_batch(
@@ -698,3 +699,470 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_remaining_output_cap_prevents_tail_budget_stealing(monkeypatch):
+    """Finishing requests must not steal limited draft budget from active ones."""
+    # Req "finishing" has high confidence (0.99) but only 1 output token left
+    # (cap = 0 useful drafts because the bonus token completes max_tokens).
+    # Req "active" has lower confidence (0.80) and 64 output tokens left.
+    confidences = np.array(
+        [[0.99, 0.99, 0.99, 0.99], [0.80, 0.80, 0.80, 0.80]], dtype=np.float32
+    )
+    # Verify costs allow 4 drafts cleanly (total 6 tokens) then cliff sharply.
+    verify_cost_ms = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 100.0, 100.0, 100.0])
+    manager = make_manager(confidences, verify_cost_ms)
+    manager.req_states.req_id_to_index = {"finishing": 0, "active": 1}
+    manager.req_states.prompt_len = SimpleNamespace(
+        np=np.array([10, 10], dtype=np.int32)
+    )
+    manager.req_states.max_seq_len = np.array([20, 84], dtype=np.int32)
+    manager.req_states.min_num_output_tokens = np.array([9, 10], dtype=np.int32)
+
+    num_tokens = manager.get_num_tokens(
+        np.array([5, 5], dtype=np.int32),
+        np.array([4, 4], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [0, 4]
+    assert manager._batch_budget.num_non_draft_tokens.tolist() == [1, 1]
+    assert manager._batch_budget.draft_budget == 4
+    assert num_tokens == 6
+
+    # Reallocation keeps finishing at 0 and grants all 4 slots to active, while
+    # returning CPU-known admitted counts for batch-sharded sampling with ZERO
+    # D2H copy or event synchronization when all eligible drafts are admitted.
+    manager._confidence_probs = torch.from_numpy(confidences)
+    manager._batch_draft_capacity = torch.empty(2, dtype=torch.int32)
+    manager._num_non_draft_tokens = torch.empty(2, dtype=torch.int32)
+    manager._cu_num_logits = torch.empty(3, dtype=torch.int32)
+    manager.query_start_loc = torch.empty(3, dtype=torch.int32)
+    manager._draft_survival = None
+    manager._copy_admitted_drafts_to_host = True
+    manager._admitted_drafts_cpu = torch.empty(2, dtype=torch.int32)
+
+    def _forbid_sync():
+        raise AssertionError("Unexpected GPU sync when CPU-known eligible drafts fit")
+
+    manager._admitted_drafts_event = SimpleNamespace(
+        record=_forbid_sync, synchronize=_forbid_sync
+    )
+    manager._copy_stream = SimpleNamespace(wait_stream=lambda s: _forbid_sync())
+    manager.req_states.device = torch.device("cpu")
+    monkeypatch.setattr(
+        adaptive_module,
+        "async_tensor_h2d",
+        lambda array, *, out: out.copy_(torch.from_numpy(array)),
+    )
+
+    cu_num_logits, query_start_loc, total_drafts, admitted = manager.reallocate_drafts(
+        torch.arange(2)
+    )
+    assert total_drafts == 4
+    assert cu_num_logits.tolist() == [0, 1, 6]
+    assert query_start_loc.tolist() == [0, 1, 6]
+    assert admitted is not None
+    assert admitted.wait().tolist() == [0, 4]
+
+
+@pytest.mark.parametrize(
+    ("remaining_output", "expected_cap"),
+    [(1, 0), (2, 1), (3, 2), (5, 4), (10, 4)],
+)
+def test_remaining_output_cap_exact_boundaries(remaining_output, expected_cap):
+    """Per-request draft eligibility matches clamp(remaining - bonus, 0, K)."""
+    confidences = np.array([[0.95, 0.95, 0.95, 0.95]], dtype=np.float32)
+    verify_cost_ms = np.ones(10)
+    manager = make_manager(confidences, verify_cost_ms)
+    manager.req_states.req_id_to_index = {"req": 0}
+    manager.req_states.prompt_len = SimpleNamespace(np=np.array([16], dtype=np.int32))
+    manager.req_states.max_seq_len = np.array(
+        [16 + 10], dtype=np.int32
+    )  # max_tokens = 10
+    manager.req_states.min_num_output_tokens = np.array(
+        [10 - remaining_output], dtype=np.int32
+    )
+
+    num_tokens = manager.get_num_tokens(
+        np.array([5], dtype=np.int32),
+        np.array([4], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [expected_cap]
+    assert manager._batch_budget.num_non_draft_tokens.tolist() == [1]
+    assert manager._batch_budget.draft_budget == expected_cap
+    assert num_tokens == 1 + expected_cap
+
+
+def test_scheduler_min_num_output_tokens_conservative_under_async():
+    """Async placeholders count only guaranteed bonus tokens, not optimistic drafts."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.num_sampled_tokens_per_step = 1
+
+    # Synchronous: no placeholders -> exact confirmed output count.
+    sync_req = SimpleNamespace(
+        num_output_tokens=4,
+        num_output_placeholders=0,
+        num_output_placeholder_steps=0,
+        max_tokens=10,
+    )
+    assert sched._min_num_output_tokens(sync_req) == 4
+
+    # Async with 1 in-flight step of K=5 (6 optimistic placeholders): even if
+    # all 5 drafts are rejected, at least 1 bonus token is guaranteed -> 4+1=5
+    # (NOT optimistic 4+6=10 which would falsely zero out the next step's cap).
+    async_req = SimpleNamespace(
+        num_output_tokens=4,
+        num_output_placeholders=6,
+        num_output_placeholder_steps=1,
+        max_tokens=10,
+    )
+    assert sched._min_num_output_tokens(async_req) == 5
+    # Remaining conservative output is 10 - 5 = 5 -> max useful drafts = 4.
+    assert not sched._drafts_unused(
+        SimpleNamespace(
+            num_tokens=20,
+            num_output_tokens=4,
+            num_output_placeholders=6,
+            num_output_placeholder_steps=1,
+            max_tokens=10,
+        ),
+        num_computed_tokens=20,
+        num_new_tokens=6,
+    )
+
+
+def test_remaining_output_cap_prefix_cache_resume_and_stop_tokens():
+    """Prefix caching, preemption resume, and stop tokens preserve exact caps."""
+    from vllm.v1.worker.gpu.states import RequestState
+
+    req_states = RequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=4,
+        vocab_size=128,
+        device=torch.device("cpu"),
+    )
+    # Fresh prefix-cached request: 8/10 prompt tokens cached, 0 outputs so far,
+    # max_tokens=3 -> remaining=3 -> max useful drafts=2.
+    req_states.add_request(
+        req_id="prefix_hit",
+        prompt_len=10,
+        all_token_ids=list(range(10)),
+        num_computed_tokens=8,
+        max_tokens=3,
+    )
+    # Preempted/resumed request: 10 prompt + 6 already-emitted outputs,
+    # max_tokens=8 -> remaining=2 -> max useful drafts=1.
+    req_states.add_request(
+        req_id="resumed",
+        prompt_len=10,
+        all_token_ids=list(range(16)),
+        num_computed_tokens=0,
+        max_tokens=8,
+    )
+    assert (
+        req_states.min_num_output_tokens[req_states.req_id_to_index["prefix_hit"]] == 0
+    )
+    assert req_states.min_num_output_tokens[req_states.req_id_to_index["resumed"]] == 6
+
+    confidences = np.full((4, 4), 0.95, dtype=np.float32)
+    verify_cost_ms = np.ones(32)
+    manager = make_manager(confidences, verify_cost_ms)
+    manager.req_states = req_states
+    req_states.num_computed_tokens_np[req_states.req_id_to_index["prefix_hit"]] = 10
+    req_states.num_computed_tokens_np[req_states.req_id_to_index["resumed"]] = 16
+
+    # Unverified draft token IDs (e.g., EOS/stop tokens like 2) must never
+    # pre-truncate the verification budget; only deterministic max_tokens caps it.
+    slots = np.array(
+        [
+            req_states.req_id_to_index["prefix_hit"],
+            req_states.req_id_to_index["resumed"],
+        ],
+        dtype=np.int32,
+    )
+    num_tokens = manager.get_num_tokens(
+        np.array([5, 5], dtype=np.int32),
+        np.array([4, 4], dtype=np.int32),
+        slots,
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [2, 1]
+    assert manager._batch_budget.num_non_draft_tokens.tolist() == [1, 1]
+    assert manager._batch_budget.draft_budget == 3
+    assert num_tokens == 5
+
+
+def test_max_seq_len_clamps_max_model_len_and_int32_overflow():
+    """Large max_tokens clamps to max_model_len without int32 overflow."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.states import RequestState
+
+    sp = SamplingParams(max_tokens=(1 << 31) - 1, ignore_eos=True, stop_token_ids=[2])
+    req_states = RequestState(
+        max_num_reqs=2,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=4,
+        vocab_size=128,
+        device=torch.device("cpu"),
+    )
+    req_states.add_request(
+        req_id="long_req",
+        prompt_len=32,
+        all_token_ids=list(range(32)),
+        num_computed_tokens=32,
+        max_tokens=sp.max_tokens,
+    )
+    idx = req_states.req_id_to_index["long_req"]
+    assert int(req_states.max_seq_len[idx]) == 64
+
+    confidences = np.full((2, 4), 0.95, dtype=np.float32)
+    manager = make_manager(confidences, np.ones(16))
+    manager.req_states = req_states
+
+    # Well before max_model_len: stop_token_ids=[2] in drafts must not truncate.
+    req_states.min_num_output_tokens[idx] = 10
+    manager.get_num_tokens(
+        np.array([5], dtype=np.int32),
+        np.array([4], dtype=np.int32),
+        np.array([idx], dtype=np.int32),
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [4]
+
+    # 2 tokens remaining before max_model_len=64 -> max useful drafts = 1.
+    req_states.min_num_output_tokens[idx] = 30
+    manager.get_num_tokens(
+        np.array([5], dtype=np.int32),
+        np.array([4], dtype=np.int32),
+        np.array([idx], dtype=np.int32),
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [1]
+
+
+def test_e2e_cached_request_data_to_runner_update_and_av_cap(monkeypatch):
+    """CachedRequestData.min_num_output_tokens propagates from Scheduler to AV."""
+    from vllm.v1.core.sched.output import CachedRequestData
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.states import RequestState
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.num_sampled_tokens_per_step = 1
+    req_states = RequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=4,
+        vocab_size=128,
+        device=torch.device("cpu"),
+    )
+    req_states.add_request(
+        req_id="r0",
+        prompt_len=10,
+        all_token_ids=list(range(10)),
+        num_computed_tokens=10,
+        max_tokens=10,
+    )
+
+    # Async step with 7 confirmed outputs + 1 in-flight step (5 optimistic
+    # placeholders): conservative min_num_output_tokens = 8 (remaining=2 -> cap=1).
+    async_req = SimpleNamespace(
+        num_output_tokens=7,
+        num_output_placeholders=5,
+        num_output_placeholder_steps=1,
+        max_tokens=10,
+    )
+    min_out = sched._min_num_output_tokens(async_req)
+    assert min_out == 8
+
+    cached = CachedRequestData(
+        req_ids=["r0"],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[18],
+        num_output_tokens=[7],
+        min_num_output_tokens=[min_out],
+    )
+    assert "min_num_output_tokens=[8]" in cached.anon_repr()
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.req_states = req_states
+    runner.block_tables = SimpleNamespace(append_block_ids=lambda *a, **kw: None)
+    runner.kv_block_zeroer = None
+    sched_out = SimpleNamespace(
+        scheduled_cached_reqs=cached,
+        new_block_ids_to_zero=[],
+        kv_cache_block_copies=None,
+    )
+    runner.update_requests(sched_out)
+    assert int(req_states.min_num_output_tokens[req_states.req_id_to_index["r0"]]) == 8
+
+    manager = make_manager(np.full((4, 4), 0.95, dtype=np.float32), np.ones(16))
+    manager.req_states = req_states
+    r0_slot = np.array([req_states.req_id_to_index["r0"]], dtype=np.int32)
+    num_tokens = manager.get_num_tokens(
+        np.array([5], dtype=np.int32), np.array([4], dtype=np.int32), r0_slot
+    )
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [1]
+    assert num_tokens == 2
+
+    # Next step after all 4 drafts rejected: confirmed=8, 0 in-flight -> min_out=8,
+    # still conservative and accurate.
+    cached_next = CachedRequestData(
+        req_ids=["r0"],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[18],
+        num_output_tokens=[8],
+        min_num_output_tokens=[8],
+    )
+    runner.update_requests(
+        SimpleNamespace(
+            scheduled_cached_reqs=cached_next,
+            new_block_ids_to_zero=[],
+            kv_cache_block_copies=None,
+        )
+    )
+    assert (
+        manager.get_num_tokens(
+            np.array([5], dtype=np.int32), np.array([4], dtype=np.int32), r0_slot
+        )
+        == 2
+    )
+
+
+def test_compact_batch_respects_eligible_draft_caps_and_preserves_logits_bound():
+    """compact_batch must never assign proxy draft tokens to finishing requests
+    capped to 0 remaining drafts, nor exceed any request's eligible cap, while
+    preserving raw cu_num_logits_np whenever draft_budget > 0 for BatchSharder."""
+    from vllm.v1.worker.gpu.states import RequestState
+
+    req_states = RequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=4,
+        vocab_size=128,
+        device=torch.device("cpu"),
+    )
+    # r0: remaining = 1 -> eligible cap = 0 (finishing);
+    # r1: remaining = 2 -> eligible cap = 1;
+    # r2: remaining = 10 -> eligible cap = 4.
+    for req_id, max_toks, min_out in (("r0", 5, 4), ("r1", 6, 4), ("r2", 14, 4)):
+        req_states.add_request(
+            req_id=req_id,
+            prompt_len=4,
+            all_token_ids=[1, 2, 3, 4],
+            num_computed_tokens=4,
+            max_tokens=max_toks,
+        )
+        idx = req_states.req_id_to_index[req_id]
+        req_states.min_num_output_tokens[idx] = min_out
+
+    # Steep verify cost after budget 3 forces draft_budget = 3 < eligible_total (5).
+    verify_costs = np.array(
+        [
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+        ],
+        dtype=np.float64,
+    )
+    manager = make_manager(np.full((4, 4), 0.95, dtype=np.float32), verify_costs)
+    manager.req_states = req_states
+    slots = np.array(
+        [req_states.req_id_to_index[r] for r in ("r0", "r1", "r2")], dtype=np.int32
+    )
+    num_scheduled = np.array([5, 5, 5], dtype=np.int32)
+    num_drafts = np.array([4, 4, 4], dtype=np.int32)
+    raw_cu_logits = np.array([0, 5, 10, 15], dtype=np.int32)
+
+    num_tokens = manager.get_num_tokens(num_scheduled, num_drafts, slots)
+    assert num_tokens == 6  # 3 non-draft + 3 budget
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [0, 1, 4]
+    assert manager._batch_budget.draft_budget == 3
+
+    compacted, cu_logits = manager.compact_batch(
+        num_drafts, num_scheduled, raw_cu_logits
+    )
+    # r0 gets 0 drafts (1 total), r1 capped at 1 (2 total), r2 gets 2 (3 total).
+    assert compacted.tolist() == [1, 2, 3]
+    assert np.array_equal(cu_logits, raw_cu_logits)
+
+
+def test_prefill_placeholder_drafts_excluded_from_eligible_budget():
+    """Fresh 1-token prompts padded with placeholder drafts for FULL graphs
+    must have 0 eligible drafts so CPU proxy query_start_loc matches GPU
+    admission and never aliases rows across adjacent requests."""
+    from vllm.v1.worker.gpu.states import RequestState
+
+    req_states = RequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=2,
+        vocab_size=128,
+        device=torch.device("cpu"),
+    )
+    # A (slot 0): finishing decode (remaining=1 -> cap=0).
+    # B (slot 1), C (slot 2): fresh 1-token prompts (computed=0 < prefill=1)
+    # with scheduler-padded placeholder drafts scheduled_drafts=[2, 2, 2].
+    req_states.add_request(
+        "A",
+        prompt_len=4,
+        all_token_ids=[1, 2, 3, 4],
+        num_computed_tokens=4,
+        max_tokens=5,
+    )
+    req_states.min_num_output_tokens[req_states.req_id_to_index["A"]] = 4
+    req_states.add_request(
+        "B", prompt_len=1, all_token_ids=[5], num_computed_tokens=0, max_tokens=16
+    )
+    req_states.add_request(
+        "C", prompt_len=1, all_token_ids=[6], num_computed_tokens=0, max_tokens=16
+    )
+
+    verify_costs = np.ones(16, dtype=np.float64)
+    manager = make_manager(np.full((4, 2), 0.95, dtype=np.float32), verify_costs)
+    manager.req_states = req_states
+    slots = np.array(
+        [req_states.req_id_to_index[r] for r in ("A", "B", "C")], dtype=np.int32
+    )
+    num_scheduled = np.array([3, 3, 3], dtype=np.int32)
+    num_drafts = np.array([2, 2, 2], dtype=np.int32)
+    raw_cu_logits = np.array([0, 3, 6, 9], dtype=np.int32)
+
+    num_tokens = manager.get_num_tokens(num_scheduled, num_drafts, slots)
+    assert num_tokens == 3
+    assert manager._batch_budget is not None
+    assert manager._batch_budget.eligible_drafts.tolist() == [0, 0, 0]
+    assert manager._batch_budget.draft_budget == 0
+    compacted, cu_logits = manager.compact_batch(
+        num_drafts, num_scheduled, raw_cu_logits
+    )
+    assert compacted.tolist() == [1, 1, 1]
+    assert cu_logits.tolist() == [0, 1, 2, 3]
