@@ -294,6 +294,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 request.transcript_mode, self.model_config
             )
 
+        if self.task_type == "translate" and request.to_language is not None:
+            validate_target = getattr(
+                self.model_cls, "validate_translation_target", None
+            )
+            if validate_target is not None:
+                validate_target(request.to_language)
+
         # Run cpu intensive preprocess step in a separate thread pool executor.
         chunks, duration = await self._decode_and_chunk_speech_async(audio_data)
 
