@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 CONSTANT = 1e-5
 INF_VAL = 10000.0
+_DITHER_CHUNK_SIZE = 16384
 
 
 class FilterbankFeatures(nn.Module):
@@ -178,9 +179,6 @@ class FilterbankFeatures(nn.Module):
         self.window = self.window.to(dtype=torch.bfloat16)
         self.fb = self.fb.to(dtype=torch.bfloat16)
 
-        self.generator = torch.Generator(device=device)
-        self.generator.manual_seed(0)
-
     @torch._dynamo.disable
     def stft(self, x):
         # disable autocast to get full range of stft values
@@ -335,16 +333,31 @@ class FilterbankFeatures(nn.Module):
             seq_len == 0, torch.zeros_like(seq_len_unfixed), seq_len_unfixed
         )
 
+        # use dither for inference as well
+        if self.dither > 0 and (max_samples := x.shape[1]) > 0:
+            generator = torch.Generator(device=x.device)
+            generator.manual_seed(0)
+            num_chunks = (max_samples + _DITHER_CHUNK_SIZE - 1) // _DITHER_CHUNK_SIZE
+            noise = torch.cat(
+                [
+                    torch.randn(
+                        _DITHER_CHUNK_SIZE,
+                        dtype=x.dtype,
+                        device=x.device,
+                        generator=generator,
+                    )
+                    for _ in range(num_chunks)
+                ]
+            )[:max_samples]
+            timemask = torch.arange(max_samples, device=x.device).unsqueeze(
+                0
+            ) < seq_len_time.unsqueeze(1)
+            x = x + torch.where(timemask, self.dither * noise, 0.0)
+
         if self.stft_pad_amount is not None:
             x = torch.nn.functional.pad(
                 x.unsqueeze(1), (self.stft_pad_amount, self.stft_pad_amount), "constant"
             ).squeeze(1)
-
-        # use dither for inference as well
-        if self.dither > 0:
-            x += self.dither * torch.randn(
-                x.shape, dtype=x.dtype, device=x.device, generator=self.generator
-            )
 
         # do preemphasis
         if self.preemph is not None:

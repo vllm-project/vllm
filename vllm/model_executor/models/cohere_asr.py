@@ -3435,9 +3435,6 @@ class CohereAsrForConditionalGeneration(
             else:
                 extractor = CohereASRProcessingInfo._v1_feature_extractor(self.config)
             module = extractor.filterbank.to(device)
-            # Dither noise must be drawn on the device.
-            module.generator = torch.Generator(device=device)
-            module.generator.manual_seed(0)
             self.__dict__["_log_mel"] = module
         return module
 
