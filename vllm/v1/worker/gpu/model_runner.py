@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Container, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -1506,9 +1506,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        prefilling_req_ids: set[str] = set()
+        if self.decode_query_len > 1 and len(draft_tokens) < num_reqs:
+            # A prompt can be as long as a decode, so length alone can't order
+            # them. Rows with drafts lead regardless and need no lookup.
+            req_states = self.req_states
+            for req_id in num_tokens_per_req:
+                if not draft_tokens.get(req_id):
+                    idx = req_states.req_id_to_index[req_id]
+                    num_computed = req_states.num_computed_prefill_tokens[idx]
+                    if num_computed < req_states.prefill_len.np[idx]:
+                        prefilling_req_ids.add(req_id)
+
         # batch_idx -> req_id
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
+            num_tokens_per_req, draft_tokens, self.decode_query_len, prefilling_req_ids
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -2832,11 +2844,13 @@ def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],
     draft_tokens: dict[str, list[int]],
     decode_query_len: int,
+    prefilling_req_ids: Container[str] = (),
 ) -> list[str]:
     # Order verification/decode -> short_extend -> prefill;
     # split_decodes_and_prefills relies on decode-like requests leading.
     key = lambda r: (
         not draft_tokens.get(r),
+        r in prefilling_req_ids,
         (num := num_tokens_per_req[r]) != decode_query_len,
         num,
     )
