@@ -1020,6 +1020,79 @@ def test_undeclared_mamba_state_is_unverified_across_tp_sizes(caplog_vllm):
     assert "a group holds other layers, dtypes or states" in caplog_vllm.text
 
 
+def _producer_scheduler(num_speculative_tokens: int | None = None):
+    config = create_vllm_config(
+        kv_role="kv_producer", num_speculative_tokens=num_speculative_tokens
+    )
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.enable_kv_checksum = True
+    return create_scheduler(config, num_blocks=NUM_BLOCKS)
+
+
+@pytest.mark.cpu_test
+def test_resumed_producers_checksum_current_prompt_blocks():
+    """One producer recomputes the prompt and the other reuses it after preemption."""
+    scheduler = _producer_scheduler()
+    requests = [
+        create_request(
+            num_tokens=BLOCK_SIZE, common_prefix_len=BLOCK_SIZE, max_tokens=3
+        )
+        for _ in range(2)
+    ]
+    for request in requests:
+        request.kv_transfer_params = {"do_remote_decode": True}
+        scheduler.add_request(request)
+
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, create_model_runner_output(requests))
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    resumed = scheduler.schedule()
+    # Both replay one sampled token. Only the first recomputes the prompt.
+    assert sorted(resumed.num_scheduled_tokens.values()) == [1, BLOCK_SIZE + 1]
+    checksums = resumed.kv_checksum_scheduled
+    assert checksums is not None
+    assert set(checksums.reqs_to_send) == {req.request_id for req in requests}
+    for request in requests:
+        req_id = request.request_id
+        (block_ids,) = scheduler.kv_cache_manager.get_block_ids(req_id)
+        assert checksums.reqs_to_send[req_id] == KVChecksumBlocks(
+            BLOCK_SIZE, {0: (0, block_ids[:1])}
+        )
+
+    scheduler.update_from_output(resumed, create_model_runner_output(requests))
+    assert scheduler.schedule().kv_checksum_scheduled is None
+
+
+@pytest.mark.cpu_test
+def test_producer_checksum_excludes_speculative_padding():
+    """A prefix hit leaves one prompt token and three speculative slots."""
+    scheduler = _producer_scheduler(num_speculative_tokens=3)
+    prefix = 2 * BLOCK_SIZE
+    warmup = create_request(num_tokens=prefix, common_prefix_len=prefix, max_tokens=1)
+    scheduler.add_request(warmup)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, create_model_runner_output([warmup]))
+
+    request = create_request(
+        num_tokens=prefix + 1, common_prefix_len=prefix, do_remote_decode=True
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    req_id = request.request_id
+    assert output.num_scheduled_tokens[req_id] == 4
+    assert len(output.scheduled_spec_decode_tokens[req_id]) == 3
+
+    group = KVChecksumGroup(0, [(1, 0)], np.ones((3, 1), dtype=np.uint64))
+    record = KVChecksumRecord((0, 0, 0), {req_id: {0: group}}, frozenset(), {0: 7})
+    result = create_model_runner_output([request])
+    result.kv_connector_output = KVConnectorOutput(kv_checksums=[record])
+    (finished,) = scheduler.update_from_output(output, result)[0].outputs
+    assert finished.kv_transfer_params is not None
+    data = base64.b64decode(finished.kv_transfer_params[KV_TRANSFER_PARAMS_KEY])
+    assert KVChecksumPayload.from_bytes(data).num_tokens == request.num_prompt_tokens
+
+
 @_NEEDS_TRITON
 def test_load_from_a_cache_tier_is_not_checksummed(monkeypatch):
     """A consumer request whose KV is loaded from a cache tier (e.g. by an

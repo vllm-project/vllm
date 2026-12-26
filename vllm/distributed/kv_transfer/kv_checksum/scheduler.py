@@ -310,20 +310,27 @@ class KVChecksumScheduler:
         Call this before the connector's `build_connector_meta`, and before
         the scheduler advances `num_computed_tokens`.
         """
+        # A resumed producer can load the entire prompt into different blocks.
+        for req_id in scheduler_output.preempted_req_ids or ():
+            self._sends.pop(req_id, None)
+
         reqs_to_send: dict[str, KVChecksumBlocks] = {}
         for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
             request = requests[req_id]
+            prompt_tokens = request.num_prompt_tokens
             num_computed = request.num_computed_tokens
-            num_tokens = num_computed + num_scheduled
-            # Only the step that finishes the prompt.
-            if not num_computed < request.num_prompt_tokens <= num_tokens:
+            if num_computed + num_scheduled < prompt_tokens:
                 continue
             params = request.kv_transfer_params
-            if params and params.get("do_remote_decode"):
+            if (
+                params
+                and params.get("do_remote_decode")
+                and (num_computed < prompt_tokens or req_id not in self._sends)
+            ):
+                # A resumed prefill can also replay generated tokens.
                 blocks = self._blocks(
-                    self._kv_cache_manager.get_blocks(req_id), 0, num_tokens
+                    self._kv_cache_manager.get_blocks(req_id), 0, prompt_tokens
                 )
-                # A new prefill (after a preemption) replaces an earlier one.
                 self._sends[req_id] = _Pending(blocks)
                 reqs_to_send[req_id] = blocks
         if reqs_to_send or self._reqs_to_recv:
