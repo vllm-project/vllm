@@ -5,6 +5,8 @@
 import ctypes
 import ctypes.util
 import os
+import subprocess
+import sys
 from ctypes import (
     POINTER,
     Structure,
@@ -113,6 +115,48 @@ CUfileHandle_t = c_void_p
 
 _lib: ctypes.CDLL | None = None
 
+_CUFILE_PROBE_SCRIPT = (
+    "import ctypes, sys\n"
+    "class _CUfileError(ctypes.Structure):\n"
+    "    _fields_ = [('err', ctypes.c_int), ('cu_err', ctypes.c_int)]\n"
+    "lib = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL, use_errno=True)\n"
+    "fn = getattr(lib, 'cuFileGetVersion', None)\n"
+    "if fn is not None:\n"
+    "    fn.restype = _CUfileError\n"
+    "    fn.argtypes = [ctypes.POINTER(ctypes.c_int)]\n"
+    "    fn(ctypes.byref(ctypes.c_int()))\n"
+)
+_CUFILE_PROBE_TIMEOUT_S = 5.0
+
+
+def _probe_libcufile(lib_path: str) -> None:
+    """Run cuFileGetVersion in a child process to catch exit(1) stub shims.
+
+    Some CUDA-compat shims (e.g. T-Head PPU SDK 2.1.0 libcufile.so.0) export
+    all cuFile symbols but terminate the process with exit(1) on call instead
+    of returning a CUfileError_t.
+    """
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _CUFILE_PROBE_SCRIPT, lib_path],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=_CUFILE_PROBE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"libcufile ({lib_path!r}) timed out after "
+            f"{_CUFILE_PROBE_TIMEOUT_S}s during cuFileGetVersion probe."
+        ) from e
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(
+            f"libcufile ({lib_path!r}) exited with code {proc.returncode} "
+            f"during cuFileGetVersion probe: {detail!r}. "
+            "The library may be an unsupported stub shim."
+        )
+
 
 def _get_lib() -> ctypes.CDLL:
     global _lib
@@ -124,15 +168,19 @@ def _get_lib() -> ctypes.CDLL:
     if lib_path is None:
         for candidate in ("libcufile.so.0", "libcufile.so"):
             try:
-                _lib = ctypes.CDLL(candidate, mode=ctypes.RTLD_GLOBAL, use_errno=True)
-                return _lib
+                lib = ctypes.CDLL(candidate, mode=ctypes.RTLD_GLOBAL, use_errno=True)
             except OSError:
                 continue
+            _probe_libcufile(candidate)
+            _lib = lib
+            return _lib
         raise OSError(
             "Cannot find libcufile.so. Ensure nvidia-cufile is installed "
             "and the library is on LD_LIBRARY_PATH."
         )
-    _lib = ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL, use_errno=True)
+    lib = ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL, use_errno=True)
+    _probe_libcufile(lib_path)
+    _lib = lib
     return _lib
 
 
