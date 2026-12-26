@@ -21,6 +21,7 @@ if not (
         allow_module_level=True,
     )
 
+from vllm.model_executor.layers.mamba.ops import gdn_chunk  # noqa: E402
 from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (  # noqa: E402
     chunk_gated_delta_rule_cutedsl,
     prepare_metadata_cutedsl,
@@ -39,8 +40,12 @@ from vllm.third_party.flash_linear_attention.ops.index import (  # noqa: E402
 @pytest.mark.parametrize("num_seqs", [1, 5, 257])
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_gdn_chunk_cutedsl_correctness(
-    num_seqs: int, state_dtype: torch.dtype, num_v_heads: int
+    num_seqs: int,
+    state_dtype: torch.dtype,
+    num_v_heads: int,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    monkeypatch.setattr(gdn_chunk, "gdn_chunk_available", lambda device_id=0: False)
     rng_cpu = torch.Generator("cpu").manual_seed(1234)
     rng = torch.Generator("cuda").manual_seed(2345)
 
@@ -201,8 +206,11 @@ def test_gdn_chunk_cutedsl_correctness(
     assert buffer_state_error.max().item() == 0
 
 
-def test_gdn_chunk_cutedsl_correlated_keys_stability():
+def test_gdn_chunk_cutedsl_correlated_keys_stability(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Cover a KKT block where three BF16 Newton rounds diverge."""
+    monkeypatch.setattr(gdn_chunk, "gdn_chunk_available", lambda device_id=0: False)
     total_tokens = 64
     num_k_heads = 4
     num_v_heads = 8

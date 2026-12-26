@@ -11,6 +11,7 @@
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops import gdn_chunk
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
@@ -118,6 +119,11 @@ def recompute_w_u_fwd(
     BV = 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
+    if gdn_chunk.recompute_wu_supported(
+        k, v, beta, g_cumsum, A, w, u, cu_seqlens, chunk_indices
+    ):
+        gdn_chunk.recompute_wu(k, v, beta, g_cumsum, A, w, u, cu_seqlens, chunk_indices)
+        return w, u
     args = dict(
         k=k,
         v=v,

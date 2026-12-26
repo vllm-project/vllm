@@ -12,6 +12,7 @@
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops import gdn_chunk
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -184,6 +185,16 @@ def chunk_fwd_o(
         o = core_attn_out[: v.numel()].view(*v.shape)
     else:
         o = torch.empty_like(v)
+
+    # Triton lowers tl.dot to scalar FMA on low-smem devices; use the WMMA
+    # CUDA kernel for the Qwen4 GDN layout and keep Triton for everything else.
+    if gdn_chunk.chunk_fwd_o_supported(
+        q, k, v, h, g, o, cu_seqlens, chunk_indices, chunk_size=BT
+    ):
+        gdn_chunk.chunk_fwd_o(
+            q, k, v, h, g, o, cu_seqlens, chunk_indices, scale, chunk_size=BT
+        )
+        return o
 
     args = dict(
         q=q,

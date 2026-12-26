@@ -686,6 +686,25 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor w_down) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_GDN_CHUNK
+  // Native GDN chunk kernels; impl registrations are in csrc/gdn/gdn_chunk.cu.
+  ops.def(
+      "gdn_kkt_fwd(Tensor! A, Tensor k, Tensor beta, Tensor g, "
+      "Tensor cu_seqlens, Tensor chunk_indices) -> ()");
+  ops.def(
+      "gdn_recompute_wu(Tensor! w, Tensor! u, Tensor k, Tensor v, "
+      "Tensor beta, Tensor g, Tensor A, Tensor cu_seqlens, "
+      "Tensor chunk_indices) -> ()");
+  ops.def(
+      "gdn_chunk_o(Tensor! o, Tensor q, Tensor k, Tensor v, Tensor h, "
+      "Tensor g, Tensor cu_seqlens, Tensor chunk_indices, float scale) -> ()");
+  ops.def(
+      "gdn_delta_h(Tensor! h, Tensor! v_new, Tensor? initial_state, "
+      "Tensor(a!)? final_state, Tensor k, Tensor w, Tensor u, Tensor g, "
+      "Tensor cu_seqlens, Tensor chunk_offsets, Tensor chunk_indices, "
+      "Tensor(c!)? checkpoint_state, Tensor? checkpoint_offsets) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.def(
       "kimi_k3_attn_res("

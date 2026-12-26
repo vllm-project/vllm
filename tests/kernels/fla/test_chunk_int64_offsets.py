@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from vllm.model_executor.layers.mamba.ops import gdn_chunk
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h,
@@ -25,12 +26,32 @@ def _skip_if_low_memory(need: int) -> None:
 
 
 @torch.inference_mode()
-def test_chunk_delta_h_int64_seq_offset():
+@pytest.mark.parametrize("use_native", [False, True])
+def test_chunk_delta_h_int64_seq_offset(
+    monkeypatch: pytest.MonkeyPatch, use_native: bool
+):
     """A later sequence's start offsets need int64.
 
     The second sequence starts at token 2^31 // (H * V), so its v, w and v_new
     offsets (bos * H * V) and its h offset (chunk * H * V * K) pass 2^31.
     """
+    called: list[str] = []
+    orig_delta_h = gdn_chunk.delta_h
+
+    def spy_delta_h(*args, **kwargs):
+        called.append("delta_h")
+        return orig_delta_h(*args, **kwargs)
+
+    monkeypatch.setattr(gdn_chunk, "delta_h", spy_delta_h)
+    if use_native:
+        if not (
+            current_platform.is_cuda()
+            and gdn_chunk.gdn_chunk_available(torch.accelerator.current_device_index())
+        ):
+            pytest.skip("native GDN chunk kernels are unavailable")
+    else:
+        # Also keep the Triton path covered for the same offsets.
+        monkeypatch.setattr(gdn_chunk, "delta_h_supported", lambda *args, **kw: False)
     H, Hg, K, V = 64, 16, 128, 128
     L1, L2 = 2**31 // (H * V), 2 * BT
     T = L1 + L2
@@ -62,17 +83,23 @@ def test_chunk_delta_h_int64_seq_offset():
         output_final_state=True,
         cu_seqlens=cu_seqlens,
     )
+    assert called == (["delta_h"] if use_native else [])
 
-    # Reference: the second sequence on its own, where its offsets are 0.
-    h_ref, v_new_ref, ht_ref = chunk_gated_delta_rule_fwd_h(
-        k[:, L1:].contiguous(),
-        w[:, L1:].contiguous(),
-        u[:, L1:].contiguous(),
-        g=g[:, L1:].contiguous(),
-        initial_state=h0[1:].contiguous(),
-        output_final_state=True,
-        cu_seqlens=torch.tensor([0, L2], dtype=torch.int32, device=device),
-    )
+    # Reference on the second sequence alone, where its offsets are 0, on
+    # the same implementation as the outer call (native and Triton have
+    # different accumulation orders, so their outputs are not bit-identical).
+    with monkeypatch.context() as m:
+        if not use_native:
+            m.setattr(gdn_chunk, "delta_h_supported", lambda *args, **kw: False)
+        h_ref, v_new_ref, ht_ref = chunk_gated_delta_rule_fwd_h(
+            k[:, L1:].contiguous(),
+            w[:, L1:].contiguous(),
+            u[:, L1:].contiguous(),
+            g=g[:, L1:].contiguous(),
+            initial_state=h0[1:].contiguous(),
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, L2], dtype=torch.int32, device=device),
+        )
     assert v_new is not None and ht is not None
     assert v_new_ref is not None and ht_ref is not None
     torch.testing.assert_close(h[:, L1 // BT :], h_ref, atol=0, rtol=0)

@@ -11,12 +11,18 @@
 import torch
 
 from vllm import envs
+from vllm.model_executor.layers.mamba.ops import gdn_chunk
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
-from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers, use_cuda_graph
+from .utils import (
+    FLA_CHUNK_SIZE,
+    is_low_shared_mem,
+    use_cdna3_launchers,
+    use_cuda_graph,
+)
 
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
@@ -30,17 +36,69 @@ else:
     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
 
 
+def _is_low_smem_config(cfg) -> bool:
+    return cfg.kwargs.get("BV") == 16 and cfg.num_warps == 8 and cfg.num_stages == 2
+
+
+def _build_configs():
+    configs = [
+        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [2, 4]
+        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
+        for BV in [32, 64]
+    ]
+    if not torch.version.hip:
+        # The autotuner is warmed up with T=64 and its key omits T, so the
+        # winning config for that tiny shape gets locked in for all prefill
+        # lengths. BV=16 with 8 warps gives much better occupancy on low-smem
+        # devices for Qwen4 GDN prefill shapes.
+        configs.append(triton.Config({"BV": 16}, num_warps=8, num_stages=2))
+    return configs
+
+
+def _tensor_device_index(named_args) -> int:
+    for value in named_args.values():
+        if isinstance(value, torch.Tensor) and value.is_cuda:
+            return value.get_device()
+    return 0
+
+
 def _prune_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    # The low-smem preference is tuned for the 128-dim chunk layout used by
+    # Qwen4 GDN prefill; other shapes keep the stock config search.
+    low_smem = (
+        not torch.version.hip
+        and current_platform.is_cuda()
+        and args.get("K") == 128
+        and args.get("V") == 128
+        and args.get("BT") == 64
+        and is_low_shared_mem(tensor_idx=_tensor_device_index(args))
+    )
+    if low_smem:
+        configs = [c for c in configs if _is_low_smem_config(c)]
+    else:
+        configs = [c for c in configs if not _is_low_smem_config(c)]
     # Batch invariance: on sm100, num_warps=4 and num_warps=2 use different
     # MMA instructions that round differently. Cold prefills and prefix-cache
     # hits get separate autotune keys, so each could pick a different one.
     if envs.VLLM_BATCH_INVARIANT:
-        return [c for c in configs if c.num_warps == 4]
+        configs = [c for c in configs if c.num_warps == 4]
+        if not configs and low_smem:
+            # The low-smem config uses 8 warps; keep the batch-invariant
+            # stock configs instead of overriding the rounding contract.
+            configs = [
+                c
+                for c in _build_configs()
+                if not _is_low_smem_config(c) and c.num_warps == 4
+            ]
     # With K > 64 the 2-warp BV=64 tile spills the recurrent state to local
     # memory. Benchmarking it on a cold autotune cache reserves about 1.4 GiB
     # of device memory (A100), which memory profiling takes from the KV cache.
-    if current_platform.is_cuda() and {**named_args, **kwargs}["K"] > 64:
-        return [c for c in configs if not (c.num_warps == 2 and c.kwargs["BV"] == 64)]
+    if current_platform.is_cuda() and (args.get("K") or 0) > 64:
+        configs = [
+            c for c in configs if not (c.num_warps == 2 and c.kwargs["BV"] == 64)
+        ]
     return configs
 
 
@@ -56,19 +114,18 @@ def _prune_configs(configs, named_args, **kwargs):
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
-        for BV in [32, 64]
-    ],
-    key=["H", "K", "V", "BT"],
+    configs=_build_configs(),
+    key=["H", "K", "V", "BT", "DEVICE_INDEX"],
     prune_configs_by={"early_config_prune": _prune_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(
-    do_not_specialize=["T"],
-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
+    do_not_specialize=["T", "DEVICE_INDEX"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+    ],
 )
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -85,6 +142,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     checkpoint_state,
     checkpoint_offsets,
     T,
+    DEVICE_INDEX,
     H: tl.constexpr,
     Hg: tl.constexpr,
     K: tl.constexpr,
@@ -383,6 +441,43 @@ def chunk_gated_delta_rule_fwd_h(
 
     v_new = torch.empty_like(u) if save_new_value else None
 
+    if gdn_chunk.delta_h_supported(
+        k,
+        w,
+        u,
+        g,
+        h,
+        v_new,
+        initial_state,
+        final_state,
+        cu_seqlens,
+        chunk_offsets,
+        chunk_indices,
+        save_new_value=save_new_value,
+        gk=gk,
+        use_exp2=use_exp2,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
+        chunk_size=BT,
+    ):
+        gdn_chunk.delta_h(
+            k,
+            w,
+            u,
+            g,
+            h,
+            v_new,
+            initial_state,
+            final_state,
+            cu_seqlens,
+            chunk_offsets,
+            chunk_indices,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            chunk_size=BT,
+        )
+        return h, v_new, final_state
+
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
@@ -401,6 +496,7 @@ def chunk_gated_delta_rule_fwd_h(
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
         T=T,
+        DEVICE_INDEX=k.get_device() if k.is_cuda else 0,
         H=H,
         Hg=Hg,
         K=K,
