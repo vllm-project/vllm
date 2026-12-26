@@ -18,6 +18,38 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def resolve_sample_from_anchor(
+    spec_config: "SpeculativeConfig", default: bool
+) -> bool:
+    """Resolve `sample_from_anchor` for the dflash/dspark draft layouts.
+
+    A nested `dflash_config` entry wins over the top-level HF config attribute,
+    and the two may not disagree. `default` is returned when neither is set,
+    which is how the two families keep their different layout defaults.
+
+    Raises:
+        ValueError: If `dflash_config` and the top level set different values.
+
+    """
+    draft_model_config = spec_config.draft_model_config
+    if draft_model_config is None:
+        return default
+    hf_config = draft_model_config.hf_config
+    dflash_config = getattr(hf_config, "dflash_config", None) or {}
+    nested = dflash_config.get("sample_from_anchor")
+    top_level = getattr(hf_config, "sample_from_anchor", None)
+    if nested is not None and top_level is not None and bool(nested) != bool(top_level):
+        raise ValueError(
+            f"Conflicting sample_from_anchor: dflash_config has {nested!r} "
+            f"but the top-level config has {top_level!r}."
+        )
+    if nested is not None:
+        return bool(nested)
+    if top_level is not None:
+        return bool(top_level)
+    return default
+
+
 class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     base_method = "dflash"
     speculator_class = (
@@ -144,23 +176,7 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
             ValueError: If `dflash_config` and the top level set different values.
 
         """
-        draft_model_config = self.spec_config.draft_model_config
-        if draft_model_config is None:
-            return False
-        hf_config = draft_model_config.hf_config
-        dflash_config = getattr(hf_config, "dflash_config", None) or {}
-        nested = dflash_config.get("sample_from_anchor")
-        top_level = getattr(hf_config, "sample_from_anchor", None)
-        if (
-            nested is not None
-            and top_level is not None
-            and bool(nested) != bool(top_level)
-        ):
-            raise ValueError(
-                f"Conflicting sample_from_anchor: dflash_config has {nested!r} "
-                f"but the top-level config has {top_level!r}."
-            )
-        return bool(nested if nested is not None else top_level)
+        return resolve_sample_from_anchor(self.spec_config, False)
 
     @property
     def num_query_tokens(self) -> int:
