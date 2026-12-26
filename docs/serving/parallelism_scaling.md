@@ -174,6 +174,8 @@ vllm serve /path/to/the/model/in/the/container \
   --master-addr <HEAD_NODE_IP> --headless
 ```
 
+Headless workers can start before the head node. Before initializing the process group, they wait for `--master-addr` to resolve and `--master-port` to accept connections. Set `--distributed-timeout-seconds` to override the PyTorch backend's default timeout for this wait and for distributed operations.
+
 ## Optimizing network communication for tensor parallelism
 
 Efficient tensor parallelism requires fast internode communication, preferably through high-speed network adapters such as InfiniBand.
