@@ -26,8 +26,11 @@ from vllm.model_executor.kernels.linear import (
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
     HummingFp8LinearKernel,
+    HummingLinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    MarlinLinearKernel,
+    MPLinearLayerConfig,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
@@ -36,7 +39,9 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A8Fp8LinearKernel,
     XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
+    _prefer_humming_for_int8_w8a16,
     _resolve_backend_kernels,
+    choose_mp_linear_kernel,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
     register_linear_kernel,
@@ -50,6 +55,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.scalar_type import scalar_types
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
@@ -862,3 +868,94 @@ def test_xpu_fp8_torch_backend_selection(
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
+
+
+@pytest.mark.parametrize(
+    ("capability", "weight_type", "group_size", "zero_points", "act_type", "expected"),
+    [
+        (80, scalar_types.uint8b128, 128, False, torch.bfloat16, True),
+        (80, scalar_types.uint8b128, 128, False, torch.float16, True),
+        (80, scalar_types.uint8b128, -1, False, torch.bfloat16, True),
+        (80, scalar_types.uint8b128, -1, False, torch.float16, True),
+        (89, scalar_types.uint8b128, 128, False, torch.bfloat16, True),
+        (89, scalar_types.uint8b128, 128, False, torch.float16, True),
+        (89, scalar_types.uint8b128, -1, False, torch.bfloat16, False),
+        (80, scalar_types.uint8b128, 64, False, torch.bfloat16, False),
+        (80, scalar_types.uint8, 128, True, torch.bfloat16, False),
+        (80, scalar_types.uint8b128, 128, False, torch.int8, False),
+        (80, scalar_types.uint4b8, 128, False, torch.bfloat16, False),
+        (89, scalar_types.uint4b8, 128, False, torch.bfloat16, False),
+    ],
+)
+def test_humming_priority_int8_w8a16(
+    capability, weight_type, group_size, zero_points, act_type, expected
+):
+    """Promote Humming directly ahead of Marlin only for symmetric W8A16 INT8
+    on SM80 (group-128, per-channel) and SM89 (group-128)."""
+    kernels = _POSSIBLE_KERNELS[PlatformEnum.CUDA]
+    original = list(kernels)
+    config = MPLinearLayerConfig(
+        (4096, 4096), (4096, 4096), weight_type, act_type, group_size, zero_points
+    )
+
+    for other in (75, 86, 87, 90, 100, 120):
+        assert _prefer_humming_for_int8_w8a16(kernels, config, other) == original
+    for forced in ([MarlinLinearKernel], [HummingLinearKernel]):
+        assert _prefer_humming_for_int8_w8a16(forced, config, capability) == forced
+
+    reordered = _prefer_humming_for_int8_w8a16(kernels, config, capability)
+    assert kernels == original
+    names = [k.__name__ for k in reordered]
+    humming = names.index("HummingLinearKernel")
+    assert (humming == names.index("MarlinLinearKernel") - 1) == expected
+    if not expected:
+        assert reordered == original
+    del names[humming]
+    assert names == [k.__name__ for k in original if k is not HummingLinearKernel]
+
+
+@pytest.mark.parametrize(
+    ("capability", "linear_backend", "weight_type", "group_size", "expected"),
+    [
+        (80, "auto", scalar_types.uint8b128, 128, HummingLinearKernel),
+        (80, "auto", scalar_types.uint8b128, -1, HummingLinearKernel),
+        (89, "auto", scalar_types.uint8b128, 128, HummingLinearKernel),
+        (90, "auto", scalar_types.uint8b128, 128, HummingLinearKernel),
+        (80, "marlin", scalar_types.uint8b128, 128, MarlinLinearKernel),
+        (89, "marlin", scalar_types.uint8b128, 128, MarlinLinearKernel),
+        (89, "auto", scalar_types.uint8b128, -1, MarlinLinearKernel),
+        (80, "auto", scalar_types.uint4b8, 128, MarlinLinearKernel),
+        (89, "auto", scalar_types.uint4b8, 128, MarlinLinearKernel),
+        (75, "auto", scalar_types.uint8b128, 128, MarlinLinearKernel),
+        (86, "auto", scalar_types.uint8b128, 128, MarlinLinearKernel),
+    ],
+)
+def test_choose_mp_linear_kernel_int8_w8a16(
+    monkeypatch, capability, linear_backend, weight_type, group_size, expected
+):
+    from vllm.platforms.interface import DeviceCapability
+
+    cap = DeviceCapability(capability // 10, capability % 10)
+    monkeypatch.setattr(current_platform, "_enum", PlatformEnum.CUDA)
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: cap),
+    )
+    config = MPLinearLayerConfig(
+        (4096, 4096), (4096, 4096), weight_type, torch.bfloat16, group_size, False
+    )
+    vllm_config = VllmConfig(kernel_config=KernelConfig(linear_backend=linear_backend))
+    with (
+        patch.dict(
+            _POSSIBLE_KERNELS,
+            {PlatformEnum.CUDA: [MarlinLinearKernel, HummingLinearKernel]},
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mixed_precision.humming.has_humming",
+            return_value=True,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        for cc_arg in (capability, None):
+            assert choose_mp_linear_kernel(config, cc_arg) is expected

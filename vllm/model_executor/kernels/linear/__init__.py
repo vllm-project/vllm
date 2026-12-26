@@ -853,6 +853,40 @@ def init_int8_linear_kernel(
     )
 
 
+_HUMMING_INT8_W8A16_GROUP_SIZES: dict[int, frozenset[int]] = {
+    80: frozenset({128, -1}),
+    89: frozenset({128}),
+}
+
+
+def _prefer_humming_for_int8_w8a16(
+    kernels: list[type],
+    config: MPLinearLayerConfig,
+    compute_capability: int | None,
+) -> list[type]:
+    """Move Humming directly ahead of Marlin for symmetric W8A16 INT8 weights
+    with 16-bit activations on SM80 (group-128, per-channel) and SM89
+    (group-128). Other formats and devices are unmeasured and keep Marlin."""
+    allowed = (
+        _HUMMING_INT8_W8A16_GROUP_SIZES.get(compute_capability)
+        if compute_capability is not None
+        else None
+    )
+    if not (
+        allowed is not None
+        and config.weight_type == scalar_types.uint8b128
+        and not config.zero_points
+        and config.group_size in allowed
+        and config.act_type in (torch.float16, torch.bfloat16)
+        and HummingLinearKernel in kernels
+        and MarlinLinearKernel in kernels
+    ):
+        return kernels
+    kernels = [k for k in kernels if k is not HummingLinearKernel]
+    kernels.insert(kernels.index(MarlinLinearKernel), HummingLinearKernel)
+    return kernels
+
+
 def choose_mp_linear_kernel(
     config: MPLinearLayerConfig, compute_capability: int | None = None
 ) -> type[MPLinearKernel]:
@@ -907,6 +941,9 @@ def choose_mp_linear_kernel(
         platform_kernels.insert(
             platform_kernels.index(MarlinLinearKernel), HummingLinearKernel
         )
+    platform_kernels = _prefer_humming_for_int8_w8a16(
+        platform_kernels, config, compute_capability
+    )
 
     prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
     if prefer_batch_invariant:
