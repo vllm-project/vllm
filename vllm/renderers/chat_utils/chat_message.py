@@ -417,6 +417,16 @@ def parse_chat_message_content_parts(
     return [ConversationMessage(role=role, content=text_prompt)]
 
 
+def _validate_embeds_payload(param: str, payload: object) -> None:
+    if payload is not None and not isinstance(payload, (str, dict)):
+        raise VLLMValidationError(
+            f"`{param}` must be a base64-encoded tensor, a dict or None, but got "
+            f"{type(payload).__name__}. Encode tensors with "
+            "`vllm.utils.serial_utils.tensor2base64`.",
+            parameter=param,
+        )
+
+
 def _reject_reserved_placeholder_in_text(text: str, model_config: ModelConfig) -> None:
     """Reject user-supplied text parts that contains the reserved `prompt_embeds`
     placeholder sentinel.
@@ -485,6 +495,9 @@ def parse_chat_message_content_part(
     if uuid is not None:
         uuid = str(uuid)
 
+    if part_type in ("image_embeds", "audio_embeds", "video_embeds"):
+        _validate_embeds_payload(part_type, content)
+
     modality = None
     prompt_embeds_placeholder = None
     if part_type == "image_pil":
@@ -512,6 +525,7 @@ def parse_chat_message_content_part(
             cast(MultiModalEmbedsPayload, content) if content is not None else None
         )
         audio_embeds = cast(MultiModalEmbedsPayload | None, part.get("audio_embeds"))
+        _validate_embeds_payload("audio_embeds", audio_embeds)
         mm_parser.parse_video_embeds(content, uuid, audio_embeds)
         modality = "video"
     elif part_type == "prompt_embeds":
