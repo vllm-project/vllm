@@ -42,41 +42,44 @@ is_blackwell = lambda: current_platform.is_device_capability_family(100)
 
 
 def nvfp4_kernel_exposes_input_quant_key() -> bool:
-    """Check if the NVFP4 kernel selected on this platform exposes input_quant_key.
-
-    FlashInferCuteDslNvFp4LinearKernel does not expose input_quant_key() due to
-    layout incompatibility between the manual fusion kernel (silu_and_mul_nvfp4_quant)
-    output format and the cutedsl backend's expected input format.
-
-    FlashInferCutlassNvFp4LinearKernel does expose input_quant_key() and supports
-    manual fusion.
-    """
+    """Whether the default CUDA NVFP4 linear kernel exposes `kNvfp4Dynamic`
+    for manual fusion (`maybe_fused_act_quant` / `maybe_fused_attn_quant`)."""
     if not current_platform.is_cuda():
         return False
 
-    try:
-        from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
-            FlashInferCuteDslNvFp4LinearKernel,
+    from vllm.model_executor.kernels.linear import (
+        _POSSIBLE_NVFP4_KERNELS,
+        NvFp4LinearLayerConfig,
+    )
+    from vllm.platforms import PlatformEnum
+
+    cfg = NvFp4LinearLayerConfig()
+    for kernel_cls in _POSSIBLE_NVFP4_KERNELS.get(PlatformEnum.CUDA, ()):
+        supported, _ = kernel_cls.is_supported()
+        if not supported:
+            continue
+        can_impl, _ = kernel_cls.can_implement(cfg)
+        if can_impl:
+            probe = kernel_cls.__new__(kernel_cls)
+            probe.config = cfg
+            return probe.input_quant_key() is not None
+    return False
+
+
+def fp8_per_tensor_kernel_exposes_input_quant_key() -> bool:
+    """Whether the default per-tensor static FP8 linear kernel exposes
+    `kFp8StaticTensorSym` for manual fusion (`maybe_fused_attn_quant`)."""
+    if current_platform.is_cuda():
+        return True
+    if current_platform.is_rocm():
+        from vllm.model_executor.kernels.linear.fp8.rocm import (
+            ROCmFp8LinearKernel,
         )
 
-        is_supported, _ = FlashInferCuteDslNvFp4LinearKernel.is_supported()
-        if is_supported:
-            return False
-    except ImportError:
-        pass
-
-    try:
-        from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
-            FlashInferCutlassNvFp4LinearKernel,
-        )
-
-        is_supported, _ = FlashInferCutlassNvFp4LinearKernel.is_supported()
-        if is_supported:
-            return True
-    except ImportError:
-        pass
-
-    # Fallback: assume no manual fusion support
+        # ROCm falls back to PerTensorTorchFp8LinearKernel (which exposes
+        # kFp8StaticTensorSym) when ROCmFp8LinearKernel is unavailable.
+        supported, _ = ROCmFp8LinearKernel.is_supported()
+        return not supported
     return False
 
 

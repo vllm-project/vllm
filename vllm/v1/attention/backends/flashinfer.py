@@ -2569,29 +2569,54 @@ class FlashInferImpl(AttentionImpl):
         else:
             self.dcp_combine = partial(cp_lse_ag_out_rs, is_lse_base_on_e=False)
 
-    def fused_output_quant_supported(self, quant_key: QuantKey):
-        if quant_key == kNvfp4Dynamic and self.is_kvcache_nvfp4:
-            logger.warning_once(
-                "fuse_attn_quant: not registering the NVFP4-output attention "
-                "fusion with an NVFP4 KV cache (no such trtllm-gen kernel). "
-                "Layers whose o_proj takes NVFP4 input keep the unfused path "
-                "(FP8 -> BF16 -> o_proj quant); FP8-output fusion is unaffected."
-            )
-            return False
-        # XQA does not support FP8/NVFP4 output, so require trtllm-gen
-        # (SM100+) here. DCP prefill also cannot fuse output quantization.
-        return (
+        # Precompute fused output quant capability so forward-time manual fusion
+        # (maybe_fused_attn_quant) stays Dynamo fullgraph-safe and zero-overhead.
+        # XQA does not support FP8/NVFP4 output, so require trtllm-gen (SM100+).
+        # DCP prefill, fp8_e5m2 KV cache, disabled Q quantization, non-causal
+        # attention, and diffusion attention cannot fuse output quantization.
+        self._supports_fused_fp8_output_quant = (
             self.supports_xqa_or_trtllm_gen_decode
             and self.dcp_world_size == 1
             and is_quantized_kv_cache(self.kv_cache_dtype)
+            and self.kv_cache_dtype != "fp8_e5m2"
             and current_platform.is_device_capability_family(100)
-            and quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic)
-            # The mm-prefix branch quantizes FP8 outputs only, as the composite.
-            and (
-                quant_key == kFp8StaticTensorSym
-                or not _native_mm_prefix(get_current_vllm_config_or_none())
+            and not (
+                vllm_config is not None
+                and (
+                    vllm_config.attention_config.disable_flashinfer_q_quantization
+                    or vllm_config.attention_config.use_non_causal
+                    or vllm_config.diffusion_config is not None
+                )
             )
         )
+        # The mm-prefix branch quantizes FP8 outputs only, as the composite.
+        self._supports_fused_nvfp4_output_quant = (
+            self._supports_fused_fp8_output_quant
+            and not self.is_kvcache_nvfp4
+            and not _native_mm_prefix(vllm_config)
+        )
+        self._warned_nvfp4_kv_output_quant = False
+
+    def fused_output_quant_supported(self, quant_key: QuantKey) -> bool:
+        if quant_key == kNvfp4Dynamic:
+            if (
+                self._supports_fused_fp8_output_quant
+                and self.is_kvcache_nvfp4
+                and not self._warned_nvfp4_kv_output_quant
+                and not torch.compiler.is_compiling()
+            ):
+                self._warned_nvfp4_kv_output_quant = True
+                logger.warning_once(
+                    "fuse_attn_quant: not registering the NVFP4-output attention "
+                    "fusion with an NVFP4 KV cache (no such trtllm-gen kernel). "
+                    "Layers whose o_proj takes NVFP4 input keep the unfused path "
+                    "(FP8 -> BF16 -> o_proj quant); FP8-output fusion is "
+                    "unaffected."
+                )
+            return self._supports_fused_nvfp4_output_quant
+        if quant_key == kFp8StaticTensorSym:
+            return self._supports_fused_fp8_output_quant
+        return False
 
     # FlashInfer requires attention sinks to be float32
     def process_weights_after_loading(self, act_dtype: torch.dtype):
