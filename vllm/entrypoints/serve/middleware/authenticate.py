@@ -9,7 +9,27 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-GUARDED_PREFIX = ("/v1", "/v2", "/inference", "/cohere")
+GUARDED_PREFIX = (
+    "/v1",
+    "/v2",
+    "/inference",
+    "/cohere",
+    # Inference endpoints that bypass --api-key when not guarded.
+    # See docs/usage/security.md "Unprotected Endpoints".
+    "/invocations",
+    "/generative_scoring",
+    "/pooling",
+    "/classify",
+    "/score",
+    "/rerank",
+    # Operational control endpoints that bypass --api-key when not guarded.
+    "/scale_elastic_ep",
+    "/is_scaling_elastic_ep",
+    "/checkpoint",
+    "/abort_requests",
+    # LoRA adapter endpoints (SageMaker-compatible, root-level).
+    "/adapters",
+)
 
 
 class AuthenticationMiddleware:

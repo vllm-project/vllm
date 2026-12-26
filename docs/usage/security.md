@@ -201,7 +201,7 @@ firewall configuration instructions.
 
 ### Overview
 
-The `--api-key` flag (or `VLLM_API_KEY` environment variable) provides authentication for vLLM's HTTP server, but **only for endpoints under the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes**. Many other sensitive endpoints are exposed on the same HTTP server without any authentication enforcement.
+The `--api-key` flag (or `VLLM_API_KEY` environment variable) provides authentication for vLLM's HTTP server for endpoints under the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes, plus the root-level inference, LoRA adapter, and operational control endpoints listed below. Many other sensitive endpoints are exposed on the same HTTP server without any authentication enforcement.
 
 **Important:** Do not rely exclusively on `--api-key` for securing access to vLLM. Additional security measures are required for production deployments.
 
@@ -238,36 +238,28 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API
 
-### Unprotected Endpoints (No API Key Required)
+#### Root-level inference and control endpoints
 
-The following endpoints **do not require authentication** even when `--api-key` is configured:
+The following root-level endpoints also require Bearer token authentication when `--api-key` is configured:
 
-**Inference endpoints:**
-
-- `/invocations` - SageMaker-compatible endpoint (routes to the same inference functions as `/v1` endpoints)
+- `/invocations` - SageMaker-compatible inference (routes to the same inference functions as `/v1` endpoints)
 - `/generative_scoring` - Generative scoring API
 - `/pooling` - Pooling API
 - `/classify` - Classification API
-- `/score` - Scoring API (non-`/v1` variant)
-- `/rerank` - Reranking API (non-`/v1` variant)
-
-**LoRA adapter endpoints (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`):**
-
-These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them:
-
-- `POST /adapters` - Load a LoRA adapter (can alter model behavior)
-- `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter
-
-**Operational control endpoints (only when `"generate"` task is supported):**
-
-- `/scale_elastic_ep` - Trigger scaling operations
-- `/is_scaling_elastic_ep` - Check if scaling is in progress
-- `/checkpoint/prepare` - Prepare for a process checkpoint (stops serving, needs `--enable-sleep-mode`)
+- `/score` - Scoring API
+- `/rerank` - Reranking API
+- `POST /adapters` - Load a LoRA adapter (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
+- `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
+- `/scale_elastic_ep` - Trigger scaling operations (only when `"generate"` task is supported)
+- `/is_scaling_elastic_ep` - Check if scaling is in progress (only when `"generate"` task is supported)
+- `/checkpoint/prepare` - Prepare for a process checkpoint (needs `--enable-sleep-mode`)
 - `/checkpoint/restore` - Restore after a process checkpoint (needs `--enable-sleep-mode`)
 - `/checkpoint/status` - Check if the server is prepared for a checkpoint (needs `--enable-sleep-mode`)
-- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work; available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
-- `/fault_tolerance/apply` - Trigger fault-recovery operations across ranks (available when fault tolerance is enabled)
-- `/fault_tolerance/status` - Query fault-recovery status (available when fault tolerance is enabled)
+- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work; available with `--tokens-only`)
+
+### Unprotected Endpoints (No API Key Required)
+
+The following endpoints **do not require authentication** even when `--api-key` is configured:
 
 **Utility endpoints:**
 
@@ -321,15 +313,13 @@ These endpoints are only available when profiling is enabled and should only be 
 - `/start_profile` - Start PyTorch profiler
 - `/stop_profile` - Stop PyTorch profiler
 
-**Note:** The `/invocations` endpoint is particularly concerning as it provides unauthenticated access to the same inference capabilities as the protected `/v1` endpoints.
-
 ### Security Implications
 
 An attacker who can reach the vLLM HTTP server can:
 
-1. **Bypass authentication** by using endpoints outside the protected path prefixes, such as `/invocations`, `/generative_scoring`, `/pooling`, `/classify`, `/score`, or `/rerank`, to run arbitrary inference without credentials
-2. **Cause denial of service** by calling `/scale_elastic_ep`, or `/abort_requests` with `--tokens-only`, without a token
-3. **Access operational controls** to manipulate server state (e.g., triggering scaling via `/scale_elastic_ep`)
+1. **Run arbitrary inference without credentials** when `--api-key` is not configured, via endpoints such as `/invocations`, `/generative_scoring`, `/pooling`, `/classify`, `/score`, or `/rerank`. These endpoints require `--api-key` authentication when it is set.
+2. **Cause denial of service** by calling `/scale_elastic_ep`, or `/abort_requests` with `--tokens-only`, without a token when `--api-key` is not configured.
+3. **Access operational controls** to manipulate server state (e.g., triggering scaling via `/scale_elastic_ep`) when `--api-key` is not configured.
 4. **If `--enable-tokenizer-info-endpoint` is set:** Access sensitive tokenizer configuration including chat templates, which may reveal prompt engineering strategies or other implementation details
 5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, pause generation, abort all in-flight requests, change model weights via the RL endpoints, and access detailed server configuration
 
@@ -472,7 +462,7 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 
 1. **Only allowlist plugins you trust.** Set `VLLM_PLUGINS` to the exact plugin names you intend to run and never wildcard or copy an allowlist between deployments without reviewing what each named plugin does.
 2. **Audit routes before deploying.** A plugin's `attach_router` can add routes under any path, including ones that duplicate existing `/v1/*` paths. There is currently no route conflict enforcement (tracked as a follow-up to RFC [#46565](https://github.com/vllm-project/vllm/issues/46565)), so a malicious or buggy plugin can **shadow a core route** and silently replace its behavior. Prefer plugins that namespace their routes under a distinct prefix (e.g. `/plugins/<plugin-name>/...`) instead of reusing `/v1/...` and review `app.routes` after startup if you need certainty about what is actually being served.
-3. **Treat plugin routes like any other unauthenticated by default surface.** `--api-key` only protects the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes (see [API Key Authentication Limitations](#api-key-authentication-limitations)). A plugin route outside those prefixes is unauthenticated unless the plugin implements its own authentication. Deploy behind a reverse proxy that allowlists only the plugin routes you intend to expose externally.
+3. **Treat plugin routes like any other unauthenticated by default surface.** `--api-key` protects the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes plus the root-level inference, LoRA adapter, and operational control endpoints (see [API Key Authentication Limitations](#api-key-authentication-limitations)). A plugin route outside those prefixes is unauthenticated unless the plugin implements its own authentication. Deploy behind a reverse proxy that allowlists only the plugin routes you intend to expose externally.
 4. **Remember the `vllm.general_plugins` pairing.** A plugin that also needs new engine side behavior ships that half separately via `vllm.general_plugins` which loads in every worker process under the default (load all unless restricted) posture. Allowlisting the endpoint plugin does not by itself restrict its paired engine side plugin. Need to review both.
 5. **Authenticate plugin routes that request shutdown.** `--api-key` does not cover plugin routes such as `/plugins/<plugin-name>/...`. `state.request_shutdown()` requests process-local shutdown, so a plugin that calls it from a route handler must authenticate that route; otherwise any client that reaches the port can stop the server.
 

@@ -166,7 +166,35 @@ GUARDED_ROUTES: list[tuple[str, list[str]]] = [
     ("/inference/v1/generate", ["POST"]),
     ("/cohere/v2/chat", ["POST"]),
     ("/health", ["GET"]),
+    # Unauthenticated inference endpoints that must require --api-key auth.
+    # See docs/usage/security.md "Unprotected Endpoints".
+    ("/invocations", ["POST"]),
+    ("/generative_scoring", ["POST"]),
+    ("/pooling", ["POST"]),
+    ("/classify", ["POST"]),
+    ("/score", ["POST"]),
+    ("/rerank", ["POST"]),
+    # LoRA adapter endpoints (SageMaker-compatible, root-level).
+    ("/adapters", ["POST"]),
+    ("/adapters/{adapter_name}", ["DELETE"]),
+    # Unauthenticated operational control endpoints.
+    ("/scale_elastic_ep", ["POST"]),
+    ("/is_scaling_elastic_ep", ["GET"]),
+    ("/checkpoint/prepare", ["POST"]),
+    ("/abort_requests", ["POST"]),
 ]
+
+
+@pytest.mark.parametrize(
+    "path, methods",
+    [r for r in GUARDED_ROUTES if r[0] != "/health"],
+)
+def test_guarded_routes_require_auth(path, methods):
+    """Every guarded route must reject requests without a valid token."""
+    client = TestClient(_create_app_with_root_path(""))
+    assert client.request(methods[0], path).status_code == 401, (
+        f"{methods[0]} {path} should reject missing token"
+    )
 
 
 def _create_app_with_root_path(
