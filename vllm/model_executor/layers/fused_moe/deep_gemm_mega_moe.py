@@ -29,6 +29,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
     prepare_megamoe_inputs,
     prepare_megamoe_nvfp4_inputs,
+    prepare_megamoe_shared_x,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP8_DTYPE,
@@ -385,6 +386,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         max_num_tokens: int | None = None,
         l2_input_scale: float | None = None,
         post_expert_norm_eps: float | None = None,
+        shared_hidden_size: int | None = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -418,6 +420,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
+        # Width of the fused shared expert's input when it differs from the
+        # routed hidden size (latent-MoE models); None = same space.
+        self.shared_hidden_size = shared_hidden_size
         self.max_num_tokens = (
             max_num_tokens
             if max_num_tokens is not None
@@ -494,6 +499,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
             return 0, None
         gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
         hidden, inter = self.hidden_size, self.intermediate_size
+        # A cross-width (latent-MoE) shared expert reads its own input width.
+        hidden = hidden if self.shared_hidden_size is None else self.shared_hidden_size
         shared_size = down.weight.shape[-1]
         spec = next(
             (
@@ -554,6 +561,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
         required = {"num_shared_experts", "shared_l1_weights", "shared_l2_weights"}
         if spec.scale_group_k is None and fmt.kernel == "fp8_fp4_mega_moe":
             required |= {"shared_dtype", "x_bf16"}
+        if self.shared_hidden_size is not None:
+            # Cross-width (latent-MoE) fusion: the kernel takes the shared
+            # expert's own input width and writes its output to a second
+            # tensor; its activations come from the symmetric buffer.
+            required |= {"shared_hidden_size", "shared_y"}
         # Scaled shared inputs are laid out by the runtime BLOCK_M.
         return required <= api and (
             spec.scale_group_k is None or hasattr(deep_gemm, block_m_api)
@@ -623,11 +635,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 shared = nn.Parameter(table[e], requires_grad=False)
                 self.register_parameter("shared_post_expert_norm_scale", shared)
         if self.shared_spec is not None:
-            # The shared expert has the layout of one routed expert slice.
+            # The shared expert has the layout of one routed expert slice; a
+            # cross-width (latent-MoE) shared expert reads its own input width.
             s = i * self.num_shared_experts
+            shared_h = h if self.shared_hidden_size is None else self.shared_hidden_size
             shared_l1_rows = 2 * s if self.activation.is_gated else s
-            self._register_weight("shared_l1", (shared_l1_rows, h), self.shared_spec)
-            self._register_weight("shared_l2", (h, s), self.shared_spec)
+            self._register_weight(
+                "shared_l1", (shared_l1_rows, shared_h), self.shared_spec
+            )
+            self._register_weight("shared_l2", (shared_h, s), self.shared_spec)
 
     def _register_weight(
         self, name: str, shape: tuple[int, ...], spec: MegaMoEWeightSpec
@@ -1056,6 +1072,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self.max_num_tokens,
             self.top_k,
             self.hidden_size,
+            self.shared_hidden_size,
             self.intermediate_size,
             self.num_shared_experts,
             None if self.shared_spec is None else self.shared_spec.dtype,
@@ -1089,6 +1106,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 )
                 if self.post_expert_norm_eps is not None:
                     kwargs["with_post_expert_norm"] = True
+                fused_cross_width = (
+                    self.shared_hidden_size is not None
+                    and self.has_fused_shared_experts
+                )
+                if fused_cross_width:
+                    # Size the shared activation pages at the shared expert's
+                    # own input width, not the routed latent's.
+                    kwargs["shared_hidden_size"] = self.shared_hidden_size
                 symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
                     *args,
                     num_shared_experts=self.num_shared_experts,
@@ -1237,6 +1262,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: nn.Module | None = None,
+        shared_x: torch.Tensor | None = None,
         prestaged: bool = False,
     ) -> torch.Tensor:
         """Run the routed and shared experts on this rank's tokens.
@@ -1248,6 +1274,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
             shared_experts: Unfused shared MLP, run on `hidden_states` and
                 added to the output. Must be `None` when this layer fused the
                 shared expert at construction.
+            shared_x: BF16 `[num_tokens, shared_hidden_size]` input of a fused
+                cross-width (latent-MoE) shared expert; `None` otherwise.
             prestaged: The caller has written this launch's inputs into
                 `staged_inputs(num_tokens)`; `hidden_states` then only
                 gives the output's shape and is not read, and the routing
@@ -1262,6 +1290,25 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 f"{self.prefix} fuses the shared expert into MegaMoE; "
                 "pass shared_experts=None."
             )
+        cross_width = (
+            self.has_fused_shared_experts and self.shared_hidden_size is not None
+        )
+        if cross_width:
+            if shared_x is None:
+                raise ValueError(
+                    f"{self.prefix} fuses the cross-width shared expert; pass "
+                    "its input as shared_x."
+                )
+            if shared_x.shape[-1] != self.shared_hidden_size:
+                raise ValueError(
+                    f"{self.prefix} shared_x has width {shared_x.shape[-1]}, "
+                    f"expected {self.shared_hidden_size}."
+                )
+            if self.weight_format.uses_nvfp4_api:
+                raise NotImplementedError(
+                    f"{self.prefix} cross-width shared experts need the "
+                    "fp8_fp4_mega_moe kernel; NVFP4 routed experts cannot fuse them."
+                )
         num_tokens = hidden_states.shape[0]
         if num_tokens > self.max_num_tokens:
             raise ValueError(
@@ -1294,8 +1341,18 @@ class DeepGemmMegaMoEExperts(nn.Module):
         shared_x_sf = None
         shared_block_m = None
         if self.shared_spec is not None and self.shared_spec.scale_group_k:
-            shared_x_sf = symm_buffer.shared_l1_acts_sf
             shared_block_m = self.get_block_m(block_m_num_tokens)
+            shared_x_sf = symm_buffer.shared_l1_acts_sf
+            if cross_width:
+                # The shared expert reads its own (wider) input: stage it,
+                # values and scales both. The routed staging below then must
+                # not touch the shared scale pages it would otherwise write.
+                prepare_megamoe_shared_x(
+                    shared_x,
+                    symm_buffer.shared_l1_acts[:num_tokens],
+                    shared_x_sf,
+                    shared_block_m,
+                )
         if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(
@@ -1335,8 +1392,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 symm_buffer.topk_idx[:num_tokens],
                 symm_buffer.topk_weights[:num_tokens],
                 is_padding=is_padding,
-                shared_x_sf=shared_x_sf,
-                shared_block_m=shared_block_m,
+                # Same-space fusion reuses the routed quantized input, so the
+                # staging kernel writes only its permuted scale copy; a
+                # cross-width shared expert stages its own input above.
+                shared_x_sf=None if cross_width else shared_x_sf,
+                shared_block_m=None if cross_width else shared_block_m,
                 hidden_quant=fmt.hidden_quant,
                 eplb_state=self.eplb_state,
             )
@@ -1356,6 +1416,21 @@ class DeepGemmMegaMoEExperts(nn.Module):
             kwargs["x_bf16"] = hidden_states.contiguous()
         kwargs.update(self._post_expert_norm_kwargs())
         y = torch.empty_like(hidden_states, dtype=torch.bfloat16)
+        if cross_width:
+            # The shared output cannot fold into the routed latent's y; the
+            # kernel writes it to a second tensor for the caller to reduce.
+            shared_y = torch.empty_like(shared_x, dtype=torch.bfloat16)
+            getattr(deep_gemm, fmt.kernel)(
+                y,
+                self.l1_weights,
+                self.l2_weights,
+                symm_buffer,
+                fast_math=self.fast_math,
+                shared_hidden_size=self.shared_hidden_size,
+                shared_y=shared_y,
+                **kwargs,
+            )
+            return y, shared_y
         getattr(deep_gemm, fmt.kernel)(
             y,
             self.l1_weights,

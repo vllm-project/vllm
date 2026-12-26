@@ -793,6 +793,122 @@ def test_deep_gemm_mega_moe_loads_shared_experts_into_kernel_layout(monkeypatch)
     or not hasattr(_import_deep_gemm(), "requantize_fp8_weights_for_sm90_mega_moe"),
     reason="The installed DeepGEMM has no SM90 MegaMoE requantization",
 )
+def test_deep_gemm_mega_moe_registers_cross_width_shared_params(monkeypatch):
+    """A latent-MoE (cross-width) shared expert registers its weights at the
+    shared input width, not the routed launch width. BF16 shared weights
+    requantize at load in the Kimi K3.1 subclass (see the model tests)."""
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm", lambda: _fake_deep_gemm(True)
+    )
+    shared = _shared_mlp(7168, 6144)
+    experts = _make_experts(
+        num_experts=2,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=3584,
+        intermediate_size=3072,
+        shared_experts=shared,
+        shared_hidden_size=7168,
+    )
+    assert experts.has_fused_shared_experts
+    assert experts.num_shared_experts == 2
+    assert experts.shared_l1_weight.shape == (2 * 6144, 7168)
+    # Scales: MN-major int32, four UE8M0 bytes per word along K.
+    assert experts.shared_l1_weight_scale.shape == (2 * 6144, 7168 // 128)
+    assert experts.shared_l2_weight.shape == (7168, 6144)
+    assert experts.shared_l2_weight_scale.shape == (7168, 6144 // 128)
+
+
+def test_deep_gemm_mega_moe_stages_cross_width_shared_input(monkeypatch):
+    """Cross-width staging quantizes the shared input beside the routed one,
+    and the kernel launch takes the shared width and a second output."""
+    module = "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe"
+    launches = []
+    staged = []
+
+    def kernel(y, l1, l2, symm_buffer, fast_math=True, **kwargs):
+        launches.append(kwargs)
+
+    fake = _fake_deep_gemm(True)
+
+    def kernel_with_shared(
+        y,
+        l1,
+        l2,
+        symm_buffer,
+        fast_math=True,
+        shared_l1_weights=None,
+        shared_l2_weights=None,
+        shared_hidden_size=None,
+        shared_y=None,
+        **kwargs,
+    ):
+        kwargs["shared_hidden_size"] = shared_hidden_size
+        kwargs["shared_y"] = shared_y
+        kwargs["shared_l1_weights"] = shared_l1_weights
+        kwargs["shared_l2_weights"] = shared_l2_weights
+        kernel(y, l1, l2, symm_buffer, fast_math=fast_math, **kwargs)
+
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm",
+        lambda: SimpleNamespace(
+            fp8_fp4_mega_moe=kernel_with_shared,
+            get_symm_buffer_for_mega_moe=fake.get_symm_buffer_for_mega_moe,
+            get_block_m_for_mega_moe=lambda *args: 8,
+        ),
+    )
+    monkeypatch.setattr(f"{module}.prepare_megamoe_inputs", lambda *a, **k: None)
+    monkeypatch.setattr(f"{module}.get_ep_group", lambda: SimpleNamespace(world_size=1))
+
+    def stage_shared(shared_x, out, sf, block_m):
+        staged.append((shared_x, out, sf, block_m))
+
+    monkeypatch.setattr(f"{module}.prepare_megamoe_shared_x", stage_shared)
+    shared = _shared_mlp(256, 128)
+    experts = _make_experts(
+        num_experts=2,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=128,
+        intermediate_size=128,
+        shared_experts=shared,
+        shared_hidden_size=256,
+    )
+    assert experts.has_fused_shared_experts
+    symm_buffer = SimpleNamespace(
+        x=torch.empty(4, 128),
+        x_sf=torch.empty(4, 1),
+        topk_idx=torch.empty(4, 1),
+        topk_weights=torch.empty(4, 1),
+        shared_l1_acts=torch.empty(4, 256),
+        shared_l1_acts_sf=torch.empty(128, 2),
+        num_max_tokens_per_rank=4,
+    )
+    monkeypatch.setattr(experts, "get_symm_buffer", lambda: symm_buffer)
+    monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
+
+    routed_x = torch.zeros(2, 128, dtype=torch.bfloat16)
+    shared_x = torch.ones(2, 256, dtype=torch.bfloat16)
+    routed, shared_y = experts(
+        routed_x,
+        torch.ones(2, 1),
+        torch.zeros(2, 1, dtype=torch.int64),
+        shared_x=shared_x,
+    )
+    # The shared input was staged into its own pages and returned unreduced.
+    assert staged
+    assert staged[0][0] is shared_x
+    assert staged[0][1].data_ptr() == symm_buffer.shared_l1_acts.data_ptr()
+    assert routed.shape == (2, 128) and shared_y.shape == (2, 256)
+    assert launches[-1]["shared_hidden_size"] == 256
+    assert "shared_l1_weights" in launches[-1]
+    # A fused layer refuses to run without its second input.
+    with pytest.raises(ValueError, match="shared_x"):
+        experts(routed_x, torch.ones(2, 1), torch.zeros(2, 1, dtype=torch.int64))
+
+
 def test_deep_gemm_mega_moe_sm90_requantizes_reloaded_shared_shards(monkeypatch):
     """SM90 requantizes the shared shards a load wrote and refuses a weight or a
     scale that arrived alone."""
@@ -862,9 +978,22 @@ def _fake_deep_gemm(with_shared: bool):
 
     def old_kernel(y): ...
 
-    def new_buffer(group, num_shared_experts=0, shared_dtype=None): ...
+    def new_buffer(
+        group,
+        *args,
+        num_shared_experts=0,
+        shared_dtype=None,
+        shared_hidden_size=None,
+        **kwargs,
+    ): ...
 
-    def new_kernel(y, shared_l1_weights=None, shared_l2_weights=None): ...
+    def new_kernel(
+        y,
+        shared_l1_weights=None,
+        shared_l2_weights=None,
+        shared_hidden_size=None,
+        shared_y=None,
+    ): ...
 
     kernel = new_kernel if with_shared else old_kernel
     buffer = new_buffer if with_shared else old_buffer
