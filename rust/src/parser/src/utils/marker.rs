@@ -345,6 +345,19 @@ impl Marker {
             .filter(|guard| guard.range.start == 0)
             .map(|guard| &self.text[guard.range.clone()])
     }
+
+    /// Token ids that must appear for this marker to match.
+    pub(crate) fn guard_token_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.guards.iter().map(|guard| guard.token_id)
+    }
+
+    /// Ordinary text that must precede the first guard token, if any.
+    pub(crate) fn text_before_first_guard(&self) -> &str {
+        match self.guards.first() {
+            Some(guard) => &self.text[..guard.range.start],
+            None => self.text.as_str(),
+        }
+    }
 }
 
 /// Anything the scanning helpers accept as a marker, viewed through
