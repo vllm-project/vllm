@@ -92,6 +92,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation in [
             MoEActivation.SILU,
+            MoEActivation.SITU,
             MoEActivation.GELU,
             MoEActivation.GELU_TANH,
             MoEActivation.SWIGLUOAI,
@@ -174,6 +175,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             w2_bias=self.w2_bias,
             n_experts_per_token=topk,
             activation=activation.value,
+            activation_situ_beta=self.moe_config.activation_situ_beta,
+            activation_situ_linear_beta=self.moe_config.activation_situ_linear_beta,
             num_experts=self.moe_config.num_local_experts,
             ep_rank=self.moe_config.ep_rank,
             ep_size=self.moe_config.ep_size,
