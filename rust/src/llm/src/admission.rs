@@ -35,7 +35,7 @@ pub struct AdmissionLimits {
 struct Counters {
     /// Unfinished engine requests.
     requests: AtomicU64,
-    /// Prompt tokens of engine requests that have produced no output yet.
+    /// Prompt tokens of engine requests still in prefill.
     prefill_tokens: AtomicU64,
 }
 
@@ -95,8 +95,8 @@ impl Admission {
 
 /// One admitted engine request, owned by engine-core-client for the
 /// request's lifetime. Its prompt tokens leave the prefill backlog with the
-/// first output the client receives, and its request slot is freed when the
-/// request leaves the client.
+/// first non-progress output, and its request slot is freed when the request
+/// leaves the client.
 #[derive(Debug)]
 pub(crate) struct AdmissionGuard {
     counters: Arc<Counters>,
@@ -114,9 +114,10 @@ impl AdmissionGuard {
 }
 
 impl RequestObserver for AdmissionGuard {
-    fn observe_output(&mut self, _output: &EngineCoreOutput) {
-        // Like Python, any output from engine-core ends the request's prefill.
-        self.end_prefill();
+    fn observe_output(&mut self, output: &EngineCoreOutput) {
+        if !output.is_progress_only() {
+            self.end_prefill();
+        }
     }
 }
 
