@@ -25,8 +25,6 @@ MoE layer. If we have 32 EP ranks, then each GPU will hold 288 / 32 = 9 local
 physical experts.
 """
 
-import threading
-import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -51,13 +49,12 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
-from .async_worker import start_async_worker
+from .async_worker import AsyncEplbRunner
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
-from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
-    AsyncEplbLayerResult,
+    TransferMetadata,
     copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
@@ -243,20 +240,6 @@ class EplbModelState:
     """
     The buffer to store the expert weights during transfer.
     """
-    rebalanced: bool
-    """
-    This flag is only used when running Async EPLB. It is set to True by the main thread
-    after the new expert maps have been computed. This indicates that the async worker
-    should start transferring weights. move_to_workspace sets this flag to False when
-    all weights have been transferred and the new map has been successfully committed.
-
-    rebalanced relies on the GIL to synchronize access between the main thread and
-    the async worker.
-    """
-    eplb_stats: EplbStats | None
-    """
-    EPLB stats for the model.
-    """
     device_index: int | None
     """
     Device index for the async EPLB worker thread.
@@ -265,25 +248,10 @@ class EplbModelState:
     """
     The communicator for expert weight transfers; None without rebalancing.
     """
-    pending_result: AsyncEplbLayerResult | None = None
-    """
-    Set by the async worker after all writes to expert_buffer are done. Consumed
-    and reset to None by the main thread in move_to_workspace() after the contents of
-    expert_buffer have been transferred out. At most one result is pending at a time.
-
-    pending_result relies on the GIL to synchronize access between the main thread and
-    the async worker.
-    """
     num_committed_layers: int = 0
     """
     Number of layers committed by move_to_workspace in the current async EPLB
     rearrangement.
-    """
-    worker_progress: int = -1
-    """
-    Async worker progress in the current rearrangement, written by the worker:
-    2 * layer while transferring the layer, plus 1 once it is published. -1
-    until the worker starts the first layer.
     """
     num_unpadded_tokens_tensors: list[torch.Tensor] | None = None
     """
@@ -369,30 +337,20 @@ class EplbModelState:
 
     def _move_to_workspace(
         self,
-        ep_rank: int,
+        layer_idx: int,
+        new_physical_to_logical_map: torch.Tensor,
+        transfer_metadata: TransferMetadata,
     ) -> None:
-        result = self.pending_result
-        assert result is not None
         move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
+            expert_weights=self.model.expert_weights[layer_idx],
             expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
+            transfer_metadata=transfer_metadata,
+            new_indices=new_physical_to_logical_map.numpy(),
+            ep_rank=get_ep_group().device_group.rank(),
         )
 
-        self._commit_eplb_maps_for_layer(
-            result.new_physical_to_logical_map,
-            result.layer_idx,
-        )
-        self.num_committed_layers = result.layer_idx + 1
-
-        if result.layer_idx == self.model.num_moe_layers - 1:
-            self.rebalanced = False
-
-        # Reset pending_result before unblocking the async worker
-        self.pending_result = None
-        result.consumed_event.record()
+        self._commit_eplb_maps_for_layer(new_physical_to_logical_map, layer_idx)
+        self.num_committed_layers = layer_idx + 1
 
 
 class EplbState:
@@ -466,35 +424,9 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
-        self.rearrange_event: CpuGpuEvent = CpuGpuEvent()
+        self.async_runner: AsyncEplbRunner | None = None
         """
-        Event to signal when a new rearrangement is needed for the async thread.
-        """
-        self.rearrange_epoch = 0
-        self.rearrange_cpu_group: ProcessGroup | None = None
-        self.ft_reset_epoch: int = 0
-        """
-        Incremented by FT recovery (reset_eplb_async_state). rearrange()
-        snapshots it when it signals the async worker; a change in the value
-        means a recovery happened, so the cycle is abandoned.
-        """
-        self.async_worker: threading.Thread | None = None
-        """
-        Background thread handling async transfers.
-        """
-        self.async_worker_stop = threading.Event()
-        self.async_worker_fatal_error: Exception | None = None
-        """
-        Exception that ended the async worker thread. Nothing restarts the
-        thread, so the error is never cleared: step() raises on every rank at
-        each rearrangement, also after an FT retry.
-        """
-        self.async_worker_recoverable_error: tuple[Exception, int] | None = None
-        """
-        Fault tolerance only: the last exception that the async worker thread
-        survived, with the `ft_reset_epoch` of its cycle. step() raises on
-        every rank until FT recovery clears it. An error with an older epoch
-        is stale: its cycle was interrupted by a recovery.
+        Drives async EPLB transfers on a background thread.
         """
         self.device_index: int | None = None
         """
@@ -747,8 +679,6 @@ class EplbState:
             model_name=model_name or model_config.model,
             model=model,
             expert_buffer=expert_buffer,
-            rebalanced=False,
-            eplb_stats=None,
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
@@ -773,6 +703,8 @@ class EplbState:
                 token range.  When `None`, only `tensors[0]` is filled.
 
         """
+        if self.async_runner is not None:
+            self.async_runner.raise_if_failed()
         model_state = self.model_states.get(hash_config_cached(model_config))
         if model_state is None or model_state.num_unpadded_tokens_tensors is None:
             return
@@ -817,7 +749,10 @@ class EplbState:
             - `balancedness`: The ratio of average load to maximum load.
 
         """
-        ep_group = get_ep_group().device_group
+        if self.async_runner is not None:
+            # Only some ranks get here after a failed forward. Raise now, before
+            # they wait for the others in an all-reduce below.
+            self.async_runner.raise_if_failed()
         if is_dummy:
             # Do not record load metrics for dummy steps
             for eplb_model_state in self.model_states.values():
@@ -842,7 +777,7 @@ class EplbState:
             expert_load_pass_list = self._sync_load_pass()
             ep_group = get_ep_group().device_group
             if ep_group.rank() == 0:
-                in_progress = self._async_rearrangement_in_progress()
+                in_progress = self._async_layers_pending()
                 steps_left = (
                     self.expert_rearrangement_step_interval
                     - self.expert_rearrangement_step
@@ -917,27 +852,22 @@ class EplbState:
         # performing collective communication.
         self.expert_rearrangement_step += 1
 
-        if self.is_async:
+        if self.async_runner is not None:
             # Run _move_to_workspace if all ranks have finished transferring the
             # new weights to the intermediate buffer
-            for eplb_model_state in self.model_states.values():
-                # rebalanced must remain consistent amongst all ranks otherwise the
-                # all_reduce in _all_ranks_result_ready will hang
-                if eplb_model_state.rebalanced and self._all_ranks_result_ready(
-                    eplb_model_state
-                ):
-                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
-                    if not self._async_rearrangement_in_progress():
-                        # Start the next interval after the final commit, allowing
-                        # the load window to fill under the new placement.
-                        self.expert_rearrangement_step = 0
+            was_in_progress = self.async_runner.layers_pending
+            self.async_runner.poll()
+            if was_in_progress and not self.async_runner.layers_pending:
+                # Start the next interval after the final commit, allowing
+                # the load window to fill under the new placement.
+                self.expert_rearrangement_step = 0
 
         if (
             rebalance
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
-            if self._async_rearrangement_in_progress():
+            if self._async_layers_pending():
                 if (
                     self.expert_rearrangement_step
                     % self.expert_rearrangement_step_interval
@@ -954,30 +884,21 @@ class EplbState:
 
         self._update_layer_should_record(log_stats=log_stats)
 
-    def _async_rearrangement_in_progress(self) -> bool:
-        return self.is_async and any(
-            model_state.rebalanced for model_state in self.model_states.values()
-        )
+    def _async_layers_pending(self) -> bool:
+        return self.async_runner is not None and self.async_runner.layers_pending
 
     def _warn_async_rearrangement_in_progress(self) -> None:
-        """Warn with the EP ranks whose async worker is furthest behind.
-
-        Must run on every EP rank, since it all-reduces over the EP CPU group.
-        """
-        # The async worker moves models in order, so the first one still
-        # rebalancing is the one being transferred.
-        model_state = next(ms for ms in self.model_states.values() if ms.rebalanced)
+        """Warn with the EP ranks whose async worker is still transferring."""
+        assert self.async_runner is not None
+        model_state, layer_idx, busy_ranks = self.async_runner.busy_ranks()
         ep_group = get_ep_group()
-        progress = torch.zeros(ep_group.world_size, dtype=torch.int64)
-        progress[ep_group.rank_in_group] = model_state.worker_progress
-        ep_group.cpu_all_reduce_(progress)
         if ep_group.rank_in_group == 0:
-            slowest = int(progress.min())
-            if slowest < 0:
-                stage = "computing the new placement"
+            if not busy_ranks:
+                stage = f"published layer {layer_idx}"
+            elif layer_idx == 0:
+                stage = "computing the new placement or transferring layer 0"
             else:
-                layer, published = divmod(slowest, 2)
-                stage = f"{'published' if published else 'transferring'} layer {layer}"
+                stage = f"transferring layer {layer_idx}"
             logger.warning(
                 "Async EPLB rearrangement still in progress after %d steps: "
                 "%d/%d layers of %s committed, slowest EP ranks %s: %s",
@@ -985,7 +906,7 @@ class EplbState:
                 model_state.num_committed_layers,
                 model_state.model.num_moe_layers,
                 model_state.model_name,
-                (progress == slowest).nonzero().flatten().tolist(),
+                busy_ranks or list(range(ep_group.world_size)),
                 stage,
             )
 
@@ -1184,6 +1105,7 @@ class EplbState:
             )
 
         # Get new expert mappings
+        async_models: list[tuple[EplbModelState, EplbStats]] = []
         for i, (eplb_model_state, global_expert_load_window) in enumerate(
             zip(self.model_states.values(), global_expert_load_windows)
         ):
@@ -1282,23 +1204,15 @@ class EplbState:
             else:
                 # Snapshot the windows on the main thread so that the async
                 # worker can read them safely while the main thread runs.
-                eplb_model_state.eplb_stats = _planning_stats(
+                stats = _planning_stats(
                     global_expert_load_window.clone(),
                     topology,
                     prefill_expert_load_windows[i].clone() if phased else None,
                 )
+                async_models.append((eplb_model_state, stats))
                 eplb_model_state.num_committed_layers = 0
-                eplb_model_state.worker_progress = -1
-                eplb_model_state.rebalanced = True
-        # Signal async thread to start transferring layers
-        if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
-            # Preserve the rearrangement epoch and group until the worker has
-            # read them. A second record must leave the pending signal intact.
-            self.rearrange_event.ensure_unrecorded()
-            self.rearrange_epoch = self.ft_reset_epoch
-            if self.parallel_config.enable_fault_tolerance:
-                self.rearrange_cpu_group = get_eplb_group().cpu_group
-            self.rearrange_event.record()
+        if self.is_async and (not is_profile):
+            self._ensure_async_runner().start(async_models)
         return None
 
     def start_async_loop(
@@ -1306,100 +1220,46 @@ class EplbState:
         rank_mapping: dict[int, int] | None = None,
         is_profile: bool = False,
     ):
-        if not self.is_async:
-            return
-        if self.async_worker is None:
-            self.async_worker_stop.clear()
-            self.async_worker = start_async_worker(
-                self,
-                is_profile=is_profile,
-            )
+        if self.is_async:
+            self._ensure_async_runner(is_profile)
+
+    def _ensure_async_runner(self, is_profile: bool = False) -> AsyncEplbRunner:
+        if self.async_runner is None:
+            assert self.device_index is not None
+            if not is_profile:
+                self.policy_process = EplbPolicyProcess(self.policy)
+            try:
+                self.async_runner = AsyncEplbRunner(
+                    self.device_index,
+                    self.policy_process or self.policy,
+                    self.parallel_config.eplb_config.migration_batching_enabled,
+                )
+            except BaseException:
+                if self.policy_process is not None:
+                    self.policy_process.close()
+                self.policy_process = None
+                raise
+        return self.async_runner
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
-        worker = self.async_worker
-        self.async_worker_stop.set()
+        if self.async_runner is not None:
+            # Reset first, so that a job that is planning stops instead of
+            # failing.
+            self.async_runner.reset()
         if self.policy_process is not None:
             self.policy_process.close()
-        if worker is not None:
-            worker.join(timeout=timeout)
-            if worker.is_alive():
-                logger.warning(
-                    "Async EPLB worker did not stop within %s seconds; "
-                    "continuing shutdown while the worker is still running.",
-                    timeout,
-                )
-            else:
-                for ms in self.model_states.values():
-                    ms.rebalanced = False
-                    ms.pending_result = None
-            self.async_worker = None
+        if self.async_runner is not None:
+            self.async_runner.shutdown(timeout)
+            self.async_runner = None
         self.policy_process = None
 
     def drain_async(self) -> None:
-        """Drain in-flight async EPLB by consuming all remaining layer results.
-
-        Each pending result is acknowledged (consumed_event recorded) so the
-        async worker can proceed, but the transferred weights are intentionally
-        NOT applied — a full rearrange is expected to follow.
-
-        Ranks are kept in lockstep via _all_ranks_result_ready (all_reduce
-        on the EP CPU group).  The async worker's coordinated-stop collectives
-        use the separate EPLB group, so the two sets of collectives do not
-        interfere.
-
-        No-op when no async cycle is in progress (rebalanced=False).
+        """Drain async EPLB: block until every rank's submitted job is done, then drop
+        the cycle without applying it.
         """
-        if not self.is_async:
-            return
-        for model_key, ms in self.model_states.items():
-            needs_drain = ms.rebalanced
-            if needs_drain:
-                logger.info(
-                    "Draining async EPLB worker for model %s",
-                    model_key,
-                )
-            while ms.rebalanced:
-                if self._all_ranks_result_ready(ms):
-                    result = ms.pending_result
-                    assert result is not None
-                    if result.layer_idx == ms.model.num_moe_layers - 1:
-                        ms.rebalanced = False
-                    ms.pending_result = None
-                    result.consumed_event.record()
-                else:
-                    time.sleep(0.001)
-            if needs_drain:
-                logger.info(
-                    "Async EPLB worker drained for model %s",
-                    model_key,
-                )
-
-    def _all_ranks_result_ready(self, model_state: EplbModelState) -> bool:
-        # Both errors are set if the worker thread ends before the FT reset
-        # that follows a recoverable error. The fatal one outlasts the reset,
-        # so it goes first.
-        error = self.async_worker_fatal_error
-        if error is None and (recoverable := self.async_worker_recoverable_error):
-            recoverable_error, reset_epoch = recoverable
-            if reset_epoch == self.ft_reset_epoch:
-                error = recoverable_error
-        flags = torch.tensor(
-            (
-                int(error is not None),
-                int(model_state.pending_result is None),
-            ),
-            dtype=torch.int32,
-            device="cpu",
-        )
-        # cpu_all_reduce_ only sums, so count failed and pending ranks.
-        get_ep_group().cpu_all_reduce_(flags)
-        num_failed, num_pending = flags.tolist()
-        if num_failed:
-            raise RuntimeError(
-                "Async EPLB worker failed on at least one rank; see the worker logs."
-            ) from error
-        return num_pending == 0
+        if self.async_runner is not None:
+            self.async_runner.drain()
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:
         """All-reduce a list of tensors."""

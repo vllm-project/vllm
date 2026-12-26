@@ -70,7 +70,7 @@ def _receive(connection: socket.socket, deadline: float | None) -> bytes:
     return receive_exactly(size)
 
 
-class EplbPolicyProcess:
+class EplbPolicyProcess(AbstractEplbPolicy):
     """Own one CPU policy process, called serially by the async EPLB thread."""
 
     def __init__(self, policy: AbstractEplbPolicy, timeout: float = 60):

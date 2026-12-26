@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
 import random
+import threading
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -14,16 +18,17 @@ import vllm.distributed.eplb.eplb_communicator as eplb_comm
 import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed.eplb import async_worker
+from vllm.distributed.eplb import eplb_state as eplb_state_module
 from vllm.distributed.eplb.eplb_communicator import (
     NixlEplbCommunicator,
     create_eplb_communicator,
     has_nixl,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.eplb.rebalance_execute import (
     copy_rows,
-    move_from_buffer,
     rearrange_expert_weights_inplace,
-    transfer_layer,
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
@@ -32,8 +37,22 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
+from vllm.v1.simple_kv_offload.cuda_mem_ops import _load_hip_runtime
+from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
-from .eplb_utils import distributed_run, set_env_vars_and_device
+from .eplb_utils import (
+    ASYNC_JOB_TIMEOUT_S,
+    ExpertModel,
+    assert_placements_match_applied,
+    distributed_run,
+    finish_async_cycle,
+    make_async_eplb_state,
+    make_eplb_state,
+    run_forward,
+    set_env_vars_and_device,
+    start_async_rearrangement,
+    step_until,
+)
 
 
 def _test_nixl_disconnect_releases_peer_metadata(env, world_size):
@@ -91,11 +110,14 @@ def test_async_eplb_worker_stops_before_model_teardown(
     def worker_lifecycle(worker) -> tuple[bool, bool, int | None, bool]:
         state = worker.model_runner.eplb_state
         process = state.policy_process
+        async_runner = state.async_runner
+        committed = any(ms.num_committed_layers for ms in state.model_states.values())
         return (
             hasattr(worker.model_runner, "model"),
-            state.async_worker is not None and state.async_worker.is_alive(),
+            async_runner is not None and async_runner._executor.thread.is_alive(),
             None if process is None else process._process.pid,
-            all(ms.eplb_stats is not None for ms in state.model_states.values()),
+            # A cycle started: a layer is pending or committed.
+            async_runner is not None and (async_runner.layers_pending or committed),
         )
 
     Qwen3MoeConfig(
@@ -152,10 +174,8 @@ def test_async_eplb_worker_stops_before_model_teardown(
 
         runner.llm.collective_rpc("shutdown", timeout=30)
 
-        assert (
-            runner.llm.collective_rpc(worker_lifecycle, timeout=30)
-            == [(False, False, None, True)] * 2
-        )
+        after = runner.llm.collective_rpc(worker_lifecycle, timeout=30)
+        assert [(m, w, pid) for m, w, pid, _ in after] == [(False, False, None)] * 2
         assert all(not psutil.pid_exists(pid) for pid in planner_pids if pid)
 
 
@@ -550,6 +570,54 @@ def create_eplb_communicator_or_raise(
         ) from exc
 
 
+@contextmanager
+def _hold_back_copies_out_of_the_buffer(monkeypatch: pytest.MonkeyPatch):
+    """Hold each copy out of the expert buffer on the GPU. Release it when the
+    next layer's job waits for it, or has wrongly overwritten the buffer.
+    """
+    release = threading.Event()
+
+    class ObservedEvent(torch.Event):
+        def synchronize(self):
+            release.set()
+            super().synchronize()
+
+    transfer_layer = rebalance_exec.transfer_layer
+    move_from_buffer = rebalance_exec.move_from_buffer
+
+    def observed_transfer_layer(*, stream, **kwargs):
+        metadata = transfer_layer(stream=stream, **kwargs)
+        stream.synchronize()
+        release.set()
+        return metadata
+
+    @ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+    def wait_for_release(_):
+        release.wait(ASYNC_JOB_TIMEOUT_S)
+
+    def held_move_from_buffer(**kwargs):
+        release.clear()
+        if torch.cuda.is_available():
+            launch_host_func = (
+                _load_hip_runtime().hipLaunchHostFunc
+                if torch.version.hip
+                else ctypes.CDLL("libcuda.so.1").cuLaunchHostFunc
+            )
+            stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+            assert launch_host_func(stream, wait_for_release, None) == 0
+        move_from_buffer(**kwargs)
+
+    monkeypatch.setattr(torch, "Event", ObservedEvent)
+    monkeypatch.setattr(async_worker, "transfer_layer", observed_transfer_layer)
+    monkeypatch.setattr(eplb_state_module, "move_from_buffer", held_move_from_buffer)
+    try:
+        yield
+    finally:
+        # The GPU must not call wait_for_release after it is freed.
+        release.set()
+        torch.accelerator.synchronize()
+
+
 def _test_async_transfer_layer_without_mtp_worker(
     env,
     world_size: int,
@@ -562,98 +630,43 @@ def _test_async_transfer_layer_without_mtp_worker(
 
     vllm_config = VllmConfig()
     vllm_config.parallel_config.tensor_parallel_size = world_size
+    vllm_config.parallel_config.enable_eplb = True
+    vllm_config.parallel_config.eplb_config.communicator = eplb_communicator
 
-    with set_current_vllm_config(vllm_config):
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
         ensure_model_parallel_initialized(
             tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
         )
 
-        ep_group_coordinator = get_tp_group()
-        ep_group = ep_group_coordinator.device_group
-        cpu_group = ep_group_coordinator.cpu_group
+        cpu_group = get_tp_group().cpu_group
         ep_rank = torch.distributed.get_rank()
-        accelerator_type = torch.accelerator.current_accelerator().type
-        device = torch.device(f"{accelerator_type}:{ep_rank}")
+        device = torch.device(current_platform.device_type, ep_rank)
 
-        total_physical_experts = world_size * num_local_experts
+        num_physical_experts = world_size * num_local_experts
         hidden_sizes = [16, 32]
-
-        redundancy_config = create_redundancy_config(
-            num_logical_experts,
-            total_physical_experts,
-        )
-        old_indices = create_expert_indices_with_redundancy(
-            num_layers,
-            num_logical_experts,
-            total_physical_experts,
-            redundancy_config,
-        )
-
-        new_redundancy_config = create_redundancy_config(
-            num_logical_experts,
-            total_physical_experts,
-        )
-        new_indices = create_expert_indices_with_redundancy(
-            num_layers,
-            num_logical_experts,
-            total_physical_experts,
-            new_redundancy_config,
-        )
-        # Swap the first layer's rank assignments so a 2-rank setup with
-        # num_local_experts < num_logical_experts always triggers remote transfers.
-        new_indices[0] = old_indices[0].roll(num_local_experts)
+        old_indices = torch.tensor(
+            EplbState.build_initial_global_physical_to_logical_map(
+                num_logical_experts, num_physical_experts - num_logical_experts
+            )
+        ).repeat(num_layers, 1)
+        # Swap the ranks' experts, so that each layer overwrites the buffer rows of
+        # the previous one.
+        new_indices = old_indices.roll(num_local_experts, dims=1)
 
         expert_weights = create_expert_weights(
-            num_layers,
-            num_local_experts,
-            hidden_sizes,
-            ep_rank,
-            device,
-            old_indices,
+            num_layers, num_local_experts, hidden_sizes, ep_rank, device, old_indices
         )
-        old_indices_cpu = old_indices.cpu()
-        new_indices_cpu = new_indices.cpu()
-
-        expert_buffer = [torch.empty_like(w) for w in expert_weights[0]]
-        stream = torch.Stream(device=device)
-
-        communicator = create_eplb_communicator_or_raise(
-            group_coordinator=ep_group_coordinator,
-            backend=eplb_communicator,
-            expert_weights=expert_weights,
-            expert_buffer=expert_buffer,
+        model = ExpertModel(expert_weights, num_logical_experts, num_physical_experts)
+        state = make_eplb_state(
+            [model], device, eplb_communicator, shift=num_local_experts
         )
-        expert_buffer = communicator.owned_expert_buffer or expert_buffer
-        communicator.set_stream(stream)
-        stream.wait_stream(torch.accelerator.current_stream(device))
-
-        for layer_idx in range(num_layers):
-            transfer_metadata = transfer_layer(
-                old_layer_indices=old_indices_cpu[layer_idx],
-                new_layer_indices=new_indices_cpu[layer_idx],
-                expert_weights=expert_weights[layer_idx],
-                expert_weights_buffer=expert_buffer,
-                ep_group=ep_group,
-                communicator=communicator,
-                stream=stream,
-                layer_idx=layer_idx,
-            )
-            if (
-                layer_idx == 0
-                and world_size == 2
-                and num_local_experts < num_logical_experts
-            ):
-                assert transfer_metadata.recv_count > 0
-            stream.synchronize()
-            move_from_buffer(
-                expert_weights=expert_weights[layer_idx],
-                expert_weights_buffers=expert_buffer,
-                transfer_metadata=transfer_metadata,
-                new_indices=new_indices_cpu[layer_idx].numpy(),
-                ep_rank=ep_rank,
-            )
-            # As in the async worker: expert_buffer writes are not stream-ordered.
-            torch.accelerator.current_stream().synchronize()
+        with _hold_back_copies_out_of_the_buffer(monkeypatch):
+            start_async_rearrangement(state)
+            finish_async_cycle(state)
+        state.stop_async_loop()
 
     local_ok = verify_expert_weights_after_shuffle(
         expert_weights,
@@ -974,7 +987,7 @@ def _test_rearrange_expert_weights_no_change(env, world_size) -> None:
 @pytest.mark.parametrize(
     "world_size,num_layers,num_local_experts,num_logical_experts",
     [
-        (2, 2, 2, 3),
+        (2, 3, 2, 3),
     ],
 )
 @pytest.mark.parametrize(
@@ -987,7 +1000,9 @@ def test_async_transfer_layer_without_mtp(
     num_logical_experts: int,
     eplb_communicator: str,
 ):
-    """Exercise async EPLB transfer path without MTP/spec decode."""
+    """Several layers share one buffer. The transfer of a layer must wait until the
+    previous layer is copied out.
+    """
     if eplb_communicator == "nixl" and not has_nixl():
         pytest.skip("NIXL is not available")
     if eplb_communicator == "nixl" and current_platform.is_xpu():
@@ -1218,3 +1233,80 @@ def test_eplb_communicator_pipeline_parallel(world_size, backend):
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     distributed_run(_test_eplb_communicator_pipeline_parallel, world_size, backend)
+
+
+def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
+    set_env_vars_and_device(env)
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.tensor_parallel_size = world_size
+    vllm_config.parallel_config.enable_eplb = True
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
+        )
+        rank = torch.distributed.get_rank()
+        device = torch.device(current_platform.device_type, rank)
+        run = make_async_eplb_state(monkeypatch, device)
+        state = run.state
+
+        # Rank 1 fails while it prepares a job.
+        with monkeypatch.context() as m:
+            if rank == 1:
+                (model_state,) = state.model_states.values()
+                error = RuntimeError("injected setup error")
+                set_stream = MagicMock(side_effect=error)
+                m.setattr(model_state.communicator, "set_stream", set_stream)
+            start_async_rearrangement(state)
+            with pytest.raises(RuntimeError, match=r"EP ranks \[1\] failed"):
+                finish_async_cycle(state)
+        assert run.transfers == []
+        reset_eplb_async_state(state)
+
+        # Rank 1 fails in a transfer. Both ranks raise in the same step.
+        if rank == 1:
+            run.fail_transfer.add((0, 1))
+        start_async_rearrangement(state)
+        with pytest.raises(RuntimeError, match=r"EP ranks \[1\] failed") as exc_info:
+            finish_async_cycle(state)
+        error = exc_info.value.__cause__.__cause__
+        assert ("injected" in str(error)) == (rank == 1)
+        reset_eplb_async_state(state)
+        run.fail_transfer.clear()
+
+        # EPLB works again after the reset.
+        start_async_rearrangement(state)
+        finish_async_cycle(state)
+        assert run.applied == [(0, 0), (0, 0), (0, 1)]
+        assert_placements_match_applied(run)
+        state.stop_async_loop()
+
+        # Rank 1 fails to apply the first or the last layer. Both ranks raise
+        # before the next forward.
+        for failed_layer in range(2):
+            run = make_async_eplb_state(monkeypatch, device)
+            state = run.state
+            if rank == 1:
+                run.fail_apply.add((0, failed_layer))
+            start_async_rearrangement(state)
+            step_until(
+                state,
+                lambda run=run, layer=(0, failed_layer): (
+                    layer in run.applied or run.state.async_runner.apply_error
+                ),
+            )
+            assert len(run.applied) == failed_layer + (rank == 0)
+            with pytest.raises(RuntimeError, match=r"EP ranks \[1\] failed"):
+                run_forward(state)
+            assert len(run.transfers) == failed_layer + 1
+            state.stop_async_loop()
+
+
+@pytest.mark.parametrize("world_size", [2])
+def test_async_eplb_failure_on_one_rank_raises_on_every_rank(world_size):
+    """A failure on one rank stops async EPLB on every rank. A reset resumes it."""
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} GPUs to run the test")
+    distributed_run(_test_async_eplb_rank_failure_worker, world_size)

@@ -18,7 +18,9 @@ steps:
   commands:
   - pytest -v -s tests/v1/fault_tolerance/test_engine_core_sentinel.py
 
-# test_injected_fault_retry_recovers_all_ranks uses dp_size=2 (2 GPUs).
+# test_injected_fault_retry_recovers_all_ranks,
+# test_retry_reenables_kv_connector_after_dummy_batch_fault and
+# test_async_eplb_apply_failure_fails_retry_on_every_engine use dp_size=2 (2 GPUs).
 # No AMD mirror: test_fault_tolerance_e2e requires CUDA-only nixl_ep (ROCm MoRI baseline stays on fault-tolerance-e2e-4xh100).
 - label: ":nvidia: (H100) Fault Tolerance E2E (2 GPUs)"
   key: fault-tolerance-e2e-2xh100
@@ -46,7 +48,11 @@ steps:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
-  - pytest -v -s tests/v1/fault_tolerance/test_fault_tolerance_e2e.py::test_injected_fault_retry_recovers_all_ranks
+  - >-
+    pytest -v -s
+    tests/v1/fault_tolerance/test_fault_tolerance_e2e.py::test_injected_fault_retry_recovers_all_ranks
+    tests/v1/fault_tolerance/test_fault_tolerance_e2e.py::test_retry_reenables_kv_connector_after_dummy_batch_fault
+    tests/v1/fault_tolerance/test_fault_tolerance_e2e.py::test_async_eplb_apply_failure_fails_retry_on_every_engine
 
 - label: ":nvidia: (H100) Fault Tolerance E2E"
   key: fault-tolerance-e2e-4xh100

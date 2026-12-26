@@ -25,6 +25,10 @@ steps:
   - vllm/v1/worker/sentinel/eplb_redistribute.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
+  - tests/distributed/eplb_utils.py
+  - tests/config_utils.py
+  - vllm/v1/worker/sentinel
+  - vllm/v1/worker/gpu_worker.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
