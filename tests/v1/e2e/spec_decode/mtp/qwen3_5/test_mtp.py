@@ -306,7 +306,17 @@ def test_mtp_draft_temperature_scale_preserves_greedy_target(vllm_runner):
 
 
 @pytest.mark.parametrize(
-    "connector", ["OffloadingConnector", "SimpleCPUOffloadConnector"]
+    "connector",
+    [
+        "OffloadingConnector",
+        pytest.param(
+            "SimpleCPUOffloadConnector",
+            marks=pytest.mark.skipif(
+                current_platform.is_xpu(),
+                reason="SimpleCPUOffloadConnector isn't supported on XPU.",
+            ),
+        ),
+    ],
 )
 @single_gpu_only
 def test_qwen3_5_mtp_prefix_cache_reuses_last_safe_block(

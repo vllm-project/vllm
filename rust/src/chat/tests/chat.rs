@@ -1439,6 +1439,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
                 Some(DecodedPromptLogprobs {
                     first_token_id: b's' as u32,
                     first_token: "s".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![
                             DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.3, 1),
@@ -1498,6 +1499,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         Some(DecodedPromptLogprobs {
             first_token_id: b's' as u32,
             first_token: "s".to_string(),
+            detokenized: true,
             scored_positions: vec![DecodedPositionLogprobs {
                 entries: vec![
                     DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.3, 1),

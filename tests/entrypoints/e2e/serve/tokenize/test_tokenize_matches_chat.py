@@ -71,6 +71,16 @@ def test_tokenize_matches_chat_reasoning_effort(
     assert _tokenize(server, body) == _chat_prompt_ids(server, body)
 
 
+@pytest.mark.skip_rust_frontend("treats an empty nested chat template as an override")
+def test_empty_nested_template_uses_model_template(server: RemoteOpenAIServer):
+    body = {"model": MODEL_NAME, "messages": MESSAGES}
+    expected = _tokenize(server, body)
+    body["chat_template_kwargs"] = {"chat_template": ""}
+    assert expected
+    assert _tokenize(server, body) == expected
+    assert _chat_prompt_ids(server, body) == expected
+
+
 def test_tokenize_reasoning_effort_changes_prompt(server: RemoteOpenAIServer):
     """Guard against the comparison above passing with both fields ignored."""
     base = {"model": MODEL_NAME, "messages": MESSAGES}

@@ -1325,6 +1325,12 @@ class Platform:
         return True
 
     @classmethod
+    def is_uva_available(cls) -> bool:
+        """Checks whether Unified Virtual Addressing (UVA) is available."""
+        # Pinned host memory views are incoherent under confidential compute.
+        return cls.is_pin_memory_available() and not cls.is_confidential_compute()
+
+    @classmethod
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:
