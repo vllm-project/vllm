@@ -58,6 +58,7 @@ from .utils import (
     create_live_webm_video,
     create_long_gop_video,
     create_raw_h264_video,
+    create_variable_fps_video,
     create_video_from_image,
 )
 
@@ -1363,6 +1364,26 @@ def test_pynvvideocodec_reconfigures_retained_decoder_from_bytes():
 # ============================================================================
 # Video Processor → Video Loader Tests (via model repo)
 # ============================================================================
+
+
+def test_qwen3_vl_vfr_uses_presentation_timestamps():
+    """VFR sampling and metadata follow presentation timestamps, not frame indices."""
+    video = create_variable_fps_video(
+        [0, 100, 200, 300, 1000, 1100, 1200, 2000, 2100, 2200, 3000]
+    )
+
+    frames, metadata = Qwen3VLVideoBackend.load_bytes(video, fps=2, backend="opencv")
+
+    assert metadata["frames_indices"] == [0, 3, 6, 7, 9, 10]
+    assert metadata["frame_timestamps"] == pytest.approx(
+        [0.0, 0.3, 1.2, 2.0, 2.2, 3.0], abs=1e-2
+    )
+    mean_green = frames[..., 1].reshape(len(frames), -1).mean(axis=1)
+    np.testing.assert_allclose(mean_green, [0, 3, 6, 7, 9, 10], atol=5)
+
+    frames, metadata = Qwen3VLVideoBackend.load_bytes(video, fps=30, backend="opencv")
+    assert metadata["frames_indices"] == list(range(11))
+    assert len(metadata["frame_timestamps"]) == 11
 
 
 def test_cosmos3_edge_uses_qwen3_vl_video_backend():

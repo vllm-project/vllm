@@ -136,6 +136,37 @@ def create_live_webm_video(
     return buf.getvalue()
 
 
+def create_variable_fps_video(
+    frame_timestamps_ms: list[int],
+    width: int = 64,
+    height: int = 64,
+) -> bytes:
+    """Encode an H.264 clip with explicit, non-uniform frame timestamps."""
+    from fractions import Fraction
+
+    import av
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream("h264", rate=30)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        stream.time_base = Fraction(1, 1000)
+        stream.codec_context.max_b_frames = 0
+        for i, pts_ms in enumerate(frame_timestamps_ms):
+            img = np.zeros((height, width, 3), dtype=np.uint8)
+            img[:, :, 1] = i % 256
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            frame.pts = pts_ms
+            frame.time_base = Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buf.getvalue()
+
+
 def create_raw_h264_video(
     num_frames: int = 20,
     fps: int = 25,
