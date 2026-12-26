@@ -186,6 +186,79 @@ class TestHoldbackTextRecovery:
         assert result[1].text == "alphabeta"
         assert result[1].token_count == 2
 
+    def test_deferred_terminal_with_partial_prefix_preserves_trailing_token_count(
+        self, tokenizer
+    ):
+        """Partial-text deferral via _rebuild_from_anchors keeps post-marker count."""
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_START_ID: CHANNEL_START,
+            201: "alpha",
+            202: "beta",
+        }[ids[0]]
+        scanner = TokenIDScanner({CHANNEL_START_ID: "THINK_START"}, tokenizer)
+
+        assert scanner.scan("prefix ", [CHANNEL_START_ID, 201, 202]) == []
+
+        result = scanner.scan(f"{CHANNEL_START}alphabeta", [])
+        assert isinstance(result[0], TextChunk)
+        assert result[0].text == "prefix "
+        assert result[0].token_count == 0
+        assert isinstance(result[1], PreLexedTerminal)
+        assert result[1].terminal == "THINK_START"
+        assert isinstance(result[2], TextChunk)
+        assert result[2].text == "alphabeta"
+        assert result[2].token_count == 2
+
+    def test_resolved_anchor_at_end_of_partial_text_preserves_trailing_count(
+        self, tokenizer
+    ):
+        """Resolved anchor at end of delta_text preserves held-back trailing count."""
+        tokenizer.decode.side_effect = lambda ids: {
+            CHANNEL_START_ID: CHANNEL_START,
+            201: "alpha",
+            202: "beta",
+        }[ids[0]]
+        scanner = TokenIDScanner({CHANNEL_START_ID: "THINK_START"}, tokenizer)
+
+        result = scanner.scan(f"prefix {CHANNEL_START}", [CHANNEL_START_ID, 201, 202])
+        assert isinstance(result[0], TextChunk)
+        assert result[0].text == "prefix "
+        assert isinstance(result[1], PreLexedTerminal)
+        assert result[1].terminal == "THINK_START"
+        assert isinstance(result[2], TextChunk)
+        assert result[2].text == ""
+        assert result[2].token_count == 2
+
+    def test_empty_delta_text_preserves_regular_token_count(self, scanner):
+        """Empty delta_text with regular tokens emits a count-carrying TextChunk."""
+        result = scanner.scan("", [REGULAR_TOKEN_ID, 201])
+        assert len(result) == 1
+        assert isinstance(result[0], TextChunk)
+        assert result[0].text == ""
+        assert result[0].token_count == 2
+
+    def test_empty_delta_text_preserves_token_count_without_special_map(
+        self, tokenizer
+    ):
+        bare = TokenIDScanner({}, tokenizer)
+        result = bare.scan("", [REGULAR_TOKEN_ID])
+        assert len(result) == 1
+        assert isinstance(result[0], TextChunk)
+        assert result[0].text == ""
+        assert result[0].token_count == 1
+
+    def test_empty_delta_text_after_deferred_terminal_defers_count(self, scanner):
+        """Regular empty-text tokens after a deferred terminal stay after it."""
+        assert scanner.scan("", [CHANNEL_END_ID]) == []
+        assert not scanner.scan("", [201, 202])
+        result = scanner.scan(CHANNEL_END, [])
+        assert len(result) == 2
+        assert isinstance(result[0], PreLexedTerminal)
+        assert result[0].terminal == "THINK_END"
+        assert isinstance(result[1], TextChunk)
+        assert result[1].text == ""
+        assert result[1].token_count == 2
+
     def test_holdback_before_start_tag(self, scanner):
         result = scanner.scan(
             delta_text="prefix text<|channel>",

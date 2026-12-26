@@ -498,6 +498,103 @@ class TestReasoningTokenCounts:
         assert sum(e.token_count for e in events if e.type == EventType.TEXT_CHUNK) == 1
         assert engine.reasoning_token_count == 2
 
+    def test_counts_empty_text_tokens_in_reasoning_with_token_id_terminals(self):
+        """Multi-byte UTF-8 partial tokens emit empty delta_text first."""
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        events = engine.feed("<think>", [_START_ID])
+        events.extend(engine.feed("", [101]))
+        events.extend(engine.feed("", [102]))
+        events.extend(engine.feed("你", [103]))
+        events.extend(engine.feed("</think>ok", [_END_ID, 104]))
+        events.extend(engine.finish())
+
+        reasoning = [e for e in events if e.type == EventType.REASONING_CHUNK]
+        assert "".join(e.value for e in reasoning) == "你"
+        assert sum(e.token_count for e in reasoning) == 3
+        assert engine.reasoning_token_count == 3
+
+    def test_counts_empty_text_tokens_in_reasoning_without_token_id_terminals(self):
+        """Text-only configs also preserve empty-text token counts."""
+        engine = StreamingParserEngine(_think_config(), _make_think_tokenizer())
+
+        events = engine.feed("<think>", [10])
+        events.extend(engine.feed("", [101]))
+        events.extend(engine.feed("", [102]))
+        events.extend(engine.feed("你", [103]))
+        events.extend(engine.feed("</think>ok", [11, 104]))
+        events.extend(engine.finish())
+
+        reasoning = [e for e in events if e.type == EventType.REASONING_CHUNK]
+        assert "".join(e.value for e in reasoning) == "你"
+        assert sum(e.token_count for e in reasoning) == 3
+        assert engine.reasoning_token_count == 3
+
+    def test_counts_empty_text_tokens_while_lexer_buffers_prefix(self):
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        events = engine.feed("<think>", [_START_ID])
+        events.extend(engine.feed("a <", [1, 2]))
+        events.extend(engine.feed("", [101]))
+        events.extend(engine.feed("你", [102]))
+        events.extend(engine.feed("</think>", [_END_ID]))
+        events.extend(engine.finish())
+
+        reasoning = [e for e in events if e.type == EventType.REASONING_CHUNK]
+        assert "".join(e.value for e in reasoning) == "a <你"
+        assert engine.reasoning_token_count == 4
+
+    def test_deferred_terminal_resolved_without_trailing_text_keeps_count(self):
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        assert engine.feed("", [_START_ID, 1, 2]) == []
+        events = engine.feed("<think>", [])
+        events.extend(engine.feed("tok1tok2", []))
+        events.extend(engine.feed("</think>", [_END_ID]))
+        events.extend(engine.finish())
+
+        reasoning = [e for e in events if e.type == EventType.REASONING_CHUNK]
+        assert "".join(e.value for e in reasoning) == "tok1tok2"
+        assert engine.reasoning_token_count == 2
+
+    def test_empty_text_tokens_after_deferred_end_terminal_stay_in_content(self):
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        events = engine.feed("<think>a", [_START_ID, 1])
+        assert engine.feed("", [_END_ID]) == []
+        assert engine.feed("", [2, 3]) == []
+        events.extend(engine.feed("</think>bc", []))
+        events.extend(engine.finish())
+
+        assert engine.reasoning_token_count == 1
+        assert sum(e.token_count for e in events if e.type == EventType.TEXT_CHUNK) == 2
+
+    def test_empty_text_tokens_between_two_deferred_terminals(self):
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        assert engine.feed("", [_START_ID]) == []
+        assert engine.feed("", [1]) == []
+        assert engine.feed("", [2, _END_ID, 3]) == []
+        events = engine.feed("<think>t1t2</think>t3", [])
+        events.extend(engine.finish())
+
+        assert engine.reasoning_token_count == 2
+        assert sum(e.token_count for e in events if e.type == EventType.TEXT_CHUNK) == 1
+
+    def test_counts_tokens_after_deferred_start_terminal_with_partial_prefix(self):
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        assert engine.feed("prefix ", [_START_ID, 1, 2]) == []
+        events = engine.feed("<think>tok1tok2", [])
+        events.extend(engine.finish())
+
+        reasoning = [e for e in events if e.type == EventType.REASONING_CHUNK]
+        content = [e for e in events if e.type == EventType.TEXT_CHUNK]
+        assert "".join(e.value for e in content) == "prefix "
+        assert "".join(e.value for e in reasoning) == "tok1tok2"
+        assert sum(e.token_count for e in reasoning) == 2
+        assert engine.reasoning_token_count == 2
+
 
 def _func_prefix_config() -> ParserEngineConfig:
     """Config mixing token-ID terminals (TOOL_START/END) with
