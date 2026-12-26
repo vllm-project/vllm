@@ -20,7 +20,6 @@ from vllm.distributed.utils import (
     cpu_all_reduce_,
     stateless_init_torch_distributed_process_group,
 )
-from vllm.utils.network_utils import get_open_port
 
 pytestmark = pytest.mark.cpu_test
 
@@ -94,10 +93,10 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
 
 # Non-power-of-two sizes exercise the cross-block exchange.
 @pytest.mark.parametrize("world_size", [2, 3, 4, 6, 8, 9, 12])
-def test_cpu_all_reduce(world_size: int):
+def test_cpu_all_reduce(world_size: int, reserve_ports):
     mp.spawn(
         _worker,
-        args=(world_size, get_open_port(), get_open_port()),
+        args=(world_size, *reserve_ports(2)),
         nprocs=world_size,
         join=True,
     )
@@ -119,8 +118,8 @@ def _timeout_worker(rank: int, world_size: int, port: int):
     assert time.monotonic() - start < 3
 
 
-def test_cpu_all_reduce_timeout():
-    mp.spawn(_timeout_worker, args=(2, get_open_port()), nprocs=2, join=True)
+def test_cpu_all_reduce_timeout(reserve_ports):
+    mp.spawn(_timeout_worker, args=(2, *reserve_ports(1)), nprocs=2, join=True)
 
 
 def _multi_node_worker(rank: int, nodes: list[int], port: int):
@@ -156,10 +155,10 @@ def _multi_node_worker(rank: int, nodes: list[int], port: int):
     [[0, 0, 0, 0], [0, 1, 0, 1, 1], [0, 1, 2, 2], [0, 1, 2]],
     ids=["one_node", "two_nodes", "lone_ranks", "no_shared_node"],
 )
-def test_cpu_all_reduce_multi_node(nodes: list[int]):
+def test_cpu_all_reduce_multi_node(nodes: list[int], reserve_ports):
     mp.spawn(
         _multi_node_worker,
-        args=(nodes, get_open_port()),
+        args=(nodes, *reserve_ports(1)),
         nprocs=len(nodes),
         join=True,
     )
@@ -183,5 +182,5 @@ def _peer_failure_worker(rank: int, world_size: int, port: int, exit_: bool):
 
 
 @pytest.mark.parametrize("exit_", [True, False], ids=["peer_exits", "peer_hangs"])
-def test_cpu_all_reduce_peer_failure(exit_: bool):
-    mp.spawn(_peer_failure_worker, args=(2, get_open_port(), exit_), nprocs=2)
+def test_cpu_all_reduce_peer_failure(exit_: bool, reserve_ports):
+    mp.spawn(_peer_failure_worker, args=(2, *reserve_ports(1), exit_), nprocs=2)
