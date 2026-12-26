@@ -550,44 +550,51 @@ def _attn_prologue_kernel(
     BLOCK_HQ: tl.constexpr,
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
+    H: tl.constexpr,
 ):
-    # Programs (tile, head, 0 | 1) run the K | V conv of one KV head; programs
-    # (tile, head, 2) clip q of QR_TOKENS of the tile's tokens and programs
-    # (tile, head, 3 + c) their r and column block c of the relative logits.
-    if tl.program_id(2) >= 2:
-        if tl.program_id(1) * QR_TOKENS < BT:
-            qr_clip_rel_tokens(
-                tl.program_id(0) * BT + tl.program_id(1) * QR_TOKENS,
-                QR_TOKENS,
-                tl.program_id(2) - 3,
-                T,
-                q_ptr,
-                r_ptr,
-                q_scale_ptr,
-                r_scale_ptr,
-                tau_ptr,
-                rel_proj_ptr,
-                q_out_ptr,
-                rel_out_ptr,
-                seq_idx_ptr,
-                cu_seqlens_q_ptr,
-                seq_lens_ptr,
-                stride_q,
-                stride_r,
-                clip_threshold,
-                rel_threshold,
-                clip_eps,
-                HQ,
-                D,
-                D_REL,
-                E,
-                SHIFT_W,
-                HAS_TAU,
-                BLOCK_HQ,
-                BLOCK_E,
-            )
+    # Programs (tile, j) of the tile's BT tokens: j < 2 * H run the K | V conv
+    # of KV head j % H; the others, (group, role) of the tile's groups of
+    # QR_TOKENS tokens, clip the group's q (role 0) or its r and column block
+    # role - 1 of the relative logits.
+    j = tl.program_id(1)
+    if j >= 2 * H:
+        NG: tl.constexpr = BT // QR_TOKENS
+        group = (j - 2 * H) % NG
+        qr_clip_rel_tokens(
+            tl.program_id(0) * BT + group * QR_TOKENS,
+            QR_TOKENS,
+            (j - 2 * H) // NG - 1,
+            T,
+            q_ptr,
+            r_ptr,
+            q_scale_ptr,
+            r_scale_ptr,
+            tau_ptr,
+            rel_proj_ptr,
+            q_out_ptr,
+            rel_out_ptr,
+            seq_idx_ptr,
+            cu_seqlens_q_ptr,
+            seq_lens_ptr,
+            stride_q,
+            stride_r,
+            clip_threshold,
+            rel_threshold,
+            clip_eps,
+            HQ,
+            D,
+            D_REL,
+            E,
+            SHIFT_W,
+            HAS_TAU,
+            BLOCK_HQ,
+            BLOCK_E,
+        )
     else:
         _kv_conv_tile(
+            tl.program_id(0) * BT,
+            j % H,
+            j // H,
             k_ptr,
             v_ptr,
             wk_ptr,
@@ -633,6 +640,9 @@ def _attn_prologue_kernel(
 
 @triton.jit
 def _kv_conv_tile(
+    t_first,
+    head,
+    kv,
     k_ptr,
     v_ptr,
     wk_ptr,
@@ -674,9 +684,8 @@ def _kv_conv_tile(
     DYNAMIC: tl.constexpr,
     BT: tl.constexpr,
 ):
-    toff = tl.program_id(0) * BT + tl.arange(0, BT)
-    head = tl.program_id(1)
-    is_v = tl.program_id(2) == 1
+    toff = t_first + tl.arange(0, BT)
+    is_v = kv == 1
     d_idx = tl.arange(0, D)
     coff = head * D + d_idx
     t_mask = toff < T
@@ -696,7 +705,7 @@ def _kv_conv_tile(
         x_ptr,
         stride_x,
         cache_ptr,
-        head * stride_c_h + tl.program_id(2) * D + d_idx,
+        head * stride_c_h + kv * D + d_idx,
         stride_c_blk,
         stride_c_n,
         N,
@@ -821,7 +830,12 @@ def attention_prologue(
         width = k_weight.shape[1]
         dyn_strides = (0, 0)
     block_t = 4
-    grid = (triton.cdiv(num_tokens, block_t), num_heads, 3 + (extent + 256) // block_e)
+    qr_tokens = triton.cdiv(block_t, num_heads)
+    roles = 1 + (extent + 256) // block_e
+    grid = (
+        triton.cdiv(num_tokens, block_t),
+        2 * num_heads + roles * (block_t // qr_tokens),
+    )
     _attn_prologue_kernel[grid](
         k,
         v,
@@ -883,7 +897,8 @@ def attention_prologue(
         HAS_TAU=tau is not None,
         BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
         BLOCK_E=block_e,
-        QR_TOKENS=triton.cdiv(block_t, num_heads),
+        QR_TOKENS=qr_tokens,
+        H=num_heads,
         num_warps=4,
         enable_fp_fusion=False,
     )

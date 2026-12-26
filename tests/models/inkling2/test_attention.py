@@ -847,6 +847,432 @@ def test_inkling2_gated_rel_attention_zeroes_padding(window_left):
 
 
 @requires_rocm
+@pytest.mark.parametrize("num_padding", [0, 5])
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        [(1, 3000)],
+        [(43, 43)],
+        [(300, 2400)],
+        [(2000, 6000)],
+        [(17, 17), (40, 2040), (300, 3300), (1000, 1000)],
+        [(1000, 5000), (300, 300), (40, 1064), (17, 2000)],
+    ],
+    ids=["one-row", "first-chunk", "later-chunk", "chunk", "short-long", "long-short"],
+)
+@torch.inference_mode()
+def test_inkling2_prefill_window_gated(seqs, num_padding):
+    """Window-layer prefill applies the gate and sink in the attention
+    kernel's epilogue, with the relative bias as the QK MFMA's accumulator:
+    first and later chunks, batches of short and long requests, and padding
+    that comes out zero."""
+    from vllm.models.inkling2.amd.ops.attention import gated_rel_attention
+
+    torch.manual_seed(0)
+    window = REL_EXTENT - 1
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=num_padding)
+    out = torch.full_like(batch.gate, float("nan"))
+    gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, True),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max(q_len for q_len, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=window,
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, window)
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@pytest.mark.parametrize("num_splits", [None, 2, 3, 16])
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        [(1, 3000)],
+        [(106, 6000)],
+        [(300, 2100)],
+        [(17, 17), (40, 2040), (300, 3300), (1000, 1000)],
+        [(1000, 5000), (300, 300), (40, 1064), (17, 2000)],
+    ],
+    ids=["one-query", "short-chunk", "few-blocks", "short-long", "long-short"],
+)
+@torch.inference_mode()
+def test_inkling2_prefill_key_split(monkeypatch, seqs, num_splits):
+    """Full-layer prefill given the longest request splits each query tile's
+    keys into fp32 partials merged with the gate and sink: at the planned
+    count and at forced counts, with splits that get no keys (more splits
+    than key blocks, a short request of the batch) and padding that comes
+    out zero."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    if num_splits is not None:
+        monkeypatch.setattr(ops, "plan_prefill_splits", lambda *args: num_splits)
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    out = torch.full_like(batch.gate, float("nan"))
+    ops.gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, False),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max(q_len for q_len, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=-1,
+        max_seqlen_k=max(kv_len for _, kv_len in seqs),
+        max_split_tokens=1 << 30,
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+def test_inkling2_plan_prefill_splits():
+    """At least `_PREFILL_MIN_SPLIT_KEYS` keys per split, at most
+    `_PREFILL_MAX_SPLITS` splits and the partial-row budget."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    min_keys = ops._PREFILL_MIN_SPLIT_KEYS
+    assert ops.plan_prefill_splits(1, 106, min_keys - 1, 24, 8, 1 << 30) == 1
+    assert ops.plan_prefill_splits(1, 106, 42000, 24, 8, 1) == 1
+    assert 1 < ops.plan_prefill_splits(1, 106, 42000, 24, 8, 1 << 30) <= 16
+    assert ops.plan_prefill_splits(1, 106, 3 * min_keys, 24, 8, 1 << 30) <= 3
+    assert ops.plan_prefill_splits(1, 106, 42000, 24, 8, 2) <= 2
+
+
+def _require_far_band():
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    if not ops.far_band_supported():
+        pytest.skip(
+            "the far/band split needs gfx942 and AITER's flash attention "
+            "(VLLM_ROCM_USE_AITER=1)"
+        )
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        [(64, 64 + REL_EXTENT)],
+        [(300, 1200)],
+        [(2000, 2000)],
+        [(300, 5000)],
+        [(2000, 6000)],
+        [(1000, 5000), (300, 2300), (40, 40 + REL_EXTENT), (17, 2000)],
+        [(1000, 1000), (300, 5000), (40, 1100)],
+    ],
+    ids=[
+        "past-extent", "short-past", "fresh", "chunk", "long-chunk", "batch",
+        "batch-no-far",
+    ],
+)  # fmt: skip
+@torch.inference_mode()
+def test_inkling2_prefill_far_band(seqs):
+    """Full-layer prefill as far and band parts: the keys at least
+    `REL_EXTENT` positions back in AITER's flash attention over a bf16 copy,
+    the last `REL_EXTENT` keys of each query with the relative logits, merged
+    with the gate and sink; queries less than `REL_EXTENT` into their request
+    have no far keys, and padding comes out zero."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    _require_far_band()
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    out = torch.full_like(batch.gate, float("nan"))
+    ops.gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, False),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max(q_len for q_len, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=-1,
+        max_seqlen_k=max(kv_len for _, kv_len in seqs),
+        max_split_tokens=1 << 30,
+        far_keys=sum(max(kv_len - REL_EXTENT, 0) for _, kv_len in seqs),
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "prefill,num_decodes,far_band,split_decodes,routed",
+    [
+        ((3584, 3584), 2, True, True, True),
+        ((3584, 5584), 2, True, True, True),
+        ((3583, 5583), 2, True, True, False),
+        ((3584, 5584), 0, True, True, True),
+        ((3584, 5584), 2, False, True, False),
+        ((3584, 5584), 2, True, False, False),
+    ],
+    ids=[
+        "mixed-fresh", "mixed-past", "mixed-under-min", "prefill-only",
+        "far-band-off", "decodes-not-split",
+    ],
+)  # fmt: skip
+@torch.inference_mode()
+def test_inkling2_far_band_routing(
+    monkeypatch, prefill, num_decodes, far_band, split_decodes, routed
+):
+    """A full layer runs a batch's prefills as far and band parts when the
+    longest of them has at least `FAR_MIN_QUERY_LEN` query tokens and the
+    leading decode/verify requests were split off, with the far key count of
+    the host-side prefill shape the metadata builder records."""
+    from vllm.models.inkling2.amd import attention as amd_attention
+    from vllm.models.inkling2.amd.ops import attention as ops
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    _require_far_band()
+    far_keys: list[int] = []
+    far_band_attention = ops.far_band_attention
+
+    def record(*args, **kwargs):
+        far_keys.append(kwargs["far_keys"])
+        far_band_attention(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "far_band_attention", record)
+    if not split_decodes:
+        monkeypatch.setattr(
+            amd_attention, "plan_decode_attention", lambda *args, **kwargs: 0
+        )
+    torch.manual_seed(0)
+    seqs = [(8, 3000), (8, 4500)][:num_decodes] + [prefill]
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=3)
+    layer = SimpleNamespace(
+        is_local=False,
+        num_heads=24,
+        num_kv_heads=8,
+        rel_extent=REL_EXTENT,
+        scaling=HEAD_DIM**-0.5,
+        window=-1,
+        max_decode_query_len=8,
+        max_num_batched_tokens=16384,
+        split_prefill=True,
+        far_band=far_band,
+    )
+    seq_lens_cpu = batch.seq_lens.cpu()
+    md = SimpleNamespace(
+        seq_lens=batch.seq_lens,
+        max_query_len=prefill[0],
+        max_seq_len=max(kv_len for _, kv_len in seqs),
+        block_table=batch.block_table,
+        query_start_loc=batch.cu_seqlens_q,
+        num_actual_tokens=batch.num_tokens,
+        num_decode_reqs=num_decodes,
+        num_decode_tokens=8 * num_decodes,
+        prefill_max_query_len=prefill[0],
+        prefill_seq_lens_cpu=seq_lens_cpu[num_decodes:],
+    )
+    out = torch.full_like(batch.gate, float("nan"))
+    amd_attention.Inkling2Attention._rel_attention(
+        cast(amd_attention.Inkling2Attention, layer),
+        cast(FlashAttentionMetadata, md),
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, False),
+        batch.gate,
+        batch.sinks,
+        out,
+    )
+    assert far_keys == ([prefill[1] - REL_EXTENT] if routed else [])
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "seqs,split",
+    [
+        ([(300, 5000)], True),
+        ([(2000, 6000)], True),
+        ([(64, 64 + REL_EXTENT + 1100)], True),
+        ([(300, 300 + REL_EXTENT + 1000)], False),
+        ([(4096, 4096 + 3000), (166, 166 + 9000)], True),
+        ([(1000, 9000), (700, 8000), (500, 3000)], True),
+        ([(1000, 1000), (300, 5000), (40, 1100)], True),
+        ([(500, 500 + REL_EXTENT + 600), (300, 300 + 5000)], True),
+        ([(64, 3000)] * 17, True),
+    ],
+    ids=[
+        "chunk", "long-chunk", "min-slice", "under-min", "unequal",
+        "short-multi", "no-far-request", "under-min-request", "many-requests",
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("v4", [False, True], ids=["v3", "v4"])
+@torch.inference_mode()
+def test_inkling2_prefill_far_split(monkeypatch, seqs, split, v4):
+    """Given the host-side far lengths and query starts, a request's far keys
+    at least `_FAR_MIN_SLICE` before its chunk run in non-causal key slices
+    (its query rows replicated) and the rest in the causal call, merged by
+    LSE with the band: single and unequal requests, requests without far
+    keys or under the minimum next to split ones, padded rows, and more
+    requests than the merge's 16-request block; the slices on the v3 group
+    kernel and on MHA v4 (query heads folded into rows, equal slices but the
+    last). The split's fixed cost is zeroed so that these small shapes
+    split."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    _require_far_band()
+    if v4 and not ops.far_v4():
+        pytest.skip("needs AITER's MHA v4 BF16 forward with key lengths")
+    monkeypatch.setattr(ops, "far_v4", lambda: v4)
+    monkeypatch.setattr(ops, "_FAR_SPLIT_KEYS", -(1 << 40))
+    ops._far_split_plan.cache_clear()
+    plans = []
+    split_meta = ops._far_split_meta
+
+    def record(*args, **kwargs):
+        plans.append(args[2])
+        return split_meta(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "_far_split_meta", record)
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    seq_lens_cpu = batch.seq_lens.cpu()
+    far_lens_cpu = (seq_lens_cpu - REL_EXTENT).clamp(min=0)
+    out = torch.full_like(batch.gate, float("nan"))
+    try:
+        ops.gated_rel_attention(
+            batch.q,
+            batch.key_cache,
+            batch.value_cache,
+            shear_rel_logits(batch.rel_logits, seqs, 128, False),
+            batch.gate,
+            batch.sinks,
+            out,
+            block_table=batch.block_table,
+            cache_seqlens=batch.seq_lens,
+            cu_seqlens_q=batch.cu_seqlens_q,
+            max_seqlen_q=max(q_len for q_len, _ in seqs),
+            num_actual_tokens=batch.num_tokens,
+            softmax_scale=HEAD_DIM**-0.5,
+            window=-1,
+            max_seqlen_k=max(kv_len for _, kv_len in seqs),
+            max_split_tokens=1 << 30,
+            far_keys=int(far_lens_cpu.sum()),
+            far_lens_cpu=far_lens_cpu,
+            query_start_cpu=batch.cu_seqlens_q.cpu(),
+        )
+    finally:
+        ops._far_split_plan.cache_clear()
+    assert len(plans) == int(split)
+    if split:
+        rect = [max(kv - q_len - REL_EXTENT, 0) for q_len, kv in seqs]
+        assert all((n > 0) == (r >= ops._FAR_MIN_SLICE) for n, r in zip(plans[0], rect))
+        if v4:
+            assert all(
+                ops._far_v4_slices(r, n)[0] == n for n, r in zip(plans[0], rect) if n
+            )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+def test_inkling2_far_split_plan():
+    """The key-split planner: no plan without a rectangle of `_FAR_MIN_SLICE`
+    keys or room for one query replica, more slices for a short request over
+    long keys, fewer under a smaller replica budget, and one causal call when
+    it already fills two workgroups per compute unit with near-equal walks."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    plan = ops._far_split_plan
+    plan.cache_clear()
+    try:
+        assert plan((4096,), (4096 + ops._FAR_MIN_SLICE - 1,), 24, 1 << 30) is None
+        assert plan((4096,), (90000,), 24, 4095) is None
+        counts, tail = plan((4096,), (90000,), 24, 1 << 30)
+        assert counts[0] >= 2 and tail == (4096,)
+        counts, tail = plan((4096, 166), (11264, 73254), 24, 1 << 30)
+        assert counts[1] > counts[0] and tail == (4096, 166)
+        counts, _ = plan((4096,), (90000,), 24, 2 * 4096)
+        assert counts[0] <= 2
+        if ops.num_compute_units() <= 304:
+            # 4 x 16 x 24 workgroups fill two per compute unit.
+            assert plan((4096,) * 4, (59000,) * 4, 24, 1 << 30) is None
+            # On MHA v4 equal chunks split too.
+            counts, tail = plan((4096,) * 4, (59000,) * 4, 24, 1 << 30, True)
+            assert min(counts) >= 1 and tail == (4096,) * 4
+        # MHA v4's slices are of equal length but the last.
+        counts, _ = plan((4096,), (90000,), 24, 1 << 30, True)
+        n, length = ops._far_v4_slices(90000 - 4096, counts[0])
+        assert n == counts[0] and (n - 1) * length < 90000 - 4096 <= n * length
+    finally:
+        plan.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "query_lens,far_lens,routed",
+    [
+        ([3584], [0], True),
+        ([1089], [49025], True),
+        ([1089], [4976], False),
+        ([500, 500], [29000, 29000], False),
+        ([2950, 1050, 477], [68976, 63976, 63845], True),
+        ([64, 64, 64], [79000, 59000, 39000], False),
+        ([2000, 2000], [200000, 200000], False),
+        ([1024, 1], [12799, 512], True),
+        ([1024, 1], [12799, 511], False),
+        ([768, 767], [13806, 3743], True),
+        ([768, 767], [13806, 3744], False),
+        ([767, 767], [13806, 3743], False),
+        ([2000, 2000], [131072, 131072], True),
+        ([2000, 2000], [131072, 131073], False),
+    ],
+    ids=[
+        "long", "short-far", "short-near", "short-queries", "multi-short",
+        "tiny-queries", "past-budget-half", "at-min-pairs", "under-min-pairs",
+        "at-share", "under-share", "under-min-query", "at-budget-half",
+        "over-budget-half",
+    ],
+)  # fmt: skip
+def test_inkling2_far_route(query_lens, far_lens, routed):
+    """Which prefill batches take the far/band route: any chunk of
+    `FAR_MIN_QUERY_LEN`, and shorter chunks holding `_FAR_ROUTE_MIN_PAIRS`
+    far pairs, `_FAR_ROUTE_SHARE` of them in requests of at least
+    `_FAR_ROUTE_MIN_QUERY` tokens, within half the split's key budget; on
+    both sides of each threshold."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    assert ops.far_route(query_lens, far_lens) == routed
+
+
+@requires_rocm
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,verify_len,split",
@@ -887,15 +1313,21 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
         scaling=HEAD_DIM**-0.5,
         window=-1 if window_left is None else window_left,
         max_decode_query_len=8,
+        max_num_batched_tokens=8192,
+        split_prefill=not is_local,
+        far_band=False,
     )
     md = SimpleNamespace(
         seq_lens=batch.seq_lens,
         max_query_len=200,
+        max_seq_len=3000,
         block_table=batch.block_table,
         query_start_loc=batch.cu_seqlens_q,
         num_actual_tokens=batch.num_tokens,
         num_decode_reqs=2,
         num_decode_tokens=verify_len + 1,
+        prefill_max_query_len=200,
+        prefill_seq_lens_cpu=batch.seq_lens[2:].cpu(),
     )
     out = torch.full_like(batch.gate, float("nan"))
     amd_attention.Inkling2Attention._rel_attention(
