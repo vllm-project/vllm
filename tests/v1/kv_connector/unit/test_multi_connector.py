@@ -366,6 +366,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.loads = []
         self.lookups = []
         self.completions = KVConnectorTransferResults()
+        self.seen_sends: list[set[str]] = []
+        self.parked_sends: set[str] = set()
+        self.deferred_sends: set[str] = set()
 
     @property
     def supports_load_range(self):
@@ -411,6 +414,29 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     def get_transfer_results(self, finished_req_ids):
         return self.completions
 
+    def update_connector_output(self, connector_output):
+        self.seen_sends.append(set(connector_output.finished_sending or ()))
+        out = set(connector_output.finished_sending or ())
+        if self.options.get("rewrite_sends"):
+            own = set(self.options.get("own_sends", ()))
+            hold = set(self.options.get("hold_sends", ()))
+            self.parked_sends.update(
+                req_id for req_id in out if req_id in own and req_id in hold
+            )
+            ready: set[str] = self.parked_sends - hold
+            self.parked_sends -= ready
+            out = {
+                req_id for req_id in out if req_id in own and req_id not in hold
+            } | ready
+        if self.deferred_sends:
+            hold = set(self.options.get("hold_sends", ()))
+            ready = self.deferred_sends - hold
+            self.deferred_sends.difference_update(ready)
+            out.update(ready)
+        if release := self.options.get("release_sends"):
+            out.update(release)
+        connector_output.finished_sending = out or None
+
     def get_block_ids_with_load_errors(self):
         return set(self.options.get("load_errors", []))
 
@@ -430,6 +456,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def request_finished_all_groups(self, request, block_ids):
+        if self.options.get("defer_sends"):
+            self.deferred_sends.add(request.request_id)
+            return True, None
         return False, None
 
 
@@ -1370,6 +1399,197 @@ def test_default_first_hit_and_async_saves():
         finished_recving={"failed", "loaded"},
         failed_recving={"failed"},
     )
+
+
+@pytest.mark.cpu_test
+def test_async_save_owners_survive_the_save_barrier():
+    worker = _range_connector([{"endpoint": 64}, {"endpoint": 96}], policy=None)
+    worker.bind_connector_metadata(
+        MultiKVConnectorMetadata(
+            metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
+            extra_async_saves={"saved": 1},
+        )
+    )
+    first, second = worker.sub_connectors
+    first.completions = KVConnectorTransferResults(finished_sending={"saved"})
+    assert worker.get_transfer_results(set()).finished_sending == set()
+    first.completions = KVConnectorTransferResults()
+    second.completions = KVConnectorTransferResults(finished_sending={"saved"})
+    assert worker.get_transfer_results(set()).finished_sending == {"saved"}
+    meta = worker.build_connector_worker_meta()
+    assert isinstance(meta, MultiKVConnectorWorkerMetadata)
+    assert meta.finished_sending_owners == {"saved": (0, 1)}
+
+    other = _range_connector([{"endpoint": 64}, {"endpoint": 96}], policy=None)
+    other.sub_connectors[1].completions = KVConnectorTransferResults(
+        finished_sending={"solo"}
+    )
+    assert other.get_transfer_results(set()).finished_sending == {"solo"}
+    solo_meta = other.build_connector_worker_meta()
+    assert isinstance(solo_meta, MultiKVConnectorWorkerMetadata)
+    assert solo_meta.finished_sending_owners == {"solo": (1,)}
+
+
+@pytest.mark.cpu_test
+def test_child_finished_sending_rewrite_preserves_sibling_completions():
+    options = [
+        {
+            "rewrite_sends": True,
+            "own_sends": ["mooncake-req", "held-req"],
+            "hold_sends": ["held-req"],
+        },
+        {},
+    ]
+    config = _range_config(options, policy=None)
+    worker = MultiConnector(config, KVConnectorRole.WORKER, _range_cache())
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    first, second = worker.sub_connectors
+    assert isinstance(first, RangeTransport)
+    assert isinstance(second, RangeTransport)
+    first.completions = KVConnectorTransferResults(
+        finished_sending={"mooncake-req", "held-req"}
+    )
+    second.completions = KVConnectorTransferResults(finished_sending={"other-req"})
+    results = worker.get_transfer_results(set())
+    assert results.finished_sending == {"mooncake-req", "held-req", "other-req"}
+
+    output = KVConnectorOutput(
+        finished_sending=set(results.finished_sending),
+        kv_connector_worker_meta=worker.build_connector_worker_meta(),
+    )
+    scheduler.update_connector_output(output)
+
+    sched_first, sched_second = scheduler.sub_connectors
+    assert isinstance(sched_first, RangeTransport)
+    assert isinstance(sched_second, RangeTransport)
+    assert sched_first.seen_sends == [{"mooncake-req", "held-req"}]
+    assert sched_second.seen_sends == [{"other-req"}]
+    assert output.finished_sending == {"mooncake-req", "other-req"}
+
+
+@pytest.mark.cpu_test
+def test_co_owned_send_is_not_freed_while_one_owner_holds_it():
+    options = [
+        {"rewrite_sends": True, "own_sends": ["shared"], "hold_sends": ["shared"]},
+        {},
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    metadata = MultiKVConnectorWorkerMetadata(
+        metadata=(None, None), finished_sending_owners={"shared": (0, 1)}
+    )
+    output = KVConnectorOutput(
+        finished_sending={"shared"}, kv_connector_worker_meta=metadata
+    )
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+    sched_first, sched_second = scheduler.sub_connectors
+    assert isinstance(sched_first, RangeTransport)
+    assert isinstance(sched_second, RangeTransport)
+    assert sched_first.seen_sends == [{"shared"}]
+    assert sched_second.seen_sends == [{"shared"}]
+
+
+@pytest.mark.cpu_test
+def test_parked_send_release_survives_sibling_rewrite_without_owners():
+    options = [
+        {"release_sends": ["parked-req"]},
+        {"rewrite_sends": True, "own_sends": ["other-req"], "hold_sends": []},
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {"parked-req"}
+    sched_first, sched_second = scheduler.sub_connectors
+    assert isinstance(sched_first, RangeTransport)
+    assert isinstance(sched_second, RangeTransport)
+    assert sched_first.seen_sends == [set()]
+    assert sched_second.seen_sends == [set()]
+
+
+@pytest.mark.cpu_test
+def test_timeout_release_does_not_bypass_other_connector_deferral():
+    options = [
+        {"release_sends": ["shared-req"]},
+        {
+            "rewrite_sends": True,
+            "own_sends": ["shared-req"],
+            "hold_sends": ["shared-req"],
+        },
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    metadata = MultiKVConnectorWorkerMetadata(
+        metadata=(None, None), finished_sending_owners={"shared-req": (0, 1)}
+    )
+    # A second connector defers the free for this request in an earlier round.
+    output = KVConnectorOutput(
+        finished_sending={"shared-req"}, kv_connector_worker_meta=metadata
+    )
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    # No worker ACK in incoming: MoRIIO's READ timeout releases the request.
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=metadata)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    # Once the deferred save is released, the request may be freed.
+    deferred_connector = scheduler.sub_connectors[1]
+    assert isinstance(deferred_connector, RangeTransport)
+    deferred_connector.options["hold_sends"] = []
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=metadata)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {"shared-req"}
+
+
+@pytest.mark.cpu_test
+def test_timeout_release_before_worker_ack_waits_for_sibling_save():
+    options = [
+        {"defer_sends": True},
+        {"defer_sends": True, "hold_sends": ["shared-req"]},
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    delay_free, _ = scheduler.request_finished_all_groups(
+        MagicMock(request_id="shared-req"), ([],)
+    )
+    assert delay_free
+    first_connector, deferred_connector = scheduler.sub_connectors
+    assert isinstance(first_connector, RangeTransport)
+    assert isinstance(deferred_connector, RangeTransport)
+
+    # The first connector times out before any worker ACK arrives.
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    # The sibling has not finished its save yet.
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+
+    deferred_connector.options["hold_sends"] = []
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {"shared-req"}
+    assert first_connector.seen_sends == [set(), set(), set()]
+    assert deferred_connector.seen_sends == [set(), set(), set()]
+
+
+@pytest.mark.cpu_test
+def test_worker_metadata_aggregate_unions_send_owners():
+    first = MultiKVConnectorWorkerMetadata(
+        metadata=(None, None), finished_sending_owners={"a": (0,)}
+    )
+    second = MultiKVConnectorWorkerMetadata(
+        metadata=(None, None),
+        finished_sending_owners={"a": (0, 1), "b": (1,)},
+    )
+    merged = first.aggregate(second)
+    assert isinstance(merged, MultiKVConnectorWorkerMetadata)
+    assert merged.finished_sending_owners == {"a": (0, 1), "b": (1,)}
 
 
 # Helper function to compare directories recursively

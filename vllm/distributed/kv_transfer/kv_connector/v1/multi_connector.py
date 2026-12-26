@@ -97,6 +97,11 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
 @dataclass
 class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     metadata: tuple[KVConnectorWorkerMetadata | None, ...]
+    # Which child connector(s) reported each finished send. Scheduler-side
+    # children must only see their own completions: connectors rewrite
+    # finished_sending in place, so passing a sibling's ids through one child
+    # would drop or park them.
+    finished_sending_owners: dict[str, tuple[int, ...]] | None = None
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, MultiKVConnectorWorkerMetadata)
@@ -111,7 +116,20 @@ class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             else:
                 metadata_list.append(metadata1.aggregate(metadata2))
 
-        return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+        owners = None
+        if self.finished_sending_owners or other.finished_sending_owners:
+            owners_by_req: dict[str, set[int]] = {}
+            for source in (self.finished_sending_owners, other.finished_sending_owners):
+                for req_id, indices in (source or {}).items():
+                    owners_by_req.setdefault(req_id, set()).update(indices)
+            owners = {
+                req_id: tuple(sorted(indices))
+                for req_id, indices in owners_by_req.items()
+            }
+        return MultiKVConnectorWorkerMetadata(
+            metadata=tuple(metadata_list),
+            finished_sending_owners=owners,
+        )
 
 
 @dataclass
@@ -270,6 +288,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # finished per request. Propagated from scheduler to worker side via
         # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        # Worker side: child indices that reported each finished send before
+        # the save barrier drained (and the owners reported this step).
+        self._pending_finished_sending_owners: dict[str, set[int]] = {}
+        self._finished_sending_owners: dict[str, tuple[int, ...]] = {}
+        # Scheduler-side: child indices that still owe a deferred send
+        # completion per request. A sibling's timeout must not release the
+        # request until every deferring child has finished.
+        self._deferred_finished_sending: dict[str, set[int]] = {}
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -530,6 +556,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
         completed_loads: list[str] = []
+        finished_sending_owners: dict[str, tuple[int, ...]] = {}
         if self._range_load:
             for req_id in finished_req_ids:
                 progress = self._async_load_progress.get(req_id)
@@ -573,9 +600,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             # once we've drained the "extra" count (for cases where
             # more than one connector is async-saving the same request).
             for req_id in child_results.finished_sending:
+                owners = self._pending_finished_sending_owners.setdefault(req_id, set())
+                owners.add(i)
                 extra_pending = self._extra_async_saves.get(req_id)
                 if extra_pending is None:
                     results.finished_sending.add(req_id)
+                    finished_sending_owners[req_id] = tuple(sorted(owners))
+                    del self._pending_finished_sending_owners[req_id]
                 else:
                     assert extra_pending > 0
                     if extra_pending == 1:
@@ -585,6 +616,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Keep completed entries through this poll to suppress duplicate notices.
         for req_id in completed_loads:
             del self._async_load_progress[req_id]
+        self._finished_sending_owners = finished_sending_owners
         return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -626,9 +658,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 metadata_list = [None] * i
             if metadata_list is not None:
                 metadata_list.append(kv_connector_worker_meta)
+        owners = self._finished_sending_owners or None
         if metadata_list is None:
-            return None
-        return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+            if owners is None:
+                return None
+            metadata_list = [None] * len(self._connectors)
+        return MultiKVConnectorWorkerMetadata(
+            metadata=tuple(metadata_list),
+            finished_sending_owners=owners,
+        )
 
     # TODO: Add a generic implementation of 'get_kv_connector_kv_cache_events'
     # method for the MultiConnector. It should be able to get events from
@@ -1000,17 +1038,57 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             multi_connector_worker_meta = connector_output.kv_connector_worker_meta
 
+        owners = (
+            multi_connector_worker_meta.finished_sending_owners
+            if multi_connector_worker_meta is not None
+            else None
+        )
+        incoming = set(connector_output.finished_sending or ())
+        pending = self._deferred_finished_sending
+        for req_id in incoming:
+            if req_id in pending:
+                continue
+            if owners is not None and req_id in owners:
+                pending[req_id] = set(owners[req_id])
+            else:
+                pending[req_id] = set(range(len(self._connectors)))
+        finished: set[str] = set()
         try:
             for i, c in enumerate(self._connectors):
+                # Give every child its own output object: children may rewrite
+                # or park finished_sending (e.g. layerwise Mooncake, MoRIIO).
+                child_output = copy.copy(connector_output)
                 if multi_connector_worker_meta is not None:
-                    # set the connector-specific worker metadata
-                    connector_output.kv_connector_worker_meta = (
+                    child_output.kv_connector_worker_meta = (
                         multi_connector_worker_meta.metadata[i]
                     )
-                c.update_connector_output(connector_output)
+                child_in = {
+                    req_id
+                    for req_id in incoming
+                    if owners is None
+                    or (req_owners := owners.get(req_id)) is None
+                    or i in req_owners
+                }
+                child_output.finished_sending = child_in or None
+                c.update_connector_output(child_output)
+                for req_id in child_output.finished_sending or ():
+                    if req_id in finished:
+                        continue
+                    if req_id not in pending and owners is not None:
+                        req_owners = owners.get(req_id)
+                        if req_owners is not None:
+                            pending[req_id] = set(req_owners)
+                    pending_children = pending.get(req_id)
+                    if pending_children is None:
+                        finished.add(req_id)
+                        continue
+                    pending_children.discard(i)
+                    if not pending_children:
+                        del pending[req_id]
+                        finished.add(req_id)
         finally:
-            # restore kv_connector_worker_meta
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
+        connector_output.finished_sending = finished or None
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Collect every sub-connector's handshake metadata, so that the
@@ -1061,11 +1139,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ],
     ) -> tuple[bool, dict[str, Any] | None]:
         async_saves = 0
+        deferred_children: set[int] = set()
         kv_txfer_params = None
-        for c in self._connectors:
+        for i, c in enumerate(self._connectors):
             async_save, txfer_params = per_connector_fn(c)
             if async_save:
                 async_saves += 1
+                deferred_children.add(i)
             if txfer_params is not None:
                 if kv_txfer_params is not None:
                     clashes = set(kv_txfer_params) & set(txfer_params)
@@ -1079,6 +1159,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_txfer_params = txfer_params
         if async_saves > 1:
             self._extra_async_saves[request.request_id] = async_saves - 1
+        if deferred_children:
+            self._deferred_finished_sending[request.request_id] = deferred_children
+        else:
+            self._deferred_finished_sending.pop(request.request_id, None)
 
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
