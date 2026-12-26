@@ -487,6 +487,11 @@ class CommonAttentionMetadata:
     decode rows (assumes every draft was accepted). Not safe for kernels
     that need exact per-row context lengths on decode rows."""
 
+    seq_lens_cpu_exact: bool = False
+    """True only when seq_lens_cpu_upper_bound equals seq_lens on every row
+    whatever is still in flight on the device. Set for dummy batches, whose
+    lengths the host itself chose."""
+
     req_idx: np.ndarray | None = None
     """(batch_size,) index of each row's request in the runner's request
     table. Rows of one request are adjacent, so equal neighbours are PCP

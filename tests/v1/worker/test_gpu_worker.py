@@ -3,6 +3,7 @@
 
 import gc
 import json
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -1403,3 +1404,30 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         "init_runtime",
         "exit:runtime",
     ]
+
+
+def test_dummy_batches_stay_two_ahead_of_the_device(monkeypatch):
+    """Nothing reads a dummy batch's result, so only this wait keeps an idle DP
+    rank on ROCm from queueing work without limit."""
+    log: list[str] = []
+
+    def record_event():
+        batch = log.count("dummy")
+        return SimpleNamespace(synchronize=lambda: log.append(f"wait {batch}"))
+
+    monkeypatch.setattr(gpu_worker.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(record_event=record_event)
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.iteration_timer = None
+    worker.parallel_config = SimpleNamespace(data_parallel_size=2)
+    worker.model_runner = SimpleNamespace(
+        decode_query_len=1, _dummy_run=lambda *args, **kwargs: log.append("dummy")
+    )
+    worker._dummy_batch_events = deque()
+
+    for _ in range(4):
+        worker.execute_dummy_batch()
+
+    assert log == ["dummy", "dummy", "dummy", "wait 1", "dummy", "wait 2"]

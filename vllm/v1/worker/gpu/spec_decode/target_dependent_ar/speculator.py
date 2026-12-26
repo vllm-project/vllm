@@ -138,6 +138,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.draft_max_seq_len = min(
             max_seq_len + num_speculative_tokens, self.max_model_len
         )
+        # A dummy batch has no rejected tokens, so the device lengths advance
+        # by one a step like the host bound, unless the draft keeps them fixed.
+        self.draft_seq_lens_cpu_exact = (
+            dummy_run
+            and input_batch.seq_lens_cpu_exact
+            and self.advance_draft_positions
+        )
 
         # NOTE(woosuk): To avoid CPU-GPU synchronization without CPU knowing the
         # number of rejected tokens, we maintain the size of input_ids and
