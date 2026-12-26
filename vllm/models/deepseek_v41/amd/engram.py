@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Engram with a TP-sharded gate on gfx942 and gfx950."""
+"""Engram with a TP-sharded gate on gfx942, gfx950 and gfx1250."""
 
 import torch
 
@@ -21,7 +21,7 @@ from vllm.triton_utils import tl, triton
 
 def _shards_engram_gate() -> bool:
     """Whether TP ranks keep a dim slice of `wkv` and exchange gate partial sums."""
-    return get_cdna_version() in (3, 4)
+    return get_cdna_version() in (3, 4, 5)
 
 
 @triton.jit
