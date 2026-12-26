@@ -84,6 +84,7 @@ def _make_runner(**overrides: Any) -> Any:
         enable_batch_sharded_sampling=False,
         decode_context_parallel_size=1,
         decode_context_parallel_group_sizes={},
+        _pcp_attention_auto=False,
         eplb_config=SimpleNamespace(log_balancedness=True),
     )
     runner.compilation_config = CompilationConfig(mode=CompilationMode.NONE)

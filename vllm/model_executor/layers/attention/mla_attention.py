@@ -675,7 +675,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
         if self.use_shardq:
-            self.parallel_group = ParallelGroup.ATTENTION
             vllm_config = get_current_vllm_config()
             dtype = vllm_config.model_config.dtype
             fp8_query = (

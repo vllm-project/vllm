@@ -2295,21 +2295,18 @@ def test_deprecated_dcp_q_replicate(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 @pytest.mark.parametrize(
-    "overrides, dcp, groups, shard_q, expected",
+    "dcp, groups, shard_q, expected",
     [
-        ({}, 1, {}, {}, {"attention": 4}),
-        ({}, 4, {}, {}, {"attention": 4}),
-        # Models and layouts without ShardQ support.
-        ({"index_topk_freq": 2}, 4, {}, {}, {}),
-        ({"architectures": ["DeepseekV4ForCausalLM"]}, 1, {}, {}, {}),
-        ({"architectures": ["HYV4FlashForCausalLM"]}, 1, {}, {}, {}),
+        (1, {}, {}, {"attention": 4}),
+        (4, {}, {}, {"attention": 4}),
+        (2, {}, {}, {}),
         # The deprecated settings only fill in the sizes that are unset.
-        ({}, 1, {}, {"mode": "fuse_sp"}, {"attention": 4, "q_proj": 4}),
-        ({}, 1, {"attention": 2}, {"mode": "fuse_sp"}, {"attention": 2}),
-        ({}, 1, {}, {"mode": "fuse_sp", "enabled": False}, {}),
+        (1, {}, {"mode": "fuse_sp"}, {"attention": 4, "q_proj": 4}),
+        (1, {"attention": 2}, {"mode": "fuse_sp"}, {"attention": 2}),
+        (1, {}, {"mode": "fuse_sp", "enabled": False}, {}),
     ],
 )
-def test_shardq_group_defaults(overrides, dcp, groups, shard_q, expected):
+def test_shardq_group_defaults(dcp, groups, shard_q, expected):
     config = VllmConfig(
         model_config=ModelConfig(
             hf_overrides={
@@ -2317,7 +2314,6 @@ def test_shardq_group_defaults(overrides, dcp, groups, shard_q, expected):
                 "num_key_value_heads": 1,
                 "num_experts": 8,
                 "index_topk": 2048,
-                **overrides,
             }
         ),
         parallel_config=_parallel_config(

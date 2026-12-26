@@ -704,6 +704,11 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
             "No layer uses -dcp.indexer 1.",
             {"decode_context_parallel_group_sizes": {"indexer": 1}},
         ),
+        # The default has this size too, but may go unused.
+        (
+            "No layer uses -pcp.attention 2.",
+            {"prefill_context_parallel_group_sizes": {"attention": 2}},
+        ),
     ],
 )
 @multi_gpu_only(num_gpus=2)

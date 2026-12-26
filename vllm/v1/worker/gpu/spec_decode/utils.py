@@ -33,7 +33,7 @@ def get_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
         parallel_config.decode_context_parallel_size = (
             spec.draft_decode_context_parallel_size
         )
-    # Only MLA drafts with DCP inherit the target's `-tp.q_proj`.
+    # Only MLA drafts with DCP inherit the target's TP group sizes.
     uses_dcp = parallel_config.decode_context_parallel_size > 1
     if not (uses_dcp and spec.draft_model_config.use_mla):
         parallel_config.tensor_parallel_group_sizes = {}

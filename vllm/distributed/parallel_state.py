@@ -1688,6 +1688,8 @@ def check_parallel_groups_used(
     """Raise if no layer of `model` uses a group with a size of its own."""
     tp = {name: group.world_size for name, group in _TP_BY_GROUP.items()}
     pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
+    if parallel_config._pcp_attention_auto:
+        pcp.pop("attention", None)
     model_dcp = parallel_config.decode_context_parallel_size
     dcp_sizes = parallel_config.decode_context_parallel_group_sizes
     dcp = {name: size for name, size in dcp_sizes.items() if size != model_dcp}

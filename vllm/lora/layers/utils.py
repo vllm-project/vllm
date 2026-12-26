@@ -94,8 +94,9 @@ def _fully_sharded_can_replace(can_replace):
             can_replace(*args, **kwargs)
             and kwargs["lora_config"].fully_sharded_loras
             # The shards of LoRA A are gathered across the whole TP group.
-            and kwargs["source_layer"].tp_size
-            in (1, get_tensor_model_parallel_world_size())
+            and not 1
+            < kwargs["source_layer"].tp_size
+            < get_tensor_model_parallel_world_size()
         )
 
     return dec

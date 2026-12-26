@@ -10,12 +10,10 @@ from vllm.config.parallel import ParallelGroup
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.transformers_utils.config import compute_skip_topk_layers
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 if TYPE_CHECKING:
-    from vllm.config.model import ModelConfig
     from vllm.config.vllm import VllmConfig
 
 logger = init_logger(__name__)
@@ -49,43 +47,6 @@ class HiSparseConfig:
     hold the same tokens: a prefix hit needs both. Any connector in
     `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
     with them through `MultiConnector`."""
-
-
-def _supports_shardq(model: "ModelConfig", dcp: int) -> bool:
-    """Whether the model has layers that use ShardQ on this platform."""
-    config = model.hf_text_config
-    if (
-        getattr(config, "index_topk", None) is None
-        or not current_platform.is_cuda_alike()
-        # SM120 has no attention backend with ShardQ.
-        or current_platform.is_device_capability_family(120)
-    ):
-        return False
-    num_layers = config.num_hidden_layers
-    match model.architecture:
-        case "DeepseekV32ForCausalLM" | "GlmMoeDsaForCausalLM":
-            # Layers that share top-k indices can't use ShardQ under DCP.
-            return dcp == 1 or not compute_skip_topk_layers(config)
-        case "HYV4ForCausalLM" | "HYV4VLForConditionalGeneration":
-            sparse_types = {"sparse_attention", "sparse", "indexed_attention"}
-            layer_types = config.layer_types or ()
-            return not sparse_types.isdisjoint(layer_types[:num_layers])
-        case (
-            "KimiK3ForConditionalGeneration"
-            | "KimiK31ForConditionalGeneration"
-            | "KimiLinearForCausalLM"
-        ):
-            return any(map(config.is_dsa_layer, range(num_layers)))
-        case (
-            "DeepseekV41ForCausalLM"
-            | "MistralLarge4ForCausalLM"
-            | "PixtralForConditionalGeneration"
-        ):
-            return current_platform.is_rocm()
-        case "Glm5NextForCausalLM" | "Glm5NextForConditionalGeneration":
-            return current_platform.is_cuda()
-        case _:
-            return False
 
 
 @config
@@ -324,7 +285,7 @@ class AttentionConfig:
             )
 
     def set_shardq_defaults(self, vllm_config: "VllmConfig") -> None:
-        """Shard sparse MLA prefill across TP in models that support it."""
+        """Split prefill across TP in the sparse MLA layers that support it."""
         pc, model = vllm_config.parallel_config, vllm_config.model_config
         tp, dcp = pc.tensor_parallel_size, pc.decode_context_parallel_size
         indexer = pc.for_group(ParallelGroup.INDEXER)
@@ -334,12 +295,13 @@ class AttentionConfig:
             or pc.prefill_context_parallel_size > 1
             or dcp not in (1, tp)
             or indexer.decode_context_parallel_size != dcp
-            or not _supports_shardq(model, dcp)
         ):
             return
 
         sizes = pc.prefill_context_parallel_group_sizes
-        sizes.setdefault(ParallelGroup.ATTENTION, tp)
+        if ParallelGroup.ATTENTION not in sizes:
+            sizes[ParallelGroup.ATTENTION] = tp
+            pc._pcp_attention_auto = True
         if (
             self.sparse_mla_shard_q_mode == "fuse_sp"
             and model.architecture in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")

@@ -318,6 +318,8 @@ class ParallelConfig:
         default_factory=dict
     )
     """PCP sizes for sparse MLA attention and its query projection."""
+    _pcp_attention_auto: bool = Field(default=False, repr=False)
+    """Whether `-pcp.attention` was set by default, so it may go unused."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -1413,6 +1415,7 @@ class ParallelConfig:
             # `_get_numa_node`), which would otherwise diverge the DP hash.
             "numa_bind",
             "_numa_bind_auto",
+            "_pcp_attention_auto",
             # all2all_backend itself is hashed.
             "_all2all_backend_auto_one_sided",
             "numa_bind_nodes",

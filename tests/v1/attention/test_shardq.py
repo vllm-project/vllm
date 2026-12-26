@@ -569,7 +569,9 @@ def _check_builder_shardq_route(rank, world, rendezvous, hisparse=False):
         block_size=64,
         dtype="bfloat16",
     )
-    config.cache_config.cache_dtype = "fp8_ds_mla"
+    # ROCm HiSparse rejects fp8_ds_mla, so its ShardQ runs AITER's Triton
+    # sparse MLA on a bfloat16 cache.
+    config.cache_config.cache_dtype = "auto" if rocm and hisparse else "fp8_ds_mla"
     config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
     ] = world
@@ -624,7 +626,7 @@ def _check_builder_shardq_route(rank, world, rendezvous, hisparse=False):
                     )
                 # The second layer enables ShardQ for both.
                 layer_names.append(prefix)
-                builder = FlashMLASparseBackend.get_builder_cls()(
+                builder = backend.get_builder_cls()(
                     layer.get_kv_cache_config(config).spec,
                     layer_names,
                     config,
@@ -747,9 +749,10 @@ def test_builder_selects_mqa_after_shardq_split(monkeypatch, hisparse):
     """The real builder must select the route after computing the ShardQ split,
     with and without HiSparse."""
     world = 2
-    if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
-        pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
-    from vllm.v1.attention.ops import flashmla
+    if torch.accelerator.device_count() < world:
+        pytest.skip("requires two GPUs")
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import get_cdna_version
 
         if hisparse:
             if get_cdna_version() != 4:

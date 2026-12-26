@@ -38,6 +38,7 @@ class MLAModules:
     indexer_rotary_emb: torch.nn.Module | None = None
     g_proj: torch.nn.Module | None = None
     index_group_builder: "SparseMLAIndexGroupBuilder | None" = None
+    mla_attention_cls: type[MLAAttention] = MLAAttention
 
 
 # --8<-- [start:multi_head_latent_attention]
