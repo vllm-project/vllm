@@ -735,6 +735,10 @@ _SPECULATIVE_DECODING_MODELS = {
         "RicursiveDFlash2ForCausalLM",
     ),
     "DSpineDraftModel": ("qwen3_dspine", "DSpineQwen3ForCausalLM"),
+    "Qwen4DSpine2DraftModel": (
+        "qwen4_dspine2",
+        "Qwen4DSpine2DraftModel",
+    ),
     # Muse Glimmer's DFlash draft head, reusing the generic qwen3_dflash
     # implementation. EAGLEConfig rewrites a dflash draft's architecture to
     # DFlash{arch} unless it already starts or ends with "DFlash" (see

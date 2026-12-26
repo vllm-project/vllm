@@ -6,7 +6,10 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    DFlash2Speculator,
+    context_anchor_rows,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
 
 
@@ -75,10 +78,10 @@ class LiLiCorrSpeculator(DFlash2Speculator):
         num_rejected: torch.Tensor | None,
     ) -> None:
         assert num_rejected is not None
-        starts = query_start_loc[:num_reqs]
-        ends = query_start_loc[1 : num_reqs + 1] - num_rejected[:num_reqs]
-        valid = ends > starts
-        indices = (ends - 1).clamp_min(0).long()
+        indices, committed = context_anchor_rows(
+            num_reqs, query_start_loc, num_rejected
+        )
+        valid = committed > 0
         self.anchor_hidden.zero_()
         self.anchor_valid.zero_()
         self.anchor_hidden[:num_reqs].copy_(
