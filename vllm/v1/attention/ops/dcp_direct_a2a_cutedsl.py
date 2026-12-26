@@ -375,20 +375,22 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
                     magnitude = bits & Int32(0x7FFFFFFF)
                     if magnitude > Int32(0x7F800000) or bits == Int32(0x7F800000):
                         value = Float32(neg_inf)
-                    value = value * lse_scale
+                    # Subtract lse_max before converting bases so large shared LSE
+                    # offsets do not lose precision in relative weights.
                     weights[source] = value
                     lse_max = cute.arch.fmax(lse_max, value)
                 if lse_max == Float32(neg_inf):
                     lse_max = Float32(0.0)
                 lse_sum = Float32(0.0)
                 for source in cutlass.range_constexpr(world_size):
-                    lse_sum += cute.math.exp2(weights[source] - lse_max)
+                    lse_sum += cute.math.exp2((weights[source] - lse_max) * lse_scale)
                 inverse_lse_sum = Float32(0.0)
                 if lse_sum > Float32(0.0):
                     inverse_lse_sum = Float32(1.0) / lse_sum
                 for source in cutlass.range_constexpr(world_size):
                     weights[source] = (
-                        cute.math.exp2(weights[source] - lse_max) * inverse_lse_sum
+                        cute.math.exp2((weights[source] - lse_max) * lse_scale)
+                        * inverse_lse_sum
                     )
 
                 # Issue every load first. Empty shards leave stale or undefined
