@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Routed experts of a few decode tokens as one kernel, one 16-CTA cluster per
+"""Routed experts of a few decode tokens as one kernel, one cluster per
 (token, expert) route, on the TRTLLM-Gen FP8 weights (DeepSeek block-128 FP32
 scales, BlockMajorK [E, K/128, N, 128] with rows shuffled within 64-row tiles).
 
@@ -51,7 +51,6 @@ from .cutedsl.primitives import (
     wait_tmem,
 )
 
-CLUSTER = 16
 TILE = 128  # weight rows per MMA (UMMA M) and per K block
 COLUMNS = 16  # UMMA N: the route's token in column 0, the rest zero
 # Few enough stages (~106 KB of shared memory) that two CTAs share an SM:
@@ -117,10 +116,12 @@ class _MegaKernel:
         self.nk1 = hidden // TILE  # GEMM1 K blocks
         self.nk2 = inter // TILE  # GEMM2 K blocks (= up tiles)
         self.tiles1 = 2 * inter // TILE  # GEMM1 row tiles (W31: up, then gate)
-        assert self.tiles1 * 2 == CLUSTER and self.nk1 // 2 == COLUMNS
+        self.cluster = self.tiles1 * 2  # CTAs: 16 at TP4, 8 at TP8
+        assert inter in (256, 512) and self.nk1 // 2 == COLUMNS
         self.blocks1 = self.nk1 // 2
-        self.rows2 = hidden // CLUSTER  # GEMM2 rows per CTA
+        self.rows2 = hidden // self.cluster  # GEMM2 rows per CTA
         self.tiles2 = self.rows2 // TILE
+        self.tmem_cols = 2 * self.tiles2 * COLUMNS  # round 1 + tiles2 up to 4 or 8
         self.loads = self.blocks1 + self.tiles2 * self.nk2
         self.off_b1 = STAGES * STAGE_BYTES
         self.off_b2 = self.off_b1 + self.blocks1 * B_BYTES
@@ -155,9 +156,9 @@ class _MegaKernel:
         self.kernel(
             maps, w13_scale, w2_scale, x, logits, bias, rows1, rows2, out, ids, weights
         ).launch(
-            grid=(CLUSTER * routes, 1, 1),
+            grid=(self.cluster * routes, 1, 1),
             block=(self.threads, 1, 1),
-            cluster=(CLUSTER, 1, 1),
+            cluster=(self.cluster, 1, 1),
             smem=self.smem + 1024,
             stream=stream,
             use_pdl=True,
@@ -184,7 +185,7 @@ class _MegaKernel:
         lane = cute.arch.lane_idx()
         cta, _, _ = cute.arch.block_idx()
         rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        route = cta // CLUSTER
+        route = cta // self.cluster
         tile = rank // 2
         half = rank % 2
         blocks1, nk2, tiles2 = self.blocks1, self.nk2, self.tiles2
@@ -231,7 +232,7 @@ class _MegaKernel:
             acquire_tensormap_asm(maps.iterator)
             acquire_tensormap_asm(maps.iterator + 128)
         if warp == 1:
-            cute.arch.alloc_tmem(64, tmem_base.iterator)
+            cute.arch.alloc_tmem(self.tmem_cols, tmem_base.iterator)
             cute.arch.relinquish_tmem_alloc_permit()
         # GEMM2's B tiles get remote hidden rows: zero them before the cluster
         # barrier releases any sender.
@@ -316,7 +317,7 @@ class _MegaKernel:
             )  # fmt: skip
         if warp < 2:
             cute.arch.cluster_wait()
-        release_tmem(tmem, 64, warp, 1)
+        release_tmem(tmem, self.tmem_cols, warp, 1)
 
     @cute.jit
     def top_k_pick(self, logits, offsets, route, lane):
@@ -454,7 +455,7 @@ class _MegaKernel:
                     amax_buf, hrecv,
                 )  # fmt: skip
 
-        # GEMM2: this CTA's rows, K blocks in B columns 0..3.
+        # GEMM2: this CTA's rows, one B column per K block.
         wait(hrecv, 0, scope="cta")
         h_scales = cute.make_rmem_tensor(cute.make_layout((nk2,)), Float32)
         for kb2 in cutlass.range_constexpr(nk2):
@@ -505,7 +506,7 @@ class _MegaKernel:
         byte = pack_fp8((act / scale, Float32(0.0), Float32(0.0), Float32(0.0)))
         cute.arch.store((stage + local).llvm_ptr, Uint8(byte & Uint32(0xFF)))
         cute.arch.barrier(barrier_id=1, number_of_threads=128)
-        # Thread e sends 16-byte chunk e % 8 to CTA e // 8 (16 CTAs x 8 chunks).
+        # eight threads per peer each send one 16-byte chunk
         peer = e // 8
         chunk = e % 8
         words = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
@@ -514,8 +515,11 @@ class _MegaKernel:
             words[w] = cute.arch.load((source + w).llvm_ptr, Uint32)
         offset = self.off_b2 + tile * B_BYTES + tile * TILE + (chunk ^ (tile % 8)) * 16
         dst = cute.recast_ptr(sm.iterator + cute.assume(offset, divby=16), dtype=Uint32)
-        store_async_dsmem(dst, (words[0], words[1], words[2], words[3]), hrecv, peer)
-        if chunk == 0:
+        if peer < self.cluster:
+            store_async_dsmem(
+                dst, (words[0], words[1], words[2], words[3]), hrecv, peer
+            )
+        if chunk == 0 and peer < self.cluster:
             scale_offset = self.off_hscale + tile * 4
             scale_dst = cute.recast_ptr(
                 sm.iterator + cute.assume(scale_offset, divby=4), dtype=Uint32

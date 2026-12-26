@@ -12,7 +12,6 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    BlockHashListWithBlockSize,
     KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
@@ -26,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     RSWAManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -134,7 +134,7 @@ def test_mamba_retirement_crosses_null_gaps():
         assert committed.ref_cnt == in_flight.ref_cnt == 1
         assert pool.get_num_free_blocks() == 5
 
-    manager.free("r")
+    pool.free_blocks(manager.pop_blocks_for_free("r"))
     manager.req_to_blocks["r"] = pool.get_new_blocks(2)
     manager.remove_skipped_blocks("r", processed_computed_tokens=5)
     assert manager.req_to_blocks["r"][0].is_null
@@ -173,7 +173,7 @@ def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
 
     # Five speculative blocks, current/previous states, and bounded in-flight states.
     assert peak_held == 7 + in_flight_chunks
-    manager.free("r")
+    pool.free_blocks(manager.pop_blocks_for_free("r"))
     assert pool.get_num_free_blocks() == initial_free
 
 
@@ -223,13 +223,19 @@ def test_mamba_checkpoint_admission_matches_allocation(
 
     admission_estimate = estimate(prompt_tokens, computed_tokens, True)
     allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
-    assert request_id in manager._checkpoints
 
     free_before = pool.get_num_free_blocks()
     manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
+        None,
+        computed_tokens,
+        prompt_tokens,
+    )
     allocated = free_before - pool.get_num_free_blocks()
 
     assert admission_estimate == allocation_estimate == allocated
+    assert ckpt is not None
+    pool.free_blocks([ckpt[1]])
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2, 3])
@@ -270,27 +276,32 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
         free_before = pool.get_num_free_blocks()
         manager.allocate_new_blocks("r", end, end)
-        assert free_before - pool.get_num_free_blocks() == estimate
+        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
         manager.cache_blocks(
             request,
             end,
             retention_interval=retention_interval,
             replay_boundaries=(5 * block_size,),
         )
+        assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
+        return ckpt
 
-    step(0, first_chunk_blocks * block_size)
+    first_ckpt = step(0, first_chunk_blocks * block_size)
+    if first_ckpt is not None:
+        pool.free_blocks([first_ckpt[1]])
     speculative_blocks = manager.req_to_blocks["r"][-num_speculative_blocks:]
     manager.new_step_starts()
-    step(first_chunk_blocks * block_size, prompt_tokens)
+    ckpt = step(first_chunk_blocks * block_size, prompt_tokens)
 
-    checkpoint_position, checkpoint_idx = manager._checkpoints["r"]
-    checkpoint_block = manager.req_to_blocks["r"][checkpoint_idx]
-    assert all(
-        b.block_hash is None or b is checkpoint_block for b in speculative_blocks
-    )
+    assert ckpt is not None
+    offset, checkpoint_block = ckpt
+    checkpoint_position = first_chunk_blocks * block_size + offset
+    assert checkpoint_block not in manager.req_to_blocks["r"]
+    assert all(b.block_hash is None for b in speculative_blocks)
     block_hash = request.block_hashes[checkpoint_position // block_size - 1]
     assert pool.get_cached_block(block_hash, [0]) == [checkpoint_block]
+    pool.free_blocks([checkpoint_block])
 
 
 def get_sliding_window_manager(
@@ -426,6 +437,66 @@ def test_dflash_window_admission_reserves_at_most_the_request_span(
     assert manager.get_num_blocks_to_reserve("r", num_tokens) == num_reserved_blocks
 
 
+def test_sparse_swa_capped_admission_defers_same_step_hit():
+    """Capped admission defers hits cached in the same step when
+    `same_step_hits=False`, then admits them once the next step starts."""
+    layer = SparseSlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+        same_step_hits=False,
+        max_in_flight_steps=2,
+    )
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    manager = SparseSlidingWindowManager(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=16,
+        max_admission_blocks_per_request=9,
+        retention_interval=0,
+    )
+    init_none_hash(sha256)
+    producer = Request(
+        request_id="producer",
+        prompt_token_ids=list(range(100)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    manager.allocate_new_blocks("producer", 100, 100, reachable_boundaries=(99, 100, 0))
+    manager.cache_blocks(
+        producer, 100, retention_interval=0, replay_boundaries=(99, 100)
+    )
+
+    (hit_blocks,), hit_tokens = SparseSlidingWindowManager.find_longest_cache_hit(
+        producer.block_hashes,
+        max_length=96,
+        kv_cache_group_ids=[0],
+        block_pool=pool,
+        block_size=4,
+        manager_config=manager.manager_config,
+        alignment_tokens=16,
+    )
+    assert hit_tokens == 96
+
+    def capped_needed() -> int:
+        return manager.get_num_blocks_to_allocate(
+            "follower",
+            100,
+            hit_blocks,
+            hit_tokens,
+            hit_tokens,
+            100,
+            apply_admission_cap=True,
+            reachable_boundaries=(99, 100, 0),
+        )
+
+    assert capped_needed() > pool.get_num_free_blocks()
+    manager.new_step_starts()
+    assert capped_needed() <= pool.get_num_free_blocks()
+
+
 @pytest.mark.parametrize(
     ("num_speculative_tokens", "num_lookahead_tokens", "chunks"),
     [
@@ -508,296 +579,6 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
     assert [b.block_id for b in blocks] == [
         i + 10 if i >= 8 else 0 for i in range(num_hit_blocks)
     ]
-
-
-@pytest.mark.parametrize(
-    ("cached", "max_length", "hit_length", "hit_block_ids"),
-    [
-        ({8, 9}, 40, 40, [18, 19]),  # the window before the request end
-        ({8}, 40, 36, [18]),  # the cached run ends past the first read
-        # No cached run from the window's first block: the hit stops at the
-        # first read (token 34), inside block 8, with no drafter KV.
-        (set(), 40, 34, []),
-        ({7, 9}, 40, 34, []),
-        (set(), 30, 30, []),  # the hit ends below the window, inside block 7
-    ],
-)
-def test_dflash_window_sub_block_hit_ends_at_most_at_the_first_read(
-    cached, max_length, hit_length, hit_block_ids
-):
-    hash_block_size, block_size = 2, 4
-    block_pool = BlockPool(
-        num_gpu_blocks=32, enable_caching=True, hash_block_size=hash_block_size
-    )
-    block_hashes = [BlockHash(str(i).encode()) for i in range(20)]
-    full_block_hashes = BlockHashListWithBlockSize(
-        block_hashes, hash_block_size, block_size
-    )
-    for i in cached:
-        block_pool.cached_block_hash_to_block.insert(
-            make_block_hash_with_group_id(full_block_hashes[i], 0),
-            block_pool.blocks[i + 10],
-        )
-
-    # The first draft of a 41-token request reads tokens 34..40.
-    (blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=block_hashes,
-        max_length=max_length,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=block_size,
-        manager_config=new_dflash_window_layer().manager_config,
-        alignment_tokens=hash_block_size,
-        num_request_tokens=41,
-    )
-
-    assert hit == hit_length
-    # A hit inside a block leaves that block out.
-    assert len(blocks) == hit_length // block_size
-    assert [b.block_id for b in blocks if not b.is_null] == hit_block_ids
-
-
-@pytest.mark.parametrize(
-    ("num_request_tokens", "cached", "tails", "hit_length", "hit_block_ids"),
-    [
-        # A 36-token request reads tokens 29..35: the prompt-tail entry at 30
-        # in block 7 beats the hit below the window (28).
-        (36, set(), {14}, 30, [34]),
-        (36, set(), set(), 28, []),
-        # After the cached block 8, the entry at 38 in block 9 extends the run.
-        (41, {8}, {18}, 38, [18, 38]),
-        # An entry past a missing block cannot be reached.
-        (41, set(), {18}, 34, []),
-        # An entry at or below the hit below the window adds nothing.
-        (41, set(), {16}, 34, []),
-        # The entry at 30 belongs to a prompt of 31 or 32 tokens. A 31-token
-        # request may be shorter than it and read tokens its writer left
-        # unwritten, so only a request of 32 tokens or more takes it.
-        (31, {6}, {14}, 28, [16]),
-        (32, {6}, {14}, 30, [16, 34]),
-    ],
-)
-def test_dflash_window_hit_on_a_prompt_tail_entry(
-    num_request_tokens, cached, tails, hit_length, hit_block_ids
-):
-    hash_block_size, block_size = 2, 4
-    block_pool = BlockPool(
-        num_gpu_blocks=48, enable_caching=True, hash_block_size=hash_block_size
-    )
-    block_hashes = [BlockHash(str(i).encode()) for i in range(20)]
-    full_block_hashes = BlockHashListWithBlockSize(
-        block_hashes, hash_block_size, block_size
-    )
-    for i in cached:
-        block_pool.cached_block_hash_to_block.insert(
-            make_block_hash_with_group_id(full_block_hashes[i], 0),
-            block_pool.blocks[i + 10],
-        )
-    for unit in tails:
-        block_pool.cached_block_hash_to_block.insert(
-            make_block_hash_with_group_id(block_hashes[unit], 0),
-            block_pool.blocks[unit + 20],
-        )
-
-    (blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=block_hashes,
-        max_length=min(num_request_tokens - 1, 40),
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=block_size,
-        manager_config=new_dflash_window_layer().manager_config,
-        alignment_tokens=hash_block_size,
-        num_request_tokens=num_request_tokens,
-    )
-
-    assert hit == hit_length
-    assert [b.block_id for b in blocks if not b.is_null] == hit_block_ids
-
-
-def test_dflash_window_copies_a_prompt_tail_hit_and_registers_its_own():
-    """A hit on a prompt-tail entry copies that block, which then stays out of
-    the whole-block cache; the request registers its own prompt tail."""
-    hash_block_size, block_size = 2, 4
-    block_pool = BlockPool(
-        num_gpu_blocks=32, enable_caching=True, hash_block_size=hash_block_size
-    )
-    layer = new_dflash_window_layer()
-    manager = get_sliding_window_manager(layer, block_pool)
-    manager.cache_hit_alignment_tokens = hash_block_size
-    init_none_hash(sha256)
-
-    def request(request_id, num_tokens):
-        return Request(
-            request_id=request_id,
-            prompt_token_ids=list(range(num_tokens)),
-            sampling_params=SamplingParams(max_tokens=1),
-            pooling_params=None,
-            block_hasher=get_request_block_hasher(hash_block_size, sha256),
-        )
-
-    # The first turn caches its prompt tail at 30, inside block 7.
-    first = request("a", 31)
-    manager.allocate_new_blocks("a", 31, 31)
-    manager.cache_blocks(first, 31, replay_boundaries=[])
-    tail_block = manager.req_to_blocks["a"][7]
-    assert block_pool.get_cached_block(first.block_hashes[14], [0]) == [tail_block]
-
-    # The next turn adds 5 tokens, fewer than the window: it hits at 30.
-    second = request("b", 36)
-    (hit_blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=second.block_hashes,
-        max_length=35,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=block_size,
-        manager_config=layer.manager_config,
-        alignment_tokens=hash_block_size,
-        num_request_tokens=36,
-    )
-    assert hit == 30 and hit_blocks[-1] is tail_block
-    manager.add_local_computed_blocks("b", hit_blocks, hit, 0)
-    manager.allocate_new_blocks("b", 36, 36)
-    copy_block = manager.req_to_blocks["b"][7]
-    assert [(s.block_id, d.block_id) for s, d in manager.take_pending_cow_copies()] == [
-        (tail_block.block_id, copy_block.block_id)
-    ]
-
-    manager.cache_blocks(second, 36, replay_boundaries=[])
-    full_block_hashes = BlockHashListWithBlockSize(
-        second.block_hashes, hash_block_size, block_size
-    )
-    assert not block_pool.get_cached_block(full_block_hashes[7], [0])
-    assert block_pool.get_cached_block(second.block_hashes[16], [0]) == [
-        manager.req_to_blocks["b"][8]
-    ]
-
-
-@pytest.mark.parametrize(
-    ("max_length", "hit_length", "num_blocks", "hit_block_ids"),
-    [(35, 30, 8, [34]), (29, 28, 7, [])],
-)
-def test_dflash_window_tail_hit_follows_a_lowered_max_length(
-    max_length, hit_length, num_blocks, hit_block_ids
-):
-    """When another group lowers the hit below a prompt-tail entry, a lookup at
-    the lowered length returns no tail block, as the hybrid fixed point needs."""
-    block_pool = BlockPool(num_gpu_blocks=48, enable_caching=True, hash_block_size=2)
-    block_hashes = [BlockHash(str(i).encode()) for i in range(20)]
-    block_pool.cached_block_hash_to_block.insert(
-        make_block_hash_with_group_id(block_hashes[14], 0), block_pool.blocks[34]
-    )
-
-    (blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=block_hashes,
-        max_length=max_length,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=4,
-        manager_config=new_dflash_window_layer().manager_config,
-        alignment_tokens=2,
-        num_request_tokens=36,
-    )
-
-    assert hit == hit_length
-    assert len(blocks) == num_blocks
-    assert [b.block_id for b in blocks if not b.is_null] == hit_block_ids
-
-
-def test_dflash_window_resumed_request_registers_no_prompt_tail():
-    """A request resumed past its prompt was hit against a longer length, so
-    its prompt tail may hold tokens a request extending the prompt reads."""
-    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=2)
-    manager = get_sliding_window_manager(new_dflash_window_layer(), block_pool)
-    manager.cache_hit_alignment_tokens = 2
-    init_none_hash(sha256)
-    request = Request(
-        request_id="r",
-        prompt_token_ids=list(range(31)),
-        sampling_params=SamplingParams(max_tokens=4),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(2, sha256),
-    )
-    request.append_output_token_ids([31, 32])
-    manager.allocate_new_blocks("r", 33, 33)
-    manager.cache_blocks(request, 33, replay_boundaries=[])
-
-    assert not block_pool.get_cached_block(request.block_hashes[14], [0])
-
-
-def test_dflash_window_sub_block_hit_backs_its_block_fresh_and_uncached():
-    """The block a sub-block hit ends in is allocated, not copied, and stays
-    out of the prefix cache: its tokens below the hit are never written."""
-    hash_block_size, block_size = 2, 4
-    block_pool = BlockPool(
-        num_gpu_blocks=32, enable_caching=True, hash_block_size=hash_block_size
-    )
-    layer = new_dflash_window_layer()
-    manager = get_sliding_window_manager(layer, block_pool)
-    manager.cache_hit_alignment_tokens = hash_block_size
-    init_none_hash(sha256)
-    request = Request(
-        request_id="r",
-        prompt_token_ids=list(range(41)),
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(hash_block_size, sha256),
-    )
-    (hit_blocks,), hit = DFlashSlidingWindowManager.find_longest_cache_hit(
-        block_hashes=request.block_hashes,
-        max_length=40,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=block_size,
-        manager_config=layer.manager_config,
-        alignment_tokens=hash_block_size,
-        num_request_tokens=41,
-    )
-    assert hit == 34
-
-    num_free_blocks = block_pool.get_num_free_blocks()
-    num_blocks = manager.get_num_blocks_to_allocate("r", 41, hit_blocks, hit, hit, 41)
-    manager.add_local_computed_blocks("r", hit_blocks, hit, 0)
-    manager.allocate_new_blocks("r", 41, 41)
-    blocks = manager.req_to_blocks["r"]
-    assert [i for i, b in enumerate(blocks) if not b.is_null] == [8, 9, 10]
-    assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
-    assert manager.take_pending_cow_copies() == []
-
-    manager.cache_blocks(request, 41, replay_boundaries=[])
-    full_block_hashes = BlockHashListWithBlockSize(
-        request.block_hashes, hash_block_size, block_size
-    )
-    assert [
-        i for i in range(10) if block_pool.get_cached_block(full_block_hashes[i], [0])
-    ] == [9]
-    assert not manager._hit_end_block
-
-
-def test_dflash_window_caches_no_block_a_load_allocated():
-    """A KV-connector load fills only the drafter blocks a draft reads, so the
-    blocks it allocated stay out of the prefix cache."""
-    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    manager = get_sliding_window_manager(new_dflash_window_layer(), block_pool)
-    init_none_hash(sha256)
-    request = Request(
-        request_id="r",
-        prompt_token_ids=list(range(48)),
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(4, sha256),
-    )
-    manager.add_local_computed_blocks("r", [], 0, 40)
-    manager.allocate_external_computed_blocks("r", 0, 40, num_tokens_main_model=48)
-    manager.allocate_new_blocks("r", 48, 48)
-    blocks = manager.req_to_blocks["r"]
-    assert [i for i, b in enumerate(blocks) if not b.is_null] == [9, 10, 11]
-
-    manager.cache_blocks(request, 48, replay_boundaries=[])
-    assert [
-        i
-        for i, block_hash in enumerate(request.block_hashes)
-        if block_pool.get_cached_block(block_hash, [0])
-    ] == [10, 11]
 
 
 @pytest.mark.parametrize(
@@ -1570,31 +1351,9 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
         total_computed = num_tokens
 
 
-def test_pop_blocks_for_free_trims_null_head():
-    block_size = 2
-    spec = AttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-    )
-    block_pool = BlockPool(
-        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
-    )
-    manager = get_sliding_window_manager(
-        SlidingWindowManager.layer_config(spec, sliding_window=4), block_pool
-    )
+def test_null_block_is_never_pooled():
+    block_pool = BlockPool(num_gpu_blocks=10, enable_caching=True, hash_block_size=2)
     null = block_pool.null_block
-    real = block_pool.get_new_blocks(2)
-    manager.req_to_blocks["swa"] = [null] * 3 + real
-    manager.req_to_blocks["dense"] = dense = block_pool.get_new_blocks(2)
-
-    assert manager.pop_blocks_for_free("swa") == real
-    assert manager.pop_blocks_for_free("dense") is dense  # no null head, no copy
-    assert "swa" not in manager.req_to_blocks
-    assert all(b.ref_cnt == 1 for b in real + dense)
-
-    # The null block is never pooled, so touch / free_blocks leave it alone.
     null_ref_cnt = null.ref_cnt
     num_free_blocks = block_pool.get_num_free_blocks()
     block_pool.touch([null])

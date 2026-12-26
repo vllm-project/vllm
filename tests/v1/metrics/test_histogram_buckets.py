@@ -143,6 +143,7 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:inter_token_latency_seconds": "inter_token_latency",
     "vllm:request_time_per_output_token_seconds": "inter_token_latency",
     "vllm:iteration_tokens_total": "iteration_tokens",
+    "vllm:cudagraph_step_tokens": "iteration_tokens",
     "vllm:request_params_n": "request_params_n",
     "vllm:request_num_preemptions": "request_num_preemptions",
     "vllm:request_prompt_tokens": "request_tokens",

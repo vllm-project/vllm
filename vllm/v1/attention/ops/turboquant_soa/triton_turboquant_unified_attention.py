@@ -1,25 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unified (prefill + decode) Triton attention kernel for TurboQuant.
+"""Unified Triton attention for the TurboQuant SoA cache.
 
-Structure is ported from `vllm/v1/attention/ops/triton_unified_attention.py`
-(the AITER unified attention kernel already upstreamed into vLLM). Only the K
-and V load sites are replaced: instead of reading raw fp16 keys/values from
-two contiguous caches, this kernel reads TurboQuant-packed bytes from a single
-combined cache and dequantizes on the fly inside the tile loop.
-
-Benefits over the v1/v2 decode-only kernels:
-
-1. GQA heads are stacked into `BLOCK_M` and the Q·K and P·V ops are proper
-   `tl.dot` tensor-core operations (MFMA on MI300X).
-2. The same kernel handles decode (`BLOCK_Q=1`) and prefill
-   (`BLOCK_Q>1`) -- no more Python per-request for-loop for continuation
-   chunks.
-3. Only the subset of features exercised by the current TQ paths is kept
-   (causal, GQA). Sinks / softcap / ALiBi / sliding-window / qq-bias /
-   mm-prefix are deferred to follow-ups.
-
-This is an opt-in v3 path behind `VLLM_TQ_DECODE_V3`.
+The kernel dequantizes K and V inside the tile loop. It handles decode
+(`BLOCK_Q=1`) and prefill (`BLOCK_Q>1`) with grouped query heads.
 """
 
 from __future__ import annotations
@@ -38,7 +22,6 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_unified_attention import reduce_segments
 
 from .triton_turboquant_decode import _use_fp8_e4b15
-from .triton_turboquant_decode_v2 import build_pair_lut
 
 _is_hip = current_platform.is_rocm()
 
@@ -117,9 +100,7 @@ def _tq_fuse_q_rotation(
 # TQ K-tile dequant: returns K_T : [HEAD_SIZE_PADDED, TILE_SIZE] in Q.dtype
 # ready for tl.dot(Q, K_T).
 #
-# Packed slot layout (per (block, pos, kv_head)) is the same as v1/v2:
-#   MSE path:   [ key_idx_bytes (MSE_BYTES) | key_norm_fp16 (2B) | ...V... ]
-#   FP8 path:   [ fp8_key_bytes (D)                             | ...V... ]
+# The SoA layout stores key norms separately from the packed K/V data.
 # ---------------------------------------------------------------------------
 
 
@@ -584,8 +565,7 @@ def kernel_tq_unified_attention_2d(
 # online-softmax merge.
 #
 # This gives the decode path ``num_seqs × Hk × NUM_SEGMENTS_PER_SEQ`` CTAs
-# instead of just ``num_seqs × Hk``, which is what v2 already uses (and what
-# lets v2 run flat at ~0.15 ms across KV lengths on MI300X).
+# instead of just ``num_seqs × Hk``.
 # ---------------------------------------------------------------------------
 
 
@@ -864,16 +844,14 @@ def _get_layout(D: int, mse_bits: int, value_quant_bits: int) -> dict[str, int]:
 
 
 def _get_pair_lut(centroids: torch.Tensor) -> torch.Tensor:
-    """Return a fresh pair-LUT for `centroids` on each call.
-
-    Previously cached by `(data_ptr, device)` — that key is unsafe
-    because the CUDA allocator can reuse freed addresses for different
-    centroid tensors, yielding a stale (wrong-values) LUT. The LUT is tiny
-    (N*N*2 fp32, ~2KB at N=16) so unconditional rebuild is essentially
-    free compared to attention work. If this shows up on a profile,
-    replace with a hash-of-values fingerprint, not data_ptr.
-    """
-    return build_pair_lut(centroids)
+    """Build a fresh pair table since the allocator can reuse `data_ptr()`."""
+    N = centroids.shape[0]
+    # pair_lut[i,j,0] = centroids[i], pair_lut[i,j,1] = centroids[j]
+    c = centroids.float()
+    lut = torch.empty(N, N, 2, dtype=torch.float32, device=centroids.device)
+    lut[:, :, 0] = c[:, None]
+    lut[:, :, 1] = c[None, :]
+    return lut.reshape(N * N, 2).contiguous()
 
 
 def triton_turboquant_unified_attention(
@@ -888,7 +866,7 @@ def triton_turboquant_unified_attention(
     mse_bits: int,
     key_packed_size: int,
     value_quant_bits: int,
-    value_packed_size: int,  # unused; kept for signature parity with v2
+    value_packed_size: int,
     key_fp8: bool = False,
     norm_correction: bool = False,
     PiT: torch.Tensor | None = None,
@@ -901,7 +879,7 @@ def triton_turboquant_unified_attention(
     fuse_q_rot: bool = True,
     sinks: torch.Tensor | None = None,  # [Hq] float — per-head sink logits
 ) -> torch.Tensor:
-    """Launch unified TQ attention (v3).
+    """Launch unified TQ attention.
 
     `query` carries *raw* query vectors. For the MSE-key path the query
     has to be rotated by `PiT` before it can be multiplied against the
@@ -921,7 +899,7 @@ def triton_turboquant_unified_attention(
       * Prefill / chunked-prefill (any query block with `BLOCK_Q > 1`) and
         `num_tokens > num_seqs`: 2D kernel (plenty of CTAs already).
       * Pure decode with long KV: 3D split-KV kernel + `reduce_segments`
-        for extra parallelism; this is the same pattern v2 uses.
+        for extra parallelism.
       * `force_2d=True`: force the 2D path regardless (used by the
         apples-to-apples bench to isolate pure TQ dequant overhead).
 
@@ -1288,7 +1266,6 @@ def triton_turboquant_decode_attention_soa(
     key_fp8: bool = False,
     norm_correction: bool = False,
     PiT: torch.Tensor | None = None,
-    # kept for signature parity with v1/v2 decode launchers; unused here.
     max_seq_len: int = 0,
     mid_o_buf: Any = None,
     output_buf: torch.Tensor | None = None,

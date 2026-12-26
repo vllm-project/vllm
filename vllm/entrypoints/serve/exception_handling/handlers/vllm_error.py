@@ -61,6 +61,7 @@ async def engine_error_handler(
     terminate_if_errored(
         server=req.app.state.server,
         engine=req.app.state.engine_client,
+        keep_alive_on_engine_death=req.app.state.keep_alive_on_engine_death,
     )
     err = create_error_response(exc)
     return JSONResponse(err.model_dump(), status_code=err.error.code)

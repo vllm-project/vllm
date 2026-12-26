@@ -48,7 +48,9 @@ def _make_model_runner_output(
     )
 
 
-def _create_deferring_scheduler(scheduling_policy="fcfs"):
+def _create_deferring_scheduler(
+    scheduling_policy="fcfs", *, enable_prefix_caching=False
+):
     """Async scheduler with deferred block freeing forced on.
 
     The production gate additionally requires a PD KV-consumer connector;
@@ -58,6 +60,7 @@ def _create_deferring_scheduler(scheduling_policy="fcfs"):
         model=MODEL,
         async_scheduling=True,
         scheduling_policy=scheduling_policy,
+        enable_prefix_caching=enable_prefix_caching,
     )
     scheduler.defer_block_free = True
     return scheduler
@@ -143,7 +146,7 @@ def test_gate_disabled_without_connector():
 
 
 def test_finish_defers_free_until_inflight_step_done():
-    scheduler = _create_deferring_scheduler()
+    scheduler = _create_deferring_scheduler(enable_prefix_caching=True)
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
 
@@ -165,6 +168,14 @@ def test_finish_defers_free_until_inflight_step_done():
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+
+    # Leave just one cached block. The deferred drain must evict the tail first.
+    pool.get_new_blocks(num_free_initially - 1)
+    (replay,) = create_requests(num_requests=1, num_tokens=NUM_PROMPT_TOKENS)
+    assert (
+        scheduler.kv_cache_manager.get_computed_blocks(replay)[1]
+        == scheduler.block_size
+    )
 
 
 def test_finish_frees_immediately_when_no_inflight_step():
@@ -372,44 +383,6 @@ def test_fence_held_across_multiple_inflight_steps():
     scheduler.update_from_output(outs[2], _make_model_runner_output(outs[2]))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
-
-
-def test_step_seqs_tag_scheduler_output():
-    """Each step that schedules tokens carries its sequence number and that of
-    the oldest step whose output was unprocessed when it was scheduled, which
-    a KV connector may use as the fence of loads into its new blocks."""
-    scheduler = _create_deferring_scheduler()
-    request = create_requests(
-        num_requests=1,
-        num_tokens=NUM_PROMPT_TOKENS,
-        max_tokens=10,
-    )[0]
-    scheduler.add_request(request)
-
-    outs = [scheduler.schedule() for _ in range(3)]
-    assert [out.step_seq for out in outs] == [1, 2, 3]
-    assert [out.oldest_unprocessed_step_seq for out in outs] == [1, 1, 1]
-
-    scheduler.update_from_output(outs[0], _make_model_runner_output(outs[0]))
-    out = scheduler.schedule()
-    assert (out.step_seq, out.oldest_unprocessed_step_seq) == (4, 2)
-
-    # With nothing in flight, the oldest unprocessed step is the new one.
-    for done in (outs[1], outs[2], out):
-        scheduler.update_from_output(done, _make_model_runner_output(done))
-    out = scheduler.schedule()
-    assert (out.step_seq, out.oldest_unprocessed_step_seq) == (5, 5)
-
-
-def test_step_seqs_unset_without_deferred_frees():
-    scheduler = create_scheduler(model=MODEL, async_scheduling=True)
-    assert not scheduler.defer_block_free
-    scheduler.add_request(
-        create_requests(num_requests=1, num_tokens=NUM_PROMPT_TOKENS)[0]
-    )
-    out = scheduler.schedule()
-    assert out.step_seq is None
-    assert out.oldest_unprocessed_step_seq is None
 
 
 def test_max_tokens_finish_frees_immediately_with_other_inflight():

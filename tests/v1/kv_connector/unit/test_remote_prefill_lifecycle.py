@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from dataclasses import replace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    set_mtp_config,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -255,58 +257,6 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     assert scheduler.running == [local]
     assert early.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert late.status == RequestStatus.WAITING
-
-
-def test_inflight_kv_loads_start_behind_request_without_load(monkeypatch):
-    """While the batch is full, a queued request with nothing to load keeps its
-    place without holding back the loads queued behind it."""
-    scheduler, block_size = _remote_scheduler(
-        max_num_seqs=1, max_num_inflight_kv_loads=2
-    )
-    monkeypatch.setattr(scheduler.connector, "may_load_async", lambda request: True)
-    local = create_request(block_size=block_size, num_tokens=block_size)
-    scheduler.add_request(local)
-    scheduler_output = scheduler.schedule()
-    no_load = create_request(block_size=block_size, num_tokens=block_size)
-    remote = create_request(
-        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
-    )
-    for request in (no_load, remote):
-        scheduler.add_request(request)
-
-    scheduler.update_from_output(scheduler_output, create_model_runner_output([local]))
-    scheduler_output = scheduler.schedule()
-    assert scheduler.running == [local]
-    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert list(scheduler.async_kv_waiting) == [no_load]
-
-    # It still runs first once a slot frees.
-    scheduler.update_from_output(scheduler_output, create_model_runner_output([local]))
-    scheduler.finish_requests(local.request_id, RequestStatus.FINISHED_ABORTED)
-    scheduler.schedule()
-    assert scheduler.running == [no_load]
-
-
-def test_inflight_kv_loads_start_behind_shardq_overflow():
-    """A prefill that would overflow the DCP ShardQ workspace ends the step's
-    prefills, but the async KV loads queued behind it still start."""
-    vllm_config = create_vllm_config(max_num_seqs=8, max_num_batched_tokens=256)
-    vllm_config.scheduler_config.max_num_inflight_kv_loads = 2
-    scheduler = create_scheduler(vllm_config)
-    block_size = vllm_config.cache_config.block_size
-    scheduler.shardq_workspace_pages = 1
-    first = create_request(block_size=block_size, num_tokens=64)
-    second = create_request(block_size=block_size, num_tokens=64)
-    remote = create_request(
-        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
-    )
-    for request in (first, second, remote):
-        scheduler.add_request(request)
-
-    scheduler_output = scheduler.schedule()
-    assert scheduler_output.num_scheduled_tokens == {first.request_id: 64}
-    assert second.status == RequestStatus.WAITING
-    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
 def test_basic_lifecycle():
@@ -1290,3 +1240,49 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "MooncakeConnector"])
+def test_load_covers_every_allocated_sliding_window_block(kv_connector):
+    """The blocks that multi-module MTP retains below the window must be loaded
+    too: they are allocated, and prefix cached once the load finishes."""
+    vllm_config = create_vllm_config(
+        kv_connector=kv_connector, disable_hybrid_kv_cache_manager=False
+    )
+    set_mtp_config(vllm_config, 4)
+    kv_cache_config = make_kv_cache_config(
+        block_size=16, swa_enabled=True, sw_size=64, num_blocks=1000
+    )
+    swa_group = kv_cache_config.kv_cache_groups[1]
+    swa_group.manager_config = swa_group.manager_config.replace_params(
+        extra_retained_tokens=vllm_config.num_reprefillable_tokens
+    )
+    scheduler = create_scheduler(
+        vllm_config, num_blocks=1000, kv_cache_config=kv_cache_config
+    )
+    # Every alignment of the window with the blocks.
+    requests = [
+        create_request(request_id=i, num_tokens=128 + i, do_remote_prefill=True)
+        for i in range(1, 17)
+    ]
+    for request in requests:
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params |= {
+            "remote_num_tokens": (
+                request.num_prompt_tokens - vllm_config.num_reprefillable_tokens
+            ),
+            "remote_bootstrap_addr": "http://my-host:1234",
+            "transfer_id": request.request_id,
+        }
+        scheduler.add_request(request)
+
+    meta: Any = scheduler.schedule().kv_connector_metadata
+    reqs_to_recv = meta.reqs_to_recv
+    if kv_connector == "MooncakeConnector":
+        reqs_to_recv = reqs_to_recv["my-engine-id"]
+    for request in requests:
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+        assert (
+            list(reqs_to_recv[request.request_id].local_block_ids)
+            == blocks.get_unhashed_block_ids_all_groups()
+        )

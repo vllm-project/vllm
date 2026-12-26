@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
-import multiprocessing.connection
 import signal
 import time
 
@@ -10,6 +9,7 @@ import uvloop
 
 import vllm
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -20,14 +20,20 @@ from vllm.entrypoints.common.stale_rust_frontend import warn_if_rust_frontend_st
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
+from vllm.entrypoints.launchers.frontend_selection import select_frontend
 from vllm.entrypoints.launchers.launcher import create_server_socket
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import get_tcp_uri
+from vllm.utils.numa_utils import resolve_numa_bind
 from vllm.utils.system_utils import get_mp_context
-from vllm.v1.engine.utils import CoreEngineProcManager, launch_core_engines
+from vllm.v1.engine.utils import (
+    CoreEngineProcManager,
+    _configure_uniproc_startup_threads,
+    launch_core_engines,
+)
 from vllm.v1.executor import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
@@ -46,6 +52,19 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 --help=ModelConfig, --help=Frontend)
   Use `--help=all` to show all available flags at once.
 """
+
+
+def starts_headless(args: argparse.Namespace) -> bool:
+    """Whether `vllm serve` runs `run_headless`, which launches no frontend.
+
+    `ServeSubcommand.cmd` routes with it, after filling in the default
+    `--api-server-count` (at least 1), and `validate` hands it to the frontend
+    selection before that."""
+    if getattr(args, "grpc", False) or args.data_parallel_multi_port_external_lb:
+        return False
+    return args.headless or (
+        args.api_server_count is not None and args.api_server_count < 1
+    )
 
 
 class ServeSubcommand(CLISubcommand):
@@ -149,7 +168,7 @@ class ServeSubcommand(CLISubcommand):
 
         if is_multi_port:
             run_dp_supervisor(args)
-        elif args.api_server_count < 1:
+        elif starts_headless(args):
             run_headless(args)
         elif args.api_server_count > 1 or rust_frontend_path:
             run_multi_api_server(args)
@@ -159,7 +178,11 @@ class ServeSubcommand(CLISubcommand):
             uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        # The checks read `VLLM_USE_RUST_FRONTEND` only to refuse a forced `0`,
+        # so they can run before `auto` is resolved; everything after reads the
+        # resolved value.
         validate_parsed_serve_args(args)
+        select_frontend(args, headless=starts_headless(args))
 
     def subparser_init(
         self, subparsers: argparse._SubParsersAction
@@ -181,15 +204,26 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
-def _run_headless_workers(vllm_config, local_dp_rank: int | None = None) -> None:
-    """Run this node's workers of a replica that spans nodes."""
-    if local_dp_rank is not None:
-        parallel_config = vllm_config.parallel_config
-        parallel_config.data_parallel_rank += local_dp_rank
-        parallel_config.data_parallel_index = parallel_config.data_parallel_rank
-        parallel_config.data_parallel_rank_local = local_dp_rank
-    executor = MultiprocExecutor(vllm_config, monitor_workers=False)
-    executor.start_worker_monitor(inline=True)
+def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> bool:
+    parallel = config.parallel_config
+    return (
+        envs.VLLM_USE_RUST_FRONTEND is True
+        and config.shutdown_timeout == 0
+        and parallel.nnodes == 1
+        and parallel.node_rank == 0
+        and parallel.data_parallel_size == parallel.data_parallel_size_local == 1
+        and parallel.data_parallel_rank == 0
+        and parallel.distributed_executor_backend in ("mp", "uni")
+        and not (
+            args.data_parallel_rank is not None
+            or args.data_parallel_start_rank is not None
+            or args.data_parallel_external_lb
+            or args.data_parallel_hybrid_lb
+            or args.data_parallel_multi_port_external_lb
+            or args.headless_client_handshake_address
+        )
+        and not parallel.numa_bind
+    )
 
 
 def run_headless(args: argparse.Namespace):
@@ -199,6 +233,9 @@ def run_headless(args: argparse.Namespace):
     if args.reasoning_parser_plugin and len(args.reasoning_parser_plugin) > 3:
         ReasoningParserManager.import_reasoning_parser(args.reasoning_parser_plugin)
 
+    if args.data_parallel_hybrid_lb:
+        raise ValueError("data_parallel_hybrid_lb is not applicable in headless mode")
+
     # Create the EngineConfig.
     engine_args = vllm.AsyncEngineArgs.from_cli_args(args)
     propagate_flash_late_interaction(args, engine_args)
@@ -206,9 +243,6 @@ def run_headless(args: argparse.Namespace):
     vllm_config = engine_args.create_engine_config(
         usage_context=usage_context, headless=True
     )
-
-    if engine_args.data_parallel_hybrid_lb:
-        raise ValueError("data_parallel_hybrid_lb is not applicable in headless mode")
 
     parallel_config = vllm_config.parallel_config
     local_engine_count = parallel_config.data_parallel_size_local
@@ -242,29 +276,8 @@ def run_headless(args: argparse.Namespace):
             head_node_address,
         )
 
-        if local_engine_count == 1:
-            _run_headless_workers(vllm_config)
-            return
-        # Each local replica spans these nodes: run this node's workers of
-        # every one in a process of its own.
-        context = get_mp_context()
-        procs = [
-            context.Process(
-                target=_run_headless_workers,
-                args=(vllm_config, i),
-                name=f"HeadlessWorkers_DP{parallel_config.data_parallel_rank + i}",
-            )
-            for i in range(local_engine_count)
-        ]
-        for proc in procs:
-            proc.start()
-        try:
-            multiprocessing.connection.wait([proc.sentinel for proc in procs])
-        finally:
-            for proc in procs:
-                proc.terminate()
-            for proc in procs:
-                proc.join()
+        executor = MultiprocExecutor(vllm_config, monitor_workers=False)
+        executor.start_worker_monitor(inline=True)
         return
 
     host = parallel_config.data_parallel_master_ip
@@ -280,14 +293,31 @@ def run_headless(args: argparse.Namespace):
 
     # A colocated frontend that serves only these engines (the Rust frontend in
     # hybrid or external DP LB) also handshakes with them for their I/O.
-    # Launchers that build `args` themselves (e.g. Dynamo) may not set it.
-    client_handshake_address = getattr(args, "headless_client_handshake_address", None)
+    client_handshake_address = args.headless_client_handshake_address
 
     # Tracing reads the collected stats without enabling stat logging.
     collect_stats = (
         not engine_args.disable_log_stats
         or vllm_config.observability_config.otlp_traces_endpoint is not None
     )
+
+    executor_class = Executor.get_class(vllm_config)
+    if _supports_direct_launch(args, vllm_config):
+        # Forced spawn can make auto NUMA binding eligible, so resolve it first.
+        get_mp_context()
+        if not resolve_numa_bind(parallel_config, 0, 0):
+            from vllm.v1.engine.core import EngineCoreProc
+
+            with _configure_uniproc_startup_threads(executor_class, 1):
+                logger.info("Running EngineCore in the headless process")
+                EngineCoreProc.run_engine_core(
+                    vllm_config=vllm_config,
+                    local_client=False,
+                    handshake_address=handshake_address,
+                    executor_class=executor_class,
+                    collect_stats=collect_stats,
+                )
+            return
 
     # Create the engines.
     engine_manager = CoreEngineProcManager(
@@ -401,6 +431,7 @@ def run_multi_api_server(args: argparse.Namespace):
         )
 
         if rust_frontend_path:
+            engine_launch.assign_kv_event_addresses = grpc_sock is not None
             if parallel_config.local_engines_only:
                 expected_engine_start_index = parallel_config.data_parallel_rank
                 expected_engine_count = parallel_config.data_parallel_size_local

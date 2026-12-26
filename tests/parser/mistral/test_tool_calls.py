@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import warnings
 from collections.abc import Generator
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import partial_json_parser
@@ -2289,6 +2291,59 @@ def test_grammar_from_parser_set_by_adjust_request(
     result = mistral_tool_parser.adjust_request(request)
     assert isinstance(result, ChatCompletionRequest)
     assert result._grammar_from_parser is True
+
+
+@pytest.mark.parametrize("mutated_arguments", [False, True])
+def test_adjust_request_no_pydantic_serialization_warnings(
+    mistral_tool_parser: MistralToolParser,
+    mutated_arguments: bool,
+) -> None:
+    request = _make_request(
+        messages=[
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "wd7bVISaP",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "Paris"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "wd7bVISaP",
+                "content": "Sunny, 20C",
+            },
+        ]
+    )
+    if mutated_arguments:
+        # Simulate _postprocess_messages mutating function.arguments in place.
+        cast(Any, request.messages[1])["tool_calls"][0]["function"]["arguments"] = {
+            "city": "Paris"
+        }
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = mistral_tool_parser.adjust_request(request)
+
+    pydantic_warnings = [
+        w
+        for w in caught
+        if "Pydantic serializer warnings" in str(w.message)
+        or "PydanticSerializationUnexpectedValue" in str(w.message)
+    ]
+    assert pydantic_warnings == []
+    assert isinstance(result, ChatCompletionRequest)
+    assert result._grammar_from_parser is True
+    assert result.structured_outputs is not None
+    assert isinstance(result.structured_outputs.grammar, str)
+    assert len(result.structured_outputs.grammar) > 0
 
 
 @pytest.mark.parametrize("driver", ["legacy", "engine"])

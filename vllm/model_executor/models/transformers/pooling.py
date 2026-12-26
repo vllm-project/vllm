@@ -60,6 +60,8 @@ class EmbeddingMixin(VllmModelForPooling, Base):
         assert pooler_config is not None
 
         self.pooler = DispatchPooler.for_embedding(pooler_config)
+        # Some base model checkpoints also ship a task head (gte-multilingual-base)
+        self.ignore_unexpected_prefixes.append("classifier.")
 
 
 class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Base):

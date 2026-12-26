@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
 use serde::Serialize;
 
 use crate::state::AppState;
+use crate::utils::Json;
 
 #[derive(Serialize)]
 pub(crate) struct VersionResponse {
@@ -21,6 +21,6 @@ pub async fn version(State(state): State<Arc<AppState>>) -> Json<VersionResponse
 
     Json(VersionResponse {
         version,
-        rust_frontend_version: vllm_build_info::VERSION,
+        rust_frontend_version: vllm_build_info::version(),
     })
 }

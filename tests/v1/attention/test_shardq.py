@@ -17,6 +17,7 @@ from tests.v1.attention.utils import (
 from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
+    HiSparseConfig,
     ModelConfig,
     VllmConfig,
     set_current_vllm_config,
@@ -287,9 +288,9 @@ def test_zigzag_split_partitions_tokens(world, lens):
 @pytest.mark.parametrize("num_spec", [0, 2])
 def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
     """The MLA and indexer builders derive the same split from the batch:
-    requests of at most 1 + num_spec tokens stay head-sharded, and the tokens
-    after them are split once they reach sparse_mla_shard_q_min_tokens and a
-    request is longer than the top-k."""
+    requests the builder classifies as decodes stay head-sharded, and the
+    tokens after them are split once they reach
+    sparse_mla_shard_q_min_tokens and a request is longer than the top-k."""
     monkeypatch.setattr(
         shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
     )
@@ -299,12 +300,21 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
         block_size=16,
         device=torch.device("cpu"),
     )
-    attention_config = SimpleNamespace(sparse_mla_shard_q_min_tokens=9100)
+    attention_config = SimpleNamespace(
+        sparse_mla_shard_q_min_tokens=9100,
+        sparse_mla_shard_q_min_avg_context=None,
+        hisparse_config=None,
+    )
     hf_config = SimpleNamespace(index_topk=5299)
     vllm_config = SimpleNamespace(
         compilation_config=CompilationConfig(),
         speculative_config=(
-            SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+            SimpleNamespace(
+                num_speculative_tokens=num_spec,
+                max_num_new_slots_for_drafting=0,
+            )
+            if num_spec
+            else None
         ),
         attention_config=attention_config,
         model_config=SimpleNamespace(hf_text_config=hf_config),
@@ -327,6 +337,117 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
         device=torch.device("cpu"),
     )
     assert build_shardq_split(short, vllm_config) is None
+
+
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,expected",
+    [
+        ([2304] * 4, [2304] * 4, False),
+        ([4096] * 4, [4096] * 4, False),
+        ([4097] * 4, [4097] * 4, True),
+        ([65536, 2304], [2304, 2304], True),
+        ([16384] + [2304] * 8, [16384] + [2304] * 8, True),
+    ],
+    ids=["short", "at-limit", "above-limit", "deep-chunk", "mixed"],
+)
+def test_build_shardq_split_requires_long_mean_context(
+    monkeypatch, seq_lens, query_lens, expected
+):
+    """Steps of short prefills skip ShardQ even above the token minimum: the
+    query-weighted mean sequence length must exceed
+    sparse_mla_shard_q_min_avg_context, which counts a short chunk deep into a
+    long prompt by its full context."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0)
+    )
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=None,
+        attention_config=SimpleNamespace(
+            sparse_mla_shard_q_min_tokens=1,
+            sparse_mla_shard_q_min_avg_context=4096,
+            hisparse_config=None,
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+    )
+    assert (build_shardq_split(metadata, vllm_config) is not None) == expected
+
+
+@pytest.mark.parametrize(
+    "query_lens, num_decode_tokens",
+    [([4, 2, 4096], None), ([4, 4, 4096], 8), ([1, 1, 4096], 2)],
+)
+def test_build_shardq_split_uses_hisparse_builder_boundary(
+    monkeypatch, query_lens, num_decode_tokens
+):
+    """Under HiSparse the builder classifies decodes with max_decode_query_len
+    and requires uniform decode lengths. Uniform decodes share the boundary
+    in both derivations; [4, 2, long] diverges and must skip ShardQ."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=0,
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=object(),
+            sparse_mla_shard_q_min_tokens=1024,
+            sparse_mla_shard_q_min_avg_context=None,
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+    )
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=[q + 300 for q in query_lens], query_lens=query_lens),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_shardq_split(metadata, vllm_config)
+    if num_decode_tokens is None:
+        assert split is None
+    else:
+        assert split is not None
+        assert split.num_decode_tokens == num_decode_tokens
+        assert split.num_tokens_per_rank.sum() == 4096
+
+
+def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
+    """max_decode_query_len includes drafter-added query slots, so a 5-token
+    request is still a decode when the drafter has one extra slot."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=1,
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=None,
+            sparse_mla_shard_q_min_tokens=1024,
+            sparse_mla_shard_q_min_avg_context=None,
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+    )
+    metadata = create_common_attn_metadata(
+        BatchSpec(
+            seq_lens=[305, 305, 4396],
+            query_lens=[5, 5, 4096],
+        ),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_shardq_split(metadata, vllm_config)
+    assert split is not None
+    assert split.num_decode_tokens == 10
 
 
 def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
@@ -411,6 +532,8 @@ def test_indexer_build_survives_next_build(monkeypatch):
     device = torch.device("cuda")
     config = create_vllm_config(max_model_len=8192)
     config.model_config.hf_text_config.index_topk = 2048
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
     config.compilation_config.static_forward_context = {
         "indexer": SimpleNamespace(use_shardq=True)
     }
@@ -452,10 +575,13 @@ def test_indexer_build_survives_next_build(monkeypatch):
         torch.testing.assert_close(got.cpu(), want)
 
 
-def _check_builder_shardq_route(rank, world, port):
+def _check_builder_shardq_route(rank, world, port, hisparse=False):
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.model_executor.layers.linear import ColumnParallelLinear
-    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+    from vllm.v1.attention.backends.mla.flashmla_sparse import (
+        FlashMLASparseBackend,
+        FlashMLASparseMetadata,
+    )
     from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
@@ -472,6 +598,10 @@ def _check_builder_shardq_route(rank, world, port):
         dtype="bfloat16",
     )
     config.cache_config.cache_dtype = "fp8_ds_mla"
+    if hisparse:
+        config.attention_config.hisparse_config = HiSparseConfig(
+            device_buffer_size=4096,
+        )
     config.model_config = ModelConfig(
         model="deepseek-ai/DeepSeek-V3.2",
         hf_overrides={"num_attention_heads": 32},
@@ -523,23 +653,100 @@ def _check_builder_shardq_route(rank, world, port):
                     layer.get_kv_cache_config(config).spec, [prefix], config, device
                 )
                 assert layer.use_shardq == enabled
+                assert getattr(layer.impl, "use_shardq", None) == enabled
                 metadata = builder.build(0, common)
                 assert (metadata.shardq is not None) == enabled
                 assert metadata.prefill is not None
                 expected = (
                     SparseMLAPrefillRoute.SPARSE_MQA
-                    if enabled
+                    if enabled or hisparse
                     else SparseMLAPrefillRoute.DENSE_MHA
                 )
                 assert metadata.prefill.route is expected, metadata.prefill.route
+
+            if hisparse:
+                mixed = create_common_attn_metadata(
+                    BatchSpec(
+                        seq_lens=[301, 364, 2347],
+                        query_lens=[1, 64, 2047],
+                    ),
+                    64,
+                    device,
+                    arange_block_indices=True,
+                )
+                mixed_metadata = builder.build(0, mixed)
+                assert isinstance(mixed_metadata, FlashMLASparseMetadata)
+                assert mixed_metadata.num_decodes == 1
+                assert mixed_metadata.num_decode_tokens == 1
+                assert mixed_metadata.shardq is not None
+                assert mixed_metadata.shardq.num_decode_tokens == 1
+                fp8_metadata = mixed_metadata.fp8_extra_metadata
+                assert isinstance(
+                    fp8_metadata,
+                    FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+                )
+                assert fp8_metadata.is_shardq_local is False
+
+                local = mixed_metadata.shardq.attn_metadata
+                assert isinstance(local, FlashMLASparseMetadata)
+                assert local.num_decodes == 0
+                assert local.num_decode_tokens == 0
+                assert local.prefill is not None
+                assert local.prefill.host_staging_plan is not None
+                assert local.prefill.host_staging_plan.first_request == 1
+
+                expected_ids = mixed_metadata.req_id_per_token[
+                    mixed_metadata.shardq.local_token_ids
+                    + mixed_metadata.num_decode_tokens
+                ]
+                torch.testing.assert_close(
+                    local.req_id_per_token,
+                    expected_ids,
+                    atol=0,
+                    rtol=0,
+                )
+
+                local_fp8 = local.fp8_extra_metadata
+                assert isinstance(
+                    local_fp8,
+                    FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+                )
+                assert local_fp8.is_shardq_local is True
+                assert local_fp8.prefill is not None
+                torch.testing.assert_close(
+                    local_fp8.prefill.request_ids,
+                    local.req_id_per_token - mixed_metadata.num_decodes,
+                    atol=0,
+                    rtol=0,
+                )
+
+                assert fp8_metadata.prefill is not None
+                full_chunks = fp8_metadata.prefill.chunks
+                full_by_start = {chunk.req_start_idx: chunk for chunk in full_chunks}
+                covered = 0
+                for chunk in local_fp8.prefill.chunks:
+                    start, stop = chunk.tokens_slice.start, chunk.tokens_slice.stop
+                    assert 0 <= start < stop <= local_fp8.num_prefill_tokens
+                    covered += stop - start
+                    full_chunk = full_by_start[chunk.req_start_idx]
+                    torch.testing.assert_close(
+                        chunk.block_table, full_chunk.block_table
+                    )
+                    torch.testing.assert_close(
+                        chunk.workspace_starts, full_chunk.workspace_starts
+                    )
+                    assert chunk.chunk_tot_seqlen == full_chunk.chunk_tot_seqlen
+                assert covered == local_fp8.num_prefill_tokens
         finally:
             reset_workspace_manager()
             destroy_model_parallel()
             destroy_distributed_environment()
 
 
-def test_builder_selects_mqa_after_shardq_split():
-    """The real builder must select the route after computing the ShardQ split."""
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_builder_selects_mqa_after_shardq_split(hisparse):
+    """The real builder must select the route after computing the ShardQ split,
+    with and without HiSparse."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
         pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
@@ -548,4 +755,8 @@ def test_builder_selects_mqa_after_shardq_split():
     supported, reason = flashmla.is_flashmla_sparse_supported()
     if not supported:
         pytest.skip(reason)
-    mp.spawn(_check_builder_shardq_route, args=(world, get_open_port()), nprocs=world)
+    mp.spawn(
+        _check_builder_shardq_route,
+        args=(world, get_open_port(), hisparse),
+        nprocs=world,
+    )

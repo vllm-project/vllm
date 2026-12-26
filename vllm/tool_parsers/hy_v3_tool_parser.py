@@ -93,7 +93,10 @@ class HYV3ToolParser(ToolParser):
             if tool.function.name == function_name:
                 if tool.function.parameters is None:
                     return {}
-                return tool.function.parameters.get("properties", {}).get(arg_key, {})
+                properties = tool.function.parameters.get("properties", {})
+                if not isinstance(properties, dict):
+                    return {}
+                return properties.get(arg_key, {})
         logger.warning("No tool named '%s'.", function_name)
         return {}
 

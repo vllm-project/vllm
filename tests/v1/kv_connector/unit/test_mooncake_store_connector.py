@@ -4,10 +4,12 @@
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import zmq
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
@@ -62,7 +64,12 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from .utils import create_scheduler, create_vllm_config, set_mtp_config
+from .utils import (
+    as_single_stage,
+    create_scheduler,
+    create_vllm_config,
+    set_mtp_config,
+)
 
 
 def _make_vllm_config():
@@ -101,7 +108,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
     """Single-group full-attention KVCacheConfig — enough for the connector
     constructor's validate() pass."""
     spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -113,6 +120,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
         ],
         kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
@@ -130,7 +138,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
         dtypes=(torch.float32,),
         enable_prefix_caching=enable_prefix_caching,
     )
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -139,6 +147,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
             make_kv_cache_group(["mamba"], mamba_spec),
         ],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def test_validation_accepts_aligned_mamba_after_block_size_rewrite():
@@ -188,7 +197,10 @@ def _make_mamba_no_prefix_caching_kv_cache_config(
                 ),
             ),
         )
-    return KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_role_vllm_config(kv_role: str, enable_lookup: bool, save_decode_cache: bool):
@@ -309,11 +321,13 @@ def test_scheduler_role_initializes_store_scheduler_only():
     mock_worker.assert_not_called()
     assert connector.connector_scheduler is mock_scheduler.return_value
     assert connector.connector_worker is None
-    block_pool = MagicMock()
+    kv_cache_manager = MagicMock()
 
-    connector.bind_gpu_block_pool(block_pool)
+    connector.bind_kv_cache_manager(kv_cache_manager)
     assert isinstance(mock_scheduler.return_value, MagicMock)
-    mock_scheduler.return_value.bind_gpu_block_pool.assert_called_once_with(block_pool)
+    mock_scheduler.return_value.bind_kv_cache_manager.assert_called_once_with(
+        kv_cache_manager
+    )
 
 
 def test_scheduler_reports_mooncake_cache_source():
@@ -882,44 +896,6 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector.shutdown()
 
 
-def test_peek_reads_prefetched_lookup_without_a_request():
-    """peek_num_external_hit_tokens reports the hit of the lookup that
-    on_new_request started once it finishes, None before, and never sends a
-    lookup of its own."""
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"lookup_async": True, "lookup_prefetch_limit": 1},
-    )
-    with (
-        set_current_vllm_config(vllm_config),
-        patch.object(worker, "make_zmq_socket") as make_socket,
-    ):
-        connector = mooncake_store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
-        )
-    gate = threading.Event()
-    make_socket.return_value.recv.side_effect = _gated_recv(gate, 32)
-    request = SimpleNamespace(
-        request_id="req1",
-        num_tokens=48,
-        block_hashes=[b"h0", b"h1", b"h2"],
-        skip_reading_external_kv=False,
-    )
-    try:
-        connector.on_new_request(request)
-        assert connector.peek_num_external_hit_tokens(request) is None
-        gate.set()
-        sched = connector.connector_scheduler
-        assert sched is not None
-        sched.client._lookups[request.request_id].future.result(timeout=5)
-        assert connector.peek_num_external_hit_tokens(request) == 32
-        assert make_socket.return_value.send_multipart.call_count == 1
-    finally:
-        gate.set()
-        connector.shutdown()
-
-
 @pytest.mark.parametrize("all_groups", [False, True])
 def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
     """An aborted request's lookup queued behind a slow RPC must never run,
@@ -979,6 +955,21 @@ def _make_lookup_client(extra_config=None):
     ) as make_socket:
         client = worker.LookupKeyClient(vllm_config)
     return client, make_socket.return_value
+
+
+@pytest.mark.parametrize("reply_ready", [True, False])
+def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
+    client, sock = _make_lookup_client()
+    # REQ_CORRELATE drops the stale reply in recv(), after POLLIN.
+    sock.poll.side_effect = [zmq.POLLOUT, zmq.POLLIN, zmq.POLLIN if reply_ready else 0]
+    sock.recv.side_effect = [zmq.Again(), (32).to_bytes(4, "big")]
+    try:
+        result = client.lookup("req", 48, [])
+        assert result is not None
+        assert result.hit_length == (32 if reply_ready else 0)
+        assert sock.send_multipart.call_count == 1
+    finally:
+        client.close()
 
 
 @pytest.mark.parametrize("limit", [None, 0, 1])
@@ -1186,10 +1177,9 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
     mock_client = mock_client_cls.return_value
 
     block_size = sched._block_size
-    request = MagicMock()
-    request.request_id = "r1"
-    request.num_tokens = 4 * block_size
-    request.block_hashes = []
+    request = Request(
+        "r1", list(range(4 * block_size)), SamplingParams(max_tokens=1), None
+    )
 
     # Lookup not ready -> defer.
     mock_client.lookup.return_value = None
@@ -1486,7 +1476,11 @@ def test_finish_during_prefill_saves_only_completed_kv(
             config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    connector.bind_gpu_block_pool(pool)
+    kv_mgr: Any = SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+    connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(2)
     block_ids = ([b.block_id for b in owned],)
     init_none_hash(sha256)
@@ -1603,7 +1597,11 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
             kv_config,
         )
     pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    connector.bind_gpu_block_pool(pool)
+    kv_mgr: Any = SimpleNamespace(
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+    connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(3)
     block_ids = ([b.block_id for b in owned[:2]], [owned[2].block_id])
     init_none_hash(sha256)

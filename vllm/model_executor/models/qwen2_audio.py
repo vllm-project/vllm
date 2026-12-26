@@ -23,7 +23,9 @@
 # limitations under the License.
 """Inference-only Qwen2-Audio model compatible with HuggingFace weights."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from operator import index
 from typing import Annotated, Any, Literal, TypeAlias
 
 import numpy as np
@@ -38,10 +40,12 @@ from transformers.models.qwen2_audio import (
 )
 from transformers.models.whisper import WhisperFeatureExtractor
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -52,8 +56,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import BaseMultiModalProcessorCache
 from vllm.multimodal.inputs import (
     AudioItem,
+    HfAudioItem,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
 )
@@ -68,22 +74,40 @@ from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     BaseProcessingInfo,
+    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
+    PromptUpdateDetails,
+    TimingContext,
 )
+from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
-from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+    SupportsPP,
+)
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
+    scatter_output_slices,
 )
 from .vision import (
     get_fp8_padded_hidden_size,
@@ -91,6 +115,13 @@ from .vision import (
     is_vit_use_data_parallel,
 )
 from .whisper import _create_fake_bias_for_k_proj
+
+_AUDIO_CUDAGRAPH_BACKENDS = {
+    AttentionBackendEnum.FLASH_ATTN,
+    AttentionBackendEnum.TRITON_ATTN,
+}
+# At 25 output tokens per second, 64 tokens cover about 2.56 s of audio.
+_MIN_AUDIO_CUDAGRAPH_BUDGET = 64
 
 
 # # === Audio Inputs === #
@@ -383,48 +414,21 @@ class Qwen2AudioEncoder(nn.Module):
     def dtype(self) -> torch.dtype:
         return self.conv1.weight.dtype
 
-    def _prepare_attn_metadata(
+    @property
+    def device(self) -> torch.device:
+        return self.conv1.weight.device
+
+    def embed_audio_features(
         self,
-        token_lengths: Sequence[int],
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        non_empty_lens = [n for n in token_lengths if n > 0]
-        cu_seqlens_np = np.zeros(len(non_empty_lens) + 1, dtype=np.int32)
-        np.cumsum(non_empty_lens, out=cu_seqlens_np[1:])
-
-        max_seqlen = torch.tensor(
-            MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
-            dtype=torch.int32,
-            device="cpu",
-        )
-        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
-            self.attn_backend,
-            cu_seqlens_np,
-            self.embed_dim,
-            self.tp_size,
-            device,
-            fp8_padded_hidden_size=self.fp8_padded_hidden_size,
-        )
-        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
-            self.attn_backend, cu_seqlens_np, device
-        )
-        if (
-            sequence_lengths is None
-            and self.attn_backend == AttentionBackendEnum.TRITON_ATTN
-            and device.type == "cuda"
-            and current_platform.is_cuda()
-        ):
-            sequence_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-        return cu_seqlens, max_seqlen, sequence_lengths
-
-    def forward(
-        self, input_features: torch.Tensor, lengths: Sequence[int] | torch.Tensor
-    ) -> torch.Tensor:
+        input_features: torch.Tensor,
+        lengths: Sequence[int] | torch.Tensor,
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Run conv frontend, pack valid frames, and add positional embeddings."""
         input_features = input_features.to(self.dtype)
         raw_lengths = lengths.tolist() if isinstance(lengths, torch.Tensor) else lengths
         length_list = [int(length) for length in raw_lengths]
         if not length_list or max(length_list) <= 0:
-            return input_features.new_empty((0, self.embed_dim))
+            return input_features.new_empty((0, self.embed_dim)), []
 
         # The conv runs on the batch's longest valid crop. Keep two extra frames:
         # conv2's last valid output uses conv1 one index past the last valid mel
@@ -457,14 +461,97 @@ class Qwen2AudioEncoder(nn.Module):
             keep = async_tensor_h2d(keep_np, dtype=torch.long, device=device)
             packed = flat_hidden.index_select(0, keep)
 
-        cu_seqlens, max_seqlen, sequence_lengths = self._prepare_attn_metadata(
-            token_lengths, device
-        )
         position_ids = packed_position_ids(token_lengths, device)
         packed = packed + self.embed_positions(position_ids)
-        for layer in self.layers:
-            packed = layer(packed, cu_seqlens, max_seqlen, sequence_lengths)
+        return packed, token_lengths
 
+    def prepare_encoder_metadata(
+        self,
+        token_lengths: Sequence[int],
+        *,
+        max_num_seqs: int | None = None,
+        max_seqlen_override: int | None = None,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Compute packed varlen attention metadata from per-clip token lengths.
+
+        Shared by the eager forward path, CUDA graph capture, and CUDA graph
+        replay.
+        """
+        if device is None:
+            device = self.device
+
+        non_empty_lens = [int(n) for n in token_lengths if n > 0]
+        if max_num_seqs is not None and len(non_empty_lens) < max_num_seqs:
+            non_empty_lens.extend([0] * (max_num_seqs - len(non_empty_lens)))
+
+        cu_seqlens_np = np.zeros(len(non_empty_lens) + 1, dtype=np.int32)
+        if non_empty_lens:
+            np.cumsum(non_empty_lens, out=cu_seqlens_np[1:])
+
+        if max_seqlen_override is not None:
+            max_seqlen_val = max_seqlen_override
+        else:
+            max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+                self.attn_backend, cu_seqlens_np
+            )
+        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32, device="cpu")
+
+        if self.attn_backend in _AUDIO_CUDAGRAPH_BACKENDS:
+            cu_seqlens = async_tensor_h2d(
+                cu_seqlens_np, dtype=torch.int32, device=device
+            )
+            return {"cu_seqlens": cu_seqlens, "max_seqlen": max_seqlen}
+
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            self.attn_backend,
+            cu_seqlens_np,
+            self.embed_dim,
+            self.tp_size,
+            device,
+            fp8_padded_hidden_size=self.fp8_padded_hidden_size,
+        )
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            self.attn_backend, cu_seqlens_np, device
+        )
+        return {
+            "cu_seqlens": cu_seqlens,
+            "max_seqlen": max_seqlen,
+            "sequence_lengths": sequence_lengths,
+        }
+
+    def forward_transformer(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_metadata: Mapping[str, torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Run the transformer layers on packed tokens (CUDA-graph-capturable)."""
+        cu_seqlens = encoder_metadata["cu_seqlens"]
+        assert cu_seqlens is not None
+        max_seqlen = encoder_metadata.get("max_seqlen")
+        sequence_lengths = encoder_metadata.get("sequence_lengths")
+        if (
+            sequence_lengths is None
+            and self.attn_backend == AttentionBackendEnum.TRITON_ATTN
+            and hidden_states.is_cuda
+            and current_platform.is_cuda()
+        ):
+            sequence_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+            )
+        return hidden_states
+
+    def forward(
+        self, input_features: torch.Tensor, lengths: Sequence[int] | torch.Tensor
+    ) -> torch.Tensor:
+        packed, token_lengths = self.embed_audio_features(input_features, lengths)
+        if not token_lengths:
+            return packed
+        metadata = self.prepare_encoder_metadata(token_lengths, device=packed.device)
+        packed = self.forward_transformer(packed, metadata)
         return self.layer_norm(pool_packed_hidden_states(packed, token_lengths))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -539,7 +626,7 @@ class Qwen2AudioProcessingInfo(BaseProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object) -> WhisperFeatureExtractor:
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 
@@ -612,7 +699,155 @@ class Qwen2AudioDummyInputsBuilder(BaseDummyInputsBuilder[Qwen2AudioProcessingIn
         }
 
 
+def audio_int_option(
+    options: Mapping[str, Any], key: str, default: int, *, minimum: int = 0
+) -> int:
+    value = options.get(key)
+    if value is None:
+        return default
+    try:
+        result = index(value)
+    except TypeError as exc:
+        raise VLLMValidationError(
+            f"{key} must be an integer.", parameter="mm_processor_kwargs"
+        ) from exc
+    if result < minimum:
+        raise VLLMValidationError(
+            f"{key} must be at least {minimum}.", parameter="mm_processor_kwargs"
+        )
+    return result
+
+
+def audio_padding(
+    options: Mapping[str, object], default_length: int
+) -> tuple[int, int]:
+    length = audio_int_option(options, "max_length", default_length)
+    multiple = audio_int_option(options, "pad_to_multiple_of", 1, minimum=1)
+    return round_up(length or default_length, multiple), multiple
+
+
+@dataclass(slots=True, kw_only=True)
+class _AudioPromptUpdate(PromptUpdateDetails):
+    # Prompt updates are retained even by metadata-only sender caches.
+    num_samples: int
+
+
+def audio_prompt_update(
+    mm_items: MultiModalDataItems, item_idx: int, tokens: list[int]
+) -> PromptUpdateDetails:
+    items = mm_items.get("audio")
+    if isinstance(items, AudioProcessorItems):
+        return _AudioPromptUpdate(
+            full=tokens, num_samples=items.get_audio_length(item_idx)
+        )
+    return PromptUpdateDetails(full=tokens)
+
+
+def audio_lengths(
+    audios: Sequence[HfAudioItem | None],
+    cache: BaseMultiModalProcessorCache | None = None,
+    hashes: Sequence[str] = (),
+) -> list[int]:
+    lengths: list[int] = []
+    missing: list[str] = []
+    for i, audio in enumerate(audios):
+        if cache is not None and hashes:
+            updates = cache.get_cached_prompt_updates(hashes[i])
+            if updates and isinstance(update := updates[0].content, _AudioPromptUpdate):
+                lengths.append(update.num_samples)
+                continue
+        if audio is None:
+            missing.append(str(i))
+        else:
+            lengths.append(len(audio))
+    if missing:
+        indices = ", ".join(missing)
+        raise ValueError(
+            f"Cache miss for audio at index {indices} but data is not provided."
+        )
+    return lengths
+
+
+def prepare_audio_budget_inputs(
+    info: BaseProcessingInfo, inputs: ProcessorInputs, timing_ctx: TimingContext
+) -> tuple[ProcessorInputs, list[int]]:
+    """Count the full prompt before the cache removes hits from the HF batch."""
+    cache = inputs.cache
+    items = inputs.mm_data_items.get("audio")
+    if cache is None or not isinstance(items, AudioProcessorItems):
+        return inputs, []
+
+    uuids = (inputs.mm_uuid_items or {}).get("audio", ())
+    hashes = inputs.mm_hashes_override
+    if not hashes and any(u is not None for u in uuids):
+        with timing_ctx.record("get_mm_hashes"):
+            hashes = inputs.get_mm_hashes(
+                info.model_id, info.ctx.get_mm_config().mm_hasher_algorithm
+            )
+        inputs = replace(inputs, mm_hashes_override=hashes)
+    return inputs, audio_lengths(
+        items.get_all(), cache, hashes["audio"] if hashes else ()
+    )
+
+
 class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessingInfo]):
+    def apply(
+        self, inputs: ProcessorInputs, timing_ctx: TimingContext
+    ) -> MultiModalInput:
+        inputs, lengths = prepare_audio_budget_inputs(self.info, inputs, timing_ctx)
+        if lengths:
+            self._validate_audio_preprocessing_budget(
+                lengths,
+                dict(inputs.hf_processor_mm_kwargs, truncation=True),
+            )
+        return super().apply(inputs, timing_ctx)
+
+    def _validate_audio_preprocessing_budget(
+        self, lengths: list[int], hf_kwargs: Mapping[str, object]
+    ) -> None:
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if limit <= 0 or is_profiling_media():
+            return
+
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        extractor = processor.feature_extractor
+        options = self.info.ctx.get_hf_processor_kwargs(
+            processor, hf_kwargs, scope="audio_kwargs"
+        )
+        # Qwen2-Audio always pads the batch to max_length.
+        padded_samples, _ = audio_padding(options, extractor.n_samples)
+        if not options.get("truncation", True):
+            padded_samples = max(padded_samples, max(lengths, default=0))
+        frames = padded_samples // extractor.hop_length
+        bins = extractor.n_fft // 2 + 1
+        fixed_bytes = (extractor.n_fft + bins * extractor.feature_size) * 4
+        feature_bytes = frames * extractor.feature_size * 4
+        spectrum_bytes = (frames + 1) * bins * 16
+        # The HF extractor computes the spectrogram for the full batch.
+        estimated_bytes = (
+            fixed_bytes
+            + sum(lengths) * 4
+            + len(lengths) * (padded_samples * 8 + spectrum_bytes + 3 * feature_bytes)
+        )
+        if estimated_bytes > limit:
+            raise VLLMValidationError(
+                "Qwen2-Audio preprocessing exceeds "
+                f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                parameter="audio",
+            )
+
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        audios = hf_data.get("audio")
+        if audios:
+            assert isinstance(audios, list)
+            self._validate_audio_preprocessing_budget(audio_lengths(audios), hf_kwargs)
+
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
@@ -682,7 +917,9 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
                     "to be represented inside the model"
                 )
 
-            return [audio_token_id] * num_features
+            return audio_prompt_update(
+                mm_items, item_idx, [audio_token_id] * num_features
+            )
 
         return [
             PromptReplacement(
@@ -698,7 +935,12 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
     info=Qwen2AudioProcessingInfo,
     dummy_inputs=Qwen2AudioDummyInputsBuilder,
 )
-class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP):
+class Qwen2AudioForConditionalGeneration(
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEncoderCudaGraph,
+):
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("audio"):
@@ -819,3 +1061,197 @@ class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
+
+    # === Encoder CUDA Graph Support === #
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        supported = (
+            not isinstance(self.audio_tower, StageMissingLayer)
+            and not isinstance(self.multi_modal_projector, StageMissingLayer)
+            and self.audio_tower.attn_backend in _AUDIO_CUDAGRAPH_BACKENDS
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["audio"] if supported else [],
+            buffer_keys=["hidden_states", "cu_seqlens", "max_seqlen"],
+            out_hidden_size=self.config.text_config.hidden_size,
+            eager_fallback_fast_path=True,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        min_budget = min(_MIN_AUDIO_CUDAGRAPH_BUDGET, max_budget)
+        return min_budget, max(min_budget, max_budget)
+
+    @staticmethod
+    def _get_audio_feature_lengths(mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        # feature_attention_mask has keep_on_cpu=True, so this stays on host.
+        feature_attention_mask = mm_kwargs.get("feature_attention_mask")
+        if feature_attention_mask is not None:
+            if isinstance(feature_attention_mask, (list, tuple)):
+                return torch.tensor(
+                    [int(m.sum().item()) for m in feature_attention_mask],
+                    dtype=torch.long,
+                )
+            return feature_attention_mask.sum(-1).to(dtype=torch.long)
+        input_features = mm_kwargs["input_features"]
+        if isinstance(input_features, (list, tuple)):
+            return torch.tensor(
+                [f.shape[-1] for f in input_features],
+                dtype=torch.long,
+            )
+        return torch.full(
+            (input_features.shape[0],),
+            input_features.shape[-1],
+            dtype=torch.long,
+        )
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        feature_lens = self._get_audio_feature_lengths(mm_kwargs)
+        _, output_lens = _get_feat_extract_output_lengths(feature_lens)
+        return [
+            EncoderItemSpec(input_size=in_len, output_tokens=out_len)
+            for in_len, out_len in zip(feature_lens.tolist(), output_lens.tolist())
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        input_features = mm_kwargs["input_features"]
+        if isinstance(input_features, torch.Tensor):
+            selected_features: Any = input_features[indices]
+        else:
+            selected_features = [input_features[i] for i in indices]
+
+        selected: dict[str, Any] = {"input_features": selected_features}
+        feature_attention_mask = mm_kwargs.get("feature_attention_mask")
+        if isinstance(feature_attention_mask, torch.Tensor):
+            selected["feature_attention_mask"] = feature_attention_mask[indices]
+        elif feature_attention_mask is not None:
+            selected["feature_attention_mask"] = [
+                feature_attention_mask[i] for i in indices
+            ]
+        return selected
+
+    def _embed_audio_for_cudagraph(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> tuple[torch.Tensor, list[int]]:
+        audio_input = self._parse_and_validate_audio_input(**mm_kwargs)
+        assert audio_input is not None and audio_input["type"] == "audio_features"
+        input_features = audio_input["input_features"]
+        if isinstance(input_features, list):
+            input_features = torch.stack(input_features)
+        lengths = self._get_audio_feature_lengths(mm_kwargs)
+        return self.audio_tower.embed_audio_features(input_features, lengths)
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        audio_tower = self.audio_tower
+        # Each valid clip has output_tokens >= 1 and pre-pool transformer
+        # tokens = 2 * output_tokens + (0 or 1), so a batch of at most
+        # min(max_batch_size, token_budget) clips within token_budget has at
+        # most 2 * token_budget + max_items transformer tokens.
+        max_items = min(max_batch_size, token_budget)
+        max_transformer_tokens = 2 * token_budget + max_items
+        max_clip_tokens = min(max_transformer_tokens, audio_tower.max_source_positions)
+        num_full_clips, rem = divmod(max_transformer_tokens, max_clip_tokens)
+        dummy_lens = [max_clip_tokens] * num_full_clips
+        if rem:
+            dummy_lens.append(rem)
+        max_num_seqs = max(max_items, len(dummy_lens))
+
+        metadata = audio_tower.prepare_encoder_metadata(
+            dummy_lens,
+            max_num_seqs=max_num_seqs,
+            max_seqlen_override=max_clip_tokens,
+            device=device,
+        )
+        hidden_states = torch.zeros(
+            max_transformer_tokens,
+            audio_tower.embed_dim,
+            device=device,
+            dtype=audio_tower.dtype,
+        )
+        values: dict[str, torch.Tensor] = {"hidden_states": hidden_states}
+        for key, tensor in metadata.items():
+            if tensor is not None:
+                values[key] = tensor
+        return EncoderCudaGraphCaptureInputs(values=values)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        hidden_states, token_lengths = self._embed_audio_for_cudagraph(mm_kwargs)
+        metadata = self.audio_tower.prepare_encoder_metadata(
+            token_lengths,
+            max_seqlen_override=self.audio_tower.max_source_positions,
+            device=hidden_states.device,
+        )
+        return EncoderCudaGraphReplayBuffers(
+            values={"hidden_states": hidden_states, **metadata}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self.audio_tower.forward_transformer(values["hidden_states"], values)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        hidden_states, token_lengths = self._embed_audio_for_cudagraph(mm_kwargs)
+        if not token_lengths:
+            return hidden_states
+        metadata = self.audio_tower.prepare_encoder_metadata(
+            token_lengths, device=hidden_states.device
+        )
+        return self.audio_tower.forward_transformer(hidden_states, metadata)
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        assert batch_mm_kwargs is not None
+        lengths = self._get_audio_feature_lengths(batch_mm_kwargs)
+        token_lengths = [
+            (length - 1) // 2 + 1 if length > 0 else 0 for length in lengths.tolist()
+        ]
+        total_transformer_tokens = sum(token_lengths)
+        packed = outputs["default"][:total_transformer_tokens]
+        pooled = self.audio_tower.layer_norm(
+            pool_packed_hidden_states(packed, token_lengths)
+        )
+        projected = self.multi_modal_projector(pooled)
+        scatter_output_slices(projected, indices, per_item_out_tokens, dest, clone)

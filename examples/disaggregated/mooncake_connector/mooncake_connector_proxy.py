@@ -356,6 +356,15 @@ async def _handle_completions(api: str, request: Request):
         raise
 
 
+@app.get("/health")
+async def health(request: Request):
+    if not request.app.state.ready.is_set():
+        raise HTTPException(
+            status_code=503, detail="Waiting for prefiller registration"
+        )
+    return {"status": "ok"}
+
+
 @app.post("/v1/completions")
 async def handle_completions(request: Request):
     return await _handle_completions("/v1/completions", request)

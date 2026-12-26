@@ -108,7 +108,7 @@ th {
 | HuggingFace-VisionArena | ✅ | ✅ | `lmarena-ai/VisionArena-Chat` |
 | HuggingFace-MMVU | ✅ | ✅ | `yale-nlp/MMVU` |
 | HuggingFace-InstructCoder | ✅ | ✅ | `likaixin/InstructCoder` |
-| HuggingFace-AIMO | ✅ | ✅ | `AI-MO/aimo-validation-aime`, `AI-MO/NuminaMath-1.5`, `AI-MO/NuminaMath-CoT` |
+| HuggingFace-AIMO | ✅ | ✅ | `project-numina/aimo-validation-aime`, `project-numina/NuminaMath-1.5`, `project-numina/NuminaMath-CoT` |
 | HuggingFace-Other | ✅ | ✅ | `lmms-lab/LLaVA-OneVision-Data`, `Aeala/ShareGPT_Vicuna_unfiltered` |
 | HuggingFace-MTBench | ✅ | ✅ | `philschmid/mt-bench` |
 | HuggingFace-HumanEval | ✅ | ✅ | `openai/openai_humaneval` |
@@ -134,6 +134,9 @@ Legend:
     ```bash
     --dataset-path /datasets/VisionArena-Chat/ --hf-name lmarena-ai/VisionArena-Chat
     ```
+
+For AIMO benchmark commands that use `AI-MO/` dataset IDs, replace the `AI-MO/`
+prefix with `project-numina/`.
 
 ## Examples
 
@@ -197,6 +200,15 @@ P99 ITL (ms):                            8.39
     within the run, so interpret cache metrics in the context of the workload.
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
+
+#### Failed Requests
+
+When a measured request fails, the Python `vllm bench serve` client reports
+failures by HTTP status. `--save-result` includes the same counts in
+`failed_by_status` (for example, `{"429": 2, "503": 1, "unknown": 1}`) without
+requiring `--save-detailed`. `unknown` means the client recorded no HTTP status,
+for example after a connection error or an invalid stream. Readiness checks,
+warmups, and probes are excluded. The field is omitted if all requests succeed.
 
 #### Understanding the Latency Metrics
 
@@ -662,13 +674,13 @@ vllm bench serve \
   --num-prompts 10
 ```
 
-`AI-MO/aimo-validation-aime`:
+`project-numina/aimo-validation-aime`:
 
 ``` bash
 vllm bench serve \
     --model Qwen/QwQ-32B \
     --dataset-name hf \
-    --dataset-path AI-MO/aimo-validation-aime \
+    --dataset-path project-numina/aimo-validation-aime \
     --num-prompts 10 \
     --seed 42
 ```
@@ -992,14 +1004,14 @@ vllm bench throughput \
   --num-prompts 10
 ```
 
-`AI-MO/aimo-validation-aime`:
+`project-numina/aimo-validation-aime`:
 
 ```bash
 vllm bench throughput \
   --model Qwen/QwQ-32B \
   --backend vllm \
   --dataset-name hf \
-  --dataset-path AI-MO/aimo-validation-aime \
+  --dataset-path project-numina/aimo-validation-aime \
   --hf-split train \
   --num-prompts 10
 ```
@@ -1706,3 +1718,26 @@ Other libraries' caches follow the environment. Warmup and warm starts reuse
 the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
 allow for a large model's first start. With `--output-json`, each iteration
 records the path to its server log. Otherwise the server writes to the terminal.
+
+Both modes also print a startup breakdown per phase, taking the slowest rank
+per value: each worker's startup phases (device init, weight loading,
+`torch.compile`, JIT warmup, FlashInfer autotuning, CUDA graph capture, ...)
+and the FlashInfer JIT build, Triton compile, Triton cache load and Triton
+autotune (including its compiles) time inside each. A phase's kernel time is
+the wall time those events cover, so it never exceeds the phase; `total [...]`
+rows sum every event, so parallel compiles can exceed wall time. FlashInfer
+JIT covers only the builds FlashInfer logs, not its cache loads or autotuner.
+With `--serve-cmd` and `--output-json`, the per-rank JSON files are kept next
+to each server log.
+
+Every server also logs a one-line startup summary (`Worker startup took ...`)
+on rank 0, with the full breakdown at DEBUG level. FlashInfer JIT time is
+included only when `VLLM_STARTUP_TIMING_DIR` or `FLASHINFER_JIT_BUILD_LOG` is
+set. With `VLLM_STARTUP_TIMING_DIR`, each worker also writes its timing as
+JSON there; to measure many replicas starting at once, point them all at one
+shared directory, then summarize it:
+
+```bash
+VLLM_STARTUP_TIMING_DIR=/shared/startup-timing vllm serve ...
+python -m vllm.tracing.startup_timing /shared/startup-timing
+```

@@ -177,10 +177,17 @@ impl MaybeWireLogprobs {
     /// list.
     pub(super) fn extract_aux_frames(&mut self, aux_frames: &mut Vec<Bytes>, threshold: usize) {
         if let Self::Wire(value) = self {
-            value.logprob_token_ids.extract_aux_frame(aux_frames, threshold);
-            value.logprobs.extract_aux_frame(aux_frames, threshold);
-            value.token_ranks.extract_aux_frame(aux_frames, threshold);
+            value.extract_aux_frames(aux_frames, threshold);
         }
+    }
+}
+
+impl WireLogprobs {
+    /// Move the large arrays into the ordered auxiliary-frame list.
+    pub(super) fn extract_aux_frames(&mut self, aux_frames: &mut Vec<Bytes>, threshold: usize) {
+        self.logprob_token_ids.extract_aux_frame(aux_frames, threshold);
+        self.logprobs.extract_aux_frame(aux_frames, threshold);
+        self.token_ranks.extract_aux_frame(aux_frames, threshold);
     }
 }
 
@@ -190,7 +197,7 @@ impl WireLogprobs {
     /// This exists mainly so Rust-side tests can inject semantic logprobs into
     /// mocked engine-core outputs without manually building ndarray
     /// raw-view tuples.
-    fn from_direct(value: &Logprobs) -> std::result::Result<Self, String> {
+    pub(super) fn from_direct(value: &Logprobs) -> std::result::Result<Self, String> {
         let rows = value.positions.len();
         let cols = value.positions.first().map(|position| position.entries.len()).unwrap_or(0);
 
@@ -240,7 +247,7 @@ impl WireLogprobs {
     /// Resolve the wire-format logprobs into semantic [`Logprobs`] records by
     /// looking up aux frames, decoding raw views, and grouping each row
     /// into one [`PositionLogprobs`].
-    fn resolve(self, frames: &[Bytes], field_prefix: &str) -> Result<Logprobs> {
+    pub(super) fn resolve(self, frames: &[Bytes], field_prefix: &str) -> Result<Logprobs> {
         if let Some(indices) = self.cu_num_generated_tokens {
             bail_ext_value_decode!(
                 "{field_prefix}.cu_num_generated_tokens: \
@@ -315,5 +322,91 @@ impl WireLogprobs {
         }
 
         Ok(Logprobs { positions })
+    }
+}
+
+impl WireLogprobs {
+    /// Batch per-output logprobs, as the Python scheduler sends them in
+    /// `EngineCoreOutputs.packed_logprobs`: every output's rows concatenated in
+    /// order, with each output's first row in `cu_num_generated_tokens`;
+    /// `None` when no output has rows. All rows must share their dtypes and
+    /// width. Wire arrays, as an engine builds them, are concatenated as bytes,
+    /// without decoding. The inverse of [`Self::scatter`].
+    pub(super) fn gather(
+        outputs: impl IntoIterator<Item = Option<MaybeWireLogprobs>>,
+    ) -> std::result::Result<Option<Self>, String> {
+        let mut starts = Vec::new();
+        let mut num_rows = 0;
+        let (mut token_ids, mut logprobs, mut token_ranks) = (Vec::new(), Vec::new(), Vec::new());
+        for output in outputs {
+            starts.push(num_rows);
+            let wire = match output {
+                None => continue,
+                Some(MaybeWireLogprobs::Wire(wire)) => *wire,
+                Some(MaybeWireLogprobs::Direct(direct)) => Self::from_direct(&direct)?,
+            };
+            let rows = wire.token_ranks.shape.first().copied().unwrap_or(0);
+            if rows == 0 {
+                // No rows decodes as no logprobs; its arrays may lack the width.
+                continue;
+            }
+            num_rows += rows;
+            token_ids.push(wire.logprob_token_ids);
+            logprobs.push(wire.logprobs);
+            token_ranks.push(wire.token_ranks);
+        }
+        let concat = |arrays| WireNdArray::concat_rows(arrays).map_err(|error| error.to_string());
+        let (Some(logprob_token_ids), Some(logprobs), Some(token_ranks)) =
+            (concat(token_ids)?, concat(logprobs)?, concat(token_ranks)?)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            logprob_token_ids,
+            logprobs,
+            token_ranks,
+            cu_num_generated_tokens: Some(starts),
+            cu_num_generated_tokens_tensor: None,
+        }))
+    }
+
+    /// Split a batch of [`Self::gather`] back into `num_outputs` per-output
+    /// logprobs by each output's first row; an output with no rows gets none.
+    pub(super) fn scatter(
+        mut self,
+        frames: &[Bytes],
+        num_outputs: usize,
+        field_prefix: &str,
+    ) -> Result<Vec<Option<Logprobs>>> {
+        let Some(starts) = self.cu_num_generated_tokens.take() else {
+            bail_ext_value_decode!("{field_prefix}.cu_num_generated_tokens is missing");
+        };
+        if starts.len() != num_outputs {
+            bail_ext_value_decode!(
+                "{field_prefix}.cu_num_generated_tokens has {} entries for {num_outputs} outputs",
+                starts.len()
+            );
+        }
+        let Logprobs { positions } = self.resolve(frames, field_prefix)?;
+        let total = positions.len();
+        let mut positions = positions.into_iter();
+        let mut next_start = 0;
+        let mut outputs = Vec::with_capacity(num_outputs);
+        for (index, &start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(total);
+            if start != next_start || end < next_start || end > total {
+                bail_ext_value_decode!(
+                    "{field_prefix}.cu_num_generated_tokens {starts:?} does not split {total} rows"
+                );
+            }
+            outputs.push((end > next_start).then(|| Logprobs {
+                positions: positions.by_ref().take(end - next_start).collect(),
+            }));
+            next_start = end;
+        }
+        if next_start != total {
+            bail_ext_value_decode!("{field_prefix} has {total} rows for no outputs");
+        }
+        Ok(outputs)
     }
 }
