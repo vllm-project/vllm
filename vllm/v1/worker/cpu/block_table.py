@@ -8,6 +8,49 @@ from vllm import _cpu_ops as ops
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 
+_NYTRO_MASK_FN = None
+_NYTRO_MASK_LOADED = False
+
+
+def _load_nytro_mask():
+    """Optionally load a SHA-256-verified Nytro C11 sliding-window mask kernel."""
+    global _NYTRO_MASK_FN, _NYTRO_MASK_LOADED
+    if _NYTRO_MASK_LOADED:
+        return _NYTRO_MASK_FN
+    _NYTRO_MASK_LOADED = True
+    import ctypes
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+
+    raw_dir = os.environ.get("VLLM_CPU_NYTRO_MASK_DIR", "").strip()
+    if not raw_dir:
+        return None
+    try:
+        d = Path(raw_dir)
+        manifest = json.loads((d / "mask.native-manifest.json").read_text(encoding="utf-8"))
+        for field, filename in (
+            ("pyvir", "mask.pyvir"),
+            ("pyrcert", "mask.pyrcert"),
+            ("shared_lib", manifest["shared_lib"]),
+        ):
+            if hashlib.sha256((d / filename).read_bytes()).hexdigest() != manifest[f"{field}_sha256"]:
+                return None
+        lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
+        fn = lib.mask_mask_rt
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        fn.restype = ctypes.c_int
+        _NYTRO_MASK_FN = fn
+    except Exception:
+        _NYTRO_MASK_FN = None
+    return _NYTRO_MASK_FN
+
+
 class CPUBlockTables:
     # Set by the elastic EP warmup so KV writes land in the null block.
     redirect_writes_to_null_block = False
@@ -136,6 +179,27 @@ class CPUBlockTables:
                 num_masked_blocks = first_positions.clamp_min_(0).div(
                     self.block_sizes[group_id], rounding_mode="floor"
                 )
+                nytro_fn = _load_nytro_mask()
+                if (
+                    nytro_fn is not None
+                    and num_reqs == 128
+                    and output.shape[1] == 256
+                    and output.dtype == torch.int32
+                    and output.device.type == "cpu"
+                    and output[:num_reqs].is_contiguous()
+                    and num_masked_blocks.dtype == torch.int32
+                    and num_masked_blocks.is_contiguous()
+                ):
+                    import ctypes
+
+                    ret = ctypes.c_int64()
+                    rc = nytro_fn(
+                        num_masked_blocks.data_ptr(), num_masked_blocks.numel(),
+                        output.data_ptr(), num_reqs * output.shape[1],
+                        ctypes.byref(ret),
+                    )
+                    if rc == 0 and ret.value == num_reqs * output.shape[1]:
+                        continue
                 block_indices = torch.arange(
                     output.shape[1], dtype=torch.int32, device=output.device
                 )
