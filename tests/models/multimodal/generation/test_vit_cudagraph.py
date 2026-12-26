@@ -265,6 +265,10 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             "Describe this video in one sentence."
         ),
         needs_video_metadata=False,
+        # Captured as one row, 5120 tokens would exceed the rotary table.
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [2048, 5120],
+        },
         marks=[pytest.mark.core_model],
     ),
     "qwen2_5_vl": VitCudagraphTestConfig(

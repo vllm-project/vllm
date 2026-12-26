@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
+from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphReplayBuffers,
@@ -23,8 +24,9 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     `image_grid_thw` or `video_grid_thw`. `self.visual` must provide
     `spatial_merge_size`, `prepare_encoder_metadata()` and accept
     `encoder_metadata` in its forward; the capture inputs also read
-    `patch_embed` and `input_norm`. Hosts still implement
-    `get_encoder_cudagraph_config()`.
+    `patch_embed`, `input_norm` and `rotary_pos_emb`, and rely on the metadata
+    padding `cu_seqlens` to `max_frames_per_batch` for video replays. Hosts
+    still implement `get_encoder_cudagraph_config()`.
 
     This class holds only the glue to the encoder CUDA graph manager;
     model-specific metadata belongs in the vision tower. Do not add
@@ -104,22 +106,12 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         m = self.visual.spatial_merge_size
-        # Ceil so one item using the full budget fits the captured buffers.
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        frames_per_item = max_frames_per_batch // max_batch_size
-        if frames_per_item > 1:
-            # Video layout (T > 1) so cu_seqlens, with one entry per frame, is
-            # sized for video replays. Ceil keeps frames_per_item *
-            # tokens_per_frame >= per_item_output.
-            tokens_per_frame = (
-                per_item_output + frames_per_item - 1
-            ) // frames_per_item
-            grid_config = [
-                [frames_per_item, m, tokens_per_frame * m]
-                for _ in range(max_batch_size)
-            ]
-        else:
-            grid_config = [[1, m, per_item_output * m] for _ in range(max_batch_size)]
+        # A replay runs every captured patch, so split the budget exactly, into
+        # rows no wider than the tower's rotary table.
+        max_row_tokens = self.visual.rotary_pos_emb.max_position_embeddings // m
+        num_rows = max(max_batch_size, cdiv(token_budget, max_row_tokens))
+        tokens, extra = divmod(token_budget, num_rows)
+        grid_config = [[1, m, (tokens + (i < extra)) * m] for i in range(num_rows)]
 
         # Overwritten on replay; uint8 when normalization is fused on-device.
         patch_embed = self.visual.patch_embed
