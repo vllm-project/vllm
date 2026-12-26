@@ -120,6 +120,15 @@ LONG_WAIT_TIME_LOG_MSG = (
 )
 
 
+def _make_cancel_sockets(context: zmq.Context) -> tuple[zmq.Socket, zmq.Socket]:
+    cancel_path = get_open_zmq_inproc_path()
+    writer = context.socket(zmq.PAIR)
+    writer.bind(cancel_path)
+    reader = context.socket(zmq.PAIR)
+    reader.connect(cancel_path)
+    return writer, reader
+
+
 class SpinCondition:
     """This class implements an interface similar to a threading.Condition. It
     allows a writer to notify readers to wake up and read from the shared memory
@@ -165,11 +174,9 @@ class SpinCondition:
             self.local_notify_socket.connect(notify_address)
 
             # Readers require a process-local socket to poll for cancellation
-            cancel_path = get_open_zmq_inproc_path()
-            self.write_cancel_socket: zmq.Socket = context.socket(zmq.PAIR)
-            self.write_cancel_socket.bind(cancel_path)
-            self.read_cancel_socket: zmq.Socket = context.socket(zmq.PAIR)
-            self.read_cancel_socket.connect(cancel_path)
+            self.write_cancel_socket, self.read_cancel_socket = _make_cancel_sockets(
+                context
+            )
 
             # Poller allows waiting on either `.notify()` or `.cancel()`
             self.poller = zmq.Poller()
@@ -202,7 +209,7 @@ class SpinCondition:
     def cancel(self):
         # Sends cancellation ping that will cause the reader to wake up.
         # This is done from a monitor thread in the same process as the reader.
-        if self.is_reader:
+        if self.write_cancel_socket is not None:
             logger.debug("Canceling waiting reads on SHM Buffer")
             self.write_cancel_socket.send(b"\x00")
 
@@ -495,7 +502,16 @@ def _close_zmq(context: zmq.Context, sockets: list[zmq.Socket]) -> None:
     context.term()
 
 
+class MessageQueueCancelled(RuntimeError):
+    """A shut-down queue has no message ready to read."""
+
+
 class MessageQueue:
+    # Socket receive state is initialized by the reader factory.
+    _read_cancel_socket: zmq.Socket
+    _write_cancel_socket: zmq.Socket
+    _socket_poller: zmq.Poller
+
     def __init__(
         self,
         n_reader,  # number of all readers
@@ -516,6 +532,7 @@ class MessageQueue:
         n_remote_reader = n_reader - n_local_reader
         self.n_remote_reader = n_remote_reader
         self.shutting_down = False
+        self._shutdown_lock = threading.Lock()
         context = Context()
 
         self.tensor_arena: ShmTensorArena | None = None
@@ -614,6 +631,8 @@ class MessageQueue:
                 self._spin_condition.read_cancel_socket,
                 self._spin_condition.write_cancel_socket,
             ]
+        elif self._is_remote_reader:
+            sockets += [self._read_cancel_socket, self._write_cancel_socket]
         finalizer = weakref.finalize(
             self, _close_zmq, context, [s for s in sockets if s is not None]
         )
@@ -627,6 +646,7 @@ class MessageQueue:
         self = MessageQueue.__new__(MessageQueue)
         self.handle = handle
         self._is_writer = False
+        self._shutdown_lock = threading.Lock()
 
         context = Context()
 
@@ -667,6 +687,7 @@ class MessageQueue:
             self._spin_condition = SpinCondition(
                 is_reader=True, context=context, notify_address=handle.local_notify_addr
             )
+            self._read_cancel_socket = self._spin_condition.read_cancel_socket
         else:
             self.buffer = None
             self.current_idx = -1
@@ -684,6 +705,16 @@ class MessageQueue:
             logger.debug("Connecting to %s", socket_addr)
             self.remote_socket.connect(socket_addr)
             self._spin_condition = None
+            self._write_cancel_socket, self._read_cancel_socket = _make_cancel_sockets(
+                context
+            )
+
+        self._socket_poller = zmq.Poller()
+        self._socket_poller.register(self._read_cancel_socket, zmq.POLLIN)
+        self._socket_poller.register(
+            self.local_socket if self._is_local_reader else self.remote_socket,
+            zmq.POLLIN,
+        )
 
         self.shutting_down = False
         self._pending_overflow = False
@@ -724,11 +755,17 @@ class MessageQueue:
             assert recv == b"READY"
 
     def shutdown(self):
-        """If this is an idle reader, wakes it up so it can clean up and shut
-        down"""
-        self.shutting_down = True
-        if self._spin_condition is not None:
-            self._spin_condition.cancel()
+        """Wake blocked readers without closing sockets owned by another thread."""
+        # A cancellation sender may be used by different shutdown threads,
+        # but must never be used concurrently or enqueue more than one ping.
+        with self._shutdown_lock:
+            if self.shutting_down:
+                return
+            self.shutting_down = True
+            if self._spin_condition is not None:
+                self._spin_condition.cancel()
+            elif self._is_remote_reader:
+                self._write_cancel_socket.send(b"\x00")
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
@@ -871,9 +908,8 @@ class MessageQueue:
         # if this block is not ready,
         # we need to wait until it is written
         self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
-
-        if self.shutting_down:
-            raise RuntimeError("cancelled")
+        if self.shutting_down and not check_readable():
+            raise MessageQueueCancelled("cancelled")
 
         # if we wait for a long time, log a message
         if read_timeout.should_warn():
@@ -889,21 +925,27 @@ class MessageQueue:
 
     def readable(self) -> bool:
         """Non-blocking check for whether a message is ready to be dequeued.
-        Raises RuntimeError if the queue has been shut down."""
-        if self.shutting_down:
-            raise RuntimeError("cancelled")
+        Raises RuntimeError if the queue is shut down and no message is ready."""
         if self._is_local_reader:
             if self._pending_overflow:
-                return bool(self.local_socket.poll(timeout=0))
-            with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
-                return self._is_readable(metadata_buffer)
-        if self._is_remote_reader:
-            return bool(self.remote_socket.poll(timeout=0))
-        raise RuntimeError("Only readers can check readability")
+                assert self.local_socket is not None
+                ready = bool(self.local_socket.poll(timeout=0))
+            else:
+                assert self.buffer is not None
+                with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+                    ready = self._is_readable(metadata_buffer)
+        elif self._is_remote_reader:
+            assert self.remote_socket is not None
+            ready = bool(self.remote_socket.poll(timeout=0))
+        else:
+            raise RuntimeError("Only readers can check readability")
+        if not ready and self.shutting_down:
+            raise MessageQueueCancelled("cancelled")
+        return ready
 
     def spin_until_readable(self, pending: Sized, deadline: float) -> None:
-        """Spin until a message is ready to be dequeued, `pending` is non-empty or
-        time.monotonic() reaches `deadline`. Callers must recheck readable().
+        """Spin until a message is ready, shutdown begins, `pending` is non-empty,
+        or time.monotonic() reaches `deadline`. Callers must recheck readable().
 
         Iterations are kept minimal, since each holds the GIL until it yields. A
         remote reader instead sleeps briefly on its socket, without the GIL.
@@ -917,7 +959,7 @@ class MessageQueue:
         read_flag_idx = self.local_reader_rank + 1
         monotonic = time.monotonic
         with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
-            while not pending and monotonic() < deadline:
+            while not pending and not self.shutting_down and monotonic() < deadline:
                 memory_fence()
                 if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
                     return
@@ -1050,20 +1092,24 @@ class MessageQueue:
                 if overflow:
                     self._pending_overflow = True
             if self._pending_overflow:
-                obj = MessageQueue.recv(self.local_socket, timeout)
+                obj = self.recv(self.local_socket, timeout)
                 self._pending_overflow = False
         elif self._is_remote_reader:
-            obj = MessageQueue.recv(self.remote_socket, timeout)
+            obj = self.recv(self.remote_socket, timeout)
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj
 
-    @staticmethod
-    def recv(socket: zmq.Socket, timeout: float | None) -> Any:
+    def recv(self, socket: zmq.Socket, timeout: float | None) -> Any:
         # Ensure non-negative timeout passed to zmq poll.
         timeout_ms = None if timeout is None else max(0, int(timeout * 1000))
-        if not socket.poll(timeout=timeout_ms):
+        events = dict(self._socket_poller.poll(timeout=timeout_ms))
+        if socket not in events:
+            if self.shutting_down or self._read_cancel_socket in events:
+                raise MessageQueueCancelled("cancelled")
             raise TimeoutError
+        # Preserve replies flushed before a worker disconnected, as SHM readers
+        # do. Cancellation must unblock an empty queue, not discard its contents.
         recv, *recv_oob = socket.recv_multipart(copy=False)
         return pickle.loads(recv, buffers=recv_oob)
 
