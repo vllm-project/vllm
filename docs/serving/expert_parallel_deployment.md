@@ -240,6 +240,21 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+### Covariance initial placement
+
+Use `--enable-expert-parallel --eplb-config '{"initial_placement":"covariance"}'`
+with the default safetensors loader for NVIDIA DeepSeek-V4.1 (including VL)
+or Kimi K3. Router weights determine placement without traffic samples.
+The loader renumbers gate rows, biases and experts together. Drafts stay separate.
+
+Leave `--enable-eplb` off for static EP. On EPLB-capable models, enable it for
+moves or set `"rebalance":false` to freeze it. EPLB needs even shards. Use linear EP,
+one expert group and zero redundant experts. Elastic EP,
+LoRA and `--enable-return-routed-experts` are incompatible.
+Kimi K3.1 Pro and DeepSeek-V4.1-Flash can skip remote weights with
+`--enable-ep-weight-filter --safetensors-load-strategy lazy`. Scales remain
+available.
+
 ### Multimodel EPLB with speculative decoding
 
 When speculative decoding uses a draft model that implements `MixtureOfExperts`
@@ -296,7 +311,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
-| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+| `initial_placement` | [Router-based placement](#covariance-initial-placement) (`"covariance"`) or an [expert plan](#static-expert-placement) (`.npz`). File plans require EPLB and a compatible loader, set the default redundancy and support shipped bare names. | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.

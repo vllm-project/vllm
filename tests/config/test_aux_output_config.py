@@ -6,10 +6,11 @@ from typing import Any
 
 import pytest
 
-from vllm.config import AuxOutputConfig, VllmConfig
+from vllm.config import AuxOutputConfig, EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.aux_output_connector.connector import object_put_timeout_s
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.cpu_test
 
@@ -110,6 +111,23 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
 def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
     with pytest.raises(ValueError, match=error):
         VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
+
+
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_covariance_rejects_return_routed_experts(monkeypatch, enable_eplb):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    parallel = ParallelConfig(
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+        enable_eplb=enable_eplb,
+        eplb_config=EPLBConfig(initial_placement="covariance"),
+        distributed_executor_backend="mp",
+    )
+    with pytest.raises(ValueError, match="--enable-return-routed-experts.*renumbers"):
+        VllmConfig(
+            parallel_config=parallel,
+            aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
+        )
 
 
 @pytest.mark.parametrize("dcp", [2, 4])

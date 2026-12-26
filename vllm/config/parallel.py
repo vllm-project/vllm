@@ -243,7 +243,8 @@ class EPLBConfig:
     """
 
     initial_placement: str | None = None
-    """Expert placement the MoE layers start from: a `.npz` plan holding the
+    """Use "covariance" to place experts from checkpoint routers at load time.
+    This requires EP and zero redundancy. A `.npz` file plan specifies the
     logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
     `world_size`). Its slot count sets `num_redundant_experts` (an explicit
     value must match). A bare file name that is not an existing file finds the
@@ -260,6 +261,19 @@ class EPLBConfig:
     at most one peer. This reduces per-rank network contention at the cost of
     additional sequential communication steps. This option only applies to
     async EPLB and is disabled by default."""
+
+    @field_validator("num_redundant_experts", mode="wrap")
+    @classmethod
+    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
+        return None if value is None else handler(value)
+
+    @property
+    def use_covariance_placement(self) -> bool:
+        return self.initial_placement == "covariance"
+
+    @property
+    def initial_placement_path(self) -> str | None:
+        return None if self.use_covariance_placement else self.initial_placement
 
     @property
     def migration_batching_enabled(self) -> bool:
@@ -801,15 +815,11 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
-            if (
-                self.eplb_config.initial_placement is not None
-                and self.expert_placement_strategy != "linear"
-            ):
-                raise ValueError(
-                    "EPLB initial_placement sets the expert placement; it "
-                    "cannot be combined with expert_placement_strategy="
-                    f"{self.expert_placement_strategy!r}."
-                )
+
+        if self.eplb_config.initial_placement is not None:
+            from vllm.distributed.eplb.initial_placement import configure_placement
+
+            configure_placement(self)
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
@@ -818,11 +828,6 @@ class ParallelConfig:
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
-                )
-            if self.eplb_config.initial_placement is not None:
-                raise ValueError(
-                    "EPLB initial_placement is set but EPLB is not enabled; "
-                    "enable EPLB (with rebalance=False for a static placement)."
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
@@ -872,11 +877,11 @@ class ParallelConfig:
             * self.prefill_context_parallel_size
             * self.data_parallel_size
         )
-        if self.enable_eplb and self.eplb_config.initial_placement is not None:
+        if self.enable_eplb and self.eplb_config.initial_placement_path is not None:
             from vllm.distributed.eplb import initial_placement
 
             plan = initial_placement.load(
-                initial_placement.resolve(self.eplb_config.initial_placement)
+                initial_placement.resolve(self.eplb_config.initial_placement_path)
             )
             redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
             if self.eplb_config.num_redundant_experts is None:

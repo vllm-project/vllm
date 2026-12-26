@@ -677,7 +677,13 @@ class _PhaseRecordingPolicy(AbstractEplbPolicy):
         return old_global_expert_indices
 
 
-def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
+def _two_layer_rocm_state(
+    monkeypatch,
+    policy: AbstractEplbPolicy,
+    *,
+    initial_placement: str | None = None,
+    rebalance: bool = True,
+):
     """A synchronous EPLB state on ROCm over two ranks with one two-layer,
     four-expert model; returns the state, its model state and the mocked
     weight rearrangement."""
@@ -690,7 +696,12 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+            window_size=4,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+            initial_placement=initial_placement,
+            rebalance=rebalance,
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -878,6 +889,17 @@ def test_initial_placement_needs_eplb():
         ParallelConfig(eplb_config=EPLBConfig(initial_placement="plan.npz"))
 
 
+@pytest.mark.parametrize("rebalance", [False, True])
+def test_covariance_starts_with_renumbered_experts(monkeypatch, rebalance):
+    _, model_state, _ = _two_layer_rocm_state(
+        monkeypatch,
+        _SwapMiddleExpertsPolicy(),
+        initial_placement="covariance",
+        rebalance=rebalance,
+    )
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3]] * 2
+
+
 def test_static_placement_never_records_or_moves(monkeypatch):
     """rebalance=False: no communicator or transfer buffer, no load recorded,
     no rearrangement however many steps run."""
@@ -896,6 +918,15 @@ def test_static_placement_never_records_or_moves(monkeypatch):
     assert state.should_record_tensor is not None
     assert not bool(state.should_record_tensor)
     assert torch.equal(model_state.physical_to_logical_map, initial)
+
+
+def test_initial_placement_reserves_covariance_keyword(tmp_path, monkeypatch):
+    from vllm.distributed.eplb import initial_placement
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "covariance").touch()
+    with pytest.raises(ValueError, match="Covariance placement"):
+        initial_placement.resolve("covariance")
 
 
 def test_initial_placement_file_rows(tmp_path):
