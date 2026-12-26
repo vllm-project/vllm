@@ -195,6 +195,15 @@ class KVTransferConfig:
             return self.kv_connector_extra_config.get("connectors", [])
         return [{"kv_connector": self.kv_connector}]
 
+    def apply_dp_suffix(self, dp_rank: int) -> None:
+        """Append `_dp{dp_rank}` to `engine_id` and to each MultiConnector
+        child's own `engine_id`, so sibling DP engines do not share one."""
+        suffix = f"_dp{dp_rank}"
+        self.engine_id = f"{self.engine_id}{suffix}"
+        for child in self._connector_children():
+            if (engine_id := child.get("engine_id")) is not None:
+                child["engine_id"] = f"{engine_id}{suffix}"
+
     def connector_names(self) -> list[str]:
         """The `kv_connector` of each configured connector, with a
         MultiConnector's children in its place."""
