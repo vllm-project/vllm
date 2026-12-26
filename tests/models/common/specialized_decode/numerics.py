@@ -55,8 +55,8 @@ def package_roots() -> tuple[Path, ...]:
     ancestor. The ROCm CI image does not: `docker/Dockerfile.rocm` copies the
     tree with `--exclude=vllm` and puts the package under `/vllm-workspace/src`,
     so rooting at this file alone rejects every correct `package` the moment CI
-    runs it. A wheel install moves it further again. Both of those are the
-    directory `vllm` imports from, so that is the second root.
+    runs it. A wheel install moves it again. Both are the directory `vllm`
+    imports from, which is the second root.
 
     `find_spec` rather than `import vllm`, so validating a declaration does not
     drag the package in at class-definition time.
@@ -214,14 +214,14 @@ class DecodeSpec(Protocol):
     near-tie, asserted.
 
     Raising it above 0.0 claims the router really does near-tie at that rate
-    *and* that the kernel takes the other side, which is the one thing in this
-    contract a reviewer takes on trust, so it is kept to one scalar. A row
-    whose bounds overlap but whose experts match is reported and not charged:
-    the excusal did no work there, and at the sweep's small widths one such row
-    would otherwise be a fifth of a declared rate.
+    *and* that the kernel takes the other side, the one thing in this contract
+    a reviewer takes on trust, so it is kept to one scalar. A row whose bounds
+    overlap but whose experts match is reported and not charged: the excusal
+    did no work there, and at the sweep's small widths one such row would
+    otherwise be a fifth of a declared rate.
 
-    This counts excusals *used*. How wide the bound offering them is, is
-    `max_overlapping`, and both are needed."""
+    This counts excusals *used*. `max_overlapping` counts how often one was
+    offered, and both are needed."""
 
     max_overlapping: int
     """How many rows of one width may have the top-k boundary inside their
@@ -286,11 +286,10 @@ def _assert_declares_width(
     suite: "DecodeNumerics", spec: DecodeSpec, width: int
 ) -> None:
     """The collected widths come from the class and the swept width comes from
-    the spec, so the two have to be checked against each other somewhere.
-
-    Here, because this is the first point where both exist: a spec that merges
-    to different widths than its class declares would otherwise be tested at
-    widths it never sees in production, and silently not at the ones it does.
+    the spec, so the two have to be checked against each other. Here, the first
+    point where both exist: a spec that merges to different widths than its
+    class declares would otherwise be tested at widths it never sees in
+    production, and silently not at the ones it does.
 
     The whole sweep, not only the width in hand. Membership alone is blind in
     one direction: a class declaring a subset of what the spec merges to passes
@@ -395,14 +394,13 @@ class DecodeNumerics:
 
         The entry point for a decode that needs more than one GPU: `spec` holds
         a live kernel bound to a rank, so it can only be built inside a worker,
-        which is past the point where a fixture could supply it. Such a
-        subclass dispatches into its own workers and calls this from inside
-        each. The suite holds no state, so this is the same code path the
-        collected tests take, not a second one.
+        past the point where a fixture could supply it. Such a subclass
+        dispatches into its own workers and calls this from inside each. The
+        suite holds no state, so this is the same code path the collected tests
+        take, not a second one.
 
-        `width` is ignored by a check that does not sweep, so that a caller can
-        walk every check of the suite at a width without having to know which
-        of them are parametrized and which are not."""
+        `width` is ignored by a check that does not sweep, so a caller can walk
+        the whole suite at a width without knowing which checks parametrize."""
         check = getattr(self, name)
         if "width" in inspect.signature(check).parameters:
             check(spec, width)
@@ -419,8 +417,8 @@ class DecodeNumerics:
         has, with the static gate still reporting the package covered.
 
         The checks are independent, so the order only decides which failure a
-        worker reports first. A subclass's own checks are included, which is
-        how a model-specific check joins the same walk."""
+        worker reports first. A subclass's own checks are included too, which
+        is how a model-specific check joins the same walk."""
         return tuple(
             name
             for name in dir(cls)
@@ -533,14 +531,13 @@ class DecodeNumerics:
 
         A row is excused only where it picked different experts *and* its
         declared bounds leave the selected and unselected sets overlapping,
-        charged against `max_undetermined`. The rows that merely overlap are
-        charged against `max_overlapping` instead; see both attributes on
-        `DecodeSpec` for why the two are separate.
+        charged against `max_undetermined`; rows that merely overlap go to
+        `max_overlapping` instead (see both on `DecodeSpec` for why they are
+        separate).
 
-        What the hard assertion holds is narrower than either: the set the
-        kernel chose has to be reachable as the top-k within the declared
-        bounds (`Routing.admissible`), not merely sit in a row that had some
-        tie somewhere."""
+        The hard assertion is narrower than either: the set the kernel chose
+        has to be reachable as the top-k within the declared bounds
+        (`Routing.admissible`), not merely sit in a row with a tie somewhere."""
         _assert_declares_width(self, spec, width)
         inputs = spec.build(width, seed=width)
         routing = spec.route(inputs)

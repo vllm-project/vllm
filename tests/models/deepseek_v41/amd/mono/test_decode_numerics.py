@@ -14,43 +14,34 @@ operand reaching the fold is a bf16 or fp32 input the kernel receives bit for
 bit, and no stage between them is a reduction whose order the source leaves
 open: the TP reduce, the mHC fold, the collapse and the RMSNorm's sum of
 squares all have their operation order written out in `mono/stages/seam.py`,
-and the package sets no fast-math flag, so no multiply is contracted into a
-following add. All four are replayed operation for operation, which makes the
-declared error on `res_out` zero at every width. Roundings that are not
-replayed are emulated instead (`_nearer`), carrying only the chance that the
-kernel's value fell on the other side of a tie.
+and the package sets no fast-math flag. All four are replayed operation for
+operation, which makes the declared error on `res_out` zero at every width.
+Roundings that are not replayed are emulated instead (`_nearer`).
 
 **The routing is read, not inferred.** `route_view` hands back the experts the
-kernel picked. One flipped pick of a top-6-of-384 moves a token further than
-any roundoff, so no bound on an output can speak to it. Two caps, separate on
-purpose: `max_undetermined` is 0.0, how often a near-tie excusal was *used*,
-and `max_overlapping` is 2, how many rows of a width may have the top-6
-boundary inside the bound *at all*. Only the second holds the declared scores
-down from above, because a bound too wide excuses nothing, matches every pick
-and only makes `Routing.admissible` easier. Measured maximum is 1 a width (3
-rows of 642 over the sweep); 2 leaves a row of headroom for an arch whose RNG
-stream lands its near-ties elsewhere.
+kernel picked, because one flipped pick of a top-6-of-384 moves a token further
+than any roundoff. Two caps, separate on purpose: `max_undetermined` is 0.0,
+how often a near-tie excusal was *used*, and `max_overlapping` is 2, how many
+rows of a width may have the top-6 boundary inside the bound *at all*. Only the
+second holds the declared scores down from above, since a bound too wide
+excuses nothing and only makes `Routing.admissible` easier. Measured maximum is
+1 a width (3 rows of 642 over the sweep), so 2 leaves a row of headroom.
 
 **The MoE output is not declared, and cannot be.** `out` is two FP8 GEMVs with
-an FP8 requantization between them. The requantization's step (an E4M3 ulp, 12%
-relative) is smaller than the first GEMV's error envelope, so it cannot be
-emulated the way the seam's roundings are: the reference does not know which
-side of it the kernel landed. Charging it instead puts a whole step on every
-intermediate element and the second GEMV amplifies that by
-`sum |m||w| / |sum m w|`, about 7x at K=2304, for a bound 4.7x the answer it
-bounds, which is the vacuity
-`test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` exists to
-reject. That 4.7 is a ceiling measured at width 2, assuming a perfect expert
-operand and the tightest defensible rounding fallback, so it is a property of
-the arithmetic rather than of how hard this file tries. Reported to RFC #68016
-rather than papered over with a tolerance.
+an FP8 requantization between them, whose step (an E4M3 ulp, 12% relative) is
+smaller than the first GEMV's error envelope: the reference does not know which
+side of it the kernel landed, so it cannot be emulated the way the seam's
+roundings are. Charging it instead puts a whole step on every intermediate and
+the second GEMV amplifies that by `sum |m||w| / |sum m w|`, about 7x at K=2304,
+for a bound 4.7x the answer it bounds. That 4.7 is a ceiling measured at width
+2 assuming a perfect expert operand, so it is a property of the arithmetic
+rather than of how hard this file tries. Reported to RFC #68016 rather than
+papered over with a tolerance.
 
-Not bounding `out` is not the same as not looking at it. No other check here
-reaches the expert path: the bound checks compare `res_out`, which the fold
-produces before any expert runs, and the routing check compares picks rather
-than what was done with them. `test_the_moe_output_is_live` holds `out` to what
-can be asserted without a tolerance, finite and no all-zero token row, which an
-all-NaN expert path or a combine that never ran would fail.
+No other check here reaches the expert path, so `out` is still held to what can
+be asserted without a tolerance: finite, and no all-zero token row
+(`test_the_moe_output_is_live`), which an all-NaN expert path or a combine that
+never ran would fail.
 
 Deliberate limits, each with its reason:
 
@@ -64,11 +55,10 @@ Deliberate limits, each with its reason:
   `tp in (2, 4, 8)`, and `MERGE_WIDTHS` has no TP1 key), so the contract's
   "sweep at TP1" cannot apply to this package at all.
 
-Both arches are swept from this one file, and they are not the same sweep.
-gfx942 reads its own expert weight layouts (`_moe_weights`) and its shared
-stage runs out of CTAs at 42 rows rather than 48 (`_max_width`), so the
-inputs and the widths are built for the GPU in hand. Everything declared is
-upstream of both, so the declaration itself does not branch.
+Both arches are swept from this one file, and not with the same sweep: gfx942
+reads its own expert weight layouts (`_moe_weights`) and stops at 42 rows
+rather than 48 (`_max_width`). Everything declared is upstream of both, so the
+declaration itself does not branch.
 """
 
 import math
@@ -93,10 +83,9 @@ TP = 4
 
 # At module scope, not on the collected test. `DSV41MonoFFNNumerics` reads its
 # `widths` and `max_width` off the package while the class body runs, which
-# imports the mono runner and the FlyDSL and AITER modules under it: on a CPU
-# or NVIDIA job none of those are installed, and collection would fail with an
-# ImportError before any marker on a function could skip anything. A skip has
-# to happen before the class body, so it happens here.
+# imports the mono runner and the FlyDSL and AITER modules under it. On a CPU
+# or NVIDIA job none of those are installed, so collection would fail with an
+# ImportError before a marker on a function could skip anything.
 if not current_platform.is_rocm():
     pytest.skip("the mono decode is an AMD kernel", allow_module_level=True)
 if torch.accelerator.device_count() < TP:
@@ -174,24 +163,20 @@ def _nearer(x: B.Bounded, value: torch.Tensor, quantum: torch.Tensor) -> B.Bound
     kernel's value as for this one unless the two straddle a tie. The distance
     from `x.value` to the nearest tie is what is left of the half-step once the
     rounding has moved it, so where the declared error cannot reach that, the
-    rounding contributes nothing at all. Where it can, the two grid points are
-    at most `|x_hat - x|` plus a step and a half apart (a half from each
-    rounding, and the step may double across a binade boundary); two steps is
-    charged, which is that with room.
+    rounding contributes nothing. Where it can, the two grid points are at most
+    `|x_hat - x|` plus a step and a half apart (a half from each rounding, and
+    the step may double across a binade boundary); two steps is that with room.
 
-    An input carrying *no* error is settled whatever the gap, including the
-    gap of zero that an exact tie gives: the kernel's value is then this value,
-    and a rounding is a function, so the two land on the same grid point by the
-    same tie-break. That case is not a corner here. A bf16 operand summed in
+    An input carrying *no* error is settled whatever the gap, including the gap
+    of zero an exact tie gives: the kernel's value is then this value, and a
+    rounding is a function. Not a corner case here. A bf16 operand summed in
     fp32 lands on a bf16 tie about one time in seven, so without this the seam
-    would hand a sixth of its elements a whole step of error and nothing
-    downstream of the RMSNorm, whose denominator every element shares, could be
-    emulated at all.
+    would hand a sixth of its elements a whole step of error, and nothing below
+    the RMSNorm, whose denominator every element shares, could be emulated.
 
     This is `bounds.Bounded.stored` generalized to a value that already carries
-    error, and it degrades gracefully: an input whose error is already far wider
-    than a step comes out at `error + 2 quantum`, which is about what bounding
-    the rounding outright would have given."""
+    error. It degrades gracefully: an error already far wider than a step comes
+    out at `error + 2 quantum`, about what bounding the rounding would give."""
     gap = (quantum / 2 - (x.value - value).abs()).clamp(min=0.0)
     settled = (x.error < gap) | (x.error == 0)
     error = torch.where(settled, torch.zeros_like(gap), x.error + 2 * quantum)
@@ -210,9 +195,8 @@ def _f32(x: torch.Tensor) -> torch.Tensor:
     carrying the ambient fast-math flags (`flydsl.expr.utils.arith`), and this
     package never opens a `fastmath(...)` context, so no multiply is contracted
     into a following add and each operation rounds once. `stages/seam.fma` is
-    the only fusion in the seam, and it is written out wherever it is meant,
-    which is what makes the arithmetic below reproducible rather than merely
-    boundable."""
+    the seam's only fusion and is written out wherever it is meant, which is
+    what makes the arithmetic below reproducible rather than merely boundable."""
     return R.round_float(x, *F32)
 
 
@@ -223,16 +207,16 @@ class FFNInputs:
     contract need: the kernel's own layouts for `run`, and float64 logicals for
     `declare`.
 
-    The float64 ones are not a second copy. They are *derived* from the kernel's
-    by unshuffling and dequantizing (`reference.unshuffle_weight`,
+    The float64 ones are not a second copy. They are *derived* from the
+    kernel's by unshuffling and dequantizing (`reference.unshuffle_weight`,
     `unshuffle_scale`, `dequant_mxfp4`, `dequant_fp8`), so a weight the kernel
-    reads differently from the way this file reads it shows up as a failure and
-    not as two tests agreeing with each other.
+    reads differently shows up as a failure rather than as two tests agreeing
+    with each other.
 
     Everything but `part` and `weights` is identical on every rank: the
     attention partial is this rank's share of a sum, and the expert weights are
     this rank's shard. Both are held for all `tp` ranks, because the declaration
-    describes the all-reduced output and so needs all of them."""
+    describes the all-reduced output."""
 
     width: int
     tp: int
@@ -282,12 +266,11 @@ def _random_mxfp4(
     """A random MXFP4 weight `[..., N, K]` row-major: packed `fp4x2` bytes
     `[..., N, K / 2]` and E8M0 codes `[..., N, K / 32]`.
 
-    Logical, not yet in any kernel's stored layout, so that each scale stays
-    with the group it scales and the caller can put it into whichever layout
-    this GPU reads. A random byte pattern straight into a stored layout would
-    dequantize just as happily with every scale attached to the wrong 32
-    values, and the kernel and this file would then disagree for a reason that
-    has nothing to do with arithmetic.
+    Logical, not yet in any kernel's stored layout, so each scale stays with
+    the group it scales and the caller can put it into whichever layout this
+    GPU reads. A random byte pattern drawn straight into a stored layout would
+    dequantize just as happily with every scale on the wrong 32 values, and the
+    disagreement that followed would have nothing to do with arithmetic.
 
     Codes 118..122 are `2^-9 .. 2^-5` and E2M1 reaches 6, which puts a group in
     the same range as the bf16 activations it meets."""
@@ -339,10 +322,10 @@ def _zero_routed_padding(
 ) -> None:
     """Zero the rows the loader pads a routed expert's rank share out to.
 
-    A checkpoint's padding is zero weights, and `weights942.moe_copies` refuses
-    a copy whose padding is not, because the gfx942 layout drops those rows and
-    would silently discard anything in them. Drawing them random also puts
-    garbage intermediates into `out` on the arm that keeps them."""
+    A checkpoint's padding is zero weights. `weights942.moe_copies` refuses a
+    copy whose padding is not, because the gfx942 layout drops those rows, and
+    drawing them random puts garbage intermediates into `out` on the arm that
+    keeps them."""
     half = w13.shape[1] // 2
     assert half == padded, (w13.shape, padded)
     for t in (w13, w13_s):
@@ -364,9 +347,9 @@ def _moe_weights(
     nibble is an FNUZ NaN, so it would not even stay finite.
 
     None of these weights reaches a declared quantity: `res_out` and the
-    router's scores are upstream of the experts, and `out` is not bounded. What
-    they have to be is a layout the kernel accepts, so that the expert path
-    really runs and `test_the_moe_output_is_live` means something."""
+    router's scores are upstream of the experts, and `out` is not bounded. All
+    they have to be is a layout the kernel accepts, so the expert path really
+    runs and `test_the_moe_output_is_live` means something."""
     inter, real, sh_inter = dims.inter, dims.inter_real, dims.sh_inter
     w13, w13_s = _random_mxfp4((EXPERTS, 2 * inter, HIDDEN), generator, device)
     w2, w2_s = _random_mxfp4((EXPERTS, HIDDEN, inter), generator, device)
@@ -500,12 +483,11 @@ def _agrees(replayed: torch.Tensor, closed_form: torch.Tensor, what: str) -> Non
     """Hold a replayed fp32 expression to the float64 closed form of the same
     quantity, to a *generous* multiple of the roundoff the replay can carry.
 
-    The replays below are transcriptions of kernel source, and a transcription
-    slip (a term in the wrong order, a product paired with the wrong mix) would
-    otherwise reach the hardware as a confidently wrong declaration with no
-    bound wide enough to make the failure readable. This catches it on CPU
-    instead, and it is deliberately loose: it is checking that two expressions
-    are the same expression, not how closely they round."""
+    The replays below are transcriptions of kernel source, and a slip (a term
+    in the wrong order, a product paired with the wrong mix) would otherwise
+    reach the hardware as a confidently wrong declaration with no bound wide
+    enough to make the failure readable. Loose on purpose: it checks that the
+    two are the same expression, not how closely they round."""
     scale = closed_form.abs().amax().clamp(min=R.FLT_MIN)
     allowed = 64 * B.F32_ROUNDOFF * scale.item()
     apart = (replayed - closed_form).abs().amax().item()
@@ -524,17 +506,15 @@ def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     threads each take 24 columns, `8 tt + 2048 ch`, square and accumulate them
     in series; a 6-step lane butterfly reduces the wave, four wave totals go
     through a 2-step butterfly, and `common/ops.butterfly` applies its offsets
-    in the order it is given, which that routine's docstring names as the
-    numerical contract. All of it is replayed, so the sum is the kernel's sum
-    and not a bound on it.
+    in the order it is given. All of it is replayed, so the sum is the kernel's
+    sum and not a bound on it.
 
     What is left is `hw_rsq`, one ulp, and the two fp32 multiplies that apply
     it. Those two are *charged* rather than replayed: an error already the size
-    of an fp32 step cannot be emulated through an fp32 rounding (the step the
-    two values may disagree by is wider than the roundoff being avoided), so
-    emulating there would cost more than it saves. The final store to bf16 is
-    emulated again, because by then the error is four orders below a bf16
-    step."""
+    of an fp32 step cannot be emulated through an fp32 rounding, since the step
+    the two values may disagree by is wider than the roundoff being avoided.
+    The final store to bf16 is emulated again, because by then the error is
+    four orders below a bf16 step."""
     width = lin.shape[0]
     columns = NORM_THREADS * NORM_QUAD
     thread = torch.arange(NORM_THREADS, device=lin.device)
@@ -601,15 +581,13 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     operation for operation in `_f32`, and `res_out` is declared exactly. The
     one thing that cannot be replayed is `hw_rsq`, a hardware reciprocal square
     root the ISA documents to 1 ulp, so that is the only error the router's
-    input carries and it is one common factor a token rather than a per-column
+    input carries, and it is one common factor a token rather than a per-column
     noise.
 
-    Replaying is not merely tighter than charging a roundoff per operation, it
-    is the difference between a usable bound and an unusable one: charged, this
-    stretch declares a routing score to about 1.5e-3 of itself and leaves one
-    row in eleven with the top-6 boundary inside the bound, which excuses a
-    tenth of the routing comparison. Replayed, it declares to about 6e-5 and
-    excuses almost nothing."""
+    Replaying is the difference between a usable bound and an unusable one:
+    charged a roundoff per operation, this stretch declares a routing score to
+    about 1.5e-3 of itself and leaves one row in eleven with the top-6 boundary
+    inside the bound. Replayed, it declares to about 6e-5."""
     parts = [p.double() for p in inputs.part]
     # `common/ops.sum_partials`: fp32, rank order 0 .. tp - 1, then bf16. Every
     # partial sum is emulated rather than charged, because every operand is a
@@ -739,12 +717,11 @@ def declare_ffn(inputs: FFNInputs) -> Declared:
 class DSV41MonoFFN:
     """`DecodeSpec` over `DSV41MonoLayer.ffn` on one TP rank.
 
-    Stateful only in its caches. Every check of the suite runs against one
-    instance at one width, and the declaration is the expensive half of this
-    file, so `build`, `declare` and `run` are each memoized: recomputing the
-    declaration for the routing check would double the step for nothing, and
-    re-running the kernel would leave `route_view` reading a different launch's
-    scratch than the one the bound was compared against."""
+    Stateful only in its caches. Every check runs against one instance at one
+    width, so `build`, `declare` and `run` are each memoized: re-declaring for
+    the routing check would double the step, and re-running the kernel would
+    leave `route_view` reading a different launch's scratch than the one the
+    bound was compared against."""
 
     layer: Any
     rank: int
@@ -758,12 +735,11 @@ class DSV41MonoFFN:
     # zero whether or not a bound happens to overlap.
     max_undetermined: float = 0.0
     # How wide the bound is, the separate question. Measured on a TP4 MI355X
-    # over the same sweep: 3 rows of 642 overlap the top-6 boundary, at widths
-    # 18, 19 and 48, one row each, so the maximum at any one width is 1.
-    # Declared at 2 because `build_inputs` draws on the device, so another arch
-    # walks another RNG stream and lands its near-ties elsewhere, and gfx942 is
-    # not swept yet. The headroom costs nothing: an unpinned router bound
-    # leaves 14 of 48 rows overlapping, which 2 rejects sevenfold.
+    # over the same sweep: 3 rows of 642 overlap the top-6 boundary (widths 18,
+    # 19 and 48, one row each), so the maximum at any one width is 1. Declared
+    # at 2 for headroom, since `build_inputs` draws on the device and another
+    # arch lands its near-ties elsewhere. The slack costs nothing: an unpinned
+    # router bound leaves 14 of 48 rows overlapping, which 2 still rejects.
     max_overlapping: int = 2
     max_excused: float = 0.0  # `vllm()` is None, so there is nothing to excuse
     _built: dict[int, FFNInputs] = field(default_factory=dict)
@@ -841,12 +817,10 @@ def _widths() -> tuple[int, ...]:
     """The step widths the decode merges to at TP4, narrowed to the ones this
     GPU runs.
 
-    `MERGE_WIDTHS` is the same on both arches, but gfx942 does not reach the
-    top of it (`_max_width`), and the dispatcher above this layer caps at the
-    same place (`mono_decode.MAX_ROWS_GFX942`), so a width past it is one the
-    decode never merges to there. A CI step that cannot afford the widest of
-    what is left names the ones it wants, which is what one test id a width is
-    for."""
+    `MERGE_WIDTHS` is the same on both arches, but gfx942 stops short of the
+    top of it (`_max_width`) and the dispatcher caps at the same place
+    (`mono_decode.MAX_ROWS_GFX942`), so a width past it is one the decode never
+    merges to there."""
     from vllm.models.deepseek_v41.amd.mono_decode import MERGE_WIDTHS
 
     return tuple(w for w in MERGE_WIDTHS[(TP, False)] if w <= _max_width())
@@ -855,10 +829,10 @@ def _widths() -> tuple[int, ...]:
 def _max_width() -> int:
     """The widest launch this build runs, which is not `MAX_TOKENS` alone.
 
-    On gfx942 the shared stage places one (task, token tile) unit a CTA and a
-    token tile is 6 rows rather than 16, so at TP4 its 36 tasks run out of
-    `BLOCKS` at 42 rows (`moe_shape.max_shared_rows`, which `run_moe` asserts
-    on). `DSV41MonoLayer.supports` reports the same number, and it has to:
+    On gfx942 a token tile is 6 rows rather than 16, so at TP4 the shared
+    stage's 36 tasks run out of `BLOCKS` at 42 rows
+    (`moe_shape.max_shared_rows`, which `run_moe` asserts on).
+    `DSV41MonoLayer.supports` has to report the same number:
     `test_a_width_past_the_maximum_is_refused` holds `supports(max_width + 1)`
     to being false."""
     from vllm.models.deepseek_v41.amd.mono.runner import MAX_TOKENS
@@ -871,12 +845,11 @@ class DSV41MonoFFNNumerics(N.DecodeNumerics):
     """The adapter: which package this decode is, which widths it is held at,
     and the object the workers run the suite's checks on.
 
-    Deliberately not named `Test...`, so pytest does not collect it, because it
-    cannot be: its spec needs a `DSV41MonoLayer`, whose constructor performs a
-    peer-memory handshake collective over the TP group, and the collecting
-    process has no TP group. The collected surface is
-    `test_the_ffn_meets_its_declared_numerics` below, which starts the workers;
-    this class is what each of them instantiates once and walks with
+    Not named `Test...`, so pytest does not collect it, because it cannot be:
+    its spec needs a `DSV41MonoLayer`, whose constructor runs a peer-memory
+    handshake collective over the TP group, and the collecting process has no
+    TP group. `test_the_ffn_meets_its_declared_numerics` below is the collected
+    surface; each worker it starts instantiates this once and walks it with
     `check_all`."""
 
     # A string literal rather than `PACKAGE`: the static gate reads this
@@ -971,9 +944,8 @@ def test_the_ffn_meets_its_declared_numerics(
 ):
     """Every check of the T2 suite at one width, at TP4.
 
-    One id a width rather than one a check, because each id costs a Ray cluster,
-    a layer build on every rank and a float64 declaration over most of 384
-    experts: a launch per check would pay all of that over again to assert one
-    more thing about the same numbers. The sweep stays one id a width, which is
-    what lets a CI step name a single one."""
+    One id a width rather than one a check: each id costs a Ray cluster, a
+    layer build on every rank and a float64 declaration over 384 experts, and a
+    launch per check would pay all of that again to assert one more thing about
+    the same numbers. One id a width is also what lets a CI step name one."""
     multi_process_parallel(monkeypatch, TP, 1, _At(width))

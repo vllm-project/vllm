@@ -29,10 +29,9 @@ def max_shared_rows(tp: int) -> int:
     gives a CTA one (task, token tile) unit at most, so `shared_units`
     (`shared_tasks` x the token tiles) has to fit `BLOCKS`.
 
-    `TILE` is 6 on gfx942 and 16 elsewhere, so this binds only there: at TP4
-    it reads 36 tasks x ceil(s / 6) <= 256, which is 42 rows, the cap
-    `mono_decode.MAX_ROWS_GFX942` states for the dispatcher. At TP8 the share
-    is 18 tasks and the limit lands past `MAX_TOKENS`, so nothing is cut."""
+    Binds on gfx942 only, where `TILE` is 6 rather than 16: TP4 reads
+    36 x ceil(s / 6) <= 256, so 42 rows, the cap `mono_decode.MAX_ROWS_GFX942`
+    states. TP8 has half the tasks and lands past `MAX_TOKENS`."""
     return (BLOCKS // Dims(tp).shared_tasks) * TILE
 
 

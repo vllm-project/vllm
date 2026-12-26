@@ -406,10 +406,10 @@ def test_a_real_package_is_accepted_from_the_layout_ci_actually_runs():
 
     `docker/Dockerfile.rocm` copies the tree with `--exclude=vllm` and puts the
     package under `/vllm-workspace/src`, so `/vllm-workspace/vllm` does not
-    exist and rooting the check at this file alone rejects every correct
-    `package` the moment CI imports one. The roots are therefore the checkout
-    *and* the directory `vllm` imports from, and this holds both to being real
-    and to one of them actually containing a package that exists."""
+    exist and rooting the check at this file alone would reject every correct
+    `package` the moment CI imports one. Hence two roots, the checkout and the
+    directory `vllm` imports from: both have to be real, and one of them has to
+    contain a package that exists."""
     roots = N.package_roots()
     assert roots, "no root at all would make the check vacuous"
     assert N.CHECKOUT_ROOT in roots
@@ -514,11 +514,10 @@ def test_a_spec_that_sweeps_other_widths_than_its_class_declares_is_rejected():
 
 
 def test_a_class_that_collects_fewer_widths_than_the_spec_sweeps_is_rejected():
-    """The drift that membership alone cannot see: every width the class
-    collects is one the spec sweeps, so each id passes, and the widths only the
-    spec names are never run at all. The class is what pytest parametrizes, so
-    those are widths the kernel merges to in production with nothing asserted
-    about them, and a green sweep that says so."""
+    """The drift membership alone cannot see: every width the class collects is
+    one the spec sweeps, so each id passes, while the widths only the spec names
+    are never run. The class is what pytest parametrizes, so those are widths
+    the kernel merges to in production with nothing asserted about them."""
 
     class Narrow(N.DecodeNumerics):
         package = None
@@ -607,10 +606,10 @@ def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
     it is available.
 
     A row whose score bounds overlap but whose experts match the reference
-    cost the comparison nothing, and charging it would turn the cap into a
-    statement about the width of the bound. At the small widths of the sweep
-    that is not a rate a spec can honestly declare: one such row at a width of
-    five is a fifth of the sample, and every real adapter would have to raise
+    costs the comparison nothing, and charging it would turn the cap into a
+    statement about the width of the bound. At the sweep's small widths that is
+    not a rate a spec can honestly declare: one such row at a width of five is
+    a fifth of the sample, so every adapter would have to raise
     `max_undetermined` to 0.2 to survive a seed that produced one."""
     spec = SyntheticDecode()
     inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
@@ -625,11 +624,10 @@ def test_a_near_tie_the_kernel_got_right_is_reported_and_not_charged():
 
     @dataclass(frozen=True)
     class Tied(SyntheticDecode):
-        # Every row of this construction overlaps, and the width is the whole
-        # sample, so the overlap is declared rather than charged to the cap
-        # that counts excusals. The two caps are separate on purpose: this one
-        # says the bound is wide, the other says the excusal was used, and only
-        # the second is at 0.0 here.
+        # Every row of this construction overlaps, so the overlap is declared
+        # rather than charged to the cap that counts excusals. That is what the
+        # two caps separate: this one says the bound is wide, the other says
+        # the excusal was used, and only the second is at 0.0 here.
         max_overlapping: int = WIDTHS[0]
 
         def route(self, inputs: _Weights) -> N.Routing:
@@ -644,10 +642,9 @@ def test_a_score_bound_wide_enough_to_excuse_everything_is_rejected():
 
     `max_undetermined` cannot do it: widen the declared scores without limit
     and a correct kernel still picks what the reference picks, so nothing is
-    ever excused and that cap stays satisfied at 0.0. `admissible` cannot do
-    it either, because a wider bound only makes more choices admissible. A
-    declaration could therefore claim scores it has no right to and stay green
-    on every other assertion in the suite, which is what this one catches."""
+    excused and that cap stays satisfied at 0.0. `admissible` cannot either,
+    because a wider bound only admits more. So a declaration could claim scores
+    it has no right to and stay green on everything else in the suite."""
     spec = SyntheticDecode()
     inputs = spec.build(WIDTHS[0], seed=WIDTHS[0])
     routing = spec.route(inputs)

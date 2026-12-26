@@ -495,27 +495,23 @@ class DSV41MonoLayer:
         weights, the weights already scaled by `SCALE / sum`.
 
         Which experts ran is a discrete choice, so no bound on the output can
-        speak to it: one flipped expert of a top-6-of-384 moves a token far
-        past any roundoff, and a test that only compared outputs would call
-        that a numerical failure somewhere else. The decision has to be read.
+        speak to it: one flipped pick of a top-6-of-384 moves a token far past
+        any roundoff. The decision has to be read, not inferred.
 
         `stage_route` publishes it to the `route` region as mailbox pairs,
         `topk` ids then `topk` weights a token (`stages/moe.load_route` is the
-        device-side reader). All `ROUTE_COPIES` copies carry the same values,
-        one per CTA group to keep them off each other's lines, so copy 0 is
-        the whole answer. Returned as copies rather than views: on the dual
-        path the words are interleaved across the zone, so there is no
-        contiguous view to hand back, and a snapshot means both paths behave
-        the same way when the next launch overwrites the region."""
+        device-side reader). Every `ROUTE_COPIES` copy carries the same values,
+        so copy 0 is the whole answer. Copies rather than views: the dual path
+        interleaves the words across the zone, so there is nothing contiguous
+        to hand back, and a snapshot survives the next launch either way."""
         # The FFN launch always reads the *target's* layout, with the default
         # routing and FP4 groups, even for a draft layer whose own build says
-        # otherwise (`layer.run_ffn`). Mirrored here rather than derived from
-        # the build, or the offsets would disagree for a draft layer.
-        # `ctas=BLOCKS` on both, matching the FFN launch's own
-        # `scratch(M, ug_groups=2, ctas=BLOCKS)`. Scratch is keyed on `ctas`
-        # and the default is `k2_ctas(tp)`, which is `FAST_CTAS` on a gfx942
-        # TP8 group: leaving it off there would hand back a second, freshly
-        # zeroed buffer instead of the one the launch wrote.
+        # otherwise (`layer.run_ffn`). Mirrored rather than derived from the
+        # build, or a draft layer's offsets would disagree. `ctas=BLOCKS`
+        # matches the launch's own `scratch(M, ug_groups=2, ctas=BLOCKS)`:
+        # scratch is keyed on `ctas`, and the default `k2_ctas(tp)` is
+        # `FAST_CTAS` on a gfx942 TP8 group, which would hand back a second,
+        # freshly zeroed buffer instead of the one the launch wrote.
         layout = scratch_layout(tokens, self.tp, ctas=BLOCKS)
         off, region_bytes = layout["route"]
         # The addressing uses the layer's real topk (`stage_route`), while the
@@ -526,11 +522,10 @@ class DSV41MonoLayer:
         scratch = self.scratch(tokens, ug_groups=2, ctas=BLOCKS)
         words = scratch.view(torch.int32)
 
-        # `run_ffn` calls `_enable_dual` under this test, and `_enable_dual`
-        # then returns without doing anything when the regions do not fit one
-        # page's copies. Both halves are live at TP4 on CDNA4: the dual regions
-        # together grow about 128 KiB a token, so they fit the 1 MiB budget
-        # through an 8-token step and not past it.
+        # The same test `run_ffn` applies, and `_enable_dual` then returns
+        # without doing anything when the regions do not fit one page's copies.
+        # Both halves are live at TP4 on CDNA4: the dual regions grow about
+        # 128 KiB a token, so they fit the 1 MiB budget through 8 tokens.
         build = self.ffn_build(tokens, experts, topk)
         if DUAL and build.tuned_seam and self.tp in DUAL_TPS:
             offs = _dual_offs(layout)
@@ -543,9 +538,8 @@ class DSV41MonoLayer:
             # Dual: logical byte x of the zone lives at
             # `(x >> 13) * 16 KiB + copy * 8 KiB + x % 8 KiB` (`sync._didx`),
             # so the region's words are broken across the 8 KiB runs and have
-            # to be gathered. Copy 0 either way: a put writes both copies the
-            # same, and which one is near is a property of the reading CTA,
-            # not of the data.
+            # to be gathered. Copy 0 either way: a put writes both the same,
+            # and which is near is a property of the reading CTA, not the data.
             base = scratch.data_ptr()
             zone = (base + layout_end(layout) + 64 + ZONE_ALIGN - 1) & -ZONE_ALIGN
             x = offs["route"] + PAIR_BYTES * torch.arange(
@@ -618,10 +612,9 @@ class DSV41MonoLayer:
         """Whether a launch of this width builds on this rank.
 
         Not `MAX_TOKENS` alone: the shared stage places one unit a CTA, which
-        on gfx942 at TP4 runs out at 42 rows (`max_shared_rows`). The
-        dispatcher above already caps there (`mono_decode.MAX_ROWS_GFX942`),
-        so this narrows nothing it asks for; it is here so the predicate
-        answers for the kernel rather than for the buffer sizes."""
+        on gfx942 at TP4 runs out at 42 rows (`max_shared_rows`), the same
+        place the dispatcher caps (`mono_decode.MAX_ROWS_GFX942`). So this
+        narrows nothing, it answers for the kernel rather than the buffers."""
         return 1 <= tokens <= self.max_tokens
 
     @property
