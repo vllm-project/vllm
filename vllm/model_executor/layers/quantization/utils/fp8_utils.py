@@ -900,12 +900,26 @@ def _w8a8_triton_block_scaled_mm(
     A_LARGE: tl.constexpr,
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
+    EVEN_K: tl.constexpr = False,
+    SWAP_AB: tl.constexpr = False,
+    SPLIT_K: tl.constexpr = 1,
 ):
     """Triton-accelerated function used to perform linear operations (dot
     product) on input tensors `A` and `B` with block-wise quantization, and
     store the result in output tensor `C`.
     """
     pid = tl.program_id(axis=0)
+    num_k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    if SPLIT_K > 1:
+        split = tl.program_id(axis=1)
+        tiles_per_split = tl.cdiv(num_k_tiles, SPLIT_K)
+        first_tile = split * tiles_per_split
+        last_tile = tl.minimum(first_tile + tiles_per_split, num_k_tiles)
+        C = C + split.to(tl.int64) * M * N
+    else:
+        first_tile = 0
+        last_tile = num_k_tiles
+
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
@@ -926,26 +940,51 @@ def _w8a8_triton_block_scaled_mm(
     if B_LARGE:
         offs_bn = offs_bn.to(tl.int64)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    a_ptrs = (
+        A
+        + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        + first_tile * BLOCK_SIZE_K * stride_ak
+    )
+    b_ptrs = (
+        B
+        + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+        + first_tile * BLOCK_SIZE_K * stride_bk
+    )
 
     As_ptrs = As + offs_am * stride_As_m
     offs_bsn = offs_bn // group_n
     Bs_ptrs = Bs + offs_bsn * stride_Bs_n
 
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
+    if SWAP_AB:
+        accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
+    else:
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+    for k in range(first_tile, last_tile):
+        if EVEN_K:
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+        else:
+            k_mask = offs_k < K - k * BLOCK_SIZE_K
+            a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
 
         k_start = k * BLOCK_SIZE_K
         offs_ks = k_start // group_k
         a_s = tl.load(As_ptrs + offs_ks * stride_As_k)
         b_s = tl.load(Bs_ptrs + offs_ks * stride_Bs_k)
 
-        accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        if SWAP_AB:
+            accumulator += (
+                tl.dot(tl.trans(b), tl.trans(a)) * b_s[:, None] * a_s[None, :]
+            )
+        else:
+            accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
+
+    if SWAP_AB:
+        accumulator = tl.trans(accumulator)
 
     if C.dtype.element_ty == tl.bfloat16:
         c = accumulator.to(tl.bfloat16)
@@ -962,6 +1001,35 @@ def _w8a8_triton_block_scaled_mm(
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
+
+
+@triton.jit
+def _reduce_block_fp8_split_k(
+    Parts,
+    Out,
+    elements,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    splits = tl.arange(0, SPLITS).to(tl.int64)
+    mask = offsets[None, :] < elements
+    vals = tl.load(
+        Parts + splits[:, None] * elements + offsets[None, :],
+        mask=mask,
+        other=0.0,
+    )
+    out = tl.sum(vals, axis=0)
+    if Out.dtype.element_ty == tl.bfloat16:
+        out = out.to(tl.bfloat16)
+    elif Out.dtype.element_ty == tl.float16:
+        out = out.to(tl.float16)
+    tl.store(Out + offsets, out, mask=offsets < elements)
+
+
+@functools.cache
+def _get_cuda_sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 @functools.lru_cache
@@ -1090,7 +1158,43 @@ def w8a8_triton_block_scaled_mm(
         configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
     if configs:
         # Get the optimal config if there is one
-        config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
+        config = dict(configs[min(configs.keys(), key=lambda x: abs(x - M))])
+    elif (
+        not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and block_n == 128
+        and block_k == 128
+        and M <= 64
+    ):
+        # SM-aware decode heuristic for unconfigured CUDA GPUs (e.g. SM89
+        # RTX 4090 / L20 / L40S): narrow tiles + Split-K saturate wide SMs,
+        # and SWAP_AB transposes small-M MMAs for better tensor-core tiling.
+        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+        bn = 64 if N <= 8192 else 128
+        dev_idx = (
+            A.device.index
+            if A.device.index is not None
+            else torch.accelerator.current_device_index()
+        )
+        sm_count = _get_cuda_sm_count(dev_idx)
+        base_blocks = triton.cdiv(M, bm) * triton.cdiv(N, bn)
+        k_tiles = K // block_k
+        split_k = 1
+        if K % block_k == 0 and base_blocks < sm_count and k_tiles >= 4:
+            for cand in (8, 4, 2):
+                if k_tiles >= cand * 2 and base_blocks * (cand // 2) < sm_count * 2:
+                    split_k = cand
+                    break
+        config = {
+            "BLOCK_SIZE_M": bm,
+            "BLOCK_SIZE_N": bn,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": 8,
+            "SWAP_AB": M <= 16,
+            "SPLIT_K": split_k,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
     else:
         # Default config
         # Block-wise quant: BLOCK_SIZE_N must be divisible by block_size[0]
@@ -1104,15 +1208,33 @@ def w8a8_triton_block_scaled_mm(
             "num_stages": 2,
         }
 
+    if envs.VLLM_BATCH_INVARIANT:
+        config.pop("SPLIT_K", None)
+        config.pop("SWAP_AB", None)
+
+    split_k = int(config.get("SPLIT_K", 1))
+    if split_k > 1:
+        if split_k & (split_k - 1) != 0:
+            raise ValueError(f"SPLIT_K must be power of 2, got {split_k}")
+        partials = A.new_empty((split_k, M, N), dtype=torch.float32)
+        out_buf = partials
+        out_stride_m, out_stride_n = partials.stride(-2), partials.stride(-1)
+    else:
+        out_buf = C
+        out_stride_m, out_stride_n = C.stride(-2), C.stride(-1)
+
+    even_k = (K % config["BLOCK_SIZE_K"]) == 0
+
     def grid(META):
-        return (
-            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        blocks = triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(
+            N, META["BLOCK_SIZE_N"]
         )
+        return (blocks, split_k) if split_k > 1 else (blocks,)
 
     _w8a8_triton_block_scaled_mm[grid](
         A,
         B,
-        C,
+        out_buf,
         As,
         Bs,
         M,
@@ -1124,17 +1246,28 @@ def w8a8_triton_block_scaled_mm(
         A.stride(-1),
         B.stride(1),
         B.stride(0),
-        C.stride(-2),
-        C.stride(-1),
+        out_stride_m,
+        out_stride_n,
         As.stride(-2),
         As.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
         A_LARGE=A.numel() > 2**31,
         B_LARGE=B.numel() > 2**31,
-        C_LARGE=C.numel() > 2**31,
+        C_LARGE=out_buf.numel() > 2**31,
+        EVEN_K=even_k,
         **config,
     )
+
+    if split_k > 1:
+        elements = M * N
+        _reduce_block_fp8_split_k[(triton.cdiv(elements, 256),)](
+            partials,
+            C.view(-1),
+            elements,
+            SPLITS=split_k,
+            BLOCK=256,
+        )
 
     return C
 
