@@ -107,6 +107,46 @@ def test_content_none_is_not_an_error():
     assert resolved.content is None
 
 
+def test_repeated_byte_fragment_uses_the_context_at_each_position():
+    tokenizer = get_tokenizer("Qwen/Qwen3-0.6B")
+    # The same trailing byte (0xA9) completes both é and ©.
+    ids = tokenizer.convert_tokens_to_ids(["Ã", "©", "Â", "©"])
+    rows = [
+        GenerateLogProbsContent(
+            token_id=tid,
+            logprob=-0.1,
+            top_logprobs=[GenerateLogProb(token_id=tid, logprob=-0.1)],
+        )
+        for tid in ids
+    ]
+    resolved = _resolve_logprobs(GenerateLogProbs(content=rows), tokenizer)
+    assert resolved.content is not None
+    for entry, text in zip(resolved.content, ["", "é", "", "©"], strict=True):
+        (top,) = entry.top_logprobs
+        assert (
+            (entry.token, entry.bytes)
+            == (top.token, top.bytes)
+            == (text, list(text.encode()))
+        )
+
+
+def test_wide_top_logprobs_preserve_order_across_decode_batches():
+    tokenizer = get_tokenizer("Qwen/Qwen3-0.6B")
+    ids = list(range(1000, 5200))
+    expected = convert_ids_list_to_tokens(tokenizer, ids)
+    row = GenerateLogProbsContent(
+        token_id=ids[0],
+        logprob=-0.1,
+        top_logprobs=[GenerateLogProb(token_id=tid, logprob=-0.1) for tid in ids],
+    )
+    resolved = _resolve_logprobs(GenerateLogProbs(content=[row]), tokenizer)
+    assert resolved.content is not None
+    # With no preceding tokens, incomplete byte sequences resolve to "".
+    assert [t.token for t in resolved.content[0].top_logprobs] == [
+        "" if text.endswith("�") else text for text in expected
+    ]
+
+
 def test_sentencepiece_leading_space_matches_engine():
     """`▁true` and `true` are distinct tokens and must stay distinct: the
     strings match the engine's per-token detokenization (leading space
@@ -144,8 +184,7 @@ def test_sentencepiece_leading_space_matches_engine():
 
 
 def test_unknown_top_id_does_not_shift_the_other_candidates():
-    """Ids are decoded in one batch per position; an id with no vocab entry
-    becomes an empty token without shifting its neighbours."""
+    """An id with no vocab entry becomes an empty token without shifting its peers."""
     unknown = 99
     logprobs = GenerateLogProbs(
         content=[

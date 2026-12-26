@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -38,7 +39,9 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     DerenderStreamState,
+    GenerateLogProb,
     GenerateLogProbs,
+    GenerateLogProbsContent,
     GenerateTokensResponse,
     GenerateTokensStreamResponse,
     ParseContext,
@@ -1453,6 +1456,18 @@ def resolve_prompt_tokens(prompt_tokens: int | None, usage: UsageInfo | None) ->
     return usage.prompt_tokens if usage is not None else 0
 
 
+def _decode_logprob_tokens(
+    token_ids: Iterable[int], tokenizer: TokenizerLike
+) -> Iterator[tuple[str, list[int] | None]]:
+    # Bound temporary storage even when every candidate has a different id.
+    ids = iter(token_ids)
+    while batch := list(islice(ids, 4096)):
+        unique = list(dict.fromkeys(batch))
+        decoded = dict(zip(unique, decode_token_ids(unique, tokenizer)))
+        for tid in batch:
+            yield decoded[tid]
+
+
 def _resolve_prompt_logprobs(
     prompt_logprobs: PromptLogprobs | None, tokenizer: TokenizerLike
 ) -> PromptLogprobs | None:
@@ -1480,7 +1495,7 @@ def _resolve_prompt_logprobs(
     # Ids with no vocab entry decode to "", as for output logprobs.
     decoded = {
         tid: text
-        for tid, (text, _) in zip(missing, decode_token_ids(missing, tokenizer))
+        for tid, (text, _) in zip(missing, _decode_logprob_tokens(missing, tokenizer))
     }
 
     resolved: PromptLogprobs = []
@@ -1530,19 +1545,24 @@ def _resolve_logprobs(
     context_token_ids: list[int] = list(initial_context_token_ids)
     resolved_content = []
 
-    for entry in logprobs.content:
-        top_entries = (
-            entry.top_logprobs if top_limit is None else entry.top_logprobs[:top_limit]
-        )
-        # One batch per position: the sampled id and its kept top-k ids.
-        token_ids = [entry.token_id, *(top.token_id for top in top_entries)]
-        decoded = (
-            [(format_token_id_placeholder(tid), None) for tid in token_ids]
-            if return_tokens_as_token_ids
-            else decode_token_ids(token_ids, tokenizer)
-        )
-        (token_str, token_bytes), *top_decoded = decoded
+    def kept_top(entry: GenerateLogProbsContent) -> list[GenerateLogProb]:
+        top = entry.top_logprobs
+        return top if top_limit is None else top[:top_limit]
 
+    # Only the raw decode is shared. Byte-fallback repair depends on the
+    # sampled ids preceding each position, even for repeated candidates.
+    token_ids = (
+        token.token_id
+        for entry in logprobs.content
+        for token in chain((entry,), kept_top(entry))
+    )
+    decoded = (
+        ((format_token_id_placeholder(tid), None) for tid in token_ids)
+        if return_tokens_as_token_ids
+        else _decode_logprob_tokens(token_ids, tokenizer)
+    )
+    for entry in logprobs.content:
+        token_str, token_bytes = next(decoded)
         if token_str.endswith("\ufffd"):
             token_str = _correct_decoded_token(
                 entry.token_id, context_token_ids, tokenizer
@@ -1550,7 +1570,8 @@ def _resolve_logprobs(
             token_bytes = list(token_str.encode("utf-8"))
 
         resolved_top = []
-        for top, (top_str, top_bytes) in zip(top_entries, top_decoded):
+        for top in kept_top(entry):
+            top_str, top_bytes = next(decoded)
             if top_str.endswith("\ufffd"):
                 top_str = _correct_decoded_token(
                     top.token_id, context_token_ids, tokenizer
