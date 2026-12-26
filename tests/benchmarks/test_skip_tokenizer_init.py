@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise a tokenizer-free custom pooling dataset through the benchmark CLI."""
+"""Exercise tokenizer-free custom datasets through the benchmark CLI."""
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -71,3 +72,65 @@ async def test_custom_pooling_sends_object_prompt_without_tokenizer(
     [payload] = received
     assert "input" not in payload
     assert {key: payload[key] for key in _PRITHVI_PROMPT} == _PRITHVI_PROMPT
+
+
+@pytest.mark.benchmark
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+async def test_spec_decode_result_distinguishes_zero_from_undrafted(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "prompts.jsonl"
+    dataset.write_text('{"prompt":"hi"}\n')
+    result = tmp_path / "result.json"
+    completed = False
+
+    async def completions(request: web.Request) -> web.Response:
+        nonlocal completed
+        completed = True
+        return web.Response(
+            text='data: {"choices":[{"text":"hi"}]}\n\ndata: [DONE]\n\n',
+            content_type="text/event-stream",
+        )
+
+    async def metrics(request: web.Request) -> web.Response:
+        # Two drafts reach positions 0 and 1, but neither reaches position 2.
+        n = int(completed)
+        lines = [
+            f"vllm:spec_decode_num_drafts_total {2 * n}",
+            f"vllm:spec_decode_num_draft_tokens_total {4 * n}",
+            f"vllm:spec_decode_num_accepted_tokens_total {n}",
+        ]
+        for pos, count in enumerate((2, 2, 0)):
+            for kind, value in (("draft", count), ("accepted", int(pos == 0))):
+                lines.append(
+                    f"vllm:spec_decode_num_{kind}_tokens_per_pos_total"
+                    f'{{position="{pos}"}} {value * n}'
+                )
+        return web.Response(text="\n".join(lines))
+
+    app = web.Application()
+    app.router.add_get("/metrics", metrics)
+    app.router.add_post("/v1/completions", completions)
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    async with TestServer(app) as server:
+        args = parser.parse_args(
+            [
+                f"--base-url={str(server.make_url('')).rstrip('/')}",
+                "--model=stub",
+                "--dataset-name=custom",
+                f"--dataset-path={dataset}",
+                "--skip-tokenizer-init",
+                "--num-prompts=1",
+                "--ready-check-timeout-sec=0",
+                "--save-result",
+                f"--result-filename={result}",
+            ]
+        )
+        returned = await main_async(args)
+
+    key = "spec_decode_per_position_acceptance_rates"
+    assert math.isnan(returned[key][2])
+    saved = json.loads(result.read_text(), parse_constant=pytest.fail)
+    assert saved[key] == [0.5, 0.0, None]

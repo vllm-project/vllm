@@ -2596,13 +2596,20 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         assert file_name is not None, (
             "file_name must be set when save_result or append_result is enabled"
         )
+        export_result = result_json.copy()
+        key = "spec_decode_per_position_acceptance_rates"
+        if key in benchmark_result:
+            # Preserve undrafted positions as null without changing Python results.
+            export_result[key] = [
+                None if math.isnan(rate) else rate for rate in benchmark_result[key]
+            ]
         with open(
             file_name, mode="a+" if args.append_result else "w", encoding="utf-8"
         ) as outfile:
             # Append a newline.
             if args.append_result and outfile.tell() != 0:
                 outfile.write("\n")
-            json.dump(result_json, outfile)
-        save_to_pytorch_benchmark_format(args, result_json, file_name)
+            json.dump(export_result, outfile)
+        save_to_pytorch_benchmark_format(args, export_result, file_name)
 
     return result_json
