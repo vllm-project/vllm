@@ -3080,7 +3080,9 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
         _make_qsa_hybrid_kv_cache_config(), cache_hit_alignment_tokens=400
     )
 
-    def connector(role=KVConnectorRole.WORKER, **extra):
+    def connector(
+        role=KVConnectorRole.WORKER, cls=store_connector.MooncakeStoreConnector, **extra
+    ):
         engine = create_test_vllm_config(
             cache_config=CacheConfig(prefix_match_unit=400),
             kv_transfer_config=KVTransferConfig(
@@ -3095,7 +3097,7 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
             patch("zmq.Context"),
             patch.object(threading.Thread, "start"),
         ):
-            return store_connector.MooncakeStoreConnector(engine, role, kv_config)
+            return cls(engine, role, kv_config)
 
     for extra in ({}, {"advertise_store_lookup_layout": "true"}):
         assert connector(**extra).get_handshake_metadata() is None
@@ -3129,6 +3131,16 @@ def test_store_lookup_handshake(tmp_path, monkeypatch, dist_init):
     ]
     scheduler.set_xfer_handshake_metadata_pp_aware({(1, 0): metadata})
     assert report(hash_block_size=400, partial_hash_hits=True) == {}
+
+    class CustomStore(store_connector.MooncakeStoreConnector):
+        def set_xfer_handshake_metadata(self, metadata):
+            self.received = metadata
+
+    custom = connector(KVConnectorRole.SCHEDULER, CustomStore)
+    custom.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
+    assert custom.received == {0: metadata}
+    custom_worker = connector(cls=CustomStore, advertise_store_lookup_layout=True)
+    assert custom_worker.get_handshake_metadata() is None
 
 
 def test_static_master():

@@ -265,6 +265,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
+        if type(self) is not MooncakeStoreConnector:
+            return super().set_xfer_handshake_metadata_pp_aware(metadata)
         owner = metadata.get((0, 0))
         extra = self._kv_transfer_config.kv_connector_extra_config
         self._lookup_metadata = None
@@ -421,6 +423,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.get_mem_pool_context()
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
+        if type(self) is not MooncakeStoreConnector:
+            return super().get_handshake_metadata()
         worker = self.connector_worker
         return worker.lookup_metadata if worker and worker.store is not None else None
 
