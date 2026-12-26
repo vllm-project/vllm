@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 from vllm.logger import init_logger
 
@@ -326,6 +327,26 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+
+
+@dataclass
+class NixlConnectorWorkerMetadata(KVConnectorWorkerMetadata):
+    """Which decoders renewed the leases of requests held for a remote read."""
+
+    # All ranks of a decoder heartbeat for all requests it waits for, each under
+    # its own NIXL agent name. The smallest name stands for the decoder.
+    decoders: dict[ReqId, str] = field(default_factory=dict)
+
+    def add(self, req_id: ReqId, agent_name: str) -> None:
+        self.decoders[req_id] = min(agent_name, self.decoders.get(req_id, agent_name))
+
+    def aggregate(
+        self, other: KVConnectorWorkerMetadata
+    ) -> "NixlConnectorWorkerMetadata":
+        assert isinstance(other, NixlConnectorWorkerMetadata)
+        for req_id, agent_name in other.decoders.items():
+            self.add(req_id, agent_name)
+        return self
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):

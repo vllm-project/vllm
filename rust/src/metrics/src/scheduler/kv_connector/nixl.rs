@@ -5,7 +5,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineLabels, Histogram, HistogramFamily, U64Counter};
+use crate::{EngineLabels, Histogram, HistogramFamily, U64Counter, U64Gauge};
 
 /// NIXL connector transfer telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -33,6 +33,12 @@ pub struct NixlStats {
     /// Declined expired-read counter increments collected since the previous update.
     #[serde(default)]
     pub num_declined_expired_reads: Vec<u64>,
+    /// Snapshots of the finished requests held for a remote read; the last one counts.
+    #[serde(default)]
+    pub pinned_requests: Vec<u64>,
+    /// Snapshots of the blocks those requests hold; the last one counts.
+    #[serde(default)]
+    pub pinned_blocks: Vec<u64>,
 }
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
@@ -91,6 +97,8 @@ pub(super) struct NixlMetrics {
     num_kv_expired_reqs: Family<EngineLabels, U64Counter>,
     num_notifications_after_expiry: Family<EngineLabels, U64Counter>,
     num_declined_expired_reads: Family<EngineLabels, U64Counter>,
+    pinned_requests: Family<EngineLabels, U64Gauge>,
+    pinned_blocks: Family<EngineLabels, U64Gauge>,
 }
 
 impl NixlMetrics {
@@ -171,6 +179,21 @@ impl NixlMetrics {
             num_declined_expired_reads.clone(),
         );
 
+        let pinned_requests = Family::default();
+        registry.register(
+            "vllm:nixl_pinned_requests",
+            "Number of finished requests whose KV blocks are held for a remote read.",
+            pinned_requests.clone(),
+        );
+
+        let pinned_blocks = Family::default();
+        registry.register(
+            "vllm:nixl_pinned_blocks",
+            "Number of GPU KV cache blocks held for remote reads. A block shared by several \
+             finished requests counts once.",
+            pinned_blocks.clone(),
+        );
+
         Self {
             xfer_time_seconds,
             post_time_seconds,
@@ -181,6 +204,8 @@ impl NixlMetrics {
             num_kv_expired_reqs,
             num_notifications_after_expiry,
             num_declined_expired_reads,
+            pinned_requests,
+            pinned_blocks,
         }
     }
 
@@ -221,5 +246,14 @@ impl NixlMetrics {
         self.num_declined_expired_reads
             .get_or_create(labels)
             .inc_by(stats.num_declined_expired_reads.iter().sum());
+        for (family, snapshots) in [
+            (&self.pinned_requests, &stats.pinned_requests),
+            (&self.pinned_blocks, &stats.pinned_blocks),
+        ] {
+            let gauge = family.get_or_create(labels);
+            if let Some(value) = snapshots.last() {
+                gauge.set(*value);
+            }
+        }
     }
 }

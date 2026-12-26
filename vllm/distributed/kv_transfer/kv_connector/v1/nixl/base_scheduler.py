@@ -28,8 +28,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HeartbeatInfo,
     NixlConnectorMetadata,
+    NixlConnectorWorkerMetadata,
     NixlHandshakePayload,
     ReqId,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
+    NixlKVConnectorStats,
+    PinnedBlocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
@@ -133,6 +138,7 @@ class NixlBaseConnectorScheduler:
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
+        self._pinned_blocks = PinnedBlocks()
         self._reqs_in_batch: set[ReqId] = set()
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
@@ -694,6 +700,16 @@ class NixlBaseConnectorScheduler:
         """Stop heartbeating for requests whose KV transfer completed."""
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+        if (meta := connector_output.kv_connector_worker_meta) is not None:
+            assert isinstance(meta, NixlConnectorWorkerMetadata)
+            for req_id, decoder in meta.decoders.items():
+                self._pinned_blocks.set_decoder(req_id, decoder)
+        # Sent, or the lease expired.
+        for req_id in connector_output.finished_sending or ():
+            self._pinned_blocks.remove(req_id)
+
+    def get_kv_connector_stats(self) -> NixlKVConnectorStats | None:
+        return self._pinned_blocks.take_stats()
 
     def has_pending_push_work(self) -> bool:
         return False

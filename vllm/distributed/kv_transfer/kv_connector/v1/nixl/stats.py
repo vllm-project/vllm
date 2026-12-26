@@ -3,6 +3,8 @@
 """Stats and Prometheus metrics for the NIXL connector."""
 
 import copy
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.metrics.utils import create_metric_per_engine
 
 if TYPE_CHECKING:
@@ -43,6 +46,10 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
             "num_declined_expired_reads": [],
+            # Snapshots of what finished requests hold; only the last one counts.
+            "pinned_requests": [],
+            "pinned_blocks": [],
+            "pinned_blocks_top_decoder": [],
         }
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
@@ -78,6 +85,12 @@ class NixlKVConnectorStats(KVConnectorStats):
         """Record a remote read declined because the remote's lease ran out."""
         self.data["num_declined_expired_reads"].append(1)
 
+    def set_pinned(self, num_requests: int, num_blocks: int, num_top_decoder: int):
+        """Report what finished requests hold for a remote read now."""
+        self.data["pinned_requests"] = [num_requests]
+        self.data["pinned_blocks"] = [num_blocks]
+        self.data["pinned_blocks_top_decoder"] = [num_top_decoder]
+
     def clone_and_reset(self) -> "NixlKVConnectorStats":
         old = copy.copy(self)
         self.reset()
@@ -93,6 +106,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_kv_expired_reqs"]) == 0
             and len(self.data["num_notifications_after_expiry"]) == 0
             and len(self.data["num_declined_expired_reads"]) == 0
+            and len(self.data["pinned_requests"]) == 0
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
@@ -100,6 +114,8 @@ class NixlKVConnectorStats(KVConnectorStats):
             for k, v in other.data.items():
                 accumulator = self.data[k]
                 assert isinstance(accumulator, list)
+                if v and k.startswith("pinned_"):
+                    accumulator.clear()
                 accumulator.extend(v)
         return self
 
@@ -120,6 +136,9 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Num notifs after expiry": len(self.data["num_notifications_after_expiry"]),
             "Num declined expired reads": len(self.data["num_declined_expired_reads"]),
         }
+        if self.num_successful_transfers == 0 and not any(failure_counts.values()):
+            # Only pin snapshots, which are gauges: nothing happened to log.
+            return {}
         if self.num_successful_transfers == 0:
             # Timing / throughput stats only cover successful transfers. If
             # all requests in the interval were unsuccessful, the failure
@@ -165,6 +184,70 @@ class NixlKVConnectorStats(KVConnectorStats):
     @property
     def num_successful_transfers(self) -> int:
         return len(self.data["transfer_duration"])
+
+
+class PinnedBlocks:
+    """GPU blocks that finished requests hold until a remote instance has their
+    KV. Core frees them once the connector reports the request as sent."""
+
+    def __init__(self) -> None:
+        self._block_ids: dict[str, list[int]] = {}
+        # The decoder that each request waits for, once it is known.
+        self._decoders: dict[str, str] = {}
+        # How many of these requests hold each block, for all of them (None) and
+        # per decoder.
+        self._num_holders: defaultdict[str | None, Counter[int]] = defaultdict(Counter)
+        self._changed = False
+
+    def add(self, req_id: str, block_ids: Iterable[Iterable[int]]) -> None:
+        """Pin a request's blocks, given per KV cache group."""
+        pinned = [b for group in block_ids for b in group if b != NULL_BLOCK_ID]
+        self._block_ids[req_id] = pinned
+        self._num_holders[None].update(pinned)
+        self._changed = True
+
+    def set_decoder(self, req_id: str, decoder: str) -> None:
+        """Count a request's blocks for the decoder that renewed its lease."""
+        current = self._decoders.get(req_id)
+        # A smaller name of the same decoder may arrive later (see
+        # NixlConnectorWorkerMetadata).
+        if req_id not in self._block_ids or (current and current <= decoder):
+            return
+        if current:
+            self._release(req_id, current)
+        self._decoders[req_id] = decoder
+        self._num_holders[decoder].update(self._block_ids[req_id])
+        self._changed = True
+
+    def remove(self, req_id: str) -> None:
+        if req_id not in self._block_ids:
+            return
+        self._release(req_id, None)
+        if decoder := self._decoders.pop(req_id, None):
+            self._release(req_id, decoder)
+        del self._block_ids[req_id]
+        self._changed = True
+
+    def _release(self, req_id: str, decoder: str | None) -> None:
+        holders = self._num_holders[decoder]
+        for block_id in self._block_ids[req_id]:
+            holders[block_id] -= 1
+            if not holders[block_id]:
+                del holders[block_id]
+        if not holders:
+            del self._num_holders[decoder]
+
+    def take_stats(self) -> NixlKVConnectorStats | None:
+        """Return the current numbers if they changed since the last call."""
+        if not self._changed:
+            return None
+        self._changed = False
+        stats = NixlKVConnectorStats()
+        num_blocks = {decoder: len(h) for decoder, h in self._num_holders.items()}
+        num_total = num_blocks.pop(None, 0)
+        num_top_decoder = max(num_blocks.values(), default=0)
+        stats.set_pinned(len(self._block_ids), num_total, num_top_decoder)
+        return stats
 
 
 class NixlPromMetrics(KVConnectorPromMetrics):
@@ -304,6 +387,39 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_declined_expired_reads, self.per_engine_labelvalues
         )
 
+        gauge_nixl_pinned_requests = self._gauge_cls(
+            name="vllm:nixl_pinned_requests",
+            documentation="Number of finished requests whose KV blocks are held for "
+            "a remote read.",
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_nixl_pinned_requests = create_metric_per_engine(
+            gauge_nixl_pinned_requests, self.per_engine_labelvalues
+        )
+
+        gauge_nixl_pinned_blocks = self._gauge_cls(
+            name="vllm:nixl_pinned_blocks",
+            documentation="Number of GPU KV cache blocks held for remote reads. A "
+            "block shared by several finished requests counts once.",
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_nixl_pinned_blocks = create_metric_per_engine(
+            gauge_nixl_pinned_blocks, self.per_engine_labelvalues
+        )
+
+        gauge_nixl_pinned_blocks_top_decoder = self._gauge_cls(
+            name="vllm:nixl_pinned_blocks_top_decoder",
+            documentation="Number of the blocks in vllm:nixl_pinned_blocks that "
+            "wait for the decoder that holds the most.",
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_nixl_pinned_blocks_top_decoder = create_metric_per_engine(
+            gauge_nixl_pinned_blocks_top_decoder, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for prom_obj, list_item_key in zip(
             [
@@ -348,3 +464,11 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             for counter_item_key in counter_item_keys:
                 for list_item in transfer_stats_data[counter_item_key]:
                     counter_obj[engine_idx].inc(list_item)
+
+        for gauge_obj, snapshot_key in (
+            (self.gauge_nixl_pinned_requests, "pinned_requests"),
+            (self.gauge_nixl_pinned_blocks, "pinned_blocks"),
+            (self.gauge_nixl_pinned_blocks_top_decoder, "pinned_blocks_top_decoder"),
+        ):
+            if snapshots := transfer_stats_data[snapshot_key]:
+                gauge_obj[engine_idx].set(snapshots[-1])
