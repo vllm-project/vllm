@@ -852,6 +852,11 @@ def test_echoed_tool_call_with_quoted_end_marker_not_leaked(
             id="odd_unescaped_quote_with_embedded_end_marker",
         ),
         pytest.param(
+            f"write_file(text='don't use {TOOL_CALL_START} here')",
+            f"don't use {TOOL_CALL_START} here",
+            id="odd_unescaped_quote_with_embedded_start_marker",
+        ),
+        pytest.param(
             f'write_file(text="""Example: [f(x="a")]{TOOL_CALL_END} end""")',
             f'Example: [f(x="a")]{TOOL_CALL_END} end',
             id="triple_quoted_with_call_like_suffix_before_marker",

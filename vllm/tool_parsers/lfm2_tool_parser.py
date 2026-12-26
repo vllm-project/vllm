@@ -181,6 +181,16 @@ class Lfm2ToolParser(ToolParser):
                     return False
         return depth == 0
 
+    @staticmethod
+    def _spans_subsequent_block(candidate: str) -> bool:
+        """Whether `candidate` contains an end marker followed by another
+        start marker (indicating it bridges two separate tool-call blocks)."""
+        end_idx = candidate.find(TOOL_CALL_END)
+        return (
+            end_idx != -1
+            and TOOL_CALL_START in candidate[end_idx + len(TOOL_CALL_END) :]
+        )
+
     @classmethod
     def _parse_tool_call_module(
         cls, tool_text: str, *, allow_empty: bool = False
@@ -224,7 +234,13 @@ class Lfm2ToolParser(ToolParser):
             "'''",
             '"""',
         )
-        allow_nested_quote = not has_open_triple and TOOL_CALL_START not in stripped
+        # Never run nested-quote recovery across a prior
+        # `<|tool_call_end|>...<|tool_call_start|>` boundary (which would
+        # merge two separate blocks); a literal `<|tool_call_start|>` with no
+        # preceding `<|tool_call_end|>` stays eligible for quote recovery.
+        allow_nested_quote = not has_open_triple and not cls._spans_subsequent_block(
+            stripped
+        )
         escaped = escape_ctrl_chars_in_strings(normalize_leading_zero_ints(stripped))
         candidates: list[tuple[str, bool]] = [(escaped, False)]
         if allow_nested_quote:
@@ -278,7 +294,8 @@ class Lfm2ToolParser(ToolParser):
             # streaming still emits trailing prose instead of hanging.
             stripped = candidate.strip()
             if (
-                quote_state not in ("'''", '"""')
+                not cls._spans_subsequent_block(candidate)
+                and quote_state not in ("'''", '"""')
                 and contains_broken_string_literal(candidate)
                 and stripped.endswith("]")
                 and cls._has_balanced_brackets(stripped)
