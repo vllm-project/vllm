@@ -41,7 +41,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
+    HasInnerState,
+    IsHybrid,
+    SupportsEagle3,
+    SupportsPP,
+)
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
@@ -49,7 +55,12 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 
 from .attention import BailingMoeV3MLAAttention
 from .kda import BailingMoeV3KimiDeltaAttention
@@ -57,16 +68,7 @@ from .quantization import (
     _configure_ling_fp8_quant_config,
     _get_block_fp8_mlp_padded_intermediate_size,
 )
-from .weights import load_bailing_weights, make_expert_mapping
-
-
-def _is_kda_layer(
-    layer_idx: int, layer_group_size: int, num_hidden_layers: int
-) -> bool:
-    return not (
-        (layer_idx + 1) % layer_group_size == 0
-        or layer_idx >= num_hidden_layers // layer_group_size * layer_group_size
-    )
+from .weights import load_bailing_weights, make_expert_mapping, merge_ling_mla_weights
 
 
 def _get_kda_state_shape_for_config(
@@ -219,13 +221,13 @@ class BailingMoeV3DecoderLayer(nn.Module):
         model_config: ModelConfig | None = None,
         cache_config: CacheConfig | None = None,
         num_speculative_tokens: int = 0,
+        topk_indices_buffer: torch.Tensor | None = None,
+        index_group_builder=None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
-        self.is_kda_layer = _is_kda_layer(
-            layer_id, config.layer_group_size, config.num_hidden_layers
-        )
+        self.is_kda_layer = config.layer_types[layer_id] == "linear_attention"
         if self.is_kda_layer:
             self.self_attn = BailingMoeV3KimiDeltaAttention(
                 config,
@@ -243,6 +245,8 @@ class BailingMoeV3DecoderLayer(nn.Module):
                 layer_id=layer_id,
                 prefix=f"{prefix}.self_attn",
                 cache_config=cache_config,
+                topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
             )
 
         if config.num_experts is not None and layer_id >= config.first_k_dense_replace:
@@ -289,7 +293,7 @@ class BailingMoeV3DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-class BailingMoeV3Model(nn.Module):
+class BailingMoeV3Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -316,6 +320,22 @@ class BailingMoeV3Model(nn.Module):
         else:
             self.word_embeddings = PPMissingLayer()
 
+        self.topk_indices_buffer = None
+        index_group_builder = None
+        if getattr(config, "index_topk", None) is not None:
+            ratio = getattr(config, "index_compress_ratio", 1)
+            width = (config.index_topk + ratio - 1 + 127) // 128 * 128
+            self.topk_indices_buffer = torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                width,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            index_group_builder = SparseMLAIndexGroupBuilder(
+                self.topk_indices_buffer,
+                max_decode_rows=get_sparse_mla_index_group_max_rows(vllm_config),
+            )
+
         def layer_fn(prefix: str):
             layer_idx = int(prefix.split(".")[-1])
             return BailingMoeV3DecoderLayer(
@@ -326,6 +346,8 @@ class BailingMoeV3Model(nn.Module):
                 model_config=model_config,
                 cache_config=cache_config,
                 num_speculative_tokens=num_speculative_tokens,
+                topk_indices_buffer=self.topk_indices_buffer,
+                index_group_builder=index_group_builder,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -350,7 +372,7 @@ class BailingMoeV3Model(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         if get_pp_group().is_first_rank:
             hidden_states = (
                 self.word_embeddings(input_ids)
@@ -363,25 +385,40 @@ class BailingMoeV3Model(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        for layer in self.layers[self.start_layer : self.end_layer]:
-            hidden_states, residual = layer(hidden_states, positions, residual)
+        aux_hidden_states: list[torch.Tensor] = []
+        self._maybe_add_hidden_state(
+            aux_hidden_states, self.start_layer, hidden_states, residual
+        )
+        for layer_idx in range(self.start_layer, self.end_layer):
+            hidden_states, residual = self.layers[layer_idx](
+                hidden_states, positions, residual
+            )
+            self._maybe_add_hidden_state(
+                aux_hidden_states, layer_idx + 1, hidden_states, residual
+            )
 
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
-            )
+            output = {"hidden_states": hidden_states, "residual": residual}
+            if aux_hidden_states:
+                output.update(self.pack_local_aux_hidden_states(aux_hidden_states))
+            return IntermediateTensors(output)
         if residual is not None:
             hidden_states, _ = self.norm(hidden_states, residual)
         else:
             hidden_states = self.norm(hidden_states)
+        if self.aux_hidden_state_layers:
+            return hidden_states, aux_hidden_states
         return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return make_expert_mapping(self, self.config.num_experts)
 
 
-class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
+class BailingMoeV3ForCausalLM(
+    nn.Module, HasInnerState, IsHybrid, SupportsPP, SupportsEagle3
+):
     hf_to_vllm_mapper = WeightsMapper(
+        weights_transforms=[merge_ling_mla_weights],
         orig_to_new_substr={".attention.": ".self_attn."},
         orig_to_new_prefix={"attention.": "self_attn."},
     )
@@ -426,7 +463,7 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -5409,6 +5409,7 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                 let lora: LoraRequest =
                     rmpv::ext::from_value(Value::Array(lora.to_vec())).expect("decode lora");
                 assert!(lora.load_inplace, "the reload itself carries load_inplace");
+                assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
             })(dealer, push)
             .await;
 
@@ -5424,10 +5425,12 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
             .await;
 
             assert_adapter_a_lora_request(&request);
+            let lora = request.lora_request.as_ref().expect("lora request");
             assert!(
-                !request.lora_request.as_ref().expect("lora request").load_inplace,
+                !lora.load_inplace,
                 "a generate request must not make the engine reload the adapter"
             );
+            assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
         })
     })
     .await;
@@ -5442,7 +5445,8 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                     json!({
                         "lora_name": "adapter-a",
                         "lora_path": "org/adapter-a",
-                        "load_inplace": true
+                        "load_inplace": true,
+                        "lora_version": "step-1"
                     })
                     .to_string(),
                 ))
@@ -15022,6 +15026,39 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
     );
 }
 
+/// Python passes a null `kwargs` on, and the engine reads it as no arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn collective_rpc_route_takes_null_kwargs_as_no_arguments() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility payload");
+            let array = payload.as_array().expect("utility payload array");
+            let call_id = array[1].as_u64().expect("call id");
+
+            assert_eq!(array[2], Value::from("collective_rpc"));
+            assert_eq!(
+                array[3],
+                Value::Array(vec![
+                    Value::from("check"),
+                    Value::Nil,
+                    Value::Array(vec![]),
+                    Value::Map(vec![]),
+                ])
+            );
+            send_outputs(push, utility_outputs(call_id, utility_result_value(((),)))).await;
+        })
+    })
+    .await;
+
+    let body = json!({"method": "check", "kwargs": null});
+    let (status, response) = post_json(&mut app, "/collective_rpc", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(response, json!({"results": [null]}));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn sleep_route_uses_python_compatible_default_query_values() {
@@ -15577,10 +15614,10 @@ async fn is_sleeping_route_returns_json_payload() {
 async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
     let (chat, engine_task) = test_chat_with_engine_handle().await;
     let app = build_router_with_gates(
-        Arc::new(AppState::new(
-            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-            chat,
-        )),
+        Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_engine_core_client(),
+        ),
         RouteGates::default(),
     );
 
@@ -15599,6 +15636,7 @@ async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
         ("POST", "/reset_encoder_cache"),
         ("POST", "/init_weight_transfer_engine"),
         ("POST", "/shutdown_weight_transfer_engine"),
+        ("POST", "/stage_weights"),
         ("POST", "/start_weight_update"),
         ("POST", "/start_draft_weight_update"),
         ("POST", "/update_weights"),
@@ -15681,8 +15719,8 @@ impl Llm for UnavailableLlm {
         })
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -15769,8 +15807,8 @@ impl Llm for StreamErrorLlm {
             .collect())
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
-        Ok(())
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<usize> {
+        Ok(0)
     }
 
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
@@ -17127,7 +17165,11 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn start_profile_route_sends_expected_utility_call() {
-    for content_type in [None, Some("application/json")] {
+    for (content_type, request_body) in [
+        (None, ""),
+        (Some("application/json"), ""),
+        (Some("application/json"), "null"),
+    ] {
         let (app, engine_task) = test_profiling_app_with_engine_script(|dealer, push| {
             boxed_test_future(async move {
                 let start = profile_start_without_overrides();
@@ -17143,7 +17185,7 @@ async fn start_profile_route_sends_expected_utility_call() {
         }
         let response = app
             .clone()
-            .call(request.body(Body::empty()).expect("build request"))
+            .call(request.body(Body::from(request_body)).expect("build request"))
             .await
             .expect("call app");
 
@@ -17152,7 +17194,7 @@ async fn start_profile_route_sends_expected_utility_call() {
         assert_eq!(
             status,
             StatusCode::OK,
-            "{content_type:?}: {}",
+            "{content_type:?} {request_body:?}: {}",
             String::from_utf8_lossy(&body)
         );
         assert!(body.is_empty());
@@ -19993,7 +20035,7 @@ mod beam_search {
             Llm::generate_n(&self.llm, request, n).await
         }
 
-        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<usize> {
             if self.fail_abort {
                 return Err(vllm_llm::Error::Unavailable {
                     message: "engine abort failed".to_string(),
