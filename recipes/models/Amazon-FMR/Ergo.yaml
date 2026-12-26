@@ -71,6 +71,11 @@ features:
           - "--speculative-config"
           - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"ROCM_AITER_FA","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       mi355x: *rocm_dspark
+      mi300x: &ergo_mi300x_dspark
+        args:
+          - "--speculative-config"
+          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"ROCM_AITER_UNIFIED_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      mi325x: *ergo_mi300x_dspark
 
 opt_in_features: []
 hardware_opt_in_features:
@@ -201,6 +206,11 @@ hardware_overrides:
       # Selects the aiter W4A16 MXFP4 experts; without it MXFP4 MoE falls back
       # to the much slower dequantizing emulation.
       VLLM_ROCM_USE_AITER: "1"
+  mi300x: &ergo_mi300x_attention
+    extra_args:
+      - "--attention-backend"
+      - "ROCM_AITER_UNIFIED_ATTN"
+  mi325x: *ergo_mi300x_attention
 
 strategy_overrides: {}
 
@@ -986,15 +996,9 @@ presets:
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
-    # --draft-kv-pool is not in vLLM main yet.
-    remove_args: ["--draft-kv-pool"]
     args:
       - "--tensor-parallel-size"
       - "8"
-      - "--attention-backend"
-      - "ROCM_AITER_UNIFIED_ATTN"
-    json_args:
-      --speculative-config: { attention_backend: "ROCM_AITER_UNIFIED_ATTN" }
     env:
       VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ROCM_USE_AITER: "1"

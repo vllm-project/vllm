@@ -35,8 +35,10 @@ def _aiter_experts() -> tuple[str, str | None, dict] | None:
     """This GPU's AITER MXFP4 experts for Ergo, their activation format and the
     engine args both arms need."""
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx950, on_gfx1250
+        from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
 
+        if on_gfx942():
+            return "AiterW4A16Experts", None, {}
         if on_gfx950():
             return "ErgoAiterMxfp4Experts", None, {}
         if on_gfx1250():
@@ -51,7 +53,7 @@ def _aiter_experts() -> tuple[str, str | None, dict] | None:
 
 AITER_EXPERTS = _aiter_experts()
 pytestmark = pytest.mark.skipif(
-    AITER_EXPERTS is None, reason="gfx950 or gfx1250 ROCm only"
+    AITER_EXPERTS is None, reason="gfx942, gfx950 or gfx1250 ROCm only"
 )
 
 # amd_kernels' fused EP and its replicated shared expert run only with gfx950's
