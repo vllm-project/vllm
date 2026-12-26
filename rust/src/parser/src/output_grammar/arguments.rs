@@ -136,7 +136,9 @@ impl ValueOption<'_> {
             }
             OptionSource::Literal(_) => unreachable!("literal options are typed by their value"),
             OptionSource::Schema(schema) => match schema.get("pattern").and_then(Value::as_str) {
-                Some(pattern) => Format::regex(pattern),
+                Some(pattern) => Format::regex(
+                    super::pattern::normalize_unanchored_pattern(pattern).into_owned(),
+                ),
                 None => text(),
             },
             OptionSource::Any => text(),
@@ -602,7 +604,7 @@ mod tests {
                       tag `<arg key="mode" type="string">` `fast` `</arg>`
                       tag `<arg key="mode" type="integer">` json(1) `</arg>`
                   or
-                    tag `<arg key="q" type="string">` /[a-z]+/ `</arg>`
+                    tag `<arg key="q" type="string">` /[\s\S]*[a-z]+[\s\S]*/ `</arg>`
                     tag `<arg key="q" type="array">` json(string[]) `</arg>`
             "#]],
         );

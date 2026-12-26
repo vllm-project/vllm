@@ -20,6 +20,7 @@ use xgrammar_structural_tag::{
 use crate::tool::Tool;
 
 pub mod arguments;
+pub(crate) mod pattern;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
 
@@ -47,7 +48,8 @@ pub struct BuiltOutputGrammar {
 
 impl BuiltOutputGrammar {
     /// A grammar that covers reasoning and everything after it.
-    pub fn from_token_zero(format: Format) -> Self {
+    pub fn from_token_zero(mut format: Format) -> Self {
+        pattern::normalize_format_patterns(&mut format);
         Self {
             format,
             coverage: GrammarCoverage::FromTokenZero,
@@ -55,7 +57,8 @@ impl BuiltOutputGrammar {
     }
 
     /// A grammar that covers only the output emitted after reasoning ends.
-    pub fn final_output_only(format: Format) -> Self {
+    pub fn final_output_only(mut format: Format) -> Self {
+        pattern::normalize_format_patterns(&mut format);
         Self {
             format,
             coverage: GrammarCoverage::FinalOutputOnly,
