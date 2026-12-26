@@ -280,6 +280,15 @@ kv_hints = KvHintsEnvelope(
 
 `vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
 
+### When to send the hints
+
+A `cpu.retain` on every request gains nothing by itself. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so the new chunks of a running request are even evicted before the leased ones. The gain comes from telling the tier which sessions are over:
+
+- Send `cpu.retain` with every turn of a session, under the session's `lease_id`.
+- Send `cpu.invalidate` with that `lease_id` once the session has ended or has compacted its context. You often know that only from its last response, so any later request can carry it. Only the CPU copy is dropped: with secondary tiers, a session that comes back after all is loaded from there. Without them, send `cpu.release` if it may come back, and its chunks stay until a store needs the room.
+- If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller.
+- Set `ttl_s` longer than the wait for the next turn. It also has to be longer than an unretained chunk stays in the tier, which `vllm:kv_offload_cpu_chunk_lifetime_seconds` shows for `reason="eviction"` (see [CPU chunk eviction metrics](#cpu-chunk-eviction-metrics)). A lease that ends sooner changes nothing.
+
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.

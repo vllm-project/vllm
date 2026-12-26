@@ -5038,6 +5038,42 @@ def test_promotion_preserves_prefix_under_pressure():
     assert out.evicted_keys == [tail]
 
 
+def test_tiering_lease_invalidate_keeps_the_storage_copy(manager_lock):
+    """`cpu.invalidate` drops a lease's chunks from the CPU tier only."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=_mock_mmap_region(2)
+    )
+    secondary = ExampleSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="example",
+    )
+    manager = TieringOffloadingManager(
+        lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
+    )
+    keys = to_keys([1])
+
+    def request(req_id: str, action_type: str) -> ReqContext:
+        action = KvHintAction("a", action_type, "1.0", {"lease_id": "session"})
+        ctx = ReqContext(req_id, kv_hints=KvHintsEnvelope("0.1", req_id, [action]))
+        manager.on_new_request(ctx)
+        return ctx
+
+    turn = request("turn", "cpu.retain")
+    assert manager.prepare_store(keys, [16], turn, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(keys, [16], turn, trigger=StoreTrigger.ON_COMPUTE)
+    secondary.drain_jobs()
+    manager.on_schedule_end(ScheduleEndContext((), (), ()))
+    manager.on_request_finished(turn)
+    assert manager.primary_tier.lookup(keys, turn) == [LookupResult.HIT]
+
+    end = request("end", "cpu.invalidate")
+    assert manager.primary_tier.lookup(keys, end) == [LookupResult.MISS]
+    # A session that comes back can still be promoted from storage.
+    assert manager.lookup(keys, end) == [LookupResult.HIT_PENDING]
+    secondary.shutdown()
+
+
 def test_tiering_request_invalidate_keeps_promoted_keys():
     mgr, sec = _make_hint_tiering(2)
     step = ScheduleEndContext(
