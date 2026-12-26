@@ -334,6 +334,10 @@ class MambaAttnHybridForCausalLM(Qwen3DSparkForCausalLM):
     speculator_config_class = MambaAttnHybridSpeculatorConfig
     model_cls = MambaAttnHybridModel
 
+    def process_weights_after_loading(self) -> None:
+        # H-Spec reads the target cache and needs no DFlash context projections.
+        return
+
     def attention_layers(self) -> list[AttentionLayer]:
         return [
             layer for layer in self.model.layers if isinstance(layer, AttentionLayer)
