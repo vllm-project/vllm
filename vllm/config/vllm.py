@@ -922,7 +922,7 @@ class VllmConfig:
             and model_config.enable_sleep_mode
             and model_config.sleep_mode_backend == "cumem"
             and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            and current_platform.is_cuda_alike()
+            and current_platform.is_sleep_mode_graph_offload_available()
         )
 
     def _uses_breakable_cudagraph_by_default(self) -> bool:
@@ -2696,7 +2696,7 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
-        if self.use_cumem_cudagraph_pool:
+        if current_platform.is_cuda_alike() and self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
             if value != "0":

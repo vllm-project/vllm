@@ -69,18 +69,4 @@ class MemAllocator(Protocol):
 
 
 def get_mem_allocator_instance() -> MemAllocator:
-    if current_platform.is_cuda_alike():
-        from vllm.device_allocator.cumem import CuMemAllocator
-
-        return CuMemAllocator.get_instance()
-
-    if current_platform.is_xpu():
-        from vllm.device_allocator.xpumem import XpuMemAllocator
-
-        return XpuMemAllocator.get_instance()
-
-    raise RuntimeError(
-        "Sleep mode allocator is not available on platform "
-        f"{type(current_platform).__name__} "
-        f"(device_type={current_platform.device_type})."
-    )
+    return current_platform.get_mem_allocator_instance()
