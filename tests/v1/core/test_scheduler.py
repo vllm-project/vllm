@@ -18,6 +18,7 @@ from vllm.config import (
     KVTransferConfig,
     LoRAConfig,
     ModelConfig,
+    MultiModalConfig,
     ParallelConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -11686,3 +11687,378 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def _add_running_metadata_only_mm_request(
+    scheduler: Scheduler,
+    request: Request,
+) -> None:
+    """Place a metadata-only MM request directly into RUNNING as if its prompt
+    KV blocks were already transferred to a KV consumer."""
+    for feature in request.mm_features:
+        feature.data = None
+        feature.is_metadata_only = True
+    scheduler.requests[request.request_id] = request
+    request.status = RequestStatus.RUNNING
+    blocks = scheduler.kv_cache_manager.allocate_slots(request, request.num_tokens)
+    assert blocks is not None
+    request.num_computed_tokens = request.num_tokens
+    request.append_output_token_ids(1)
+    scheduler.running.append(request)
+
+
+def test_preemption_prefers_recomputable_over_metadata_only_mm_fcfs():
+    """On a KV consumer with `allow_missing_mm_embeddings`, FCFS preemption
+    should prefer a locally recomputable text request over a trailing
+    metadata-only multimodal request."""
+    # 3 usable blocks (block 0 is null): text_req uses 1 block, mm_req uses 1,
+    # leaving 1 block; when both need a new block, one must be preempted.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=4,
+        enable_prefix_caching=False,
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+
+    (text_req,) = create_requests(1, num_tokens=16)
+    text_req.request_id = "text_0"
+    (mm_req,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_1"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_req.request_id = "mm_1"
+
+    scheduler.add_request(text_req)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"text_0": 16}
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(req_ids=["text_0"], sampled_token_ids=[[1]]),
+    )
+
+    _add_running_metadata_only_mm_request(scheduler, mm_req)
+    assert [r.request_id for r in scheduler.running] == ["text_0", "mm_1"]
+
+    # Both requests are at 16 computed tokens and need a 2nd block, but only 1
+    # free block remains. `text_0` should be preempted instead of `mm_1`.
+    out = scheduler.schedule()
+    assert "mm_1" in out.num_scheduled_tokens
+    assert "text_0" not in out.num_scheduled_tokens
+    assert text_req.status == RequestStatus.PREEMPTED
+    assert mm_req.status == RequestStatus.RUNNING
+    assert [r.request_id for r in scheduler.running] == ["mm_1"]
+
+
+def test_preemption_rolls_back_already_scheduled_recomputable_victim_fcfs():
+    """When FCFS selects an earlier recomputable victim that was already
+    scheduled in the same step, its tokens and blocks must be rolled back."""
+    # 4 usable blocks (block 0 is null): after the warm-up step, mm_0 holds 2
+    # blocks (17 tokens), text_1 holds 1 block (10 tokens), and mm_2 holds 1
+    # block (16 tokens) so all 4 usable blocks are full. In the next step,
+    # mm_0 and text_1 fit within their existing blocks, then mm_2 needs a new
+    # block and must preempt and roll back text_1.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=5,
+        enable_prefix_caching=False,
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+
+    (mm_0,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_0"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_0.request_id = "mm_0"
+    (text_1,) = create_requests(1, num_tokens=10)
+    text_1.request_id = "text_1"
+    (mm_2,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_2"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_2.request_id = "mm_2"
+
+    _add_running_metadata_only_mm_request(scheduler, mm_0)
+    scheduler.add_request(text_1)
+    out = scheduler.schedule()
+    assert set(out.num_scheduled_tokens.keys()) == {"mm_0", "text_1"}
+    # Now mm_0 holds 2 blocks (17 tokens), text_1 holds 1 block (10 tokens).
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["mm_0", "text_1"],
+            sampled_token_ids=[[2], [3]],
+        ),
+    )
+    # Add mm_2 holding 1 block (16 tokens): all 4 usable blocks are now full.
+    _add_running_metadata_only_mm_request(scheduler, mm_2)
+    assert [r.request_id for r in scheduler.running] == ["mm_0", "text_1", "mm_2"]
+
+    # Step: mm_0 fits in block 2, text_1 fits in block 1 (already scheduled!),
+    # then mm_2 needs a new block -> preempts text_1 and rolls it back.
+    out = scheduler.schedule()
+    assert set(out.num_scheduled_tokens.keys()) == {"mm_0", "mm_2"}
+    assert text_1.status == RequestStatus.PREEMPTED
+    assert text_1 in scheduler.waiting
+    assert text_1.request_id not in out.scheduled_cached_reqs.req_ids
+    assert [r.request_id for r in scheduler.running] == ["mm_0", "mm_2"]
+
+
+def test_preemption_self_preempts_recomputable_victim_fcfs():
+    """When FCFS has 0 free blocks and the leading recomputable request
+    preempts itself, scheduling must continue to the remaining metadata-only
+    MM request."""
+    # 2 usable blocks (block 0 is null): text_0 and mm_1 each hold 1 block
+    # (16 tokens), leaving 0 free blocks. At req_index=0, text_0 needs a 2nd
+    # block, selects and preempts itself, and frees its block so mm_1 runs.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=3,
+        enable_prefix_caching=False,
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+
+    (text_req,) = create_requests(1, num_tokens=16)
+    text_req.request_id = "text_0"
+    (mm_req,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_1"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_req.request_id = "mm_1"
+
+    scheduler.add_request(text_req)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(req_ids=["text_0"], sampled_token_ids=[[1]]),
+    )
+    _add_running_metadata_only_mm_request(scheduler, mm_req)
+    assert [r.request_id for r in scheduler.running] == ["text_0", "mm_1"]
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"mm_1": 1}
+    assert text_req.status == RequestStatus.PREEMPTED
+    assert text_req in scheduler.waiting
+    assert mm_req.status == RequestStatus.RUNNING
+    assert [r.request_id for r in scheduler.running] == ["mm_1"]
+
+
+def test_preemption_prefers_recomputable_over_metadata_only_mm_priority():
+    """Under PRIORITY scheduling, a recomputable request should still be
+    preempted before a non-recomputable metadata-only MM request."""
+    scheduler = create_scheduler_with_priority(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=4,
+        enable_prefix_caching=False,
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+
+    (text_req,) = create_requests(1, num_tokens=16)
+    text_req.request_id = "text_high_prio"
+    text_req.priority = 0
+    (mm_req,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_low"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_req.request_id = "mm_low_prio"
+    mm_req.priority = 10
+
+    scheduler.add_request(text_req)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(req_ids=["text_high_prio"], sampled_token_ids=[[1]]),
+    )
+    _add_running_metadata_only_mm_request(scheduler, mm_req)
+
+    out = scheduler.schedule()
+    assert "mm_low_prio" in out.num_scheduled_tokens
+    assert "text_high_prio" not in out.num_scheduled_tokens
+    assert text_req.status == RequestStatus.PREEMPTED
+    assert mm_req.status == RequestStatus.RUNNING
+
+
+def test_preemption_falls_back_when_all_running_are_metadata_only_mm():
+    """When every running request has metadata-only MM inputs, preemption
+    falls back to the standard victim rather than stalling."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=4,
+        enable_prefix_caching=False,
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+
+    (mm_0,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_a"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_0.request_id = "mm_0"
+    (mm_1,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_b"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_1.request_id = "mm_1"
+
+    _add_running_metadata_only_mm_request(scheduler, mm_0)
+    _add_running_metadata_only_mm_request(scheduler, mm_1)
+
+    out = scheduler.schedule()
+    assert "mm_0" in out.num_scheduled_tokens
+    assert mm_1.status == RequestStatus.PREEMPTED
+    assert [r.request_id for r in scheduler.running] == ["mm_0"]
+
+
+def test_preemption_restores_encoder_evictions_on_fcfs_rollback():
+    """When FCFS rolls back an already-scheduled local-MM victim in the same
+    step, any encoder cache evictions triggered by that victim must be
+    restored."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=5,
+        enable_prefix_caching=False,
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+    scheduler.max_num_encoder_input_tokens = 12
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=12)
+    resolver = PlaceholderMetadataResolver(scheduler.vllm_config.model_config)
+    resolver._cache["image"] = {"image_grid_thw"}
+    scheduler._ec_metadata_resolver = resolver
+
+    manager = scheduler.encoder_cache_manager
+    (cached_req,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    manager.allocate(cached_req, 0)
+    manager.free(cached_req)
+    assert "mm_hash_cached" in manager.freeable
+    assert manager.num_free_slots == 4
+
+    (mm_0,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_0"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_0.request_id = "mm_0"
+    (local_mm_1,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_local"]],
+        mm_positions=[[PlaceholderRange(offset=8, length=8)]],
+    )
+    local_mm_1.request_id = "local_mm_1"
+    (mm_2,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_2"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_2.request_id = "mm_2"
+
+    # mm_0 uses 2 blocks (17 tokens), local_mm_1 uses 1 block (4 computed tokens,
+    # encoder input at [8, 16) still pending), mm_2 uses 1 block (16 tokens):
+    # all 4 usable KV blocks are full.
+    _add_running_metadata_only_mm_request(scheduler, mm_0)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out, ModelRunnerOutput(req_ids=["mm_0"], sampled_token_ids=[[2]])
+    )
+
+    scheduler.requests[local_mm_1.request_id] = local_mm_1
+    local_mm_1.status = RequestStatus.RUNNING
+    blocks = scheduler.kv_cache_manager.allocate_slots(local_mm_1, 4)
+    assert blocks is not None
+    local_mm_1.num_computed_tokens = 4
+    scheduler.running.append(local_mm_1)
+
+    # Exercise the non-empty placeholder-metadata-only path (is_metadata_only is
+    # False, but `data` contains only placeholder metadata keys).
+    grid = MultiModalFieldElem(
+        data=torch.tensor([1, 10, 10]), field=MultiModalBatchedField()
+    )
+    mm_2.mm_features[0].data = MultiModalKwargsItem({"image_grid_thw": grid})
+    mm_2.mm_features[0].is_metadata_only = False
+    scheduler.requests[mm_2.request_id] = mm_2
+    mm_2.status = RequestStatus.RUNNING
+    blocks = scheduler.kv_cache_manager.allocate_slots(mm_2, mm_2.num_tokens)
+    assert blocks is not None
+    mm_2.num_computed_tokens = mm_2.num_tokens
+    mm_2.append_output_token_ids(1)
+    scheduler.running.append(mm_2)
+    assert [r.request_id for r in scheduler.running] == ["mm_0", "local_mm_1", "mm_2"]
+
+    # Step: mm_0 fits in block 2; local_mm_1 schedules its remaining prompt
+    # tokens and local encoder input (evicting `mm_hash_cached`); mm_2 needs a
+    # new block -> preempts and rolls back local_mm_1.
+    out = scheduler.schedule()
+    assert set(out.num_scheduled_tokens.keys()) == {"mm_0", "mm_2"}
+    assert local_mm_1.status == RequestStatus.PREEMPTED
+    assert "mm_hash_cached" in manager.cached
+    assert "mm_hash_cached" not in out.free_encoder_mm_hashes
+
+
+def test_preemption_default_guard_keeps_tail_victim_fcfs():
+    """When `allow_missing_mm_embeddings` is disabled, FCFS preemption keeps
+    its standard tail-victim behavior."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=4,
+        enable_prefix_caching=False,
+    )
+
+    (text_req,) = create_requests(1, num_tokens=16)
+    text_req.request_id = "text_0"
+    (mm_req,) = create_requests(
+        1,
+        num_tokens=16,
+        mm_hashes_list=[["mm_hash_1"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=8)]],
+    )
+    mm_req.request_id = "mm_1"
+
+    scheduler.add_request(text_req)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out, ModelRunnerOutput(req_ids=["text_0"], sampled_token_ids=[[1]])
+    )
+    _add_running_metadata_only_mm_request(scheduler, mm_req)
+
+    out = scheduler.schedule()
+    assert "text_0" in out.num_scheduled_tokens
+    assert mm_req.status == RequestStatus.PREEMPTED
+    assert [r.request_id for r in scheduler.running] == ["text_0"]

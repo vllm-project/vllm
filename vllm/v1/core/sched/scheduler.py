@@ -510,6 +510,7 @@ class Scheduler(SchedulerInterface):
         # is called once per scheduled step in FIFO order, so these stay in sync.
         self.sched_step_seq = 0
         self.processed_step_seq = 0
+        self._draining_preemption_victim: Request | None = None
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
@@ -837,6 +838,7 @@ class Scheduler(SchedulerInterface):
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
         running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
+        prefer_recomputable_victim = self._prefer_recomputable_preemption_victim()
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -872,11 +874,21 @@ class Scheduler(SchedulerInterface):
         )
 
         # First, schedule the RUNNING requests.
+        draining_victim = self._draining_preemption_victim
+        if draining_victim is not None and (
+            draining_victim.status != RequestStatus.RUNNING
+            or self._request_blocks_can_be_freed(draining_victim)
+        ):
+            self._draining_preemption_victim = draining_victim = None
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+
+            if request is draining_victim:
+                req_index += 1
+                continue
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -1008,20 +1020,26 @@ class Scheduler(SchedulerInterface):
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                    else:
-                        preempted_req = self.running[-1]
+                    preempted_req = self._select_preemption_victim(
+                        prefer_recomputable=prefer_recomputable_victim
+                    )
 
-                    if not self._request_blocks_can_be_freed(
-                        preempted_req
-                    ) or not self._connector_allows_preemption(preempted_req):
+                    if not self._connector_allows_preemption(preempted_req):
+                        break
+                    if not self._request_blocks_can_be_freed(preempted_req):
+                        if (
+                            prefer_recomputable_victim
+                            and preempted_req.request_id in num_scheduled_tokens
+                        ):
+                            # Let an earlier victim's in-flight writes drain
+                            # instead of extending its fence on every step.
+                            self._draining_preemption_victim = preempted_req
                         break
 
-                    if self.policy == SchedulingPolicy.PRIORITY:
+                    if (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or preempted_req is not self.running[-1]
+                    ):
                         preempted_encoder_inputs = scheduled_encoder_inputs.get(
                             preempted_req.request_id
                         )
@@ -1085,15 +1103,12 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
-                if (
-                    self.policy == SchedulingPolicy.PRIORITY
-                    and request.status == RequestStatus.PREEMPTED
-                ):
-                    # The request was the lowest-priority running request and
-                    # preempted itself. The requests after it have higher
-                    # priority and may still fit (it just freed its blocks);
-                    # it was removed from `self.running`, so `req_index`
-                    # already points at the next one.
+                if request.status == RequestStatus.PREEMPTED:
+                    # The request preempted itself (e.g., lowest-priority
+                    # running request or only recomputable victim). Remaining
+                    # requests after it may still fit now that it freed its
+                    # blocks; it was removed from `self.running`, so
+                    # `req_index` already points at the next one.
                     continue
                 if request.status == RequestStatus.RUNNING:
                     for input_id in new_cache_hits or ():
@@ -1153,7 +1168,10 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                     evictions,
                 )
-                if self.policy == SchedulingPolicy.PRIORITY and evictions:
+                if evictions and (
+                    self.policy == SchedulingPolicy.PRIORITY
+                    or prefer_recomputable_victim
+                ):
                     running_encoder_evictions[request_id] = evictions
 
         # Record the LoRAs of all running requests, including those not
@@ -2088,6 +2106,56 @@ class Scheduler(SchedulerInterface):
 
     def _connector_allows_preemption(self, request: Request) -> bool:
         return self.connector is None or self.connector.can_preempt(request.request_id)
+
+    def _has_non_recomputable_mm_inputs(self, request: Request) -> bool:
+        if not request.has_encoder_inputs:
+            return False
+        if self._ec_metadata_resolver is None:
+            self._ec_metadata_resolver = PlaceholderMetadataResolver(
+                self.vllm_config.model_config
+            )
+        return any(
+            not self._ec_metadata_resolver.has_encoder_input(feature)
+            for feature in request.mm_features
+        )
+
+    def _prefer_recomputable_preemption_victim(self) -> bool:
+        mm_config = self.vllm_config.model_config.multimodal_config
+        # On a KV consumer with `allow_missing_mm_embeddings` and no EC
+        # connector, preempting a metadata-only MM request forces it to fail on
+        # reschedule; prefer locally recomputable victims when available.
+        return (
+            mm_config is not None
+            and mm_config.allow_missing_mm_embeddings
+            and not self.is_encoder_decoder
+            and self.ec_connector is None
+        )
+
+    def _select_preemption_victim(self, *, prefer_recomputable: bool) -> Request:
+        if self.policy == SchedulingPolicy.PRIORITY:
+            if prefer_recomputable:
+                return max(
+                    self.running,
+                    key=lambda r: (
+                        not self._has_non_recomputable_mm_inputs(r),
+                        r.priority,
+                        r.arrival_time,
+                    ),
+                )
+            return max(
+                self.running,
+                key=lambda r: (r.priority, r.arrival_time),
+            )
+        if prefer_recomputable:
+            return next(
+                (
+                    r
+                    for r in reversed(self.running)
+                    if not self._has_non_recomputable_mm_inputs(r)
+                ),
+                self.running[-1],
+            )
+        return self.running[-1]
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
