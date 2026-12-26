@@ -182,7 +182,7 @@ def test_launch_widths_are_the_captured_decode_graphs(
     )
     captured = {
         d.num_tokens
-        for d in manager._capture_descs[CUDAGraphMode.FULL]
+        for d in manager.plan.capture_descs[CUDAGraphMode.FULL]
         if d.num_tokens <= runtime.MAX_ROWS
     }
     widths = runtime.launch_widths(config, decode_query_len)

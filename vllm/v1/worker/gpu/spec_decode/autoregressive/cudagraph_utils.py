@@ -70,9 +70,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             # K follows the unpadded scheduled request count, so one graph
             # size can need several widths.
             reachable = {
-                (desc, k)
-                for table in self._decode_descs.values()
-                for desc, k in zip(table, dense_schedule)
+                (self.plan.match(n, n, uniform_token_count=1, num_active_loras=0), k)
+                for n, k in enumerate(dense_schedule)
                 if k > 1
             }
             widths = sorted(set(dense_schedule), reverse=True)
@@ -83,7 +82,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                     for k in widths
                     if (desc, k) in reachable
                 ]
-                for mode, descs in self._capture_descs.items()
+                for mode, descs in self.plan.capture_descs.items()
             }
 
         def create_forward_fn(
