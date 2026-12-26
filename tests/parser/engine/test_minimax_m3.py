@@ -253,3 +253,46 @@ class TestStreaming:
 def test_adjust_request_keeps_special_tokens_skipped(parser, mock_request):
     mock_request.skip_special_tokens = True
     assert parser.adjust_request(mock_request).skip_special_tokens is True
+
+
+@pytest.mark.parametrize("properties", [[1], "x", None])
+def test_non_dict_tool_properties_does_not_crash(mock_request, properties):
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="create_order",
+                parameters={"type": "object", "properties": properties},
+            )
+        )
+    ]
+    parser = MinimaxM3Parser(make_mock_tokenizer({}), tools=tools)
+    assert parse_arguments(parser, mock_request, element("note", "hello")) == {
+        "note": "hello"
+    }
+
+
+@pytest.mark.parametrize("nested_properties", [[1], "x"])
+def test_non_dict_nested_object_properties_does_not_crash(
+    mock_request, nested_properties
+):
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="create_order",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "shipping": {
+                            "type": "object",
+                            "properties": nested_properties,
+                        }
+                    },
+                },
+            )
+        )
+    ]
+    parser = MinimaxM3Parser(make_mock_tokenizer({}), tools=tools)
+    params = element("shipping", element("zip", "10001"))
+    assert parse_arguments(parser, mock_request, params) == {
+        "shipping": {"zip": "10001"}
+    }

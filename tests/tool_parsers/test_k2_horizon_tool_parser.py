@@ -354,3 +354,40 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+@pytest.mark.parametrize("properties", [[1], "x", None])
+@pytest.mark.parametrize("tool_format", ["xml", "json"])
+def test_non_dict_tool_properties_does_not_crash(tokenizer, properties, tool_format):
+    request = ChatCompletionRequest(
+        model="k2-horizon",
+        messages=[{"role": "user", "content": "test"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            }
+        ],
+        chat_template_kwargs={"tool_call_format": tool_format},
+    )
+    call = (
+        _json_call("lookup", {"query": "Paris"})
+        if tool_format == "json"
+        else _xml_call("lookup", [("query", "Paris")])
+    )
+    output = _group(call)
+
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    result = parser.extract_tool_calls(output, request)
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "lookup"
+    assert json.loads(result.tool_calls[0].function.arguments) == {"query": "Paris"}
+
+    stream_parser = K2HorizonToolParser(tokenizer, request.tools)
+    content, calls = _collect_stream(stream_parser, request, output)
+    assert content == ""
+    assert calls == [("lookup", {"query": "Paris"})]
