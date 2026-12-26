@@ -354,16 +354,9 @@ class PoolsideV1ToolParser(ToolParser):
             # If we have a pending key, parse its value
             if self._pending_key is not None:
                 val_pos = self._buffer.find(self.arg_val_start)
-                next_key_pos = self._buffer.find(self.arg_key_start)
-                end_pos = self._buffer.find(self.tool_call_end_token)
-                if (
-                    next_key_pos != -1
-                    and (val_pos == -1 or next_key_pos < val_pos)
-                    and (end_pos == -1 or next_key_pos < end_pos)
-                ):
-                    # Drop a dangling value-less key when a newer `<arg_key>`
-                    # arrives before `<arg_value>`, matching `func_arg_regex`.
-                    self._buffer = self._buffer[next_key_pos:]
+                # Another key or the end of the call first: this key has no value.
+                skipped = self._buffer if val_pos == -1 else self._buffer[:val_pos]
+                if self.arg_key_start in skipped or self.tool_call_end_token in skipped:
                     self._pending_key = None
                     continue
                 if val_pos == -1:
@@ -452,12 +445,8 @@ class PoolsideV1ToolParser(ToolParser):
             if key_end == -1:
                 break
             key = self._buffer[len(self.arg_key_start) : key_end]
-            if self.arg_key_start in key:
-                # Duplicate opening `<arg_key>` before `</arg_key>`: keep the
-                # innermost key, matching `func_arg_regex`.
-                key = key.rsplit(self.arg_key_start, 1)[-1]
             self._buffer = self._buffer[key_end + len(self.arg_key_end) :]
-            self._pending_key = key
+            self._pending_key = key.rsplit(self.arg_key_start, 1)[-1]
             continue
 
         tool_calls = list(pending_deltas.values())
