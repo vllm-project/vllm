@@ -439,6 +439,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
       "csrc/moe/moe_permute_unpermute_op.cu"
       "csrc/fused_qknorm_rope_cache_kernel.cu"
+      "csrc/pinned_host_all_reduce.cu"
       "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
       "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
       "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")

@@ -268,6 +268,9 @@ def test_transport_requires_suspension_and_no_nvls(
             obj = CUDACheckpointExecutor(config)
             assert obj._checkpoint_flashinfer == fusion
             obj.shutdown()
+            monkeypatch.setenv("VLLM_ALLREDUCE_USE_PINNED_HOST", "1")
+            with pytest.raises(ValueError, match="VLLM_ALLREDUCE_USE_PINNED_HOST"):
+                CUDACheckpointExecutor(config)
         else:
             with pytest.raises(ValueError, match="NCCL checkpoint configuration"):
                 CUDACheckpointExecutor(config)

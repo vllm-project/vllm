@@ -738,6 +738,12 @@ class GroupCoordinator:
             maybe_aiter_ar_context,
         ):
             yield graph_capture_context
+        # Warmup forwards ran eagerly on the capture stream and may still be in
+        # flight. Order later work on the caller's stream (and streams that
+        # wait on it) after them: collectives that keep per-call device state
+        # must not overlap across streams.
+        if curr_stream != stream:
+            curr_stream.wait_stream(stream)
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """User-facing all-reduce function before we actually call the
