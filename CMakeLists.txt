@@ -779,6 +779,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
   )
 
+  # Qwen4Exp HyperConnection fused kernels (runtime capability dispatch).
+  optional_cuda_sources(qwen4_exp_hc_fused
+    ARCHS 7.5 8.0+PTX
+    SRCS "csrc/qwen4_exp/hc_fused.cu"
+    DEFINES VLLM_ENABLE_QWEN4_EXP_HC_FUSED=1
+  )
+
   optional_cuda_sources(hadacore
     ARCHS ${SM80_SM90_ARCHS}
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"

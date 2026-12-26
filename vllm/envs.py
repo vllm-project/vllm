@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine", "mori_io"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
+    VLLM_QWEN4_HC_FORCE_SCALAR: bool = False
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
@@ -1332,6 +1333,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         []
         if "VLLM_DISABLED_KERNELS" not in os.environ
         else os.environ["VLLM_DISABLED_KERNELS"].split(",")
+    ),
+    # Force the scalar BF16 fallback path in the fused Qwen4 HyperConnection
+    # kernels for testing parity on devices that also support the MMA path.
+    "VLLM_QWEN4_HC_FORCE_SCALAR": lambda: bool(
+        int(os.getenv("VLLM_QWEN4_HC_FORCE_SCALAR", "0"))
     ),
     # Selects hw-agnostic layers for HF transformer backend
     "VLLM_USE_HW_AGNOSTIC": lambda: (

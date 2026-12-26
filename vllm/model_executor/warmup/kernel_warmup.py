@@ -42,6 +42,7 @@ from vllm.model_executor.warmup.kimi_k3_triton_warmup import (
 )
 from vllm.model_executor.warmup.qwen4_exp_qsa_warmup import (
     qwen4_exp_qsa_triton_warmup,
+    qwen4_hc_fused_warmup,
 )
 from vllm.model_executor.warmup.qwen_triton_warmup import qwen_triton_warmup
 from vllm.model_executor.warmup.qwen_vl_triton_warmup import qwen_vl_triton_warmup
@@ -332,6 +333,17 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)
+    worker_device = getattr(worker, "device", None)
+    hc_device_index = (
+        worker_device.index
+        if worker_device is not None and worker_device.type == "cuda"
+        else None
+    )
+    qwen4_hc_fused_warmup(
+        device_index=hc_device_index,
+        model_dtype=worker.vllm_config.model_config.dtype,
+        model_config=worker.vllm_config.model_config,
+    )
     replayssm_lifecycle_warmup(worker.model_runner)
     if enable_jit_warmup and worker.vllm_config.cache_config.enable_prefix_caching:
         # Copy-on-write first copies blocks mid-serving.
