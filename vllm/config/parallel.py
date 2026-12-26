@@ -458,6 +458,9 @@ class ParallelConfig:
     TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank;
     it is the default without expert parallelism and opt-in with expert
     parallelism. Everywhere else the default is `dispatch-combine-overlap`."""
+    _dbo_schedule_derived: DBOSchedule | None = Field(default=None, repr=False)
+    """The `dbo_schedule` derived when it was unset, so that `replace()` derives it
+    again."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -1284,6 +1287,8 @@ class ParallelConfig:
             "_numa_bind_auto",
             # all2all_backend itself is hashed.
             "_all2all_backend_auto_one_sided",
+            # dbo_schedule itself is hashed.
+            "_dbo_schedule_derived",
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
@@ -1509,13 +1514,13 @@ class ParallelConfig:
         single_dp_rank_tp = (
             self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         )
-        if self.dbo_schedule is None:
+        if self.dbo_schedule in (None, self._dbo_schedule_derived):
             # TODO: Tune dbo_prefill_token_threshold and
             # dbo_decode_token_threshold before enabling all-reduce-overlap by
             # default for TP+EP on one DP rank. Keep the existing default
             # (dispatch-combine-overlap) for TP+EP until threshold tuning avoids
             # decode and short-prompt prefill regressions.
-            self.dbo_schedule = (
+            self.dbo_schedule = self._dbo_schedule_derived = (
                 "all-reduce-overlap"
                 if single_dp_rank_tp and not self.enable_expert_parallel
                 else "dispatch-combine-overlap"
@@ -1525,6 +1530,8 @@ class ParallelConfig:
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
                 "DP rank."
             )
+        else:
+            self._dbo_schedule_derived = None
 
         return self
 
