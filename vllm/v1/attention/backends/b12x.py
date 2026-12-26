@@ -148,6 +148,21 @@ def _is_b12x_fp8_kv_cache(kv_cache_dtype: str) -> bool:
     return kv_cache_dtype in _B12X_FP8_KV_CACHE_DTYPES
 
 
+class _B12xPlanSet:
+    """Plans shared by the b12x layers with the same geometry.
+
+    Plans hold no per-layer tensors: each `bind()` gets the layer's KV cache,
+    query and output. Plan-owned decode graph metadata is rewritten before each
+    use, so layers that run one after another on a stream can share one set.
+    """
+
+    def __init__(self) -> None:
+        self.decode_plans: dict[tuple[int, int], Any] = {}
+        self.verify_plans: dict[tuple[int, int], Any] = {}
+        self.extend_plans: dict[tuple[int, int, int], Any] = {}
+        self.scratch_nbytes = 0
+
+
 class B12xPagedAttentionBackend(AttentionBackend):
     """b12x paged attention backend for regular/GQA decoder layers."""
 
@@ -656,55 +671,35 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
             return plan
 
         self._create_extend_plan = _create_extend_plan
-        decode_scratch_envelopes = {
-            page_size: paged_attention.decode_graph_scratch_envelope(
-                device=self.device,
-                q_dtype=self.dtype,
-                kv_dtype=self.kv_torch_dtype,
-                num_q_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim_qk=self.head_size,
-                head_dim_vo=self.output_head_size,
-                page_size=page_size,
-                max_batch=max_num_seqs,
-                max_page_table_width=max_page_table_widths[page_size],
-                max_cache_page_count=max_page_table_widths[page_size],
-                window_left=self.window_left,
-                copy_runtime_metadata=True,
-            )
-            for page_size in _B12X_SUPPORTED_PAGE_SIZES
-        }
-        self._decode_plans: dict[tuple[int, int], Any] = {}
-        self._verify_plans: dict[tuple[int, int], Any] = {}
-        self._extend_plans: dict[tuple[int, int, int], Any] = {}
-        for page_size in _B12X_SUPPORTED_PAGE_SIZES:
-            for batch_size in sorted(decode_plan_sizes):
-                self._decode_plans[page_size, batch_size] = self._create_decode_plan(
-                    page_size, batch_size
-                )
-            if self._verify_q_per_req > 1:
-                for batch_size in range(1, max_num_seqs + 1):
-                    self._verify_plans[page_size, batch_size] = (
-                        self._create_verify_plan(page_size, batch_size)
-                    )
-            for batch_size in range(1, max_num_seqs + 1):
-                for q_capacity in self._extend_q_capacities:
-                    # Equal capacity is necessarily one query token per
-                    # request, which is handled by the decode plan.
-                    if batch_size >= q_capacity:
-                        continue
-                    self._extend_plans[page_size, batch_size, q_capacity] = (
-                        self._create_extend_plan(
-                            page_size,
-                            batch_size,
-                            q_capacity,
-                        )
-                    )
-        self._scratch_nbytes = max(
-            *(int(envelope.nbytes) for envelope in decode_scratch_envelopes.values()),
-            *(int(plan.layout.nbytes) for plan in self._verify_plans.values()),
-            *(int(plan.layout.nbytes) for plan in self._extend_plans.values()),
+        # The workspace manager keeps one cache per ubatch and lane, so layers
+        # that may run concurrently (e.g. a draft model) get their own set.
+        plan_set_key = (
+            _B12xPlanSet,
+            self.device,
+            self.dtype,
+            self.kv_torch_dtype,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
+            self.output_head_size,
+            self.window_left,
+            max_model_len,
+            tuple(sorted(max_page_table_widths.items())),
+            tuple(sorted(decode_plan_sizes)),
+            self._verify_q_per_req,
+            self._extend_q_capacities,
         )
+        plan_set = current_workspace_manager().get_persistent_resource(
+            plan_set_key,
+            lambda: self._create_plan_set(
+                decode_plan_sizes, max_num_seqs, max_page_table_widths
+            ),
+        )
+        self._plan_set = plan_set
+        self._decode_plans = plan_set.decode_plans
+        self._verify_plans = plan_set.verify_plans
+        self._extend_plans = plan_set.extend_plans
+        self._scratch_nbytes = plan_set.scratch_nbytes
 
         current_workspace_manager().get_simultaneous(
             ((self._scratch_nbytes,), torch.uint8),
@@ -727,6 +722,61 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
             self._extend_q_capacities,
             self._scratch_nbytes,
         )
+
+    def _create_plan_set(
+        self,
+        decode_plan_sizes: set[int],
+        max_num_seqs: int,
+        max_page_table_widths: dict[int, int],
+    ) -> _B12xPlanSet:
+        plan_set = _B12xPlanSet()
+        decode_scratch_envelopes = {
+            page_size: self._paged_attention.decode_graph_scratch_envelope(
+                device=self.device,
+                q_dtype=self.dtype,
+                kv_dtype=self.kv_torch_dtype,
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim_qk=self.head_size,
+                head_dim_vo=self.output_head_size,
+                page_size=page_size,
+                max_batch=max_num_seqs,
+                max_page_table_width=max_page_table_widths[page_size],
+                max_cache_page_count=max_page_table_widths[page_size],
+                window_left=self.window_left,
+                copy_runtime_metadata=True,
+            )
+            for page_size in _B12X_SUPPORTED_PAGE_SIZES
+        }
+        for page_size in _B12X_SUPPORTED_PAGE_SIZES:
+            for batch_size in sorted(decode_plan_sizes):
+                plan_set.decode_plans[page_size, batch_size] = self._create_decode_plan(
+                    page_size, batch_size
+                )
+            if self._verify_q_per_req > 1:
+                for batch_size in range(1, max_num_seqs + 1):
+                    plan_set.verify_plans[page_size, batch_size] = (
+                        self._create_verify_plan(page_size, batch_size)
+                    )
+            for batch_size in range(1, max_num_seqs + 1):
+                for q_capacity in self._extend_q_capacities:
+                    # Equal capacity is necessarily one query token per
+                    # request, which is handled by the decode plan.
+                    if batch_size >= q_capacity:
+                        continue
+                    plan_set.extend_plans[page_size, batch_size, q_capacity] = (
+                        self._create_extend_plan(
+                            page_size,
+                            batch_size,
+                            q_capacity,
+                        )
+                    )
+        plan_set.scratch_nbytes = max(
+            *(int(envelope.nbytes) for envelope in decode_scratch_envelopes.values()),
+            *(int(plan.layout.nbytes) for plan in plan_set.verify_plans.values()),
+            *(int(plan.layout.nbytes) for plan in plan_set.extend_plans.values()),
+        )
+        return plan_set
 
     def _compile_paged_extend_entry(self, page_size: int) -> None:
         """Compile fixed-capacity paged-prefill entries without a live plan."""
