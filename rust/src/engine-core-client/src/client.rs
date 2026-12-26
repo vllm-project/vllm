@@ -16,6 +16,7 @@ use tracing::{debug, info, trace};
 
 use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop};
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
+use crate::client::state::RoutingHint;
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
@@ -839,7 +840,6 @@ impl EngineCoreClient {
 
         let request_id = req.request_id.clone();
         let lora_name = req.lora_request.as_ref().map(|lora| lora.lora_name.clone());
-        let data_parallel_rank = req.data_parallel_rank;
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
@@ -848,7 +848,7 @@ impl EngineCoreClient {
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
-            data_parallel_rank,
+            RoutingHint::for_request(&req),
             stream_interval,
             observer,
         )?;

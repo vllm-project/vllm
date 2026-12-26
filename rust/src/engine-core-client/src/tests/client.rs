@@ -158,6 +158,14 @@ fn sample_request() -> EngineCoreRequest {
     sample_request_with_id("req-1")
 }
 
+/// A request without a session, which goes to the least-loaded engine.
+fn sessionless_request(request_id: &str) -> EngineCoreRequest {
+    EngineCoreRequest {
+        session_id: None,
+        ..sample_request_with_id(request_id)
+    }
+}
+
 fn sample_request_with_id(request_id: &str) -> EngineCoreRequest {
     EngineCoreRequest {
         request_id: request_id.to_string(),
@@ -948,8 +956,8 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
     )
     .await;
 
-    let mut stream_1 = client.call(sample_request_with_id("req-1")).await.unwrap().into_outputs();
-    let mut stream_2 = client.call(sample_request_with_id("req-2")).await.unwrap().into_outputs();
+    let mut stream_1 = client.call(sessionless_request("req-1")).await.unwrap().into_outputs();
+    let mut stream_2 = client.call(sessionless_request("req-2")).await.unwrap().into_outputs();
 
     let final_1 = timeout(Duration::from_secs(1), stream_1.next())
         .await
@@ -971,7 +979,7 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let mut stream_3 = client.call(sample_request_with_id("req-3")).await.unwrap().into_outputs();
+    let mut stream_3 = client.call(sessionless_request("req-3")).await.unwrap().into_outputs();
     let final_3 = timeout(Duration::from_secs(1), stream_3.next())
         .await
         .unwrap()
@@ -2960,8 +2968,8 @@ async fn multi_engine_client_shares_transport_and_routes_by_inflight_count() {
     assert_eq!(client.ready_responses().len(), 2);
     assert_eq!(client.engine_identities()[0], b"engine-0");
 
-    let mut stream_1 = client.call(sample_request_with_id("req-1")).await.unwrap().into_outputs();
-    let mut stream_2 = client.call(sample_request_with_id("req-2")).await.unwrap().into_outputs();
+    let mut stream_1 = client.call(sessionless_request("req-1")).await.unwrap().into_outputs();
+    let mut stream_2 = client.call(sessionless_request("req-2")).await.unwrap().into_outputs();
     assert_eq!(
         timeout(Duration::from_secs(1), engine_0_seen_rx.recv()).await.unwrap().unwrap(),
         "req-1"
@@ -2981,7 +2989,7 @@ async fn multi_engine_client_shares_transport_and_routes_by_inflight_count() {
     assert_eq!(final_1.new_token_ids, vec![10]);
     assert_eq!(final_1.finish_reason, Some(EngineCoreFinishReason::Length));
 
-    let mut stream_3 = client.call(sample_request_with_id("req-3")).await.unwrap().into_outputs();
+    let mut stream_3 = client.call(sessionless_request("req-3")).await.unwrap().into_outputs();
     assert_eq!(
         timeout(Duration::from_secs(1), engine_0_seen_rx.recv()).await.unwrap().unwrap(),
         "req-3"
@@ -3152,8 +3160,8 @@ async fn multi_engine_abort_is_grouped_and_utility_fans_out_to_all_engines() {
 
     assert!(client.is_sleeping().await.unwrap());
 
-    let mut stream_1 = client.call(sample_request_with_id("req-1")).await.unwrap().into_outputs();
-    let mut stream_2 = client.call(sample_request_with_id("req-2")).await.unwrap().into_outputs();
+    let mut stream_1 = client.call(sessionless_request("req-1")).await.unwrap().into_outputs();
+    let mut stream_2 = client.call(sessionless_request("req-2")).await.unwrap().into_outputs();
 
     client
         .abort(&[

@@ -20,7 +20,7 @@ use zeromq::RouterSendHalf;
 use crate::client::health::HealthProbes;
 use crate::client::readiness::{Readiness, RecheckGuard};
 use crate::client::state::{
-    OutputReceiver, OutputSender, RequestObserver, RequestRegistry, UtilityReceiver,
+    OutputReceiver, OutputSender, RequestObserver, RequestRegistry, RoutingHint, UtilityReceiver,
     UtilityRegistry,
 };
 use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
@@ -139,14 +139,14 @@ impl ClientInner {
     /// Register a newly added request. Return the selected engine id and the
     /// per-request output channel bound to its `request_id`.
     ///
-    /// When `data_parallel_rank` is provided, the request is routed to that
-    /// specific engine rank, bypassing load balancing. `lora_name` is the
-    /// request's LoRA adapter, tracked for `vllm:lora_requests_info`.
+    /// `routing` picks the engine as [`RoutingHint`] describes; without it the
+    /// request goes to the least-loaded engine. `lora_name` is the request's
+    /// LoRA adapter, tracked for `vllm:lora_requests_info`.
     pub fn register_request(
         &self,
         request_id: String,
         lora_name: Option<String>,
-        data_parallel_rank: Option<u32>,
+        routing: Option<RoutingHint<'_>>,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
     ) -> Result<(EngineId, OutputReceiver)> {
@@ -154,12 +154,8 @@ impl ClientInner {
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        let registered = registry.register(
-            request_id.clone(),
-            lora_name,
-            data_parallel_rank,
-            stream_interval,
-        )?;
+        let registered =
+            registry.register(request_id.clone(), lora_name, routing, stream_interval)?;
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);
         }
