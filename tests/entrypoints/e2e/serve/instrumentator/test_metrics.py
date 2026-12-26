@@ -330,6 +330,30 @@ async def test_metrics_exist(
         assert sample.labels.get("kv_cache_max_concurrency") not in (None, "None", "")
 
 
+@pytest.mark.skip_rust_frontend(
+    "the Rust frontend serves /metrics from its own registry, which does not "
+    "expose vllm:build_info"
+)
+def test_metrics_exist_without_stat_logging(default_server_args):
+    """`--disable-log-stats` must leave an identifiable /metrics response.
+
+    No `PrometheusStatLogger` is built in this configuration, so
+    `vllm:cache_config_info` is absent. `vllm:build_info`, registered by the
+    metrics endpoint itself, keeps the response attributable to a build.
+    """
+    with RemoteOpenAIServer(
+        MODELS["text"], [*default_server_args, "--disable-log-stats"]
+    ) as server:
+        response = requests.get(server.url_for("metrics"))
+        assert response.status_code == HTTPStatus.OK
+
+        families = {
+            family.name for family in text_string_to_metric_families(response.text)
+        }
+        assert "vllm:build_info" in families
+        assert "vllm:cache_config_info" not in families
+
+
 @pytest.mark.asyncio
 async def test_abort_metrics_reset(
     server: RemoteOpenAIServer,

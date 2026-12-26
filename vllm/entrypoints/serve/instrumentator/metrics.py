@@ -11,7 +11,10 @@ from prometheus_fastapi_instrumentator import routing as _pfi_routing
 from starlette.routing import Match, Mount
 from starlette.types import Scope
 
-from vllm.v1.metrics.prometheus import get_prometheus_registry
+from vllm.v1.metrics.prometheus import (
+    get_prometheus_registry,
+    register_build_info,
+)
 
 
 def _patch_instrumentator_route_walk() -> None:
@@ -55,6 +58,13 @@ class PrometheusResponse(Response):
 
 def attach_router(app: FastAPI):
     """Mount prometheus metrics to a FastAPI app."""
+    # `/metrics` is mounted even when stat logging is disabled
+    # (`--disable-log-stats`), in which case no `PrometheusStatLogger` exists to
+    # register the core engine `vllm:*` families. Keep one always-on family so
+    # the `vllm:*` surface is never empty and a scraper can tell "stats
+    # disabled" from "server idle".
+    register_build_info()
+
     registry = get_prometheus_registry()
 
     # `response_class=PrometheusResponse` is needed to return an HTTP response

@@ -3,15 +3,22 @@
 
 import os
 import tempfile
+from typing import cast
 
-from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
+from prometheus_client import REGISTRY, CollectorRegistry, Gauge, multiprocess
 
 from vllm.logger import init_logger
+from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
 # Global temporary directory for prometheus multiprocessing
 _prometheus_multiproc_dir: tempfile.TemporaryDirectory | None = None
+
+# Always-on family owned by the metrics endpoint rather than by a stat logger.
+BUILD_INFO_METRIC_NAME = "vllm:build_info"
+
+_build_info_gauge: Gauge | None = None
 
 
 def setup_multiprocess_prometheus():
@@ -53,6 +60,38 @@ def get_prometheus_registry() -> CollectorRegistry:
     return REGISTRY
 
 
+def register_build_info() -> None:
+    """Register the always-on `vllm:build_info{version="..."} 1` metric.
+
+    `/metrics` is mounted unconditionally, but the core engine statistics under
+    `vllm:*` (request/queue/token metrics, `vllm:cache_config_info`) are created
+    by `PrometheusStatLogger`, which only exists when stat logging is enabled
+    (see `AsyncLLM.__init__`). With `--disable-log-stats` and no custom stat
+    logger the endpoint therefore answers `200` with none of those series, which
+    is indistinguishable from an idle server.
+
+    Registering one family here keeps the endpoint identifiable in that
+    configuration. It is a plain gauge set to 1 rather than
+    `prometheus_client.Info` because Info is not supported in multiprocess mode
+    (same workaround as `vllm:cache_config_info`). Idempotent.
+    """
+    global _build_info_gauge
+    # Do not rely on the module-level cache alone: another path may unregister
+    # the collector (tests, a future cleanup), and a stale cache would silently
+    # stop exposing the metric.
+    registered = REGISTRY._names_to_collectors.get(BUILD_INFO_METRIC_NAME)
+    if registered is None:
+        _build_info_gauge = Gauge(
+            name=BUILD_INFO_METRIC_NAME,
+            documentation="Build information of the vLLM server.",
+            labelnames=["version"],
+            multiprocess_mode="mostrecent",
+        )
+    else:
+        _build_info_gauge = cast(Gauge, registered)
+    _build_info_gauge.labels(version=VLLM_VERSION).set(1)
+
+
 def unregister_vllm_metrics():
     """Unregister any existing vLLM collectors from the prometheus registry.
 
@@ -61,11 +100,18 @@ def unregister_vllm_metrics():
 
     Also, in case of multiprocess, we need to unregister the metrics from the
     global registry.
+
+    `vllm:build_info` is registered by the metrics endpoint, not by a stat
+    logger, so it is kept: stat loggers are rebuilt on elastic EP scale-up and
+    the endpoint must stay identifiable afterwards.
     """
     registry = REGISTRY
     # Unregister any existing vLLM collectors
     for collector in list(registry._collector_to_names):
-        if hasattr(collector, "_name") and collector._name.startswith("vllm:"):
+        name = getattr(collector, "_name", None)
+        if name is None or name == BUILD_INFO_METRIC_NAME:
+            continue
+        if name.startswith("vllm:"):
             registry.unregister(collector)
 
 
