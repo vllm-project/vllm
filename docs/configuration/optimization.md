@@ -286,7 +286,10 @@ NUMA node IDs are never interpreted as cluster-wide IDs.
 Before each bound launch, vLLM probes the selected policy with
 `numactl <args> true`. If CPU-and-memory binding is rejected, it retries with
 CPU-only binding; if that is also rejected, the subprocess starts unbound.
-Logs report the selected policy or fallback. If `--preferred-many` is unsupported,
+Logs report the selected policy or fallback: automatic mode logs the unmet
+requirement at information level, and a fully rejected explicit policy reports
+numactl's own error as a warning before the subprocess starts unbound.
+If `--preferred-many` is unsupported,
 automatic mode falls back to CPU-only binding, never strict memory binding.
 These probes test policy acceptance, not future allocation capacity.
 

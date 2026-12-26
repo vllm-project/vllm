@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import os
+import subprocess
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
@@ -592,7 +594,7 @@ def _fake_numactl_run(rejected_args):
     def run(cmd, *args, **kwargs):
         arg_str = " ".join(cmd[1:-1])
         ok = not any(bad in arg_str for bad in rejected_args)
-        return SimpleNamespace(returncode=0 if ok else 1)
+        return subprocess.CompletedProcess(cmd, 0 if ok else 1, stdout="", stderr="")
 
     return run
 
@@ -1152,3 +1154,206 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
 
     assert numa_bind is False
     assert concurrent
+
+
+def test_auto_numa_missing_numactl_logs_reason_once(monkeypatch, caplog, tmp_path):
+    """Automatic mode is best effort: name the cause once at INFO instead of
+    hiding it behind debug logging or warning every host without numactl."""
+    caplog.set_level(logging.INFO, logger=numa_utils.logger.name)
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # A GPU-capable platform, so the numactl gate is the reported one.
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda_alike", lambda: True)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_xpu", lambda: False)
+    # A PATH with no numactl at all, so the reported reason is that gate.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    vllm_config = _make_config(numa_bind=None)
+
+    # Repeated launches of the same config must not repeat the message.
+    for _ in range(3):
+        with numa_utils.configure_subprocess(vllm_config, local_rank=0):
+            assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+
+    assert vllm_config.parallel_config.numa_bind is False
+    records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "numactl" in record.getMessage()
+    ]
+    assert len(records) == 1, [record.getMessage() for record in caplog.records]
+    text = records[0].getMessage()
+    assert "requires numactl on PATH" in text
+    assert "start unbound" in text
+    assert "Install numactl" in text
+    # Automatic mode must not raise the level for ordinary hosts.
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+def test_auto_numa_fork_advice_mentions_spawn(monkeypatch, caplog):
+    """The Python API normally defaults to fork: do not advertise binding
+    flags that fork ignores; name the start method that binding requires."""
+    caplog.set_level(logging.INFO, logger=numa_utils.logger.name)
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    # A GPU-capable platform, so the spawn gate is the reported one.
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda_alike", lambda: True)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_xpu", lambda: False)
+    vllm_config = _make_config(numa_bind=None)
+
+    assert numa_utils.resolve_numa_bind(vllm_config.parallel_config) is False
+
+    records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and "spawn" in record.getMessage()
+    ]
+    assert len(records) == 1, [record.getMessage() for record in caplog.records]
+    text = records[0].getMessage()
+    assert "requires the spawn start method" in text
+    assert "VLLM_WORKER_MULTIPROC_METHOD=spawn" in text
+    assert "no effect with the 'fork' start method" in text
+
+
+def test_auto_numa_cpu_platform_advice(monkeypatch, caplog):
+    """CPU-only deployments must not be told to install numactl or pass
+    GPU-only flags (docs/configuration/optimization.md says they do not apply)."""
+    caplog.set_level(logging.INFO, logger=numa_utils.logger.name)
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda_alike", lambda: False)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_xpu", lambda: False)
+    vllm_config = _make_config(numa_bind=None)
+
+    assert numa_utils.resolve_numa_bind(vllm_config.parallel_config) is False
+
+    records = [
+        record
+        for record in caplog.records
+        if "requires a CUDA, ROCm, or XPU platform" in record.getMessage()
+    ]
+    assert len(records) == 1, [record.getMessage() for record in caplog.records]
+    text = records[0].getMessage()
+    assert "no action is needed on a CPU-only platform" in text
+    assert "--numa-bind-nodes/--numa-bind-cpus" not in text
+    assert "Install numactl" not in text
+
+
+def test_explicit_numa_reports_numactl_error_before_unbound(
+    monkeypatch, caplog, tmp_path
+):
+    """A rejected explicit policy must surface numactl's own error, otherwise
+    "probes failed" leaves a cpuset-restricted node undiagnosable."""
+    caplog.set_level(logging.WARNING, logger=numa_utils.logger.name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    numactl = bin_dir / "numactl"
+    numactl.write_text(
+        "#!/bin/sh\n"
+        "# Mimic a node whose CPUs are all outside the container cpuset.\n"
+        'for arg in "$@"; do\n'
+        '    case "$arg" in\n'
+        "        --cpunodebind=1*|--membind=1*)\n"
+        "            echo 'numactl: cpuset: node 1 has no CPUs available' >&2\n"
+        "            exit 1\n"
+        "            ;;\n"
+        "    esac\n"
+        "done\n"
+        "exit 0\n"
+    )
+    numactl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[1])
+
+    with numa_utils.configure_subprocess(vllm_config, local_rank=0):
+        assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
+
+    messages = [record.getMessage() for record in caplog.records]
+    fallback = [
+        record
+        for record in caplog.records
+        if "rejected the requested policy" in record.getMessage()
+    ]
+    assert len(fallback) == 1, messages
+    assert fallback[0].levelno == logging.WARNING
+    text = fallback[0].getMessage()
+    assert "--cpunodebind=1 --membind=1" in text
+    assert "node 1 has no CPUs available" in text
+    assert "subprocess starts unbound" in text
+    assert "cpuset.cpus" in text
+
+
+def test_missing_numactl_error_is_actionable(monkeypatch, tmp_path):
+    """Strict mode must name the remedy, including dropping the explicit lists."""
+    # A PATH with no numactl at all, so `which` really returns None.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    with pytest.raises(RuntimeError) as excinfo:
+        numa_utils._get_numactl_executable()
+    message = str(excinfo.value)
+    assert "numactl is required" in message
+    assert "apt-get install numactl" in message
+    assert "--no-numa-bind" in message
+    # --no-numa-bind cannot be combined with the explicit lists.
+    assert "drop --numa-bind-nodes/--numa-bind-cpus" in message
+
+
+def test_no_working_numactl_policy_reports_last_error(monkeypatch, caplog, tmp_path):
+    """Cover the all-probes-failed branch, which bypasses the per-policy
+    fallback warning and used to print nothing about numactl's error."""
+    caplog.set_level(logging.WARNING, logger=numa_utils.logger.name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    numactl = bin_dir / "numactl"
+    probe_log = tmp_path / "probes.log"
+    numactl.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{probe_log}"\n'
+        "echo 'numactl: policy rejected' >&2\n"
+        "exit 1\n"
+    )
+    numactl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    assert numa_utils._resolve_numactl_args("--cpunodebind=1 --membind=1") == ""
+    records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "No numactl policy works" in record.getMessage()
+    ]
+    assert len(records) == 1, [record.getMessage() for record in caplog.records]
+    text = records[0].getMessage()
+    assert "numactl: policy rejected" in text
+    assert "subprocess starts unbound" in text
+    # Exactly the three policy probes, in order; stderr is reused, not re-probed.
+    assert probe_log.read_text().splitlines() == [
+        "--cpunodebind=1 --membind=1 true",
+        "--cpunodebind=1 true",
+        "true",
+    ]
+
+
+def test_unrunnable_numactl_still_reports_unbound(monkeypatch, caplog, tmp_path):
+    """If numactl cannot be executed at all, the explicit fallback must still
+    warn instead of silently starting unbound."""
+    caplog.set_level(logging.WARNING, logger=numa_utils.logger.name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Present on PATH but not executable: subprocess.run raises a real OSError.
+    # PATH holds only this dir because execvp skips EACCES entries and would
+    # otherwise find a real numactl later on the host PATH.
+    (bin_dir / "numactl").write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    assert numa_utils._resolve_numactl_args("--cpunodebind=1 --membind=1") == ""
+    records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "No numactl policy works" in record.getMessage()
+    ]
+    assert len(records) == 1, [record.getMessage() for record in caplog.records]
+    text = records[0].getMessage()
+    assert "numactl could not be executed" in text
+    assert "subprocess starts unbound" in text

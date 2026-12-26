@@ -28,6 +28,27 @@ _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
 
+_UNBOUND_NOTE = (
+    "Execution processes start unbound (inheriting this process's CPU "
+    "affinity and memory policy)."
+)
+_SUBPROCESS_UNBOUND_NOTE = (
+    "This subprocess starts unbound (inheriting this process's CPU affinity "
+    "and memory policy)."
+)
+_CPU_PLATFORM_REASON = "Automatic NUMA binding requires a CUDA, ROCm, or XPU platform."
+_CPU_PLATFORM_ADVICE = (
+    "NUMA binding applies only to GPU execution processes, so no action is "
+    "needed on a CPU-only platform."
+)
+
+
+class _AutoNumaSkip(NamedTuple):
+    """Why automatic NUMA binding was skipped, and how to act on it."""
+
+    reason: str
+    advice: str | None = None
+
 
 @cache
 def get_libnuma():
@@ -58,7 +79,10 @@ def _get_mempolicy() -> int | None:
 
 
 def _is_auto_numa_available(
-    verbose: bool = True, *, require_unbound_process: bool = False
+    verbose: bool = True,
+    *,
+    require_unbound_process: bool = False,
+    reasons: list[_AutoNumaSkip] | None = None,
 ) -> bool:
     """Check whether automatic GPU-to-NUMA detection should be attempted.
 
@@ -68,62 +92,75 @@ def _is_auto_numa_available(
         require_unbound_process: Require known unrestricted CPU affinity and
             the default memory policy for default automatic binding. Explicit
             topology discovery keeps its existing best-effort checks.
+        reasons: Optional sink for the skip reason and its per-reason advice,
+            so a caller can report one actionable message instead of requiring
+            debug logs.
 
     """
     from vllm.platforms import current_platform
 
     log = logger.warning if verbose else logger.debug
 
-    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-        log("Automatic NUMA binding requires a CUDA, ROCm, or XPU platform.")
+    def skip(reason: str, *args: object, advice: str | None = None) -> bool:
+        log(reason, *args)
+        if reasons is not None:
+            reasons.append(_AutoNumaSkip(reason % args if args else reason, advice))
         return False
 
+    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+        return skip(
+            _CPU_PLATFORM_REASON,
+            advice=_CPU_PLATFORM_ADVICE,
+        )
+
     if not os.path.isdir("/sys/devices/system/node/node1"):
-        log("Automatic NUMA binding requires multiple NUMA nodes.")
-        return False
+        return skip(
+            "Automatic NUMA binding requires multiple NUMA nodes.",
+            advice="No action is needed on a single-NUMA-node host.",
+        )
 
     try:
         process = psutil.Process(os.getpid())
         cpu_affinity = process.cpu_affinity()
         cpu_count = psutil.cpu_count()
         if cpu_count is not None and set(cpu_affinity) != set(range(cpu_count)):
-            log(
+            return skip(
                 "CPU affinity is already constrained for this process. "
                 "Skipping automatic NUMA binding; pass --numa-bind-nodes "
                 "explicitly to override."
             )
-            return False
         if cpu_count is None and require_unbound_process:
-            log("Could not determine CPU availability for automatic NUMA binding.")
-            return False
+            return skip(
+                "Could not determine CPU availability for automatic NUMA binding."
+            )
     except (AttributeError, NotImplementedError, psutil.Error):
         if require_unbound_process:
-            log("Could not check CPU affinity for automatic NUMA binding.")
-            return False
+            return skip("Could not check CPU affinity for automatic NUMA binding.")
 
     mempolicy = _get_mempolicy()
     if mempolicy is None:
-        log(
+        return skip(
             "Could not read NUMA memory policy. "
             "Automatic NUMA detection may not work; if you are using Docker, "
             "try adding --cap-add SYS_NICE."
         )
-        return False
     if require_unbound_process and mempolicy != _MPOL_DEFAULT:
-        log(
+        return skip(
             "NUMA memory policy is already set for this process (mode=%d). "
             "Skipping automatic NUMA binding; pass --numa-bind explicitly "
             "to override.",
             mempolicy,
         )
-        return False
 
     if not hasattr(current_platform, "get_all_device_numa_nodes"):
-        log(
-            "Platform %s does not support automatic NUMA detection",
+        return skip(
+            "Platform %s does not support automatic NUMA detection.",
             type(current_platform).__name__,
+            advice=(
+                "Pass --numa-bind-nodes explicitly for a GPU backend without "
+                "automatic detection."
+            ),
         )
-        return False
 
     return True
 
@@ -142,46 +179,87 @@ def get_auto_numa_nodes() -> list[int] | None:
 
 
 def _can_auto_bind(
-    parallel_config, local_rank: int, dp_local_rank: int | None = None
+    parallel_config,
+    local_rank: int,
+    dp_local_rank: int | None = None,
+    reasons: list[_AutoNumaSkip] | None = None,
 ) -> bool:
     """Validate and store this launcher's automatic GPU-to-NUMA topology.
 
     Unlike `--numa-bind`, this never fails startup or forces the `spawn`
-    start method: any unmet requirement means starting unbound.
+    start method: any unmet requirement means starting unbound. `reasons`,
+    when given, receives the unmet requirement and its per-reason advice.
     """
     from shutil import which
 
-    if envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
-        logger.debug("Automatic NUMA binding requires the spawn start method.")
+    from vllm.platforms import current_platform
+
+    def skip(reason: str, *args: object, advice: str | None = None) -> bool:
+        logger.debug(reason, *args)
+        if reasons is not None:
+            reasons.append(_AutoNumaSkip(reason % args if args else reason, advice))
         return False
+
+    # Automatic binding is GPU-only; report that before host-specific gates so
+    # CPU-only deployments are not told to install numactl or pass GPU flags.
+    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+        return skip(_CPU_PLATFORM_REASON, advice=_CPU_PLATFORM_ADVICE)
+
+    if envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
+        return skip(
+            "Automatic NUMA binding requires the spawn start method.",
+            advice=(
+                "Explicit binding also requires "
+                "VLLM_WORKER_MULTIPROC_METHOD=spawn; --numa-bind-nodes/"
+                "--numa-bind-cpus have no effect with the 'fork' start method."
+            ),
+        )
     if (
         parallel_config.distributed_executor_backend not in ("mp", "uni")
         or parallel_config.data_parallel_backend != "mp"
     ):
-        logger.debug("Automatic NUMA binding requires local mp/uni launchers.")
-        return False
+        return skip("Automatic NUMA binding requires local mp/uni launchers.")
     # Topology is indexed in visible-device order, which --device-ids remaps.
     if parallel_config.assigned_physical_gpu_ids is not None:
-        logger.debug("Automatic NUMA binding does not support --device-ids remapping.")
-        return False
+        return skip(
+            "Automatic NUMA binding does not support --device-ids remapping.",
+            advice=(
+                "Pass --numa-bind-nodes explicitly to map GPUs to NUMA nodes "
+                "when --device-ids is used."
+            ),
+        )
     if which("numactl") is None:
-        logger.debug("Automatic NUMA binding requires numactl on PATH.")
-        return False
+        return skip(
+            "Automatic NUMA binding requires numactl on PATH.",
+            advice=(
+                "Install numactl (e.g. `apt-get install numactl`) to enable "
+                "automatic binding."
+            ),
+        )
     try:
-        from vllm.platforms import current_platform
         from vllm.utils.cpu_resource_utils import parse_id_list
 
-        if not _is_auto_numa_available(verbose=False, require_unbound_process=True):
+        if not _is_auto_numa_available(
+            verbose=False, require_unbound_process=True, reasons=reasons
+        ):
             return False
         numa_nodes = get_auto_numa_nodes()
         if not numa_nodes:
-            logger.debug("No GPU-to-NUMA topology available for automatic binding.")
-            return False
+            return skip(
+                "No GPU-to-NUMA topology available for automatic binding.",
+                advice=(
+                    "Pass --numa-bind-nodes explicitly if you know the "
+                    "GPU-to-NUMA mapping."
+                ),
+            )
         if len(numa_nodes) != current_platform.device_count() or any(
             not isinstance(node, int) or node < 0 for node in numa_nodes
         ):
-            logger.debug("Incomplete or invalid GPU-to-NUMA topology: %s", numa_nodes)
-            return False
+            return skip(
+                "Incomplete or invalid GPU-to-NUMA topology: %s.",
+                numa_nodes,
+                advice="Pass --numa-bind-nodes with one node per visible GPU.",
+            )
 
         last_local_rank = max(local_rank, parallel_config.local_world_size - 1)
         last_dp_local_rank = (parallel_config.data_parallel_rank_local or 0) + max(
@@ -192,22 +270,25 @@ def _can_auto_bind(
             parallel_config.get_local_gpu_index(last_local_rank, last_dp_local_rank),
         )
         if last_gpu_index >= len(numa_nodes):
-            logger.debug(
+            return skip(
                 "GPU-to-NUMA topology does not cover all local workers: "
                 "GPU index %d, mapping size %d.",
                 last_gpu_index,
                 len(numa_nodes),
+                advice="Pass --numa-bind-nodes with one node per visible GPU.",
             )
-            return False
         for node in set(numa_nodes):
             cpulist_path = Path(f"/sys/devices/system/node/node{node}/cpulist")
             if not parse_id_list(cpulist_path.read_text().strip()):
-                logger.debug("NUMA node %d has no CPUs for automatic binding.", node)
-                return False
+                return skip("NUMA node %d has no CPUs for automatic binding.", node)
         parallel_config.numa_bind_nodes = list(numa_nodes)
         return True
     except Exception:
         logger.debug("Automatic GPU-to-NUMA topology validation failed", exc_info=True)
+        if reasons is not None:
+            reasons.append(
+                _AutoNumaSkip("Automatic GPU-to-NUMA topology validation failed.")
+            )
         return False
 
 
@@ -521,17 +602,31 @@ def log_current_affinity_state(label: str) -> None:
     _log_numactl_show(label)
 
 
-def _probe_numactl_args(numactl_args: str) -> bool:
-    """Whether `numactl <args> true` succeeds in this (parent) environment."""
+def _probe_numactl_args(
+    numactl_args: str,
+) -> subprocess.CompletedProcess | None:
+    """Run `numactl <args> true`; None if numactl could not be executed."""
     try:
-        result = subprocess.run(
+        return subprocess.run(
             ["numactl", *numactl_args.split(), "true"],
             capture_output=True,
+            text=True,
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+        return None
+
+
+def _numactl_probe_error(result: subprocess.CompletedProcess | None) -> str:
+    """Return numactl's own reason for a failed probe, for the fallback warning."""
+    if result is None:
+        return "numactl could not be executed"
+    stderr = [
+        line.strip() for line in (result.stderr or "").splitlines() if line.strip()
+    ]
+    if stderr:
+        return stderr[-1]
+    return f"numactl exited with status {result.returncode}"
 
 
 def _resolve_numactl_args(numactl_args: str) -> str:
@@ -541,16 +636,38 @@ def _resolve_numactl_args(numactl_args: str) -> str:
         for t in numactl_args.split()
         if not t.startswith(("--membind=", "--preferred=", "--preferred-many="))
     )
+    last_failed: subprocess.CompletedProcess | None = None
     for candidate in (numactl_args, cpu_only, ""):
-        if _probe_numactl_args(candidate):
-            if candidate != numactl_args:
+        result = _probe_numactl_args(candidate)
+        if result is not None and result.returncode == 0:
+            if candidate != numactl_args and candidate:
                 logger.warning(
                     "numactl args %r rejected; falling back to %r.",
                     numactl_args,
-                    candidate or "no binding",
+                    candidate,
+                )
+            elif candidate != numactl_args:
+                # Callers always pass a CPU binding plus a memory policy, so
+                # reaching "" means the stripped CPU-only candidate was
+                # rejected as well.
+                logger.warning(
+                    "NUMA binding requested with %r, but numactl rejected the "
+                    "requested policy and CPU-only binding: %s. %s Compare "
+                    "the requested node with this process's cpuset "
+                    "(`cpuset.cpus`/`cpuset.mems`); if its CPUs are outside "
+                    "them, pass --numa-bind-cpus with CPUs this process may "
+                    "run on.",
+                    numactl_args,
+                    _numactl_probe_error(last_failed),
+                    _SUBPROCESS_UNBOUND_NOTE,
                 )
             return candidate
-    logger.warning("numactl probes failed; starting without NUMA binding.")
+        last_failed = result
+    logger.warning(
+        "No numactl policy works in this environment: %s. %s",
+        _numactl_probe_error(last_failed),
+        _SUBPROCESS_UNBOUND_NOTE,
+    )
     return ""
 
 
@@ -568,14 +685,25 @@ def resolve_numa_bind(
     become `True`.
     """
     if parallel_config.numa_bind is None:
+        reasons: list[_AutoNumaSkip] = []
         parallel_config.numa_bind = _can_auto_bind(
-            parallel_config, local_rank, dp_local_rank
+            parallel_config, local_rank, dp_local_rank, reasons=reasons
         )
         parallel_config._numa_bind_auto = parallel_config.numa_bind
         if not parallel_config.numa_bind:
+            # Automatic binding is best effort and off unless the host
+            # qualifies, so name the cause at INFO (visible at the default log
+            # level) instead of warning ordinary single-node/CPU/cpuset hosts.
+            reason, advice = (
+                reasons[0]
+                if reasons
+                else _AutoNumaSkip("Automatic NUMA binding unavailable.")
+            )
             logger.info(
-                "Automatic NUMA binding unavailable on this host; starting "
-                "unbound. Enable debug logging for the skip reason."
+                "%s %s%s",
+                reason,
+                _UNBOUND_NOTE,
+                f" {advice}" if advice else "",
             )
     return bool(parallel_config.numa_bind)
 
@@ -639,7 +767,9 @@ def _get_numactl_executable() -> tuple[str, str]:
     if which("numactl") is None:
         raise RuntimeError(
             "numactl is required for NUMA binding but is not installed or "
-            "not available on PATH."
+            "not available on PATH. Install it (e.g. `apt-get install numactl` "
+            "or `dnf install numactl`), or pass --no-numa-bind and drop "
+            "--numa-bind-nodes/--numa-bind-cpus to run unbound."
         )
 
     script_path = Path(__file__).with_name("numa_wrapper.sh")
