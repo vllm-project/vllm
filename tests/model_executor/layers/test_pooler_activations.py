@@ -42,6 +42,16 @@ class TestPoolerIdentity:
 # PoolerNormalize
 # ---------------------------------------------------------------------------
 class TestPoolerNormalize:
+    @pytest.mark.parametrize("as_list", [False, True])
+    def test_fp16_zero_and_large_vectors(self, as_list):
+        # All inputs are finite, but the last row's norm exceeds FP16 range.
+        x = torch.tensor([[0, 0], [3, 4], [49152, 49152]], dtype=torch.float16)
+        out = PoolerNormalize()(list(x) if as_list else x)
+        if as_list:
+            out = torch.stack(out)
+        expected = torch.tensor([[0, 0], [0.6, 0.8], [2**-0.5, 2**-0.5]], dtype=x.dtype)
+        torch.testing.assert_close(out, expected)
+
     def test_output_has_unit_norm(self):
         pooler = PoolerNormalize()
         x = torch.randn(4, 128)
