@@ -226,10 +226,18 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
     a = torch.randn(tokens, heads, device=device, dtype=torch.bfloat16)
     b = torch.randn(tokens, n, heads, device=device, dtype=torch.bfloat16)
     initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
-    starts = torch.tensor([0, *lengths], device=device).cumsum(0).to(torch.int32)
+    starts_cpu = torch.tensor([0, *lengths], device="cpu").cumsum(0, dtype=torch.int32)
+    starts = starts_cpu.to(device)
     decay = -mixer.A_log.float().exp() * F.softplus(a.float() + mixer.dt_bias)
     out, last = gdp_prefill(
-        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts
+        q,
+        k,
+        v,
+        decay,
+        b.float().sigmoid(),
+        initial.clone(),
+        starts,
+        cu_seqlens_cpu=starts_cpu,
     )
     expected = torch.empty(tokens, heads, VALUE, device=device)
     for request, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):
@@ -419,6 +427,30 @@ def test_prefill_replay_raises_on_a_call_it_cannot_map(monkeypatch):
     assert not gdp_prefill_fast._REPLAYS
 
 
+def test_prefill_without_frost_uses_current_offsets(monkeypatch):
+    """Same layout, different row boundaries. A non-cuDNN backend must see
+    the current batch even after the recording attempt on the second call."""
+    import flashinfer.gdp_prefill as prefill
+
+    monkeypatch.setattr(gdp_prefill_fast, "_SEEN", set())
+    monkeypatch.setattr(gdp_prefill_fast, "_REPLAYS", {})
+
+    def run(*args, cu_seqlens_cpu, **kwargs):
+        return cu_seqlens_cpu, kwargs["initial_state"]
+
+    monkeypatch.setattr(prefill, "chunk_gated_delta_product", run)
+    q = torch.empty(8, 1, KEY, device="cuda", dtype=torch.bfloat16)
+    v = torch.empty(8, 1, VALUE, device="cuda", dtype=q.dtype)
+    g = torch.empty(8, 1, device="cuda")
+    state = torch.empty(2, 1, VALUE, KEY, device="cuda")
+    for boundary in (1, 3, 7):
+        starts = torch.tensor([0, boundary, 8], device="cpu", dtype=torch.int32)
+        seen, _ = gdp_prefill_fast.gdp_prefill(
+            q, q, v, g, g, 1, state, starts.to(q.device), cu_seqlens_cpu=starts
+        )
+        assert seen is starts
+
+
 def test_prefill_replay_records_a_built_plan_only():
     """A call that ran its cuDNN plan for the first time (cuDNN builds the
     plan's launch in that run) gives no replay: the layout is recorded on its
@@ -600,7 +632,7 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
             [torch.arange(lo, hi, device=device) for lo, hi in token_ranges]
         )
         lens = [hi - lo for lo, hi in token_ranges]
-        cu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], device=device)
+        cu_cpu = torch.tensor([0, *lens], device="cpu").cumsum(0, dtype=torch.int32)
         out, last = gdp_prefill_fast.gdp_prefill(
             q.index_select(0, index),
             k.index_select(0, index).flatten(0, 1),
@@ -609,7 +641,8 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
             beta.index_select(0, index).flatten(0, 1),
             n,
             init,
-            cu.to(torch.int32),
+            cu_cpu.to(device),
+            cu_seqlens_cpu=cu_cpu,
         )
         return index, out, last
 
@@ -641,6 +674,8 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
     on_cadence = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
     assert split is not None and (split.series_rows is not None) == on_cadence
+    torch.testing.assert_close(split.cu_seqlens_1_cpu, split.cu_seqlens_1.cpu())
+    torch.testing.assert_close(split.cu_seqlens_2_cpu, split.cu_seqlens_2.cpu())
     # The whole-row series call takes the split only where cuDNN chains it.
     series = on_cadence and gdp_series.chains(rows, tokens, heads, n, device)
     if phase_ordered:
