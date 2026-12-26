@@ -848,7 +848,7 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
 
 
 class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
-    def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
+    def _get_cache_missing_items(self, cache, inputs, mm_hashes):
         """Keep the loader metadata of the videos that miss the processor cache.
 
         The base class rebuilds the missing items from `items[idx]`, which
@@ -858,9 +858,9 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
         "frame i at i seconds" instead of its real timestamps.
         """
         mm_is_cached, mm_missing_items = super()._get_cache_missing_items(
-            cache, mm_data_items, mm_hashes
+            cache, inputs, mm_hashes
         )
-        videos = mm_data_items.get("video")
+        videos = inputs.mm_data_items.get("video")
         missing = mm_missing_items.get("video")
         if (
             isinstance(videos, VideoProcessorItems)

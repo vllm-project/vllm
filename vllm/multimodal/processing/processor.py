@@ -1514,15 +1514,29 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """
         return prompt
 
+    def _get_mm_is_cached(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        inputs: ProcessorInputs,
+        mm_hashes: MultiModalHashes,
+    ) -> MultiModalIsCached:
+        """Check which items are already in the processor cache.
+
+        Subclasses can override this to adjust the result, e.g. to treat
+        coupled items as cache hits or misses together.
+        """
+        return {
+            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
+        }
+
     def _get_cache_missing_items(
         self,
         cache: BaseMultiModalProcessorCache,
-        mm_data_items: MultiModalDataItems,
+        inputs: ProcessorInputs,
         mm_hashes: MultiModalHashes,
     ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
-        mm_is_cached = {
-            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
-        }
+        mm_data_items = inputs.mm_data_items
+        mm_is_cached = self._get_mm_is_cached(cache, inputs, mm_hashes)
 
         mm_missing_idxs = {
             modality: [
@@ -1914,7 +1928,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         with timing_ctx.record("get_cache_missing_items"):
             mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
                 cache=cache,
-                mm_data_items=inputs.mm_data_items,
+                inputs=inputs,
                 mm_hashes=mm_hashes,
             )
 

@@ -120,6 +120,86 @@ def test_audio_in_video_cache_correctness(model_id: str, num_videos: int) -> Non
 
 
 @pytest.mark.parametrize("model_id", MODELS)
+@pytest.mark.parametrize("num_videos", [1, 2])
+@pytest.mark.parametrize("evicted_modality", ["video", "audio"])
+def test_audio_in_video_partial_cache_hit(
+    model_id: str, num_videos: int, evicted_modality: str
+) -> None:
+    """One half of an audio-video pair missing from the cache must not fail.
+
+    Each video is processed together with its audio track, so the pair must
+    be reprocessed together when the cache only holds one of them.
+    """
+    ctx = build_model_context(
+        model_id,
+        limit_mm_per_prompt={"audio": num_videos, "image": 0, "video": num_videos},
+        mm_processor_cache_gb=1,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    sender_cache = LruKeyReplicatedSenderCache(ctx.model_config)
+    video_token_id = processor.info.get_hf_config().video_token_id
+
+    mm_data = create_mm_data(num_videos)
+    hf_processor_mm_kwargs = {"use_audio_in_video": True}
+
+    def run(cache):
+        return processor(
+            [video_token_id] * num_videos,
+            mm_items=processor.info.parse_mm_data(mm_data),
+            hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+            cache=cache,
+        )
+
+    baseline = run(cache=None)
+    first = run(cache=sender_cache)
+    assert first["prompt_token_ids"] == baseline["prompt_token_ids"]
+
+    # Simulate LRU evicting one item of the first video-audio pair.
+    sender_cache.invalidate(first["mm_hashes"][evicted_modality][0])
+
+    second = run(cache=sender_cache)
+    assert second["prompt_token_ids"] == baseline["prompt_token_ids"]
+
+
+@pytest.mark.parametrize("model_id", MODELS)
+def test_audio_in_video_pair_cache_keys(model_id: str) -> None:
+    """A cache key must cover both halves of an audio-video pair.
+
+    The prompt updates of the pair are derived from both halves, so the same
+    video with a different audio track must not share a video cache entry.
+    """
+    ctx = build_model_context(
+        model_id,
+        limit_mm_per_prompt={"audio": 1, "image": 0, "video": 1},
+        mm_processor_cache_gb=1,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    video_token_id = processor.info.get_hf_config().video_token_id
+
+    mm_data = create_mm_data(1)
+    audio, sr = mm_data["audio"][0]
+    other_mm_data = {
+        "video": mm_data["video"],
+        "audio": [(np.roll(audio, 1), sr)],
+    }
+    hf_processor_mm_kwargs = {"use_audio_in_video": True}
+
+    def get_hashes(data):
+        return processor(
+            [video_token_id],
+            mm_items=processor.info.parse_mm_data(data),
+            hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+            cache=None,
+        )["mm_hashes"]
+
+    hashes = get_hashes(mm_data)
+    other_hashes = get_hashes(other_mm_data)
+
+    assert hashes["video"] != other_hashes["video"]
+    assert hashes["audio"] != other_hashes["audio"]
+
+
+@pytest.mark.parametrize("model_id", MODELS)
 def test_use_audio_in_video_without_audio_track(model_id: str) -> None:
     """A video with no audio track, combined with `use_audio_in_video=True`,
     must raise a clear `ValueError` naming the mismatch, rather than an
