@@ -1134,6 +1134,7 @@ def test_root_shell_runs_gpu_sampler_unprivileged(
     )
     _write_executable(
         bin_dir / "python3",
+        '[ "$1" = "-BES" ] || [ "$1" = "-IBS" ] && shift\n'
         '[ "$1" = "-c" ] && exit 0\n'
         '[ "$2" = "new-context" ] && {\n'
         '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
@@ -1184,6 +1185,7 @@ def test_root_shell_skips_sampler_it_cannot_drop_privileges_for(tmp_path):
     )
     _write_executable(
         bin_dir / "python3",
+        '[ "$1" = "-BES" ] || [ "$1" = "-IBS" ] && shift\n'
         '[ "$1" = "-c" ] && exit 0\n'
         '[ "$2" = "new-context" ] && {\n'
         '  echo "01010101010101010101010101010101 0202020202020202 - 1"\n'
@@ -1397,6 +1399,7 @@ def test_hami_reports_only_matching_slice_memory(monkeypatch):
         assert "gpu.utilization" not in attrs
 
 
+@pytest.mark.parametrize("queue", ["b200-k8s-hami", "h100-k8s-hami"])
 @pytest.mark.parametrize(
     "quota,used,total",
     [
@@ -1408,8 +1411,8 @@ def test_hami_reports_only_matching_slice_memory(monkeypatch):
         ("0", "0", "0"),
     ],
 )
-def test_hami_rejects_unverifiable_memory(monkeypatch, quota, used, total):
-    monkeypatch.setenv("BUILDKITE_AGENT_META_DATA_QUEUE", "b200-k8s-hami")
+def test_hami_rejects_unverifiable_memory(monkeypatch, queue, quota, used, total):
+    monkeypatch.setenv("BUILDKITE_AGENT_META_DATA_QUEUE", queue)
     if quota is None:
         monkeypatch.delenv("VLLM_CI_HAMI_GPUMEM_MIB", raising=False)
     else:
@@ -1427,15 +1430,26 @@ def test_hami_rejects_unverifiable_memory(monkeypatch, quota, used, total):
     [
         ("b200-k8s-hami", None, True),
         ("b200-k8s", None, True),
+        ("h100-k8s-hami", None, True),
+        ("mithril-h100-pool", None, True),
         ("b200-k8s-hami", "CapBnd", False),
+        ("h100-k8s-hami", "CapBnd", False),
+        ("mithril-h100-pool", "CapBnd", False),
         ("b200-k8s-hami", "NoNewPrivs", False),
+        ("h100-k8s-hami", "NoNewPrivs", False),
         ("b200-k8s-hami", "Seccomp", False),
+        ("h100-k8s-hami", "Seccomp", False),
         ("b200-k8s-hami", "workdir", False),
+        ("h100-k8s-hami", "workdir", False),
+        ("b200-k8s-hami", "workspace_dir", False),
+        ("h100-k8s-hami", "workspace_dir", False),
+        ("mithril-h100-pool", "workspace_dir", False),
         ("b200-k8s-hami", "kubernetes", False),
+        ("h100-k8s-hami", "kubernetes", False),
         ("other", None, False),
     ],
 )
-def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
+def test_restricted_k8s_pod_sampler(tmp_path, queue, invalid, expect_samples):
     # Model the restricted pod even on non-Linux test hosts.
     profile = {"CapBnd": "0000000001004000", "NoNewPrivs": "1", "Seccomp": "2"}
     if invalid in profile:
@@ -1445,6 +1459,9 @@ def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
     workdir = tmp_path / "workdir"
     if invalid == "workdir":
         workdir.mkdir()
+    workspace_dir = tmp_path / "custom-workspace"
+    if invalid == "workspace_dir":
+        workspace_dir.mkdir()
     wrapper = tmp_path / "wrapper.sh"
     wrapper.write_text(
         (SCRIPTS_DIR / "ci_otel.sh")
@@ -1471,6 +1488,8 @@ def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
         "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
         "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
     }
+    if invalid == "workspace_dir":
+        env["CI_INFRA_OTEL_WORKSPACE_DIR"] = str(workspace_dir)
     if hami:
         env["VLLM_CI_HAMI_GPUMEM_MIB"] = str(total)
     shell = f"""
@@ -1506,3 +1525,263 @@ def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
         assert attrs["gpu.memory.used"] == 512 * 1024**2
         assert attrs["gpu.memory.total"] == total * 1024**2
         assert attrs.get("gpu.utilization") == (None if hami else 87)
+
+
+@pytest.mark.parametrize("mode", ["direct-mig", "cdi-mig"])
+def test_restricted_sampler_preserves_isolation_flags_for_mig_subprocesses(
+    tmp_path, mode
+):
+    sentinel = tmp_path / "hook-ran"
+    evil_dir = tmp_path / "evil"
+    evil_dir.mkdir()
+    (evil_dir / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned')\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(
+        bin_dir / "nvidia-smi",
+        'echo "0, GPU-parent, H100, 99, 100, 200, Enabled"\n',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTHONPATH": str(evil_dir),
+        "BUILDKITE": "false",
+        "CI_INFRA_TRACE_ID": "01" * 16,
+        "CI_INFRA_COMMAND_SPAN_ID": "02" * 8,
+        "CI_INFRA_OTEL_SPOOL_DIR": str(tmp_path / "spans"),
+    }
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    if mode == "direct-mig":
+        env["NVIDIA_VISIBLE_DEVICES"] = "MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"
+    else:
+        env["NVIDIA_VISIBLE_DEVICES"] = "void"
+
+    driver = f"""
+import sys, threading
+from types import SimpleNamespace
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import ci_gpu
+ci_gpu.INTERVAL_SECONDS = 0
+stop = threading.Event()
+seen = []
+orig_run = ci_gpu.subprocess.run
+def wrapped_run(cmd, **kwargs):
+    seen.append(cmd)
+    if cmd and cmd[0] == sys.executable:
+        assert "-B" in cmd and "-E" in cmd and "-S" in cmd, cmd
+        res = orig_run(cmd, **{{**kwargs, "check": False}})
+        if "--discover-mig" in cmd:
+            return SimpleNamespace(
+                stdout='["MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"]'
+            )
+        stop.set()
+        if res.returncode != 0:
+            raise ci_gpu.subprocess.CalledProcessError(res.returncode, cmd)
+        return res
+    return orig_run(cmd, **kwargs)
+ci_gpu.subprocess.run = wrapped_run
+ci_gpu.collect(ci_gpu.os.getppid(), stop)
+py_cmds = [c for c in seen if c and c[0] == sys.executable]
+assert py_cmds, seen
+if {mode!r} == "cdi-mig":
+    assert any("--discover-mig" in c for c in py_cmds), py_cmds
+assert any("--query-mig" in c for c in py_cmds), py_cmds
+"""
+    result = subprocess.run(
+        [sys.executable, "-BES", "-c", driver],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize("mode", ["direct-mig", "cdi-mig"])
+def test_restricted_shell_launcher_blocks_hostile_pythonpath(tmp_path, mode):
+    sentinel = tmp_path / "launcher-hook-ran"
+    cwd_sentinel = tmp_path / "cwd-hook-ran"
+    evil_dir = tmp_path / "evil"
+    evil_dir.mkdir()
+    (evil_dir / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned')\n"
+    )
+    # Shadowing module in cwd must not be imported during -IBS -c init.
+    (tmp_path / "json.py").write_text(
+        f"from pathlib import Path\nPath({str(cwd_sentinel)!r}).write_text('cwd')\n"
+    )
+    status = tmp_path / "status"
+    status.write_text("CapBnd:\t0000000001004000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(
+        (SCRIPTS_DIR / "ci_otel.sh")
+        .read_text()
+        .replace("/proc/self/status", str(status))
+        .replace("/workdir", str(tmp_path / "absent-workdir"))
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("chown", "setpriv"):
+        _write_executable(bin_dir / tool, "echo forbidden >&2; exit 1\n")
+    _write_executable(bin_dir / "id", "echo 0\n")
+    _write_executable(
+        bin_dir / "nvidia-smi",
+        'touch queried\necho "0, GPU-parent, H100, 99, 100, 200, Enabled"\n',
+    )
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTHONPATH": str(evil_dir),
+        "BUILDKITE": "false",
+        "BUILDKITE_AGENT_META_DATA_QUEUE": "h100-k8s-hami",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
+        "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
+        "NVIDIA_VISIBLE_DEVICES": (
+            "MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"
+            if mode == "direct-mig"
+            else "void"
+        ),
+    }
+    shell = f"""
+        . "{wrapper}"
+        ci_otel_start 1 workload
+        [ -n "${{_CI_INFRA_GPU_PID:-}}" ] || exit 99
+        i=0
+        while [ "$i" -lt 40 ]; do
+            if [ "{mode}" = "cdi-mig" ] && [ -e queried ]; then
+                sleep 0.3
+                break
+            fi
+            if ! kill -0 "$_CI_INFRA_GPU_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.05
+            i=$((i + 1))
+        done
+        exit 0
+    """
+    result = subprocess.run(
+        ["/bin/sh", "-c", shell],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "sampling disabled" not in result.stderr
+    assert "tracing unavailable" not in result.stderr
+    if mode == "cdi-mig":
+        assert (tmp_path / "queried").exists()
+    assert not sentinel.exists()
+    assert not cwd_sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_flag"),
+    [
+        (
+            b'{"message":"Token is missing permission request_oidc_tokens SECRET123"}',
+            "yes",
+        ),
+        (b'{"message":"Forbidden SECRET456"}', "no"),
+        (b"x" * 4097, "unknown"),
+    ],
+)
+def test_export_logs_oidc_403_scope_flag_without_leaking_body(
+    monkeypatch, capsys, body, expected_flag
+):
+    import io
+    import urllib.error
+
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setenv("BUILDKITE_AGENT_ACCESS_TOKEN", "bk-secret-token")
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "job-1")
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(ci_otel.urllib.request, "urlopen", fake_urlopen)
+
+    assert ci_otel.export_spans([_span()]) is False
+    stderr = capsys.readouterr().err
+    assert (
+        f"CI timing upload skipped: oidc HTTP 403 "
+        f"(missing_request_oidc_tokens={expected_flag})"
+    ) in stderr
+    assert "SECRET123" not in stderr
+    assert "SECRET456" not in stderr
+    assert "bk-secret-token" not in stderr
+
+
+def test_export_logs_otlp_http_stage_and_status_without_body(monkeypatch, capsys):
+    import io
+    import urllib.error
+
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setattr(ci_otel, "_oidc_token", lambda deadline: "oidc-secret-jwt")
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b"INTERNAL_OTLP_BODY"),
+        )
+
+    monkeypatch.setattr(ci_otel.urllib.request, "urlopen", fake_urlopen)
+
+    assert ci_otel.export_spans([_span()]) is False
+    stderr = capsys.readouterr().err
+    assert "CI timing upload skipped: otlp HTTP 401" in stderr
+    assert "INTERNAL_OTLP_BODY" not in stderr
+    assert "oidc-secret-jwt" not in stderr
+
+
+def test_load_nvml_under_bes_uses_trusted_sysconfig_and_ignores_untrusted_paths(
+    tmp_path,
+):
+    """Under -BES, load_nvml resolves vllm from sysconfig, not cwd/PYTHONPATH."""
+    trusted_lib = tmp_path / "trusted_site"
+    trusted_nvml = trusted_lib / "vllm" / "third_party" / "pynvml.py"
+    trusted_nvml.parent.mkdir(parents=True)
+    trusted_nvml.write_text('MARKER = "trusted"\n')
+
+    evil_dir = tmp_path / "evil"
+    evil_nvml = evil_dir / "vllm" / "third_party" / "pynvml.py"
+    evil_nvml.parent.mkdir(parents=True)
+    evil_nvml.write_text('raise RuntimeError("untrusted PYTHONPATH loaded")\n')
+    (evil_dir / "sitecustomize.py").write_text(
+        'raise RuntimeError("untrusted sitecustomize loaded")\n'
+    )
+
+    cwd_nvml = tmp_path / "vllm" / "third_party" / "pynvml.py"
+    cwd_nvml.parent.mkdir(parents=True)
+    cwd_nvml.write_text('raise RuntimeError("untrusted cwd loaded")\n')
+
+    probe = (
+        "import sys, sysconfig; "
+        f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        f"sysconfig.get_paths = lambda *a, **k: {{'purelib': {str(trusted_lib)!r}, "
+        f"'platlib': {str(trusted_lib)!r}}}; "
+        "import ci_gpu; "
+        "mod = ci_gpu.load_nvml(); "
+        "assert mod.MARKER == 'trusted'; "
+        "print(mod.MARKER)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-BES", "-c", probe],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(evil_dir)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "trusted"
