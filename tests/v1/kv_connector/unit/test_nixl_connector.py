@@ -2525,6 +2525,9 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     stage.byte_ranges = [{0: [(0, 0, 10)]}] * 2
     stage.region_num_blocks = [2, 2]
     worker._remote_block_splits = {}
+    worker._block_units = {"P": [(1, 1)] * len(worker._group_spec_types)}
+    worker._link_groups = {"P": list(range(len(worker._group_spec_types)))}
+    worker.remote_group_ids = {"P": list(range(len(worker._group_spec_types)))}
     worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
@@ -2537,7 +2540,7 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
         device_id=0,
     )
 
-    worker._prep_descs(remote, 0, "P-agent", 1, stage)
+    worker._prep_descs(remote, 0, "P-agent", stage)
 
     descs = stage.local_descs
     assert descs is not None
@@ -2556,6 +2559,72 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     ]
 
 
+def test_mixed_memory_hybrid_ssm_reads_each_group_own_region():
+    """With hybrid MLA (DRAM host pool) + SSM (VRAM device pool) and
+    different region block counts, each group reads only its own region."""
+    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+
+    host_blocks = 8
+    device_blocks = 3
+    worker = object.__new__(NixlConnectorWorker)
+    worker.engine_id = "local"
+    worker.tp_rank = 0
+    worker.device_id = 0
+    worker.kv_caches_base_addr = {"local": {0: [100, 200]}}
+    worker.block_len_per_layer = worker.block_stride_per_layer = [16, 32]
+    worker.region_num_blocks = [host_blocks, device_blocks]
+    worker._mixed_mem_types = True
+    worker._skip_dram_xfer = False
+    worker.region_mem_types = ["DRAM", "VRAM"]
+    worker.nixl_memory_type = "VRAM"
+    worker._group_spec_types = (MLAAttentionSpec, MambaSpec)
+
+    stage = remote_stage(worker, "P")
+    # Pair (remote_region=0, local_region=0, group=0) for MLA host pool,
+    # and (remote_region=1, local_region=1, group=1) for SSM device pool.
+    stage.pairs = [(0, 0, 0), (1, 1, 1)]
+    stage.byte_ranges = [{0: [(0, 0, 16)]}, {0: [(0, 0, 32)]}]
+    stage.region_num_blocks = [host_blocks, device_blocks]
+    worker._remote_block_splits = {}
+    worker._block_units = {"P": [(1, 1)] * len(worker._group_spec_types)}
+    worker._link_groups = {"P": list(range(len(worker._group_spec_types)))}
+    worker.remote_group_ids = {"P": list(range(len(worker._group_spec_types)))}
+    worker._local_desc_lists = {}
+    worker.nixl_wrapper = MagicMock()
+    worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
+
+    remote = SimpleNamespace(
+        engine_id="P",
+        kv_caches_base_addr=[500, 600],
+        block_lens=[16, 32],
+        block_strides=[16, 32],
+        region_mem_types=["VRAM", "VRAM"],
+        device_id=0,
+    )
+
+    worker._prep_descs(remote, 0, "P-agent", stage)
+
+    descs = stage.local_descs
+    assert descs is not None
+    assert descs.desc_is_dram is not None
+    assert descs.desc_is_dram.tolist() == [True] * host_blocks + [False] * device_blocks
+    assert descs.desc_pos is not None
+    assert descs.desc_pos.tolist() == list(range(host_blocks)) + list(
+        range(device_blocks)
+    )
+
+    # Host-pool MLA group uses block ids (5, 7) exceeding device_blocks (3);
+    # SSM group uses device block ids (1, 2). Each group must map strictly
+    # into its own region's descriptors without cross-region reads.
+    local_ids, remote_ids = worker._compute_desc_ids(
+        stage, 0, [[5, 7], [1, 2]], [[4, 6], [0, 2]]
+    )
+    assert local_ids.tolist() == [5, 7, host_blocks + 1, host_blocks + 2]
+    assert remote_ids.tolist() == [4, 6, host_blocks + 0, host_blocks + 2]
+    assert descs.desc_is_dram[local_ids].tolist() == [True, True, False, False]
+    assert descs.desc_pos[local_ids].tolist() == [5, 7, 1, 2]
+
+
 @pytest.fixture
 def recv_worker():
     """Receive lifecycle state without distributed or device initialization."""
@@ -2567,6 +2636,7 @@ def recv_worker():
     )
     worker._physical_blocks_per_logical_kv_block = 1
     worker._physical_blocks_per_group = [1]
+    worker._block_units = defaultdict(lambda: [(1, 16)])
     worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
     worker._engine_clock_offset = {}
     worker._remote_leases = {}

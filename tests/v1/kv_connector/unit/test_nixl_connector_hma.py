@@ -98,6 +98,7 @@ def region_pull_worker():
     worker._physical_blocks_per_logical_kv_block = 1
     worker._physical_blocks_per_group = [1, 1]
     worker._remote_physical_blocks_per_group = {"P": [2]}
+    worker._block_units = {"P": [(1, 64)] * 2}
     worker.enable_permute_local_kv = False
     worker.enable_heterogeneous_attn_post_process = False
     worker._engine_last_active = {}
@@ -132,6 +133,8 @@ def region_pull_worker():
     stage = remote_stage(worker, "P")
     # The peer puts both regions in cache group 0; local groups are [0, 1].
     worker.remote_group_ids = {"P": [0, 0]}
+    worker._link_groups = {"P": [0, 1]}
+    worker._link_layers = {"P": [["host"], ["indexer"]]}
     stage.pairs = region_pairs_by_index(2, groups=[0, 1])
     worker.num_regions = 2
     worker.block_len_per_layer = [1024, 1024]
@@ -260,6 +263,7 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     stage = remote_stage(worker, "P")
     # Every peer region is in cache group 0, so local groups do not match.
     worker.remote_group_ids["P"] = [0] * (max(region_groups) + 1)
+    worker._link_groups["P"] = list(range(max(region_groups) + 1))
     stage.pairs = region_pairs_by_index(worker.num_regions, groups=region_groups)
     stage.region_num_blocks = [100] * worker.num_regions
     worker.block_len_per_layer = [1024] * worker.num_regions
@@ -365,6 +369,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
     worker.remote_group_ids = {"P": [0, 1]}
+    worker._link_groups = {"P": [0, 1]}
     stage.pairs = region_pairs_by_index(2, groups=[0, 1])
     remote = worker.transfer_topo.get_engine_info.return_value
     remote.remote_tp_size = remote.remote_dcp_size = 4
@@ -747,6 +752,9 @@ def test_pair_blocks_matches_global_dcp_positions(
     worker.dcp_size, worker.dcp_rank = local_dcp_size, local_dcp_rank
     worker._physical_blocks_per_group = [1]
     worker._remote_physical_blocks_per_group = {"remote": [1]}
+    worker._block_units = {"remote": [(1, 1)]}
+    worker._link_groups = {"remote": [0]}
+    worker.remote_group_ids = {"remote": [0]}
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.block_size_ratio.return_value = 1
     worker.transfer_topo.get_engine_info.return_value.remote_dcp_size = remote_dcp_size
@@ -756,7 +764,6 @@ def test_pair_blocks_matches_global_dcp_positions(
         remote_rank,
         0,
         local_ids,
-        0,
         remote_ids,
         num_computed_blocks=local_num_computed_blocks,
     )
@@ -901,8 +908,10 @@ def test_read_blocks_for_req_expands_remote_ids(
             1 if t is MambaSpec else remote_physical_per_logical for t in resolved_types
         ]
     }
+    worker._block_units = {remote_engine_id: [(1, 16)] * len(resolved_types)}
     worker.region_group_ids = list(range(len(resolved_types)))
     worker.remote_group_ids = {remote_engine_id: list(worker.region_group_ids)}
+    worker._link_groups = {remote_engine_id: list(worker.region_group_ids)}
     stage = remote_stage(worker, remote_engine_id)
     stage.pairs = region_pairs_by_index(
         len(resolved_types), groups=worker.region_group_ids
@@ -1410,9 +1419,10 @@ def test_post_process_zeroes_untransferred_tail(
     swa_group = MagicMock(layer_names=["swa.0"])
     worker.kv_cache_config = MagicMock(transfer_groups=[fa_group, swa_group])
     _bind_worker_method(worker, "post_process_device_kv_on_receive")
+    _bind_worker_method(worker, "_received_units")
 
     # Group 0 request in blocks [2, 3]; only 6 of 8 sub-blocks were received.
-    worker.post_process_device_kv_on_receive(ratio, [(0, [2, 3], 6)])
+    worker.post_process_device_kv_on_receive(ratio, [(["attn.0"], [2, 3], 6)])
 
     # Block 2 fully covered; block 3 covered for 2 sub-blocks (4 tokens).
     assert torch.equal(attn_cache[2], expected[2])

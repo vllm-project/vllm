@@ -125,6 +125,9 @@ def _worker(
     )
     worker.source_ranks = {}
     worker._remote_block_splits = {}
+    worker._block_units = {_ENGINE: [(1, 4)] * len(layers)}
+    worker._link_groups = {_ENGINE: list(range(len(layers)))}
+    worker.remote_group_ids = {_ENGINE: list(range(len(layers)))}
     worker.kv_cache_layout = "LBHNC"
     worker.use_host_buffer = False
     worker._layer_views = {}
@@ -338,7 +341,6 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
                 remote_rank,
                 0,
                 list(local_ids),
-                0,
                 list(range(100, 100 + num_remote_ids)),
                 # Without DCP the pull counts back from the last token.
                 num_computed_blocks=num_computed_blocks if dcp_active else None,
@@ -388,7 +390,7 @@ def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
     stage.region_num_blocks = [8] * num_layers
     meta = _remote_meta(worker, remote_tp_size)
     for rank in range(remote_tp_size):
-        worker._prep_descs(meta, rank, "remote-agent", 1, stage)
+        worker._prep_descs(meta, rank, "remote-agent", stage)
     return worker.nixl_wrapper
 
 

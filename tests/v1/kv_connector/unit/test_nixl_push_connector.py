@@ -463,6 +463,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._recving_transfers = defaultdict(list)
         w._is_hma_required = False
         w.remote_group_ids = {}
+        w._link_groups = {}
+        w._link_layers = {}
         w.xfer_stats = NixlKVConnectorStats()
         w._has_packed_cache = False
         w._reqs_to_process = set()
@@ -472,6 +474,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._physical_blocks_per_group = [1]
         w._remote_physical_blocks_per_group = {}
         w._remote_block_splits = {}
+        w._block_units = {}
         w._push_senders = defaultdict(dict)
         w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
@@ -1788,7 +1791,8 @@ class TestPushPipelineParallel:
         w.block_len_per_layer = [block_len, block_len]  # 2 local layers
         w.region_group_ids = [0, 0]
         w.kv_cache_config = MagicMock(
-            transfer_group_index_by_layer={f"L{i}": 0 for i in range(4)}
+            transfer_group_index_by_layer={f"L{i}": 0 for i in range(4)},
+            transfer_groups=[MagicMock(block_size=16)],
         )
         w._set_region_layers([["L2"], ["L3"]])
         w.nixl_wrapper = MagicMock()
@@ -1846,6 +1850,7 @@ class TestPushWriterMlaReplication:
         # D rank (see test_tp_mapping).
         w.source_ranks = {engine_id: [tuple(d_ranks)]}
         w.remote_group_ids = {engine_id: [0]}
+        w._link_groups = {engine_id: [0]}
         w._remote_physical_blocks_per_group = {engine_id: [1]}
         stage = remote_stage(w, engine_id)
         stage.pairs = region_pairs_by_index(1)
@@ -1946,6 +1951,7 @@ class TestPushPrefixCaching:
         w._remote_physical_blocks_per_group = {engine_id: [1]}
         stage = remote_stage(w, engine_id)
         w.remote_group_ids = {engine_id: [0]}
+        w._link_groups = {engine_id: [0]}
         stage.pairs = region_pairs_by_index(1)
         stage.xfer_side_handles = {0: 5000}
         # One whole-block desc per block on both sides, so desc ids are the
@@ -2013,6 +2019,7 @@ class TestPushPrefixCaching:
         w, engine_id = self._worker_driving_xfer(monkeypatch=monkeypatch)
         # Group 0 of the peer != our group 0 means the layouts differ.
         w.remote_group_ids[engine_id] = [0] if groups_match else [1]
+        w._link_groups[engine_id] = [0]
         reg = _registration_data("req-groups", local_block_ids=([500, 501],))
 
         if not groups_match:
@@ -2101,7 +2108,10 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
 
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = prep_xfer_dlist
-    worker._prep_descs(metadata, 0, "remote-agent", 1, stage)
+    groups = list(range(len(worker._group_spec_types)))
+    worker._link_groups = {metadata.engine_id: groups}
+    worker.remote_group_ids = {metadata.engine_id: groups}
+    worker._prep_descs(metadata, 0, "remote-agent", stage)
     return lists
 
 

@@ -26,6 +26,7 @@ from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
 )
+from vllm.v1.hisparse.layout import plans_hisparse_layout
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
@@ -155,7 +156,7 @@ def get_kv_cache_layer_configs(
             if attn_module.is_draft_layer:
                 layer_config = replace(layer_config, is_draft=True)
             layer_configs[layer_name] = layer_config
-    if vllm_config.attention_config.hisparse_config is not None:
+    if plans_hisparse_layout(vllm_config, layer_configs):
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs
 
