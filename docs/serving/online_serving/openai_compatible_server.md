@@ -93,7 +93,7 @@ To call the server, in your preferred text editor, create a script that uses an 
     To disable this behavior, please pass `--generation-config vllm` when launching the server.
 
 !!! note
-    A request that does not set `max_tokens` (`max_completion_tokens`, or `max_output_tokens` for the Responses API) may generate until the end of the context window. To give such requests a default, pass `--default-max-tokens N`: requests that set a limit are unaffected and may still ask for more. To cap every request instead, pass `--override-generation-config '{"max_new_tokens": N}'`.
+    A Chat Completions or Responses request that does not set `max_tokens`, `max_completion_tokens` or `max_output_tokens` may generate until the end of the context window. To give such requests a default, pass `--default-max-tokens N`: requests that set a limit are unaffected and may still ask for more. To cap every request instead, pass `--override-generation-config '{"max_new_tokens": N}'`. The legacy Completions API defaults `max_tokens` to 16, so `--default-max-tokens` has no effect there.
 
 ## Extra Parameters
 

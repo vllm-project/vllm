@@ -409,7 +409,8 @@ class ModelConfig:
     `max_new_tokens` in `--override-generation-config`, which caps every
     request, this is only a default: a request that asks for more output is
     still served up to the remaining context length. Takes precedence over a
-    `max_new_tokens` default from the model's `generation_config.json`."""
+    `max_new_tokens` default from the model's `generation_config.json`. No
+    effect on `/v1/completions`, whose `max_tokens` defaults to 16."""
     masked_token_ids: list[int] | None = None
     """Token ids that are never sampled (their logits are set to -inf before
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
