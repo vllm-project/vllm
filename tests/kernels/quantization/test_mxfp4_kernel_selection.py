@@ -417,7 +417,7 @@ def test_aiter_kernel_is_supported_requires_native_mx_support():
 @pytest.mark.parametrize("linear_backend", ["auto", "marlin"])
 def test_batch_invariance_selects_batch_invariant_kernel(monkeypatch, linear_backend):
     """Marlin (the default without FlashInfer or an SM90 device) tiles by row
-    count, so VLLM_BATCH_INVARIANT must not select it, even when requested."""
+    count, so VLLM_BATCH_INVARIANT skips it, and requesting it is an error."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with (
         patch("vllm.model_executor.kernels.linear.current_platform") as platform,
@@ -454,6 +454,10 @@ def test_batch_invariance_selects_batch_invariant_kernel(monkeypatch, linear_bac
         ),
     ):
         platform._enum = PlatformEnum.CUDA
+        if linear_backend == "marlin":
+            with pytest.raises(ValueError, match="batch invariance not supported"):
+                init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
+            return
         kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
 
     assert type(kernel) is HummingMxFp4LinearKernel

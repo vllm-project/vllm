@@ -164,7 +164,7 @@ def test_init_mxfp8_linear_kernel(capability, weight_shape, expected_kernel_cls)
         (80, "auto", EmulationMxfp8LinearKernel),
         (90, "auto", HummingMxfp8LinearKernel),
         (100, "auto", EmulationMxfp8LinearKernel),
-        (100, "flashinfer_cutedsl", EmulationMxfp8LinearKernel),
+        (100, "flashinfer_cutedsl", None),
     ],
 )
 def test_batch_invariance_selects_batch_invariant_kernel(
@@ -172,7 +172,8 @@ def test_batch_invariance_selects_batch_invariant_kernel(
 ):
     """Marlin (SM80 default) and FlashInfer (SM100 default) tile by row count,
     so VLLM_BATCH_INVARIANT must not select them, even when requested. SM90
-    must keep Humming, its default, instead of falling to Emulation."""
+    must keep Humming, its default, instead of falling to Emulation. A requested
+    backend without a batch-invariant kernel is an error (None)."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with (
         _patch_cuda_platform(capability),
@@ -193,6 +194,10 @@ def test_batch_invariance_selects_batch_invariant_kernel(
             HummingMxfp8LinearKernel, "executed_activation_key", return_value=None
         ),
     ):
+        if expected_kernel_cls is None:
+            with pytest.raises(ValueError, match="batch invariance not supported"):
+                init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
+            return
         kernel = init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
 
     assert type(kernel) is expected_kernel_cls

@@ -6,7 +6,8 @@ and their selectors. Import kernels from here rather than from the scheme
 subpackages; add new kernels and selectors here too.
 """
 
-from typing import Any, TypeVar
+from abc import ABC, abstractmethod
+from typing import Any, ClassVar, Generic, TypeVar
 
 import torch
 
@@ -14,7 +15,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.base import (
     LinearKernel,
-    LinearKernelOracle,
+    LinearLayerSpec,
     MMLinearLayerConfig,
 )
 from vllm.model_executor.kernels.linear.fp8 import (
@@ -291,6 +292,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticTensorAsym,
     kInt8StaticTensorSym,
     kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
@@ -593,6 +596,7 @@ def _first_usable_kernel(
     weight_quant_key: QuantKey | None = None,
     activation_quant_key: QuantKey | None = None,
     compute_capability: int | None = None,
+    batch_invariant: bool = False,
 ) -> tuple[type[_LinearKernelT] | None, list[str]]:
     """The first kernel in priority order that is enabled and supports the layer,
     plus why earlier ones were skipped."""
@@ -602,12 +606,181 @@ def _first_usable_kernel(
             supported, reason = False, "disabled by environment variable"
         else:
             supported, reason = kernel_cls.is_supported_config(
-                config, weight_quant_key, activation_quant_key, compute_capability
+                config,
+                weight_quant_key,
+                activation_quant_key,
+                compute_capability,
+                batch_invariant,
             )
         if supported:
             return kernel_cls, failure_reasons
         failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
     return None, failure_reasons
+
+
+class LinearKernelOracle(ABC, Generic[_LinearKernelT]):
+    """Selects the kernel of one linear layer, for one quantization family.
+
+    A family sets the attributes below, per class or, if they depend on the
+    scheme, in `__init__`, and builds its kernels' config in `make_config`.
+    What a kernel can run is declared by the kernel (`is_supported_config`).
+    """
+
+    # Name in log and error messages.
+    name: ClassVar[str]
+    # Weight schemes of the family, as in the checkpoint.
+    weight_keys: ClassVar[tuple[QuantKey, ...]]
+    # Returned for online requantization sources, which have no kernel.
+    placeholder: type[_LinearKernelT]
+    # Key in `linear_backend_per_quant`.
+    quantization: str
+    # In priority order.
+    possible_kernels: dict[PlatformEnum, list[type[_LinearKernelT]]]
+
+    def __init__(
+        self,
+        weight_key: QuantKey,
+        activation_key: QuantKey | None,
+        spec: LinearLayerSpec,
+    ) -> None:
+        self.weight_key = weight_key
+        self.activation_key = _resolve_linear_activation_key(activation_key)
+        self.spec = spec
+
+    @staticmethod
+    def maybe_skip_for_requantization_source() -> bool:
+        """Whether to return a placeholder instead of selecting a compute kernel.
+
+        A checkpoint method created as an online requantization source only
+        dequantizes its weights, so it needs no linear kernel.
+        """
+        from vllm.model_executor.layers.quantization.online.requantization import (
+            is_requantization_source,
+        )
+
+        return is_requantization_source()
+
+    @abstractmethod
+    def make_config(self) -> Any:
+        """The config the family's kernels take."""
+        raise NotImplementedError
+
+    def get_priority_kernels(self) -> list[type[_LinearKernelT]]:
+        """Candidates on this platform, in priority order."""
+        return self.possible_kernels.get(current_platform._enum, [])
+
+    @classmethod
+    def make_kernel(
+        cls,
+        weight_key: QuantKey,
+        activation_key: QuantKey | None,
+        spec: LinearLayerSpec,
+    ) -> _LinearKernelT:
+        """Select and instantiate the best kernel for a layer."""
+        if cls.maybe_skip_for_requantization_source():
+            return cls.placeholder(None)
+
+        oracle = cls(weight_key, activation_key, spec)
+        config = oracle.make_config()
+        kernels = _resolve_backend_kernels(
+            oracle.get_priority_kernels(), cls.name, quantization=oracle.quantization
+        )
+        kernel_cls, failure_reasons = _first_usable_kernel(
+            kernels,
+            config,
+            oracle.weight_key,
+            oracle.activation_key,
+            batch_invariant=envs.VLLM_BATCH_INVARIANT,
+        )
+        if kernel_cls is None:
+            raise ValueError(
+                "Failed to find a kernel that can implement the "
+                f"{cls.name} linear layer. Reasons: \n" + "\n".join(failure_reasons)
+            )
+        logger.debug_once("Using %s for %s GEMM", kernel_cls.__name__, cls.name)
+        return kernel_cls(config)
+
+
+class Mxfp8LinearKernelOracle(LinearKernelOracle[Mxfp8LinearKernel]):
+    name = "MXFP8"
+    weight_keys = (kMxfp8Static,)
+    placeholder = FakeMxFp8LinearKernel
+    quantization = "mxfp8"
+    possible_kernels = _POSSIBLE_MXFP8_KERNELS
+
+    def make_config(self) -> Mxfp8LinearLayerConfig:
+        assert self.spec.weight_shape is not None
+        return Mxfp8LinearLayerConfig(
+            weight_shape=self.spec.weight_shape,
+            bmm_batch_size=self.spec.bmm_batch_size,
+            activation_quant_key=self.activation_key,
+        )
+
+    def get_priority_kernels(self) -> list[type[Mxfp8LinearKernel]]:
+        if self.spec.bmm_batch_size is None:
+            return super().get_priority_kernels()
+        if current_platform.is_cuda():
+            return [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
+        return []
+
+
+class MxFp6LinearKernelOracle(LinearKernelOracle[MxFp6LinearKernel]):
+    name = "MXFP6"
+    weight_keys = (kMxfp6E2M3Static, kMxfp6E3M2Static)
+    placeholder = FakeMxFp6LinearKernel
+    quantization = "mxfp6"
+    possible_kernels = _POSSIBLE_MXFP6_KERNELS
+
+    def make_config(self) -> MxFp6LinearLayerConfig:
+        return MxFp6LinearLayerConfig(
+            weight_quant_key=self.weight_key, activation_quant_key=self.activation_key
+        )
+
+
+class MxFp4LinearKernelOracle(LinearKernelOracle[MxFp4LinearKernel]):
+    name = "MXFP4"
+    weight_keys = (kMxfp4Static,)
+    placeholder = FakeMxFp4LinearKernel
+    quantization = "mxfp4"
+    possible_kernels = _POSSIBLE_MXFP4_KERNELS
+
+    def make_config(self) -> MxFp4LinearLayerConfig:
+        return MxFp4LinearLayerConfig(
+            activation_quant_key=self.activation_key,
+            has_static_input_scale=self.spec.has_static_input_scale,
+            activation_override_is_set=_user_linear_activation_override_is_set(),
+        )
+
+    def get_priority_kernels(self) -> list[type[MxFp4LinearKernel]]:
+        kernels = super().get_priority_kernels()
+        if current_platform._enum is PlatformEnum.ROCM:
+            from vllm.platforms.rocm import on_rdna4
+
+            rdna4_kernels = (Rdna4Mxfp4LinearKernel, Rdna4Mxfp4EmulationLinearKernel)
+            kernels = [k for k in kernels if k not in rdna4_kernels or on_rdna4()]
+        return kernels
+
+
+_LINEAR_KERNEL_ORACLES: tuple[type[LinearKernelOracle], ...] = (
+    Mxfp8LinearKernelOracle,
+    MxFp6LinearKernelOracle,
+    MxFp4LinearKernelOracle,
+)
+
+
+def init_linear_kernel(
+    weight_key: QuantKey, activation_key: QuantKey | None, spec: LinearLayerSpec
+) -> LinearKernel:
+    """Select and instantiate the best kernel for a layer quantized as
+    `weight_key` x `activation_key` (None if activations are unquantized).
+
+    Only the MXFP4, MXFP6 and MXFP8 families are supported so far (#76456); the
+    others have their own `init_*_linear_kernel` or `choose_mp_linear_kernel`.
+    """
+    for oracle in _LINEAR_KERNEL_ORACLES:
+        if weight_key in oracle.weight_keys:
+            return oracle.make_kernel(weight_key, activation_key, spec)
+    raise ValueError(f"No linear kernel family for {weight_key} weights")
 
 
 def _int8_activation_quant_key(config: Int8LinearLayerConfig) -> QuantKey:
@@ -940,54 +1113,8 @@ def init_mxfp8_linear_kernel(
     fallback. Explicit None requests weight-only execution.
     Returns a placeholder for requantization sources, which have no kernel.
     """
-    # TODO: migrate to oracle base method.
-    if LinearKernelOracle.maybe_skip_for_requantization_source():
-        return FakeMxFp8LinearKernel()
-
-    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
-    config = Mxfp8LinearLayerConfig(
-        weight_shape=weight_shape,
-        bmm_batch_size=bmm_batch_size,
-        activation_quant_key=activation_quant_key,
-    )
-
-    platform = current_platform._enum
-    possible: list[type[Mxfp8LinearKernel]]
-    if bmm_batch_size is not None:
-        possible = (
-            [DeepGemmMxfp8BmmLinearKernel, EmulationMxfp8LinearKernel]
-            if current_platform.is_cuda()
-            else []
-        )
-    else:
-        possible = list(_POSSIBLE_MXFP8_KERNELS.get(platform, []))
-
-    if (
-        envs.VLLM_BATCH_INVARIANT
-        and platform is PlatformEnum.CUDA
-        and bmm_batch_size is None
-    ):
-        possible = prioritize_humming(possible)
-        possible = [k for k in possible if k.supports_batch_invariance()]
-
-    # Apply --linear-backend filtering when set.
-    possible = _resolve_backend_kernels(
-        possible,
-        "MXFP8",
-        quantization="mxfp8",
-    )
-
-    kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, kMxfp8Static, activation_quant_key
-    )
-    if kernel_cls is not None:
-        logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
-        return kernel_cls(config)
-
-    raise ValueError(
-        "Failed to find a kernel that can implement the "
-        "MXFP8 linear layer. Reasons: \n" + "\n".join(failure_reasons)
-    )
+    spec = LinearLayerSpec(weight_shape=weight_shape, bmm_batch_size=bmm_batch_size)
+    return Mxfp8LinearKernelOracle.make_kernel(kMxfp8Static, activation_quant_key, spec)
 
 
 def _user_linear_activation_override() -> QuantKey | None:
@@ -1037,47 +1164,10 @@ def init_mxfp4_linear_kernel(
     current platform.
 
     Returns a placeholder for requantization sources, which have no kernel."""
-    # TODO: migrate to oracle base method.
-    if LinearKernelOracle.maybe_skip_for_requantization_source():
-        return FakeMxFp4LinearKernel()
-
-    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
-    platform = current_platform._enum
-    possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
-    if platform is PlatformEnum.ROCM:
-        from vllm.platforms.rocm import on_rdna4
-
-        rdna4_kernels = (Rdna4Mxfp4LinearKernel, Rdna4Mxfp4EmulationLinearKernel)
-        possible = [k for k in possible if k not in rdna4_kernels or on_rdna4()]
-
-    if envs.VLLM_BATCH_INVARIANT and platform in (
-        PlatformEnum.CUDA,
-        PlatformEnum.ROCM,
-    ):
-        possible = [k for k in possible if k.supports_batch_invariance()]
-
-    # Apply --linear-backend filtering when set.
-    possible = _resolve_backend_kernels(
-        possible,
-        "MXFP4",
-        quantization="mxfp4",
-    )
-
-    config = MxFp4LinearLayerConfig(
-        activation_quant_key=activation_quant_key,
-        has_static_input_scale=has_static_input_scale,
-        activation_override_is_set=_user_linear_activation_override_is_set(),
-    )
-    kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, kMxfp4Static, activation_quant_key
-    )
-    if kernel_cls is not None:
-        logger.debug_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
-        return kernel_cls(config)
-
-    raise ValueError(
-        "Failed to find a kernel that can implement the "
-        "MXFP4 linear layer. Reasons: \n" + "\n".join(failure_reasons)
+    return MxFp4LinearKernelOracle.make_kernel(
+        kMxfp4Static,
+        activation_quant_key,
+        LinearLayerSpec(has_static_input_scale=has_static_input_scale),
     )
 
 
@@ -1089,32 +1179,8 @@ def init_mxfp6_linear_kernel(
     current platform.
 
     Returns a placeholder for requantization sources, which have no kernel."""
-    # TODO: migrate to oracle base method.
-    if LinearKernelOracle.maybe_skip_for_requantization_source():
-        return FakeMxFp6LinearKernel()
-
-    config = MxFp6LinearLayerConfig(
-        weight_quant_key=weight_quant_key,
-        activation_quant_key=activation_quant_key,
-    )
-
-    platform = current_platform._enum
-    possible = _resolve_backend_kernels(
-        _POSSIBLE_MXFP6_KERNELS.get(platform, []),
-        "MXFP6",
-        quantization="mxfp6",
-    )
-
-    kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, weight_quant_key, activation_quant_key
-    )
-    if kernel_cls is not None:
-        logger.debug_once("Using %s for MXFP6 GEMM", kernel_cls.__name__)
-        return kernel_cls(config)
-
-    raise ValueError(
-        "Failed to find a kernel that can implement the "
-        "MXFP6 linear layer. Reasons: \n" + "\n".join(failure_reasons)
+    return MxFp6LinearKernelOracle.make_kernel(
+        weight_quant_key, activation_quant_key, LinearLayerSpec()
     )
 
 
@@ -1359,6 +1425,9 @@ def register_linear_kernel(
 
 __all__ = [
     "LinearKernel",
+    "LinearKernelOracle",
+    "LinearLayerSpec",
+    "init_linear_kernel",
     "HummingHadamardNvFp4LinearKernel",
     "fp8_scaled_mm_is_batch_invariant",
     "init_fp8_linear_kernel",

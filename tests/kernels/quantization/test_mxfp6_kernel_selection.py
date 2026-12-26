@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import vllm.model_executor.kernels.linear as linear
 from vllm.model_executor.kernels.linear import (
     EmulationMxfp6LinearKernel,
     MxFp6LinearKernel,
@@ -114,6 +115,21 @@ def test_init_mxfp6_linear_kernel_dispatches_to_registered_kernel(platform_mock)
     assert kernel.config == MxFp6LinearLayerConfig(
         weight_quant_key=kMxfp6E3M2Static, activation_quant_key=kMxfp6E3M2Dynamic
     )
+
+
+@pytest.mark.parametrize("override", [None, kMxfp4Dynamic])
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_user_activation_override_reaches_mxfp6(platform_mock, monkeypatch, override):
+    """`--quantization-config.linear.activation`, explicit null included."""
+    platform_mock._enum = PlatformEnum.OOT
+    registry = {PlatformEnum.OOT: [OOTMxFp6LinearKernel]}
+    monkeypatch.setattr(linear.MxFp6LinearKernelOracle, "possible_kernels", registry)
+    monkeypatch.setattr(linear, "_user_linear_activation_override", lambda: override)
+    monkeypatch.setattr(linear, "_user_linear_activation_override_is_set", lambda: True)
+
+    kernel = init_mxfp6_linear_kernel(kMxfp6E3M2Static, kMxfp6E3M2Dynamic)
+
+    assert kernel.config.activation_quant_key == override
 
 
 class UnsupportedMxFp6LinearKernel(MxFp6LinearKernel):

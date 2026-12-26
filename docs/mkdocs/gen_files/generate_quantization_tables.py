@@ -718,10 +718,16 @@ def _per_quant_keys(tree: ast.Module, registries: set[str]) -> dict[str, list[st
 
     A selector names its key as a string literal in a `quantization=` argument,
     directly or through a local variable, either in the call that receives the
-    registry or elsewhere in a function that uses a single registry.
+    registry or elsewhere in a function that uses a single registry. An oracle
+    class assigns both, as `possible_kernels` and `quantization`.
     """
     keys: dict[str, list[str]] = {}
     for function in tree.body:
+        if isinstance(function, ast.ClassDef):
+            assigned = _assignments(function.body)
+            oracle_registry = assigned.get("possible_kernels")
+            if isinstance(oracle_registry, ast.Name):
+                keys[oracle_registry.id] = _string_choices(assigned.get("quantization"))
         if not isinstance(function, ast.FunctionDef):
             continue
         # Locals that are only ever assigned string literals.

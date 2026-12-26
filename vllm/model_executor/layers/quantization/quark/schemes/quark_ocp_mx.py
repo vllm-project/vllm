@@ -8,12 +8,10 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
+    LinearKernel,
+    LinearLayerSpec,
     MxFp4LinearKernel,
-    MxFp6LinearKernel,
-    Mxfp8LinearKernel,
-    init_mxfp4_linear_kernel,
-    init_mxfp6_linear_kernel,
-    init_mxfp8_linear_kernel,
+    init_linear_kernel,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
@@ -33,9 +31,6 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    kMxfp4Static,
-    kMxfp6E2M3Static,
-    kMxfp6E3M2Static,
     kMxfp8Static,
 )
 from vllm.model_executor.parameter import (
@@ -51,7 +46,7 @@ logger = init_logger(__name__)
 
 
 class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
-    ocp_mx_linear: MxFp6LinearKernel | MxFp4LinearKernel | Mxfp8LinearKernel
+    ocp_mx_linear: LinearKernel
     supported_activation_quant_keys = [*_ACTIVATION_QUANT_KEY_MAP.values(), None]
     supported_weight_quant_keys = [*_WEIGHT_QUANT_KEY_MAP.values()]
 
@@ -247,28 +242,15 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
             )
             layer.register_parameter("weight_scale", weight_scale)
 
-        if self.weight_quant_key == kMxfp4Static:
-            self.ocp_mx_linear = init_mxfp4_linear_kernel(
-                activation_quant_key=self.activation_quant_key,
-            )
-        elif self.weight_quant_key in [kMxfp6E2M3Static, kMxfp6E3M2Static]:
-            self.ocp_mx_linear = init_mxfp6_linear_kernel(
-                weight_quant_key=self.weight_quant_key,
-                activation_quant_key=self.activation_quant_key,
-            )
-        elif self.weight_quant_key == kMxfp8Static:
-            self.ocp_mx_linear = init_mxfp8_linear_kernel(
-                weight_shape=layer.weight.shape,
-                activation_quant_key=self.activation_quant_key,
-            )
-            if current_platform.is_rocm():
-                expose_input_quant_key(layer, self.ocp_mx_linear)
-        else:
-            raise NotImplementedError(
-                "No OCP MX linear kernel for weight_quant_key="
-                f"{self.weight_quant_key}. Something is wrong, please open an "
-                "issue."
-            )
+        self.ocp_mx_linear = init_linear_kernel(
+            self.weight_quant_key,
+            self.activation_quant_key,
+            LinearLayerSpec(
+                weight_shape=(output_size_per_partition, input_size_per_partition)
+            ),
+        )
+        if self.weight_quant_key == kMxfp8Static and current_platform.is_rocm():
+            expose_input_quant_key(layer, self.ocp_mx_linear)
 
     def apply_weights(
         self,
