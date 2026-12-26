@@ -221,6 +221,24 @@ def test_replayssm_gdn_spec_decode_batch48_matches_baseline(vllm_runner, state_d
     )
 
 
+# Qwen4Exp applies the gated RMSNorm in the verify kernel: with 48 rows the
+# whole-tile kernel (16-bit state) and the fp32 kernel cover a whole head.
+@pytest.mark.parametrize("state_dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize(
+    "model_name", [pytest.param(QWEN4_EXP_MODEL, marks=qwen4_exp_marks)]
+)
+def test_replayssm_qwen4_exp_spec_decode_batch48_matches_baseline(
+    vllm_runner, model_name, state_dtype
+):
+    _check_replayssm_parity(
+        vllm_runner,
+        model_name,
+        prompts=GDN_BATCH_PROMPTS,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        mamba_ssm_cache_dtype=state_dtype,
+    )
+
+
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize(
     ("model_name", "kwargs"),

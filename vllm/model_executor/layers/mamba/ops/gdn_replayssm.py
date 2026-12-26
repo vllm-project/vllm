@@ -32,9 +32,16 @@ the trackers after rejection sampling with the same predicate.
 
 import torch
 
-from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_config
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    get_replayssm_config,
+    replayssm_materialize_num_programs,
+)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
+    replayssm_active_span,
+)
+from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+    calc_rows_per_block,
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -53,6 +60,51 @@ def _split_hi_lo(x, DOT_DTYPE: tl.constexpr):
     hi = x.to(DOT_DTYPE)
     lo = ((x - hi.to(tl.float32)) * LO_SCALE).to(DOT_DTYPE)
     return hi, lo
+
+
+@triton.jit
+def _gated_rms_norm(
+    o,
+    z,
+    norm_weight,
+    o_v,
+    eps,
+    OUT_DTYPE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    norm_single_row=None,
+):
+    """The gated RMSNorm of `layer_norm_fwd` (one group per head) on a
+    `[rows, V]` output tile that spans the whole head, with gate tile `z`.
+    `o` is rounded to the output dtype first, as the separate norm reads it."""
+    x = o.to(OUT_DTYPE).to(tl.float32)
+    z = z.to(tl.float32)
+    z = tl.sigmoid(z) if ACTIVATION == "sigmoid" else z * tl.sigmoid(z)
+    if not NORM_BEFORE_GATE:
+        x *= z
+    if (
+        norm_single_row is not None
+        and tl.target_info.cuda_capability_geq(10)
+        and OUT_DTYPE.primitive_bitwidth == 16
+        and x.shape[1] == 128
+    ):
+        # Match layer_norm_fwd's f32x2 reduction in the MMA layout. It sums
+        # even/odd elements separately in loads of 4 (one row) or 8.
+        squares = tl.reshape(x * x, (x.shape[0], 16, 2, 2, 2))
+        pairs = tl.sum(squares, axis=3)
+        if norm_single_row:
+            quads = tl.sum(pairs, axis=3)
+            sum_sq = tl.sum(tl.sum(quads, axis=1), axis=1)
+        else:
+            octets = tl.sum(tl.sum(pairs, axis=2), axis=2)
+            sum_sq = tl.sum(octets, axis=1)
+    else:
+        sum_sq = tl.sum(x * x, axis=1)
+    rstd = tl.rsqrt(sum_sq / x.shape[1] + eps)
+    y = x * rstd[:, None] * tl.load(norm_weight + o_v).to(tl.float32)[None, :]
+    if NORM_BEFORE_GATE:
+        y *= z
+    return y
 
 
 # Slot indices come from the CUDA-graph buffer, block-table views or gathered
@@ -74,6 +126,8 @@ def _gdn_replayssm_verify_kernel(
     slot_indices,
     cu_seqlens,
     out,
+    gate,
+    norm_weight,
     stride_slot_indices,
     stride_ring_start,
     stride_num_committed,
@@ -84,7 +138,10 @@ def _gdn_replayssm_verify_kernel(
     stride_d_slot,
     stride_k_slot,
     stride_g_slot,
+    stride_gate_row,
     scale,
+    norm_eps,
+    norm_single_row,
     T: tl.constexpr,
     LOGICAL_WINDOW: tl.constexpr,
     R: tl.constexpr,
@@ -100,6 +157,9 @@ def _gdn_replayssm_verify_kernel(
     STATE_BF16: tl.constexpr,
     RING_FP32: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
+    FUSE_NORM: tl.constexpr,
+    NORM_ACTIVATION: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
 ):
     # One flat axis (grid y is capped at 65535); value tiles of a head stay
     # adjacent in launch order.
@@ -156,6 +216,13 @@ def _gdn_replayssm_verify_kernel(
     b_v = tl.load(
         p_qkv + 2 * H * K + i_hv * V + o_v[None, :], mask=mask_t[:, None], other=0
     ).to(tl.float32)
+    if FUSE_NORM:
+        # Loaded with v so its latency hides behind the solve.
+        b_z = tl.load(
+            gate + rows[:, None] * stride_gate_row + i_hv * V + o_v[None, :],
+            mask=mask_t[:, None],
+            other=0,
+        )
     x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
     x += tl.load(dt_bias + i_hv).to(tl.float32)
     softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
@@ -278,6 +345,18 @@ def _gdn_replayssm_verify_kernel(
         q_new_row = tl.sum(coeff_row[:, None] * b_D, axis=0)
         b_q_new += tl.where(row_mask[:, None], q_new_row[None, :], 0.0)
     b_o = tl.exp(b_G)[:, None] * b_qh0 + b_q_hist + b_q_new
+    if FUSE_NORM:
+        b_o = _gated_rms_norm(
+            b_o,
+            b_z,
+            norm_weight,
+            o_v,
+            norm_eps,
+            out.dtype.element_ty,
+            NORM_ACTIVATION,
+            NORM_BEFORE_GATE,
+            norm_single_row,
+        )
     tl.store(p_out, b_o.to(out.dtype.element_ty), mask=mask_t[:, None])
 
     # Append this step's rows after the committed ones. After a flush they belong
@@ -342,6 +421,8 @@ def _gdn_replayssm_verify_fp32_kernel(
     slot_indices,
     cu_seqlens,
     out,
+    gate,
+    norm_weight,
     stride_slot_indices,
     stride_ring_start,
     stride_num_committed,
@@ -352,7 +433,9 @@ def _gdn_replayssm_verify_fp32_kernel(
     stride_d_slot,
     stride_k_slot,
     stride_g_slot,
+    stride_gate_row,
     scale,
+    norm_eps,
     T: tl.constexpr,
     LOGICAL_WINDOW: tl.constexpr,
     R: tl.constexpr,
@@ -367,6 +450,9 @@ def _gdn_replayssm_verify_fp32_kernel(
     BKF: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
+    FUSE_NORM: tl.constexpr,
+    NORM_ACTIVATION: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
 ):
     """The verify step of `_gdn_replayssm_verify_kernel` in fp32 FMAs, for fp32
     states with many rows.
@@ -415,6 +501,13 @@ def _gdn_replayssm_verify_fp32_kernel(
     g_start = tl.load(g_base + last_row, mask=committed > 0, other=0.0)
 
     rows = bos + o_t
+    if FUSE_NORM:
+        # Loaded up front so its latency hides behind the solve.
+        b_z = tl.load(
+            gate + rows[:, None] * stride_gate_row + i_hv * V + o_v[None, :],
+            mask=mask_t[:, None],
+            other=0,
+        )
     x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
     x += tl.load(dt_bias + i_hv).to(tl.float32)
     softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
@@ -534,7 +627,19 @@ def _gdn_replayssm_verify_fp32_kernel(
         coeff_row = tl.sum(tl.where(row_mask[:, None], b_q_new_coeff, 0.0), axis=0)
         q_new_row = tl.sum(coeff_row[:, None] * b_D, axis=0)
         b_q_new += tl.where(row_mask[:, None], q_new_row[None, :], 0.0)
-    tl.store(p_out, (q_read + b_q_new).to(out.dtype.element_ty), mask=mask_t[:, None])
+    b_o = q_read + b_q_new
+    if FUSE_NORM:
+        b_o = _gated_rms_norm(
+            b_o,
+            b_z,
+            norm_weight,
+            o_v,
+            norm_eps,
+            out.dtype.element_ty,
+            NORM_ACTIVATION,
+            NORM_BEFORE_GATE,
+        )
+    tl.store(p_out, b_o.to(out.dtype.element_ty), mask=mask_t[:, None])
 
     # Append this step's rows after the committed ones (the keys were written
     # above). After a flush they belong to the new checkpoint, so their decay is
@@ -617,8 +722,17 @@ def gdn_replayssm_verify(
     max_query_len: int,
     logical_window: int,
     scale: float,
-) -> None:
+    output_gate: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    norm_activation: str = "silu",
+    norm_before_gate: bool = True,
+) -> bool:
     """Verify `cu_seqlens.numel() - 1` speculative rows against their checkpoints.
+
+    With `output_gate` and `norm_weight`, the kernel also applies the gated
+    RMSNorm (`layer_norm_fwd` with one group per head) when a program covers a
+    whole value head; returns whether `out` holds the normed output.
 
     Args:
         mixed_qkv: `[tokens, 2*H*K + HV*V]` post-conv q/k/v (row stride allowed).
@@ -637,15 +751,20 @@ def gdn_replayssm_verify(
             (read only); may be a strided view like `ring_start`.
         slot_indices: `[N]` live state slot of each row (`NULL_BLOCK_ID` skips).
         cu_seqlens: `[N + 1]` token offsets of the rows.
-        out: `[tokens, HV, V]` core output before the gated RMSNorm.
+        out: `[tokens, HV, V]` core output, before or after the gated RMSNorm.
         max_query_len: tokens per row `T` (num_spec + 1, at most 8).
         logical_window: replay history length `B` before a checkpoint flush.
         scale: query scale.
+        output_gate: `[tokens, HV * V]` gate of the RMSNorm (row stride allowed).
+        norm_weight: `[V]` RMSNorm weight.
+        norm_eps: RMSNorm epsilon.
+        norm_activation: gate activation, "silu" (or "swish") or "sigmoid".
+        norm_before_gate: `norm(o) * act(gate)` if True, else `norm(o * act(gate))`.
 
     """
     num_requests = cu_seqlens.numel() - 1
     if num_requests == 0:
-        return
+        return False
     HV, V = out.shape[-2:]
     K = state.shape[-1]
     H = k_cache.shape[1]
@@ -661,10 +780,20 @@ def gdn_replayssm_verify(
     assert g_cache.shape[1:] == (HV, R) and g_cache.stride()[1:] == (R, 1)
     assert d_cache.dtype == k_cache.dtype and g_cache.dtype == torch.float32
     assert ring_start.dim() == 1 and num_committed.dim() == 1
+    if output_gate is not None:
+        assert norm_weight is not None and norm_weight.shape == (V,)
+        assert output_gate.shape == (out.shape[0], HV * V)
+        assert output_gate.stride(-1) == 1 and norm_weight.stride(-1) == 1
+        if norm_activation == "swish":
+            norm_activation = "silu"
+        assert norm_activation in ("silu", "sigmoid")
 
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
     ring_fp32 = d_cache.dtype == torch.float32
+    variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
+    # The norm reduces over the head, so a program must own all of it.
+    fuse_norm = output_gate is not None and variant[1] == V
     args = (
         mixed_qkv,
         b,
@@ -680,6 +809,8 @@ def gdn_replayssm_verify(
         slot_indices,
         cu_seqlens,
         out,
+        output_gate if fuse_norm else None,
+        norm_weight if fuse_norm else None,
         slot_indices.stride(0),
         ring_start.stride(0),
         num_committed.stride(0),
@@ -690,7 +821,9 @@ def gdn_replayssm_verify(
         d_cache.stride(0),
         k_cache.stride(0),
         g_cache.stride(0),
+        output_gate.stride(0) if fuse_norm else 0,
         scale,
+        norm_eps,
     )
     shape = dict(
         T=T,
@@ -704,9 +837,12 @@ def gdn_replayssm_verify(
         K=K,
         V=V,
         PAD_SLOT_ID=NULL_BLOCK_ID,
+        FUSE_NORM=fuse_norm,
+        # Fixed without the norm, so callers that pass it select no new compile.
+        NORM_ACTIVATION=norm_activation if fuse_norm else "silu",
+        NORM_BEFORE_GATE=norm_before_gate or not fuse_norm,
     )
 
-    variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
     if variant[0] == "fp32":
         _, block_v, block_k, block_k_fold, num_stages = variant
         _gdn_replayssm_verify_fp32_kernel[(head_tiles * (V // block_v),)](
@@ -718,11 +854,12 @@ def gdn_replayssm_verify(
             NUM_STAGES=num_stages,
             num_warps=1,
         )
-        return
+        return fuse_norm
 
     block_v = variant[1]
     _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
         *args,
+        fuse_norm and calc_rows_per_block(out.shape[0] * HV, out.device) == 1,
         **shape,
         BV=block_v,
         DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(d_cache.dtype),
@@ -732,10 +869,11 @@ def gdn_replayssm_verify(
         num_warps=4,
         num_stages=1,
     )
+    return fuse_norm
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
-def _gdn_replayssm_materialize_kernel(
+@triton.jit
+def _gdn_replayssm_materialize_tile(
     state_ptrs,
     state_slot_strides,
     d_cache_ptrs,
@@ -744,15 +882,15 @@ def _gdn_replayssm_materialize_kernel(
     k_cache_slot_strides,
     g_cache_ptrs,
     g_cache_slot_strides,
-    src_slots_ptr,
-    dst_slots_ptr,
     ring_start_ptr,
     replay_prefix_len_ptr,
-    active_request_indices_ptr,
-    num_reqs,
+    req,
+    src,
+    dst,
+    pid_l,
+    pid_hv,
     STATE_DTYPE: tl.constexpr,
     RING_DTYPE: tl.constexpr,
-    MAX_NUM_REQS: tl.constexpr,
     R: tl.constexpr,
     BH: tl.constexpr,
     H: tl.constexpr,
@@ -762,22 +900,9 @@ def _gdn_replayssm_materialize_kernel(
     BV: tl.constexpr,
     DOT_DTYPE: tl.constexpr,
     RING_FP32: tl.constexpr,
-    PAD_SLOT_ID: tl.constexpr,
 ):
-    """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
-
-    One program per (active request, layer, value head x value tile).
-    """
-    pid_r = tl.program_id(0)
-    pid_l = tl.program_id(1)
-    pid_hv = tl.program_id(2)
-    req = tl.load(active_request_indices_ptr + pid_r)
-    if req < 0:
-        return
-    src = tl.load(src_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    dst = tl.load(dst_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    if (src == PAD_SLOT_ID) | (dst == PAD_SLOT_ID):
-        return
+    """Write one (layer, value head x value tile) of `src`'s checkpoint
+    advanced by a ring prefix into `dst`."""
     NV: tl.constexpr = V // BV
     i_hv = pid_hv // NV
     i_v = pid_hv % NV
@@ -828,6 +953,88 @@ def _gdn_replayssm_materialize_kernel(
     tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
 
 
+@triton.jit(do_not_specialize=["num_reqs", "num_layers"])
+def _gdn_replayssm_materialize_kernel(
+    state_ptrs,
+    state_slot_strides,
+    d_cache_ptrs,
+    d_cache_slot_strides,
+    k_cache_ptrs,
+    k_cache_slot_strides,
+    g_cache_ptrs,
+    g_cache_slot_strides,
+    src_slots_ptr,
+    dst_slots_ptr,
+    ring_start_ptr,
+    replay_prefix_len_ptr,
+    active_request_indices_ptr,
+    num_reqs,
+    num_layers,
+    STATE_DTYPE: tl.constexpr,
+    RING_DTYPE: tl.constexpr,
+    MAX_NUM_REQS: tl.constexpr,
+    ACTIVE_BLOCK: tl.constexpr,
+    R: tl.constexpr,
+    BH: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    DOT_DTYPE: tl.constexpr,
+    RING_FP32: tl.constexpr,
+    PAD_SLOT_ID: tl.constexpr,
+):
+    """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
+
+    Persistent: each program strides over the (active list entry, layer, value
+    head x value tile) work items. The active span is read here, so a step
+    without prefix snapshots is one short launch.
+    """
+    NUM_TILES: tl.constexpr = HV * (V // BV)
+    items_per_req = num_layers * NUM_TILES
+    num_items = (
+        replayssm_active_span(active_request_indices_ptr, num_reqs, ACTIVE_BLOCK)
+        * items_per_req
+    )
+    for item in range(tl.program_id(0), num_items, tl.num_programs(0)):
+        pid_l = (item // NUM_TILES) % num_layers
+        req = tl.load(active_request_indices_ptr + item // items_per_req)
+        slot = pid_l * MAX_NUM_REQS + req
+        active = req >= 0
+        src = tl.load(src_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
+        dst = tl.load(dst_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)
+        if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
+            _gdn_replayssm_materialize_tile(
+                state_ptrs,
+                state_slot_strides,
+                d_cache_ptrs,
+                d_cache_slot_strides,
+                k_cache_ptrs,
+                k_cache_slot_strides,
+                g_cache_ptrs,
+                g_cache_slot_strides,
+                ring_start_ptr,
+                replay_prefix_len_ptr,
+                req,
+                src,
+                dst,
+                pid_l,
+                item % NUM_TILES,
+                STATE_DTYPE,
+                RING_DTYPE,
+                R,
+                BH,
+                H,
+                HV,
+                K,
+                V,
+                BV,
+                DOT_DTYPE,
+                RING_FP32,
+            )
+
+
 def gdn_replayssm_materialize(
     state_ptrs: torch.Tensor,
     state_slot_strides: torch.Tensor,
@@ -859,13 +1066,22 @@ def gdn_replayssm_materialize(
     `src_slots`/`dst_slots` are `[layers, max_num_reqs]`; the first
     `num_reqs` entries of `active_request_indices` select requests (`-1`
     skips); `replay_prefix_len[req]` rows from `ring_start[req]` are folded.
+    The grid does not depend on how many requests are active, which only the
+    GPU knows.
     """
     num_layers, max_num_reqs = src_slots.shape
+    assert 0 <= num_reqs <= max_num_reqs
+    assert num_reqs <= active_request_indices.shape[0]
     if num_reqs == 0 or num_layers == 0:
         return
     block_v = min(head_v_dim, 64)
     ring_fp32 = ring_dtype == torch.float32
-    grid = (num_reqs, num_layers, num_v_heads * (head_v_dim // block_v))
+    num_tiles = num_v_heads * (head_v_dim // block_v)
+    grid = (
+        replayssm_materialize_num_programs(
+            src_slots.device, num_reqs * num_layers * num_tiles
+        ),
+    )
     _gdn_replayssm_materialize_kernel[grid](
         state_ptrs,
         state_slot_strides,
@@ -881,11 +1097,13 @@ def gdn_replayssm_materialize(
         replay_prefix_len,
         active_request_indices,
         num_reqs,
+        num_layers,
         STATE_DTYPE=_tl_dtype(state_dtype),
         RING_DTYPE=_tl_dtype(ring_dtype),
         DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(ring_dtype),
         RING_FP32=ring_fp32,
         MAX_NUM_REQS=max_num_reqs,
+        ACTIVE_BLOCK=triton.next_power_of_2(max_num_reqs),
         R=ring_buffer_len,
         BH=max(triton.next_power_of_2(ring_buffer_len), 16),
         H=num_k_heads,

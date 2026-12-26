@@ -179,13 +179,16 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
     assert _num_compiled_replayssm_kernels() == num_compiled
 
 
+_GDN_VERIFY_KERNELS = (
+    gdn_replayssm._gdn_replayssm_verify_kernel,
+    gdn_replayssm._gdn_replayssm_verify_fp32_kernel,
+)
+
+
 def _num_compiled_gdn_verify_kernels() -> int:
     return sum(
         len(cache[0])
-        for kernel in (
-            gdn_replayssm._gdn_replayssm_verify_kernel,
-            gdn_replayssm._gdn_replayssm_verify_fp32_kernel,
-        )
+        for kernel in _GDN_VERIFY_KERNELS
         for cache in kernel.device_caches.values()
     )
 
@@ -193,14 +196,27 @@ def _num_compiled_gdn_verify_kernels() -> int:
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("num_spec_tokens", [3, 7])
+@pytest.mark.parametrize(
+    "h,hv,verify_norm",
+    [
+        (16, 32, False),
+        # Flash-Next TP=2: BA strides 48 and 24 specialize differently. Only
+        # CUDA also needs the packed layout with the gated norm.
+        (8, 24, current_platform.is_cuda()),
+    ],
+)
 def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
-    state_dtype: torch.dtype, num_spec_tokens: int
+    state_dtype: torch.dtype, num_spec_tokens: int, h: int, hv: int, verify_norm: bool
 ) -> None:
     """After the warmup, ReplaySSM verify at any request count with either
     `mixed_qkv` layout and contiguous or strided slot indices compiles nothing:
     the warmup compiles every kernel and launch config
-    `gdn_replayssm_verify_variant` selects."""
-    h, hv, k, v, window, max_num_reqs = 16, 32, 128, 128, 16, 64
+    `gdn_replayssm_verify_variant` selects, for the packed layout with and
+    without the gated RMSNorm epilogue when the layer fuses it."""
+    k, v, window, max_num_reqs = 128, 128, 16, 64
+    # Variants compiled by earlier cases must not stand in for the warmup.
+    for kernel in _GDN_VERIFY_KERNELS:
+        kernel.device_caches.clear()
     tokens_per_req = num_spec_tokens + 1
     ring_len = window + tokens_per_req
     device = torch.device("cuda")
@@ -226,6 +242,7 @@ def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
         state_dtype=state_dtype,
         replayssm_verify=verify_cache,
         replayssm_buffer_len=window,
+        replayssm_verify_norm=verify_norm,
     )
     _warm_gdn_replayssm_verify_kernel(
         device, config, torch.bfloat16, num_spec_tokens, max_num_reqs
@@ -244,15 +261,21 @@ def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
         block_table = torch.full(
             (num_reqs, tokens_per_req), NULL_BLOCK_ID, dtype=torch.int32, device=device
         )
-        for mixed_qkv, a_rows, b_rows, indices in (
-            (packed_qkv, a, b, block_table[:, 0]),
+        layouts = [
+            (packed_qkv, a, b, block_table[:, 0], None),
             (
                 packed_qkv.contiguous(),
                 a.contiguous(),
                 b.contiguous(),
                 block_table[:, 0].contiguous(),
+                None,
             ),
-        ):
+        ]
+        if verify_norm:
+            layouts.append(
+                (packed_qkv, a, b, block_table[:, 0], qkvz[:, config.conv_dim :])
+            )
+        for mixed_qkv, a_rows, b_rows, indices, output_gate in layouts:
             gdn_replayssm.gdn_replayssm_verify(
                 mixed_qkv,
                 a_rows,
@@ -272,6 +295,11 @@ def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
                 max_query_len=tokens_per_req,
                 logical_window=window,
                 scale=k**-0.5,
+                output_gate=output_gate,
+                norm_weight=torch.ones(v, dtype=torch.bfloat16, device=device),
+                # The swish alias must reuse the warmed silu specialization.
+                norm_activation="swish",
+                norm_before_gate=config.norm_before_gate,
             )
     torch.accelerator.synchronize(device)
     assert _num_compiled_gdn_verify_kernels() == num_compiled

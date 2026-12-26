@@ -1199,6 +1199,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
+        # The verify kernel can apply the gated RMSNorm, so forward_cuda runs
+        # the norm inside the core op, as with the fused CUDA spec decode.
+        self.replayssm_verify_norm = (
+            self.use_replayssm
+            and self.speculative_config is not None
+            and current_platform.is_cuda()
+            and not self.gqa_interleaved_layout
+            and self._fused_gdn_gated_rms_norm is None
+        )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
 
@@ -1777,12 +1786,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and torch.cuda.is_current_stream_capturing(),
             )
 
-        use_fused_gdn_spec_decode = (
+        use_packed_fused_norm = self.replayssm_verify_norm or (
             self.enable_fused_gdn_spec_decode
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
-        if use_fused_gdn_spec_decode:
+        if use_packed_fused_norm:
             # Uninitialized like the non-fused path below.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -2382,9 +2391,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        output_gate: torch.Tensor | None = None,
         *,
         skip_spec: bool = False,
-    ) -> None:
+    ) -> bool:
         """Core conv1d + recurrent attention (standard path).
 
         Args:
@@ -2392,8 +2402,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b: beta gating vector                   (num_tokens, num_heads)
             a: alpha gating vector                  (num_tokens, num_heads)
             core_attn_out: Pre-allocated output buffer for attention results.
+            output_gate: gate of the gated RMSNorm (num_tokens, heads, dim);
+                the ReplaySSM verify kernel may apply the norm with it.
             skip_spec: If True, skip the contiguous spec prefix (already
                 computed by the caller) and run only the non-spec tail.
+
+        Returns:
+            Whether `core_attn_out` holds the gated RMSNorm of the output.
 
         """
         forward_context = get_forward_context()
@@ -2404,7 +2419,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             attn_metadata = attn_metadata_raw.get(self.prefix)
         if attn_metadata is None:
             self._warmup_prefill_kernels(mixed_qkv, 0)
-            return
+            return False
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
 
@@ -2414,13 +2429,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes > 0
         ):
-            return self._forward_core_decode_non_spec(
+            self._forward_core_decode_non_spec(
                 mixed_qkv=mixed_qkv,
                 b=b,
                 a=a,
                 core_attn_out=core_attn_out,
                 attn_metadata=attn_metadata,
             )
+            return False
 
         has_initial_state = attn_metadata.has_initial_state
         spec_query_start_loc = attn_metadata.spec_query_start_loc
@@ -2736,6 +2752,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
+        normed = False
         if run_spec and self.use_replayssm:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
@@ -2750,9 +2767,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             num_spec_decodes = attn_metadata.num_spec_decodes
             kv_cache = self.kv_cache
+            # The norm covers every row only when the spec rows are the batch.
+            verify_gate = (
+                output_gate[:num_actual_tokens].flatten(-2)
+                if output_gate is not None and mixed_qkv_non_spec is None
+                else None
+            )
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
-            gdn_replayssm_verify(
+            normed = gdn_replayssm_verify(
                 mixed_qkv_spec,
                 a_spec,
                 b_spec,
@@ -2770,6 +2793,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 max_query_len=self.num_spec + 1,
                 logical_window=self.replayssm_buffer_len,
                 scale=self.head_k_dim**-0.5,
+                output_gate=verify_gate,
+                norm_weight=self.norm.weight,
+                norm_eps=self.norm.eps,
+                norm_activation=self.norm.activation,
+                norm_before_gate=self.norm.norm_before_gate,
             )
             core_attn_out_spec, last_recurrent_state = (
                 None if spec_slice is not None else spec_out.unsqueeze(0),
@@ -3013,6 +3041,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out.index_copy_(
                     0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
                 )
+        return normed
 
     def _split_conv_output(
         self, conv_output: torch.Tensor
@@ -3683,12 +3712,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out[n_spec:num_actual_tokens],
             )
             return
-        self._forward_core(
+        if self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b,
             a=a,
             core_attn_out=core_attn_out,
-        )
+            output_gate=output_gate,
+        ):
+            return
         num_actual_tokens = attn_metadata.num_actual_tokens
         self._rms_norm_gated_cuda(
             core_attn_out[:num_actual_tokens],

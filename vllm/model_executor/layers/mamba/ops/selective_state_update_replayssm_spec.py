@@ -10,6 +10,9 @@ These follow the ring contract of FlashInfer's `checkpointing_ssu` and
 import torch
 
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import softplus
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    replayssm_materialize_num_programs,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -371,11 +374,8 @@ def selective_state_update_replayssm_spec(
     return out
 
 
-@triton.heuristics(
-    {"BLOCK_SIZE_DSTATE": lambda args: triton.next_power_of_2(args["dstate"])}
-)
-@triton.jit(do_not_specialize=["num_reqs"])
-def _replayssm_materialize_kernel(
+@triton.jit
+def _replayssm_materialize_tile(
     state_ptrs,
     state_slot_strides,
     x_cache_ptrs,
@@ -385,13 +385,14 @@ def _replayssm_materialize_kernel(
     dt_cache_ptrs,
     dt_cache_slot_strides,
     A_ptrs,
-    src_slots_ptr,
-    dst_slots_ptr,
     ring_start_ptr,
     replay_prefix_len_ptr,
-    active_request_indices_ptr,
-    pad_slot_id,
-    num_reqs,
+    req,
+    src,
+    dst,
+    pid_l,
+    pid_h,
+    pid_m,
     dim,
     dstate,
     nheads_ngroups_ratio,
@@ -405,25 +406,11 @@ def _replayssm_materialize_kernel(
     STATE_DTYPE: tl.constexpr,
     INPUT_DTYPE: tl.constexpr,
     A_DTYPE: tl.constexpr,
-    MAX_NUM_REQS: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
 ):
-    pid_r = tl.program_id(axis=0)
-    pid_l = tl.program_id(axis=1)
-    pid_hm = tl.program_id(axis=2)
-    req = tl.load(active_request_indices_ptr + pid_r)
-    if req < 0:
-        return
-    src = tl.load(src_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    dst = tl.load(dst_slots_ptr + pid_l * MAX_NUM_REQS + req).to(tl.int64)
-    if (src == pad_slot_id) | (dst == pad_slot_id):
-        return
-
-    num_m_blocks = tl.cdiv(dim, BLOCK_SIZE_M)
-    pid_h = pid_hm // num_m_blocks
-    pid_m = pid_hm % num_m_blocks
+    """Advance one (layer, head, dim tile) of `src` by the ring prefix into `dst`."""
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = tl.arange(0, BLOCK_SIZE_DSTATE)
     mask = (offs_m[:, None] < dim) & (offs_n[None, :] < dstate)
@@ -467,6 +454,117 @@ def _replayssm_materialize_kernel(
     tl.store(state + dst * state_slot_stride + offs_state, S.to(STATE_DTYPE), mask=mask)
 
 
+@triton.jit
+def replayssm_active_span(
+    active_request_indices_ptr, num_reqs, ACTIVE_BLOCK: tl.constexpr
+):
+    """One past the last active (`>= 0`) entry among the first `num_reqs`.
+
+    The trackers' compaction puts every `-1` last, so this is the active count;
+    callers skip the `-1` entries that sit inside the span.
+    """
+    offs = tl.arange(0, ACTIVE_BLOCK)
+    req = tl.load(active_request_indices_ptr + offs, mask=offs < num_reqs, other=-1)
+    return tl.max(tl.where(req >= 0, offs + 1, 0), axis=0)
+
+
+@triton.heuristics(
+    {"BLOCK_SIZE_DSTATE": lambda args: triton.next_power_of_2(args["dstate"])}
+)
+@triton.jit(do_not_specialize=["num_reqs", "num_layers"])
+def _replayssm_materialize_kernel(
+    state_ptrs,
+    state_slot_strides,
+    x_cache_ptrs,
+    x_cache_slot_strides,
+    B_cache_ptrs,
+    B_cache_slot_strides,
+    dt_cache_ptrs,
+    dt_cache_slot_strides,
+    A_ptrs,
+    src_slots_ptr,
+    dst_slots_ptr,
+    ring_start_ptr,
+    replay_prefix_len_ptr,
+    active_request_indices_ptr,
+    pad_slot_id,
+    num_reqs,
+    num_layers,
+    num_tiles,
+    dim,
+    dstate,
+    nheads_ngroups_ratio,
+    stride_state_head,
+    stride_state_dim,
+    stride_x_cache_head,
+    stride_x_cache_pos,
+    stride_dt_cache_head,
+    stride_B_cache_group,
+    stride_B_cache_pos,
+    STATE_DTYPE: tl.constexpr,
+    INPUT_DTYPE: tl.constexpr,
+    A_DTYPE: tl.constexpr,
+    MAX_NUM_REQS: tl.constexpr,
+    ACTIVE_BLOCK: tl.constexpr,
+    RING_BUFFER_LEN: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_DSTATE: tl.constexpr,
+):
+    """Persistent: each program strides over the (active list entry, layer,
+    head x dim tile) work items. The active span is read here, so a step
+    without prefix snapshots is one short launch."""
+    num_m_blocks = tl.cdiv(dim, BLOCK_SIZE_M)
+    items_per_req = num_layers * num_tiles
+    num_items = (
+        replayssm_active_span(active_request_indices_ptr, num_reqs, ACTIVE_BLOCK)
+        * items_per_req
+    )
+    for item in range(tl.program_id(axis=0), num_items, tl.num_programs(axis=0)):
+        pid_l = (item // num_tiles) % num_layers
+        pid_hm = item % num_tiles
+        req = tl.load(active_request_indices_ptr + item // items_per_req)
+        slot = pid_l * MAX_NUM_REQS + req
+        active = req >= 0
+        src = tl.load(src_slots_ptr + slot, mask=active, other=pad_slot_id).to(tl.int64)
+        dst = tl.load(dst_slots_ptr + slot, mask=active, other=pad_slot_id).to(tl.int64)
+        if (src != pad_slot_id) & (dst != pad_slot_id):
+            _replayssm_materialize_tile(
+                state_ptrs,
+                state_slot_strides,
+                x_cache_ptrs,
+                x_cache_slot_strides,
+                B_cache_ptrs,
+                B_cache_slot_strides,
+                dt_cache_ptrs,
+                dt_cache_slot_strides,
+                A_ptrs,
+                ring_start_ptr,
+                replay_prefix_len_ptr,
+                req,
+                src,
+                dst,
+                pid_l,
+                pid_hm // num_m_blocks,
+                pid_hm % num_m_blocks,
+                dim,
+                dstate,
+                nheads_ngroups_ratio,
+                stride_state_head,
+                stride_state_dim,
+                stride_x_cache_head,
+                stride_x_cache_pos,
+                stride_dt_cache_head,
+                stride_B_cache_group,
+                stride_B_cache_pos,
+                STATE_DTYPE,
+                INPUT_DTYPE,
+                A_DTYPE,
+                RING_BUFFER_LEN,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_DSTATE,
+            )
+
+
 def _tl_dtype(dtype: torch.dtype) -> tl.dtype:
     return getattr(tl, str(dtype).removeprefix("torch."))
 
@@ -504,13 +602,21 @@ def replayssm_materialize(
     hold one base pointer and slot stride per layer, `src_slots`/
     `dst_slots` are `(layers, max_num_reqs)` and the first `num_reqs`
     entries of `active_request_indices` select requests (`-1` skips).
-    Per-slot state and ring layouts must be contiguous.
+    Per-slot state and ring layouts must be contiguous. The grid does not
+    depend on how many requests are active, which only the GPU knows.
     """
     num_layers, max_num_reqs = src_slots.shape
+    assert 0 <= num_reqs <= max_num_reqs
+    assert num_reqs <= active_request_indices.shape[0]
     if num_reqs == 0 or num_layers == 0:
         return
     block_size_m = min(triton.next_power_of_2(dim), 16)
-    grid = (num_reqs, num_layers, num_heads * triton.cdiv(dim, block_size_m))
+    num_tiles = num_heads * triton.cdiv(dim, block_size_m)
+    grid = (
+        replayssm_materialize_num_programs(
+            src_slots.device, num_reqs * num_layers * num_tiles
+        ),
+    )
     _replayssm_materialize_kernel[grid](
         state_ptrs,
         state_slot_strides,
@@ -528,6 +634,8 @@ def replayssm_materialize(
         active_request_indices,
         pad_slot_id,
         num_reqs,
+        num_layers,
+        num_tiles,
         dim,
         dstate,
         heads_per_group,
@@ -542,6 +650,7 @@ def replayssm_materialize(
         INPUT_DTYPE=_tl_dtype(input_dtype),
         A_DTYPE=_tl_dtype(matrixA_dtype),
         MAX_NUM_REQS=max_num_reqs,
+        ACTIVE_BLOCK=triton.next_power_of_2(max_num_reqs),
         RING_BUFFER_LEN=ring_buffer_len,
         BLOCK_SIZE_M=block_size_m,
         num_warps=4,
