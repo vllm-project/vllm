@@ -11,7 +11,7 @@ use super::types::{
     ErrorDetail, ErrorResponse, ErrorType, MessagesStopReason, MessagesUsage, OutputContentBlock,
     StopDelta,
 };
-use crate::error::{ApiError, server_error};
+use crate::error::{ApiError, chat_request_error, invalid_request, server_error};
 use crate::utils::Json;
 
 pub(in crate::routes) struct AnthropicError(ApiError);
@@ -52,13 +52,41 @@ impl AnthropicError {
     }
 }
 
+/// Like [`chat_request_error`], but reports a prompt that does not fit the
+/// context window in the words of Anthropic's API. Clients act on that text:
+/// Claude Code compacts the conversation when it reads it, and otherwise sends
+/// the same history again with every later turn.
+pub(super) fn messages_request_error(context: &'static str, error: vllm_chat::Error) -> ApiError {
+    use vllm_text::Error::{PromptFillsContext, PromptTooLong};
+
+    let (prompt_len, maximum) = match error {
+        vllm_chat::Error::Text(PromptTooLong {
+            prompt_len,
+            max_model_len,
+        }) => (prompt_len, max_model_len),
+        // The longest prompt that leaves room for an output token.
+        vllm_chat::Error::Text(PromptFillsContext { max_model_len }) => {
+            (max_model_len, max_model_len - 1)
+        }
+        error => return chat_request_error(context, error),
+    };
+    invalid_request!(
+        param = "input_tokens",
+        "prompt is too long: {prompt_len} tokens > {maximum} maximum"
+    )
+}
+
 pub(super) fn convert_output_blocks(
     blocks: Vec<AssistantContentBlock>,
     stop_reason: Option<MessagesStopReason>,
 ) -> Result<Vec<OutputContentBlock>, ApiError> {
     let stop_reason_allows_truncated_tool_args = matches!(
         stop_reason,
-        Some(MessagesStopReason::MaxTokens | MessagesStopReason::StopSequence)
+        Some(
+            MessagesStopReason::MaxTokens
+                | MessagesStopReason::ModelContextWindowExceeded
+                | MessagesStopReason::StopSequence
+        )
     );
     let mut blocks = blocks.into_iter().peekable();
     let mut content = Vec::with_capacity(blocks.len());
@@ -101,12 +129,33 @@ fn parse_tool_input(arguments: &str) -> serde_json::Result<Map<String, Value>> {
     serde_json::from_str(arguments)
 }
 
+/// The two bounds on the output of a request.
+#[derive(Clone, Copy)]
+pub(super) struct OutputLimits {
+    pub(super) max_tokens: u32,
+    pub(super) max_model_len: u32,
+}
+
+impl OutputLimits {
+    /// Whether prompt and output filled the context window before the output
+    /// reached `max_tokens`.
+    fn context_window_exceeded(self, usage: TokenUsage) -> bool {
+        usage.output_token_count < self.max_tokens as usize
+            && usage.prompt_token_count + usage.output_token_count >= self.max_model_len as usize
+    }
+}
+
 pub(super) fn stop_delta(
     finish: &FinishReason,
     blocks: &[AssistantContentBlock],
+    usage: TokenUsage,
+    limits: OutputLimits,
 ) -> Result<StopDelta, ApiError> {
     let (reason, sequence) = match finish {
         FinishReason::Error(error) => return Err(crate::error::engine_error(error.as_deref())),
+        FinishReason::Length if limits.context_window_exceeded(usage) => {
+            (Some(MessagesStopReason::ModelContextWindowExceeded), None)
+        }
         FinishReason::Length => (Some(MessagesStopReason::MaxTokens), None),
         FinishReason::Stop(Some(StopReason::Text(text)))
             if !blocks.has_tool_calls()
