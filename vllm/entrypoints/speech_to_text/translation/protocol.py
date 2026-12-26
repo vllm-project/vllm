@@ -14,7 +14,11 @@ from pydantic import (
 
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    OpenAIBaseModel,
+    OpenAIResponseModel,
+    UsageInfo,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import (
     BeamSearchParams,
@@ -31,13 +35,13 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeechToTextConfig
 
 
-class TranslationResponseStreamChoice(OpenAIBaseModel):
+class TranslationResponseStreamChoice(OpenAIResponseModel):
     delta: DeltaMessage
     finish_reason: str | None = None
     stop_reason: int | str | None = None
 
 
-class TranslationStreamResponse(OpenAIBaseModel):
+class TranslationStreamResponse(OpenAIResponseModel):
     id: str = Field(default_factory=lambda: f"trsl-{random_uuid()}")
     object: Literal["translation.chunk"] = "translation.chunk"
     created: int = Field(default_factory=lambda: int(time.time()))
