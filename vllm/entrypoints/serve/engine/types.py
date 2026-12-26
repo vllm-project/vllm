@@ -3,6 +3,9 @@
 
 from typing import TypeAlias
 
+from vllm.entrypoints.generate.structured_decisions.protocol import (
+    StructuredDecisionRequest,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -57,6 +60,7 @@ AnyRequest: TypeAlias = (
     | SpeechToTextRequest
     | ResponsesRequest
     | GenerateRequest
+    | StructuredDecisionRequest
 )
 
 AnyResponse: TypeAlias = (
