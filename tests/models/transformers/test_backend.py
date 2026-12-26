@@ -421,7 +421,8 @@ def test_sinks(hf_runner: type[HfRunner], vllm_runner: type[VllmRunner]) -> None
 @pytest.mark.parametrize("impl", ["vllm", "vllm_mla"])
 def test_per_head_mask_is_rejected(impl):
     """A mask per head holds a bias that vLLM's attention would drop."""
-    module = SimpleNamespace(attn=MagicMock(v_head_dim=4))
+    attn = SimpleNamespace(v_head_dim=4, forward=lambda *args, **kwargs: None)
+    module = SimpleNamespace(attn=attn)
     states = torch.zeros(1, 2, 3, 4)
     mask = torch.zeros(1, 2, 3, 3)
     with pytest.raises(ValueError, match="passes an attention mask per head"):
