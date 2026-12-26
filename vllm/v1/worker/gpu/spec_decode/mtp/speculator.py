@@ -26,6 +26,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
         if (
             spec_config is not None
             and spec_config.use_local_argmax_reduction is None
+            and spec_config.draft_sample_method != "probabilistic"
             and not self.use_draft_logits
             and not self.use_acceptance_estimator
         ):

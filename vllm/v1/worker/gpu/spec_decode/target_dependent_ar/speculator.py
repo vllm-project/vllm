@@ -347,14 +347,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         skip_sample: bool = False,
     ) -> None:
-        last_token_indices = self.last_token_indices[:num_reqs]
-        positions = self.input_buffers.positions[last_token_indices]
-        # The output hidden state at position P (= positions) and the token id
-        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
-        # position before the sampled token, so the net adjustment is +1.
-        sample_src_positions = positions + 1
-        idx_mapping = self.idx_mapping[:num_reqs]
-
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,
             attn_metadata,
@@ -363,13 +355,23 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
         )
+        if skip_sample:
+            # No drafts are needed; this pass only keeps the drafter KV in sync.
+            if self.pcp_manager is not None:
+                self.pcp_manager.clear_draft_prefill()
+            return
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
                 last_hidden_states, hidden_states
             )
-        if skip_sample:
-            # No drafts are needed; this pass only keeps the drafter KV in sync.
-            return
+
+        last_token_indices = self.last_token_indices[:num_reqs]
+        positions = self.input_buffers.positions[last_token_indices]
+        # The output hidden state at position P (= positions) and the token id
+        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
+        # position before the sampled token, so the net adjustment is +1.
+        sample_src_positions = positions + 1
+        idx_mapping = self.idx_mapping[:num_reqs]
 
         sample_hidden_states = last_hidden_states[last_token_indices]
         self.draft_tokens[:num_reqs, 0] = self.sample_draft(

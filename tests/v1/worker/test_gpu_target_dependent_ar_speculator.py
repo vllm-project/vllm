@@ -26,12 +26,17 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+from vllm.v1.worker.gpu.spec_decode.mtp import speculator as mtp_spec_module
+from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
     prepare_input_hidden_states_and_embeddings,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+    StandaloneARSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as spec_module
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -876,3 +881,195 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+@pytest.mark.parametrize("speculator_cls", [_TestSpeculator, StandaloneARSpeculator])
+@pytest.mark.parametrize("num_spec_tokens_for_verification", [0, 3])
+def test_ar_capture_skips_prefill_sampling_when_verification_disabled(
+    monkeypatch,
+    speculator_cls,
+    num_spec_tokens_for_verification,
+):
+    """FULL prefill capture skips draft sampling when verification is disabled."""
+    speculator = object.__new__(speculator_cls)
+    speculator.vllm_config = SimpleNamespace(
+        num_spec_tokens_for_verification=num_spec_tokens_for_verification,
+        speculative_config=SimpleNamespace(
+            uses_dynamic_speculative_decoding=lambda: False,
+        ),
+    )
+    speculator.speculative_config = speculator.vllm_config.speculative_config
+    speculator.max_num_reqs = 2
+    speculator.last_token_indices = torch.zeros(2, dtype=torch.int64)
+    speculator.idx_mapping = torch.zeros(2, dtype=torch.int64)
+    speculator.current_draft_step = torch.tensor(0, dtype=torch.int64)
+    speculator.input_buffers = SimpleNamespace(
+        positions=torch.zeros(4, dtype=torch.int64),
+    )
+    speculator.target_input_buffers = speculator.input_buffers
+    speculator.can_reuse_target_attn_metadata = True
+    speculator.target_attn_groups = []
+    speculator.attn_groups = []
+    speculator.model_state = object()
+    speculator.block_tables = object()
+    speculator.kv_cache_config = object()
+    speculator.early_exit = None
+    speculator.supports_decode_metadata_update = False
+    speculator.pcp_manager = None
+    speculator.draft_logits = None
+    speculator.temperature = torch.zeros(2)
+    speculator.seeds = torch.zeros(2, dtype=torch.int64)
+    speculator.draft_tokens = torch.zeros(2, 3, dtype=torch.int64)
+    speculator.hidden_states = torch.zeros(4, 3)
+    speculator.sample_src_positions = torch.zeros(2, dtype=torch.int64)
+    speculator.expanded_input_ids = torch.zeros(4, dtype=torch.int32)
+    speculator.expanded_positions = torch.zeros(4, dtype=torch.int64)
+    speculator.expanded_slot_mappings = torch.zeros(1, 4, dtype=torch.int64)
+
+    hidden = torch.ones(2, 3)
+    run_model = Mock(
+        return_value=(hidden, hidden) if speculator_cls is _TestSpeculator else hidden
+    )
+    sample_draft = Mock(return_value=torch.tensor([1, 2], dtype=torch.int64))
+    monkeypatch.setattr(speculator, "_run_model", run_model)
+    monkeypatch.setattr(speculator, "sample_draft", sample_draft)
+
+    def fake_prefill_capture(forward_fn, *args, **kwargs):
+        forward_fn(2, 2, None, None, None, CUDAGraphMode.FULL)
+
+    decode_capture = Mock()
+    speculator.prefill_cudagraph_manager = SimpleNamespace(
+        use_breakable_cg=False,
+        capture=fake_prefill_capture,
+    )
+    speculator.decode_cudagraph_manager = SimpleNamespace(capture=decode_capture)
+
+    speculator.capture()
+
+    assert run_model.call_count == 1
+    if num_spec_tokens_for_verification == 0:
+        assert sample_draft.call_count == 0
+        assert decode_capture.call_count == 0
+    else:
+        assert sample_draft.call_count == 1
+        assert decode_capture.call_count == 1
+
+
+def _make_probabilistic_vllm_config(
+    num_scheduled_spec_tokens: int,
+    *,
+    use_local_argmax_reduction: bool | None = False,
+) -> SimpleNamespace:
+    draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(),
+        get_hidden_size=lambda: 16,
+        get_vocab_size=lambda: 32,
+    )
+    speculative_config = SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=3,
+        draft_model_config=draft_model_config,
+        draft_decode_context_parallel_size=1,
+        use_local_argmax_reduction=use_local_argmax_reduction,
+        draft_sample_method="probabilistic",
+        enable_adaptive_verification=False,
+        draft_early_exit=False,
+    )
+    return SimpleNamespace(
+        speculative_config=speculative_config,
+        num_scheduled_spec_tokens=num_scheduled_spec_tokens,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=2,
+            max_num_batched_tokens=8,
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=32,
+            dtype=torch.float32,
+            use_fp64_gumbel=False,
+            supports_multimodal_inputs=False,
+        ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+    )
+
+
+@pytest.mark.parametrize("num_scheduled_spec_tokens", [0, 3])
+def test_probabilistic_draft_logits_skipped_when_no_spec_tokens_scheduled(
+    monkeypatch, num_scheduled_spec_tokens
+):
+    """Probabilistic drafting skips draft_logits allocation when K=0 is scheduled."""
+    monkeypatch.setattr(base_spec_module, "_target_feeds_hc_residual", lambda _: False)
+    _mock_base_model_load(monkeypatch)
+    vllm_config = _make_probabilistic_vllm_config(num_scheduled_spec_tokens)
+
+    speculator = _TestSpeculator(vllm_config, torch.device("cpu"))
+    init_draft_logits = Mock()
+    monkeypatch.setattr(speculator, "_init_draft_logits", init_draft_logits)
+    speculator.test_draft_model = _TextOnlyDraftModel()
+    speculator.load_model(torch.nn.Module())
+
+    assert speculator.use_draft_logits is (num_scheduled_spec_tokens > 0)
+    assert init_draft_logits.call_count == (1 if num_scheduled_spec_tokens > 0 else 0)
+    assert speculator.draft_logits is None
+
+
+def test_mtp_probabilistic_skip_verification_does_not_enable_local_argmax(monkeypatch):
+    """Disabling draft_logits under prefill_skip_draft_verification must not
+    auto-enable use_local_argmax_reduction and fail probabilistic validation."""
+    monkeypatch.setattr(base_spec_module, "_target_feeds_hc_residual", lambda _: False)
+    monkeypatch.setattr(
+        base_spec_module,
+        "get_layers_from_vllm_config",
+        lambda *args, **kwargs: {},
+    )
+    draft_model = _TextOnlyDraftModel()
+    draft_model.model = SimpleNamespace()
+    draft_model.prefer_local_argmax_reduction = True
+    monkeypatch.setattr(
+        mtp_spec_module,
+        "load_eagle_model",
+        lambda *args, **kwargs: draft_model,
+    )
+    vllm_config = _make_probabilistic_vllm_config(0, use_local_argmax_reduction=None)
+
+    speculator = MTPSpeculator(vllm_config, torch.device("cpu"))
+    speculator.load_model(torch.nn.Module())
+
+    assert not speculator.use_draft_logits
+    assert speculator.draft_logits is None
+    assert not speculator.use_local_argmax_reduction
+
+
+def test_target_dependent_ar_prefill_skip_sample_skips_pcp_gather(monkeypatch):
+    """Skipping draft sampling must clear PCP draft state without all_gather."""
+    speculator = object.__new__(_TestSpeculator)
+    hidden = torch.ones(2, 3)
+    run_model = Mock(return_value=(hidden, hidden))
+    sample_draft = Mock(side_effect=AssertionError("unexpected sample_draft"))
+    monkeypatch.setattr(speculator, "_run_model", run_model)
+    monkeypatch.setattr(speculator, "sample_draft", sample_draft)
+
+    manager = object.__new__(PCPManager)
+    manager.draft_prefill_batch = SimpleNamespace()
+    restore_hidden = Mock(side_effect=AssertionError("unexpected all_gather"))
+    monkeypatch.setattr(manager, "restore_hidden_states", restore_hidden)
+    speculator.pcp_manager = manager
+
+    speculator._prefill(
+        num_reqs=2,
+        num_tokens=2,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        skip_sample=True,
+    )
+
+    assert run_model.call_count == 1
+    assert restore_hidden.call_count == 0
+    assert sample_draft.call_count == 0
+    assert manager.draft_prefill_batch is None

@@ -314,6 +314,7 @@ def test_dummy_run_requests_fit_in_budget(
     runner.max_num_reqs = max_num_reqs
     runner.max_model_len = max_model_len
     runner.num_speculative_steps = 0
+    runner.vllm_config = SimpleNamespace(num_scheduled_spec_tokens=0)
     runner.speculator = None
     if spec is not None:
         num_query_per_req, draft_slots = spec
@@ -333,6 +334,34 @@ def test_dummy_run_requests_fit_in_budget(
     runner._dummy_run(max_num_tokens)
 
     assert scheduled == [expected]
+
+
+@pytest.mark.parametrize("num_scheduled_spec_tokens", [0, 3])
+def test_dummy_run_uses_num_scheduled_spec_tokens(num_scheduled_spec_tokens):
+    """_dummy_run schedules num_scheduled_spec_tokens so prefill-skip profiles K=0."""
+    scheduled_spec_tokens = []
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.max_num_tokens = 128
+    runner.max_num_reqs = 4
+    runner.max_model_len = 128
+    runner.num_speculative_steps = 3
+    runner.vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=num_scheduled_spec_tokens
+    )
+    runner.speculator = SimpleNamespace(num_query_per_req=1)
+    runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
+    runner.lora_config = None
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    runner.kv_connector = Mock()
+    runner.eplb = Mock()
+    runner.execute_model = lambda scheduler_output, **kwargs: (
+        scheduled_spec_tokens.append(scheduler_output.num_spec_tokens_to_schedule)
+    )
+
+    runner._dummy_run(128, skip_attn=True, is_profile=True)
+
+    assert scheduled_spec_tokens == [num_scheduled_spec_tokens]
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):

@@ -874,6 +874,10 @@ class PCPManager:
         )
         self.draft_prefill_batch = local_batch
 
+    def clear_draft_prefill(self) -> None:
+        """Clear the active draft prefill batch without gathering outputs."""
+        self.draft_prefill_batch = None
+
     def restore_draft_prefill(
         self,
         last_hidden_states: torch.Tensor,
