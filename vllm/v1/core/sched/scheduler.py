@@ -449,6 +449,10 @@ class Scheduler(SchedulerInterface):
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
+        self.reserve_running_prefills = (
+            self.scheduler_reserve_full_isl
+            and self.scheduler_config.scheduler_reserve_running_prefills
+        )
         # Cache-aware admission needs a prefix cache to consult, and reorders by
         # position, which only a FCFS queue has.
         self.cache_aware_window = (
@@ -1210,6 +1214,12 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Remaining blocks per running prefill, for this step's admissions.
+            # Only the running loop above allocates for them, and a request
+            # admitted below is counted only once its first chunk is allocated.
+            # A hit that shares a prefill's sliding-window blocks raises its
+            # estimate (num_recyclable_hit_blocks); that is seen next step.
+            running_prefill_memo: dict[Request, int] = {}
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1660,6 +1670,12 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks = (
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
+                    )
+                elif self.reserve_running_prefills and did_prefix_cache_lookup:
+                    # A new local prefill also leaves room for the running
+                    # prefills it would not preempt.
+                    reserved_blocks = self._running_prefill_blocks(
+                        request, running_prefill_memo
                     )
 
                 # Replayed tokens are already counted in the adopted hit; a
@@ -4100,6 +4116,29 @@ class Scheduler(SchedulerInterface):
         return self._parked_reserved_blocks + sum(
             self._request_remaining_blocks(req) for req in self._inflight_prefills
         )
+
+    def _running_prefill_blocks(
+        self, request: Request, memo: dict[Request, int]
+    ) -> int:
+        """Num blocks still needed by the running prefills that `request` would not
+        preempt: all under FCFS, and under priority those not ranked below it by
+        (priority, arrival_time), the order in which the running loop preempts."""
+        if self.kv_cache_config.hisparse_host_num_blocks is not None:
+            # A HiSparse estimate can be an admission sentinel, not a count.
+            return 0
+        rank = (request.priority, request.arrival_time)
+        blocks = 0
+        for req in self._inflight_prefills:
+            if req.status == RequestStatus.RUNNING and (
+                self.policy != SchedulingPolicy.PRIORITY
+                # A tie counts: on equal ranks the running loop's max() preempts
+                # the running prefill, which comes first in `running`.
+                or (req.priority, req.arrival_time) <= rank
+            ):
+                if req not in memo:
+                    memo[req] = self._request_remaining_blocks(req)
+                blocks += memo[req]
+        return blocks
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed
