@@ -16,9 +16,13 @@ from vllm import PoolingParams
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.base.protocol import ChatRequestOptionsMixin
 from vllm.entrypoints.pooling.classify.protocol import ClassificationChatRequest
+from vllm.entrypoints.pooling.pooling.io_processor import (
+    PluginWithoutIOProcessorPlugins,
+)
 from vllm.entrypoints.pooling.types import (
     EncodeChatRenderParams,
     OfflineEncodeInputsContext,
+    OfflinePluginInputsContext,
     PoolingServeContext,
 )
 from vllm.exceptions import VLLMValidationError
@@ -42,6 +46,18 @@ def renderer() -> Iterator[HfRenderer]:
         yield renderer
     finally:
         renderer.shutdown()
+
+
+def test_native_plugin_task_requires_processor_for_data(renderer: HfRenderer):
+    processor = PluginWithoutIOProcessorPlugins(renderer.config, renderer, None)
+    ctx = OfflinePluginInputsContext(
+        prompts={"data": "example", "data_format": "text"},
+        pooling_task="plugin",
+        pooling_params=None,
+    )
+
+    with pytest.raises(ValueError, match="io_processor_plugin"):
+        processor.get_request_factory_offline(ctx)
 
 
 def test_rejects_untrusted_request_chat_template(renderer: HfRenderer):

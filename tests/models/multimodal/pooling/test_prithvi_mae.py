@@ -38,6 +38,7 @@ def _run_test(
         dtype="half",
         enforce_eager=True,
         skip_tokenizer_init=True,
+        trust_remote_code=True,
         enable_mm_embeds=True,
         # Limit the maximum number of sequences to avoid the
         # test going OOM during the warmup run

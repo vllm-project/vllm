@@ -39,6 +39,7 @@ def main():
         max_num_seqs=32,
         io_processor_plugin="terratorch_segmentation",
         model_impl="terratorch",
+        trust_remote_code=True,
         enable_mm_embeds=True,
     )
 
