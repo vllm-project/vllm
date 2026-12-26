@@ -371,6 +371,11 @@ class DPSupervisor:
             ssl_ciphers=self.args.ssl_ciphers,
             **uvicorn_kwargs,
         )
+        if getattr(self.args, "http2", False):
+            config.load()
+            from vllm.entrypoints.launchers.http2 import install_http2_protocol
+
+            install_http2_protocol(config)
         supervisor_server = NoSignalServer(config)
         supervisor_server_task = asyncio.create_task(
             supervisor_server.serve(),

@@ -23,6 +23,18 @@ vLLM provides an HTTP server that implements OpenAI's [Completions API](https://
 
 Set `VLLM_USE_RUST_FRONTEND=0` to keep an API the Rust frontend does not serve on a configuration it otherwise accepts, such as the derender routes of a scale-out deployment, or `/ping` and `/invocations` in a custom SageMaker image that runs `vllm serve`.
 
+## HTTP/2 cleartext (h2c)
+
+By default, the Python API server speaks HTTP/1.1 only. Pass `--http2` to serve HTTP/2 clients using h2c prior knowledge and HTTP/1.1 clients on the same port:
+
+```bash
+vllm serve Qwen/Qwen3-0.6B --http2
+```
+
+Clients must use HTTP/2 with prior knowledge, for example `curl --http2-prior-knowledge http://127.0.0.1:8000/v1/models` or Go's `http2.Transport{AllowHTTP: true}`. HTTP/1.1 clients continue to work on the same port without configuration.
+
+Limitations: `--http2` is only available with the Python frontend (the default `VLLM_USE_RUST_FRONTEND=auto` selects it when this option is set), and it does not enable HTTP/2 over TLS/ALPN. The RFC 9113-removed `Upgrade: h2c` handshake is not performed; HTTP/1.1 requests carrying h2c upgrade headers are served as ordinary HTTP/1.1 requests with their body preserved. gRPC and WebSocket over HTTP/2 are not supported by this option.
+
 ## Supported APIs
 
 We currently support the following OpenAI APIs:

@@ -404,6 +404,10 @@ class FrontendArgs(BaseFrontendArgs):
     h11_max_header_count: int = H11_MAX_HEADER_COUNT_DEFAULT
     """Maximum number of HTTP headers allowed in a request for h11 parser.
     Helps mitigate header abuse. Default: 256."""
+    http2: bool = False
+    """Enable native HTTP/2 cleartext (h2c prior knowledge) alongside HTTP/1.1
+    on the same port. Python frontend only. TLS/ALPN HTTP/2 and HTTP/1.1
+    Upgrade to h2c are not supported."""
     enable_offline_docs: bool = False
     """
     Enable offline FastAPI documentation for air-gapped environments.
@@ -592,6 +596,27 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
         raise ValueError("--grpc-port must differ from --port when HTTP uses TCP")
 
 
+def validate_http2_arg(args: argparse.Namespace) -> None:
+    """Validate the Python frontend-only HTTP/2 cleartext option."""
+    if not getattr(args, "http2", False):
+        return
+    if getattr(args, "grpc", False):
+        raise ValueError(
+            "--http2 cannot be combined with --grpc: the gRPC server does not "
+            "serve HTTP."
+        )
+    if getattr(args, "grpc_port", None) is not None:
+        raise ValueError(
+            "--http2 cannot be combined with --grpc-port, which requires the "
+            "Rust frontend; --http2 is only supported by the Python frontend."
+        )
+    if getattr(args, "ssl_keyfile", None) or getattr(args, "ssl_certfile", None):
+        raise ValueError(
+            "--http2 supports HTTP/2 cleartext (h2c) only; remove --ssl-keyfile "
+            "and --ssl-certfile."
+        )
+
+
 def validate_parsed_serve_args(args: argparse.Namespace):
     """Quick checks for model serve args that raise prior to loading."""
     # `vllm launch <component>` builds its parser with make_arg_parser too (see
@@ -619,6 +644,7 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
     validate_grpc_port_arg(args)
+    validate_http2_arg(args)
     validate_reasoning_effort_map(getattr(args, "reasoning_effort_map", None))
 
     # Enable auto tool needs a tool call parser to be valid

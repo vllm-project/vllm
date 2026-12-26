@@ -22,6 +22,7 @@ from vllm.entrypoints.common.startup import (
     log_non_default_args,
     log_version_and_model,
 )
+from vllm.entrypoints.launchers.http2 import install_http2_protocol
 from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
 from vllm.logger import init_logger
 from vllm.plugins.endpoint_plugins.interface import cancel_endpoint_plugin_startup
@@ -210,11 +211,12 @@ async def serve_http(
     sock: socket.socket | None,
     enable_ssl_refresh: bool = False,
     peer_loads: tuple[MutableSequence[int], int] | None = None,
+    http2: bool = False,
     **uvicorn_kwargs: Any,
 ):
     """Start a FastAPI app using Uvicorn, with support for custom Uvicorn config
-    options.  Supports http header limits via h11_max_incomplete_event_size and
-    h11_max_header_count.
+    options. Supports http header limits via h11_max_incomplete_event_size and
+    h11_max_header_count, and HTTP/2 cleartext (h2c) via http2.
     """
     logger.info("Available routes are:")
     # post endpoints
@@ -261,6 +263,8 @@ async def serve_http(
     config.h11_max_incomplete_event_size = h11_max_incomplete_event_size
     config.h11_max_header_count = h11_max_header_count
     config.load()
+    if http2 and install_http2_protocol(config):
+        logger.info("HTTP/2 cleartext (h2c) enabled alongside HTTP/1.1")
     server = NoSignalServer(config, peer_loads=peer_loads)
     server.cancel_startup = partial(cancel_endpoint_plugin_startup, app.state)
     app.state.server = server
