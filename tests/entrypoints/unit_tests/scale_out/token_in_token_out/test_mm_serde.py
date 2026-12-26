@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
+    LlavaConfig,
     PreTrainedConfig,
     Qwen2_5_VLConfig,
     Qwen2VLConfig,
@@ -199,6 +200,33 @@ def test_qwen_derived_processor_keeps_its_own_feature_rules(tmp_path):
         metadata_only=True,
         allow_metadata_only=False,
     )
+
+
+@pytest.mark.parametrize("key", ["pixel_values", "image_embeds"])
+@pytest.mark.parametrize("extra", [0, 2])
+def test_validate_llava_placeholder_length(tmp_path, key, extra):
+    processor = _build_processor(
+        tmp_path, LlavaConfig(architectures=["LlavaForConditionalGeneration"])
+    )
+    num_embeds = processor.info.get_max_image_tokens()
+    data = (
+        torch.zeros(3, 224, 224)
+        if key == "pixel_values"
+        else torch.zeros(num_embeds, 8)
+    )
+    item = MultiModalKwargsItem(
+        {key: MultiModalFieldElem(data, MultiModalBatchedField())}
+    )
+    options = dict(
+        placeholder_length=num_embeds + extra,
+        metadata_only=False,
+        allow_metadata_only=False,
+    )
+    if extra:
+        with pytest.raises(ValueError, match="placeholder length"):
+            processor.validate_preprocessed_item("image", item, **options)
+    else:
+        processor.validate_preprocessed_item("image", item, **options)
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
