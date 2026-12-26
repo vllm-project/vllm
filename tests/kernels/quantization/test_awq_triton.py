@@ -175,3 +175,74 @@ def test_gemm(N, K, M, splitK, group_size):
     torch.testing.assert_close(
         output_triton.cpu(), output_torch.cpu(), atol=1e-1, rtol=1e-1
     )
+
+
+def test_dequantize_large_streaming_store():
+    """Verify numerical parity above the 96 MiB gfx11 streaming-store threshold."""
+    # 5120 x 16384 fp16 = 160 MiB (> 96 MiB)
+    qweight_rows, qweight_cols, group_size = 5120, 2048, 128
+    scales_rows = qweight_rows // group_size
+    scales_cols = qweight_cols * 8
+
+    set_random_seed(0)
+    qweight = torch.randint(
+        0,
+        torch.iinfo(torch.int32).max,
+        (qweight_rows, qweight_cols),
+        dtype=torch.int32,
+        device=device,
+    )
+    scales = torch.rand(scales_rows, scales_cols, dtype=torch.float16, device=device)
+    zeros = torch.randint(
+        0,
+        torch.iinfo(torch.int32).max,
+        (scales_rows, qweight_cols),
+        dtype=torch.int32,
+        device=device,
+    )
+
+    iweights_triton = awq_dequantize_triton(qweight, scales, zeros)
+    iweights_torch = awq_dequantize_torch(qweight, scales, zeros, group_size)
+    torch.testing.assert_close(iweights_triton, iweights_torch)
+
+
+@pytest.mark.parametrize(
+    "is_rocm,gfx11,rows,cols,exp_stream,exp_warps,exp_stages",
+    [
+        (True, True, 5120, 768, False, None, None),  # 60 MiB <= 96 MiB
+        (True, True, 5120, 4096, True, 1, 1),  # 320 MiB > 96 MiB
+        (True, False, 5120, 4096, False, None, None),
+        (False, False, 5120, 4096, False, None, None),
+    ],
+)
+def test_dequantize_gfx11_launch_dispatch(
+    monkeypatch, is_rocm, gfx11, rows, cols, exp_stream, exp_warps, exp_stages
+):
+    from vllm.model_executor.layers.quantization import awq_triton as mod
+
+    captured: dict[str, object] = {}
+
+    class _FakeLauncher:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                captured.update(kwargs)
+
+            return _launch
+
+    monkeypatch.setattr(mod.current_platform, "is_rocm", lambda: is_rocm)
+    if is_rocm:
+        monkeypatch.setattr("vllm.platforms.rocm.on_gfx11", lambda: gfx11)
+    monkeypatch.setattr(mod, "awq_dequantize_kernel", _FakeLauncher())
+
+    qweight = torch.empty((rows, cols), dtype=torch.int32, device="meta")
+    scales = torch.empty((rows // 128, cols * 8), dtype=torch.float16, device="meta")
+    zeros = torch.empty((rows // 128, cols), dtype=torch.int32, device="meta")
+    mod.awq_dequantize_triton(qweight, scales, zeros)
+
+    assert captured["USE_STREAMING_STORE"] is exp_stream
+    assert captured.get("num_warps") == exp_warps
+    assert captured.get("num_stages") == exp_stages
+    if exp_warps is not None:
+        assert captured.get("waves_per_eu") == 0
+    else:
+        assert "waves_per_eu" not in captured
