@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Single-launch fused FP8 MQA-logits + top-k prefill selection (SM100 family)"""
+"""Fused FP8 MQA-logits + top-k prefill selection (LiteTopK, SM100 family)"""
 
 import functools
 
@@ -13,30 +13,19 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 # Current restrictions of the fused_mqa_topk kernel:
-FUSED_MQA_TOPK_HEADS = 32
+FUSED_MQA_TOPK_HEADS = (32, 64)
 FUSED_MQA_TOPK_HEAD_DIM = 128
 FUSED_MQA_TOPK_TOPKS = (512, 1024, 2048)
-# Most gathered keys (all requests of a chunk) one call accepts: candidates
-# store the key index in 20 bits (kMaxKeys in csrc/fused_mqa_topk/constants.h).
-# Chunks with more keys take the dense path; the planner never packs past it.
 FUSED_MQA_TOPK_MAX_KEYS = 1 << 20
 # Rows per fused_mqa_topk call. The kernel has no row limit, but prefill chunks above
 # 16384 rows (--max-num-batched-tokens > 16384) are not validated end to end yet,
 # so the chunk planner splits fused_mqa_topk chunks at this many rows.
 FUSED_MQA_TOPK_MAX_ROWS = 16384
-
-
-def fused_mqa_topk_min_keys(topk: int) -> int:
-    """Longest-row key count from which fused_mqa_topk beats the dense path
-    on SM100f (shorter chunks stay dense): 32K, or 64K for top-2048."""
-    return 1 << 16 if topk > 1024 else 1 << 15
-
-
-# Mirrors csrc/fused_mqa_topk/constants.h (the op checks the workspace shapes).
-_CANDIDATES_PER_ROW = 16384  # kCandidatesPerRow
-_RETAINED_PER_ROW = 4096  # kRetainedPerRow
-_SLOTS_PER_SM = 2  # candidate slots per persistent CTA
-_BLOCK_ROWS = 8  # kBlockRows: query rows per block, one block per CTA at a time
+# Each window reuses the same candidate storage. A row that exceeds its
+# capacity is rescored exactly. Two 4096-entry stages fit in the selector.
+FUSED_MQA_TOPK_WINDOW_ROWS = 4096
+_CANDIDATES_PER_ROW = {512: 6144, 1024: 7168, 2048: 8192}
+_SAMPLE_STRIDE = 65
 
 
 @functools.cache
@@ -51,6 +40,9 @@ def fused_mqa_topk_available() -> bool:
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
         and hasattr(torch.ops._C, "fused_mqa_topk_prefill")
+        # Older extensions have a different workspace signature.
+        and torch.ops._C.fused_mqa_topk_prefill.default._schema.arguments[-1].name
+        == "row_state"
     )
 
 
@@ -66,14 +58,15 @@ def use_fused_mqa_topk(
     eligibility rule of the prefill chunk planner and the indexer layers (each
     prefill chunk then also needs fused_mqa_topk_chunk).
 
-    query_shape: one token's indexer queries, (heads, head_dim) = (32, 128);
+    query_shape: one token's indexer queries, (heads, head_dim) with heads 32
+    or 64 and head_dim 128;
     topk: the per-row top-k (pools for kpool indexers) in {512, 1024, 2048};
     fp4_cache: the MXFP4 indexer cache (and its FP4 queries) stays dense;
     full_context: every rank ranks its rows over the whole context (no DCP, or
     PCP after the KV all-gather); pure DCP needs the per-shard top-k merge;
     candidate_selection: v4.1 two-level selection needs the logits.
-    VLLM_BATCH_INVARIANT keeps the dense path: the fused gate depends on the
-    chunk's total keys, and ties at the k-th score are taken in atomic order.
+    VLLM_BATCH_INVARIANT keeps the dense path because dispatch depends on
+    the other requests in the chunk.
     """
     return (
         envs.VLLM_USE_FUSED_MQA_TOPK
@@ -81,57 +74,56 @@ def use_fused_mqa_topk(
         and not fp4_cache
         and full_context
         and not candidate_selection
-        and tuple(query_shape) == (FUSED_MQA_TOPK_HEADS, FUSED_MQA_TOPK_HEAD_DIM)
+        and len(query_shape) == 2
+        and query_shape[0] in FUSED_MQA_TOPK_HEADS
+        and query_shape[1] == FUSED_MQA_TOPK_HEAD_DIM
         and topk in FUSED_MQA_TOPK_TOPKS
         and fused_mqa_topk_available()
     )
 
 
 def fused_mqa_topk_chunk(
-    max_seqlen_k: int, keys: int, topk: int, rows: int, dense_rows: int
+    max_seqlen_k: int, keys: int, topk: int, rows: int, *, heads: int
 ) -> bool:
-    """Whether a prefill chunk of a fused_mqa_topk-eligible layer takes the
-    fused_mqa_topk kernel: its longest row sees at least fused_mqa_topk_min_keys
-    keys (the dense path is as fast below), its gathered keys fit the kernel,
-    and its rows keep the SMs busy.
-
-    Each SM scans every key of one 8-row block at a time, so the blocks run in
-    waves of one per SM. A last wave that fills less than half the SMs costs a
-    whole wave and makes the kernel slower than dense, unless dense needs more
-    than one logits call (rows > dense_rows, its rows per call).
-    """
-    sms = _sm_count(torch.accelerator.current_device_index())
-    last_wave = (-(-rows // _BLOCK_ROWS) - 1) % sms + 1  # blocks, 1..sms
-    return (
-        max_seqlen_k >= fused_mqa_topk_min_keys(topk)
-        and keys <= FUSED_MQA_TOPK_MAX_KEYS
-        and (rows > dense_rows or 2 * last_wave >= sms)
-    )
+    """Small chunks need longer contexts to amortize the launch overhead."""
+    # B200 crossover at 20K/24K/28K keys for 32 heads, 4K more for 64.
+    min_keys = {512: 20480, 1024: 24576, 2048: 28672}[topk]
+    min_keys += 4096 if heads == 64 else 0
+    if rows < 1024:
+        min_keys = 1 << 16
+    return min_keys <= max_seqlen_k and keys <= FUSED_MQA_TOPK_MAX_KEYS
 
 
 def get_fused_mqa_topk_workspaces(
-    device: torch.device, rows: int
+    device: torch.device,
+    rows: int,
+    heads: int = 64,
+    keys: int = FUSED_MQA_TOPK_MAX_KEYS,
+    topk: int = 2048,
 ) -> list[torch.Tensor]:
-    """The workspaces of one fused_mqa_topk call over `rows` query rows, in the
-    op's argument order (see fused_mqa_topk.cu), all fresh: the zeroed block
-    counter, then the scratch."""
+    """Allocate one window of scratch. Defaults reserve the profiling peak."""
     index = (
         device.index
         if device.index is not None
         else torch.accelerator.current_device_index()
     )
-    blocks = -(-rows // _BLOCK_ROWS)
-    # One persistent CTA per SM, at most one per block; S = 2 slots per CTA.
-    slot_rows = _BLOCK_ROWS * _SLOTS_PER_SM * min(blocks, _sm_count(index))
+    rows = min(rows, FUSED_MQA_TOPK_WINDOW_ROWS)
+    blocks = -(-rows // (256 // heads))
+    # Up to 32 scan pieces per block, one CTA per SM. Each tile samples
+    # 256 keys and stores eight 16-bit codes per key.
+    ctas = min(_sm_count(index), 32 * blocks)
+    tiles = -(-keys // (_SAMPLE_STRIDE * 256))
+    cap = _CANDIDATES_PER_ROW[topk]
+    # After selection, recovery reuses the scores for dense blocks of up to
+    # eight rows. Even the smallest window must accommodate one such block.
+    scores = max(rows * cap, 8 * keys)
     empty = functools.partial(torch.empty, device=device)
     return [
-        torch.zeros(2, dtype=torch.int32, device=device),  # block counter
-        empty((slot_rows, _CANDIDATES_PER_ROW), dtype=torch.uint16),  # fp24 lows
-        empty((slot_rows, _CANDIDATES_PER_ROW), dtype=torch.int32),  # indices
-        empty((slot_rows, _RETAINED_PER_ROW), dtype=torch.float32),  # retained
-        empty((slot_rows, _RETAINED_PER_ROW), dtype=torch.int32),  # their indices
-        empty(blocks * _BLOCK_ROWS, dtype=torch.int32),  # per-row candidate counts
-        empty(blocks, dtype=torch.int32),  # blocks queued for the exact rescan
+        torch.zeros(blocks + 1, dtype=torch.int32, device=device),  # flags and bitmap
+        empty(ctas * tiles * 1024, dtype=torch.int32),  # sample codes
+        empty(scores, dtype=torch.float32),
+        empty((rows, cap), dtype=torch.int32),  # candidate indices
+        empty((2, rows), dtype=torch.int32),  # counts and threshold bits
     ]
 
 
@@ -156,29 +148,27 @@ def fused_mqa_topk_prefill(
 ) -> None:
     """Fused replacement of `fp8_fp4_mqa_logits` + `top_k_per_row_prefill`.
 
-    q: [rows, 32, 128] fp8 e4m3; k: [keys, 128] fp8 e4m3 (keys <=
-    FUSED_MQA_TOPK_MAX_KEYS); scales: [keys] fp32; weights: [rows, 32] fp32;
-    starts/ends: [rows] int32, the visible key range `[start, end)` of each
-    row; output: [rows, k] int32 with k (the top-k) 512, 1024 or 2048. All
-    contiguous; q, k, scales, weights and output 16-byte aligned (the op checks
-    the contract).
-
-    Writes the same convention as `ops.top_k_per_row_prefill`: indices
-    relative to the row's `start` (i.e. `key - start`), unordered, `-1`
-    padded when fewer than k keys are visible.
+    Rank the sampled candidates in fp32 and rescore any overflow or shortfall
+    on device. Output indices are unordered, relative to each row's `start`
+    and padded with `-1` when fewer than k keys are visible.
     """
+    rows, heads, _ = q.shape
+    topk = output.shape[1]
     logger.info_once(
-        "Using the single-launch fused MQA+top-k prefill kernel "
-        "(FP8, 32 heads, top-k %d).",
-        output.shape[1],
+        "Using the fused LiteTopK MQA+top-k prefill kernels (FP8, %d heads, top-k %d).",
+        heads,
+        topk,
     )
-    torch.ops._C.fused_mqa_topk_prefill(
-        q,
-        k,
-        scales,
-        weights,
-        starts,
-        ends,
-        output,
-        *get_fused_mqa_topk_workspaces(q.device, q.shape[0]),
-    )
+    workspaces = get_fused_mqa_topk_workspaces(q.device, rows, heads, k.shape[0], topk)
+    for start in range(0, rows, FUSED_MQA_TOPK_WINDOW_ROWS):
+        window = slice(start, start + FUSED_MQA_TOPK_WINDOW_ROWS)
+        torch.ops._C.fused_mqa_topk_prefill(
+            q[window],
+            k,
+            scales,
+            weights[window],
+            starts[window],
+            ends[window],
+            output[window],
+            *workspaces,
+        )
