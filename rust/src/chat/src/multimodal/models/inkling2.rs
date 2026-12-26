@@ -182,6 +182,11 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
         CLIP_STD.map(f64::from)
     }
 
+    /// Transparent images get a checkerboard here, not the usual white.
+    fn keeps_alpha(&self) -> bool {
+        true
+    }
+
     fn preprocess(
         &self,
         images: &[&DynamicImage],

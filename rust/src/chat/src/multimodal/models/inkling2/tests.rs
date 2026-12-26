@@ -118,6 +118,15 @@ async fn prepares_engine_inputs_like_python_processor() {
         tokens,
         [11, IMAGE_MARKER_ID, PAD, PAD, 12, IMAGE_MARKER_ID, PAD, PAD]
     );
+
+    // The first pixel is fully transparent, so it takes the checkerboard color.
+    let pixels = &features[0].data.as_ref().unwrap()[VISION_PIXELS_KEY];
+    let Some(MmKwargValue::Tensor(pixels)) = &pixels.data else {
+        panic!("{VISION_PIXELS_KEY} is not a tensor");
+    };
+    let checkerboard = half::bf16::from_f32(204.0).to_ne_bytes();
+    assert_eq!(pixels.data.as_raw_view().unwrap()[..2], checkerboard);
+
     expect![[r#"
         [
             (
