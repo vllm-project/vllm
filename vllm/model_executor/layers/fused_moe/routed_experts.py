@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
+from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
@@ -38,6 +39,25 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+_MXFP4_WEIGHT_DTYPES = ("gpt_oss_mxfp4", "mxfp4")
+# Transformers' `<proj>_*` names, once `<proj>` is mapped to w13_weight/w2_weight
+_TRANSFORMERS_SUFFIXES = {
+    "_weight_blocks": "_weight",
+    "_weight_scales": "_weight_scale",
+    "_weight_bias": "_bias",
+}
+
+
+def _w13_rows(
+    w13: torch.Tensor, shard_id: str, dim: int, is_interleaved: bool
+) -> torch.Tensor:
+    """View the gate (w1) or up (w3) rows of a merged w13 tensor."""
+    index = 0 if shard_id == "w1" else 1
+    if is_interleaved:
+        return w13.unflatten(dim, (-1, 2)).select(dim + 1, index)
+    half = w13.shape[dim] // 2
+    return w13.narrow(dim, index * half, half)
 
 
 def _uses_global_input_scale(
@@ -101,6 +121,7 @@ class RoutedExperts(PluggableLayer):
         ckpt_down_proj_name: str = "down_proj",
         ckpt_up_proj_name: str | None = "up_proj",
         is_fused_checkpoint_transposed: bool = False,
+        is_fused_checkpoint_interleaved: bool = False,
         #
         # Extra params that are needed by quant_methods, pass along for now
         # Prefer getting these from other sources, e.g. moe_config or
@@ -135,6 +156,7 @@ class RoutedExperts(PluggableLayer):
                 "pass None."
             )
         self.is_fused_checkpoint_transposed = is_fused_checkpoint_transposed
+        self.is_fused_checkpoint_interleaved = is_fused_checkpoint_interleaved
         self.expert_map_manager = expert_map_manager
         self.hidden_size = moe_config.hidden_dim
         self.global_num_experts = moe_config.num_experts
@@ -396,8 +418,8 @@ class RoutedExperts(PluggableLayer):
             # we need to re-quantize w1/w3 weights after weight loading.
             idx = 0 if shard_id == "w1" else 1
             param_data[expert_id][idx] = self._to_scalar(loaded_weight)
-        # If we are in the row parallel case (down_proj)
-        elif shard_id == "w2":
+        # w2 (down_proj), or a merged w13 whose halves share the scale
+        else:
             param_data[expert_id] = self._to_scalar(loaded_weight)
 
     def _load_combined_w13_weight_scale(
@@ -430,7 +452,7 @@ class RoutedExperts(PluggableLayer):
         Args:
             shard_dim: dimension to shard
             expert_data: parameter for a particular expert
-            shard_id: either w1, w2, or w3
+            shard_id: either w1, w2, w3 or w13 (merged)
             loaded_weight: checkpoint weight to load into the param
             tp_rank: tensor parallel rank
             is_scale: whether padding should use unit scales instead of zero weights.
@@ -440,9 +462,11 @@ class RoutedExperts(PluggableLayer):
         if padded_tp:
             destination = expert_data
             if shard_id in ("w1", "w3") and self.moe_config.is_act_and_mul:
-                half = destination.shape[shard_dim] // 2
-                destination = destination.narrow(
-                    shard_dim, 0 if shard_id == "w1" else half, half
+                destination = _w13_rows(
+                    destination,
+                    shard_id,
+                    shard_dim,
+                    self.is_fused_checkpoint_interleaved,
                 )
             shard_size = destination.shape[shard_dim]
             expected_size = (
@@ -469,7 +493,7 @@ class RoutedExperts(PluggableLayer):
                 tp_rank=tp_rank,
                 load_full=padded_tp,
             )
-        elif shard_id in ("w1", "w3"):
+        else:
             self._load_w13(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
@@ -497,7 +521,7 @@ class RoutedExperts(PluggableLayer):
                 shard_dim=shard_dim,
             )
             copy_weight_(expert_data, loaded_weight)
-        elif shard_id in ("w1", "w3"):
+        else:
             self._load_w13(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
@@ -585,37 +609,18 @@ class RoutedExperts(PluggableLayer):
     ):
         # Index the loaded weight for tp sharding.
         # gate_up_proj: "MergedColumnParallel", so tp sharding on output_dim
-        if self.moe_config.is_act_and_mul:
-            shard_size = expert_data.shape[shard_dim] // 2
-        else:
-            shard_size = expert_data.shape[shard_dim]
         # Only narrow if the loaded_weight is not a scalar (0-dim tensor)
         # and we're not loading the full weight
         if not load_full and loaded_weight.ndim > 0:
-            # When the parameter has been padded (e.g. MXFP4 rounding up
-            # intermediate_size_per_partition), shard_size is the padded
-            # size.  Compute the offset into the checkpoint weight using
-            # the *unpadded* per-rank size so that every TP rank lands at
-            # the correct slice.
-            tp_size = self.moe_config.moe_parallel_config.tp_size
-            loaded_per_rank = loaded_weight.shape[shard_dim] // tp_size
-            start_offset = loaded_per_rank * tp_rank
-            available = loaded_weight.shape[shard_dim] - start_offset
-            if available <= 0:
-                # If there is no available weight to load for this TP rank
-                # (can happen on last TP rank with padding), we can skip
-                # loading and return early
-                return
-            narrow_size = min(loaded_per_rank, available)
-            loaded_weight = loaded_weight.narrow(shard_dim, start_offset, narrow_size)
+            loaded_weight = self._tp_shard(loaded_weight, shard_dim, tp_rank)
         # Narrow parameter and load.
-        # w1, gate_proj: Load into first logical weight of w13.
-        if shard_id == "w1":
-            expert_data = expert_data.narrow(shard_dim, 0, shard_size)
-        # w3, up_proj: Load into second logical weight of w13.
-        else:
-            assert shard_id == "w3"
-            expert_data = expert_data.narrow(shard_dim, shard_size, shard_size)
+        if self.moe_config.is_act_and_mul and shard_id != "w13":
+            expert_data = _w13_rows(
+                expert_data,
+                shard_id,
+                shard_dim,
+                self.is_fused_checkpoint_interleaved,
+            )
         hidden_dim = self._get_hidden_dim(shard_dim, expert_data.ndim)
         expert_data = self._narrow_expert_data_for_padding(
             expert_data,
@@ -637,18 +642,7 @@ class RoutedExperts(PluggableLayer):
         # down_proj: "RowParallel" so tp sharding on input_dim
         # Padded TP weights have already been sliced by the grouped loader.
         if not load_full and loaded_weight.ndim > 0:
-            # Same padding fix as _load_w13: use unpadded per-rank size.
-            tp_size = self.moe_config.moe_parallel_config.tp_size
-            loaded_per_rank = loaded_weight.shape[shard_dim] // tp_size
-            start_offset = loaded_per_rank * tp_rank
-            available = loaded_weight.shape[shard_dim] - start_offset
-            if available <= 0:
-                # If there is no available weight to load for this TP rank
-                # (can happen on last TP rank with padding), we can skip
-                # loading and return early
-                return
-            narrow_size = min(loaded_per_rank, available)
-            loaded_weight = loaded_weight.narrow(shard_dim, start_offset, narrow_size)
+            loaded_weight = self._tp_shard(loaded_weight, shard_dim, tp_rank)
         # w2, down_proj: Load into only logical weight of w2.
         hidden_dim = self._get_hidden_dim(shard_dim, expert_data.ndim)
         expert_data = self._narrow_expert_data_for_padding(
@@ -686,6 +680,24 @@ class RoutedExperts(PluggableLayer):
         # _to_scalar's reshape(()) would reject the size-2 weight_shape.
         param_data[expert_id] = loaded_weight
 
+    def _tp_shard(
+        self, loaded_weight: torch.Tensor, dim: int, tp_rank: int
+    ) -> torch.Tensor:
+        """This rank's even share of dim `dim`, in whole MX blocks for MXFP4.
+
+        The parameter can be padded beyond it (e.g. MXFP4 rounding up
+        intermediate_size_per_partition), so it is no guide to the offset.
+        """
+        tp_size = self.moe_config.moe_parallel_config.tp_size
+        length = loaded_weight.shape[dim]
+        if getattr(self.quant_method, "weight_dtype", "") in _MXFP4_WEIGHT_DTYPES:
+            blocks = self.moe_config.intermediate_size // OCP_MX_BLOCK_SIZE
+            per_rank = cdiv(blocks, tp_size) * length // blocks
+        else:
+            per_rank = length // tp_size
+        start = min(per_rank * tp_rank, length)
+        return loaded_weight.narrow(dim, start, min(per_rank, length - start))
+
     @overload
     def weight_loader(
         self,
@@ -718,7 +730,7 @@ class RoutedExperts(PluggableLayer):
         return_success: bool = False,
     ) -> bool | None:
         quant_config_name = self.quant_config and self.quant_config.get_name()
-        if quant_config_name == "gpt_oss_mxfp4":
+        if quant_config_name == "gpt_oss_mxfp4" and shard_id is None:
             # (FIXME) for gpt-oss all experts are combined
             if "bias" in weight_name:
                 dim1 = loaded_weight.shape[1]
@@ -809,13 +821,15 @@ class RoutedExperts(PluggableLayer):
             # NFS. The contiguous .to() reads it sequentially.
             loaded_weight = loaded_weight.to(param.device).t().contiguous()
 
-        if shard_id not in ("w1", "w2", "w3"):
-            raise ValueError(f"shard_id must be ['w1','w2','w3'] but got {shard_id}.")
+        if shard_id not in ("w1", "w2", "w3", "w13"):
+            raise ValueError(
+                f"shard_id must be ['w1','w2','w3','w13'] but got {shard_id}."
+            )
 
         # Fetch the dim to shard the parameter/loaded weight
         # based on the shard id. This will be whatever
         # dimension intermediate_size_per_partition is used.
-        SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0}
+        SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0, "w13": 0}
         shard_dim = SHARD_ID_TO_SHARDED_DIM[shard_id]
         if is_transposed:
             shard_dim = int(not shard_dim)
@@ -1098,6 +1112,9 @@ class RoutedExperts(PluggableLayer):
                     weight_name = weight_name.replace(".w13_weight.", ".w13_").replace(
                         ".w2_weight.", ".w2_"
                     )
+                for suffix, target in _TRANSFORMERS_SUFFIXES.items():
+                    if weight_name.endswith(suffix):
+                        weight_name = weight_name.removesuffix(suffix) + target
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 if self.shared_expert_online_loader is not None:
                     param_name = self.shared_expert_online_loader.redirect_param_name(
@@ -1115,9 +1132,19 @@ class RoutedExperts(PluggableLayer):
                     quant_method = getattr(param, "quant_method", None)
                     # Block scales share the weight's two-dimensional layout.
                     # Other quantization metadata can use independent layouts.
+                    # 2D biases and packed MXFP4 tensors have a single layout.
+                    is_packed_mxfp4 = (
+                        loaded_weight.dtype == torch.uint8
+                        and getattr(self.quant_method, "weight_dtype", "")
+                        in _MXFP4_WEIGHT_DTYPES
+                    )
                     uses_weight_layout = (
-                        "scale" not in weight_name
-                        or quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                        loaded_weight.dim() == 3
+                        and not is_packed_mxfp4
+                        and (
+                            "scale" not in weight_name
+                            or quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                        )
                     )
                     # w1 and w3 share one fused tensor; use a local copy so the
                     # transpose below doesn't mutate loaded_weight across
@@ -1126,17 +1153,25 @@ class RoutedExperts(PluggableLayer):
                         loaded_weight,
                         self.is_fused_checkpoint_transposed and uses_weight_layout,
                     )
+                    if fused_weight.dim() == 4:  # packed weights keep MX blocks apart
+                        fused_weight = fused_weight.flatten(2)
                     if shard_id in {"w1", "w3"} and self.moe_config.is_act_and_mul:
-                        # Repurpose expert_id for deconcatenating w1 and w3
-                        experts_shard = fused_weight.chunk(2, dim=1)[expert_id]
+                        experts_shard = _w13_rows(
+                            fused_weight,
+                            shard_id,
+                            1,
+                            self.is_fused_checkpoint_interleaved,
+                        )
                     else:
                         experts_shard = fused_weight
                     start = 0
                 elif is_per_expert_fused_w13:
-                    shard_index = 0 if shard_id == "w1" else 1
-                    experts_shard = loaded_weight.chunk(2, dim=0)[
-                        shard_index
-                    ].unsqueeze(0)
+                    experts_shard = _w13_rows(
+                        loaded_weight,
+                        shard_id,
+                        0,
+                        self.is_fused_checkpoint_interleaved,
+                    ).unsqueeze(0)
                     start = expert_id
                 else:
                     # loaded_weight is a single expert weight, so we add a dummy expert
@@ -1194,6 +1229,7 @@ class RoutedExperts(PluggableLayer):
             routed_experts_prefix="",
             include_fused=include_fused,
             is_gated=moe_config.is_act_and_mul,
+            is_w13_merged=self.is_fused_checkpoint_interleaved,
         )
 
     @staticmethod
@@ -1240,6 +1276,7 @@ class RoutedExperts(PluggableLayer):
         routed_experts_prefix: str = "routed_experts",
         include_fused: bool = False,
         is_gated: bool = True,
+        is_w13_merged: bool = False,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1255,6 +1292,7 @@ class RoutedExperts(PluggableLayer):
             include_fused: Prepend the fused pre-fused-checkpoint entries
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
+            is_w13_merged: Whether fused gate and up rows load as one `w13` shard
             routed_experts_prefix: Prefix of the routed experts submodule
 
         Returns:
@@ -1263,7 +1301,7 @@ class RoutedExperts(PluggableLayer):
             - param_name: Parameter name in the layer
             - weight_name: Weight name in checkpoint
             - expert_id: Physical expert ID
-            - shard_id: Shard identifier (w1, w2, w3)
+            - shard_id: Shard identifier (w1, w2, w3, w13)
 
         """
         num_physical_experts = num_experts + num_redundant_experts
@@ -1287,7 +1325,7 @@ class RoutedExperts(PluggableLayer):
         fused_mapping = []
         if include_fused:
             gate_up = None
-            w13_shards: tuple[str, ...] = ("w1", "w3")
+            w13_shards: tuple[str, ...] = ("w13",) if is_w13_merged else ("w1", "w3")
             if not is_gated:
                 # Non-gated: the stacked checkpoint tensor is the up projection
                 # itself, nothing to split into gate and up.
@@ -1307,10 +1345,9 @@ class RoutedExperts(PluggableLayer):
             if gate_up is not None:
                 fused_mapping = [
                     # (param_name, weight_name, expert_id, shard_id)
-                    # expert_id doubles as the chunk index when splitting w13.
                     *(
-                        (f"{w13}weight", f"experts.{gate_up}", chunk, shard_id)
-                        for chunk, shard_id in enumerate(w13_shards)
+                        (f"{w13}weight", f"experts.{gate_up}", 0, shard_id)
+                        for shard_id in w13_shards
                     ),
                     (f"{w2}weight", f"experts.{ckpt_down_proj_name}", 0, "w2"),
                 ]
@@ -1325,7 +1362,7 @@ class RoutedExperts(PluggableLayer):
                         shard_id,
                     )
                     for expert_id in range(num_physical_experts)
-                    for shard_id in ("w1", "w3")
+                    for shard_id in w13_shards
                 )
 
         per_expert_mapping = [
