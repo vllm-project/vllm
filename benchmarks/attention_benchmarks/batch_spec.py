@@ -94,6 +94,11 @@ def parse_batch_spec(spec: str) -> list[BatchRequest]:
             cnt = int(m.group(1)) if m.group(1) else 1
             q_len = _parse_size(m.group(2), m.group(3))
             kv_len = _parse_size(m.group(4), m.group(5)) if m.group(4) else q_len
+            if q_len > kv_len:
+                raise ValueError(
+                    f"Invalid batch spec segment '{seg}': query length ({q_len}) "
+                    f"exceeds sequence length ({kv_len})"
+                )
             requests.extend([BatchRequest(q_len=q_len, kv_len=kv_len)] * cnt)
             continue
 
