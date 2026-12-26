@@ -2463,7 +2463,9 @@ class JevAudioStrategy(ReadStrategy):
             if cache_salt is not None:
                 prompt["cache_salt"] = cache_salt
             try:
-                processed = await renderer.process_for_engine_async(prompt, time.time())
+                processed = await renderer.process_for_engine_async(
+                    prompt, time.time(), skip_mm_cache=True
+                )
             except ValueError as e:
                 raise StructuredDecisionError(f"media: {e}") from e
             assert processed["type"] == "multimodal"
