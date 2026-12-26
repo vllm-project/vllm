@@ -31,6 +31,11 @@ SKIP_LOAD_TENSORS: set[str] = {
     "expert_physical_to_global",
     "expert_local_to_global",
     "e_score_correction_bias",
+    "org_vocab_start_index",
+    "org_vocab_end_index",
+    "num_org_vocab_padding",
+    "added_vocab_start_index",
+    "added_vocab_end_index",
 }
 
 # Tensors which are never moved to, or materialized from, the meta device.
