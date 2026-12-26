@@ -392,6 +392,8 @@ def fused_moe_kernel(
     USE_TMA_B: tl.constexpr = False,
     USE_TMA_A: tl.constexpr = False,
     C_IS_SORTED: tl.constexpr = False,
+    CONTIG_B: tl.constexpr = False,
+    EVEN_K: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -486,6 +488,7 @@ def fused_moe_kernel(
     tl.static_assert(not (USE_TMA_A and USE_TD))
     tl.static_assert(not USE_TMA_A or USE_TMA_B)
     tl.static_assert(not (C_IS_SORTED and naive_block_assignment))
+    tl.static_assert(not ((CONTIG_B or EVEN_K) and (USE_TD or SWAP_AB or USE_TMA_B)))
     if USE_TD:
         # ``tt.descriptor_gather`` requires block_shape[0] == 1 and i32 idx.
         m_td = num_valid_tokens // top_k
@@ -516,11 +519,21 @@ def fused_moe_kernel(
             a_ptrs = a_ptr + (
                 offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
             )
-        b_ptrs = (
-            b_ptr
-            + off_experts * stride_be
-            + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-        )
+        if CONTIG_B:
+            # Load 8-bit weights in native [N, K] layout (unit stride in K)
+            # and transpose after the load so MMA operand B avoids per-K
+            # byte-permute transposes (prmt.b32).
+            b_ptrs = (
+                b_ptr
+                + off_experts * stride_be
+                + (offs_bn[:, None] * stride_bn + offs_k[None, :] * stride_bk)
+            )
+        else:
+            b_ptrs = (
+                b_ptr
+                + off_experts * stride_be
+                + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+            )
     if use_int8_w8a16:
         b_scale_ptrs = (
             b_scale_ptr + off_experts * stride_bse + offs_bn[None, :] * stride_bsn
@@ -586,15 +599,23 @@ def fused_moe_kernel(
                 b_mask = offs_k[None, :] < K - k * BLOCK_SIZE_K
                 b = tl.load(b_ptrs, mask=b_mask, other=0.0)
         else:
-            a = tl.load(
-                a_ptrs,
-                mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
-                other=0.0,
-            )
-            if not USE_TMA_B:
-                b = tl.load(
-                    b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0
+            if EVEN_K:
+                a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+                if not USE_TMA_B:
+                    b = tl.load(b_ptrs)
+                    if CONTIG_B:
+                        b = b.T
+            else:
+                a = tl.load(
+                    a_ptrs,
+                    mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
+                    other=0.0,
                 )
+                if not USE_TMA_B:
+                    b_k_offs = offs_k[None, :] if CONTIG_B else offs_k[:, None]
+                    b = tl.load(b_ptrs, mask=b_k_offs < K - k * BLOCK_SIZE_K, other=0.0)
+                    if CONTIG_B:
+                        b = b.T
         if USE_TMA_B:
             b = b_desc.load(
                 [off_experts.to(tl.int32), pid_n * BLOCK_SIZE_N, k * BLOCK_SIZE_K]
@@ -1026,6 +1047,19 @@ def invoke_fused_moe_triton_kernel(
     if A_scale is not None and A_scale.ndim == 0:
         A_scale = A_scale.reshape(1)
 
+    # For 8-bit MMA on CUDA pointer paths, ldmatrix.trans only supports 16-bit
+    # elements, so loading [K, N] forces byte-permute transposes every K step.
+    # Load [N, K] natively and transpose instead; BF16/FP16 stay on [K, N].
+    is_cuda_ptr_path = (
+        current_platform.is_cuda()
+        and B.device.type == "cuda"
+        and not SWAP_AB
+        and not use_tma_b
+        and not use_td
+    )
+    contig_b = is_cuda_ptr_path and (use_fp8_w8a8 or use_int8_w8a8) and B.stride(2) == 1
+    even_k = is_cuda_ptr_path and B.size(2) % BLOCK_SIZE_K == 0
+
     fused_moe_kernel[grid](
         A,
         B,
@@ -1077,6 +1111,8 @@ def invoke_fused_moe_triton_kernel(
         USE_TMA_B=use_tma_b,
         USE_TMA_A=use_tma_a,
         C_IS_SORTED=C_is_sorted,
+        CONTIG_B=contig_b,
+        EVEN_K=even_k,
         **config,
     )
 
