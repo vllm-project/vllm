@@ -26,8 +26,8 @@ logger = init_logger(__name__)
 class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:
 
-    1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 out,
-       any shape w/ K divisible by 8)
+    1. cuteDSL ll_bf16_gemm (SM90+, M<=16, bf16 in, fp32 or bf16 out,
+       contiguous matrices w/ K divisible by 8)
     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
        model-specific shapes and batch limits, gfx950 any shape with M<=32)
     3. cuteDSL ll_fp32w_gemm (SM90+; bf16/fp16/fp32 in, fp32 out, any shape;
@@ -62,6 +62,10 @@ class GateLinear(ReplicatedLinear):
     # Largest batch for which tier 1 beats the cuBLAS epilogue. Subclasses
     # whose router shape stays ahead further up the range may raise it.
     LL_BF16_MAX_TOKENS = 16
+    # Output dtypes tier 1 can produce from its fp32 accumulator. A router
+    # without an explicit ``out_dtype`` emits the (bf16) activation dtype,
+    # see ``ll_bf16_out_dtype``.
+    LL_BF16_OUT_DTYPES = (torch.float32, torch.bfloat16)
     # Largest batch for which tier 3 (ll_fp32w) beats cuBLAS.
     LL_FP32W_MAX_TOKENS = 32
     # On SM12x, ll_fp32w beats cuBLAS across measured router shapes up to
@@ -118,6 +122,11 @@ class GateLinear(ReplicatedLinear):
             return_bias=return_bias,
         )
         self.out_dtype = out_dtype
+        # The dtype tier 1 writes: the requested one, or the bf16 activation
+        # dtype when none was requested. Kernel warmup compiles for it.
+        self.ll_bf16_out_dtype: torch.dtype = (
+            out_dtype if out_dtype is not None else torch.bfloat16
+        )
         self.is_hopper = is_hopper
         self.cdna_version = cdna_version
 
@@ -226,7 +235,8 @@ class GateLinear(ReplicatedLinear):
             self.allow_ll_bf16_gemm = (
                 is_ll_bf16_gemm_available()
                 and self.weight.dtype == torch.bfloat16
-                and self.out_dtype == torch.float32
+                and self.weight.shape[1] % 8 == 0
+                and self.ll_bf16_out_dtype in self.LL_BF16_OUT_DTYPES
             )
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
@@ -332,8 +342,10 @@ class GateLinear(ReplicatedLinear):
             self.allow_ll_bf16_gemm = (
                 is_ll_bf16_gemm_available()
                 and self.weight.dtype == torch.bfloat16
-                and out_dtype == torch.float32
+                and self.weight.shape[1] % 8 == 0
+                and out_dtype in self.LL_BF16_OUT_DTYPES
             )
+            self.ll_bf16_out_dtype = out_dtype
         if self.allow_specialized_router_gemm or self._sm120_ll_fp32w_router:
             from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
                 is_available as is_ll_fp32w_gemm_available,
@@ -354,18 +366,21 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
-        # any dims w/ K divisible by 8)
+        # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 or bf16 out,
+        # contiguous matrices w/ K divisible by 8)
         if (
             self.allow_ll_bf16_gemm
+            and x.dim() == 2
             and x.shape[0] <= self.LL_BF16_MAX_TOKENS
             and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
         ):
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
                 ll_bf16_gemm,
             )
 
-            output = ll_bf16_gemm(x, self.weight)
+            output = ll_bf16_gemm(x, self.weight, output_dtype=self.ll_bf16_out_dtype)
             return self._return(output)
 
         # Tier 5: ROCm bf16x3 router GEMM. Checked before tier 2 because both
