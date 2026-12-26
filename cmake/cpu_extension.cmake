@@ -1,5 +1,7 @@
 include(FetchContent)
 include(CheckCXXCompilerFlag)
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
@@ -22,6 +24,24 @@ set(ENABLE_RVV_BF16 $ENV{VLLM_CPU_RVV_BF16})
 include_directories("${CMAKE_SOURCE_DIR}/csrc")
 
 set (ENABLE_NUMA TRUE)
+
+if (TARGET c10)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES c10)
+    check_cxx_source_compiles("
+    #include <cpuinfo.h>
+    int main() {
+      if (!cpuinfo_initialize()) return 1;
+      const auto* p = cpuinfo_get_current_processor();
+      if (!p) p = cpuinfo_get_processor(0);
+      return (p && p->cache.l2 && p->core) ? 0 : 1;
+    }
+    " VLLM_HAVE_CPUINFO)
+    cmake_pop_check_state()
+    if (VLLM_HAVE_CPUINFO)
+        list(APPEND CXX_COMPILE_FLAGS "-DVLLM_HAVE_CPUINFO")
+    endif()
+endif()
 
 #
 # Check the compile flags
