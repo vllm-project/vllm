@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 CONSTANT = 1e-5
 INF_VAL = 10000.0
+_DITHER_CHUNK_SIZE = 65536
 
 
 class FilterbankFeatures(nn.Module):
@@ -178,8 +179,19 @@ class FilterbankFeatures(nn.Module):
         self.window = self.window.to(dtype=torch.bfloat16)
         self.fb = self.fb.to(dtype=torch.bfloat16)
 
-        self.generator = torch.Generator(device=device)
-        self.generator.manual_seed(0)
+    @torch._dynamo.disable
+    def _dither_noise(
+        self, length: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        # Fixed-size draws keep the noise prefix independent of batch padding.
+        num_chunks = math.ceil(length / _DITHER_CHUNK_SIZE)
+        noise = torch.empty(
+            (num_chunks, _DITHER_CHUNK_SIZE), dtype=dtype, device=device
+        )
+        generator = torch.Generator(device=device)
+        for i in range(num_chunks):
+            noise[i].normal_(generator=generator.manual_seed(i))
+        return noise.flatten()[:length].unsqueeze(0)
 
     @torch._dynamo.disable
     def stft(self, x):
@@ -267,9 +279,14 @@ class FilterbankFeatures(nn.Module):
                 .expand(batch_size, max_time)
             )
             valid_mask = time_steps < seq_len.unsqueeze(1)
-            x_mean_numerator = torch.where(valid_mask.unsqueeze(1), x, 0.0).sum(axis=2)
+            # Center before summing so padding-dependent rounding in the mean
+            # is not amplified by the tiny standard deviation of silent audio.
+            offset = x[:, :, :1]
+            centered_sum = torch.where(valid_mask.unsqueeze(1), x - offset, 0.0).sum(
+                axis=2
+            )
             x_mean_denominator = valid_mask.sum(axis=1)
-            x_mean = x_mean_numerator / x_mean_denominator.unsqueeze(1)
+            x_mean = offset.squeeze(2) + centered_sum / x_mean_denominator.unsqueeze(1)
 
             # Subtract 1 in the denominator to correct for the bias.
             x_std = torch.sqrt(
@@ -340,21 +357,21 @@ class FilterbankFeatures(nn.Module):
                 x.unsqueeze(1), (self.stft_pad_amount, self.stft_pad_amount), "constant"
             ).squeeze(1)
 
-        # use dither for inference as well
         if self.dither > 0:
-            x += self.dither * torch.randn(
-                x.shape, dtype=x.dtype, device=x.device, generator=self.generator
-            )
+            noise = self._dither_noise(x.shape[1], x.dtype, x.device)
+            x = x + self.dither * noise
 
-        # do preemphasis
         if self.preemph is not None:
-            timemask = torch.arange(x.shape[1], device=x.device).unsqueeze(
-                0
-            ) < seq_len_time.unsqueeze(1)
             x = torch.cat(
                 (x[:, 0].unsqueeze(1), x[:, 1:] - self.preemph * x[:, :-1]), dim=1
             )
 
+        if self.preemph is not None or (
+            self.dither > 0 and self.stft_pad_amount is None
+        ):
+            timemask = torch.arange(x.shape[1], device=x.device).unsqueeze(
+                0
+            ) < seq_len_time.unsqueeze(1)
             x = x.masked_fill(~timemask, 0.0)
 
         x = self.stft(x)
