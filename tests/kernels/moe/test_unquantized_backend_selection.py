@@ -520,6 +520,7 @@ def test_select_cuda_flashinfer_trtllm_ag_rs_uses_monolithic(
         patch.object(
             current_platform, "is_device_capability_family", return_value=False
         ),
+        patch.object(current_platform, "is_device_capability", return_value=False),
     ):
         moe_config = make_dummy_moe_config(num_experts=4, num_local_experts=2)
         moe_config.moe_backend = moe_backend
