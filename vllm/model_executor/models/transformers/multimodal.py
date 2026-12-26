@@ -1351,9 +1351,8 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         self.register_buffer("per_layer_inputs", buffer, persistent=False)
 
         def add_per_layer_inputs(module, args, kwargs):
-            if (inputs_embeds := kwargs.get("inputs_embeds")) is not None:
-                num_tokens = inputs_embeds.shape[1]
-                kwargs["per_layer_inputs"] = self.per_layer_inputs[:, :num_tokens]
+            num_tokens = kwargs["inputs_embeds"].shape[1]
+            kwargs["per_layer_inputs"] = self.per_layer_inputs[:, :num_tokens]
             return args, kwargs
 
         self.model.register_forward_pre_hook(add_per_layer_inputs, with_kwargs=True)

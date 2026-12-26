@@ -1056,8 +1056,11 @@ class Base(
         if input_ids is not None and inputs_embeds is not None:
             input_ids = None
 
+        # Embed in the compiled decoder, as piecewise CUDA graphs replay input addresses
+        model = self.model if input_ids is None else self.model.get_decoder()
+
         self._aux_hidden_states.clear()
-        outputs = self.model(
+        outputs = model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
             use_cache=False,

@@ -1079,6 +1079,24 @@ def test_get_mrope_input_positions_omits_unsupported_grid_kwargs():
     assert delta == 0
 
 
+def test_multimodal_decoder_embeds_input_ids():
+    """Embeddings made outside of the decoder go stale in piecewise CUDA graphs."""
+    sizes = dict(hidden_size=32, intermediate_size=32, num_attention_heads=2)
+    config = AutoConfig.for_model("llava", text_config=sizes, vision_config=sizes)
+    model = AutoModel.from_config(config)
+    decoder = model.get_decoder()
+    calls = []
+    decoder.register_forward_pre_hook(
+        lambda module, args, kwargs: calls.append(kwargs), with_kwargs=True
+    )
+    pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    stub = SimpleNamespace(model=model, pp_group=pp_group, _aux_hidden_states=[])
+
+    Base.forward(stub, input_ids=torch.arange(3), positions=torch.arange(3))
+
+    assert calls[0].get("input_ids") is not None
+
+
 def build_causal_lm(model_type: str, arch: str, device: str, **overrides):
     """A tiny HF `ForCausalLM` of one layer, in float32."""
     if not hasattr(transformers, arch):
