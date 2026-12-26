@@ -526,8 +526,22 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+SM90_DECODE_MLP_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # SM90, BF16 MLP down and fused gate/up (TP1).
+    (3584, 18944): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=4),
+        4: SkinnyGemmConfig(4, 64, 4, k_unroll=2),
+    },
+    (37888, 3584): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=4, static_k=3584),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=4, static_k=3584),
+    },
+}
+
 # H200, measured on Muse Glimmer 30B TP=1 local shapes.
 SM90_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    **SM90_DECODE_MLP_PLANS,
     # Muse-Glimmer-30B Fused QKV projection.
     (4608, 6656): {
         1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=6656),
