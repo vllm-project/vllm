@@ -23,7 +23,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import scatter_output_slices
 from vllm.model_executor.models.vision import get_load_balance_assignment
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.math_utils import round_up_to
+from vllm.utils.math_utils import cdiv, round_up_to
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.worker.encoder_cudagraph_defs import (
     ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
@@ -41,6 +41,10 @@ BudgetGraphMapKey: TypeAlias = int | tuple[int, CaptureAxisKeys]
 
 # Auto-generated budgets step by 128 tokens up to this size, then by 1/8 octave.
 _LINEAR_GRID_END = 2560
+
+# FlashAttention spends time on every frame slot of a graph, even an empty one, so
+# size the slots for frames of at least this many tokens.
+_MIN_TOKENS_PER_FRAME = 16
 
 # Warn when capture axes multiply the captured graph count past this point.
 _CAPTURE_GRAPH_COUNT_WARNING_THRESHOLD = 64
@@ -418,9 +422,9 @@ class EncoderCudaGraphManager:
         axis_keys: CaptureAxisKeys = (),
     ):
         """Capture CUDA graph for a single token budget."""
-        # Every frame yields at least one token, so a batch that fits the
-        # budget has at most token_budget frames.
-        max_frames_per_batch = min(self.max_frames_per_batch, token_budget)
+        max_frames_per_batch = min(
+            self.max_frames_per_batch, cdiv(token_budget, _MIN_TOKENS_PER_FRAME)
+        )
         logger.debug(
             "Capturing encoder cudagraph for budget=%d, max_batch_size=%d, "
             "max_frames_per_batch=%d, axis_keys=%s",

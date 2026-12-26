@@ -1597,8 +1597,8 @@ class TestEncoderCudaGraphVideoReplay:
             max_frames_per_batch=1000,
         )
         mgr.capture(graph_pool=current_platform.graph_pool_handle())
-        for budget, meta in mgr.budget_graphs["default"].items():
-            assert meta.max_frames_per_batch == budget
+        for meta in mgr.budget_graphs["default"].values():
+            assert meta.max_frames_per_batch == meta.token_budget // 16
         grid_thw = [[2, 4, 4], [1, 4, 4]]
         result = mgr.execute(_make_video_mm_kwargs(grid_thw, self.device, self.dtype))
         assert result is not None
