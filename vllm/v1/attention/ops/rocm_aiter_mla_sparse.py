@@ -2659,6 +2659,10 @@ def build_ragged_indices_from_dense(
     )
 
     max_width = indices.shape[1] if indices.ndim == 2 else 0
+    # Both kernels load columns flat as `row * stride0 + col`, assuming unit
+    # column stride while tolerating padded row strides.
+    if indices.ndim == 2 and indices.shape[1] > 1 and indices.stride(1) != 1:
+        indices = indices.contiguous()
     # Both kernels bound the row by row_width and row_len, so no clamp needed.
     lengths = lengths.contiguous()
 
