@@ -3,7 +3,6 @@
 
 import queue
 import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -512,19 +511,43 @@ def test_prefix_cache_reset_and_pause_flush_writes():
     assert _spans(engine.listings["r"]) == [(0, 16), (16, 32), (32, 45)]
     assert _versions(engine, engine.listings["r"]) == [1] * 32 + [2] * 13
 
-    # pause_scheduler flushes pending writes asynchronously without blocking.
+    # pause_scheduler drains pending writes before returning.
     engine = _Engine(async_scheduling=True)
     req = _add(engine, "r", 46, 2)
     while not req.is_finished():
         engine.step(engine.schedule(), {"r": [0]})
+    entered = threading.Event()
     release = threading.Event()
     orig_put = engine.client.put_batch
-    engine.client.put_batch = lambda *a: release.wait(10) and orig_put(*a)
-    t0 = time.monotonic()
-    _engine_core(engine).pause_scheduler(mode="keep", clear_cache=False)
-    assert time.monotonic() - t0 < 1.0
-    release.set()
-    wait_for_writer(engine.worker._writer, 0.005)
+
+    def gated_put(*args):
+        entered.set()
+        assert release.wait(10)
+        return orig_put(*args)
+
+    engine.client.put_batch = gated_put
+    done = threading.Event()
+    err: list[BaseException] = []
+
+    def run_pause():
+        try:
+            _engine_core(engine).pause_scheduler(mode="keep", clear_cache=False)
+        except BaseException as exc:
+            err.append(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run_pause)
+    t.start()
+    try:
+        assert entered.wait(2.0)
+        assert not done.wait(0.05)
+        release.set()
+        t.join(timeout=5.0)
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+    assert done.is_set() and not err
     assert set(_keys(engine, "r")) <= set(engine.client.objects)
     engine.worker.close()
 

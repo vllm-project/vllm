@@ -49,10 +49,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import (
-    ModelOptMxFp8Config,
-    ModelOptNvFp4FusedMoE,
-)
+from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -244,14 +241,10 @@ class ErgoMoE(nn.Module):
             # The reference runs its MXFP8 and MXFP4 experts on MXFP8
             # activations.
             qat_activation_key=kMxfp8Dynamic if mx_experts else None,
-            # Stacked MX experts are stored `[E, out, in]`, others `[E, in, out]`;
-            # NVFP4 slabs load per expert.
-            is_fused_checkpoint_transposed=not mx_experts,
+            # Quantized checkpoints stack experts `[E, out, in]`, BF16 `[E, in, out]`.
+            is_fused_checkpoint_transposed=not vllm_config.model_config.is_quantized,
         )
         routed_experts = self.experts.routed_experts
-        self.nvfp4_experts = isinstance(
-            routed_experts.quant_method, ModelOptNvFp4FusedMoE
-        )
         moe_parallel = routed_experts.moe_config.moe_parallel_config
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
@@ -325,13 +318,11 @@ class ErgoMoE(nn.Module):
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, weight in weights:
-            if name.startswith(("up_proj", "down_proj")):
-                # Stacked `[E, ...]` routed experts and their scales.
-                rows = (
-                    _nvfp4_expert_rows(name, weight, self.n_logical_experts)
-                    if self.nvfp4_experts
-                    else [(name, weight)]
-                )
+            # compressed-tensors keeps the `experts.` module prefix.
+            expert_name = name.removeprefix("experts.")
+            if expert_name.startswith(("up_proj", "down_proj")):
+                # Stacked `[E, ...]` routed experts and their scales, or slabs.
+                rows = _nvfp4_expert_rows(expert_name, weight, self.n_logical_experts)
                 experts_loaded = self.experts.load_weights(rows)
                 loaded.update(f"experts.{n}" for n in experts_loaded)
                 continue

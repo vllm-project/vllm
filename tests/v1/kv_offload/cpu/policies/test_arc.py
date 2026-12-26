@@ -102,7 +102,7 @@ def test_arc_unpin_restores_logical_order_in_t1_and_t2():
     t2_keys = [_key(100 + i) for i in range(4)]
     for i, key in enumerate(t1_keys + t2_keys):
         policy.insert(key, _ready_chunk(i), None, ctx)
-    policy.on_request_finished(t2_keys, set(), set(t2_keys), ctx)
+    policy.on_request_finished(t2_keys, set(t2_keys), ctx)
     t2_oldest = next(iter(policy.t2))
 
     # Pin the oldest T1 and T2 chunks, then insert newer chunks into T1 and T2.
@@ -116,13 +116,13 @@ def test_arc_unpin_restores_logical_order_in_t1_and_t2():
     ctx2 = ReqContext(req_id="newer")
     policy.insert(newer_t1, _ready_chunk(200), None, ctx2)
     policy.insert(newer_t2, _ready_chunk(201), None, ctx2)
-    policy.on_request_finished([newer_t2], set(), {newer_t2}, ctx2)
+    policy.on_request_finished([newer_t2], {newer_t2}, ctx2)
 
     # Unpin both old chunks: they must return to the front of their partitions.
     policy.t1[t1_keys[0]].ref_cnt = 0
-    policy.mark_evictable(t1_keys[0])
+    policy.mark_evictable([t1_keys[0]])
     policy.t2[t2_oldest].ref_cnt = 0
-    policy.mark_evictable(t2_oldest)
+    policy.mark_evictable([t2_oldest])
     _assert_index_invariant(policy)
 
     evicted = policy.evict(1, set())
@@ -148,7 +148,7 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
     c0.lease_cnt = 1
     policy.on_retention_changed(k_pending_gain, True)
     c0.ref_cnt = 0
-    policy.mark_evictable(k_pending_gain)
+    policy.mark_evictable([k_pending_gain])
 
     # Write-pending chunk inserted with a lease loses it before becoming ready.
     c1 = ChunkStatus(1)
@@ -157,7 +157,7 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
     c1.lease_cnt = 0
     policy.on_retention_changed(k_pending_drop, False)
     c1.ref_cnt = 0
-    policy.mark_evictable(k_pending_drop)
+    policy.mark_evictable([k_pending_drop])
 
     # Evictable chunk gains a lease, newer chunk arrives, then lease drops.
     c2 = _ready_chunk(2)
@@ -192,13 +192,13 @@ def test_arc_t1_to_t2_promotion_updates_index_bucket(pinned: bool, retained: boo
         c.ref_cnt = 1
     _assert_index_invariant(policy)
 
-    policy.on_request_finished([k], set(), {k}, ReqContext(req_id="r1"))
+    policy.on_request_finished([k], {k}, ReqContext(req_id="r1"))
     assert k in policy.t2 and k not in policy.t1
     _assert_index_invariant(policy)
 
     if pinned:
         c.ref_cnt = 0
-        policy.mark_evictable(k)
+        policy.mark_evictable([k])
         _assert_index_invariant(policy)
 
     assert policy._evictable[k] == (True, retained)
@@ -237,7 +237,7 @@ def test_arc_repeated_pin_and_retention_cycles_keep_one_index_entry():
         c.lease_cnt = i % 2
         policy.on_retention_changed(k, c.retained)
         c.ref_cnt = 0
-        policy.mark_evictable(k)
+        policy.mark_evictable([k])
         c.lease_cnt = (i + 1) % 2
         policy.on_retention_changed(k, c.retained)
 
@@ -261,7 +261,7 @@ def test_arc_evict_skips_retained_chunks_in_o_k():
     for i, k in enumerate(keys):
         policy.insert(k, _ready_chunk(i, lease_cnt=int(i < n_retained)), None, ctx)
     promoted = keys[: n_retained // 2] + keys[n_retained : n_retained + 8]
-    policy.on_request_finished(promoted, set(), set(promoted), ctx)
+    policy.on_request_finished(promoted, set(promoted), ctx)
     policy.target_t1_size = n_total // 2
 
     wrapped = _wrap_indexes(policy)
@@ -322,7 +322,7 @@ def test_arc_evict_ineligible_t1_falls_back_to_t2_in_o_k():
     t2_keys = [_key(i) for i in range(n_t2)]
     for i, k in enumerate(t2_keys):
         policy.insert(k, _ready_chunk(i), None, ctx)
-    policy.on_request_finished(t2_keys, set(), set(t2_keys), ctx)
+    policy.on_request_finished(t2_keys, set(t2_keys), ctx)
 
     for i in range(n_t2, n_t2 + n_t1):
         c = _ready_chunk(i, lease_cnt=1) if i % 2 == 0 else ChunkStatus(i)
