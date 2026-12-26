@@ -282,9 +282,58 @@ _BA_PROJ_OVERLAP_MAX_TOKENS = 256
 # FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
 # Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
 _FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
+# On SM8x, FlashInfer's regular GDN prefill kernel launches 2 * N * H CTAs
+# (BLK_V=64), while `use_cp="auto"` only checks CP on SM80 when cu_seqlens_cpu
+# is provided (which vLLM omits). Explicitly enable CP for a single long
+# prefill sequence when regular occupancy is <= 25% of SMs (8 * H <= SMs).
+_FI_GDN_PREFILL_SM8X_CP_MIN_TOKENS = 4096
+_FI_GDN_PREFILL_SM8X_CP_IO_DTYPES = (torch.float16, torch.bfloat16)
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
+
+
+def _should_warmup_flashinfer_sm8x_cp(
+    *,
+    num_heads: int,
+    num_sms: int,
+    dtype: torch.dtype,
+    max_num_batched_tokens: int | None,
+    max_model_len: int | None,
+) -> bool:
+    """Whether an SM8x FlashInfer GDN layer can dispatch to CP at runtime."""
+    if envs.VLLM_BATCH_INVARIANT or dtype not in _FI_GDN_PREFILL_SM8X_CP_IO_DTYPES:
+        return False
+    if 8 * num_heads > num_sms:
+        return False
+    if (
+        max_num_batched_tokens is not None
+        and max_num_batched_tokens < _FI_GDN_PREFILL_SM8X_CP_MIN_TOKENS
+    ):
+        return False
+    return not (
+        max_model_len is not None and max_model_len < _FI_GDN_PREFILL_SM8X_CP_MIN_TOKENS
+    )
+
+
+def _should_use_flashinfer_sm8x_cp(
+    *,
+    num_seqs: int,
+    num_tokens: int,
+    num_heads: int,
+    num_sms: int,
+    dtype: torch.dtype,
+    has_checkpoint_slots: bool,
+) -> bool:
+    """Whether an SM8x FlashInfer GDN prefill call should explicitly use CP."""
+    return (
+        not envs.VLLM_BATCH_INVARIANT
+        and not has_checkpoint_slots
+        and dtype in _FI_GDN_PREFILL_SM8X_CP_IO_DTYPES
+        and num_seqs == 1
+        and num_tokens >= _FI_GDN_PREFILL_SM8X_CP_MIN_TOKENS
+        and 8 * num_heads <= num_sms
+    )
 
 
 def supports_fused_mtp_decode() -> bool:
@@ -2137,10 +2186,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         FlashInfer builds separate kernels for its context-parallel route (few
         sequences) and its regular route, each with and without checkpoint
-        output. A single sequence under `use_cp="auto"` takes the CP route
-        wherever the heuristic can pick it; `use_cp=False` forces the other,
-        which serving runs with and without separate write rows (see
-        _forward_flashinfer_prefill).
+        output. On SM90+, a single sequence under `use_cp="auto"` takes the CP
+        route wherever FlashInfer's heuristic picks it, while `use_cp=False`
+        forces the regular route with and without separate write rows. On SM8x,
+        serving passes explicit `use_cp=True` (no write rows) or `use_cp=False`
+        (separate write rows), so warmup only compiles the CP kernels when the
+        runtime SM8x CP gate can fire (see _forward_flashinfer_prefill).
         """
         # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
         # takes exp(g).
@@ -2158,13 +2209,37 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
         # A one-slot pool, indexed like serving's int32 block-table slots.
         state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
-        for use_cp, write_indices, (state_checkpoints, slots) in itertools.product(
-            ("auto", False), (None, state_indices), checkpoint_configs
-        ):
-            # Write rows rule out CP, and checkpoint slots come with them.
-            if (use_cp and write_indices is not None) or (
-                write_indices is None and slots is not None
+        if current_platform.is_device_capability_family(80):
+            scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
+            model_config = getattr(self.vllm_config, "model_config", None)
+            num_heads = max(q.shape[-2], v.shape[-2])
+            num_sms = current_platform.num_compute_units(v.device.index)
+            if _should_warmup_flashinfer_sm8x_cp(
+                num_heads=num_heads,
+                num_sms=num_sms,
+                dtype=q.dtype,
+                max_num_batched_tokens=getattr(
+                    scheduler_config, "max_num_batched_tokens", None
+                ),
+                max_model_len=getattr(model_config, "max_model_len", None),
             ):
+                route_options: tuple[
+                    tuple[Literal["auto"] | bool, torch.Tensor | None], ...
+                ] = ((True, None), (False, state_indices))
+            else:
+                # SM8x CP cannot dispatch under this configuration; skip CP JIT.
+                route_options = ((False, state_indices),)
+        else:
+            route_options = (
+                ("auto", None),
+                (False, None),
+                (False, state_indices),
+            )
+        for (use_cp, write_indices), (state_checkpoints, slots) in itertools.product(
+            route_options, checkpoint_configs
+        ):
+            # Checkpoint slots come with separate write rows only.
+            if write_indices is None and slots is not None:
                 continue
             has_checkpoint = state_checkpoints is not None
             fi_chunk_gated_delta_rule(
@@ -3059,13 +3134,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # a few long sequences: FlashInfer takes it with fewer (sequence, head)
         # tiles than SMs on every GPU, and never with checkpoint slots. Whether
         # it runs depends on what shares the step, so batch invariance skips it.
-        use_cp = (
-            not envs.VLLM_BATCH_INVARIANT
-            and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
-            and attn_metadata.num_prefills * v.shape[-2]
-            < current_platform.num_compute_units(v.device.index)
-            and (plan is None or plan.slots is None)
-        )
+        cu_seqlens = attn_metadata.prefill_query_start_loc
+        assert cu_seqlens is not None
+        num_sms = current_platform.num_compute_units(v.device.index)
+        if current_platform.is_device_capability_family(80):
+            use_cp = _should_use_flashinfer_sm8x_cp(
+                num_seqs=cu_seqlens.shape[0] - 1,
+                num_tokens=q.shape[1],
+                num_heads=max(q.shape[-2], v.shape[-2]),
+                num_sms=num_sms,
+                dtype=q.dtype,
+                has_checkpoint_slots=plan is not None and plan.slots is not None,
+            ) and (
+                k.dtype == q.dtype
+                and v.dtype == q.dtype
+                and (
+                    output is None
+                    or (output.dtype == q.dtype and output.is_contiguous())
+                )
+            )
+            fi_use_cp: Literal["auto"] | bool = use_cp
+        else:
+            use_cp = (
+                not envs.VLLM_BATCH_INVARIANT
+                and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+                and attn_metadata.num_prefills * v.shape[-2] < num_sms
+                and (plan is None or plan.slots is None)
+            )
+            fi_use_cp = "auto" if use_cp else False
         if use_cp:
             # A fresh sequence reads its own slot: zero it first (the others
             # zero the null slot).
@@ -3097,9 +3193,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             beta=beta,
             initial_state=ssm_state,
             output_final_state=True,
-            cu_seqlens=attn_metadata.prefill_query_start_loc,
+            cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=False,
-            use_cp="auto" if use_cp else False,
+            use_cp=fi_use_cp,
             output=output,
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=None if plan is None else plan.cu_starts,

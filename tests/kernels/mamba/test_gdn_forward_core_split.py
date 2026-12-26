@@ -266,15 +266,39 @@ def test_forward_core_split_matches_unified(
 @requires_flashinfer_gdn
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
-    "num_decodes,prefill_lens,context_parallel",
-    # Many short prefills take FlashInfer's regular route, a few with 8k tokens
-    # its context-parallel route, which clears the null slot instead of skipping
-    # the dummy row's write.
-    [(2, [13] * 48, False), (0, [300, 8192], True)],
+    "num_decodes,prefill_lens,dummy_len,context_parallel",
+    # Many short prefills take FlashInfer's regular route; a few with 8k tokens
+    # take the context-parallel route on non-SM8.x (SM8.x restricts CP to a
+    # single sequence and takes the regular route here); single-sequence 4k
+    # prefills (real and all-dummy) exercise SM8.x's explicit CP route.
+    [
+        (2, [13] * 48, 8, False),
+        (0, [300, 8192], 8, not current_platform.is_device_capability_family(80)),
+        pytest.param(
+            2,
+            [4096],
+            None,
+            True,
+            marks=pytest.mark.skipif(
+                not current_platform.is_device_capability_family(80),
+                reason="SM8.x single-sequence CP threshold is 4096.",
+            ),
+        ),
+        pytest.param(
+            0,
+            [],
+            4096,
+            True,
+            marks=pytest.mark.skipif(
+                not current_platform.is_device_capability_family(80),
+                reason="SM8.x single-sequence CP threshold is 4096.",
+            ),
+        ),
+    ],
 )
 @torch.inference_mode()
 def test_flashinfer_prefill_correctness(
-    dist_init, state_dtype, num_decodes, prefill_lens, context_parallel
+    dist_init, state_dtype, num_decodes, prefill_lens, dummy_len, context_parallel
 ):
     """FlashInfer reads and writes the prefill states in place in the cache,
     Triton/FLA, the reference, gathers and scatters them. Every other prefill
@@ -288,7 +312,8 @@ def test_flashinfer_prefill_correctness(
     def randn(*shape, dtype=torch.bfloat16):
         return torch.randn(*shape, device=device, generator=gen).to(dtype)
 
-    prefill_lens = [*prefill_lens, 8]  # the fresh dummy row
+    if dummy_len is not None:
+        prefill_lens = [*prefill_lens, dummy_len]  # the fresh dummy row
     batch = BatchSpec(
         seq_lens=[64] * num_decodes
         + [length + 37 * (i % 2) for i, length in enumerate(prefill_lens)],
@@ -300,7 +325,8 @@ def test_flashinfer_prefill_correctness(
     # Block zero is the null slot, not a live request's recurrent state.
     common = common.replace(block_table_tensor=common.block_table_tensor + 1)
     pool_size = int(common.block_table_tensor.max().item()) + 1
-    common.block_table_tensor[-1] = NULL_BLOCK_ID
+    if dummy_len is not None:
+        common.block_table_tensor[-1] = NULL_BLOCK_ID
     config = _make_vllm_config("qwen", "triton").model_config.hf_text_config
     h, hv = config.linear_num_key_heads, config.linear_num_value_heads
     k, v = config.linear_key_head_dim, config.linear_value_head_dim
@@ -357,7 +383,7 @@ def test_flashinfer_prefill_correctness(
     (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
     atol = rtol = 2e-2 if state_dtype == torch.float32 else 6e-2
     # The conv kernel skips null-block rows: the dummy row's output is undefined.
-    real = slice(None, -prefill_lens[-1])
+    real = slice(None, -dummy_len) if dummy_len is not None else slice(None)
     torch.testing.assert_close(out[real], out_ref[real], atol=atol, rtol=rtol)
     torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
     assert meta.non_spec_state_indices_tensor is not None
