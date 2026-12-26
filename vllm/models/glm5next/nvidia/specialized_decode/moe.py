@@ -10,6 +10,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
 )
+from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import DecodeWeights
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
@@ -96,6 +97,10 @@ def _build_layer(moe):
         return None
     grouped = GroupedExperts(
         (w13, s13, w2, s2), shared_weights, top_k, limit, ue8m0, small, large
+    )
+    shared.decode_weights = DecodeWeights(
+        (gate.weight_scale_inv, shared_weights[1]),
+        (down.weight_scale_inv, shared_weights[3]),
     )
 
     def run(x, router):

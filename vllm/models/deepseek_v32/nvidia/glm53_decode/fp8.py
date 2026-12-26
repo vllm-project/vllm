@@ -321,17 +321,26 @@ class DecodeWeights(torch.nn.Module):
     def __init__(self, *pairs):
         super().__init__()
         self.copies = [(src, dst) for src, dst in pairs if src is not dst]
+        self.repack = None
+
+    def contiguous(self, src, dtype=None):
+        dst = src.to(dtype=dtype).contiguous()
+        if dst is not src:
+            self.copies.append((src, dst))
+        return dst
 
     @torch.inference_mode()
     def process_weights_after_loading(self) -> None:
-        # called by finalize_model_weights()
         for src, dst in self.copies:
-            if src.dtype == torch.int32:  # Packed UE8M0 block scales.
+            # packed UE8M0 block scales.
+            if src.dtype == torch.int32 and dst.dtype == torch.float32:
                 rows, cols = dst.shape
                 src = block_scales(src, rows * GROUP, cols * GROUP)
-            # same to self.w_uv.copy_(attention.W_UV)
-            # TODO(wentao): this should be used for GLM5.3 Flash as well
             dst.copy_(src)
+        if self.repack is not None:
+            fn, tensors = self.repack
+            for dst, src in zip(tensors, fn(), strict=True):
+                dst.copy_(src)
 
 
 def _compile(args, limit, ue8m0):
