@@ -12,6 +12,7 @@ meta:
     h200: verified
 model:
   model_id: "IFM/K2-Horizon-32B"
+  rust_frontend: unsupported
   architecture: dense
   parameter_count: "34.78B"
   active_parameters: "34.78B"
@@ -87,6 +88,8 @@ guide: |
   - `{"reasoning_effort": "high"}` — full thinking (default).
   - `{"reasoning_effort": "medium"}` — faster thinking.
   - `{"reasoning_effort": "low"}` — fastest thinking.
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser k2_horizon` or `--tool-call-parser k2_horizon`.
 
   ## References
 

@@ -29,6 +29,7 @@ meta:
 
 model:
   model_id: "meta-models/Muse-Glimmer-30B"
+  rust_frontend: unsupported
   # Muse Glimmer support merged in vllm-project/vllm#51655 and shipped in v0.28.0.
   min_vllm_version: "0.28.0"
   docker_image: "vllm/vllm-openai:v0.28.0"
@@ -378,3 +379,5 @@ guide: |
   `[1, 13, 25, 37, 49]`, and ties its embedding and output projection to the
   target — so it stores neither and is useless on its own. It must be paired with
   the specific target it was distilled against, not merely a compatible one.
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser muse_glimmer` or `--tool-call-parser muse_glimmer`.

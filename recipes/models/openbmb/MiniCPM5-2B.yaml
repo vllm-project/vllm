@@ -14,6 +14,7 @@ meta:
 
 model:
   model_id: "openbmb/MiniCPM5-2B"
+  rust_frontend: unsupported
   min_vllm_version: "0.21.0"
   architecture: dense
   parameter_count: "2B"
@@ -115,6 +116,8 @@ guide: |
     --enable-auto-tool-choice \
     --tool-call-parser minicpm5
   ```
+
+  The Rust frontend has no registration for the recipe's `--tool-call-parser minicpm5`.
 
   ## References
 

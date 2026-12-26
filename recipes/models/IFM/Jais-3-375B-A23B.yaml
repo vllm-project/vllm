@@ -13,6 +13,7 @@ meta:
     mi355x: verified
 model:
   model_id: "IFM/Jais-3-375B-A23B"
+  rust_frontend: unsupported
   architecture: moe
   parameter_count: "379.17B"
   active_parameters: "26.67B"
@@ -138,6 +139,8 @@ guide: |
 
   - `{"reasoning_effort": "high"}` — full thinking (default).
   - `{"reasoning_effort": "low"}` — no thinking.
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser k2_horizon` or `--tool-call-parser k2_horizon`.
 
   ## References
 

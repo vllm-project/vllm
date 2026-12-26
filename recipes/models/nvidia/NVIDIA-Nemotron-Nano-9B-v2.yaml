@@ -17,6 +17,7 @@ meta:
 
 model:
   model_id: "nvidia/NVIDIA-Nemotron-Nano-9B-v2"
+  rust_frontend: unsupported
   min_vllm_version: "0.10.1"
   architecture: dense
   parameter_count: "9B"
@@ -146,6 +147,8 @@ guide: |
     --max-concurrency 256 \
     --num-prompts 1024
   ```
+
+  The Rust frontend rejects the recipe's `--tool-parser-plugin` flag. The Rust frontend has no registration for the recipe's `--tool-call-parser nemotron_json`.
 
   ## References
 
