@@ -554,7 +554,9 @@ class KernelConfig:
     - "aiter_triton_mxfp4_mxfp8": Use the AITER Triton/Gluon MXFP4 MoE kernel with
       MXFP8 activations (moe_gemm_a8w4, ROCm gfx1250; non-gated ReLU² only)
     - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
-      (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
+      (a8w4/a4w4, ROCm gfx1250; Kimi-K3), or on gfx942 the native MXFP4
+      kernel with BF16 clamped SiLU (TP without EP, no bias; requires
+      AITER's flydsl_a16w4_moe API). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
