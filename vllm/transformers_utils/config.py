@@ -161,6 +161,7 @@ _ST_NORMALIZE_MODULE_TYPES = {
     "sentence_transformers.base.modules.normalize.Normalize",
     "sentence_transformers.sentence_transformer.modules.normalize.Normalize",
 }
+ST_DENSE_WEIGHT_FILES = ("model.safetensors", "pytorch_model.bin")
 _DENSE_MODULE_TYPES = {
     "sentence_transformers.models.Dense",
     "sentence_transformers.base.modules.dense.Dense",

@@ -5,10 +5,18 @@ import hashlib
 import os
 import shutil
 import signal
+from glob import escape
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from vllm import envs
 from vllm.assets.base import get_cache_dir
 from vllm.logger import init_logger
+from vllm.transformers_utils.config import (
+    ST_DENSE_WEIGHT_FILES,
+    get_sentence_transformers_module_file,
+    try_get_dense_modules,
+)
 from vllm.utils.import_utils import PlaceholderModule
 
 logger = init_logger(__name__)
@@ -79,6 +87,27 @@ class ObjectStorageModel:
                 existing_handler(signum, frame)
 
         return new_handler
+
+    def pull_dense_weights(self, model_path: str) -> None:
+        """Stage Sentence Transformers projectors loaded outside the weight stream."""
+        if not (Path(self.dir) / "modules.json").is_file():
+            return
+        modules = try_get_dense_modules(self.dir)
+        if not modules:
+            return
+
+        # Backends can match full object keys or model-relative paths.
+        prefix = urlsplit(model_path).path.strip("/")
+        patterns = []
+        for module in modules:
+            for filename in ST_DENSE_WEIGHT_FILES:
+                path = get_sentence_transformers_module_file(
+                    self.dir, module["folder"], filename
+                )
+                patterns.append(escape(path))
+                if prefix:
+                    patterns.append(escape(f"{prefix}/{path}"))
+        self.pull_files(model_path, allow_pattern=patterns)
 
     def pull_files(
         self,
