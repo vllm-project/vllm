@@ -14,9 +14,11 @@ from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -36,7 +38,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import make_attention_sink
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    make_attention_sink,
+)
 from vllm.model_executor.utils import (
     copy_weight_,
     refill_derived,
@@ -135,6 +140,184 @@ def _reads_raw_weights(projs: list[nn.Module]) -> bool:
     return not current_platform.is_cpu() and all(
         isinstance(p.quant_method, UnquantizedLinearMethod) for p in projs
     )
+
+
+# The fused projections of a draft layer, by parent module, and their
+# checkpoint shards (as in `packed_modules_mapping`).
+_FUSED_PROJECTIONS = {
+    "self_attn": tuple(Qwen3ForCausalLM.packed_modules_mapping["qkv_proj"]),
+    "mlp": tuple(Qwen3ForCausalLM.packed_modules_mapping["gate_up_proj"]),
+}
+
+
+def _needs_separate_projections(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> bool:
+    """Whether draft layer `prefix` runs its q/k/v and gate/up shards as
+    separate linears rather than one fused GEMM each.
+
+    True when the shards of either fused projection have different formats
+    (`get_linear_format`, e.g. ModelOpt MIXED_PRECISION with a recipe per
+    projection), which one fused linear cannot hold. The decision is per layer,
+    so both projections split together, which keeps the layer to two variants.
+    Layers whose fused projections each have one format stay fused.
+    """
+    if quant_config is None:
+        return False
+    return any(
+        len(
+            {
+                quant_config.get_linear_format(f"{prefix}.{module}.{shard}")
+                for shard in shards
+            }
+        )
+        > 1
+        for module, shards in _FUSED_PROJECTIONS.items()
+    )
+
+
+class DFlashSeparateProjections(nn.Module):
+    """A fused projection run as one column-parallel linear per checkpoint shard.
+
+    Stands in for `QKVParallelLinear` / `MergedColumnParallelLinear` when the
+    shards cannot share a GEMM (see `_needs_separate_projections`). The output
+    is the shards' outputs concatenated, which is the fused layer's per-rank
+    layout, and `load_weights` takes the stacked weights the fused layer would.
+    """
+
+    # Read by the context K/V path. The biases, if any, live in the shards.
+    bias = None
+    quant_method = None
+
+    def __init__(self, shards: dict[str | int, tuple[str, ColumnParallelLinear]]):
+        super().__init__()
+        self.shard_names: dict[str | int, str] = {}
+        for shard_id, (name, layer) in shards.items():
+            self.add_module(name, layer)
+            self.shard_names[shard_id] = name
+
+    def shards(self, shard_ids: Iterable[str | int]) -> list[nn.Module]:
+        return [getattr(self, self.shard_names[s]) for s in shard_ids]
+
+    def forward_shards(
+        self, x: torch.Tensor, shard_ids: Iterable[str | int]
+    ) -> torch.Tensor:
+        """The outputs of the given shards only, concatenated."""
+        return torch.cat([shard(x)[0] for shard in self.shards(shard_ids)], dim=-1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return self.forward_shards(x, self.shard_names), None
+
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[str]:
+        for name, loaded_weight in weights:
+            shard_id = getattr(loaded_weight, "shard_id", None)
+            if shard_id not in self.shard_names:
+                raise ValueError(
+                    f"Expected one of the shards {list(self.shard_names)} for "
+                    f"{name!r}, got shard id {shard_id!r}."
+                )
+            shard_name = self.shard_names[shard_id]
+            shard = getattr(self, shard_name)
+            tensors = dict(shard.named_parameters(recurse=False))
+            tensors.update(shard.named_buffers(recurse=False))
+            if name not in tensors:
+                if name == "bias" and shard.bias is None:
+                    continue  # as the fused layer skips it
+                raise ValueError(
+                    f"There is no parameter or buffer named {name!r} in "
+                    f"{shard.prefix!r}. Its available tensors are: "
+                    f"{sorted(tensors)}"
+                )
+            param = tensors[name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, loaded_weight)
+            yield f"{shard_name}.{name}"
+
+
+def _separate_qkv_proj(
+    hidden_size: int,
+    head_dim: int,
+    total_num_heads: int,
+    total_num_kv_heads: int,
+    *,
+    bias: bool,
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+) -> DFlashSeparateProjections:
+    """q, k and v of attention `prefix` as separate linears, sharded as
+    `QKVParallelLinear` shards them: with fewer KV heads than ranks, each KV
+    head is replicated on `tp_size // total_num_kv_heads` ranks."""
+    tp_rank = get_tensor_model_parallel_rank()
+    tp_size = get_tensor_model_parallel_world_size()
+    kv_replicas = max(1, tp_size // total_num_kv_heads)
+    kv = (total_num_kv_heads, tp_rank // kv_replicas, tp_size // kv_replicas)
+    shards = {"q": (total_num_heads, tp_rank, tp_size), "k": kv, "v": kv}
+    return DFlashSeparateProjections(
+        {
+            shard_id: (
+                f"{shard_id}_proj",
+                ColumnParallelLinear(
+                    hidden_size,
+                    num_heads * head_dim,
+                    bias=bias,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.{shard_id}_proj",
+                    tp_rank=rank,
+                    tp_size=size,
+                ),
+            )
+            for shard_id, (num_heads, rank, size) in shards.items()
+        }
+    )
+
+
+class DFlashSeparateGateUpMLP(nn.Module):
+    """`Qwen3MLP` with gate and up as separate linears."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        hidden_act: str,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = DFlashSeparateProjections(
+            {
+                i: (
+                    name,
+                    ColumnParallelLinear(
+                        hidden_size,
+                        intermediate_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=f"{prefix}.{name}",
+                    ),
+                )
+                for i, name in enumerate(_FUSED_PROJECTIONS["mlp"])
+            }
+        )
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj",
+        )
+        if hidden_act != "silu":
+            raise ValueError(
+                f"Unsupported activation: {hidden_act}. Only silu is supported for now."
+            )
+        self.act_fn = SiluAndMul()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up, _ = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
+        x, _ = self.down_proj(x)
+        return x
 
 
 def _get_dflash_fc_input_size(vllm_config: VllmConfig) -> int:
@@ -336,6 +519,7 @@ class DFlashQwen3Attention(nn.Module):
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
         query_pre_quantized: bool = False,
+        separate_projections: bool = False,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
@@ -356,15 +540,26 @@ class DFlashQwen3Attention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.v_scale = v_scale
 
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=attention_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        if separate_projections:
+            self.qkv_proj = _separate_qkv_proj(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=attention_bias,
+                quant_config=quant_config,
+                prefix=prefix,
+            )
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=attention_bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
@@ -522,6 +717,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
 
+        separate_projections = _needs_separate_projections(quant_config, prefix)
+        self.separate_projections = separate_projections
         self.self_attn = DFlashQwen3Attention(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -540,8 +737,10 @@ class DFlashQwen3DecoderLayer(nn.Module):
             rope_parameters=config.rope_parameters,
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
+            separate_projections=separate_projections,
         )
-        self.mlp = Qwen3MLP(
+        mlp_cls = DFlashSeparateGateUpMLP if separate_projections else Qwen3MLP
+        self.mlp = mlp_cls(
             hidden_size=self.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
@@ -683,6 +882,18 @@ class DFlashQwen3Model(nn.Module):
                 self.quant_config,
                 maybe_prefix(prefix, "fc"),
                 params_dtype=vllm_config.model_config.dtype,
+            )
+        # getattr: subclasses may build layers that do not set this.
+        num_separate = sum(
+            getattr(layer, "separate_projections", False) for layer in self.layers
+        )
+        if num_separate:
+            logger.info(
+                "DFlash draft model: %d of %d layers run q/k/v and gate/up as "
+                "separate linears, since the shards of a fused projection have "
+                "different quantization formats.",
+                num_separate,
+                len(self.layers),
             )
         self.hidden_norm = RMSNorm(
             self.config.hidden_size,
@@ -854,7 +1065,11 @@ class DFlashQwen3Model(nn.Module):
             if self._context_kv_proj is not None:
                 modules.append(self._context_kv_proj)
             else:
-                modules.extend(self._context_qkv_projs)
+                for proj in self._context_qkv_projs:
+                    if isinstance(proj, DFlashSeparateProjections):
+                        modules.extend(proj.shards(("k", "v")))  # q is not read
+                    else:
+                        modules.append(proj)
         return modules
 
     def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
@@ -892,10 +1107,11 @@ class DFlashQwen3Model(nn.Module):
             for proj, q_size in zip(
                 self._context_qkv_projs, self._context_q_sizes, strict=True
             ):
-                qkv, _ = proj(normed_context_states)
-                layer_kv.append(
-                    qkv[:, q_size:].view(num_ctx, 2, num_kv_heads, head_dim)
-                )
+                if isinstance(proj, DFlashSeparateProjections):
+                    kv = proj.forward_shards(normed_context_states, ("k", "v"))
+                else:
+                    kv = proj(normed_context_states)[0][:, q_size:]
+                layer_kv.append(kv.view(num_ctx, 2, num_kv_heads, head_dim))
             all_kv = torch.stack(layer_kv, dim=1)
         return all_kv
 
