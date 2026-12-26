@@ -643,6 +643,13 @@ def validate_parsed_serve_args(args: argparse.Namespace):
 
     if getattr(args, "endpoint_plugin_stop_timeout", 1) <= 0:
         raise ValueError("Error: --endpoint-plugin-stop-timeout must be positive.")
+    # Custom mode without a value would silently omit system_fingerprint.
+    if getattr(args, "fingerprint_mode", None) == "custom" and not getattr(
+        args, "fingerprint_value", None
+    ):
+        raise ValueError(
+            "Error: --fingerprint-mode custom requires a non-empty --fingerprint-value."
+        )
 
     if getattr(args, "enable_per_request_metrics", False) and getattr(
         args, "disable_log_stats", False
