@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from pathlib import Path
-from typing import TypeAlias
+from typing import TypeAlias, cast
 
 from vllm.logger import init_logger
 
@@ -78,7 +78,7 @@ def get_chat_template_fallback_path(
     if chat_template is None:
         return None
 
-    return chat_template
+    return cast(Path, chat_template)
 
 
 def get_chat_template_override_path(

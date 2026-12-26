@@ -167,7 +167,7 @@ class FilterbankFeatures(nn.Module):
             if nb_max_freq >= sample_rate / 2:
                 self.nb_augmentation_prob = 0.0
             else:
-                self._nb_max_fft_bin = int((nb_max_freq / sample_rate) * n_fft)
+                self._nb_max_fft_bin = int((nb_max_freq / sample_rate) * self.n_fft)
 
         # log_zero_guard_value is the small we want to use, we support
         # an actual number, or "tiny", or "eps"

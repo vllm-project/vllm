@@ -74,7 +74,7 @@ def _transformers_v4_compatibility_init() -> Any:
 
     # Only patch if ProcessorMixin is not mocked (for docs builds)
     if not hasattr(ProcessorMixin, "_mock_name"):
-        __init__._vllm_patched = True  # type: ignore[attr-defined]
+        __init__._vllm_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ProcessorMixin.__init__ = __init__
 
 
@@ -111,7 +111,7 @@ def _remote_code_kwargs_not_total() -> None:
 
     # Only patch if Transformers is not mocked (for docs builds)
     if not hasattr(ProcessorMixin, "_mock_name"):
-        get_class_in_module._vllm_patched = True  # type: ignore[attr-defined]
+        get_class_in_module._vllm_patched = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         dynamic_module_utils.get_class_in_module = get_class_in_module
 
 

@@ -21,6 +21,8 @@ class Lfm3OmniProcessor(Lfm3VlProcessor):
         )
         super().__init__(image_processor, tokenizer, video_processor, chat_template)
         self.audio_token = audio_token
+        if tokenizer is None:
+            raise ValueError("`tokenizer` is required for Lfm3OmniProcessor")
         self.audio_token_id = tokenizer.convert_tokens_to_ids(audio_token)
 
     @classmethod
