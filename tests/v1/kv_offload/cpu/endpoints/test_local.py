@@ -320,6 +320,43 @@ def test_pin_mmap_region_selects_by_savings_not_row_count(
     )
 
 
+@pytest.mark.parametrize(
+    ("num_chunks", "slot_mib", "expected_own_slab"),
+    [(1024, 1, True), (2, 1, False)],
+)
+def test_pin_mmap_region_layer_major_selects_by_total_savings(
+    num_chunks: int, slot_mib: int, expected_own_slab: bool
+):
+    """In layer-major mode each rank is one contiguous slab, so worker-slot
+    pinning checks total bytes saved rather than per-row savings."""
+    slot = slot_mib * 1024**2
+    chunk_bytes = endpoint_module._DEFERRED_PIN_CHUNK_BYTES
+    region = _unmapped_registration_region(num_chunks, slot, 2)
+    region.layer_major = True
+    region._views = []
+    region._worker_offset = region.rank * num_chunks * slot
+    registrations: list[tuple[int, int]] = []
+
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.register_host.side_effect = lambda ptr, sz: (
+        registrations.append((ptr, sz)) or True
+    )
+    region._registrar = runtime
+    pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=chunk_bytes)
+
+    assert region.is_pinned
+    if expected_own_slab:
+        worker_bytes = num_chunks * slot
+        base = 0x100000 + region.rank * worker_bytes
+        expected = [
+            (base + off, min(chunk_bytes, worker_bytes - off))
+            for off in range(0, worker_bytes, chunk_bytes)
+        ]
+        assert registrations == expected
+    else:
+        assert registrations == [(0x100000, region.total_size_bytes)]
+
+
 @pytest.mark.parametrize("fail_at", [0, 1, 2])
 def test_pin_mmap_region_failure_leaves_region_pageable(iid, host_register, fail_at):
     """A failed chunk unregisters the chunks before it on the same range, so
