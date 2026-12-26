@@ -587,7 +587,7 @@ class UnquantizedMoEKernelOracle(MoEKernelOracle[UnquantizedMoeBackend]):
 
     def select_backend(
         self,
-        moe_config: FusedMoEConfig,
+        moe_config: FusedMoEConfig | None = None,
         weight_key: "QuantKey | None" = None,
         activation_key: "QuantKey | None" = None,
     ) -> tuple[UnquantizedMoeBackend, type[mk.FusedMoEExperts] | None]:
@@ -595,7 +595,9 @@ class UnquantizedMoEKernelOracle(MoEKernelOracle[UnquantizedMoeBackend]):
             "Weights and activations will never be quantized for "
             "UnquantizedMoEKernelOracle"
         )
-        return select_unquantized_moe_backend(moe_config)
+        return select_unquantized_moe_backend(
+            self.moe_config if moe_config is None else moe_config
+        )
 
     def convert_to_kernel_format(
         self,

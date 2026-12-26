@@ -8,7 +8,6 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config.kernel import MoEBackend
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
@@ -25,8 +24,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticChannelSym,
 )
 from vllm.model_executor.utils import replace_parameter
-
-logger = init_logger(__name__)
 
 
 class Int8MoeBackend(Enum):
@@ -108,6 +105,20 @@ class Int8MoEKernelOracle(MoEKernelOracle[Int8MoeBackend]):
     name = "Int8"
     placeholder_backend = Int8MoeBackend.NONE
 
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None = kInt8StaticChannelSym,
+        activation_key: QuantKey | None = kInt8DynamicTokenSym,
+    ) -> None:
+        super().__init__(moe_config, weight_key, activation_key)
+
+    def get_priority_backends(self, moe_config: FusedMoEConfig) -> list[Int8MoeBackend]:
+        return _get_priority_backends(moe_config)
+
+    def map_backend(self, runner_backend: MoEBackend) -> Int8MoeBackend:
+        return map_int8_backend(runner_backend)
+
     def backend_to_kernel_cls(
         self, backend: Int8MoeBackend
     ) -> list[type[mk.FusedMoEExperts]]:
@@ -123,33 +134,11 @@ def select_int8_moe_backend(
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
-    # TODO: migrate to oracle base method.
-    source = Int8MoEKernelOracle.maybe_skip_for_requantization_source()
-    if source is not None:
-        return source
-
-    AVAILABLE_BACKENDS = _get_priority_backends(config)
-
-    oracle = Int8MoEKernelOracle(config, weight_key, activation_key)
-
-    # Handle explicit moe_backend from user.
-    runner_backend = config.moe_backend
-    if runner_backend != "auto":
-        requested_backend = map_int8_backend(runner_backend)
-        return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
-
-    # Select kernels in order of backend.
-    for backend in AVAILABLE_BACKENDS:
-        kernel_cls, _ = oracle.try_backend(backend)
-        if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
-            return backend, kernel_cls
-
-    raise NotImplementedError(
-        "No Int8 MoE backend supports the deployment configuration "
-        f"(weight_key={weight_key}, activation_key={activation_key}). "
-        "Set `VLLM_LOGGING_LEVEL=DEBUG` to see per-backend unsupported reasons."
-    )
+    backend, experts_cls = Int8MoEKernelOracle(
+        config, weight_key, activation_key
+    ).select_backend()
+    assert experts_cls is not None
+    return backend, experts_cls
 
 
 def make_int8_moe_quant_config(
