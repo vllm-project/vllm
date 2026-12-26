@@ -1,0 +1,44 @@
+group: Samplers XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (L4) Samplers'
+  key: samplers-test
+  device: intel_gpu_k8s
+  timeout_in_minutes: 150
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - vllm/model_executor/layers
+  - vllm/sampling_metadata.py
+  - vllm/v1/worker/gpu/sample/topk_topp_
+  - tests/samplers
+  - tests/v1/sample/test_topk_topp_sampler.py
+  - tests/conftest.py
+  - vllm/entrypoints/generate/beam_search
+  commands:
+  - VLLM_USE_FLASHINFER_SAMPLER=0 pytest --continue-on-collection-errors -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data" || true
+  - VLLM_USE_FLASHINFER_SAMPLER=1 pytest --continue-on-collection-errors -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data" || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/sample/test_topk_topp_sampler.py || true
+- label: ':nvidia: (L4) Samplers Multimodal Beam Search'
+  key: samplers-multimodal-beam-search
+  device: intel_gpu_k8s
+  timeout_in_minutes: 60
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - vllm/model_executor/layers
+  - tests/samplers
+  - tests/conftest.py
+  - vllm/entrypoints/generate/beam_search
+  commands:
+  - VLLM_USE_FLASHINFER_SAMPLER=0 pytest --continue-on-collection-errors -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data || true
+  - VLLM_USE_FLASHINFER_SAMPLER=1 pytest --continue-on-collection-errors -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data || true

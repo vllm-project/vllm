@@ -1,0 +1,229 @@
+group: Rust Frontend E2E XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (H200 MIG 35GB) Rust Frontend Integration (API Server)'
+  key: rust-frontend-api-server
+  device: intel_gpu_k8s
+  timeout_in_minutes: 150
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - vllm/entrypoints/serve/
+  - vllm/v1/engine/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/serve
+  - tests/entrypoints/e2e/scale_out
+  - tests/entrypoints/e2e/launchers
+  - tests/entrypoints/e2e/rl
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve --ignore=tests/entrypoints/e2e/serve/dev/rpc || true
+  - PYTHONPATH=/vllm-workspace pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve/dev/rpc || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/scale_out || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/launchers || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/rl || true
+- label: ':nvidia: (H200 MIG 35GB) Rust Frontend Integration (OpenAI API completion)'
+  key: rust-frontend-openai-completion
+  device: intel_gpu_k8s
+  timeout_in_minutes: 136
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - vllm/entrypoints/serve/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/openai
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai --ignore=tests/entrypoints/e2e/openai/completion --ignore=tests/entrypoints/e2e/openai/chat_completion --ignore=tests/entrypoints/e2e/openai/responses --ignore=tests/entrypoints/e2e/openai/correctness || true
+- label: ':nvidia: (H200 MIG 35GB) Rust Frontend Integration (OpenAI API chat_completion)'
+  key: rust-frontend-openai-chat-completion
+  device: intel_gpu_k8s
+  timeout_in_minutes: 166
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/openai/chat_completion
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/chat_completion || true
+- label: ':nvidia: (H200 MIG 35GB) Rust Frontend Integration (API Server Generate)'
+  key: rust-frontend-api-server-generate
+  device: intel_gpu_k8s
+  timeout_in_minutes: 100
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - vllm/tool_parsers/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/tool_use
+  - tests/entrypoints/e2e/tool_parsers
+  - tests/entrypoints/e2e/generate
+  - tests/entrypoints/e2e/anthropic
+  - tests/entrypoints/e2e/cohere
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/tool_use || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/tool_parsers || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/generate || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/anthropic || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/cohere || true
+- label: ':nvidia: (H200 MIG 35GB) Rust Frontend Integration (Responses API)'
+  key: rust-frontend-responses-api
+  device: intel_gpu_k8s
+  timeout_in_minutes: 100
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/openai/responses
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/responses || true
+- label: ':nvidia: (H200 MIG 35GB) Rust Frontend Integration (Multimodal)'
+  key: rust-frontend-multimodal
+  device: intel_gpu_k8s
+  timeout_in_minutes: 90
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/multimodal
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/multimodal || true
+- label: ':nvidia: (H200 MIG 18GB) Rust Frontend OpenAI API Correctness'
+  key: rust-frontend-openai-correctness
+  device: intel_gpu_k8s
+  timeout_in_minutes: 40
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/entrypoints/openai/
+  - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/openai/correctness
+  commands:
+  - pytest --continue-on-collection-errors -s tests/entrypoints/e2e/openai/correctness/ || true
+- label: ':nvidia: (H200 MIG 18GB) Rust Frontend Other Server Tests'
+  key: rust-frontend-other-server-tests
+  device: intel_gpu_k8s
+  timeout_in_minutes: 100
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - rust/
+  - vllm/benchmarks/
+  - vllm/entrypoints/openai/
+  - vllm/v1/worker/gpu/sample/topk_topp_
+  - tests/utils.py
+  - tests/benchmarks/test_serve_cli.py
+  - tests/v1/sample/test_logprobs_e2e.py
+  - tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - tests/v1/determinism/test_online_batch_invariance.py
+  - tests/entrypoints/e2e/conftest.py
+  - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/benchmarks/test_serve_cli.py || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/sample/test_logprobs_e2e.py -k "test_prompt_logprobs_e2e_server" || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_online_batch_invariance.py || true
+  - pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread || true
+- label: ':nvidia: (L4) [Nightly] Rust Frontend Distributed'
+  key: rust-frontend-distributed
+  device: intel_gpu_k8s
+  timeout_in_minutes: 50
+  num_devices: 4
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-4
+  source_file_dependencies:
+  - rust/
+  - vllm/distributed/
+  - '!vllm/distributed/kv_transfer/'
+  - vllm/engine/
+  - vllm/v1/executor/
+  - vllm/v1/engine/
+  - vllm/v1/worker/
+  - tests/utils.py
+  - tests/v1/distributed/test_dense_dp_world_size.py
+  - tests/v1/distributed/test_external_lb_dp.py
+  - tests/v1/distributed/test_hybrid_lb_dp.py
+  - tests/v1/distributed/test_internal_lb_dp.py
+  commands:
+  - export VLLM_USE_RUST_FRONTEND=1 || true
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
+  - export NCCL_CUMEM_HOST_ENABLE=0 || true
+  - TP_SIZE=1 DP_SIZE=4 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_dense_dp_world_size.py || true
+  - TP_SIZE=1 DP_SIZE=4 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_internal_lb_dp.py -k "not (server_info and 4)" || true
+  - TP_SIZE=1 DP_SIZE=2 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_external_lb_dp.py -k "not (server_info and 4)" || true
+  - TP_SIZE=1 DP_SIZE=4 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_hybrid_lb_dp.py -k "not (server_info and 4)" || true

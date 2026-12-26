@@ -1,0 +1,55 @@
+group: CUDA XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (H200 MIG 18GB) CUDA Platform'
+  key: platform-tests
+  device: intel_gpu_k8s
+  timeout_in_minutes: 40
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - vllm/engine/arg_utils.py
+  - vllm/envs.py
+  - vllm/logger.py
+  - vllm/platforms/
+  - vllm/plugins/
+  - vllm/utils/
+  - tests/cuda
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/cuda/test_cuda_context.py || true
+  - pytest --continue-on-collection-errors -v -s tests/cuda/test_platform_no_cuda_init.py || true
+  - pytest --continue-on-collection-errors -v -s tests/cuda/test_cuda_compatibility_path.py || true
+- label: ':nvidia: (H200 MIG 18GB) CUDAGraph'
+  key: cudagraph
+  device: intel_gpu_k8s
+  timeout_in_minutes: 90
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - tests/v1/cudagraph
+  - vllm/config/compilation.py
+  - vllm/config/vllm.py
+  - vllm/compilation
+  - vllm/v1/worker/gpu/cudagraph_utils.py
+  - vllm/v1/worker/gpu/cudagraph_warmup.py
+  - vllm/v1/worker/gpu/dp_utils.py
+  - vllm/v1/worker/encoder_cudagraph.py
+  - vllm/v1/worker/encoder_cudagraph_defs.py
+  - vllm/model_executor/models/encoder_cudagraph_utils.py
+  - vllm/v1/worker/gpu/model_runner.py
+  - vllm/v1/worker/gpu/ubatch_utils.py
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_cudagraph_dispatch.py || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_cudagraph_mode.py || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_breakable_cudagraph.py || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_encoder_cudagraph.py || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py || true

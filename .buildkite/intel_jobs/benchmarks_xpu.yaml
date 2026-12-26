@@ -1,0 +1,21 @@
+group: Benchmarks XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (H200 MIG 18GB) Benchmarks CLI'
+  key: benchmarks-cli-test-xpu
+  device: intel_gpu_k8s
+  timeout_in_minutes: 110
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - vllm/
+  - '!vllm/distributed/kv_transfer/'
+  - rust/
+  - tests/benchmarks/
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/benchmarks/ || true

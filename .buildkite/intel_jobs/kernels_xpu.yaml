@@ -1,0 +1,20 @@
+group: Kernels XPU
+depends_on:
+  - image-build-xpu
+steps:
+- label: ':nvidia: (H200 MIG 18GB) vLLM IR'
+  key: vllm-ir-tests-2
+  device: intel_gpu_k8s
+  timeout_in_minutes: 35
+  num_devices: 1
+  optional: true
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-1
+  source_file_dependencies:
+  - vllm/ir
+  - vllm/kernels
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/ir || true
+  - pytest --continue-on-collection-errors -v -s tests/kernels/ir || true
