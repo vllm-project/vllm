@@ -37,7 +37,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
     get_max_prefill_buffer_size,
 )
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import indexer_k_cache_is_shuffled
+from vllm.v1.attention.ops.rocm_aiter_indexer import indexer_k_cache_is_shuffled
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,

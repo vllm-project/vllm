@@ -1586,12 +1586,12 @@ class SparseAttnIndexer(CustomOp):
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
             if current_platform.is_rocm():
-                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-                    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
-                    _max_decode_logits_rows,
+                from vllm.v1.attention.ops.rocm_aiter_indexer import (
+                    GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+                    max_decode_logits_rows,
                 )
 
-                _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
+                GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
                     topk_tokens=topk_tokens,
                     compress_ratio=compress_ratio,
                     width=dcp_decode_logits_width(
@@ -1599,7 +1599,7 @@ class SparseAttnIndexer(CustomOp):
                         self.dcp_world_size,
                         parallel_config.cp_kv_cache_interleave_size,
                     ),
-                    max_rows=_max_decode_logits_rows(
+                    max_rows=max_decode_logits_rows(
                         vllm_config.scheduler_config.max_num_batched_tokens
                     ),
                 )

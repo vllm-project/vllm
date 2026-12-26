@@ -89,14 +89,14 @@ def main():
         )
         return
 
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _launch_aiter_top_k_per_row_prefill,
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
+        launch_aiter_top_k_per_row_prefill,
     )
 
     aiter_out = torch.empty(args.num_rows, args.topk, dtype=torch.int32, device=device)
 
     def run_aiter():
-        _launch_aiter_top_k_per_row_prefill(
+        launch_aiter_top_k_per_row_prefill(
             logits, row_starts, row_ends, aiter_out, args.topk
         )
 

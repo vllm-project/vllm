@@ -474,6 +474,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     )
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.common.ops import fused_q_kv_rmsnorm
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_inverse_rope_mxfp8_rows
     from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, scratch_layout
     from vllm.models.deepseek_v41.amd.mono.runner import (
@@ -488,7 +489,6 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
         build_ragged_indices_from_dense,
-        rocm_inverse_rope_mxfp8_rows,
     )
 
     vc = EngineArgs(

@@ -347,6 +347,7 @@ steps:
       - vllm/models/deepseek_v32/
       - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/ops/rocm_aiter_indexer.py
       - vllm/v1/attention/backends/mla/indexer.py
       - vllm/v1/attention/backends/mla/sparse_utils.py
       - vllm/v1/worker/gpu/model_runner.py

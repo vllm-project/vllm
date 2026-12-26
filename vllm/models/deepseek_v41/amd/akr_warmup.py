@@ -97,8 +97,8 @@ def _warm_linears(layers: list[torch.nn.Module], sizes: list[int], device) -> in
 
 def _warm_wo_a(models: list[torch.nn.Module], sizes: list[int], device) -> int:
     """The stock grouped MXFP8 wo_a is not a `LinearBase.apply`."""
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import rocm_mxfp8_wo_a_bmm
     from vllm.platforms import current_platform
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_mxfp8_wo_a_bmm
 
     seen: set[tuple] = set()
     calls = 0

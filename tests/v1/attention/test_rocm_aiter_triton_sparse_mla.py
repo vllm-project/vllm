@@ -697,15 +697,15 @@ def test_sparse_mla_store_epilogue_matches_standalone_passes(
     matches running the kernel without it and then the standalone passes it
     replaces: rocm_inverse_rope_rows_ / rocm_inverse_rope_mxfp8_rows."""
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.deepseek_v4.amd.inv_rope_wo_a import (
+        rocm_inverse_rope_mxfp8_rows,
+        rocm_inverse_rope_rows_,
+    )
     from vllm.models.deepseek_v4.common.ops.cache_utils import (
         quantize_and_insert_k_cache,
     )
     from vllm.platforms.rocm import on_gfx950
     from vllm.utils.torch_utils import set_random_seed
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        rocm_inverse_rope_mxfp8_rows,
-        rocm_inverse_rope_rows_,
-    )
 
     if not on_gfx950():
         pytest.skip("the aiter sparse MLA kernel is gfx950-only")
