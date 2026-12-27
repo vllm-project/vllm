@@ -441,3 +441,10 @@ def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
     ):
         assert attention(torch.arange(2), hidden_states) is hidden_states
     base_forward.assert_called_once()
+
+
+def test_sparse_pcp_cudagraph_opt_in():
+    assert model_module.DeepseekV4FlashMLAAttention.supports_sparse_pcp_cudagraph
+    assert not getattr(
+        DeepseekV41ROCMAiterMLAAttention, "supports_sparse_pcp_cudagraph", False
+    )
