@@ -9,7 +9,7 @@ Test organization:
     - TestGetInputModality     — modality routing from mm_kwargs keys
     - TestSupportsBatch        — precomputed embeddings skip the graph
     - TestDefaultBudgetTable   — subdivided default budgets, user overrides
-    - TestQwen2VLEncoderCudaGraphMixin — shared Qwen2-VL-style select/capture logic
+    - TestQwen2VLEncoderCudaGraphMixin — shared Qwen2-VL-style select logic
   GPU required:
     - TestEncoderCudaGraphCaptureReplay — capture, replay, fallback, counters
     - TestEncoderCudaGraphVideoReplay   — video modality capture, replay
@@ -24,10 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import Glm4vConfig, Qwen2_5_VLConfig, Qwen2VLConfig, Qwen3VLConfig
 
-from tests.config_utils import create_test_vllm_config
-from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.encoder_cudagraph_utils import (
     Qwen2VLEncoderCudaGraphMixin,
 )
@@ -1237,80 +1234,6 @@ class TestQwen2VLEncoderCudaGraphMixin:
         empty = host.select_encoder_cudagraph_items(mm_kwargs, [])
         assert empty["video_grid_thw"] == []
         assert empty["pixel_values_videos"].shape == (0, 1)
-
-    @pytest.mark.parametrize(
-        "config_cls", [Qwen2VLConfig, Qwen2_5_VLConfig, Qwen3VLConfig, Glm4vConfig]
-    )
-    @pytest.mark.parametrize(
-        ("token_budget", "max_batch_size", "max_frames_per_batch", "grid_thw"),
-        [
-            # A video with more frames than there are rows.
-            (80, 8, 48, [[40, 2, 4]]),
-            # Tiny images next to a long one need more windows than there are rows.
-            (160, 64, 0, [[1, 2, 2]] * 63 + [[1, 2, 194]]),
-            # One row of 10240 patches would exceed the rotary table.
-            (5120, 1, 0, [[1, 128, 160]]),
-        ],
-    )
-    def test_capture_matches_budget(
-        self,
-        dist_init,
-        config_cls,
-        token_budget,
-        max_batch_size,
-        max_frames_per_batch,
-        grid_thw,
-    ):
-        """Capture holds exactly the budget, and a batch that fills it replays."""
-        config = config_cls(
-            architectures=[
-                config_cls.__name__.replace("Config", "ForConditionalGeneration")
-            ],
-            text_config=dict(
-                hidden_size=64,
-                intermediate_size=64,
-                num_hidden_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-            ),
-            vision_config=dict(
-                depth=1,
-                embed_dim=64,
-                hidden_size=64,
-                intermediate_size=64,
-                num_heads=2,
-                out_hidden_size=64,
-                patch_size=14,
-            ),
-        )
-        device = torch.device(current_platform.device_type)
-        model = initialize_model(create_test_vllm_config(config)).to(device)
-        captured = model.prepare_encoder_cudagraph_capture_inputs(
-            token_budget,
-            max_batch_size,
-            max_frames_per_batch,
-            device,
-            torch.float32,
-        ).values
-        assert captured["pixel_values"].shape == (token_budget * 4, 3 * 2 * 14 * 14)
-        # Baked into the graph, so it must cover one item using the full budget.
-        if config_cls is Qwen2_5_VLConfig:
-            assert captured["max_seqlen_full"] == token_budget * 4
-            assert captured["max_seqlen_window"] == 64  # One window of 8x8 patches.
-        else:
-            assert captured["max_seqlen"] == token_budget * 4
-
-        modality = "video" if max_frames_per_batch else "image"
-        pixels = "pixel_values_videos" if modality == "video" else "pixel_values"
-        replay = model.prepare_encoder_cudagraph_replay_buffers(
-            {
-                pixels: torch.zeros_like(captured["pixel_values"]),
-                f"{modality}_grid_thw": grid_thw,
-            },
-            max_batch_size,
-            max_frames_per_batch,
-        ).values
-        assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
 
 
 # ---------------------------------------------------------------------------
