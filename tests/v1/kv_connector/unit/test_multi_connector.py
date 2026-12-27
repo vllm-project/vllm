@@ -2748,3 +2748,30 @@ def test_worker_memory_plan_uses_each_child_config_and_sums_budget(monkeypatch):
     assert [p.connector_data for p in seen] == [0, 11, 29]
     assert parent.kv_transfer_config is original
     assert original.kv_connector_extra_config["connectors"] == children
+
+
+@pytest.mark.parametrize("connector", ["MooncakeConnector", "MooncakeStoreConnector"])
+def test_child_compression_respects_overrides_and_range_loading(connector):
+    shared = {"enable-compression-pipeline": True}
+    parent = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"load_policy": "range_aware", "compression": shared},
+    )
+    child = {"kv_connector": connector, "kv_role": "kv_producer"}
+    built = MultiConnector._build_child_config(parent, child)
+    assert built.kv_connector_extra_config == {
+        "compression": shared,
+        "range_aware_load": True,
+    }
+    assert "kv_connector_extra_config" not in child
+    override = {"compression": {"enable-compression-pipeline": False}}
+    built = MultiConnector._build_child_config(
+        parent, {**child, "kv_connector_extra_config": override}
+    )
+    assert built.kv_connector_extra_config == {**override, "range_aware_load": True}
+    assert "range_aware_load" not in override
+    other = MultiConnector._build_child_config(
+        parent, {**child, "kv_connector": "MockConnector"}
+    )
+    assert "compression" not in other.kv_connector_extra_config

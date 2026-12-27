@@ -338,13 +338,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
         cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
-        if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
-            # Another child's range may complete this child's prefix hit,
-            # including the windows at its end.
-            cfg["kv_connector_extra_config"] = {
-                **child.get("kv_connector_extra_config", {}),
-                "range_aware_load": True,
-            }
+        parent_extra = parent.kv_connector_extra_config
+        extra = dict(child.get("kv_connector_extra_config") or {})
+        common = parent_extra.get("compression")
+        if common is not None and child["kv_connector"] in (
+            "MooncakeConnector",
+            "MooncakeStoreConnector",
+        ):
+            extra.setdefault("compression", common)
+        if parent_extra.get("load_policy") == "range_aware":
+            # Another child's range may complete this child's prefix hit.
+            extra["range_aware_load"] = True
+        cfg["kv_connector_extra_config"] = extra
         return KVTransferConfig(**cfg)
 
     @classmethod
