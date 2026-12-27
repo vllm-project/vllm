@@ -22,6 +22,7 @@ import lm_eval
 import numpy as np
 import pytest
 import torch
+from transformers import Gemma2Config
 
 import vllm.envs as envs
 from tests.models.utils import TokensTextLogprobs, check_logprobs_close
@@ -30,6 +31,7 @@ from tests.utils import (
     create_new_process_for_each_test,
     large_gpu_mark,
     multi_gpu_marks,
+    multi_gpu_only,
     multi_gpu_test,
 )
 from vllm import SamplingParams, TextPrompt, TokensPrompt
@@ -715,47 +717,159 @@ def _forced_token_logprobs(
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
-@pytest.mark.usefixtures("enable_pickle")
-@pytest.mark.parametrize("fp8_kv", [False, True])
+@pytest.mark.parametrize("case", ["diffkv", "helix", "fa2", "draft"])
 @multi_gpu_test(num_gpus=2)
-def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path, fp8_kv):
-    """DCP matches TP for unequal Q/K and V dimensions in prefill and decode."""
-    from transformers import MiMoV2FlashConfig, MiMoV2FlashForCausalLM
+def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
+    """DCP matches TP whether the model uses a separate Q projection group or not."""
+    from transformers import AutoModelForCausalLM, MiMoV2FlashConfig, Qwen3Config
 
-    config = MiMoV2FlashConfig(
-        architectures=["MiMoV2FlashForCausalLM"],
+    common = dict(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=2 if case == "fa2" else 4,
+        max_position_embeddings=128,
+    )
+    backend = "FLASH_ATTN"
+    speculative_config = None
+    if case in ("helix", "fa2"):
+        config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
+    elif case == "draft":
+        config = Qwen3Config(**common, num_key_value_heads=1, head_dim=64)
+        speculative_config = {
+            "method": "draft_model",
+            "model": str(tmp_path),
+            "num_speculative_tokens": 2,
+            "draft_decode_context_parallel_size": 1,
+        }
+    else:
+        config = MiMoV2FlashConfig(
+            **common,
+            num_key_value_heads=1,
+            head_dim=192,
+            v_head_dim=128,
+            layer_types=["full_attention"],
+            mlp_layer_types=["dense"],
+            hybrid_layer_pattern=[0],
+            moe_layer_freq=[0],
+            layernorm_epsilon=1e-5,
+        )
+        backend = "FLASH_ATTN_DIFFKV"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path)
+
+    # The short prompts start while another request is decoding.
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(3, 3 + length)))
+        for length in (8, 80, *[4] * 8)
+    ]
+    sampling_params = SamplingParams(
+        temperature=0, max_tokens=4, ignore_eos=True, logprobs=5
+    )
+    results = []
+    for dcp_size in (1, 2):
+        tp_groups = {"q_proj": 1} if case != "diffkv" and dcp_size == 2 else {}
+        with vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            tensor_parallel_group_sizes=tp_groups,
+            decode_context_parallel_size=dcp_size,
+            speculative_config=speculative_config,
+            distributed_executor_backend="mp",
+            attention_config={
+                "backend": backend,
+                "flash_attn_version": 2 if case == "fa2" else None,
+            },
+            max_model_len=128,
+            max_num_seqs=2,
+            max_num_batched_tokens=32,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            kv_cache_memory_bytes=64 * 1024 * 1024,
+        ) as runner:
+            outputs = runner.llm.generate(prompts, sampling_params, use_tqdm=False)
+
+        completions = [output.outputs[0] for output in outputs]
+        assert len(completions) == len(prompts)
+        for completion in completions:
+            assert len(completion.token_ids) == sampling_params.max_tokens
+            assert completion.logprobs is not None
+            assert all(
+                math.isfinite(logprob.logprob)
+                for step in completion.logprobs
+                for logprob in step.values()
+            )
+        results.append(
+            [
+                (list(output.token_ids), output.text, output.logprobs)
+                for output in completions
+            ]
+        )
+
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="TP",
+        name_1="TP+DCP",
+    )
+    for (tokens, _, tp_logprobs), (_, _, dcp_logprobs) in zip(*results):
+        expected = tp_logprobs[0][tokens[0]].logprob
+        assert dcp_logprobs[0][tokens[0]].logprob == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.parametrize(
+    "error, sizes",
+    [
+        (
+            "-tp.q_proj is not supported by this model",
+            {"tensor_parallel_group_sizes": {"q_proj": 1}},
+        ),
+        (
+            "No layer uses -dcp.indexer 1.",
+            {"decode_context_parallel_group_sizes": {"indexer": 1}},
+        ),
+        # The default has this size too, but may go unused.
+        (
+            "No layer uses -pcp.attention 2.",
+            {"prefill_context_parallel_group_sizes": {"attention": 2}},
+        ),
+    ],
+)
+@multi_gpu_only(num_gpus=2)
+def test_unused_parallel_group_fails(vllm_runner, tmp_path, capfd, error, sizes):
+    """A model without layers in a group rejects a size for it."""
+    Gemma2Config(
+        architectures=["Gemma2ForCausalLM"],
         vocab_size=256,
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=1,
         num_attention_heads=4,
         num_key_value_heads=1,
-        head_dim=192,
-        v_head_dim=128,
-        max_position_embeddings=128,
+        head_dim=64,
         layer_types=["full_attention"],
-        mlp_layer_types=["dense"],
-        hybrid_layer_pattern=[0],
-        moe_layer_freq=[0],
-        layernorm_epsilon=1e-5,
-        initializer_range=0.05,
-    )
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(0)
-        _save_checkpoint(MiMoV2FlashForCausalLM(config), tmp_path, fp8_kv=fp8_kv)
-
-    tp, dcp = (
-        _forced_token_logprobs(
-            vllm_runner,
-            tmp_path,
-            config.vocab_size,
-            fp8_kv=fp8_kv,
-            decode_context_parallel_size=dcp_size,
-            attention_config={"backend": "FLASH_ATTN_DIFFKV"},
-        )
-        for dcp_size in (1, 2)
-    )
-    torch.testing.assert_close(dcp, tp, atol=_FP8_KV_ATOL if fp8_kv else 0.05, rtol=0)
+        max_position_embeddings=128,
+    ).save_pretrained(tmp_path)
+    with (
+        pytest.raises(RuntimeError, match="initialization failed"),
+        vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            load_format="dummy",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+            max_model_len=128,
+            **sizes,
+        ),
+    ):
+        pass
+    assert error in "".join(capfd.readouterr())
 
 
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
@@ -978,6 +1092,56 @@ def test_flash_attention_dcp_fp8_kv_cache(
             decode_context_parallel_size=dcp_size,
             dcp_comm_backend=dcp_comm_backend,
             attention_config={"backend": "FLASH_ATTN"},
+        )
+        for dcp_size in (1, 2)
+    )
+    torch.testing.assert_close(dcp, tp, atol=_FP8_KV_ATOL, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
+)
+@pytest.mark.usefixtures("enable_pickle")
+@multi_gpu_test(num_gpus=2)
+def test_flash_attention_diffkv_dcp_fp8_kv_cache(vllm_runner, tmp_path):
+    """DCP with FP8 KV matches TP for unequal Q/K and V dimensions."""
+    from transformers import MiMoV2FlashConfig, MiMoV2FlashForCausalLM
+
+    config = MiMoV2FlashConfig(
+        architectures=["MiMoV2FlashForCausalLM"],
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=192,
+        v_head_dim=128,
+        max_position_embeddings=128,
+        layer_types=["full_attention"],
+        mlp_layer_types=["dense"],
+        hybrid_layer_pattern=[0],
+        moe_layer_freq=[0],
+        layernorm_epsilon=1e-5,
+        initializer_range=0.05,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        _save_checkpoint(MiMoV2FlashForCausalLM(config), tmp_path, fp8_kv=True)
+
+    tp, dcp = (
+        _forced_token_logprobs(
+            vllm_runner,
+            tmp_path,
+            config.vocab_size,
+            fp8_kv=True,
+            decode_context_parallel_size=dcp_size,
+            attention_config={"backend": "FLASH_ATTN_DIFFKV"},
         )
         for dcp_size in (1, 2)
     )
