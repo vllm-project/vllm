@@ -123,7 +123,7 @@ def instrument_manual(
     attributes: dict[str, Any] | None = None,
     context: Any = None,
     kind: Any = None,
-):
+) -> Any:
     """Manually create a span with explicit timestamps.
 
     Args:
@@ -136,7 +136,7 @@ def instrument_manual(
 
     Returns:
         A context to pass as `context` to parent further spans on this one,
-        or None if no tracing backend is available.
+            or None if no tracing backend is available.
 
     """
     is_available, _, _, _, manual_instrument_fn = _REGISTERED_TRACING_BACKENDS["otel"]
