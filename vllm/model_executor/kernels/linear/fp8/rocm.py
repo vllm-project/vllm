@@ -6,6 +6,7 @@ import torch
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm._aiter_ops import find_gemm_mid_m
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -24,6 +25,14 @@ def rocm_per_tensor_float_w8a8_scaled_mm_impl(
     Bs: torch.Tensor,
     bias: torch.Tensor,
 ) -> torch.Tensor:
+    if (
+        bias is None
+        and out_dtype == torch.bfloat16
+        and As.numel() == Bs.numel() == 1
+        and A.is_contiguous()
+        and (gemm := find_gemm_mid_m("tensor", A.shape[0], *B.t().shape)) is not None
+    ):
+        return gemm(A, B.t(), As.view(1), Bs.view(1))
     if (
         A.shape[0] <= 4
         and B.shape[0] % 16 == 0  # M TODO: needed?

@@ -11,7 +11,7 @@ import torch
 from vllm import _cpu_ops as cpu_ops
 from vllm import _custom_ops as ops
 from vllm import envs
-from vllm._aiter_ops import rocm_aiter_ops
+from vllm._aiter_ops import find_gemm_mid_m, rocm_aiter_ops
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.flashinfer import (
@@ -500,6 +500,16 @@ def rocm_unquantized_gemm_impl(
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
     k = weight.shape[1]
+
+    if (
+        bias is None
+        and x.dim() == 2
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.stride(1) == 1
+        and (gemm := find_gemm_mid_m("bf16", n, m, k)) is not None
+    ):
+        return gemm(x, weight)
 
     cu_count = num_compute_units()
 

@@ -25,6 +25,7 @@ from vllm.model_executor.kernels.linear.fp8 import (
 from vllm.model_executor.kernels.linear.fp8.aiter import (
     AiterFp8BlockLinearKernel,
     AiterHipbMMPerTokenFp8LinearKernel,
+    AiterMidBatchPerTokenFp8LinearKernel,
     AiterPerTokenFp8LinearKernel,
     AiterPreshuffledPerTokenFp8LinearKernel,
     AiterTritonPerTensorFp8LinearKernel,
@@ -397,6 +398,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         AiterHipbMMPerTokenFp8LinearKernel,
         AiterPreshuffledPerTokenFp8LinearKernel,
         AiterPerTokenFp8LinearKernel,
+        AiterMidBatchPerTokenFp8LinearKernel,
         AiterTritonPerTensorFp8LinearKernel,
         ROCmFp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
@@ -1374,6 +1376,7 @@ __all__ = [
     "AiterHipbMMPerTokenFp8LinearKernel",
     "AiterPreshuffledPerTokenFp8LinearKernel",
     "AiterPerTokenFp8LinearKernel",
+    "AiterMidBatchPerTokenFp8LinearKernel",
     "AiterTritonPerTensorFp8LinearKernel",
     "NvFp4LinearKernel",
     "NvFp4LinearLayerConfig",

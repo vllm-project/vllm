@@ -92,6 +92,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     FP8_SCALE_SENTINEL,
+    _maybe_pad_fp8_weight,
     dequant_block_fp8,
     process_fp8_input_tensor_strategy_moe,
     process_fp8_weight_channel_strategy,
@@ -2876,6 +2877,7 @@ class KFp8StaticTensor(QuantKeyScheme):
                         weight, weight_scale, layer.logical_widths
                     )
                 weight_scale = max_w_scale
+                weight = _maybe_pad_fp8_weight(weight)
             # Transposed here rather than in the kernel: ModelOpt maps each
             # fp8 key to exactly one kernel, so the layout is key-determined.
             replace_parameter(layer, "weight", weight.t())

@@ -1325,6 +1325,42 @@ def _rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle_fake(
     return torch.empty(A.shape[0], B.shape[0], dtype=output_dtype, device=A.device)
 
 
+@functools.cache
+def _find_gemm_mid_m(kind: str, m: int, n: int, k: int) -> Callable | None:
+    try:
+        from aiter.ops.asm.gemm_mid_m import gemm_mid_m, gemm_mid_m_supports
+
+        if gemm_mid_m_supports(kind, m, n, k):
+            return functools.partial(gemm_mid_m, kind)
+    except ImportError:
+        pass
+    if kind == "channel":
+        try:
+            from aiter.ops.asm import gemm_a8w8_small_m as small_m
+        except ImportError:
+            return None
+        if m <= small_m.gemm_a8w8_channel_small_m_max_rows(n, k):
+            return small_m.gemm_a8w8_channel_small_m
+    return None
+
+
+def has_gemm_mid_m(kind: str, n: int, k: int) -> bool:
+    return any(_find_gemm_mid_m(kind, m, n, k) is not None for m in range(1, 65))
+
+
+def find_gemm_mid_m(kind: str, m: int, n: int, k: int) -> Callable | None:
+    """AITER's prebuilt gfx942 kernel for m tokens and an [n, k] weight, or None."""
+    # Only for graph capture: an eager launch from Python costs more host time.
+    if (
+        m > 64
+        or not envs.VLLM_ROCM_USE_AITER_GEMM_MID_M
+        or not torch.cuda.is_current_stream_capturing()
+        or not rocm_aiter_ops.is_linear_enabled()
+    ):
+        return None
+    return _find_gemm_mid_m(kind, m, n, k)
+
+
 def _rocm_aiter_gemm_a8w8_blockscale_impl(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1334,6 +1370,13 @@ def _rocm_aiter_gemm_a8w8_blockscale_impl(
 ) -> torch.Tensor:
     from aiter import gemm_a8w8_blockscale
 
+    if (
+        output_dtype == torch.bfloat16
+        and not envs.VLLM_BATCH_INVARIANT
+        and A.is_contiguous()
+        and (gemm := find_gemm_mid_m("block", A.shape[0], *B.shape)) is not None
+    ):
+        return gemm(A, B, As, Bs)
     return gemm_a8w8_blockscale(A, B, As, Bs, dtype=output_dtype)
 
 
