@@ -965,12 +965,10 @@ def _dspark_adaptive_vllm_config(
 
 
 @blackwell_only
-def test_varlen_gate_keeps_trtllm_sparse_backend_selectable(blackwell_selection):
-    from vllm.v1.attention.selector import get_attn_backend
-
+def test_varlen_gate_falls_back_to_flashinfer_sparse(blackwell_selection):
     with set_current_vllm_config(_dspark_adaptive_vllm_config()):
         backend = get_attn_backend(
-            576, torch.bfloat16, "fp8", use_mla=True, use_sparse=True
+            576, torch.bfloat16, "bfloat16", use_mla=True, use_sparse=True, num_heads=32
         )
     assert backend.get_name() == "FLASHINFER_MLA_SPARSE"
 
