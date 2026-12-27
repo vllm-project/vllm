@@ -28,7 +28,12 @@ from .protocol import (
     CompressionSessionOpened,
     wait_for_abort_ack,
 )
-from .tokens import chunk_token_counts, chunk_window, suffix_token_counts
+from .tokens import (
+    chunk_token_counts,
+    chunk_window,
+    session_chunk_counts,
+    suffix_token_counts,
+)
 
 if TYPE_CHECKING:
     from ..mooncake_connector import MooncakeConnectorWorker, PullReqMeta, SendBlockMeta
@@ -148,6 +153,7 @@ class InlineCompression:
                 metadata.remote_tp_size != self.worker.tp_size
                 or metadata.remote_pp_size != self.worker.pp_size
                 or metadata.remote_tp_rank != self.worker.tp_rank
+                or metadata.remote_pp_rank != self.worker.pp_rank
             ):
                 raise ValueError("Compressed Mooncake requires matching TP and PP")
             transfer_id, req_id, _ = key
@@ -173,6 +179,13 @@ class InlineCompression:
                 for task in (ready, stopped):
                     task.cancel()
                 await asyncio.gather(ready, stopped, return_exceptions=True)
+            if (
+                self.worker.reqs_need_send.get(transfer_id) is not send_meta
+                or send_meta.aborted.is_set()
+                or send_meta.expire_time <= time.perf_counter()
+                or send_meta.sending
+            ):
+                raise ValueError("Producer transfer is retired or already claimed")
             requested = metadata.req_blocks[req_id][1]
             if requested and len(requested) != len(send_meta.local_block_ids):
                 raise ValueError("Producer and consumer cache groups differ")
@@ -183,17 +196,12 @@ class InlineCompression:
             ):
                 raise ValueError("Producer and consumer block tables do not match")
             sizes = self.worker._compression_block_sizes()
-            count = len(remote[next(iter(sizes))]) if remote else 0
-            if count:
-                if send_meta.num_tokens is None:
-                    raise ValueError("Missing producer token count")
-                valid = suffix_token_counts(send_meta.num_tokens, remote, sizes)
-            else:
-                valid = {group: 0 for group in sizes}
-            chunks = (
-                (count + self.runtime.config.logical_blocks_per_chunk - 1)
-                // self.runtime.config.logical_blocks_per_chunk
-            ) * 2
+            count, chunks = session_chunk_counts(
+                remote, sizes, self.runtime.config.logical_blocks_per_chunk
+            )
+            if count and send_meta.num_tokens is None:
+                raise ValueError("Missing producer token count")
+            valid = suffix_token_counts(send_meta.num_tokens or 0, remote, sizes)
             send_meta.sending += 1
             send_meta.need_send = 1
             transfer = _Transfer(
@@ -272,7 +280,7 @@ class InlineCompression:
 
     async def _send_chunk(self, key: tuple, request: CompressionChunkPull):
         transfer = self._transfers.get(key)
-        if transfer is None or self._cancelled[key].is_set():
+        if self._fatal is not None or transfer is None or self._cancelled[key].is_set():
             return CompressionChunkReady(request.chunk_id, error="Pull is closed")
         if (
             request.chunk_id in transfer.seen
@@ -283,7 +291,11 @@ class InlineCompression:
         transfer.last_activity = time.monotonic()
         slot = await self._sender_slots.get()
         try:
-            if self._cancelled[key].is_set():
+            if (
+                self._fatal is not None
+                or self._cancelled[key].is_set()
+                or self.worker.reqs_need_send.get(key[0]) is not transfer.send_meta
+            ):
                 raise RuntimeError("Pull was cancelled")
             response = await self._execute(
                 self._compress_and_send, slot, transfer, request
@@ -300,6 +312,8 @@ class InlineCompression:
                 self._sender_slots.put_nowait(slot)
 
     def _finish(self, key: tuple) -> None:
+        if self._fatal is not None:
+            return
         self._closed[key] = time.monotonic() + self.timeout
         transfer = self._transfers.pop(key, None)
         if transfer is None:
@@ -309,8 +323,12 @@ class InlineCompression:
         send_meta.sent += 1
         if (
             send_meta.sent == send_meta.need_send
-            and self.worker._drop_transfer(send_meta.transfer_id) is not None
+            and self.worker.reqs_need_send.get(send_meta.transfer_id) is send_meta
         ):
+            self.worker._drop_transfer(send_meta.transfer_id)
+            self.worker._expired_transfer_ids[send_meta.transfer_id] = (
+                time.perf_counter()
+            )
             self.worker.finished_sending_reqs.add(send_meta.p_req_id)
 
     async def _abort(self, key: tuple, request: CompressionAbort):
@@ -408,25 +426,18 @@ class InlineCompression:
             if opened.profile != self.profile:
                 raise RuntimeError("Mooncake compression profile mismatch")
             sizes = self.worker._compression_block_sizes()
-            expected = (
-                len(pull_meta.local_block_ids[next(iter(sizes))])
-                if pull_meta.local_block_ids
-                else 0
+            expected, expected_chunks = session_chunk_counts(
+                pull_meta.local_block_ids,
+                sizes,
+                self.runtime.config.logical_blocks_per_chunk,
             )
-            if expected:
-                if pull_meta.num_tokens is None:
-                    raise ValueError("Missing consumer token count")
-                valid = suffix_token_counts(
-                    pull_meta.num_tokens, pull_meta.local_block_ids, sizes
-                )
-            else:
-                valid = {group: 0 for group in sizes}
+            if expected and pull_meta.num_tokens is None:
+                raise ValueError("Missing consumer token count")
+            valid = suffix_token_counts(
+                pull_meta.num_tokens or 0, pull_meta.local_block_ids, sizes
+            )
             if opened.logical_block_count != expected:
                 raise ValueError("Producer and consumer block counts differ")
-            expected_chunks = (
-                (expected + self.runtime.config.logical_blocks_per_chunk - 1)
-                // self.runtime.config.logical_blocks_per_chunk
-            ) * 2
             if opened.total_chunks != expected_chunks:
                 raise ValueError("Producer and consumer chunk counts differ")
 

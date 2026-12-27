@@ -4858,6 +4858,14 @@ async def test_inline_abort_waits_for_inflight_mooncake_write(monkeypatch):
             assert isinstance(opened, CompressionSessionOpened)
             assert opened.total_chunks == 4
             assert opened.profile == "buffers-v1:test-provider:fixed"
+            await dealer.send(
+                encoder.encode(
+                    CompressionSessionOpen(pull, "duplicate", opened.profile)
+                )
+            )
+            duplicate = decoder.decode(await asyncio.wait_for(dealer.recv(), 5))
+            assert isinstance(duplicate, CompressionSessionOpened)
+            assert duplicate.error is not None
             for chunk in (0, 1):
                 await dealer.send(
                     encoder.encode(
