@@ -140,6 +140,22 @@ def test_dspark_adaptive_verification_separates_graph_cache():
     assert hash_config(config) != fixed_hash
 
 
+def test_num_speculative_tokens_separates_graph_cache():
+    config = object.__new__(SpeculativeConfig)
+    config.method = "dflash"
+    config.draft_model_config = None
+    config.num_speculative_tokens = 4
+    config.num_speculative_tokens_per_batch_size = None
+    base_hash = hash_config(config)
+
+    config.num_speculative_tokens = 5
+    assert hash_config(config) != base_hash
+
+    config.num_speculative_tokens = 4
+    config.num_speculative_tokens_per_batch_size = [(1, 8, 4)]
+    assert hash_config(config) != base_hash
+
+
 @pytest.mark.parametrize(
     ("architecture", "field", "value"),
     [
