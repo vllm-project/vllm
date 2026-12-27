@@ -30,6 +30,8 @@ Use the same connector name on **both** sides: the two protocols are not
 interchangeable, and a mixed pair fails the request instead of transferring bytes
 neither side can interpret.
 
+See the [MooncakeConnector Compatibility Matrix](mooncake_connector_compatibility.md) for supported features and which settings must match between P and D.
+
 ### Prefiller Node (192.168.0.2)
 
 ```bash
