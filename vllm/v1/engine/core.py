@@ -2820,6 +2820,7 @@ class DPEngineCoreProc(EngineCoreProc):
             if coordinates_lifecycle
             else 0
         )
+        self.draining_dp_group = False
         # Set once the coordinator's first heartbeat arrives.
         self._coordinator_heartbeat_at: float | None = None
         self._dp_liveness_stopped = threading.Event()
@@ -2878,8 +2879,9 @@ class DPEngineCoreProc(EngineCoreProc):
                     self.output_queue.put_nowait(
                         (client_index, EngineCoreOutputs(dp_shutdown=True))
                     )
-                # Sync with the other ranks once more, so that none exits while
-                # a peer still has requests.
+                # Step until the ranks agree that all of them are draining and
+                # none has requests left.
+                self.draining_dp_group = True
                 self.engines_running = True
         return super()._handle_shutdown()
 
@@ -3161,6 +3163,8 @@ class DPEngineCoreProc(EngineCoreProc):
                 has_unfinished=local_unfinished,
                 pending_pause=self.pending_pause,
                 scheduler_state=scheduler_state,
+                # No rank may exit until every rank has started to drain.
+                draining=self.draining_dp_group,
             )
         )
         if scheduler_states is not None:

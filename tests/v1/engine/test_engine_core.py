@@ -756,10 +756,13 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
+    core.draining_dp_group = False
     core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
     synced: list[int] = []
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+    def scripted_sync(
+        dp_group, has_unfinished, pending_pause, scheduler_state=None, draining=False
+    ):
         synced.append(core.step_counter)
         return *results.pop(0), None
 
@@ -806,7 +809,9 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     states = [[4.0] * 3, [1.0, 2.0, 3.0]]
     results = [True, True, False]
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+    def scripted_sync(
+        dp_group, has_unfinished, pending_pause, scheduler_state=None, draining=False
+    ):
         assert (has_unfinished, pending_pause) == (True, False)
         assert scheduler_state == [1.0, 2.0, 3.0]
         return results.pop(0), False, states

@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import multiprocessing
+import os
 import queue
+import signal
 import sys
 import uuid
 import weakref
@@ -1291,8 +1294,13 @@ class AsyncMPClient(MPClient):
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
                     if outputs.dp_shutdown:
-                        _self = _self_ref()
-                        if _self is not None and _self.dp_shutdown_callback:
+                        launcher = multiprocessing.parent_process()
+                        if resources.engine_manager is None and launcher is not None:
+                            # With several API servers, the launcher owns the
+                            # engines: it drains them, then stops the servers.
+                            assert launcher.pid is not None
+                            os.kill(launcher.pid, signal.SIGTERM)
+                        elif (_self := _self_ref()) and _self.dp_shutdown_callback:
                             _self.dp_shutdown_callback()
                         continue
                     if outputs.utility_output:

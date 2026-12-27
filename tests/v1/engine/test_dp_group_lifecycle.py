@@ -135,6 +135,8 @@ class _StubScheduler:
 def _dp_engine(num_clients: int = 2):
     engine = object.__new__(DPEngineCoreProc)
     engine.shutdown_state = EngineShutdownState.RUNNING
+    engine._shutdown_deadline = float("inf")
+    engine.draining_dp_group = False
     engine.dp_group_drain = True
     engine.dp_peer_timeout_s = 30
     engine.has_coordinator = True
@@ -165,7 +167,7 @@ def test_engine_drains_when_a_peer_starts_a_drain_shutdown():
 
     assert engine._handle_shutdown()
     assert engine.shutdown_state == EngineShutdownState.SHUTTING_DOWN
-    assert engine.engines_running
+    assert engine.engines_running and engine.draining_dp_group
     notices = _drain(engine.output_queue)
     assert sorted(client for client, _ in notices) == [-1, 0, 1]
     assert all(outputs.dp_shutdown for _, outputs in notices)
