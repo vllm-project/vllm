@@ -467,6 +467,7 @@ th {
 | `Qwen3ForCausalLM` | Qwen3 | `Qwen/Qwen3-8B`, etc. | ✅︎ | ✅︎ |
 | `Qwen3MoeForCausalLM` | Qwen3MoE | `Qwen/Qwen3-30B-A3B`, etc. | ✅︎ | ✅︎ |
 | `Qwen3NextForCausalLM` | Qwen3NextMoE | `Qwen/Qwen3-Next-80B-A3B-Instruct`, etc. | ✅︎ | ✅︎ |
+| `Qwen35GDN2ForConditionalGeneration` | Qwen3.5 GDN-2 (text only) | `tysgydke/Qwen3.5-0.8B-GDN2` | | |
 | `RicursiveForCausalLM` | Ripple | `ricursiveAI/Ripple-65B-Preview`, `ricursiveAI/Ripple-65B-Preview-NVFP4`, etc. | | ✅︎ |
 | `Rnj1ForCausalLM` | Rnj1 | `EssentialAI/rnj-1-instruct`, etc. | | |
 | `SolarForCausalLM` | Solar Pro | `upstage/solar-pro-preview-instruct`, etc. | ✅︎ | ✅︎ |
@@ -474,6 +475,11 @@ th {
 | `Step3p5ForCausalLM` | Step-3.5-flash | `stepfun-ai/Step-3.5-Flash`, etc. | | ✅︎ |
 | `Zamba2ForCausalLM` | Zamba2 | `Zyphra/Zamba2-7B-instruct`, `Zyphra/Zamba2-2.7B-instruct`, `Zyphra/Zamba2-1.2B-instruct`, etc. | | |
 | `ZayaForCausalLM` | ZAYA1, ZAYA1.5 Diffusion ([single- and double-forward drafting](../features/speculative_decoding/single_forward.md)) | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, `Zyphra/ZAYA1.5-8B-Diffusion`, etc. | | |
+
+!!! note "Qwen3.5 GDN-2"
+    Use an unquantized GDN-2 checkpoint on one NVIDIA GPU with `--no-enable-prefix-caching`.
+    Leave both Mamba cache dtypes on `auto` to use the model dtype for convolution and FP32 for recurrent state.
+    Only decode can use CUDA graphs. Speculative decoding and ReplaySSM are unsupported.
 
 Some models are supported only via the [Transformers modeling backend](#transformers). The purpose of the table below is to acknowledge models which we officially support in this way. The logs will say that the Transformers modeling backend is being used, and you will see no warning that this is fallback behaviour. This means that, if you have issues with any of the models listed below, please [make an issue](https://github.com/vllm-project/vllm/issues/new/choose) and we'll do our best to fix it!
 

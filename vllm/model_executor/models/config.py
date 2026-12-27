@@ -1738,12 +1738,37 @@ class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             )
 
 
-class Qwen35GDN2Config(Qwen3_5ForConditionalGenerationConfig):
+class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+
+        # Text-only Qwen3.5 models use one-dimensional positions. Remove the
+        # M-RoPE fields inherited from the multimodal configuration.
+        hf_text_config = vllm_config.model_config.hf_text_config
+        rope_parameters = getattr(hf_text_config, "rope_parameters", None)
+        if rope_parameters is not None:
+            rope_parameters.pop("mrope_section", None)
+            rope_parameters.pop("mrope_interleaved", None)
+
+
+class Qwen35GDN2Config(Qwen3_5ForCausalLMConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
-        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        # Size cache pages with the same dtypes as GatedDeltaNet2Attention.
+        cache = vllm_config.cache_config
+        model_dtype = str(vllm_config.model_config.dtype).removeprefix("torch.")
+        if cache.mamba_cache_dtype not in ("auto", model_dtype):
+            raise ValueError(
+                "Qwen3.5 GDN2 requires --mamba-cache-dtype to match the model dtype"
+            )
+        if cache.mamba_ssm_cache_dtype not in ("auto", "float32"):
+            raise ValueError("Qwen3.5 GDN2 requires --mamba-ssm-cache-dtype float32")
+        Qwen3_5ForCausalLMConfig.verify_and_update_config(vllm_config)
+        cache.mamba_ssm_cache_dtype = "float32"
+
         if vllm_config.model_config.enforce_eager:
             return
         # Prefill dispatch depends on host sequence lengths. Only capture decode.
@@ -1758,20 +1783,6 @@ class Qwen35GDN2Config(Qwen3_5ForConditionalGenerationConfig):
             CUDAGraphMode.FULL_DECODE_ONLY,
         ):
             raise ValueError("Qwen3.5 GDN2 supports decode-only CUDA graphs")
-
-
-class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
-
-        # Text-only Qwen3.5 models use one-dimensional positions. Remove the
-        # M-RoPE fields inherited from the multimodal configuration.
-        hf_text_config = vllm_config.model_config.hf_text_config
-        rope_parameters = getattr(hf_text_config, "rope_parameters", None)
-        if rope_parameters is not None:
-            rope_parameters.pop("mrope_section", None)
-            rope_parameters.pop("mrope_interleaved", None)
 
 
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):

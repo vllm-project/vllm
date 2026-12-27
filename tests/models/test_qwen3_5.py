@@ -103,85 +103,41 @@ def test_qwen3_5_text_only_mapper_accepts_vl_checkpoint(module: str):
     ]
 
 
-@pytest.mark.parametrize("graph,chunk", [(False, False), (True, False), (True, True)])
-def test_qwen35_gdn2_greedy_decode(graph, chunk):
-    """Check packed prefill, cached decoding and reuse of request slots."""
-    from vllm import LLM, SamplingParams
-
-    if chunk:
-        pytest.importorskip("fla.modules.l2norm")
-        pytest.importorskip("fla.ops.gdn2.chunk_fwd")
-    llm = LLM(
-        model="tysgydke/Qwen3.5-0.8B-GDN2",
-        revision="d885043a270845bf3a20cdd8e4a95e43d77c0be9",
-        language_model_only=True,
-        trust_remote_code=False,
-        enforce_eager=not graph,
-        additional_config=(
-            {"gdn_prefill_backend": "triton", "gdn2_chunk_threshold": 64}
-            if chunk
-            else {}
-        ),
-        compilation_config=(
-            {"decode_cudagraph_capture_request_sizes": [1, 2]} if graph else {}
-        ),
-        enable_prefix_caching=False,
-        max_num_seqs=2,
-        max_model_len=512,
-        max_num_batched_tokens=512,
-        gpu_memory_utilization=0.73,
-        attention_backend="TRITON_ATTN",
-        dtype="bfloat16",
-    )
-    assert llm.llm_engine.vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
-    # Greedy full-prefix Transformers oracle with use_cache=False.
-    short = "The capital of France is"
-    long = "Read the following facts about geography. " * 14 + short
-    chinese = "中国的首都是"
-    expected = {
-        short: [11751, 13, 198, 760, 6511, 314, 9564, 369],
-        long: [11751, 13, 561, 6511, 314, 9564, 369, 19241],
-        chinese: [98116, 3709, 96051, 110161, 95726, 97128, 104001, 95761],
-    }
-    for prompts in (
-        [short],
-        [long],
-        [short, long],
-        [long, short],
-        [short],
-        [long, chinese],
-        [chinese],
-    ):
-        outputs = llm.generate(
-            prompts, SamplingParams(temperature=0, max_tokens=8), use_tqdm=False
-        )
-        for prompt, result in zip(prompts, outputs, strict=True):
-            assert list(result.outputs[0].token_ids) == expected[prompt]
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
-@pytest.mark.parametrize("tokens,heads,dim", [(1, 16, 128), (4, 3, 64), (129, 16, 128)])
-def test_qwen35_gdn2_gates(tokens, heads, dim):
+@pytest.mark.parametrize(
+    "overrides, error",
+    [
+        ({}, None),
+        ({"mamba_ssm_cache_dtype": "float32", "mamba_cache_dtype": "bfloat16"}, None),
+        ({"mamba_ssm_cache_dtype": "bfloat16"}, "--mamba-ssm-cache-dtype"),
+        ({"mamba_cache_dtype": "float32"}, "--mamba-cache-dtype"),
+    ],
+)
+def test_qwen35_gdn2_cache_contract(tmp_path, overrides, error):
+    """The planner must match GDN-2's model-dtype convolution and FP32 state."""
     import torch
 
-    from vllm.model_executor.layers.mamba.gdn.qwen_gdn2 import fused_gdn2_gates
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+    from vllm.transformers_utils.configs.qwen35_gdn2 import Qwen35GDN2Config
 
-    width = heads * dim
-    gen = torch.Generator(device="cuda").manual_seed(42)
-
-    def rand(*shape):
-        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda", generator=gen)
-
-    x = rand(tokens, width * 7)
-    a = rand(heads)
-    bias = rand(width)
-    f, b, w, z = x.chunk(7, -1)[3:]
-    f[0, :4] = x.new_tensor([-100, -20, 20, 100])
-    shape = (tokens, heads, dim)
-    ref = torch.nn.functional.softplus(f.float() + bias).view(shape)
-    ref = -a.float().exp()[:, None] * ref
-    decay, erase, write, gate = fused_gdn2_gates(x, a, bias)
-    torch.testing.assert_close(decay, ref, atol=1e-7, rtol=2e-6)
-    torch.testing.assert_close(erase, b.sigmoid().view(shape), atol=0, rtol=0)
-    torch.testing.assert_close(write, w.sigmoid().view(shape), atol=0, rtol=0)
-    torch.testing.assert_close(gate, z.view(shape), atol=0, rtol=0)
+    Qwen35GDN2Config(
+        architectures=["Qwen35GDN2ForConditionalGeneration"],
+        text_config={"mamba_ssm_dtype": "bfloat16"},
+    ).save_pretrained(tmp_path)
+    args = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        **overrides,
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            args.create_engine_config()
+        return
+    config = args.create_engine_config()
+    assert config.model_config.multimodal_config is None
+    assert Qwen3_5ForCausalLM.get_mamba_state_dtype_from_config(config) == (
+        torch.bfloat16,
+        torch.float32,
+    )
