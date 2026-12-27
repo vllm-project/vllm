@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import vllm.envs as envs
 from vllm import TokensPrompt
@@ -202,6 +202,7 @@ class AsyncLLM(EngineClient):
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
+            model_name=cast(str, vllm_config.model_config.served_model_name),
         )
 
         # EngineCore (starts the engine in background process).

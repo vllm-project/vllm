@@ -33,6 +33,7 @@ from vllm.outputs import (
 )
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tracing import SpanAttributes
 from vllm.v1.engine import (
     EngineCoreEvent,
     EngineCoreEventType,
@@ -2234,3 +2235,42 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+@pytest.mark.parametrize(
+    "lora_request, expected_model",
+    [(None, "base-model"), (LoRARequest("adapter", 1, "/adapter"), "adapter")],
+)
+def test_tracing_response_model(monkeypatch, lora_request, expected_model):
+    """The request span names the LoRA adapter if used, else the served model."""
+    spans = []
+    monkeypatch.setattr(
+        "vllm.v1.engine.output_processor.instrument_manual",
+        lambda **span: spans.append(span),
+    )
+    output_processor = OutputProcessor(
+        None, collect_stats=True, tracing_enabled=True, model_name="base-model"
+    )
+    request = EngineCoreRequest(
+        request_id="request-0",
+        external_req_id="external-0",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=lora_request,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(detokenize=False),
+        pooling_params=None,
+    )
+    queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request.request_id)
+    output_processor.add_request(request, None, queue=queue)
+
+    output_processor.process_outputs(
+        [EngineCoreOutput(request.request_id, [3], finish_reason=FinishReason.LENGTH)],
+        engine_core_timestamp=time.monotonic(),
+        iteration_stats=IterationStats(),
+    )
+
+    attributes = spans[0]["attributes"]
+    assert attributes[SpanAttributes.GEN_AI_RESPONSE_MODEL] == expected_model

@@ -5,7 +5,7 @@ import time
 import weakref
 from collections.abc import Callable, Mapping
 from copy import copy
-from typing import Any
+from typing import Any, cast
 
 import torch.nn as nn
 from typing_extensions import TypeVar
@@ -124,6 +124,7 @@ class LLMEngine:
             collect_stats=self.collect_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
+            model_name=cast(str, self.model_config.served_model_name),
         )
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)

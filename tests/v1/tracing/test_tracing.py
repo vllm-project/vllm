@@ -71,7 +71,7 @@ def test_traces(
             )
 
             attributes = llm_request_spans[0]["attributes"]
-            # assert attributes.get(SpanAttributes.GEN_AI_RESPONSE_MODEL) == model
+            assert attributes.get(SpanAttributes.GEN_AI_RESPONSE_MODEL) == model
             assert (
                 attributes.get(SpanAttributes.GEN_AI_REQUEST_ID)
                 == outputs[0].request_id
