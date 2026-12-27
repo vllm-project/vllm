@@ -39,9 +39,9 @@ checkpoint's activation format.
 ## MXFP4 token embedding and LM head
 
 vLLM loads packed MXFP4 (W4A16) weights for the token embedding and the LM head.
-The embedding stays packed and only the looked-up rows are decoded. It is treated
-as quantized only when a layer pattern in the Quark config names it, and it cannot
-be tied to the LM head.
+The embedding stays packed and only the looked-up rows are decoded. It cannot be
+tied to the LM head. Either layer is loaded as MXFP4 only when the checkpoint has
+a `weight_scale` for it.
 
 ## Quantization Process
 

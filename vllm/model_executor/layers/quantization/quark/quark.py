@@ -133,6 +133,9 @@ class QuarkConfig(QuantizationConfig):
         # Checkpoint layer name -> rotation size, for linear layers exported
         # with an online input rotation (`input_rotation` tensor).
         self.input_rotation_sizes: dict[str, int] = {}
+        # `weight_scale` tensors in the checkpoint. An embedding or LM head is
+        # loaded as packed only if it has one.
+        self.weight_scale_names: set[str] = set()
 
     def get_linear_method(self) -> "QuarkLinearMethod":
         return QuarkLinearMethod(self)
@@ -179,6 +182,11 @@ class QuarkConfig(QuantizationConfig):
         self.input_rotation_sizes = hf_to_vllm_mapper.apply_dict(
             self.input_rotation_sizes
         )
+        # Map the full tensor names: a prefix rule such as "lm_head." does not
+        # rename the bare layer name.
+        self.weight_scale_names = set(
+            hf_to_vllm_mapper.apply_list(sorted(self.weight_scale_names))
+        )
 
     def maybe_update_config(
         self,
@@ -198,6 +206,11 @@ class QuarkConfig(QuantizationConfig):
         `_expand_layer_patterns`.
         """
         self._expand_layer_patterns(model_name, revision)
+        self.weight_scale_names = {
+            name
+            for name in get_safetensors_params_metadata(model_name, revision=revision)
+            if name.endswith(".weight_scale")
+        }
         algo_configs = self.quant_config.get("algo_config") or []
         # Older Quark exports store a single algorithm as a dict, not a list.
         if isinstance(algo_configs, dict):
@@ -342,23 +355,14 @@ class QuarkConfig(QuantizationConfig):
         """MXFP4 token embedding or LM head, or None to keep it unquantized."""
         from .embedding import MXFP4_EMBEDDING_TIED, QuarkMxfp4EmbeddingMethod
 
-        # Some models do not pass a prefix, and an empty one matches any layer name.
-        if not prefix or should_ignore_layer(
-            prefix,
-            ignore=cast(list[str], self.quant_config.get("exclude")),
-            fused_mapping=self.packed_modules_mapping,
-        ):
+        # The checkpoint decides. `exclude` and the config fallbacks use names
+        # that may not match the vLLM prefix.
+        if f"{prefix}.weight_scale" not in self.weight_scale_names:
             return None
         is_lm_head = isinstance(layer, ParallelLMHead)
-        # Quark exports that leave the embedding unquantized do not exclude it, so
-        # it only counts as quantized when a layer pattern names it.
-        config = (
-            self._find_matched_config(prefix, type(layer))
-            if is_lm_head
-            else self.get_layer_quant_config_from_name(prefix)
-        )
+        config = self._find_matched_config(prefix, type(layer))
         weight = self._unwrap_single_quant_config((config or {}).get("weight"))
-        if config is None or not weight or weight.get("dtype") != "fp4":
+        if not weight or weight.get("dtype") != "fp4":
             return None
         weight_key, activation_key, scheme_cls = self._get_scheme_cls_from_config(
             config

@@ -21,6 +21,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.utils.import_utils import has_quark
 
 needs_quark_gpu = pytest.mark.skipif(
@@ -62,8 +63,11 @@ def _config(embedding: dict | None = _WEIGHT_ONLY, exclude=()) -> QuarkConfig:
     )
 
 
-def _build(cls, config, vocab=37, hidden=64):
-    prefix = "lm_head" if cls is ParallelLMHead else "model.embed_tokens"
+def _build(cls, config, vocab=37, hidden=64, packed=True, prefix=None):
+    if prefix is None:
+        prefix = "lm_head" if cls is ParallelLMHead else "model.embed_tokens"
+    if packed:
+        config.weight_scale_names.add(f"{prefix}.weight_scale")
     return cls(
         vocab,
         hidden,
@@ -128,11 +132,34 @@ def test_mxfp4_lm_head_matches_reference_dequant(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_unquantized_vocab_layers(default_vllm_config):
-    # The global config covers the LM head but never the embedding.
-    layer = _build(VocabParallelEmbedding, _config(embedding=None))
-    assert layer.weight.dtype == torch.bfloat16
-    layer = _build(ParallelLMHead, _config(exclude=["lm_head"]))
-    assert layer.weight.dtype == torch.bfloat16
+    # The global config covers both, but the checkpoint has no packed weight.
+    for cls in (VocabParallelEmbedding, ParallelLMHead):
+        layer = _build(cls, _config(embedding=None), packed=False)
+        assert layer.weight.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_lm_head_with_nested_prefix(default_vllm_config, packed):
+    # Multimodal exports name the head `lm_head`, both in `exclude` and in the
+    # checkpoint, while vLLM calls the layer `language_model.lm_head`.
+    config = _config(embedding=None, exclude=[] if packed else ["lm_head"])
+    if packed:
+        config.weight_scale_names = {"lm_head.weight_scale"}
+    else:
+        act = {**_MXFP4_WEIGHT, "is_dynamic": True}
+        config.quant_config["global_quant_config"] = {
+            **_WEIGHT_ONLY,
+            "input_tensors": act,
+        }
+    config.apply_vllm_mapper(
+        WeightsMapper(orig_to_new_prefix={"lm_head.": "language_model.lm_head."})
+    )
+    layer = _build(
+        ParallelLMHead, config, packed=False, prefix="language_model.lm_head"
+    )
+    assert layer.weight.dtype == (torch.uint8 if packed else torch.bfloat16)
 
 
 @pytest.mark.parametrize("cls", [VocabParallelEmbedding, ParallelLMHead])
@@ -166,7 +193,7 @@ def test_tied_lm_head():
     with set_current_vllm_config(config):
         with pytest.raises(ValueError, match="cannot be tied"):
             _build(VocabParallelEmbedding, _config())
-        layer = _build(VocabParallelEmbedding, _config(embedding=None))
+        layer = _build(VocabParallelEmbedding, _config(embedding=None), packed=False)
         assert layer.weight.dtype == torch.bfloat16
 
 
