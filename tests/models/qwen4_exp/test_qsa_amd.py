@@ -1098,7 +1098,7 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
     [(24, 2), (12, 1), (6, 1), (3, 1)],
     ids=["tp1", "tp2", "tp4", "tp8"],
 )
-@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "float16", "fp8"])
 @pytest.mark.parametrize(
     ("seq_lens", "query_lens"),
     [
@@ -1161,16 +1161,15 @@ def test_qsa_dense_attention_matches_sparse_on_steps_that_select_every_token(
     impl = Qwen4ExpQSAImpl(
         num_heads, head_dim, head_dim**-0.5, num_kv_heads, kv_cache_dtype
     )
+    dtype = torch.float16 if kv_cache_dtype == "float16" else torch.bfloat16
     kv_cache = torch.randn(
         num_reqs * pages, num_kv_heads, page_size, 2 * head_dim, device="cuda"
-    ).to(torch.bfloat16)
+    ).to(dtype)
     # FP8 scales other than one; powers of two keep the folded reference exact.
-    k_scale, v_scale = (1.0, 1.0) if kv_cache_dtype == "auto" else (0.25, 4.0)
+    k_scale, v_scale = (0.25, 4.0) if kv_cache_dtype == "fp8" else (1.0, 1.0)
     if kv_cache_dtype == "fp8":
         kv_cache = kv_cache.to(current_platform.fp8_dtype()).view(torch.uint8)
-    query = torch.randn(
-        num_rows, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    query = torch.randn(num_rows, num_heads, head_dim, device="cuda", dtype=dtype)
     metadata = Qwen4ExpQSAMetadata(
         num_actual_tokens=num_rows,
         max_query_len=max(query_lens),
