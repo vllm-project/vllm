@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 
 from typing_extensions import override
@@ -9,7 +9,6 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
-    order_request_keys,
 )
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
@@ -92,10 +91,13 @@ class LRUCachePolicy(CachePolicy):
 
     @override
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
+        req_context: ReqContext,
     ) -> None:
         self.chunks[key] = chunk
-        position = req_context.get_offload_key_position(key)
         if position is None:
             self._next_rank += 1
             self._ranks[key] = (self._next_rank, 0)
@@ -114,16 +116,20 @@ class LRUCachePolicy(CachePolicy):
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
-        for key in keys:
-            position = req_context.get_offload_key_position(key)
-            if position is None or key not in self.chunks:
-                continue
+        # Increasing ranks append to the index tail.
+        ranked = sorted(
+            (-position, key)
+            for key in keys
+            if (position := positions.get(key)) is not None and key in self.chunks
+        )
+        for neg_position, key in ranked:
             # All batches share one request rank; later positions precede
             # earlier ones without revisiting the already observed prefix.
-            rank = (request_rank, -position)
+            rank = (request_rank, neg_position)
             if self._ranks[key] >= rank:
                 continue
             self._ranks[key] = rank
@@ -136,14 +142,13 @@ class LRUCachePolicy(CachePolicy):
     @override
     def on_request_finished(
         self,
-        key_groups: Sequence[Sequence[OffloadKey]],
-        insertion_only_keys: set[OffloadKey],
+        keys: Sequence[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        del insertion_only_keys, reused_keys
+        del reused_keys
         self._request_ranks.pop(req_context.req_id, None)
-        self._update_recency(reversed(order_request_keys(key_groups, req_context)))
+        self._update_recency(reversed(keys))
 
     @override
     def clear(self) -> None:
@@ -192,11 +197,13 @@ class LRUCachePolicy(CachePolicy):
         self._indexes[retained].add(key, self._ranks[key])
 
     @override
-    def mark_evictable(self, key: OffloadKey) -> None:
+    def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
         # chunks can become evictable when,
         # store completes - i.e. ref_cnt -1 -> 0 # not in evictable list
         # all loads complete - i.e ref_cnt 1 -> 0  # not in evictable list
-        self._push_evictable(key)
+        # Increasing ranks append to the index tail.
+        for key in sorted(keys, key=lambda k: (self._ranks[k], k)):
+            self._push_evictable(key)
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:

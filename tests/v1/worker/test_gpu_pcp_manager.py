@@ -354,6 +354,9 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
         is_padding=not is_profile,
         is_prefill=partitioned,
     )
+    assert dummy.positions.tolist() == (
+        [0, 1, 0, 1, 2, 0, 1, 2] if partitioned else [0] * 8
+    )
     assert dummy.prefill_len_np.tolist() == ([2, 3, 3] if partitioned else [0, 0, 0])
     assert not dummy.num_computed_prefill_tokens_np.any()
     assert dummy.is_prefilling_np.tolist() == [partitioned] * 3
@@ -400,6 +403,30 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
         assert batch.is_padding.shape[0] == expected_is_padding
 
 
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_make_dummy_is_prefill_contract(is_prefill: bool):
+    """Dummy prefill/decode batches set consistent state and zero padded tails."""
+    buffers = InputBuffers(8, 8, torch.device("cpu"))
+    buffers.positions.fill_(99)
+    batch = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=8,
+        input_buffers=buffers,
+        uniform_token_count=3,
+        is_prefill=is_prefill,
+    )
+    assert (batch.num_reqs, batch.num_reqs_after_padding) == (2, 8)
+    assert (batch.num_tokens, batch.num_tokens_after_padding) == (6, 8)
+    assert batch.positions.tolist() == (
+        [0, 1, 2, 0, 1, 2, 0, 0] if is_prefill else [0] * 8
+    )
+    assert batch.prefill_len_np.tolist() == ([3, 3] if is_prefill else [0, 0])
+    assert not np.shares_memory(batch.prefill_len_np, batch.num_scheduled_tokens)
+    assert batch.is_prefilling_np.tolist() == [is_prefill, is_prefill]
+    assert batch.has_prefill is is_prefill
+    assert batch.decode_graph_eligible is not is_prefill
+
+
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank):
     """Each rank profiles the same DualChunkSwap chunks a real prefill runs."""
@@ -432,6 +459,45 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
     expected = ([0, 3, 4, 7], [1, 2, 5, 6])[pcp_rank]
     assert batch.num_tokens == 4
     assert batch.input_ids.tolist() == expected
+    expected_pos = ([0, 3, 0, 3], [1, 2, 1, 2])[pcp_rank]
+    assert batch.positions.tolist() == expected_pos
+    assert (
+        batch.seq_lens[: batch.num_reqs].tolist()
+        == ([1, 4, 1, 4], [2, 3, 2, 3])[pcp_rank]
+    )
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_dummy_prefill_positions_preserve_seq_lens(monkeypatch, pcp_rank):
+    """Sharded dummy prefills set positions so PCP seq_lens >= query_lens."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=32,
+    )
+    dummy = InputBatch.make_dummy(
+        num_reqs=3,
+        num_tokens=20,
+        input_buffers=InputBuffers(4, 32, torch.device("cpu")),
+        max_query_len=8,
+        is_padding=False,
+        is_prefill=True,
+    )
+    assert dummy.positions.tolist() == [*range(6), *range(7), *range(7)]
+
+    batch, _ = manager.prepare_inputs_for_capture_or_profile(
+        dummy, _profile_desc(dummy)
+    )
+    local_query_lens = (
+        batch.query_start_loc[1 : batch.num_reqs + 1]
+        - batch.query_start_loc[: batch.num_reqs]
+    )
+    assert (local_query_lens > 1).any()
+    assert (batch.seq_lens[: batch.num_reqs] >= local_query_lens).all()
 
 
 def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
