@@ -150,9 +150,38 @@ def test_qwen35_gdn2_greedy_decode(graph, chunk):
         [long, short],
         [short],
         [long, chinese],
+        [chinese],
     ):
         outputs = llm.generate(
             prompts, SamplingParams(temperature=0, max_tokens=8), use_tqdm=False
         )
         for prompt, result in zip(prompts, outputs, strict=True):
             assert list(result.outputs[0].token_ids) == expected[prompt]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+@pytest.mark.parametrize("tokens,heads,dim", [(1, 16, 128), (4, 3, 64), (129, 16, 128)])
+def test_qwen35_gdn2_gates(tokens, heads, dim):
+    import torch
+
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn2 import fused_gdn2_gates
+
+    width = heads * dim
+    gen = torch.Generator(device="cuda").manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda", generator=gen)
+
+    x = rand(tokens, width * 7)
+    a = rand(heads)
+    bias = rand(width)
+    f, b, w, z = x.chunk(7, -1)[3:]
+    f[0, :4] = x.new_tensor([-100, -20, 20, 100])
+    shape = (tokens, heads, dim)
+    ref = torch.nn.functional.softplus(f.float() + bias).view(shape)
+    ref = -a.float().exp()[:, None] * ref
+    decay, erase, write, gate = fused_gdn2_gates(x, a, bias)
+    torch.testing.assert_close(decay, ref, atol=1e-7, rtol=2e-6)
+    torch.testing.assert_close(erase, b.sigmoid().view(shape), atol=0, rtol=0)
+    torch.testing.assert_close(write, w.sigmoid().view(shape), atol=0, rtol=0)
+    torch.testing.assert_close(gate, z.view(shape), atol=0, rtol=0)

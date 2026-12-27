@@ -5,7 +5,6 @@
 from collections.abc import Iterable
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
@@ -13,7 +12,65 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.mamba.gdn.gdn2 import GatedDeltaNet2Attention
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+
+@triton.jit
+def _gdn2_gates(
+    X,
+    A_LOG,
+    BIAS,
+    G,
+    B,
+    W,
+    Z,
+    WIDTH: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < WIDTH
+    # Packed order: Q, K, V, decay, erase, write, output gate.
+    src = row * (7 * WIDTH) + 3 * WIDTH + col
+    dst = row * WIDTH + col
+    f = tl.load(X + src, mask, 0.0).to(tl.float32)
+    f += tl.load(BIAS + col, mask, 0.0).to(tl.float32)
+    a = tl.load(A_LOG + col // DIM, mask, 0.0).to(tl.float32)
+    b = tl.load(X + src + WIDTH, mask, 0.0).to(tl.float32)
+    w = tl.load(X + src + 2 * WIDTH, mask, 0.0).to(tl.float32)
+    z = tl.load(X + src + 3 * WIDTH, mask, 0.0)
+    # Match PyTorch expf and division near BF16 rounding boundaries.
+    sp = tl.where(f > 20.0, f, tldevice.log1p(tldevice.exp(f)))
+    tl.store(G + dst, -tldevice.exp(a) * sp, mask)
+    tl.store(B + dst, tl.div_rn(1.0, 1.0 + tldevice.exp(-b)), mask)
+    tl.store(W + dst, tl.div_rn(1.0, 1.0 + tldevice.exp(-w)), mask)
+    tl.store(Z + dst, z, mask)
+
+
+def fused_gdn2_gates(x: torch.Tensor, a_log: torch.Tensor, bias: torch.Tensor):
+    tokens = x.size(0)
+    width = bias.numel()
+    shape = (tokens, a_log.numel(), width // a_log.numel())
+    g = x.new_empty(shape, dtype=torch.float32)
+    b, w, z = (x.new_empty(shape) for _ in range(3))
+    if tokens:
+        block = 128 if tokens <= 4 else 512
+        _gdn2_gates[(tokens, triton.cdiv(width, block))](
+            x,
+            a_log,
+            bias,
+            g,
+            b,
+            w,
+            z,
+            width,
+            shape[-1],
+            block,
+            num_warps=1 if block == 128 else 4,
+        )
+    return g, b, w, z
 
 
 class QwenGDN2Core(GatedDeltaNet2Attention):
@@ -60,13 +117,8 @@ class QwenGDN2(nn.Module):
         ):
             raise ValueError("Qwen GDN2 requires equal key and value head shapes")
         size = self.heads * self.dim
-        self.query = nn.Linear(self.hidden_size, size, bias=False)
-        self.key = nn.Linear(self.hidden_size, size, bias=False)
-        self.value = nn.Linear(self.hidden_size, size, bias=False)
-        self.f_proj = nn.Linear(self.hidden_size, size, bias=False)
-        self.b_proj = nn.Linear(self.hidden_size, size, bias=False)
-        self.w_proj = nn.Linear(self.hidden_size, size, bias=False)
-        self.g_proj = nn.Linear(self.hidden_size, size, bias=False)
+        # All seven projections consume the same hidden states and have equal width.
+        self.in_proj = nn.Linear(self.hidden_size, 7 * size, bias=False)
         extra = vllm_config.additional_config
         threshold = (
             extra.get("gdn2_chunk_threshold") if isinstance(extra, dict) else None
@@ -93,36 +145,44 @@ class QwenGDN2(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def packed():
-            names = ("q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight")
+            groups = {
+                "in_proj.weight": (
+                    "query.weight",
+                    "key.weight",
+                    "value.weight",
+                    "f_proj.weight",
+                    "b_proj.weight",
+                    "w_proj.weight",
+                    "g_proj.weight",
+                ),
+                "core.conv1d.weight": (
+                    "q_conv1d.weight",
+                    "k_conv1d.weight",
+                    "v_conv1d.weight",
+                ),
+            }
+            targets = {n: dst for dst, names in groups.items() for n in names}
             parts = {}
             for name, weight in weights:
-                if name not in names:
+                if name not in targets:
                     yield name, weight
-                elif name in parts:
-                    raise ValueError(f"Duplicate convolution weight {name}")
-                else:
-                    parts[name] = weight
-            if parts:
-                if len(parts) != 3:
-                    raise ValueError(
-                        f"Missing convolution weights {set(names) - parts.keys()}"
-                    )
-                yield "core.conv1d.weight", torch.cat([parts[n] for n in names])
+                    continue
+                if name in parts:
+                    raise ValueError(f"Duplicate GDN2 weight {name}")
+                parts[name] = weight
+            for target, names in groups.items():
+                missing = set(names) - parts.keys()
+                if missing:
+                    raise ValueError(f"Missing GDN2 weights {missing}")
+                yield target, torch.cat([parts[n] for n in names])
 
         return AutoWeightsLoader(self).load_weights(packed())
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        x = hidden_states
-        shape = (x.size(0), self.heads, self.dim)
-        g = F.softplus(self.f_proj(x).float() + self.dt_bias).view(shape)
-        g = -self.A_log.float().exp().unsqueeze(-1) * g
-        y = self.core(
-            self.query(x).view(shape),
-            self.key(x).view(shape),
-            self.value(x).view(shape),
-            g,
-            self.b_proj(x).sigmoid().view(shape),
-            self.w_proj(x).sigmoid().view(shape),
-        )
-        y = self.o_norm(y, self.g_proj(x).view(shape))
+        shape = (hidden_states.size(0), self.heads, self.dim)
+        packed = self.in_proj(hidden_states)
+        q, k, v = packed.chunk(7, dim=-1)[:3]
+        g, b, w, z = fused_gdn2_gates(packed, self.A_log, self.dt_bias)
+        y = self.core(q.view(shape), k.view(shape), v.view(shape), g, b, w)
+        y = self.o_norm(y, z)
         return self.o_proj(y.flatten(1))
