@@ -70,6 +70,7 @@ class UMBPStoreConnectorWorker:
         self._report_load_completions = False
         self._active_store_event = -1
         self._stats = UMBPStoreConnectorStats()
+        self._reported_live: dict[str, bool] = {}
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.layout is not None and self.layout.regions:
@@ -409,9 +410,41 @@ class UMBPStoreConnectorWorker:
         self._load_error_block_ids = set()
         return failed
 
+    def _live_counts(self) -> dict[str, dict[str, int]]:
+        """Jobs this worker has submitted and not yet reaped, by operation."""
+        loads = sum(len(jobs) for jobs in self._load_jobs.values())
+        batched = [len(batch.jobs) for batch in self._pending_stores]
+        stores = len(self._store_jobs) + sum(batched)
+        running_loads = running_stores = 0
+        if loads or stores:
+            running = getattr(self.runtime, "running_transfers", None)
+            if running is not None:
+                running_loads, running_stores = running()
+        return {
+            "load": {"in_flight": loads, "running": running_loads},
+            "store": {
+                "in_flight": stores,
+                "running": running_stores,
+                "backlog": len(batched),
+            },
+        }
+
     def get_kv_connector_stats(self) -> UMBPStoreConnectorStats | None:
-        if self._stats.is_empty():
+        live = self._live_counts()
+        # Report an operation while it has live jobs, and once more when it
+        # drains, so its gauges fall back to zero without a payload per step.
+        reported = {
+            operation: counts
+            for operation, counts in live.items()
+            if any(counts.values()) or self._reported_live.get(operation)
+        }
+        if self._stats.is_empty() and not reported:
             return None
+        for operation, counts in reported.items():
+            self._stats.record(operation, **counts)
+        self._reported_live = {
+            operation: any(counts.values()) for operation, counts in live.items()
+        }
         result = UMBPStoreConnectorStats(data=dict(self._stats.data))
         self._stats.reset()
         return result

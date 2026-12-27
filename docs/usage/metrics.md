@@ -81,6 +81,22 @@ Caveats to keep in mind when interpreting them:
 
 --8<-- "gen:metrics-simple-kv-offload"
 
+## UMBP Store Connector Metrics
+
+These metrics are exposed when the `UMBPStoreConnector` KV connector is
+configured. Each worker reports them once per engine step, and an engine's
+tensor-parallel ranks are summed before export.
+
+The `_total` counters cover objects a transfer carried; the job gauges count
+transfer jobs, each of which carries one or more objects. A job counts as in
+flight from submission until the worker observes its completion, so
+`jobs_in_flight` minus `jobs_running` is the jobs waiting for a thread of the
+runtime's transfer pool. These gauges appear on the connector's first
+transfer and read zero while it is idle; they are not reported in the
+periodic `KV Transfer metrics` log line, which sums over a logging interval.
+
+--8<-- "gen:metrics-umbp"
+
 ## Offloading Connector Metrics
 
 The `OffloadingConnector` metrics (`vllm:kv_offload_*`) are described in the KV

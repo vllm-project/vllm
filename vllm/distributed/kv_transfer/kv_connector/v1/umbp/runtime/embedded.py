@@ -790,6 +790,12 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             return job
         return self.wait(job)
 
+    def running_transfers(self) -> tuple[int, int]:
+        # A job holds a deadline from the moment a transfer thread picks it up,
+        # so the jobs still queued for a thread are the ones without one.
+        with self._job_lock:
+            return len(self._load_deadlines), len(self._store_deadlines)
+
     def take_evicted_keys(self) -> Sequence[str]:
         return ()
 

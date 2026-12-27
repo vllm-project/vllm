@@ -31,6 +31,10 @@ METRIC_SOURCE_FILES = [
         "path": "vllm/v1/simple_kv_offload/metrics.py",
         "key": "metrics-simple-kv-offload",
     },
+    {
+        "path": "vllm/distributed/kv_transfer/kv_connector/v1/umbp/stats.py",
+        "key": "metrics-umbp",
+    },
     {"path": "vllm/v1/metrics/perf.py", "key": "metrics-mfu"},
 ]
 
