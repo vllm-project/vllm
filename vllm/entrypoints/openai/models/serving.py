@@ -39,9 +39,11 @@ class OpenAIModelRegistry:
         self,
         model_config: ModelConfig,
         base_model_paths: list[BaseModelPath],
+        skip_model_name_validation: bool = False,
     ) -> None:
         self.model_config = model_config
         self.base_model_paths = base_model_paths
+        self.skip_model_name_validation = skip_model_name_validation
         self.lora_requests: dict[str, LoRARequest] = {}
 
     def model_name(self, lora_request: LoRARequest | None = None) -> str:
@@ -95,6 +97,7 @@ class OpenAIServingModels:
         base_model_paths: list[BaseModelPath],
         *,
         lora_modules: list[LoRAModulePath] | None = None,
+        skip_model_name_validation: bool = False,
     ):
         super().__init__()
 
@@ -105,6 +108,7 @@ class OpenAIServingModels:
 
         self.engine_client = engine_client
         self.base_model_paths = base_model_paths
+        self.skip_model_name_validation = skip_model_name_validation
 
         self.static_lora_modules = lora_modules
         self.lora_requests: dict[str, LoRARequest] = {}

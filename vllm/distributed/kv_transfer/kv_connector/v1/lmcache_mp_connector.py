@@ -156,8 +156,7 @@ if TYPE_CHECKING:
         PromMetricT,
     )
     from vllm.forward_context import ForwardContext
-    from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -869,8 +868,6 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
                 else 0
             )
 
-            # GPU block pool reference
-            self._gpu_block_pool: BlockPool | None = None
             # Boundary-state blocks pinned for each request's unfull-chunk
             # stores, released once the request's stores finish.
             self._pinned_boundary_state_blocks: dict[str, list[int]] = {}
@@ -1375,14 +1372,13 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
 
         return self.scheduler_adapter.reset_cache()
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
-        """Bind GPU block pool so that we can touch blocks during stores.
-        Called by Scheduler after kv_cache_manager is ready."""
-        if self.role == KVConnectorRole.SCHEDULER:
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        """Bind KV cache manager so we can pin blocks during stores."""
+        self._kv_cache_manager = kv_cache_manager
+        if self.role == KVConnectorRole.SCHEDULER and self.lazy_offload:
             logger.info("Bind GPU block pool in LMCacheMPConnector scheduler")
-            self._gpu_block_pool = gpu_block_pool
-            if self.lazy_offload:
-                self._lazy_offload_manager.bind_block_pool(gpu_block_pool)
+            # External lmcache LazyOffloadManager expects a Python BlockPool.
+            self._lazy_offload_manager.bind_block_pool(kv_cache_manager.block_pool)
 
     def get_num_new_matched_tokens(
         self,
@@ -2264,11 +2260,11 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
 
         """
         boundary_state_blocks: dict[int, dict[int, int]] = {}
-        pool = self._gpu_block_pool
+        kv_cache_manager = self._kv_cache_manager
         if self._boundary_state_groups:
             block_state = scheduler_output.kv_connector_block_state
-            # Without the pool a boundary-state block cannot be pinned.
-            if block_state is None or pool is None:
+            # Without the cache manager a boundary-state block cannot be pinned.
+            if block_state is None or kv_cache_manager is None:
                 return
             for group, block_id, boundary in block_state.boundary_state_offloads.get(
                 tracker.request_id, ()
@@ -2285,10 +2281,8 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             boundary_state_blocks,
             self._boundary_state_groups,
         ):
-            if pool is not None and boundary_state_block_ids:
-                pool.touch(
-                    [pool.blocks[block_id] for block_id in boundary_state_block_ids]
-                )
+            if kv_cache_manager is not None and boundary_state_block_ids:
+                kv_cache_manager.touch_block_ids(boundary_state_block_ids)
                 self._pinned_boundary_state_blocks.setdefault(
                     tracker.request_id, []
                 ).extend(boundary_state_block_ids)
@@ -2303,9 +2297,8 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
 
         """
         block_ids = self._pinned_boundary_state_blocks.pop(request_id, [])
-        if block_ids and self._gpu_block_pool is not None:
-            pool = self._gpu_block_pool
-            pool.free_blocks([pool.blocks[block_id] for block_id in block_ids])
+        if block_ids and self._kv_cache_manager is not None:
+            self._kv_cache_manager.free_block_ids(block_ids)
 
 
 # At module load time, prefer the external LMCacheMPConnector shipped with the

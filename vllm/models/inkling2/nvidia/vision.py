@@ -36,10 +36,7 @@ _PROCESSOR_CLIP_STD = (0.26862954, 0.2613026, 0.2757771)
 class _SM120Linear(nn.Linear):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Keep the accumulation order independent of encoder graph padding.
-        out = linear_k_groups(x, self.weight)
-        if self.bias is not None:
-            out = out + self.bias.float()
-        return out.to(x.dtype)
+        return linear_k_groups(x, self.weight, x.dtype, self.bias)
 
 
 def _linear(in_features: int, out_features: int, bias: bool = True) -> nn.Linear:

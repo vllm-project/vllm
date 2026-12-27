@@ -19,9 +19,11 @@ import pytest
 
 import vllm.v1.kv_offload.tiering.manager as tiering_manager
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     LookupResult,
     Medium,
     OffloadingManager,
+    OffloadingParent,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
@@ -37,8 +39,10 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    PendingPromotion,
     TieringOffloadingManager,
 )
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from .test_tiering_offloading import _mock_mmap_region
 
@@ -369,7 +373,7 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
 
 
 class _HitTier(_FakeTier):
-    """Second tier whose lookup HITs, so the parent queues a promotion."""
+    """Second tier whose lookup HITs, so a parent claim queues a promotion."""
 
     tolerates_off_thread_polling: ClassVar[bool] = False
 
@@ -380,7 +384,7 @@ class _HitTier(_FakeTier):
 class _PromotingTier(_FakeTier):
     """Opted-in tier that serves a peer lookup through its parent.
 
-    The parent lookup excludes this tier and lands on _HitTier, so the
+    The parent claim excludes this tier and lands on _HitTier, so the
     tiering manager queues a promotion in _pending_load_submissions, which
     only on_schedule_end() flushes.
     """
@@ -397,7 +401,7 @@ class _PromotingTier(_FakeTier):
         ctx = ReqContext(req_id="peer")
         parent.on_new_request(ctx)
         assert parent.lookup(key, ctx) is LookupResult.HIT_PENDING
-        # Lookup already queued the promotion; the claim reports it pending.
+        # Discovery never promotes; the claim queues the promotion.
         claim = parent.claim_hits([key], ctx)
         assert claim.pending_keys == [key]
         self.promoted.set()
@@ -424,7 +428,7 @@ def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
     """With more than one secondary tier, a polled tier must keep the engine
     stepping even when idle.
 
-    A tier-poll round can serve a peer whose lookup promotes a chunk out of
+    A tier-poll round can serve a peer whose claim promotes a chunk out of
     another secondary tier. poll_tiers() never flushes promotions and only a
     scheduler step collects their completions, so if the engine parked it would
     never take that step and the load would strand. has_pending_work() is
@@ -779,3 +783,170 @@ def test_lock_defaults_to_no_op():
     cpu = CPUOffloadingManager(num_chunks=4)
     with cpu.lock, cpu.lock:
         pass
+
+
+class _RecordingParent(OffloadingParent):
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+
+    def refresh_request(self, req_id: str) -> None:
+        self.requests.append(req_id)
+
+
+def test_tier_request_lookup_reaches_offloading_parent():
+    """A tier's signal is issued once and stays issued for later flushes."""
+    parent = _RecordingParent()
+    manager, tier = _make_manager(
+        threading.Lock(), offloading_parent=parent, tier_poll_interval_s=0
+    )
+    try:
+        manager.on_new_request(ReqContext(req_id="req-1"))
+        manager._tier_parents[tier].refresh_request("req-1")
+        manager._process_ready_lookups()
+        assert parent.requests == ["req-1"]
+
+        # No new signal: the issued id is flushed again but not re-run.
+        manager._process_ready_lookups()
+        assert parent.requests == ["req-1"]
+    finally:
+        manager.shutdown()
+
+
+class _SubmitTier(_FakeTier):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.submitted: list = []
+
+    def submit_load(self, job_metadata) -> None:
+        self.submitted.append(job_metadata)
+
+
+def test_scheduler_drain_defers_flush_to_step_end():
+    """Scheduler-side retries queue promotions but leave submission to the
+    step-end flush, which runs after unscheduled pins are released."""
+    parent = _RecordingParent()
+    manager, tier = _make_manager(
+        threading.Lock(),
+        tier_cls=_SubmitTier,
+        offloading_parent=parent,
+        tier_poll_interval_s=0,
+    )
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        manager._pending_load_submissions[0] = {
+            "req-1": PendingPromotion(req_context=ctx, keys=[OffloadKey(b"k")])
+        }
+        manager._tier_parents[tier].refresh_request("req-1")
+
+        manager._process_ready_lookups()
+        assert parent.requests == ["req-1"]
+        assert tier.submitted == []
+
+        manager._flush_pending_promotions()
+        assert len(tier.submitted) == 1
+    finally:
+        manager.shutdown()
+
+
+def test_commit_hits_pins_readable_keys():
+    """A commit pins resident keys so its own promotions cannot evict them."""
+    manager, _ = _make_manager(threading.Lock(), tier_poll_interval_s=0)
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        key = OffloadKey(b"k")
+        write = manager.primary_tier.prepare_write([key], {}, ctx)
+        assert write is not None
+        manager.primary_tier.complete_write(write.keys_to_store, {}, ctx, True)
+        assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
+
+        committed = manager.commit_hits([key], [16], ctx)
+        assert committed == CommittedHits({key: CacheHitSource.HOST}, readable=True)
+        assert key in manager._req_state["req-1"].commit_pins
+
+        manager.commit_hits((), (), ctx)
+    finally:
+        manager.shutdown()
+
+
+class _FailingSubmitTier(_FakeTier):
+    def submit_load(self, job_metadata) -> None:
+        raise RuntimeError("submit failed")
+
+
+class _MaterializingFailingSubmitTier(_FakeTier):
+    def submit_load(self, job_metadata) -> None:
+        assert job_metadata.materialize()
+        raise RuntimeError("submit failed after materialize")
+
+
+def test_failed_submit_drops_batch_and_marks_request():
+    """A failing submit does not leave a phantom in-flight promotion."""
+    manager, _ = _make_manager(
+        threading.Lock(), tier_cls=_FailingSubmitTier, tier_poll_interval_s=0
+    )
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        key = OffloadKey(b"k")
+        manager._queue_promotion(0, key, None, ctx)
+        assert key in manager._inflight_promotion_keys
+
+        with pytest.raises(RuntimeError):
+            manager._flush_pending_promotions()
+
+        assert key not in manager._inflight_promotion_keys
+        assert "req-1" in manager._promotion_failed_requests
+        assert not manager._pending_load_submissions
+    finally:
+        manager.shutdown()
+
+
+def test_failed_submit_after_materialize_releases_primary_write():
+    """A submit that raises after materializing fails its primary write."""
+    manager, _ = _make_manager(
+        threading.Lock(),
+        tier_cls=_MaterializingFailingSubmitTier,
+        tier_poll_interval_s=0,
+    )
+    primary = manager.primary_tier
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        manager._queue_promotion(0, OffloadKey(b"k"), 16, ctx)
+
+        with pytest.raises(RuntimeError):
+            manager._flush_pending_promotions()
+
+        assert primary.get_num_available_chunks() == 8
+        assert primary._num_write_pending_chunks == 0
+        assert manager._metrics._tier_states[0].primary_write_chunk_count == 0
+    finally:
+        manager.shutdown()
+
+
+def test_poll_tiers_flushes_refresh_batch_immediately():
+    """The tier-poll path submits a refresh's promotions before the next step."""
+    parent = _RecordingParent()
+    manager, tier = _make_manager(
+        threading.Lock(),
+        tier_cls=_SubmitTier,
+        offloading_parent=parent,
+        tier_poll_interval_s=0,
+    )
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        manager._pending_load_submissions[0] = {
+            "req-1": PendingPromotion(req_context=ctx, keys=[OffloadKey(b"k")])
+        }
+        manager._tier_parents[tier].refresh_request("req-1")
+
+        with manager.lock:
+            manager.poll_tiers()
+
+        assert parent.requests == ["req-1"]
+        assert len(tier.submitted) == 1
+    finally:
+        manager.shutdown()

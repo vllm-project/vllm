@@ -121,8 +121,7 @@ class DecodeConfig:
     cache_dtypes: CacheDtypes
     # Rows a request occupies in a decode step: 1 + the DSpark draft tokens.
     query_len: int
-    # Tune the executor's FlashInfer GEMMs at build
-    # (kernel_config.enable_flashinfer_autotune is not False).
+    # Tune the executor's FlashInfer GEMMs at build.
     autotune: bool
     # Compile the executor's JIT kernels for every row count at build.
     jit_warmup: bool
@@ -208,8 +207,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         ),
         "FULL CUDA graphs for decode batches only (FULL_AND_PIECEWISE or "
         "FULL_DECODE_ONLY)": (
-            cudagraph_mode is not None
-            and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         ),
         f"a CUDA graph capture size of at most {max_rows(query_len)} rows "
@@ -294,7 +292,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     return DecodeConfig(
         cache_dtypes=dtypes,
         query_len=query_len,
-        autotune=kernel.enable_flashinfer_autotune is not False,
+        autotune=kernel.enable_flashinfer_autotune,
         jit_warmup=bool(kernel.enable_jit_warmup),
         step_rows=step_rows,
     )

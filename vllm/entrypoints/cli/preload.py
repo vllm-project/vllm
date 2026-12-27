@@ -278,7 +278,7 @@ class PreloadSubcommand(CLISubcommand):
             "warmup caches (e.g. 'mooncake', connected via "
             "MOONCAKE_CONFIG_PATH). The local disk cache is always the "
             "first tier; these add shared tiers that reads fall back to "
-            "and tuned tables are published to.",
+            "and tuned tables and compiled caches are published to.",
         )
 
     @staticmethod
@@ -298,7 +298,8 @@ class PreloadSubcommand(CLISubcommand):
         # Warmup context for flashinfer autotune.
         usage_context = (
             UsageContext.OPENAI_API_SERVER
-            if engine_args.kernel_config.enable_flashinfer_autotune is not False
+            if engine_args.enable_flashinfer_autotune is not False
+            and engine_args.kernel_config.enable_flashinfer_autotune is not False
             else None
         )
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
