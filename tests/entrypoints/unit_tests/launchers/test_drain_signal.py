@@ -59,3 +59,24 @@ async def test_drain_signal_marks_draining_and_keeps_serving():
         app.state.server.should_exit = True
         shutdown_coro = await asyncio.wait_for(task, timeout=10)
         shutdown_coro.close()
+
+
+def test_rust_frontend_start_draining_sends_sigusr1(monkeypatch):
+    from vllm.v1.utils import RustFrontendProcessManager
+
+    class _Proc:
+        pid = 4242
+
+        def is_alive(self):
+            return True
+
+    manager = RustFrontendProcessManager.__new__(RustFrontendProcessManager)
+    manager.processes = [_Proc()]
+    sent = []
+    monkeypatch.setattr(
+        "vllm.v1.utils.os.kill", lambda pid, sig: sent.append((pid, sig))
+    )
+
+    manager.start_draining()
+
+    assert sent == [(4242, signal.SIGUSR1)]

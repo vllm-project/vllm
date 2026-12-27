@@ -23,7 +23,7 @@ use self::cli::{
     ArgsJsonError, FrontendArgs, RenderArgs, ServeArgs, frontend_ipc_handshake_address,
 };
 pub use self::cli::{FrontendCommand, ListenerArgs, ServerArgs, StructuredOutputsConfig};
-use crate::process::{execute, raise_nofile_limit, shutdown_signal};
+use crate::process::{drain_signal, execute, raise_nofile_limit, shutdown_signal};
 
 /// Reason that caused a managed `serve` session to stop.
 #[derive(Debug)]
@@ -77,7 +77,11 @@ async fn run_frontend(args: FrontendArgs) -> Result<()> {
         };
         return dry_run::report(outcome);
     }
-    args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
+    args.into_config()?
+        .into_server(model_registry())
+        .with_drain_signal(drain_signal())
+        .serve(shutdown_signal())
+        .await
 }
 
 /// Launch the managed Python engine, unless generation runs elsewhere, and

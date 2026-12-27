@@ -408,6 +408,41 @@ async fn engine_core_config_selects_routes_and_services() {
     }
 }
 
+/// When the launcher has sent its drain signal, engine death is expected: the
+/// frontend keeps answering until the shutdown signal and exits cleanly, even
+/// under `--shutdown-timeout 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drained_engine_exit_keeps_serving_until_shutdown() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.shutdown_timeout = Duration::ZERO;
+    let (llm, shut_down) = TestLlm::tracked();
+    let shutdown = CancellationToken::new();
+    let drain = CancellationToken::new();
+    drain.cancel();
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .with_drain_signal(drain)
+            .serve(shutdown.clone()),
+    );
+
+    assert_eq!(
+        status_over_unix(&socket, "GET", "/health_generate", "").await,
+        503
+    );
+    assert!(!shut_down.load(Ordering::SeqCst));
+
+    shutdown.cancel();
+    server.await.expect("join server").expect("serve");
+    assert!(shut_down.load(Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
     let cache = MmProcessorShmCache::create(MmCacheConfig {
