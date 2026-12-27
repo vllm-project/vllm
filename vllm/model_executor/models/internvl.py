@@ -942,7 +942,10 @@ class InternVLChatModel(
     # -- SupportsEncoderCudaGraph protocol methods --
 
     def get_encoder_cudagraph_config(self):
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         return EncoderCudaGraphConfig(
             modalities=["image", "video"],
@@ -951,6 +954,11 @@ class InternVLChatModel(
             # buffer is pixel_values_flat itself.
             buffer_keys=["pixel_values_flat"],
             out_hidden_size=self.config.text_config.hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.num_image_token,
+                )
+            },
         )
 
     def get_input_modality(

@@ -117,12 +117,20 @@ class LlamaNemotronVLChatModel(
         raise ValueError("Only image modality is supported")
 
     def get_encoder_cudagraph_config(self):
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         return EncoderCudaGraphConfig(
             modalities=["image"],
             buffer_keys=["pixel_values_flat"],
             out_hidden_size=self.config.get_text_config().hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.num_image_token,
+                )
+            },
         )
 
     def get_encoder_cudagraph_budget_range(

@@ -649,7 +649,9 @@ class CompilationConfig:
     If empty (default), generated over the model's budget range: quarter-octave
     steps up to 1024 tokens, steps of 128 up to 2560, then 1/8-octave steps,
     up to `encoder_cudagraph_max_token_budget`.
-    User-provided values override auto-inference.
+    User-provided values override auto-inference. For some models with
+    fixed-size image tiles, such as Llama 4 and InternVL, budgets are instead
+    whole numbers of tiles and only the largest user-provided value is used.
     Example: [2048, 4096, 8192, 13824]"""
 
     encoder_cudagraph_max_token_budget: int | None = 5120
