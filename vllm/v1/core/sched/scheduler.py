@@ -3383,19 +3383,19 @@ class Scheduler(SchedulerInterface):
             return
         self._last_reap = now
         cutoff = now - timeout
-        expired = [
-            request
-            for queue in (
-                self.waiting,
-                self.kv_holding_waiting,
-                self.async_kv_waiting,
-            )
-            for request in queue
-            if request.status == RequestStatus.WAITING
-            and request.num_computed_tokens == 0
-            and request.waiting_since is not None
-            and request.waiting_since < cutoff
-        ]
+        expired: list[Request] = []
+        oldest = cutoff
+        for queue in (self.waiting, self.kv_holding_waiting, self.async_kv_waiting):
+            for request in queue:
+                waiting_since = request.waiting_since
+                if (
+                    request.status == RequestStatus.WAITING
+                    and request.num_computed_tokens == 0
+                    and waiting_since is not None
+                    and waiting_since < cutoff
+                ):
+                    expired.append(request)
+                    oldest = min(oldest, waiting_since)
         if not expired:
             return
         shown = ", ".join(request.request_id for request in expired[:5])
@@ -3405,7 +3405,7 @@ class Scheduler(SchedulerInterface):
             "%.1fs: %s%s",
             len(expired),
             timeout,
-            max(now - request.waiting_since for request in expired),
+            now - oldest,
             shown,
             ", ..." if len(expired) > 5 else "",
         )
