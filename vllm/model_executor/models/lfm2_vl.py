@@ -21,7 +21,7 @@ from transformers.models.lfm2_vl.image_processing_lfm2_vl import (
 from typing_extensions import Buffer
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.config.multimodal import ImageDummyOptions, MultiModalDummyOptions
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
@@ -104,14 +104,25 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None}
 
-    def get_image_size_with_most_features(self) -> ImageSize:
+    def get_image_size_with_most_features(
+        self, overrides: ImageDummyOptions | None = None
+    ) -> ImageSize:
         processor = self.get_image_processor()
-        max_image_tokens = processor.max_image_tokens
-        encoder_patch_size = processor.encoder_patch_size
-        downsample_factor = processor.downsample_factor
-        max_pixels = max_image_tokens * (encoder_patch_size**2) * (downsample_factor**2)
-        side = int(math.sqrt(max_pixels))
-        return ImageSize(width=side, height=side)
+        if overrides is not None and (overrides.width or overrides.height):
+            # Large enough on both sides for the overrides to take effect.
+            side = processor.tile_size * processor.max_tiles
+            return ImageSize(width=side, height=side)
+
+        # `max_image_tokens` only bounds a single tile or the thumbnail. A strip
+        # this wide is split into `max_tiles` tiles, and its thumbnail still gets
+        # exactly `max_image_tokens` tokens.
+        factor = processor.encoder_patch_size * processor.downsample_factor
+        # Just large enough to exceed `max_pixels_tolerance`, so that it is split.
+        scale = int(math.sqrt(processor.max_pixels_tolerance)) + 1
+        return ImageSize(
+            width=processor.max_image_tokens * factor * scale,
+            height=factor * scale,
+        )
 
     def _is_image_too_large(
         self,
@@ -348,14 +359,17 @@ class Lfm2VLDummyInputsBuilder(BaseDummyInputsBuilder[Lfm2VLProcessingInfo]):
         mm_counts: Mapping[str, int],
         mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        target_width, target_height = self.info.get_image_size_with_most_features()
+        image_overrides = mm_options.get("image")
+        target_width, target_height = self.info.get_image_size_with_most_features(
+            image_overrides
+        )
 
         return {
             "image": self._get_dummy_images(
                 width=target_width,
                 height=target_height,
                 num_images=mm_counts.get("image", 0),
-                overrides=mm_options.get("image"),
+                overrides=image_overrides,
             ),
         }
 
