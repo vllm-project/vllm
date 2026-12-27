@@ -1328,6 +1328,12 @@ def _split_mr_chunks(objects: AuxObjects, max_bytes: int) -> list[AuxObjects]:
     return chunks
 
 
+def _map_serialize(fn: Any, items: Sequence[Any], nbytes: int) -> list[Any]:
+    if len(items) >= _PARALLEL_OBJECT_MIN_COUNT and nbytes >= _PARALLEL_READ_MIN_BYTES:
+        return _pool_map_wait(_get_read_pool(), fn, items)
+    return [fn(item) for item in items]
+
+
 class AuxObjectWriter:
     """Write objects in the background, as safetensors with one array per
     field and a checksum (XXH3-64 when `xxhash` is installed, else CRC-32) of
@@ -1515,22 +1521,13 @@ class AuxObjectWriter:
             (fields, meta, slab_arr[off : off + cap])
             for (_, fields, meta), off, cap in zip(objects, offsets, caps, strict=True)
         ]
-        if (
-            len(work) >= _PARALLEL_OBJECT_MIN_COUNT
-            and _batch_nbytes(objects) >= _PARALLEL_READ_MIN_BYTES
-        ):
-            sizes_opt = _pool_map_wait(
-                _get_read_pool(),
-                lambda item: _serialize_object_to_slice(
-                    item[0], item[1], item[2], checksum_algo=algo
-                ),
-                work,
-            )
-        else:
-            sizes_opt = [
-                _serialize_object_to_slice(fields, meta, dst, checksum_algo=algo)
-                for fields, meta, dst in work
-            ]
+        sizes_opt = _map_serialize(
+            lambda item: _serialize_object_to_slice(
+                item[0], item[1], item[2], checksum_algo=algo
+            ),
+            work,
+            _batch_nbytes(objects),
+        )
         if not all(sz is not None for sz in sizes_opt):
             return None
         return _PreparedBatch(
@@ -1553,20 +1550,11 @@ class AuxObjectWriter:
             (slab := self._try_mr_slab(batch, objects, keys, slot, algo)) is not None
         ):
             return slab
-        if (
-            len(objects) >= _PARALLEL_OBJECT_MIN_COUNT
-            and _batch_nbytes(objects) >= _PARALLEL_READ_MIN_BYTES
-        ):
-            values = _pool_map_wait(
-                _get_read_pool(),
-                lambda obj: _serialize_object(obj[1], obj[2], checksum_algo=algo),
-                objects,
-            )
-        else:
-            values = [
-                _serialize_object(fields, meta, checksum_algo=algo)
-                for _, fields, meta in objects
-            ]
+        values = _map_serialize(
+            lambda obj: _serialize_object(obj[1], obj[2], checksum_algo=algo),
+            objects,
+            _batch_nbytes(objects),
+        )
         return _PreparedBatch(batch, None, keys, values=values)
 
     def _finish_send(self, prepared: _PreparedBatch) -> None:
