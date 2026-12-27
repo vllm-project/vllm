@@ -645,7 +645,9 @@ class P2PSession:
                 for bh in msg[LookupRespMsg.KEYS]
             ]
             hits = msg[LookupRespMsg.HITS]
-            self._client.on_lookup_resp(kv_request_id, keys, hits)
+            self._client.on_lookup_resp(
+                kv_request_id, keys, hits, msg.get(LookupRespMsg.ROUND_SEQ)
+            )
         elif msg_type == DisconnectMsg.TYPE:
             self._mark_dead("peer disconnected")
         else:

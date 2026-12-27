@@ -1603,6 +1603,49 @@ class TestLookupFlow:
             ([b"hB"], 1)
         ]
 
+    def test_answer_for_closed_round_does_not_resolve_reprobe(self):
+        """A lookup answered after a fetch closed its round must not resolve
+        the key's re-probe: the producer has not looked the key up in the new
+        round yet, and would hold a fetch for it until it times out."""
+        client, client_conn, _ = _make_session()
+        server, server_conn, _ = _make_session()
+        _activate(client, client_conn)
+        _activate(server, server_conn)
+        held, late = OffloadKey(b"hA"), OffloadKey(b"hB")
+        parent = FakeParent(stored={held: 0}, retry={late})
+
+        def to_server() -> None:
+            for msg in _sent_lookups(client_conn, 0):
+                server_conn.enqueue(msg)
+            client_conn._sent.clear()
+            server.poll()
+            _serve(server, parent)
+
+        def to_client() -> None:
+            for msg in _lookup_resps(server_conn):
+                client_conn.enqueue(msg)
+            server_conn._sent.clear()
+            client.poll()
+
+        for key in (held, late):
+            client.register_lookup("req-1", key)
+            client.flush_pending_lookups()
+        to_server()
+        to_client()
+        client.request_blocks(1, "req-1", [held], [0])
+        assert client.register_lookup("req-1", late) is None
+        client.flush_pending_lookups()
+
+        parent.retry.clear()
+        parent.stored[late] = 1
+        _serve(server, parent)
+        to_client()
+        assert client.register_lookup("req-1", late) is None
+
+        to_server()
+        to_client()
+        assert client.register_lookup("req-1", late) is True
+
     def test_cached_miss_holds_no_peer_state(self):
         """A carried-over MISS doesn't hold back the terminal empty fetch,
         and finishing the request drops it with the rest of its state."""
