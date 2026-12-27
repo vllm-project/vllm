@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -674,7 +675,22 @@ def test_max_audio_preprocess_workers_deprecated_env(
     assert any("VLLM_MAX_AUDIO_PREPROCESS_WORKERS" in m for m in caplog_vllm.messages)
 
 
-def test_max_audio_preprocess_workers_rejects_non_positive(serve_parser):
-    args = serve_parser.parse_args(args=["--max-audio-preprocess-workers", "0"])
+def test_max_audio_preprocess_workers_default(monkeypatch):
+    monkeypatch.delenv("VLLM_MAX_AUDIO_PREPROCESS_WORKERS", raising=False)
+    assert resolve_max_audio_preprocess_workers(None) == min(os.cpu_count() or 1, 2)
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "env"),
+    [
+        (["--max-audio-preprocess-workers", "0"], "5"),
+        ([], "0"),
+    ],
+)
+def test_max_audio_preprocess_workers_rejects_non_positive(
+    serve_parser, monkeypatch, cli_args, env
+):
+    monkeypatch.setenv("VLLM_MAX_AUDIO_PREPROCESS_WORKERS", env)
+    args = serve_parser.parse_args(args=cli_args)
     with pytest.raises(ValueError, match="--max-audio-preprocess-workers"):
         validate_parsed_serve_args(args)

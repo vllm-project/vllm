@@ -499,7 +499,10 @@ def resolve_max_audio_preprocess_workers(value: int | None) -> int:
         removal_version="v0.39.0",
         field_name="--max-audio-preprocess-workers",
     )
-    return envs.VLLM_MAX_AUDIO_PREPROCESS_WORKERS if value is None else value
+    workers = envs.VLLM_MAX_AUDIO_PREPROCESS_WORKERS if value is None else value
+    if workers < 1:
+        raise ValueError("Error: --max-audio-preprocess-workers must be at least 1.")
+    return workers
 
 
 def resolve_default_chat_template_kwargs(
@@ -659,9 +662,9 @@ def validate_parsed_serve_args(args: argparse.Namespace):
             "(0 disables keep-alive comments)."
         )
 
-    max_audio_preprocess_workers = getattr(args, "max_audio_preprocess_workers", None)
-    if max_audio_preprocess_workers is not None and max_audio_preprocess_workers < 1:
-        raise ValueError("Error: --max-audio-preprocess-workers must be at least 1.")
+    resolve_max_audio_preprocess_workers(
+        getattr(args, "max_audio_preprocess_workers", None)
+    )
 
     if getattr(args, "endpoint_plugin_stop_timeout", 1) <= 0:
         raise ValueError("Error: --endpoint-plugin-stop-timeout must be positive.")
