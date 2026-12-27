@@ -14,6 +14,7 @@ Generic MXFP4 wrapper/reference checks already live in
 """
 
 import importlib
+import importlib.util
 import warnings
 
 import pytest
@@ -26,6 +27,10 @@ from vllm.platforms.rocm import on_gfx950, on_rdna4
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
+)
+
+requires_flydsl = pytest.mark.skipif(
+    importlib.util.find_spec("flydsl") is None, reason="FlyDSL is not installed"
 )
 
 LLAMA_SHAPES = [
@@ -72,7 +77,10 @@ def _restore_rocm_env_state():
 
 def _assert_aiter_supported() -> None:
     from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm.platforms.rocm import get_cdna_version
 
+    if get_cdna_version() <= 2:
+        pytest.skip("aiter needs CDNA3 or newer")
     assert is_aiter_found_and_supported(), (
         "aiter is required on supported ROCm hardware for this test"
     )
@@ -811,6 +819,7 @@ def _make_dynamic_fp8_mxfp4_layer(packed, scales, backend):
 
 
 @pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+@requires_flydsl
 @pytest.mark.parametrize("shape", [(7, 70, 160), (73, 128, 1120)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -873,6 +882,7 @@ def test_rdna4_flydsl_fp8_matches_quark_emulation(shape, dtype, dynamic, dist_in
 
 
 @pytest.mark.skipif(not on_rdna4(), reason="requires ROCm RDNA4")
+@requires_flydsl
 @pytest.mark.parametrize(
     ("engine", "exponent_gap"),
     [("register", 28), ("hybrid", 28), ("register", 29)],
