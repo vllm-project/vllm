@@ -1382,6 +1382,10 @@ class FusedMoEConfig:
     has_hash_routing: bool = False
     # Routes are adjusted between routing and expert execution.
     require_decomposed_backend: bool = False
+    # Monolithic routing must ignore selections outside the local expert range.
+    require_partial_expert_execution: bool = False
+    # Monolithic routing must expose its selected logical expert IDs.
+    require_routing_replay_capture: bool = False
     shared_expert_prefix: str | None = None
 
     # When True, the MoE skips its final cross-rank all-reduce (and the separate
@@ -1408,6 +1412,9 @@ class FusedMoEConfig:
     # SituGLU parameters used by Kimi sit(u/v2) activations.
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
+
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
+    activation_clamped_relu2_limit: float | None = None
 
     max_capture_size: int = 0
 
@@ -1474,12 +1481,6 @@ class FusedMoEConfig:
                     f"model_type in {_AITER_MOE_A4W4_DSV4_VALIDATED_MODEL_TYPES}, "
                     f"got {model_type!r}. Unset this env var for this model."
                 )
-            if not rocm_aiter_ops.fused_moe_supports_quant_dtype_a():
-                raise ValueError(
-                    "VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1 needs an AITER build "
-                    "with fused_moe(quant_dtype_a=...) support "
-                    "(ROCm/aiter#5439+). Upgrade AITER or unset this env var."
-                )
             self.use_mxfp4_w4a4_dsv4 = True
 
         if self.use_mori_epv1_kernels:
@@ -1493,10 +1494,13 @@ class FusedMoEConfig:
             )
 
         if not self.is_act_and_mul and not (
-            current_platform.is_cuda_alike() or current_platform.is_xpu()
+            current_platform.is_cuda_alike()
+            or current_platform.is_xpu()
+            or current_platform.is_cpu()
         ):
             raise NotImplementedError(
-                "is_act_and_mul=False is supported only for CUDA, XPU and ROCm for now"
+                "is_act_and_mul=False is supported only for CUDA, XPU, ROCm and "
+                "CPU for now"
             )
 
     @property

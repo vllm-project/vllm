@@ -635,6 +635,28 @@ def test_limit_mm_per_prompt(
         )
 
 
+@pytest.mark.parametrize(
+    ("architectures", "error"),
+    [
+        (None, "Gemma4ForCausalLM"),
+        (["Gemma4ForCausalLM"], None),
+    ],
+)
+def test_checkpoint_without_vision_config(architectures, error):
+    """A text-only checkpoint (`vision_config: null`) fails at config time with
+    a pointer to the text-only architecture, and loads once overridden to it."""
+    hf_overrides = {"vision_config": None}
+    if architectures is not None:
+        hf_overrides["architectures"] = architectures
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            ModelConfig(GEMMA4_MODEL_ID, hf_overrides=hf_overrides)
+    else:
+        model_config = ModelConfig(GEMMA4_MODEL_ID, hf_overrides=hf_overrides)
+        assert model_config.architecture == "Gemma4ForCausalLM"
+
+
 # Regression guard for PR #43169 follow-up: the batched Gemma4 vision encoder
 # admitted ``chunk ~= 53`` on a 22 GiB L4 with a 26B AWQ model loaded,
 # allocating 2.43 GiB int64 inside
@@ -768,7 +790,6 @@ def test_ple_cache_follows_inputs_device(model_cls):
     model = object.__new__(model_cls)
     torch.nn.Module.__init__(model)
     model.per_layer_embeddings = torch.zeros(8, 2, 4, device="meta")
-    model._full_attn_layer_idxs = ()
     seen = []
 
     def backbone(*args, per_layer_inputs, **kwargs):

@@ -138,9 +138,17 @@ class _Experts:
 
 class _Case:
     """One TP share's weights, inputs and routing, plus `LargeStepMoE` built
-    the way the model builds it."""
+    the way the model builds it. `fold`: w13 as the fold-encoded copy that a
+    whole layer holds at TP8 on an MI300X (`weights942.folded`)."""
 
-    def __init__(self, tp: int, rows: int, seed: int, routing: str = "uniform"):
+    def __init__(
+        self,
+        tp: int,
+        rows: int,
+        seed: int,
+        routing: str = "uniform",
+        fold: bool = False,
+    ):
         _flydsl()
         from vllm.models.deepseek_v41.amd.largestep.moe import LargeStepMoE
         from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
@@ -149,10 +157,10 @@ class _Case:
         g = torch.Generator(device=dev).manual_seed(seed)
         self.tp, self.rows, self.inter = tp, rows, 2304 // tp
         self.w13, self.w13_s, self.w2, self.w2_s = _plain_weights(self.inter, dev, g)
-        copies = moe_copies(
-            self.w13.clone(), self.w13_s, self.w2.clone(), self.w2_s, self.inter
+        self.copies = moe_copies(
+            self.w13.clone(), self.w13_s, self.w2.clone(), self.w2_s, self.inter, fold
         )
-        self.block = LargeStepMoE(_Experts(copies), tp, dev)
+        self.block = LargeStepMoE(_Experts(self.copies), tp, dev)
         self.x = (torch.randn(rows, HID, generator=g, device=dev) * 0.5).to(
             torch.bfloat16
         )
@@ -170,6 +178,9 @@ def test_block_matches_fp64_reference(tp: int, rows: int, routing: str):
     stages, combine, shared scratch) against the float64 reference."""
     c = _Case(tp, rows, seed=1000 + rows + tp, routing=routing)
     got = c.block(c.x, c.topk, c.tw)
+    # A launcher still holding None recompiles on every call (178 ms a step).
+    for name in ("sort", "qx", "ug", "qh", "down", "combine"):
+        assert getattr(getattr(c.block, name), "_cf", None) is not None
     torch.accelerator.synchronize()
     want = R.routed_fp64(c.x, c.w13, c.w13_s, c.w2, c.w2_s, c.topk, c.tw, c.inter)
     assert torch.isfinite(got).all()
@@ -204,6 +215,44 @@ def test_block_padding_rows_change_nothing(tp: int, rows: int, pad: int):
     got = c.block(xp, ids, wts)
     torch.accelerator.synchronize()
     assert torch.equal(got[:rows], want)
+
+
+@needs_gfx942
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(43, id="M43-min"),
+        pytest.param(144, id="M144-24req"),
+        pytest.param(256, id="M256-max"),
+    ],
+)
+def test_block_on_the_folded_copy_is_bit_exact(rows: int):
+    """At TP8 on an MI300X a whole layer's w13 is the fold-encoded copy its K2
+    reads (`weights942.fold_copy`). The block on that copy gives the plain
+    copy's output bit for bit."""
+    cases = [_Case(8, rows, seed=6000 + rows, routing="skewed", fold=f) for f in (0, 1)]
+    plain, folded = (c.block(c.x, c.topk, c.tw).clone() for c in cases)
+    torch.accelerator.synchronize()
+    assert torch.isfinite(plain).all() and plain.abs().max() > 0
+    assert torch.equal(folded, plain)
+
+
+@needs_gfx942
+def test_block_tells_the_w13_copies_apart():
+    """The block takes its stage 1 kernel from the w13 copy it is given
+    (`weights942.moe_copies`): the fold ug for a copy with fold bases, the
+    plain ug for one without. The fold ug reads the bases past the codes, so
+    bases that are not there are refused."""
+    from vllm.models.deepseek_v41.amd.largestep.moe import LargeStepMoE
+    from vllm.models.deepseek_v41.amd.largestep.moe_ug import build_moe_ug
+
+    plain, folded = (_Case(8, 48, seed=7000, fold=f) for f in (0, 1))
+    assert plain.block.ug is build_moe_ug(8)
+    assert folded.block.ug is build_moe_ug(8, fold=True)
+    assert plain.block.ug is not folded.block.ug
+    *copies, bases = folded.copies
+    with pytest.raises(ValueError, match="fold bases"):
+        LargeStepMoE(_Experts((*copies, bases.clone())), 8, folded.dev)
 
 
 @needs_gfx942

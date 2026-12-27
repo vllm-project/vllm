@@ -421,18 +421,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
                 fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
             ),
         )
-        if defer:
-            self._run_post_gemm2_hook(
-                convert_flashinfer_moe_output(
-                    flashinfer_output,
-                    do_finalize=False,
-                    num_tokens=topk_ids.shape[0],
-                    top_k=self.topk,
-                ),
-                output,
-            )
-            return None
-        if output is not None:
+        if output is not None and not defer:
             return None
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
@@ -441,6 +430,10 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             top_k=self.topk,
         )
         assert isinstance(routed_output, UnfinalizedMoEOutput)
+        routed_output.topk_ids = topk_ids
+        if defer:
+            self._run_post_gemm2_hook(routed_output, output)
+            return None
         return routed_output
 
     def apply(
@@ -512,7 +505,15 @@ class TrtLlmNvFp4ExpertsMonolithic(
 ):
     """Monolithic version of the kernel (router + experts)."""
 
-    def supports_routing_replay_capture(self) -> bool:
+    # Whether `post_gemm2_hook` reads each route's expert id.
+    include_topk_ids: bool = False
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     @staticmethod
@@ -591,6 +592,11 @@ class TrtLlmNvFp4ExpertsMonolithic(
 
         num_tokens = hidden_states.shape[0]
         hooked = self._uses_post_gemm2_hook(num_tokens)
+        include_topk_ids = hooked and self.include_topk_ids
+        if include_topk_ids and routing_replay_out is None:
+            routing_replay_out = torch.empty(
+                (num_tokens, self.topk), dtype=torch.int16, device=hidden_states.device
+            )
         # The runner divides by the token count on the host, so an idle rank's
         # dummy 0-token forward has to keep the finalized (empty) form.
         defer = hooked or self.moe_config.should_defer_moe_finalize(num_tokens)
@@ -638,6 +644,10 @@ class TrtLlmNvFp4ExpertsMonolithic(
             num_tokens=num_tokens,
             top_k=self.topk,
         )
+        if include_topk_ids:
+            assert isinstance(routed_output, UnfinalizedMoEOutput)
+            assert routing_replay_out is not None
+            routed_output.topk_ids = routing_replay_out[:num_tokens]
         if hooked:
             return self._run_post_gemm2_hook(routed_output)
         return routed_output
