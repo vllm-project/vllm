@@ -109,7 +109,9 @@ build_xpu_image() {
     return
   fi
 
-  if [[ ${BUILDKITE_BRANCH:-} == add_dpclang_nightly ]]; then
+  if [[ ${BUILDKITE_BRANCH:-} == add_dpclang_nightly ||
+        ( ${BUILDKITE_BRANCH:-} == wendyliu235:add_dpclang_nightly &&
+          ${BUILDKITE_PULL_REQUEST:-} == 78196 ) ]]; then
     build_dpclang_image
     return
   fi
