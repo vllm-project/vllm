@@ -64,6 +64,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
     HiSparseDeviceManager,
     HiSparseHostManager,
@@ -3232,6 +3233,7 @@ def _make_hybrid_kv_cache_config(
             - "dflash": draft window with two speculative tokens
             - "dflash_large": the same with window=4*block_size
             - "mamba": MambaSpec in prefix-caching ("align") mode
+            - "chunked": chunked local attention with chunk=4*block_size
 
     """
     spec_map = {
@@ -3276,6 +3278,9 @@ def _make_hybrid_kv_cache_config(
             shapes=((1, 1),),
             dtypes=(torch.float32,),
             enable_prefix_caching=True,
+        ),
+        "chunked": lambda: ChunkedLocalAttentionManager.layer_config(
+            spec_map["full"](), attention_chunk_size=4 * block_size
         ),
     }
 
@@ -8643,6 +8648,24 @@ def test_sparse_prefill_shares_prefix_within_window():
     # The retained window also covers the shorter prefix in the same batch.
     other = make_request("other", list(range(32)) + [99], 16, sha256)
     assert manager.get_computed_blocks(other)[1] == 32
+
+
+@pytest.mark.parametrize("enable_snapshot_cache,expected", [(False, 96), (True, 192)])
+def test_chunked_local_attention_indexes_every_boundary(
+    enable_snapshot_cache, expected
+):
+    """Losing the snapshot at the prompt end keeps the earlier ones."""
+    manager = _make_hybrid_manager(
+        ["full", "chunked"],
+        retention_interval=0,
+        enable_snapshot_cache=enable_snapshot_cache,
+    )
+    prompt = list(range(192))
+    _run_finished_request(manager, make_request("0", prompt, 16, sha256), [192])
+
+    _allocate_past_uncached_blocks(manager.block_pool, 12)
+    probe = make_request("1", prompt + [999], 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == expected
 
 
 def test_per_group_hits_with_dcp_sharded_attention():

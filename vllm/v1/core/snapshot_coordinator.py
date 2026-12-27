@@ -16,7 +16,7 @@ from vllm.v1.core.prefix_cache_lookup import (
     find_shared_prefix,
     lookup_limited_context,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
 from vllm.v1.core.snapshot_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import KVCacheConfig, prefix_lookup_groups
@@ -45,7 +45,9 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             g._replace(block_size=self.group_block_sizes[g.group_ids[0]])
             for g in prefix_lookup_groups(kv_cache_config.kv_cache_groups)
         ]
-        if not any(g.manager_cls.supports_sparse_retention for g in groups):
+        # Other groups cache every block, so index every boundary.
+        sparse = (SlidingWindowManager, MambaManager)
+        if not any(issubclass(g.manager_cls, sparse) for g in groups):
             self.retention_interval = None
 
         full = [g for g in groups if g.manager_cls.requires_full_context]

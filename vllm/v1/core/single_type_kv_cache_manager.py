@@ -70,9 +70,6 @@ class SingleTypeKVCacheManager(ABC):
     # Every block from the start of the prefix is required at every hit.
     requires_full_context: ClassVar[bool] = False
 
-    # Sparse retention skips intermediate prefill blocks.
-    supports_sparse_retention: ClassVar[bool] = False
-
     # The remaining prefill can rebuild missing context. A shorter hit
     # never requires additional cached blocks for this group.
     can_refill_context: ClassVar[bool] = False
@@ -1121,8 +1118,6 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
-    supports_sparse_retention: ClassVar[bool] = True
-
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -2137,7 +2132,6 @@ class MambaManager(SingleTypeKVCacheManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
-    supports_sparse_retention: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
     @property
