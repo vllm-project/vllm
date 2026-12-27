@@ -282,7 +282,28 @@ def test_hisparse_write_back_and_prefix_restore(
 
         assert _num_hisparse_transfers(runner) > 0
         load_bytes = _offload_load_bytes()
+        saw_sync_restore = False
+        if sync_load_budget_bytes:
+            # A load alone could be an async fallback. The first forward needs
+            # the main KV restore in the same step as the sync indexer load.
+            connector = model_runner.kv_connector.kv_connector
+            bind_metadata = connector.bind_connector_metadata
+
+            def record_sync_restore(connector_metadata):
+                nonlocal saw_sync_restore
+                hisparse, offload = connector_metadata.metadata
+                if any(job.sync for job in offload.load_jobs.values()):
+                    assert any(t.is_restore for t in hisparse.command.page_transfers)
+                    saw_sync_restore = True
+                bind_metadata(connector_metadata)
+
+            monkeypatch.setattr(
+                connector, "bind_connector_metadata", record_sync_restore
+            )
+
         actual = runner.generate_greedy([target], max_tokens=8)
+        if sync_load_budget_bytes:
+            assert saw_sync_restore
         runner.generate_greedy([[42]], max_tokens=1)
 
         assert actual == expected
