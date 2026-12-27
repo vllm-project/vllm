@@ -1198,9 +1198,10 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
         builder, runner.vllm_config, runner.get_kv_cache_layer_configs()
     )
     # Capture uses zeroed dummy block tables, so every request reads and writes
-    # block 0 and one block is enough.
+    # block 0. The second block backs reads past block 0 under block-outermost
+    # layouts, as in `ExtensibleKVCache.min_committed_blocks`.
     minimal_config = builder.get_kv_cache_config_from_groups(
-        runner.vllm_config, kv_cache_groups, num_blocks=1
+        runner.vllm_config, kv_cache_groups, num_blocks=2
     )
 
     runner.initialize_kv_cache(minimal_config, is_profiling=True)
