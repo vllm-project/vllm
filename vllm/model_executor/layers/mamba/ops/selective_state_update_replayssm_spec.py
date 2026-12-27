@@ -435,20 +435,20 @@ def _replayssm_materialize_kernel(
     head x dim tile) work items. The active span is read here, so a step
     without prefix snapshots is one short launch."""
     num_m_blocks = tl.cdiv(dim, BLOCK_SIZE_M)
-    items_per_req = num_layers * num_tiles
-    num_items = (
-        replayssm_active_span(active_request_indices_ptr, num_reqs, ACTIVE_BLOCK)
-        * items_per_req
-    )
+    num_items = replayssm_active_span(
+        active_request_indices_ptr, num_reqs, ACTIVE_BLOCK
+    ) * (num_layers * num_tiles)
     for item in range(tl.program_id(axis=0), num_items, tl.num_programs(axis=0)):
-        pid_l = (item // num_tiles) % num_layers
-        pid_hm = item % num_tiles
-        req = tl.load(active_request_indices_ptr + item // items_per_req)
+        layer_item = item // num_tiles
+        pid_r = layer_item // num_layers
+        pid_l = layer_item % num_layers
+        req = tl.load(active_request_indices_ptr + pid_r)
         slot = pid_l * MAX_NUM_REQS + req
         active = req >= 0
         src = tl.load(src_slots_ptr + slot, mask=active, other=pad_slot_id).to(tl.int64)
         dst = tl.load(dst_slots_ptr + slot, mask=active, other=pad_slot_id).to(tl.int64)
         if (src != pad_slot_id) & (dst != pad_slot_id):
+            pid_hm = item % num_tiles
             pid_h = pid_hm // num_m_blocks
             pid_m = pid_hm % num_m_blocks
             offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)

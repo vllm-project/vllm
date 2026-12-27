@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Launch-config selection for the ReplaySSM decode kernels (Mamba2
-output_only and GDN).
+"""Launch-config selection for ReplaySSM decode and materialize kernels
+(Mamba2 output_only, GDN, and prefix materialization).
 
 A hard-coded heuristic per kernel. Hardware is auto-detected (Blackwell vs
-not) so call sites need not thread it through.
+not) where decode/verify tiers differ so call sites need not thread it through.
 """
 
 import functools
@@ -123,8 +123,9 @@ def _gdn_verify(
 # Materialize kernels (GDN and Mamba2) run a persistent grid capped per compute
 # unit; each program strides over the (active request, layer, tile) work items.
 # Only the GPU knows how many requests are active (most steps have none), so
-# the grid must not scale with the batch. Caps match SM residency (~167 regs ->
-# 3 for GDN, ~79 regs -> 6 for Mamba2) so active launches avoid a partial wave.
+# the grid must not scale with the batch. Tuned on GB300 at num_warps=4 to
+# match SM residency (3 CTAs/SM for GDN at BH=16/32, ~79 regs -> 6 CTAs/SM for
+# Mamba2) so active launches avoid a partial wave.
 GDN_MATERIALIZE_PROGRAMS_PER_CU = 3
 MAMBA2_MATERIALIZE_PROGRAMS_PER_CU = 6
 

@@ -779,14 +779,14 @@ def _gdn_replayssm_materialize_kernel(
     """
     NV: tl.constexpr = V // BV
     NUM_TILES: tl.constexpr = HV * NV
-    items_per_req = num_layers * NUM_TILES
-    num_items = (
-        replayssm_active_span(active_request_indices_ptr, num_reqs, ACTIVE_BLOCK)
-        * items_per_req
-    )
+    num_items = replayssm_active_span(
+        active_request_indices_ptr, num_reqs, ACTIVE_BLOCK
+    ) * (num_layers * NUM_TILES)
     for item in range(tl.program_id(0), num_items, tl.num_programs(0)):
-        pid_l = (item // NUM_TILES) % num_layers
-        req = tl.load(active_request_indices_ptr + item // items_per_req)
+        layer_item = item // NUM_TILES
+        pid_r = layer_item // num_layers
+        pid_l = layer_item % num_layers
+        req = tl.load(active_request_indices_ptr + pid_r)
         slot = pid_l * MAX_NUM_REQS + req
         active = req >= 0
         src = tl.load(src_slots_ptr + slot, mask=active, other=PAD_SLOT_ID).to(tl.int64)

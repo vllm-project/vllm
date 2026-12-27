@@ -17,7 +17,11 @@ from vllm.model_executor.layers.mamba.ops import gdn_replayssm
 from vllm.model_executor.layers.mamba.ops import (
     selective_state_update_replayssm_spec as mamba2_replayssm,
 )
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    replayssm_materialize_num_programs,
+)
 from vllm.platforms import current_platform
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
@@ -145,26 +149,8 @@ def _plan(device, ring_len):
     return src, dst, ring_start, prefix_len
 
 
-@pytest.mark.parametrize(
-    "mamba2,state_dtype,ring_dtype,pattern,num_programs",
-    [
-        (mamba2, state, ring, pattern, n)
-        for mamba2, state, ring in DTYPES
-        for pattern in ACTIVE
-        for n in NUM_PROGRAMS
-        # Sweep scheduling in bf16; cover other dtypes with holes and a loop.
-        if state == ring == torch.bfloat16 or (pattern, n) == ("some", 5)
-    ],
-)
-def test_materialize_matches_publishing_each_request_alone(
-    monkeypatch, mamba2, state_dtype, ring_dtype, pattern, num_programs
-):
-    set_random_seed(0)
-    device = current_platform.device_type
-    states, launch = _materializer(
-        mamba2, device, NUM_LAYERS, state_dtype, ring_dtype, NUM_SLOTS
-    )
-    plan = _plan(device, 9)
+def _run_and_compare(monkeypatch, mamba2, states, launch, plan, pattern, num_programs):
+    device = states[0].device
     num_reqs, entries = ACTIVE[pattern]
     active = torch.full((MAX_NUM_REQS,), -1, device=device, dtype=torch.int32)
     active[: len(entries)] = torch.tensor(entries, dtype=torch.int32)
@@ -189,6 +175,33 @@ def test_materialize_matches_publishing_each_request_alone(
     assert changed == (pattern != "none")
 
 
+@pytest.mark.parametrize(
+    "mamba2,state_dtype,ring_dtype,pattern,num_programs",
+    [
+        (mamba2, state, ring, pattern, n)
+        for mamba2, state, ring in DTYPES
+        for pattern in ACTIVE
+        for n in NUM_PROGRAMS
+        # Sweep scheduling in bf16; cover other dtypes with holes and a loop.
+        if (
+            (state == ring == torch.bfloat16 and (pattern != "none" or n is None))
+            or (pattern, n) == ("some", 5)
+        )
+    ],
+)
+def test_materialize_matches_publishing_each_request_alone(
+    monkeypatch, mamba2, state_dtype, ring_dtype, pattern, num_programs
+):
+    set_random_seed(0)
+    device = current_platform.device_type
+    states, launch = _materializer(
+        mamba2, device, NUM_LAYERS, state_dtype, ring_dtype, NUM_SLOTS
+    )
+    _run_and_compare(
+        monkeypatch, mamba2, states, launch, _plan(device, 9), pattern, num_programs
+    )
+
+
 @pytest.mark.parametrize("num_programs", NUM_PROGRAMS)
 @pytest.mark.parametrize("mamba2", [False, True])
 def test_materialize_inplace_aliasing(monkeypatch, mamba2, num_programs):
@@ -206,29 +219,15 @@ def test_materialize_inplace_aliasing(monkeypatch, mamba2, num_programs):
         slots[layer] = perm.int()
     ring_start = torch.randint(0, ring_len, (MAX_NUM_REQS,), device=device).int()
     prefix_len = torch.randint(1, ring_len, (MAX_NUM_REQS,), device=device).int()
-    plan = (slots, slots, ring_start, prefix_len)
-
-    num_reqs, entries = ACTIVE["some"]
-    active = torch.full((MAX_NUM_REQS,), -1, device=device, dtype=torch.int32)
-    active[: len(entries)] = torch.tensor(entries, dtype=torch.int32)
-    before = [s.clone() for s in states]
-    reference = [s.clone() for s in states]
-    for req in entries[:num_reqs]:
-        if req >= 0:
-            alone = torch.full_like(active, -1)
-            alone[0] = req
-            launch(reference, *plan, alone, num_reqs=1)
-    if num_programs is not None:
-        monkeypatch.setattr(
-            mamba2_replayssm if mamba2 else gdn_replayssm,
-            "replayssm_materialize_num_programs",
-            lambda device, num_items, *_args: min(num_items, num_programs),
-        )
-    launch(states, *plan, active, num_reqs=num_reqs)
-
-    for new, ref in zip(states, reference):
-        assert torch.equal(new, ref)
-    assert any(not torch.equal(n, b) for n, b in zip(states, before))
+    _run_and_compare(
+        monkeypatch,
+        mamba2,
+        states,
+        launch,
+        (slots, slots, ring_start, prefix_len),
+        "some",
+        num_programs,
+    )
 
 
 @pytest.mark.parametrize("mamba2", [False, True])
@@ -339,3 +338,63 @@ def test_gdn_materialize_logical_window_matches_ring_buffer_len(
                 num_reqs=MAX_NUM_REQS,
                 logical_window=bad_window,
             )
+
+
+@pytest.mark.parametrize("mamba2", [False, True])
+def test_materialize_single_req_capacity(mamba2):
+    """`max_num_reqs == 1` (`ACTIVE_BLOCK == 1`) works for both active and empty."""
+    set_random_seed(0)
+    device = current_platform.device_type
+    states, launch = _materializer(
+        mamba2, device, 2, torch.bfloat16, torch.bfloat16, 4, ring_len=9
+    )
+    src = torch.ones((2, 1), device=device, dtype=torch.int32)
+    dst = torch.full((2, 1), 2, device=device, dtype=torch.int32)
+    ring_start = torch.tensor([3], device=device, dtype=torch.int32)
+    prefix_len = torch.tensor([4], device=device, dtype=torch.int32)
+
+    before = [s.clone() for s in states]
+    launch(
+        states,
+        src,
+        dst,
+        ring_start,
+        prefix_len,
+        torch.tensor([-1], device=device, dtype=torch.int32),
+        num_reqs=1,
+    )
+    for new, orig in zip(states, before):
+        assert torch.equal(new, orig)
+
+    launch(
+        states,
+        src,
+        dst,
+        ring_start,
+        prefix_len,
+        torch.tensor([0], device=device, dtype=torch.int32),
+        num_reqs=1,
+    )
+    assert any(not torch.equal(n, b) for n, b in zip(states, before))
+
+
+def test_materialize_num_programs_and_bounds():
+    """Grid sizing caps at `programs_per_cu * num_compute_units` and handles
+    unindexed devices; launchers reject out-of-range `num_reqs`."""
+    device = torch.device(current_platform.device_type)
+    cap = 3 * num_compute_units(torch.accelerator.current_device_index())
+    assert replayssm_materialize_num_programs(device, 0, 3) == 1
+    assert replayssm_materialize_num_programs(device, 7, 3) == min(7, cap)
+    assert replayssm_materialize_num_programs(device, cap + 100, 3) == cap
+
+    states, launch = _materializer(
+        False, device, 1, torch.bfloat16, torch.bfloat16, 4, ring_len=9
+    )
+    src = torch.ones((1, 4), device=device, dtype=torch.int32)
+    dst = torch.full((1, 4), 2, device=device, dtype=torch.int32)
+    zeros = torch.zeros(4, device=device, dtype=torch.int32)
+    active = torch.full((4,), -1, device=device, dtype=torch.int32)
+    with pytest.raises(AssertionError):
+        launch(states, src, dst, zeros, zeros, active, num_reqs=5)
+    with pytest.raises(AssertionError):
+        launch(states, src, dst, zeros, zeros, active[:2], num_reqs=3)
