@@ -24,6 +24,11 @@ The caches and the threshold's counts start empty, and a threshold fills the tie
 several times slower than `store all`. `--window 1200 inf` takes the first 20 minutes as
 a warm-up, replayed but not counted (the synthetic trace is shorter than that).
 
+`--storage-tier` puts a storage tier behind the CPU tier, through vLLM's own
+`TieringOffloadingManager`. Every block stored in the CPU tier also goes to storage,
+which never evicts. `TieringOffloadingSpec` does not accept `store_threshold`, so that
+row shows what the option would do there.
+
 Any JSONL trace works if each request has a `timestamp`, an `input_length` and
 `hash_ids`. The defaults fit the Mooncake traces. The four Qwen-Bailian ones (Git LFS
 files in https://github.com/alibaba-edu/qwen-bailian-usagetraces-anon) need
@@ -41,22 +46,90 @@ import hashlib
 import json
 import math
 import random
+import threading
 from collections import Counter, OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LookupResult,
+    Medium,
     OffloadingManager,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.tiering.base import (
+    JobResult,
+    ParentContext,
+    SecondaryTierManager,
+    TransferJob,
+)
+from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
+)
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+LOADABLE = (LookupResult.HIT, LookupResult.HIT_PENDING)
+SCHEDULE_END = ScheduleEndContext(
+    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+)
+
+
+class StorageTier(SecondaryTierManager):
+    """Storage that never evicts and finishes every transfer at once."""
+
+    medium = Medium.STORAGE
+
+    def __init__(self, parent_ctx: ParentContext) -> None:
+        offloading_spec: Any = None  # only tiers that move bytes read it
+        super().__init__(offloading_spec, parent_ctx, tier_type="storage")
+        self.keys: set[OffloadKey] = set()
+        self.results: list[JobResult] = []
+
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        return [
+            LookupResult.HIT if key in self.keys else LookupResult.MISS for key in keys
+        ]
+
+    def submit_store(self, job_metadata: TransferJob) -> None:
+        self.keys.update(job_metadata.keys)
+        self.results.append(JobResult(job_metadata.job_id, success=True))
+
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        success = job_metadata.materialize()
+        self.results.append(JobResult(job_metadata.job_id, success))
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        results, self.results = self.results, []
+        return results
+
+    def drain_jobs(self) -> None:
+        pass
+
+
+def make_manager(args: argparse.Namespace, store_threshold: int) -> OffloadingManager:
+    options: dict[str, Any] = {
+        "num_chunks": args.cpu_tokens // args.block_size,
+        "cache_policy": args.eviction_policy,
+        "store_threshold": store_threshold,
+        "max_tracker_size": args.tracker_tokens // args.block_size,
+    }
+    if not args.storage_tier:
+        return CPUOffloadingManager(**options)
+    lock = threading.Lock()
+    cpu_tier = CPUPrimaryTierOffloadingManager(mmap_region=None, **options)
+    storage = StorageTier(ParentContext(lock, cpu_tier.get_kv_memoryview()))
+    return TieringOffloadingManager(lock, cpu_tier, [storage])
 
 
 def block_keys(
@@ -130,13 +203,20 @@ def replay(
         while gpu_hits < max_hits and keys[gpu_hits] in gpu_cache:
             gpu_hits += 1
         found = manager.lookup(keys[gpu_hits:max_hits], ctx)
-        misses = (n for n, result in enumerate(found) if result is not LookupResult.HIT)
+        misses = (n for n, result in enumerate(found) if result not in LOADABLE)
         hits = gpu_hits + next(misses, len(found))
 
         loaded = keys[gpu_hits:hits]
-        if loaded:
-            load_positions = [positions[k] for k in loaded]
-            manager.commit_hits(loaded, load_positions, ctx)
+        load_positions = [positions[k] for k in loaded]
+        committed = manager.commit_hits(loaded, load_positions, ctx)
+        while committed is not None and not committed.readable:
+            # The end of a step submits and collects the promotions from storage.
+            manager.on_schedule_end(SCHEDULE_END)
+            committed = manager.commit_hits(loaded, load_positions, ctx)
+        if committed is None:
+            # Nothing to load, or the CPU tier has no room for it.
+            loaded, hits = [], gpu_hits
+        else:
             manager.prepare_load(loaded, load_positions, ctx)
             finish_transfer(manager, loaded, positions, ctx, trigger=None)
 
@@ -152,6 +232,7 @@ def replay(
             stored = output.keys_to_store
             finish_transfer(manager, stored, positions, ctx, trigger)
         manager.on_request_finished(ctx)
+        manager.on_schedule_end(SCHEDULE_END)
 
         # The GPU cache frees and evicts the end of a prompt first.
         for key in reversed(keys):
@@ -167,6 +248,10 @@ def replay(
             tokens["reused"] += len(unused.intersection(loaded)) * block_size
             unused.difference_update(loaded)
             unused.update(stored)
+            if committed is not None:
+                sources = committed.sources.values()
+                from_storage = sum(s is not CacheHitSource.HOST for s in sources)
+                tokens["from_storage"] += from_storage * block_size
     return tokens
 
 
@@ -186,6 +271,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "of 16 tokens, the default max_tracker_size)",
     )
     add("--store-threshold", type=int, default=2, help="N of store_threshold N")
+    add(
+        "--storage-tier",
+        action="store_true",
+        help="add a storage tier behind the CPU tier; it never evicts",
+    )
     add("--eviction-policy", default="lru", help="lru or arc")
     add("--max-prompt-tokens", type=int, default=32_768, help="skip longer prompts")
     add(
@@ -241,11 +331,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"\n{path.stem}: {len(counted):,} requests from {first:,.0f} s to "
             f"{last:,.0f} s, {prompt_tokens:,} prompt tokens\n"
         )
-        print(
-            "| Policy | Prefix hit rate | Tokens loaded | Tokens stored "
-            "| Stored tokens reused |"
-        )
-        print("| --- | --- | --- | --- | --- |")
+        columns = ["Policy", "Prefix hit rate", "Tokens loaded", "Tokens stored"]
+        columns += ["Stored tokens reused"]
+        columns += ["Loaded from storage"] if args.storage_tier else []
+        print(f"| {' | '.join(columns)} |")
+        print("| --- " * len(columns) + "|")
 
         rng = random.Random(0)
         wrong_labels = [label != (rng.random() < 0.1) for label in labels]
@@ -260,16 +350,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             "by label, 10% wrong": (wrong_labels, 0),
         }
         for name, (stores, store_threshold) in policies.items():
-            manager = CPUOffloadingManager(
-                num_chunks=args.cpu_tokens // args.block_size,
-                cache_policy=args.eviction_policy,
-                store_threshold=store_threshold,
-                max_tracker_size=args.tracker_tokens // args.block_size,
-            )
             tokens = replay(
                 requests,
                 stores,
-                manager,
+                make_manager(args, store_threshold),
                 args.gpu_tokens // args.block_size,
                 args.block_size,
                 args.chunk_hash_size,
@@ -277,11 +361,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             hit_rate = tokens["hit"] / prompt_tokens
             reused = tokens["reused"] / tokens["stored"] if tokens["stored"] else 0
-            print(
-                f"| {name} | {hit_rate:.1%} | {tokens['loaded']:,} "
-                f"| {tokens['stored']:,} | {reused:.1%} |",
-                flush=True,
-            )
+            row = [name, f"{hit_rate:.1%}"]
+            row += [f"{tokens[count]:,}" for count in ("loaded", "stored")]
+            row += [f"{reused:.1%}"]
+            row += [f"{tokens['from_storage']:,}"] if args.storage_tier else []
+            print(f"| {' | '.join(row)} |", flush=True)
 
 
 if __name__ == "__main__":

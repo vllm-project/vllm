@@ -67,6 +67,15 @@ def test_trace_replay_compares_store_policies(tmp_path, capsys, ids_per_block):
         # third loads all three.
         "| by label | 22.1% | 2,560 | 1,536 | 100.0% |",
     )
+    # Storage still holds what the CPU tier evicted, so storing everything now serves
+    # both returns. The threshold keeps the first turn out of storage too.
+    assert replay("--storage-tier") == (
+        "tiny: 7 requests from 0 s to 6 s, 11,588 prompt tokens",
+        "| no offload | 0.0% | 0 | 0 | 0.0% | 0 |",
+        "| store all | 22.1% | 2,560 | 6,144 | 25.0% | 2,560 |",
+        "| store_threshold 2 | 8.8% | 1,024 | 1,536 | 66.7% | 0 |",
+        "| by label | 22.1% | 2,560 | 1,536 | 100.0% | 0 |",
+    )
     # With the first three prompts as a warm-up, the second turn still loads what the
     # first one stored, but only the store of block 4 counts.
     assert replay("--window", "3", "inf") == (
