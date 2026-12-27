@@ -282,7 +282,7 @@ def rocm_aiter_moe(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
 @pytest.mark.parametrize("local_experts", [32, 64])
 @pytest.mark.parametrize(
-    "num_tokens", [1, 8, 48, 64, 128, 256, 512, 513, 1024, 2047, 2048]
+    "num_tokens", [1, 8, 48, 64, 128, 256, 512, 513, 1024, 2047, 2048, 3072]
 )
 @torch.inference_mode()
 def test_native_routes_match_the_per_route_path(

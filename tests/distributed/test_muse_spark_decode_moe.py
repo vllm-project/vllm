@@ -178,6 +178,6 @@ def test_muse_spark_decode_moe_matches_the_per_route_path(
         decode_moe_matches_the_per_route_path,
         2,
         str(tmp_path),
-        [1, 8, 37, 512, 513, 2048] if config_kind is None else [8, 513],
+        [1, 8, 37, 512, 513, 2048, 3072] if config_kind is None else [8, 513],
         config_kind,
     )

@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # Largest MoE call (tokens) that takes this path.
-MAX_TOKENS = 2048
+MAX_TOKENS = 3072
 
 
 class StageKernels(NamedTuple):
