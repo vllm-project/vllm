@@ -5411,7 +5411,6 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                 let lora: LoraRequest =
                     rmpv::ext::from_value(Value::Array(lora.to_vec())).expect("decode lora");
                 assert!(lora.load_inplace, "the reload itself carries load_inplace");
-                assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
             })(dealer, push)
             .await;
 
@@ -5427,12 +5426,10 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
             .await;
 
             assert_adapter_a_lora_request(&request);
-            let lora = request.lora_request.as_ref().expect("lora request");
             assert!(
-                !lora.load_inplace,
+                !request.lora_request.as_ref().expect("lora request").load_inplace,
                 "a generate request must not make the engine reload the adapter"
             );
-            assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
         })
     })
     .await;
@@ -5447,8 +5444,7 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                     json!({
                         "lora_name": "adapter-a",
                         "lora_path": "org/adapter-a",
-                        "load_inplace": true,
-                        "lora_version": "step-1"
+                        "load_inplace": true
                     })
                     .to_string(),
                 ))

@@ -21,7 +21,6 @@ pub(crate) struct LoadLoraAdapterRequest {
     load_inplace: bool,
     #[serde(default)]
     is_3d_lora_weight: bool,
-    lora_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,7 +85,7 @@ pub async fn load_lora_adapter(
         is_3d_lora_weight: request.is_3d_lora_weight,
     };
     state
-        .load_lora(module, request.load_inplace, request.lora_version)
+        .load_lora(module, request.load_inplace)
         .await
         .map_err(load_lora_api_error)?;
 

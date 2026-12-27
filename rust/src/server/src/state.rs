@@ -269,7 +269,6 @@ impl AppState {
         self: &Arc<Self>,
         module: LoraModulePath,
         load_inplace: bool,
-        lora_version: Option<String>,
     ) -> Result<LoadedLora, LoadLoraError> {
         self.ensure_lora_enabled()?;
         // A load whose caller goes away runs to completion: the engines finish
@@ -283,7 +282,6 @@ impl AppState {
                     &state.served_model_names,
                     module,
                     load_inplace,
-                    lora_version,
                 )
                 .await
         })

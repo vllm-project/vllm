@@ -65,12 +65,11 @@ def _case_inputs() -> list[dict[str, Any]]:
     ]
     extra_keys = [
         ("plain", None, None),
-        ("lora", ("adapter-a", "/models/adapter-a", None), None),
-        ("lora_version", ("adapter-a", "/models/adapter-a", "step-1"), None),
+        ("lora", ("adapter-a", "/models/adapter-a"), None),
         ("salt", None, "tenant-1"),
         # Non-ASCII LoRA strings, and a salt long enough for pickle's 4-byte
         # string length.
-        ("lora_salt", ("adapter-é", "/m/é", None), "s" * 300),
+        ("lora_salt", ("adapter-é", "/m/é"), "s" * 300),
     ]
     for hash_algo in HASH_FNS:
         for block_size, prompt in plain_prompts:
@@ -94,9 +93,7 @@ def _case_inputs() -> list[dict[str, Any]]:
                         "block_size": 5,
                         "num_lookahead_tokens": num_lookahead_tokens,
                         "lora": (
-                            None
-                            if lora is None
-                            else dict(zip(("name", "path", "version"), lora))
+                            None if lora is None else {"name": lora[0], "path": lora[1]}
                         ),
                         "cache_salt": cache_salt,
                         "prompt_token_ids": EDGE_TOKENS * 3 + [7, 8],
@@ -119,10 +116,7 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
             None
             if lora is None
             else LoRARequest(
-                lora_name=lora["name"],
-                lora_int_id=1,
-                lora_path=lora["path"],
-                lora_version=lora["version"],
+                lora_name=lora["name"], lora_int_id=1, lora_path=lora["path"]
             )
         ),
         cache_salt=case["cache_salt"],

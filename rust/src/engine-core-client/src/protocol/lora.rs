@@ -18,6 +18,4 @@ pub struct LoraRequest {
     pub load_inplace: bool,
     #[serde(default)]
     pub is_3d_lora_weight: bool,
-    #[serde(default)]
-    pub lora_version: Option<String>,
 }

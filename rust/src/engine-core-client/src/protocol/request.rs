@@ -154,7 +154,6 @@ impl<'a> From<&'a lora::LoraRequest> for LoraKey<'a> {
         Self {
             name: &lora.lora_name,
             path: &lora.lora_path,
-            version: lora.lora_version.as_deref(),
         }
     }
 }
