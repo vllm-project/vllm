@@ -2638,8 +2638,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         new_block_ids_end = self._update_req_states(scheduler_output)
         offers_stores = self._offloading_enabled and self.access_mode.can_write
-        write_candidates = frozenset(self._current_batch_write_candidate_block_ids)
-        zeroed = frozenset(self._current_batch_zeroed_block_ids)
+        if any(h.uses_step_blocks for h in self._store_handlers.values()):
+            write_candidates = frozenset(self._current_batch_write_candidate_block_ids)
+            zeroed = frozenset(self._current_batch_zeroed_block_ids)
+        else:
+            write_candidates = zeroed = frozenset()
         step_context = StepOutputContext(
             scheduler_output=scheduler_output,
             req_states=self._req_status,

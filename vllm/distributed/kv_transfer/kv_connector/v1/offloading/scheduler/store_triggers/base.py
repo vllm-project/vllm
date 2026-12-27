@@ -126,6 +126,11 @@ class StoreTriggerHandler(ABC):
     # The trigger that this handler serves.
     trigger: ClassVar[StoreTrigger]
 
+    # Whether this handler reads the step's block-pool effects (the write
+    # candidates and the zeroed blocks). When no handler does, the scheduler
+    # skips building the per-step block sets.
+    uses_step_blocks: ClassVar[bool] = False
+
     def __init__(
         self,
         config: SchedulerOffloadConfig,

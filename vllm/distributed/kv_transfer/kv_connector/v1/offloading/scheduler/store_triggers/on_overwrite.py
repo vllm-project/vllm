@@ -28,7 +28,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     select_store_candidates,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -45,7 +44,7 @@ class GpuChunk:
     """A group chunk to store when the block pool gives out one of its blocks."""
 
     key: OffloadKey
-    config_idx: int
+    config_group_idx: int
     chunk_idx: int
     # The GPU block ids of the chunk, with 0 for each null block. Like the
     # eager path, the null blocks stay as placeholders so later blocks keep
@@ -149,6 +148,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
     (StoreTrigger.ON_OVERWRITE)."""
 
     trigger = StoreTrigger.ON_OVERWRITE
+    uses_step_blocks = True
 
     def __init__(
         self,
@@ -213,23 +213,20 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             # in a prior pass, so record them before the overwrites are
             # taken: the store must still read the block that this step
             # gives away.
-            self._record_computed_chunks(
-                context.scheduler_output, context.req_states, finished=True
-            )
-            # take_overwritten is destructive: it removes the chunks from the
-            # map. It may only run when build_store_jobs will offer them this
-            # step, or the chunks are silently lost — they must survive
-            # disabled steps so a later reuse of their blocks can still offer
-            # them.
-            self._pending_overwritten = tuple(
-                self._overwrite_map.take_overwritten(self._allocated_block_keys)
-            )
+            self._record_finished_chunks(context.scheduler_output, context.req_states)
+        # Take every step: a read-only connector never offers stores, and
+        # the map would otherwise keep every loaded chunk and its event
+        # context alive for as long as it runs. A read-only window drops
+        # its overwritten chunks on purpose; the async_init window loses
+        # whatever is overwritten before the tier is ready (it offers no
+        # stores anyway).
+        overwritten = self._overwrite_map.take_overwritten(self._allocated_block_keys)
+        if context.offers_stores:
+            self._pending_overwritten = tuple(overwritten)
             # A chunk that a scheduled request computes in this step is
             # recorded after the take, so it is not offered with the old
             # bytes that its reused block still holds.
-            self._record_computed_chunks(
-                context.scheduler_output, context.req_states, finished=False
-            )
+            self._record_scheduled_chunks(context.scheduler_output, context.req_states)
         # Per-request keys of this step were recorded during scheduling, so
         # the reset must come last, and every step: a stale None entry would
         # mask a still-computing chunk on the first step that offers stores.
@@ -259,14 +256,14 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         # next load of the request starts.
         req = req_status.req
         loaded_chunks: list[GpuChunk] = []
-        for config_idx, (start, end) in enumerate(load_chunk_ranges):
-            load_block_ids_of_group = load_block_ids[config_idx]
-            offload_keys = req_status.group_states[config_idx].offload_keys
+        for config_group_idx, (start, end) in enumerate(load_chunk_ranges):
+            load_block_ids_of_group = load_block_ids[config_group_idx]
+            offload_keys = req_status.group_states[config_group_idx].offload_keys
             for chunk_idx in range(start, end):
                 loaded_chunks.append(
                     self._make_gpu_chunk(
                         req_status,
-                        config_idx,
+                        config_group_idx,
                         chunk_idx,
                         offload_keys[chunk_idx],
                         load_block_ids_of_group,
@@ -281,11 +278,10 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
         start_chunk_idxs = self._record_start_chunk_idxs(req_status)
-        for group_idx, group_config in enumerate(self._config.kv_group_configs):
-            start_chunk_idxs[group_idx] = max(
-                start_chunk_idxs[group_idx],
-                cdiv(num_cached_tokens, group_config.tokens_per_chunk),
-            )
+        for group_idx, (_start, end) in enumerate(load_chunk_ranges):
+            # The partial tail is recomputed, not loaded: the cursor stops
+            # at the loaded end so the tail records when it is computed.
+            start_chunk_idxs[group_idx] = max(start_chunk_idxs[group_idx], end)
 
     @override
     def first_live_chunk_idx(
@@ -308,15 +304,33 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         )
 
     @override
+    def on_load_failed(self, req_status: RequestOffloadState) -> None:
+        """Lower the cursor to the recomputed prefix, so the chunks the
+        failed load would have brought record again when recomputed."""
+        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
+            return
+        start_chunk_idxs = self._first_unrecorded_chunk_idxs.get(
+            req_status.req.request_id
+        )
+        if start_chunk_idxs is None:
+            return
+        for group_idx, group_config in enumerate(self._config.kv_group_configs):
+            floor = req_status.req.num_computed_tokens // group_config.tokens_per_chunk
+            start_chunk_idxs[group_idx] = min(start_chunk_idxs[group_idx], floor)
+
+    @override
     def on_request_removed(self, req_id: ReqId) -> None:
         """Forget where the request recorded; its chunks stay in the map."""
-        self._first_unrecorded_chunk_idxs.pop(req_id, None)
-        self._overwrite_map.complete_load(req_id, written=False)
+        self._forget_request(req_id)
 
     @override
     def on_request_restarted(self, req_id: ReqId) -> None:
         """Record the request from chunk 0 again, as it recomputes them."""
         # The blocks of a pending load are gone with the preemption.
+        self._forget_request(req_id)
+
+    def _forget_request(self, req_id: ReqId) -> None:
+        """Drop the request's cursor and any pending load it holds."""
         self._first_unrecorded_chunk_idxs.pop(req_id, None)
         self._overwrite_map.complete_load(req_id, written=False)
 
@@ -342,58 +356,74 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             self._first_unrecorded_chunk_idxs[req_id] = start_chunk_idxs
         return start_chunk_idxs
 
-    def _record_computed_chunks(
+    def _record_finished_chunks(
         self,
         scheduler_output: SchedulerOutput,
         req_states: Mapping[ReqId, RequestOffloadState],
-        *,
-        finished: bool,
     ) -> None:
-        """Record the chunks of this step's finished or scheduled requests.
+        """Record the last chunks of requests that finished this step.
 
-        The finished requests are recorded before the overwrites are taken,
-        the scheduled ones after, so a chunk computed this step on a reused
-        block is not offered with the old bytes.
+        They were computed in a prior pass, so they must be in the map
+        before the overwrites are taken: the store must still read the
+        block that this step gives away.
         """
-        req_ids: Iterable[ReqId]
-        if finished:
-            req_ids = scheduler_output.finished_req_ids or ()
-        else:
-            req_ids = scheduler_output.num_scheduled_tokens
-        # The recording cursor only moves forward, so a request that appears
-        # in both passes records its chunks once.
-        for req_id in req_ids:
-            req_status = req_states.get(req_id)
-            if req_status is None:
-                continue
-            start_chunk_idxs = self._record_start_chunk_idxs(req_status)
-            candidates = select_store_candidates(
-                self._config, scheduler_output, req_status, start_chunk_idxs
+        for req_id in scheduler_output.finished_req_ids or ():
+            self._record_request_chunks(scheduler_output, req_id, req_states)
+
+    def _record_scheduled_chunks(
+        self,
+        scheduler_output: SchedulerOutput,
+        req_states: Mapping[ReqId, RequestOffloadState],
+    ) -> None:
+        """Record the chunks this step's scheduled requests compute.
+
+        Called after the overwrites are taken, so a chunk computed this
+        step on a reused block is not offered with the old bytes that the
+        block still holds.
+        """
+        for req_id in scheduler_output.num_scheduled_tokens:
+            self._record_request_chunks(scheduler_output, req_id, req_states)
+
+    def _record_request_chunks(
+        self,
+        scheduler_output: SchedulerOutput,
+        req_id: ReqId,
+        req_states: Mapping[ReqId, RequestOffloadState],
+    ) -> None:
+        """Record one request's newly computed chunks and advance its cursor.
+
+        The cursor only moves forward, so a request that appears in both
+        passes records its chunks once.
+        """
+        req_status = req_states.get(req_id)
+        if req_status is None:
+            return
+        start_chunk_idxs = self._record_start_chunk_idxs(req_status)
+        candidates = select_store_candidates(
+            self._config, scheduler_output, req_status, start_chunk_idxs
+        )
+        chunks = [
+            self._make_gpu_chunk(
+                req_status,
+                config_group_idx,
+                chunk_idx,
+                key,
+                req_status.group_states[config_group_idx].block_ids,
             )
-            chunks = [
-                self._make_gpu_chunk(
-                    req_status,
-                    config_idx,
-                    chunk_idx,
-                    key,
-                    req_status.group_states[config_idx].block_ids,
-                )
-                for key, (config_idx, chunk_idx) in zip(
-                    candidates.keys, candidates.key_chunks
-                )
-            ]
-            self._overwrite_map.add(chunks)
-            # Advance past the whole range that was considered, skipped
-            # chunks included, so the next step starts where this one did.
-            for group_idx, (_, num_chunks) in enumerate(candidates.group_ranges):
-                start_chunk_idxs[group_idx] = max(
-                    start_chunk_idxs[group_idx], num_chunks
-                )
+            for key, (config_group_idx, chunk_idx) in zip(
+                candidates.keys, candidates.key_chunks
+            )
+        ]
+        self._overwrite_map.add(chunks)
+        # Advance past the whole range that was considered, skipped
+        # chunks included, so the next step starts where this one did.
+        for group_idx, (_, num_chunks) in enumerate(candidates.group_ranges):
+            start_chunk_idxs[group_idx] = max(start_chunk_idxs[group_idx], num_chunks)
 
     def _make_gpu_chunk(
         self,
         req_status: RequestOffloadState,
-        config_idx: int,
+        config_group_idx: int,
         chunk_idx: int,
         key: OffloadKey,
         group_block_ids: Sequence[int],
@@ -402,10 +432,10 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         req = req_status.req
         start = chunk_idx * self._config.blocks_per_chunk
         block_idxs = range(start, start + self._config.blocks_per_chunk)
-        group_config = self._config.kv_group_configs[config_idx]
+        group_config = self._config.kv_group_configs[config_group_idx]
         return GpuChunk(
             key,
-            config_idx,
+            config_group_idx,
             chunk_idx,
             tuple(group_block_ids[idx] for idx in block_idxs),
             tuple(
@@ -427,13 +457,13 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         # the newest rank.
         chunks = sorted(
             unique_chunks.values(),
-            key=lambda chunk: (chunk.config_idx, -chunk.chunk_idx),
+            key=lambda chunk: (chunk.config_group_idx, -chunk.chunk_idx),
         )
         if not chunks:
             return
         group_configs = self._config.kv_group_configs
         positions = [
-            chunk_position(group_configs[chunk.config_idx], chunk.chunk_idx)
+            chunk_position(group_configs[chunk.config_group_idx], chunk.chunk_idx)
             for chunk in chunks
         ]
         store_output = sink.prepare_store(
@@ -454,7 +484,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         for chunk, _ in accepted:
             self._events_tracker.record_lazy_store(
                 chunk.event_context,
-                group_configs[chunk.config_idx],
+                group_configs[chunk.config_group_idx],
                 chunk.chunk_idx,
                 chunk.key,
             )
@@ -472,15 +502,15 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         group_sizes = [0] * num_groups
         block_indices = [0] * num_groups
         for chunk in chunks:
-            if not group_sizes[chunk.config_idx]:
+            if not group_sizes[chunk.config_group_idx]:
                 # The blocks of a batch are several chunks, deepest first, so
                 # they are not contiguous in the request. The null blocks are
                 # placeholders, so the group starts at a chunk boundary and the
                 # worker copies the group's blocks consecutively from there.
-                block_indices[chunk.config_idx] = (
+                block_indices[chunk.config_group_idx] = (
                     chunk.chunk_idx * self._config.blocks_per_chunk
                 )
-            group_sizes[chunk.config_idx] += len(chunk.block_ids)
+            group_sizes[chunk.config_group_idx] += len(chunk.block_ids)
             src_block_ids.extend(chunk.block_ids)
         return GPULoadStoreSpec(
             src_block_ids, group_sizes=group_sizes, block_indices=block_indices
