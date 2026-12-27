@@ -438,6 +438,9 @@ def can_shard_flashinfer_autotune(
     signature = (
         _flashinfer_identity(),
         _model_param_shape_digest(runner.get_model()),
+        _model_param_shape_digest(
+            runner.get_draft_model() if hasattr(runner, "get_draft_model") else None
+        ),
     )
     gathered: list[Any] = [None] * tune_group.world_size
     torch.distributed.all_gather_object(gathered, signature, group=tune_group.cpu_group)
@@ -461,6 +464,9 @@ def _flashinfer_workload_key(raw_key: str, value: Any) -> str:
     return raw_key
 
 
+_FLASHINFER_META_KEYS = frozenset(("_metadata", "_records", "_generation"))
+
+
 def merge_flashinfer_autotune_configs(
     gathered: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -479,7 +485,7 @@ def merge_flashinfer_autotune_configs(
             for rk, rv in cfg_records.items():
                 records.setdefault(rk, rv)
         for key, value in cfg.items():
-            if key in ("_metadata", "_records"):
+            if key in _FLASHINFER_META_KEYS:
                 continue
             workload = _flashinfer_workload_key(key, value)
             if workload in seen_workloads:
@@ -519,7 +525,7 @@ def merge_sharded_flashinfer_autotune_configs(
             gathered, local_cfg, group=tune_group.cpu_group
         )
         merged = merge_flashinfer_autotune_configs(gathered)
-        has_entries = any(k not in ("_metadata", "_records") for k in merged)
+        has_entries = any(k not in _FLASHINFER_META_KEYS for k in merged)
         if not has_entries:
             return False
 

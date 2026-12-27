@@ -1377,7 +1377,7 @@ def test_can_shard_flashinfer_autotune_checks_version_identity_and_shapes(
         _model_param_shape_digest,
     )
 
-    peer_sig = (peer_identity, _model_param_shape_digest(peer_model))
+    peer_sig = (peer_identity, _model_param_shape_digest(peer_model), "")
 
     def fake_gather(out, obj, *, group):
         out[:] = [obj, peer_sig][: len(out)]
@@ -1647,3 +1647,77 @@ def test_merge_sharded_failure_clears_cache_and_dirty_flag(monkeypatch):
     assert merge_sharded_flashinfer_autotune_configs(tuner, group) is False
     assert tuner.cleared is True
     assert tuner._dirty is False
+
+
+def test_merge_ignores_flashinfer_077_generation_key(monkeypatch):
+    """FlashInfer >= 0.7.7 writes `_generation` even on empty config files."""
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        merge_flashinfer_autotune_configs,
+        merge_sharded_flashinfer_autotune_configs,
+    )
+
+    # Non-empty configs must strip per-rank `_generation` hashes.
+    merged = merge_flashinfer_autotune_configs(
+        [
+            {"_metadata": {"v": 1}, "_generation": "hash0", "op_a": ["R", 1]},
+            {"_metadata": {"v": 1}, "_generation": "hash1", "op_b": ["R", 2]},
+        ]
+    )
+    assert "_generation" not in merged
+    assert set(merged) == {"_metadata", "op_a", "op_b"}
+
+    # Empty configs containing only `_metadata` + `_generation` must not merge.
+    class _Empty077Tuner:
+        def __init__(self) -> None:
+            self.load_called = False
+
+        def save_configs(self, path: str) -> None:
+            Path(path).write_text(
+                json.dumps({"_metadata": {"v": 1}, "_generation": "empty_sha256"})
+            )
+
+        def clear_cache(self) -> None:
+            pass
+
+        def load_configs(self, _path: str) -> bool:
+            self.load_called = True
+            return True
+
+    tuner = _Empty077Tuner()
+    group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+
+    def fake_gather(out, obj, *, group):
+        out[:] = [obj, obj]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_gather)
+    assert merge_sharded_flashinfer_autotune_configs(tuner, group) is False
+    assert tuner.load_called is False
+
+
+def test_can_shard_checks_draft_model_shape_digest(monkeypatch):
+    """Mismatched speculative draft model shapes must disable sharding."""
+    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache_mod
+    from vllm.utils import flashinfer as fi_utils
+
+    monkeypatch.setattr(
+        fi_utils, "has_flashinfer_rank_independent_autotune", lambda: True
+    )
+    monkeypatch.setattr(cache_mod, "_flashinfer_identity", lambda: ("gpu", "0.7.7"))
+
+    base = torch.nn.Linear(4, 4)
+    draft_a = torch.nn.Linear(4, 4)
+    draft_b = torch.nn.Linear(8, 4)
+    runner = SimpleNamespace(get_model=lambda: base, get_draft_model=lambda: draft_a)
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+
+    other_sig = (
+        ("gpu", "0.7.7"),
+        cache_mod._model_param_shape_digest(base),
+        cache_mod._model_param_shape_digest(draft_b),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, obj, *, group: out.__setitem__(slice(None), [obj, other_sig]),
+    )
+    assert cache_mod.can_shard_flashinfer_autotune(runner, group) is False
