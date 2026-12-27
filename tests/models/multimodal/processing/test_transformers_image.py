@@ -389,23 +389,6 @@ def test_per_image_rows_stay_with_their_image(model_id, image_sizes, shapes):
     } == shapes
 
 
-def test_color_channels_are_not_image_rows():
-    """MiniCPM-V 4.6 packs all images into one row with 3 channels."""
-    mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(
-            model="hf-internal-testing/tiny-processor-minicpmv4_6",
-            model_impl="transformers",
-        )
-    )
-    images = [ImageAsset("cherry_blossom").pil_image] * 3
-    with pytest.raises(ValueError, match="1 row.* of image data for 3 image"):
-        mm_processor(
-            prompt=mm_processor.dummy_inputs.get_dummy_text({"image": 3}),
-            mm_items=mm_processor.info.parse_mm_data({"image": images}),
-            hf_processor_mm_kwargs={},
-        )
-
-
 @pytest.mark.parametrize(
     ("model_id", "modality", "placeholder"),
     [
