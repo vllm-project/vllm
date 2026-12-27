@@ -40,6 +40,7 @@ Native offload core
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
+| CPU pool client (`cpu/pool.py`) | One scheduler's request IDs and live plans. All clients share one CPU manager and lock. | Chunk ownership, worker transfers, pool reset. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
@@ -80,7 +81,11 @@ Native offload core
    them to its tiers.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
-   tiers key their own per-request state by `req_id`.
+   tiers key their own per-request state by `req_id`. When several in-process
+   clients share a CPU manager, each maps its scheduler's request ID to a fresh
+   pool ID in `on_new_request`. Each client ends its own schedule. Transfer
+   references belong to the chunks and survive request finish. Each
+   `on_step_end` drains pool stats since the last call by any client.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires

@@ -78,7 +78,9 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 - One typed holder per layer. Which layer owns `ReqContext` and which owns
   `RequestOffloadState` is ARCHITECTURE **Ownership**.
 - `ReqContext` is a frozen value built per call; keep per-request state with
-  its owner, keyed by `req_id`.
+  its owner, keyed by `req_id`. A scheduler's IDs are local to its client.
+  Scope request state and plan cleanup to that client while keeping CPU
+  cache keys and explicit leases shared.
 - `NamedTuple`/dataclasses for multi-field records; no positional or nested
   tuples the reader must decode.
 - The type carries the role: consumer/producer dataclasses, not booleans or

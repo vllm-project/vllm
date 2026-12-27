@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 
@@ -8,12 +9,14 @@ import numpy as np
 import pytest
 
 from tests.v1.kv_offload.conftest import positions_for
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
     LookupResult,
     Medium,
     OffloadingEvent,
+    OffloadingManager,
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
@@ -29,6 +32,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.pool import create_cpu_offloading_clients
 from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -617,12 +621,226 @@ def _store_ready(manager: CPUOffloadingManager, keys: list[OffloadKey]) -> None:
     )
 
 
-def _end_schedule(manager: CPUOffloadingManager, *live_req_ids: str) -> None:
+def _end_schedule(manager: OffloadingManager, *live_req_ids: str) -> None:
     manager.on_schedule_end(
         ScheduleEndContext(
             new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set(live_req_ids)
         )
     )
+
+
+@contextmanager
+def _clients(
+    *, policy: str = "lru", store_threshold: int = 1
+) -> Generator[tuple[OffloadingManager, OffloadingManager], None, None]:
+    a, b = create_cpu_offloading_clients(
+        num_clients=2,
+        num_chunks=1,
+        cache_policy=policy,
+        store_threshold=store_threshold,
+    )
+    assert a.lock is b.lock
+    with a.lock:
+        yield a, b
+
+
+def _offer(
+    manager: OffloadingManager, key: OffloadKey, ctx: ReqContext
+) -> PrepareStoreOutput:
+    output = manager.prepare_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    return output
+
+
+def _stored(manager: OffloadingManager, key: OffloadKey, ctx: ReqContext) -> None:
+    assert _offer(manager, key, ctx).keys_to_store == [key]
+    transfer = CompletedTransfer([key], [16], ctx, StoreTrigger.ON_COMPUTE)
+    manager.on_step_end(StepEndContext([transfer]))
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_clients_keep_peer_commits_across_an_empty_step(policy: str) -> None:
+    with _clients(policy=policy) as (a, b):
+        x, y = to_keys([1, 2])
+        reader, writer = ReqContext("reader"), ReqContext("writer")
+        a.on_new_request(reader)
+        b.on_new_request(writer)
+        _stored(b, x, writer)
+        assert a.lookup([x], reader) == [LookupResult.HIT]
+        hit = a.commit_hits([x], [16], reader)
+        assert hit is not None and hit.readable
+        _end_schedule(a, reader.req_id)
+        _end_schedule(b)
+        assert _offer(b, y, writer).keys_to_retry == [y]
+        verify_load_output(a.prepare_load([x], [16], reader), [0])
+
+        a.on_request_finished(reader)
+        assert _offer(b, y, writer).keys_to_retry == [y]
+        a.on_step_end(StepEndContext([CompletedTransfer([x], [16], reader, None)]))
+        output = _offer(b, y, writer)
+        assert output.keys_to_store == [y]
+        assert output.evicted_keys == [x]
+
+
+def test_clients_finish_same_id_requests_independently() -> None:
+    with _clients() as (a, b):
+        x, y = to_keys([1, 2])
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        _stored(b, x, ctx)
+        assert a.commit_hits([x], [16], ctx) is not None
+        assert b.commit_hits([x], [16], ctx) is not None
+        b.on_request_finished(ctx)
+        b.on_new_request(ctx)
+        assert _offer(b, y, ctx).keys_to_retry == [y]
+        _end_schedule(a)
+        assert _offer(b, y, ctx).keys_to_store == [y]
+
+
+def test_clients_keep_new_commits_after_late_load_completion() -> None:
+    with _clients() as (a, b):
+        ctx = ReqContext("reused")
+        x, y = to_keys([1, 2])
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        _stored(b, x, ctx)
+        assert a.commit_hits([x], [16], ctx) is not None
+        verify_load_output(a.prepare_load([x], [16], ctx), [0])
+        a.on_request_finished(ctx)
+        a.on_new_request(ctx)
+        assert a.commit_hits([x], [16], ctx) is not None
+        a.on_step_end(StepEndContext([CompletedTransfer([x], [16], ctx, None)]))
+        assert _offer(b, y, ctx).keys_to_retry == [y]
+        a.on_request_finished(ctx)
+        assert _offer(b, y, ctx).keys_to_store == [y]
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_clients_share_one_pending_store(success: bool) -> None:
+    with _clients() as (a, b):
+        x = to_key(1)
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        first = _offer(a, x, ctx)
+        assert first.keys_to_store == [x]
+        a.on_request_finished(ctx)
+        assert _offer(b, x, ctx).keys_to_store == []
+        assert b.lookup([x], ctx) == [LookupResult.HIT_PENDING]
+        hit = b.commit_hits([x], [16], ctx)
+        assert hit is not None and not hit.readable
+
+        transfer = CompletedTransfer(
+            [x], [16], ctx, StoreTrigger.ON_COMPUTE, success=success
+        )
+        a.on_step_end(StepEndContext([transfer]))
+        if not success:
+            assert b.lookup([x], ctx) == [LookupResult.MISS]
+            assert _offer(b, x, ctx).keys_to_store == [x]
+            return
+        assert b.lookup([x], ctx) == [LookupResult.HIT]
+        hit = b.commit_hits([x], [16], ctx)
+        assert hit is not None and hit.readable
+        verify_load_output(b.prepare_load([x], [16], ctx), [0])
+
+
+def test_clients_count_equal_request_ids_separately_for_store_admission() -> None:
+    with _clients(store_threshold=2) as (a, b):
+        x = to_key(1)
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        assert _offer(a, x, ctx).keys_to_store == []
+        assert _offer(a, x, ctx).keys_to_store == []
+        assert _offer(b, x, ctx).keys_to_store == [x]
+
+
+def test_clients_defer_invalidation_until_the_last_load_completes() -> None:
+    with _clients() as (a, b):
+        action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+        writer = ReqContext("same", kv_hints=KvHintsEnvelope("0.1", "m", [action]))
+        reader = ReqContext("same")
+        x, y = to_keys([1, 2])
+        a.on_new_request(writer)
+        b.on_new_request(reader)
+        _stored(a, x, writer)
+        assert b.commit_hits([x], [16], reader) is not None
+        verify_load_output(b.prepare_load([x], [16], reader), [0])
+        a.on_request_finished(writer)
+        assert b.lookup([x], reader) == [LookupResult.MISS]
+        assert _offer(b, y, reader).keys_to_retry == [y]
+        b.on_step_end(StepEndContext([CompletedTransfer([x], [16], reader, None)]))
+        assert _offer(b, y, reader).keys_to_store == [y]
+
+
+def test_clients_release_a_chunk_only_after_both_loads_complete() -> None:
+    with _clients() as (a, b):
+        x, y = to_keys([1, 2])
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        _stored(a, x, ctx)
+        for client in (a, b):
+            assert client.commit_hits([x], [16], ctx) is not None
+            verify_load_output(client.prepare_load([x], [16], ctx), [0])
+            client.on_request_finished(ctx)
+            _end_schedule(client)
+        writer = ReqContext("writer")
+        b.on_new_request(writer)
+        done = StepEndContext([CompletedTransfer([x], [16], ctx, None)])
+        b.on_step_end(done)
+        assert _offer(b, y, writer).keys_to_retry == [y]
+        a.on_step_end(done)
+        assert _offer(b, y, writer).keys_to_store == [y]
+
+
+def test_clients_share_a_session_lease_across_request_ids() -> None:
+    with _clients() as (a, b):
+        retain = KvHintAction("r", "cpu.retain", "1.0", {})
+        writer = ReqContext(
+            "a", kv_hints=KvHintsEnvelope("0.1", "m1", [retain]), session_id="s"
+        )
+        x = to_key(1)
+        a.on_new_request(writer)
+        _stored(a, x, writer)
+        a.on_request_finished(writer)
+        stats = b.on_step_end(StepEndContext([])).stats
+        assert stats is not None
+        assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1
+        invalidate = KvHintAction("i", "cpu.invalidate", "1.0", {"lease_id": "s"})
+        reader = ReqContext("b", kv_hints=KvHintsEnvelope("0.1", "m2", [invalidate]))
+        b.on_new_request(reader)
+        assert b.lookup([x], reader) == [LookupResult.MISS]
+
+
+def test_clients_drain_pool_observations_once() -> None:
+    with _clients() as (a, b):
+        ctx = ReqContext("writer")
+        a.on_new_request(ctx)
+        x = to_key(1)
+        assert _offer(a, x, ctx).keys_to_store == [x]
+        metric = f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count"
+        stats = b.on_step_end(StepEndContext([])).stats
+        assert stats is not None and stats.reduce()[metric] == 1
+        stats = a.on_step_end(StepEndContext([])).stats
+        assert stats is not None and metric not in stats.reduce()
+
+
+def test_clients_reject_an_individual_cache_reset() -> None:
+    with _clients() as (a, b):
+        ctx = ReqContext("writer")
+        a.on_new_request(ctx)
+        x = to_key(1)
+        _stored(a, x, ctx)
+        with pytest.raises(RuntimeError, match="cannot reset"):
+            b.reset_cache()
+        assert a.lookup([x], ctx) == [LookupResult.HIT]
+
+
+def test_clients_require_a_nonempty_group() -> None:
+    with pytest.raises(ValueError, match="num_clients"):
+        create_cpu_offloading_clients(num_clients=0, num_chunks=1)
 
 
 def test_commit_pin_keeps_a_chunk_through_store_pressure():

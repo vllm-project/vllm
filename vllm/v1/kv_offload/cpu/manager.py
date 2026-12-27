@@ -804,10 +804,16 @@ class CPUOffloadingManager(OffloadingManager):
         # Only a live plan keeps its pins: a request waiting for device blocks
         # must not hold the cache, and its next commit re-pins what is left.
         live = context.live_plan_req_ids
-        for req_id in [req_id for req_id in self._commit_pins if req_id not in live]:
+        self.finish_schedule(
+            [req_id for req_id in self._commit_pins if req_id not in live]
+        )
+        return False
+
+    def finish_schedule(self, dropped_plan_ids: Iterable[str]) -> None:
+        """Release the caller's abandoned plans and expire pool-wide leases."""
+        for req_id in dropped_plan_ids:
             self._release_commit_pins(req_id)
         self._retention.sweep_expired()
-        return False
 
     @override
     def reset_cache(self) -> None:
