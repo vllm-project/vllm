@@ -464,6 +464,13 @@ class SamplingParams(
     token IDs during decoding instead of sampling randomly. Real logprobs are
     still computed. Conflict checking is performed at the engine level."""
 
+    # Batch invariance.
+    reproducible: bool = False
+    """Require output bits that do not depend on the other requests batched
+    with this one. Rejected unless the server runs batch-invariant
+    (`VLLM_BATCH_INVARIANT=1`); sampling with temperature > 0 also requires
+    `seed`."""
+
     @staticmethod
     def from_optional(
         n: int | None = 1,
@@ -503,6 +510,7 @@ class SamplingParams(
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
+        reproducible: bool = False,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -570,6 +578,7 @@ class SamplingParams(
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
             trace_decode_token_ids=trace_decode_token_ids,
+            reproducible=reproducible,
         )
 
     def __post_init__(self) -> None:
@@ -1466,6 +1475,7 @@ class SamplingParams(
             f"top_k={self.top_k}, "
             f"min_p={self.min_p}, "
             f"seed={self.seed}, "
+            f"reproducible={self.reproducible}, "
             f"stop={self.stop}, "
             f"stop_token_ids={self.stop_token_ids}, "
             f"bad_words={self.bad_words}, "
