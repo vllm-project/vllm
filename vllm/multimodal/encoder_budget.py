@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.cache import (
@@ -97,7 +98,8 @@ class MultiModalBudget:
             self._chunked_modalities: set[str] = set()
             unsplit_chunked_toks: dict[str, int] = {}
             if (
-                mm_config is not None
+                envs.VLLM_USE_RUST_FRONTEND
+                and mm_config is not None
                 and (
                     max_patches_per_chunk := mm_config.mm_encoder_max_patches_per_chunk
                 )
@@ -148,14 +150,18 @@ class MultiModalBudget:
             scheduler_config,
             active_mm_max_toks_per_item,
         )
-        # Allow two adjacent chunks to overlap a chunked-prefill window so the
-        # scheduler does not truncate prefill steps at chunk boundaries.
+        # Allow chunks straddling a chunked-prefill window to fit together so
+        # the scheduler does not truncate prefill steps at chunk boundaries.
+        mbt = scheduler_config.max_num_batched_tokens
         for modality in self._chunked_modalities:
             chunk_toks = active_mm_max_toks_per_item[modality]
-            two_chunk_toks = min(unsplit_chunked_toks[modality], 2 * chunk_toks)
-            encoder_cache_size = max(encoder_cache_size, two_chunk_toks)
-            if chunk_toks <= scheduler_config.max_num_batched_tokens:
-                encoder_compute_budget = max(encoder_compute_budget, two_chunk_toks)
+            overlap_toks = min(
+                unsplit_chunked_toks[modality],
+                ((mbt - 1) // chunk_toks + 2) * chunk_toks,
+            )
+            encoder_cache_size = max(encoder_cache_size, overlap_toks)
+            if chunk_toks <= mbt:
+                encoder_compute_budget = max(encoder_compute_budget, overlap_toks)
 
         self.encoder_compute_budget = encoder_compute_budget
         self.encoder_cache_size = encoder_cache_size

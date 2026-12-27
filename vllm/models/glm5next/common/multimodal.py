@@ -692,18 +692,20 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         mm_config = self.ctx.get_mm_config()
         if modality != "video" or mm_config.is_multimodal_pruning_enabled():
             return None
-        video_limit = mm_config.limit_per_prompt.get("video")
-        if not (video_limit and video_limit.width and video_limit.height):
-            return None
         vision_config = self.get_hf_config().vision_config
-        _, max_frame_tokens = self._get_vision_info(
-            image_width=video_limit.width,
-            image_height=video_limit.height,
-            num_frames=vision_config.temporal_patch_size,
-            max_image_pixels=self._get_video_max_pixels(),
+        max_chunk_tokens = max(
+            1, max_patches_per_chunk // vision_config.spatial_merge_size**2
         )
-        merge_unit = vision_config.spatial_merge_size**2
-        return max(max_frame_tokens, max_patches_per_chunk // merge_unit)
+        video_limit = mm_config.limit_per_prompt.get("video")
+        if video_limit and video_limit.width and video_limit.height:
+            _, max_frame_tokens = self._get_vision_info(
+                image_width=video_limit.width,
+                image_height=video_limit.height,
+                num_frames=vision_config.temporal_patch_size,
+                max_image_pixels=self._get_video_max_pixels(),
+            )
+            max_chunk_tokens = max(max_chunk_tokens, max_frame_tokens)
+        return max_chunk_tokens
 
     def get_mm_item_num_patches(
         self, modality: str, mm_item: MultiModalKwargsItem
@@ -712,6 +714,15 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if elem is None or not isinstance(elem.data, torch.Tensor):
             return None
         return int(elem.data.prod(-1).sum().item())
+
+    def get_dummy_seq_len(
+        self,
+        seq_len: int,
+        max_encoder_tokens: int | None = None,
+    ) -> int:
+        if max_encoder_tokens is not None:
+            return min(seq_len, max_encoder_tokens)
+        return seq_len
 
     def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
         processor = self.get_hf_processor().image_processor

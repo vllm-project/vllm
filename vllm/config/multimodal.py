@@ -419,11 +419,10 @@ class MultiModalConfig:
     This is usually only valid in disaggregated Encoder process.
     """
     mm_encoder_max_patches_per_chunk: int | None = Field(default=None, ge=1)
-    """Maximum number of native ViT patches processed per encoder forward chunk.
-    Bounds peak vision encoder activation memory by micro-batching items in
-    the encoder runner and chunking oversized multi-frame/multi-image inputs
-    inside supported vision encoders. `None` disables chunking except for
-    models with a built-in default."""
+    """Maximum number of native ViT patches per encoder chunk. Bounds peak
+    vision encoder activation memory by splitting supported video inputs into
+    patch-budgeted chunks in the Rust frontend and micro-batching items in the
+    encoder runner. `None` disables chunking."""
     mm_encoder_tp_mode: MMEncoderTPMode = "weights"
     """Indicates how to optimize multi-modal encoder inference using tensor
     parallelism (TP).
