@@ -34,6 +34,7 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
     # The b8 weights fix these layer assignments. Feature taps are numbered
     # after the target block, whereas GDN consumes the input to its block.
     block_size = 8
+    history_rows = 3
     target_layers = (19, 23, 27, 31, 35)
     qsa_layers = (23, 27, 31, 35, 39)
     gdn_layer_map = (None, None, 34, 34, 38)
@@ -45,6 +46,11 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
     w_loc = 512
     qsa_head_dim = 256
     pass1_topk = 1024
+
+    def limit_prefix_cache_hit(self, num_tokens: int, bound: int | None) -> int:
+        # Select a real recurrent checkpoint before the three GDN input rows.
+        limit = max(0, num_tokens - self.history_rows)
+        return limit if bound is None else min(limit, bound)
 
     @property
     def num_lookahead_tokens(self) -> int:
@@ -205,8 +211,9 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
             )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("DSpine2 does not support LoRA.")
-        # Request-local boundary state cannot be restored from a prefix hit.
-        cache.enable_prefix_caching = False
+        # External transfers have their own state boundary and replay contract.
+        if transfer is not None:
+            cache.enable_prefix_caching = False
         vllm_config.scheduler_config.async_scheduling = False
         # Only the drafter reads request-local state outside the target graph.
         spec.enforce_eager = True

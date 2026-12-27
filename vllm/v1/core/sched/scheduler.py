@@ -1305,6 +1305,11 @@ class Scheduler(SchedulerInterface):
                             max_cache_hit_length
                         )
                         max_cache_hit_length = max(0, max_cache_hit_length - 1)
+                    if spec is not None:
+                        speculator = spec.speculator_config
+                        max_cache_hit_length = speculator.limit_prefix_cache_hit(
+                            request.num_tokens, max_cache_hit_length
+                        )
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,

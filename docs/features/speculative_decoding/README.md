@@ -105,6 +105,12 @@ The drafter reconstructs the target embedding and output
 matrices on each tensor parallel rank. Allow approximately 1.9 GiB per rank
 for these two matrices when using sharded target weights.
 
+For local DSpine2 serving, use `--enable-prefix-caching` to reuse target
+blocks. The scheduler leaves at least three input tokens for GDN history
+reconstruction before choosing a cached recurrent state. A block boundary
+can require recomputing a longer suffix. Remote KV transfer keeps its own
+replay policy.
+
 ## DFlash query layouts
 
 DFlash and DFlash2 drafts default to the fill-in layout: the anchor is the

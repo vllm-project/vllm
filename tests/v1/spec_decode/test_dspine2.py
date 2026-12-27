@@ -293,7 +293,9 @@ def test_dspine2_preserves_target_execution_mode(target_eager):
             prefill_context_parallel_size=1,
         ),
         kv_transfer_config=None,
-        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
+        cache_config=SimpleNamespace(
+            use_replayssm=False, use_kda_recoverssm=False, enable_prefix_caching=True
+        ),
         scheduler_config=SimpleNamespace(),
         model_config=SimpleNamespace(enforce_eager=target_eager),
         lora_config=None,
@@ -301,6 +303,10 @@ def test_dspine2_preserves_target_execution_mode(target_eager):
     DSpine2SpeculatorConfig(spec).verify_and_update_config(config)
     assert config.model_config.enforce_eager is target_eager
     assert spec.enforce_eager
+    assert config.cache_config.enable_prefix_caching
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False)
+    DSpine2SpeculatorConfig(spec).verify_and_update_config(config)
+    assert not config.cache_config.enable_prefix_caching
     mode = CUDAGraphMode.NONE if target_eager else CUDAGraphMode.FULL_DECODE_ONLY
     worker = object.__new__(DSpine2Speculator)
     worker.init_cudagraph_manager(mode)
@@ -773,6 +779,48 @@ def test_gdn_history_keeps_only_committed_rows_across_chunks():
     spec.reset_state()
     assert not spec._bnd_valid.any()
     assert not spec._bnd[34].any()
+
+
+@pytest.mark.parametrize(
+    "length,bound,expected",
+    [
+        (1, None, 0),
+        (3, None, 0),
+        (4, None, 1),
+        (2050, None, 2047),
+        (2051, None, 2048),
+        (2052, 1024, 1024),
+        (2052, 0, 0),
+    ],
+)
+def test_dspine2_caps_lookup_before_selecting_recurrent_state(length, bound, expected):
+    config = DSpine2SpeculatorConfig(SimpleNamespace())
+    assert config.limit_prefix_cache_hit(length, bound) == expected
+    assert (
+        DSpineSpeculatorConfig(SimpleNamespace()).limit_prefix_cache_hit(length, bound)
+        == bound
+    )
+
+
+def test_dspine2_prefix_hit_rebuilds_both_histories_across_chunks():
+    worker = object.__new__(DSpine2Speculator)
+    worker.device = torch.device("cpu")
+    worker._bnd = {lid: torch.zeros(2, 3, 1) for lid in (34, 38)}
+    worker._bnd_valid = torch.zeros(2, 3, dtype=torch.bool)
+    rows = torch.arange(2051).float()[:, None]
+    start = DSpine2SpeculatorConfig(SimpleNamespace()).limit_prefix_cache_hit(
+        2051, None
+    )
+    for slot, chunk in [(0, rows), (1, rows[start:-1]), (1, rows[-1:])]:
+        worker._update_gdn_history(
+            torch.tensor([slot]),
+            torch.tensor([len(chunk) - 1]),
+            torch.tensor([len(chunk)]),
+            [chunk + i for i in range(7)],
+        )
+    for history in worker._bnd.values():
+        torch.testing.assert_close(history[0], history[1])
+    assert worker._bnd_valid.all()
 
 
 def test_original_dspine_uses_the_transition_head():
