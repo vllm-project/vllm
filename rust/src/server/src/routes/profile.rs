@@ -31,7 +31,7 @@ pub async fn start_profile(
     let body = if body.is_empty() {
         StartProfileRequest::default()
     } else {
-        Json::<StartProfileRequest>::from_bytes(&body)?.0
+        Json::<Option<StartProfileRequest>>::from_bytes(&body)?.0.unwrap_or_default()
     };
     info!("starting profiler");
     state

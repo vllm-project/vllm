@@ -836,8 +836,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             topk_ids,
             topk_weights,
             expert_map,
-            w1,
-            w2,
             w13_out_dim=w13_num_shards * marlin_moe_intermediate_size(w1, w2),
             input_is_unquantized=True,
         )

@@ -95,6 +95,13 @@ def check_weight_cache_loader_support(
     check_ipc_platform_support()
     if vllm_config.parallel_config.enable_eplb:
         raise ValueError("The weight cache loader does not support EPLB.")
+    if (
+        vllm_config.engram_config is not None
+        and vllm_config.engram_config.peer_group_size > 0
+    ):
+        raise ValueError(
+            "The weight cache loader does not support Engram peer_group_size."
+        )
     spec = vllm_config.speculative_config
     inferred = spec is not None and model_config is spec.draft_model_config
     if inferred != is_draft:

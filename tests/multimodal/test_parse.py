@@ -210,11 +210,13 @@ def test_parse_image_preserves_rgb_tensor():
 
 
 @pytest.mark.skip_global_cleanup
-def test_parse_image_tensor_dispatch():
-    """uint8 HWC tensors are images; float 3-D tensors stay embeddings."""
-    image = torch.zeros((H, W, 3), dtype=torch.uint8)
+@pytest.mark.parametrize("shape", [(H, W, 3), (3, H, W), (1, H, W)])
+def test_parse_image_tensor_dispatch(shape):
+    """uint8 HWC/CHW tensors are images; float 3-D tensors stay embeddings."""
+    image = torch.zeros(shape, dtype=torch.uint8)
     items = MultiModalDataParser().parse_mm_data({"image": image})["image"]
     assert isinstance(items, ImageProcessorItems)
+    assert items.get_image_size(0) == (W, H)
 
     embeds = torch.zeros((2, 4, 8), dtype=torch.float32)
     items = MultiModalDataParser().parse_mm_data({"image": embeds})["image"]

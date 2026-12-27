@@ -277,9 +277,11 @@ def _use_rocm_sparse_triton(
     speculative verification rows have the same capability requirements as
     plain decode rows.
     """
+    from vllm.platforms.rocm import on_gfx1250
+
     return (
         not kv_cache_dtype.startswith("fp8")
-        and head_size == kv_lora_rank
+        and (head_size == kv_lora_rank or on_gfx1250())
         and (num_prefills > 0 or num_decodes > 0)
     )
 
@@ -677,10 +679,6 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         return "ROCM_AITER_MLA_SPARSE"
 
     @staticmethod
-    def get_metadata_cls() -> type["ROCMAiterMLASparseMetadata"]:
-        return ROCMAiterMLASparseMetadata
-
-    @staticmethod
     def get_builder_cls() -> type["ROCMAiterMLASparseMetadataBuilder"]:
         return ROCMAiterMLASparseMetadataBuilder
 
@@ -965,9 +963,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         # Bounds the KV-split heuristic (see `_sparse_decode_max_split`).
         self._num_compute_units = current_platform.num_compute_units()
-        self.max_model_len_tensor = torch.tensor(
-            [self.model_config.max_model_len], device=device, dtype=torch.int32
-        )
         # this is ignored by `flash_mla_with_kvcache` if indices not None
         self.dummy_block_table = torch.empty(
             (1, 1), dtype=torch.int32, device=self.device
@@ -1343,35 +1338,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         shard.attn_out_dtype = self.model_dtype
 
 
-# Take from
-# https://github.com/deepseek-ai/FlashMLA/blob/main/tests/test_flash_mla_prefill.py#L72
-def reference_mla_sparse_prefill(
-    q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float, d_v: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    import math
-
-    def log2sumexp2(a: torch.Tensor, dim: int) -> torch.Tensor:
-        return torch.logsumexp(a * math.log(2), dim=dim) * math.log2(math.e)
-
-    skv = kv.shape[0]
-    sq = q.shape[0]
-    topk = indices.shape[-1]
-    dqk = q.shape[-1]
-    indices = indices[:, 0, :]  # [s_q, topk]
-    invalid_indices_mask = (indices < 0) | (indices >= skv)
-    indices[invalid_indices_mask] = 0
-    qs = q  # [s_q, h_q, d_qk]
-    kvs = kv[:, 0, :][indices].view(sq, topk, dqk)  # [s_q, topk, d_qk]
-
-    attn_score = (qs @ kvs.transpose(1, 2)).float()  # [s_q, h_q, topk]
-    attn_score.masked_fill_(invalid_indices_mask.unsqueeze(1), float("-inf"))
-    attn_score *= sm_scale * math.log2(math.e)
-    lse = log2sumexp2(attn_score, dim=-1)  # [s_q, h_q]
-    attn_score = torch.exp2(attn_score - lse.unsqueeze(-1))  # [s_q, h_q, topk]
-    result = attn_score.to(q.dtype) @ kvs[:, :, :d_v]
-    return (result, lse)
-
-
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     supports_shardq: ClassVar[bool] = True
@@ -1701,7 +1667,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     q.shape[1],
                     min(attn_metadata.max_seq_len, attn_metadata.topk_tokens),
                 )
+                # Split-K writes the full K row as V; only valid without rope.
                 if attn_metadata.num_decode_tokens == num_tokens
+                and q.shape[-1] == self.kv_lora_rank
                 else 1
             )
             if decode_num_splits > 1:

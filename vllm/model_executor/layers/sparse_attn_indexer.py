@@ -802,6 +802,7 @@ def sparse_attn_indexer(
     # raise ValueError for an empty list.
     has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    pcp_partitioned = attn_metadata_narrowed.pcp_partitioned
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -816,8 +817,8 @@ def sparse_attn_indexer(
     # Keep PCP padding so every rank contributes the same all-gather shape.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
-        # MTP draft decodes are replicated and use an unexpanded slot mapping.
-        if use_pcp and num_tokens > k.shape[0]:
+        # A partitioned slot mapping covers every PCP rank's rows.
+        if pcp_partitioned:
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
 
@@ -827,7 +828,7 @@ def sparse_attn_indexer(
             k,
             slot_mapping,
             num_decode_tokens,
-            use_pcp,
+            pcp_partitioned,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
         # scale_fmt can be None, but the function expects str
@@ -1747,7 +1748,7 @@ class SparseAttnIndexer(CustomOp):
         """CPU sparse attention indexer: cache write stays eager Python glue
         (own K-cache layout, not shared with the main attention cache
         write). PREFILL and DECODE both call the ported
-        `fp8_paged_mqa_logits_cpu`/`topk_transform_512_cpu` kernels,
+        `paged_mqa_logits_cpu`/`topk_transform_512_cpu` kernels,
         which read the paged K-cache directly via `page_table` -- no
         eager gather step, no per-request Python loop.
 
@@ -1817,7 +1818,7 @@ class SparseAttnIndexer(CustomOp):
             chunk = prefill_metadata.chunks[0]
             # kv_cache is a per-layer view into vLLM's shared multi-layer
             # cache allocation, so its block stride generally exceeds
-            # block_size * page_width; fp8_paged_mqa_logits_cpu reads
+            # block_size * page_width; paged_mqa_logits_cpu reads
             # kv_view.stride(0) explicitly, so no copy is needed here.
             kv_view = kv_cache.view(kv_cache.shape[0], -1)
             block_size = kv_cache.shape[1]
@@ -1848,7 +1849,7 @@ class SparseAttnIndexer(CustomOp):
                 # flat-gather buffer this paged path no longer allocates).
                 max_seq_len = int(local_seq_lens.max().item())
 
-                logits = cpu_ops.fp8_paged_mqa_logits_cpu(
+                logits = cpu_ops.paged_mqa_logits_cpu(
                     q_slice,
                     kv_view,
                     weights[chunk.token_start : chunk.token_end],
@@ -1883,7 +1884,7 @@ class SparseAttnIndexer(CustomOp):
                 # No native MTP on CPU (asserted above) => exactly one
                 # query token per decode request, so the flat slice below
                 # is already the batch-major layout
-                # fp8_paged_mqa_logits_cpu wants.
+                # paged_mqa_logits_cpu wants.
                 assert num_decode_tokens == batch_size, (
                     "CPU sparse indexer decode path expects exactly one query "
                     "token per decode request."
@@ -1899,7 +1900,7 @@ class SparseAttnIndexer(CustomOp):
                 block_size = kv_cache.shape[1]
                 kv_view = kv_cache.view(kv_cache.shape[0], -1)
 
-                logits = cpu_ops.fp8_paged_mqa_logits_cpu(
+                logits = cpu_ops.paged_mqa_logits_cpu(
                     q_quant[:num_decode_tokens],
                     kv_view,
                     weights[:num_decode_tokens],

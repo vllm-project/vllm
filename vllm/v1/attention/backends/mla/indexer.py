@@ -745,6 +745,8 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -890,6 +892,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
             positions=positions,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 
     def update_draft_decode_metadata(
@@ -1546,9 +1549,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if self.compress_ratio > 1:
             padded_num_tokens = num_tokens
             local_slot_mapping = slot_mapping
-            if self.use_pcp:
+            if common_attn_metadata.pcp_partitioned:
                 # The gathered layout holds each rank's local tokens, padded, in
                 # rank order, so this rank's segment lines up with query_start_loc.
+                assert slot_mapping.shape[0] % self.pcp_world_size == 0
                 padded_num_tokens = slot_mapping.shape[0] // self.pcp_world_size
                 local_slot_mapping = slot_mapping[
                     self.pcp_rank * padded_num_tokens : (self.pcp_rank + 1)
@@ -1566,7 +1570,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
-            if self.pcp_world_size > 1:
+            if common_attn_metadata.pcp_partitioned:
                 compressed_slot_mapping = get_pcp_group().all_gather(
                     self.compressed_slot_mapping_buffer[:padded_num_tokens],
                     dim=0,
@@ -1586,6 +1590,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 num_prefill_tokens=0,
                 prefill=None,
                 decode=None,
+                pcp_partitioned=common_attn_metadata.pcp_partitioned,
             )
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -1593,7 +1598,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not self.use_pcp,
+                treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
             )
         )
 
@@ -1661,7 +1666,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             req_idx = None
             shard_rows = None
-            if self.use_pcp and self.dcp_world_size > 1:
+            if common_attn_metadata.pcp_partitioned and self.dcp_world_size > 1:
                 # The gathered KV must be packed identically on every PCP rank:
                 # chunk by request from its DCP shard rows, which every rank
                 # holds. A dummy batch bypasses the PCP manager and has one
@@ -1941,6 +1946,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill=prefill_metadata,
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
         )
 
         return attn_metadata

@@ -13,6 +13,7 @@ import torch
 
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
+from tests.distributed.aux_output_connector.utils import DictObjectStore
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
@@ -28,7 +29,9 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.aux_output_connector.object_store import read_aux_tensors
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -82,6 +85,49 @@ class _StopAfterDummyBatch(Exception):
     pass
 
 
+def _build_dummy_batch(
+    monkeypatch, batch_desc, tokens_per_req, max_model_len, max_num_reqs, **kwargs
+):
+    runner = Mock(
+        lora_config=None,
+        is_encoder_decoder=False,
+        pcp_manager=None,
+        max_model_len=max_model_len,
+        max_num_reqs=max_num_reqs,
+        input_buffers=InputBuffers(
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=batch_desc.num_tokens,
+            device=torch.device("cpu"),
+        ),
+    )
+    runner.gather_batch_req_state = partial(
+        GPUModelRunner.gather_batch_req_state, runner
+    )
+    dummy_batches = []
+
+    def stop(input_batch, *args):
+        dummy_batches.append(input_batch)
+        raise _StopAfterDummyBatch
+
+    runner.prepare_dummy_attn.side_effect = stop
+    monkeypatch.setattr(
+        model_runner_module,
+        "dispatch_cg_and_sync_dp",
+        Mock(return_value=(batch_desc, None)),
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {
+        f"_dummy_req_{i}": n for i, n in enumerate(tokens_per_req)
+    }
+    scheduler_output.total_num_scheduled_tokens = sum(tokens_per_req)
+
+    with pytest.raises(_StopAfterDummyBatch):
+        GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True, **kwargs)
+
+    (batch,) = dummy_batches
+    return batch
+
+
 @pytest.mark.parametrize(
     "padded_tokens,max_model_len,max_num_reqs,expected_num_reqs",
     [
@@ -99,48 +145,43 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
     """An idle DP rank schedules one dummy request, which the DP sync pads to
     the token count its peers agreed on. Kept as one request past
     max_model_len, its attention reads past its block-table row."""
-    runner = Mock(
-        lora_config=None,
-        is_encoder_decoder=False,
-        pcp_manager=None,
-        max_model_len=max_model_len,
-        max_num_reqs=max_num_reqs,
-        input_buffers=InputBuffers(
-            max_num_reqs=max_num_reqs,
-            max_num_tokens=padded_tokens,
-            device=torch.device("cpu"),
-        ),
-    )
-    runner.gather_batch_req_state.return_value = (None, 1)
-    dummy_batches = []
-
-    def stop(input_batch, *args):
-        dummy_batches.append(input_batch)
-        raise _StopAfterDummyBatch
-
-    runner.prepare_dummy_attn.side_effect = stop
     # A PIECEWISE descriptor leaves num_reqs to the caller.
     padded_desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=padded_tokens, num_reqs=None
     )
-    monkeypatch.setattr(
-        model_runner_module,
-        "dispatch_cg_and_sync_dp",
-        Mock(return_value=(padded_desc, None)),
-    )
     # What GPUWorker.execute_dummy_batch schedules: one request, one token.
-    scheduler_output = SchedulerOutput.make_empty()
-    scheduler_output.num_scheduled_tokens = {"_dummy_req_0": 1}
-    scheduler_output.total_num_scheduled_tokens = 1
-
-    with pytest.raises(_StopAfterDummyBatch):
-        GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=True)
-
-    (batch,) = dummy_batches
+    batch = _build_dummy_batch(
+        monkeypatch, padded_desc, [1], max_model_len, max_num_reqs
+    )
     seq_lens = batch.seq_lens.tolist()
     assert sum(seq_lens) == padded_tokens
     assert max(seq_lens) <= max(max_model_len, -(-padded_tokens // max_num_reqs))
     assert batch.num_reqs == len(seq_lens) == expected_num_reqs
+
+
+@pytest.mark.parametrize("tokens_per_req", [[2], [3, 4], [4, 4]])
+def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
+    """Adaptive verification times a FULL graph with fewer requests than it was
+    captured with. The replay still reads every captured row, so a row left out
+    of the batch keeps its capture-time length and indexes past the tokens."""
+    num_tokens = sum(tokens_per_req)
+    graph_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=num_tokens,
+        num_reqs=num_tokens,
+        max_query_len=4,
+    )
+    batch = _build_dummy_batch(
+        monkeypatch,
+        graph_desc,
+        tokens_per_req,
+        max_model_len=1024,
+        max_num_reqs=8,
+        num_dummy_reqs=len(tokens_per_req),
+    )
+    padding = [0] * (num_tokens - len(tokens_per_req))
+    assert batch.num_reqs == len(tokens_per_req)
+    assert batch.seq_lens.tolist() == tokens_per_req + padding
 
 
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
@@ -793,3 +834,101 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+def test_profile_run_enables_aux_hidden_outputs_via_connector(monkeypatch):
+    from vllm.model_executor.models.interfaces import SupportsEagle3
+
+    class _FakeEagle3(torch.nn.Module, SupportsEagle3):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers: tuple[int, ...] = ()
+
+        def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+            self.layers = layers
+
+        def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+            return (1, 2)
+
+    model = _FakeEagle3()
+    vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[1, 2], object_key_prefix="aux"
+        ),
+        max_concurrent_batches=1,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=4)
+        ),
+        speculative_config=None,
+    )
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.model = model
+    runner.aux_output_connector = None
+    runner.use_aux_hidden_state_outputs = False
+    runner.supports_mm_inputs = False
+    runner.is_last_pp_rank = False
+    runner.max_num_tokens = 8
+    runner.encoder_cache = None
+    runner.pooling_runner = None
+    runner.ec_connector = NO_OP_EC_CONNECTOR
+    monkeypatch.setattr(runner, "_dummy_run", lambda *a, **kw: (None, None))
+
+    runner.profile_run()
+
+    assert runner.aux_output_connector is not None
+    assert runner.aux_output_connector.uses_aux_hidden_states is True
+    assert runner.use_aux_hidden_state_outputs is True
+    assert model.layers == (1, 2)
+
+
+def test_aux_hidden_export_preserves_generation_and_cached_rows(
+    vllm_runner, monkeypatch
+):
+    """Layer export keeps generation unchanged and reuses complete cached objects."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    prompt = {"prompt_token_ids": [1] * 40, "cache_salt": "trajectory"}
+    sampling = SamplingParams(max_tokens=8, ignore_eos=True, temperature=0)
+    for layers in (None, [1, 2, -1]):
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            max_model_len=128,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            async_scheduling=True,
+            enforce_eager=True,
+            aux_output_config=AuxOutputConfig(
+                enable_return_hidden_states=layers is None,
+                hidden_state_layer_ids=layers,
+                object_key_prefix="aux-e2e",
+                object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+            ),
+        ) as runner:
+            output = runner.llm.generate(prompt, sampling)[0].outputs[0]
+            runner.llm.llm_engine.step()
+            store = DictObjectStore.created[-1]
+            assert output.aux_objects
+            hidden, _, positions = read_aux_tensors(
+                store, output.aux_objects, "hidden_states"
+            )
+            assert positions.tolist() == list(range(47))
+            if layers is None:
+                baseline_tokens, baseline_hidden = output.token_ids, hidden
+                continue
+            assert output.token_ids == baseline_tokens
+            assert hidden.shape == (47, len(layers), baseline_hidden.shape[-1])
+            assert hidden.dtype == baseline_hidden.dtype
+            assert torch.equal(hidden[:, -1], baseline_hidden)
+            repeated = runner.llm.generate(prompt, sampling)[0]
+            runner.llm.llm_engine.step()
+            assert repeated.num_cached_tokens > 0
+            assert repeated.outputs[0].token_ids == output.token_ids
+            cached, _, cached_positions = read_aux_tensors(
+                store, repeated.outputs[0].aux_objects, "hidden_states"
+            )
+            assert cached_positions.tolist() == positions.tolist()
+            assert torch.equal(cached, hidden)

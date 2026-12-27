@@ -28,8 +28,6 @@ class MoELoRAState:
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
     expert_map: torch.Tensor | None
-    w1: torch.Tensor
-    w2: torch.Tensor
     w13_out_dim: int
     w2_x: torch.Tensor | None = None
     # Delta (and, for w13, alignment) computed on the aux stream, not joined.
@@ -75,8 +73,6 @@ class LoRAExpertsMixin:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_map: torch.Tensor | None,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         num_tokens: int,
         top_k_num: int,
         add_inputs: bool = True,
@@ -119,8 +115,6 @@ class LoRAExpertsMixin:
             topk_ids,
             topk_weights,
             expert_map,
-            w1,
-            w2,
             num_tokens,
             top_k_num,
             lora_context.max_loras,
@@ -156,8 +150,6 @@ class LoRAExpertsMixin:
         num_tokens_post_padded_lora: torch.Tensor | None,
         token_lora_mapping: torch.Tensor | None,
         num_tokens: int,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         top_k_num: int,
         add_inputs: bool = True,
         row_map: torch.Tensor | None = None,
@@ -181,8 +173,6 @@ class LoRAExpertsMixin:
             num_tokens_post_padded_lora,
             token_lora_mapping,
             num_tokens,
-            w1,
-            w2,
             top_k_num,
             lora_context.max_loras,
             lora_context.adapter_enabled,
@@ -200,8 +190,6 @@ class LoRAExpertsMixin:
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_map: torch.Tensor | None,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         *,
         w13_out_dim: int,
         input_is_unquantized: bool,
@@ -229,8 +217,6 @@ class LoRAExpertsMixin:
             topk_ids,
             topk_weights,
             expert_map,
-            w1,
-            w2,
             w13_out_dim,
         )
         if state.aux_stream is not None:
@@ -300,8 +286,6 @@ class LoRAExpertsMixin:
             topk_ids=state.topk_ids,
             topk_weights=state.topk_weights,
             expert_map=state.expert_map,
-            w1=state.w1,
-            w2=state.w2,
             num_tokens=state.topk_ids.size(0),
             top_k_num=state.topk_ids.size(1),
             add_inputs=add_inputs,
@@ -322,8 +306,6 @@ class LoRAExpertsMixin:
             num_tokens_post_padded_lora=num_post_padded,
             token_lora_mapping=token_lora_mapping,
             num_tokens=state.topk_ids.size(0),
-            w1=state.w1,
-            w2=state.w2,
             top_k_num=state.topk_ids.size(1),
             add_inputs=add_inputs,
         )

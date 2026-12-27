@@ -243,11 +243,14 @@ def _prompt_logprobs(request_outputs) -> torch.Tensor:
 
 
 def _assert_close(
-    expected: torch.Tensor, actual: torch.Tensor, max_gap: float = MAX_GAP
+    expected: torch.Tensor,
+    actual: torch.Tensor,
+    max_gap: float = MAX_GAP,
+    mean_gap: float = MEAN_GAP,
 ) -> None:
     gap = (actual - expected).abs()
     print(f"prompt logprob gap: mean {gap.mean():.4f}, max {gap.max():.4f}")
-    assert gap.mean() <= MEAN_GAP and gap.max() <= max_gap, gap
+    assert gap.mean() <= mean_gap and gap.max() <= max_gap, gap
 
 
 def _spawned(f):
