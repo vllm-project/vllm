@@ -8,13 +8,14 @@ https://arxiv.org/abs/2310.18547
 
 import torch
 
-from vllm import envs
 from vllm.lora.ops.triton_ops.kernel_utils import do_expand_kernel
 from vllm.lora.ops.triton_ops.utils import (
+    LORA_DUAL_STREAM_MAX_TOKENS,
     _get_lora_b_ptr,
     get_lora_op_configs,
     supports_pdl,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -224,13 +225,17 @@ def _lora_expand(
     NUM_CTAS = kernel_config["num_ctas"]
     NUM_STAGES = kernel_config["num_stages"]
 
-    EVEN_K = K % BLOCK_K == 0  # type: ignore
+    EVEN_K = K % BLOCK_K == 0
 
     if inputs.dtype == torch.float32 and lora_b_weights[0].dtype in [
         torch.float16,
         torch.bfloat16,
     ]:
         CAST_TYPE = True
+        # Pipelined wgmma with a register A operand is miscompiled by
+        # ptxas < 13.3 on SM90 (triton-lang/triton#9433).
+        if current_platform.is_cuda() and current_platform.is_device_capability(90):
+            NUM_STAGES = 1
 
     # TODO (varun): This grid formulation maximizes parallelization at the
     # cost of wasteful thread block launch when only a few input tokens require
@@ -241,8 +246,8 @@ def _lora_expand(
         num_active_loras.item(),
     )
 
-    # PDL only works when dual-stream is being used.
-    use_gdc = supports_pdl(inputs.device) and envs.VLLM_LORA_ENABLE_DUAL_STREAM
+    # PDL pays off only when shrink and expand run back-to-back on the aux stream.
+    use_gdc = supports_pdl(inputs.device) and M <= LORA_DUAL_STREAM_MAX_TOKENS
     _lora_expand_kernel[grid](
         inputs,
         lora_ptr_tensor,

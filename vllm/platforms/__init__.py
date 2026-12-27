@@ -35,7 +35,11 @@ def tpu_platform_plugin() -> str | None:
 
     # Check for Pathways TPU proxy
     if envs.VLLM_TPU_USING_PATHWAYS:
+        import importlib.util
+
         logger.debug("Confirmed TPU platform is available via Pathways proxy.")
+        if importlib.util.find_spec("vllm_jax") is not None:
+            return "vllm_jax.platforms.tpu_platform.TpuPlatform"
         return "tpu_inference.platforms.tpu_platform.TpuPlatform"
 
     # Check for libtpu installation
@@ -258,11 +262,10 @@ def resolve_current_platform_cls_qualname() -> str:
             if platform_cls_qualname is not None:
                 activated_plugins.append(name)
         except Exception:
-            logger.debug(
-                "Platform plugin %s failed during detection.",
-                name,
-                exc_info=True,
-            )
+            # Built-in plugins handle their own expected failures, so anything
+            # escaping from an out-of-tree plugin is likely a real bug.
+            log = logger.debug if name in builtin_platform_plugins else logger.warning
+            log("Platform plugin %s failed during detection.", name, exc_info=True)
 
     activated_builtin_plugins = list(
         set(activated_plugins) & set(builtin_platform_plugins.keys())

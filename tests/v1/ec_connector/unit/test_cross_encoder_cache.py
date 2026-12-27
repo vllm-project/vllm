@@ -18,24 +18,24 @@ from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config import MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.mooncake.config import MooncakeECConfig
+from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
+    ECMooncakeConnector,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
     ECMooncakePushSpec,
+    ECMooncakeWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
-    ECMooncakeConnector,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import (
     backend as store_backend,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
-    store_client,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store import store_client
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
     TensorSpec,
     build_embedding_namespace,
     make_embedding_key,
 )
+from vllm.multimodal.inputs import PlaceholderRange
 
 pytestmark = pytest.mark.cpu_test
 KEY = (
@@ -46,28 +46,40 @@ SPEC = TensorSpec((2, 2), "torch.float32", 16)
 
 
 def test_push_shapes_follow_each_modality(monkeypatch):
-    """Each push is sized at its modality's measured encoder output width."""
+    """Each push is sized at its modality's measured encoder output width.
+    Items that bypass the encoder have no width and are not pushed."""
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler
 
     monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
     widths = {"image": 8192, "audio": 2048}
     config = create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths=widths)
+    config.model_config.multimodal_config = MultiModalConfig(
+        limit_per_prompt={"video": 0}
+    )
+    modalities = [*widths, "video", "prompt_embeds"]
     request = SimpleNamespace(
         request_id="mixed",
-        mm_features=[SimpleNamespace(identifier=m, modality=m) for m in widths],
+        mm_features=[
+            SimpleNamespace(
+                identifier=m, modality=m, mm_position=PlaceholderRange(i, length=1)
+            )
+            for i, m in enumerate(modalities)
+        ],
         get_num_encoder_embeds=lambda index: 2,
         ec_transfer_params={
             "consumer_zmq": "tcp://consumer:1234",
-            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in widths],
+            "ec_items": [{"mm_hash": m, "transfer_id": m} for m in modalities],
         },
     )
     instance = scheduler.ECMooncakeScheduler(config)
     try:
-        for index in range(len(widths)):
+        assert instance.ensure_cache_available(request, 0)
+        for index in range(len(modalities)):
             instance.update_state_after_alloc(request, index)
         metadata = instance.build_connector_meta(
             SimpleNamespace(free_encoder_mm_hashes=[], preempted_req_ids=set())
         )
+        assert isinstance(metadata, ECMooncakeConnectorMetadata)
         assert [spec.shape for spec in metadata.pushes] == [(2, 8192), (2, 2048)]
     finally:
         instance.close()
@@ -93,7 +105,6 @@ def test_shared_reuse_requires_content_stable_identifiers():
     config.ec_transfer_config.ec_connector = "ECMooncakeConnector"
     config.ec_transfer_config.ec_connector_extra_config["cross_encoder_cache"] = True
     config.model_config.multimodal_config = MultiModalConfig(mm_processor_cache_gb=0)
-    config.use_v2_model_runner = True
     config.lora_config = None
     with pytest.raises(ValueError, match="mm_processor_cache_gb"):
         MooncakeECConfig.from_vllm_config(config)
@@ -309,7 +320,7 @@ def test_non_matrix_output_is_rejected_before_registration(backend):
     client.store.register_buffer.assert_not_called()
 
 
-def make_worker(backend):
+def make_worker(backend, monkeypatch):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
         ECMooncakeWorker,
     )
@@ -331,8 +342,8 @@ def make_worker(backend):
     worker._failed_loads = set()
     worker._failed_saves = set()
     worker._push_ready = threading.Event()
-    worker._flush_pending_pushes = MagicMock()
-    worker._bind_push_source = MagicMock()
+    monkeypatch.setattr(worker, "_flush_pending_pushes", MagicMock())
+    monkeypatch.setattr(worker, "_bind_push_source", MagicMock())
     connector = object.__new__(ECMooncakeConnector)
     connector._worker = worker
     connector._role = ECConnectorRole.WORKER
@@ -355,7 +366,7 @@ def make_worker(backend):
         "registration-failure",
     ],
 )
-def test_reuse_pipeline(backend, mode):
+def test_reuse_pipeline(backend, mode, monkeypatch):
     from vllm.multimodal.inputs import (
         MultiModalFeatureSpec,
         MultiModalKwargsItem,
@@ -401,7 +412,7 @@ def test_reuse_pipeline(backend, mode):
     if mode == "registration-failure":
         native.register_buffer = MagicMock(return_value=-500)
         hits.clear()
-    connector = make_worker(backend)
+    connector = make_worker(backend, monkeypatch)
     metadata = ECMooncakeConnectorMetadata(
         store_candidates=dict.fromkeys("abc", SPEC),
         pushes=[
@@ -451,6 +462,8 @@ def test_reuse_pipeline(backend, mode):
         assert runner.prepare_mm_inputs({"req": [0, 1, 2]})[0] == missing
         ModelState.execute_mm_encoder(state, {"req": [0, 1, 2]})
     assert runner.execute_mm_encoder.call_count == bool(missing)
+    assert output is not None
+    assert isinstance(output.ec_connector_worker_meta, ECMooncakeWorkerMetadata)
     assert output.ec_connector_worker_meta.pending_saves is False
     assert all(
         torch.equal(
@@ -696,7 +709,7 @@ def test_completion_race_preserves_failure_and_reclaims_other_items(
         backend._enqueue_save("later", torch.ones(2, 2))
 
 
-def test_readiness_and_shutdown_do_not_block_p2p_completion(backend):
+def test_readiness_and_shutdown_do_not_block_p2p_completion(backend, monkeypatch):
     ready, waiting, entered = [threading.Event() for _ in range(3)]
 
     original = backend._executor.shutdown
@@ -722,7 +735,7 @@ def test_readiness_and_shutdown_do_not_block_p2p_completion(backend):
         return put(*args)
 
     native.batch_put_from_multi_buffers = waiting_put
-    connector = make_worker(backend)
+    connector = make_worker(backend, monkeypatch)
     connector.bind_connector_metadata(
         ECMooncakeConnectorMetadata(store_candidates={"a": SPEC})
     )

@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import Request
 
 from vllm.entrypoints.openai.decisions.question_types import (
     Question,
+    QuestionType,
     StructuredDecisionError,
     build_question,
 )
 from vllm.entrypoints.openai.decisions.serving import BaseServingDecisions
-from vllm.entrypoints.openai.decisions.strategies import DecisionLimits
+from vllm.entrypoints.openai.decisions.strategies import DecisionLimits, state_text
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 
 from .protocol import (
     DecisionUsage,
+    JointCanvas,
+    JointDiagnostics,
     QuestionDiagnostics,
     StructuredDecisionRequest,
     StructuredDecisionResponse,
@@ -25,6 +29,7 @@ from .protocol import (
 def parse_questions(
     request: StructuredDecisionRequest,
     limits: DecisionLimits,
+    question_types: Mapping[str, QuestionType] | None = None,
 ) -> list[Question]:
     if not request.questions:
         raise StructuredDecisionError("questions: needs at least one question")
@@ -38,14 +43,18 @@ def parse_questions(
             raise StructuredDecisionError(
                 f"question {qid!r}: unknown field(s) {sorted(spec.model_extra)}"
             )
+        max_options = limits.max_options
+        if spec.type == "score" and limits.max_score_levels is not None:
+            max_options = min(max_options, limits.max_score_levels)
         questions.append(
             build_question(
                 qid,
                 spec.type,
                 spec.instructions,
                 spec.criteria,
-                limits.max_options,
+                max_options,
                 labeled=limits.labeled,
+                question_types=question_types,
             )
         )
     return questions
@@ -71,6 +80,14 @@ class ServingStructuredDecisions(BaseServingDecisions):
     ) -> StructuredDecisionResponse | ErrorResponse:
         if (error := await self._check_model(request)) is not None:  # type: ignore[arg-type]
             return error
+        renderer = self.strategy.context.online_renderer
+        if (
+            error := renderer.validate_chat_template(
+                request_chat_template=None,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+        ) is not None:
+            return error
         engine_client = self.strategy.context.engine_client
         if engine_client.errored:
             raise engine_client.dead_error
@@ -78,19 +95,26 @@ class ServingStructuredDecisions(BaseServingDecisions):
         base_id = self._base_request_id(raw_request, default=request.request_id)
         request_id = f"decision-{base_id}"
         try:
-            questions = parse_questions(request, self.limits)
+            questions = parse_questions(
+                request, self.limits, self.strategy.question_types
+            )
+            read_kwargs = self._read_kwargs(request.read_kwargs)
             media = self._media(request)
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
-            engine_client.check_admission(self.strategy.num_requests(questions))
+            joint = self._admit(questions, request.joint)
             trace_headers = (
                 None
                 if raw_request is None
                 else await self._get_trace_headers(raw_request.headers)
             )
-            reads = await self.strategy.read(
+            state = self.strategy.render_state(request.state)
+            if self.request_logger is not None:
+                self._log_inputs(request_id, state_text(state), None, lora_request)
+            read_fn = self.strategy.read_joint if joint else self.strategy.read
+            reads = await read_fn(
                 questions,
                 request.instructions,
-                self.strategy.render_state(request.state),
+                state,
                 request_id=request_id,
                 chat_template_kwargs=request.chat_template_kwargs,
                 lora_request=lora_request,
@@ -98,6 +122,8 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
                 media=media,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                **read_kwargs,
             )
         except StructuredDecisionError as e:
             return self.create_error_response(e)
@@ -106,11 +132,19 @@ class ServingStructuredDecisions(BaseServingDecisions):
 
         answers: dict[str, dict[str, Any]] = {}
         diagnostics: dict[str, QuestionDiagnostics] = {}
+        canvases: list[JointCanvas] = []
         for q, read in zip(questions, reads):
             answers[q.id] = q.type.answer(q, read.probs, read.label_mass)
             diagnostics[q.id] = QuestionDiagnostics(
                 label_mass=read.label_mass, argmax_is_label=read.argmax_is_label
             )
+            if (slot := read.slot) is not None:
+                if slot.canvas == len(canvases):
+                    canvases.append(
+                        JointCanvas(questions=[], width=slot.width, slots=[])
+                    )
+                canvases[-1].questions.append(q.id)
+                canvases[-1].slots.append(slot.position)
         return StructuredDecisionResponse(
             id=request_id,
             model=self.models.model_name(lora_request),
@@ -120,4 +154,5 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 output_tokens=sum(r.output_tokens for r in reads),
             ),
             diagnostics=diagnostics,
+            joint=JointDiagnostics(canvases=canvases) if joint else None,
         )

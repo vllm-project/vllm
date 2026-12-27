@@ -3,6 +3,7 @@
 """Integration tests for TRTLLM gen-full attention through FlashInfer."""
 
 import dataclasses
+import math
 import unittest.mock
 from functools import partial
 
@@ -17,7 +18,7 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     is_strictly_contiguous,
@@ -25,7 +26,7 @@ from vllm.utils.torch_utils import (
     set_random_seed,
 )
 from vllm.v1.attention.backends.utils import PerLayerParameters
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheLayout, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
 
 if not current_platform.is_device_capability_family(100):
     pytest.skip(
@@ -36,6 +37,7 @@ if not current_platform.is_device_capability_family(100):
 from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
     FlashInferDecodeKernel,
     FlashInferImpl,
+    FlashInferMetadata,
     FlashInferMetadataBuilder,
     FlashInferTrtllmAPIDecode,
     TRTLLMPrefill,
@@ -43,10 +45,11 @@ from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
 )
 
 
-class MockAttentionLayer:
+class MockAttentionLayer(torch.nn.Module):
     """Minimal mock of an attention layer for testing."""
 
     def __init__(self, device: torch.device):
+        super().__init__()
         self._q_scale = torch.tensor(2.0, device=device)
         self._k_scale = torch.tensor(3.0, device=device)
         self._v_scale = torch.tensor(4.0, device=device)
@@ -115,7 +118,7 @@ def test_prefill_dequant_scratch_ignores_unused_capacity(
         "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
         _mock_get_per_layer_parameters,
     )
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=2,
         head_size=64,
@@ -170,13 +173,13 @@ def _create_nvfp4_hnd_kv_cache(
     reshape_and_cache_flash, using the same block-table layout as
     create_and_prepopulate_kv_cache.
 
-    The returned tensor is dtype ``uint8`` with head-group layout
-      ``(num_blocks, 2 * num_kv_heads, block_size, full_dim)``
-    where K heads occupy the first ``num_kv_heads`` heads and V heads the second.
-    Each ``full_dim = head_size // 2 + head_size // 16`` block packs two regions:
-      - **FP4 data** (``head_size // 2`` bytes): pairs of E2M1 values,
+    The returned tensor is dtype `uint8` with head-group layout
+      `(num_blocks, 2 * num_kv_heads, block_size, full_dim)`
+    where K heads occupy the first `num_kv_heads` heads and V heads the second.
+    Each `full_dim = head_size // 2 + head_size // 16` block packs two regions:
+      - **FP4 data** (`head_size // 2` bytes): pairs of E2M1 values,
         two per byte.
-      - **FP8 block scales** (``head_size // 16`` bytes): one E4M3
+      - **FP8 block scales** (`head_size // 16` bytes): one E4M3
         scale per 16-element block.
 
     Args:
@@ -194,7 +197,7 @@ def _create_nvfp4_hnd_kv_cache(
             during quantization.
 
     Returns:
-        ``torch.Tensor``: The nvfp4 kv_cache tensor (uint8, LBHNC-strided).
+        `torch.Tensor`: The nvfp4 kv_cache tensor (uint8, LBHNC-strided).
 
     """
     # First create a bf16 cache so block tables are populated.
@@ -385,7 +388,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
     is_nvfp4 = kv_cache_dtype == "nvfp4"
     kv_quant_mode = KVQuantMode.NVFP4 if is_nvfp4 else KVQuantMode.NONE
     spec_dtype = torch.uint8 if is_nvfp4 else dtype
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=num_kv_heads,
         head_size=head_size,
@@ -453,7 +456,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
             key_vllm,
             value_vllm,
             kv_cache,
-            attn_metadata.slot_mapping,
+            common_attn_metadata.slot_mapping,
         )
 
         # nvfp4 trtllm kernel requires FP8 queries. In the real
@@ -501,6 +504,52 @@ def test_trtllm_gen_full_attention_integration(batch_spec_name: str):
     _run_trtllm_integration(BATCH_SPECS[batch_spec_name])
 
 
+@torch.inference_mode()
+def test_trtllm_gen_decode_uses_decode_query_scale() -> None:
+    """Decode restores the FP8 Q scale when prefill Q uses BF16 as in DCP."""
+    device = torch.device("cuda")
+    num_heads, head_size = 8, 128
+    scale = head_size**-0.5
+    query = torch.zeros((1, num_heads, head_size), dtype=torch.bfloat16, device=device)
+    query[..., 0] = 2.0
+    cache = torch.zeros((2, 1, BLOCK_SIZE, 2 * head_size), device=device)
+    cache[1, 0, 1, 0] = 2.0
+    cache[1, 0, 1, head_size:] = 1.0
+    cache = cache.to(torch.float8_e4m3fn)
+    metadata = FlashInferMetadata(
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        num_actual_tokens=1,
+        q_data_type_prefill=torch.bfloat16,
+        q_data_type_decode=torch.float8_e4m3fn,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        causal=True,
+        prefill=None,
+        decode=FlashInferTrtllmAPIDecode(
+            kernel=FlashInferDecodeKernel.TRTLLM_GEN,
+            block_tables=torch.tensor([[1]], dtype=torch.int32, device=device),
+            seq_lens=torch.tensor([2], dtype=torch.int32, device=device),
+            max_seq_len=2,
+        ),
+    )
+    config = VllmConfig(
+        attention_config=AttentionConfig(flashinfer_paged_backend="trtllm-gen"),
+    )
+    layer = MockAttentionLayer(device)
+    with set_current_vllm_config(config):
+        impl = FlashInferImpl(num_heads, head_size, scale, 1, None, None, "fp8")
+        output = impl.forward(
+            layer, query, None, None, cache, metadata, torch.empty_like(query)
+        )
+
+    # The two logits are 0 and (Q * dequantized K) * scale = 2 * (2 * 3) * scale.
+    # Only the second token contributes a nonzero value (1 * 4).
+    expected = torch.full_like(query, 4.0 / (1.0 + math.exp(-12.0 * scale)))
+    torch.testing.assert_close(output, expected, atol=0.015625, rtol=0)
+
+
 @pytest.mark.parametrize(
     "batch_spec_name",
     list(BATCH_SPECS.keys()),
@@ -534,7 +583,7 @@ def test_trtllm_gen_draft_decode_metadata_tracks_in_place_seq_lens(
         model_name=MODEL, block_size=BLOCK_SIZE, num_gpu_blocks=NUM_GPU_BLOCKS
     )
     model_config = vllm_config.model_config
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
         head_size=model_config.get_head_size(),

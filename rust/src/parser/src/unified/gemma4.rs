@@ -10,9 +10,11 @@ use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, take_till, take_until};
 
-use super::{Result, UnifiedParser, UnifiedParserOutput, token_id};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
+};
 use crate::reasoning::last_reasoning_boundary;
-use crate::tool::{Tool, ToolCallDelta};
+use crate::tool::{JsonStyle, Tool, ToolCallDelta};
 use crate::unified::parsing_failed;
 use crate::utils::recursion::ParserRecursionGuard;
 use crate::utils::{incomplete, parse_buffered_event, partial_prefix_len, safe_text_len_mul};
@@ -25,6 +27,8 @@ const TOOL_CALL_START: &str = "<|tool_call>";
 const TOOL_CALL_END: &str = "<tool_call|>";
 const STRING_DELIM: &str = "<|\"|>";
 const CALL_PREFIX: &str = "call:";
+/// Bare header prefix some Gemma4 checkpoints emit instead of [`CALL_PREFIX`].
+const BARE_CALL_PREFIX: &str = ":";
 
 type Gemma4Input<'i> = Partial<&'i str>;
 
@@ -35,8 +39,36 @@ enum Gemma4Event {
     ReasoningStart,
     ReasoningEnd,
     ToolCallStart,
-    ToolCallHeader { name: String },
-    ToolCall { args: Map<String, Value> },
+    ToolCallHeader {
+        name: String,
+        body: Gemma4CallBody,
+    },
+    ToolCall {
+        args: Map<String, Value>,
+    },
+    /// A name-only call (`call:name<tool_call|>`) with no argument body.
+    NameOnlyToolCall {
+        name: String,
+    },
+}
+
+/// Bracket pair around a Gemma4 call body, chosen by the opener after the name.
+///
+/// Gemma4 documents `call:name{...}`, but some checkpoints write
+/// `call:name(...)`; the body is closed by the opener's own closer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gemma4CallBody {
+    Braced,
+    Parenthesized,
+}
+
+impl Gemma4CallBody {
+    fn closer(self) -> char {
+        match self {
+            Self::Braced => '}',
+            Self::Parenthesized => ')',
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +85,7 @@ enum Gemma4Mode {
     Header,
     ToolCall {
         name: String,
+        body: Gemma4CallBody,
         args_scan: Gemma4ArgsScanState,
     },
 }
@@ -68,9 +101,15 @@ enum Gemma4Mode {
 ///
 /// `<|tool_call>call:func_name{key:<|"|>value<|"|>}<tool_call|>`
 ///
+/// Some checkpoints write the body in parentheses (`call:func_name(...)`) or
+/// omit it (`call:func_name<tool_call|>`); both are accepted.
+///
 /// Arguments are emitted only after a full Gemma4 tool call is parsed.
 pub struct Gemma4UnifiedParser {
     buffer: DecodedText,
+    /// Opener and header of the open tool call, returned by `reset` if the call
+    /// fails to parse.
+    open_call: DecodedText,
     mode: Gemma4Mode,
     emitted_tool_count: usize,
     tokenizer: DynTokenizer,
@@ -86,6 +125,7 @@ impl Gemma4UnifiedParser {
 
         Ok(Self {
             buffer: DecodedText::default(),
+            open_call: DecodedText::default(),
             mode: Gemma4Mode::default(),
             emitted_tool_count: 0,
             channel_start_token_id,
@@ -101,15 +141,20 @@ impl Gemma4UnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            Gemma4Event::Text => output.push_text(piece.text),
+            Gemma4Event::Text => output.push_text(piece),
             Gemma4Event::Reasoning => output.push_reasoning(piece),
-            // Marker and tool-syntax spans are drained and dropped with their tokens.
+            // Reasoning markers are drained and dropped with their tokens.
             Gemma4Event::ReasoningStart => self.mode = Gemma4Mode::Reasoning,
             Gemma4Event::ReasoningEnd => self.mode = Gemma4Mode::Text,
-            Gemma4Event::ToolCallStart => self.mode = Gemma4Mode::Header,
-            Gemma4Event::ToolCallHeader { name } => {
+            Gemma4Event::ToolCallStart => {
+                self.open_call = piece;
+                self.mode = Gemma4Mode::Header;
+            }
+            Gemma4Event::ToolCallHeader { name, body } => {
+                self.open_call.append(piece);
                 self.mode = Gemma4Mode::ToolCall {
                     name,
+                    body,
                     args_scan: Gemma4ArgsScanState::default(),
                 };
             }
@@ -120,17 +165,34 @@ impl Gemma4UnifiedParser {
                         "Gemma4 arguments without an active tool call"
                     ));
                 };
-                let arguments = serde_json::to_string(&args)
-                    .map_err(|error| parsing_failed!("failed to serialize arguments: {}", error))?;
-
-                output.push_call(ToolCallDelta {
-                    tool_index: self.emitted_tool_count,
-                    name: Some(name),
-                    arguments,
-                });
-                self.emitted_tool_count += 1;
+                self.push_call(name, &args, output)?;
+            }
+            Gemma4Event::NameOnlyToolCall { name } => {
+                self.mode = Gemma4Mode::Text;
+                self.push_call(name, &Map::new(), output)?;
             }
         }
+        Ok(())
+    }
+
+    fn push_call(
+        &mut self,
+        name: String,
+        args: &Map<String, Value>,
+        output: &mut UnifiedParserOutput,
+    ) -> Result<()> {
+        self.open_call.clear();
+        // The template renders its own object literal, not JSON, so the no-JSON default applies.
+        let arguments = JsonStyle::Spaced
+            .to_string(args)
+            .map_err(|error| parsing_failed!("failed to serialize arguments: {}", error))?;
+
+        output.push_call(ToolCallDelta {
+            tool_index: self.emitted_tool_count,
+            name: Some(name),
+            arguments,
+        });
+        self.emitted_tool_count += 1;
         Ok(())
     }
 
@@ -146,36 +208,26 @@ impl Gemma4UnifiedParser {
         };
     }
 
-    fn reset(&mut self) -> String {
-        let buffer = self.buffer.take().text;
-        let raw = match std::mem::replace(&mut self.mode, Gemma4Mode::Text) {
-            Gemma4Mode::Text => buffer,
-            Gemma4Mode::Reasoning => {
-                format!("{REASONING_START}{buffer}")
-            }
-            Gemma4Mode::Header => {
-                format!("{TOOL_CALL_START}{buffer}")
-            }
-            Gemma4Mode::ToolCall { name, .. } => {
-                format!("{TOOL_CALL_START}{CALL_PREFIX}{name}{{{buffer}")
-            }
+    fn reset(&mut self) -> DecodedText {
+        let mut raw = match std::mem::take(&mut self.mode) {
+            Gemma4Mode::Text => DecodedText::default(),
+            Gemma4Mode::Reasoning => DecodedText::unattributed(REASONING_START),
+            Gemma4Mode::Header | Gemma4Mode::ToolCall { .. } => self.open_call.take(),
         };
-        self.mode = Gemma4Mode::Text;
+        raw.append(self.buffer.take());
         self.emitted_tool_count = 0;
         raw
+    }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
     }
 }
 
 impl UnifiedParser for Gemma4UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer.clear();
+        self.open_call.clear();
         self.emitted_tool_count = 0;
         self.initialize_mode(prompt_token_ids);
         Ok(())
@@ -193,7 +245,15 @@ impl UnifiedParser for Gemma4UnifiedParser {
                 parse_next_gemma4_event(input, &mut self.mode)
             })?
         } {
-            let piece = self.buffer.drain_prefix(consumed_len);
+            // A completed call's text is dropped with its tokens, so it is not
+            // copied out of the buffer.
+            let piece = match event {
+                Gemma4Event::ToolCall { .. } | Gemma4Event::NameOnlyToolCall { .. } => {
+                    self.buffer.discard_prefix(consumed_len);
+                    DecodedText::default()
+                }
+                _ => self.buffer.drain_prefix(consumed_len),
+            };
             self.apply_event(event, piece, output)?;
         }
 
@@ -204,10 +264,10 @@ impl UnifiedParser for Gemma4UnifiedParser {
         let mut output = UnifiedParserOutput::default();
 
         match &self.mode {
-            Gemma4Mode::Text => output.push_text(self.buffer.take().text),
+            Gemma4Mode::Text => output.push_text(self.buffer.take()),
             Gemma4Mode::Reasoning => output.push_reasoning(self.buffer.take()),
             Gemma4Mode::Header | Gemma4Mode::ToolCall { .. } => {
-                return Err(parsing_failed!("incomplete Gemma4 tool call"));
+                return Err(UnifiedParserError::IncompleteToolCall { parser: "Gemma4" });
             }
         }
 
@@ -215,7 +275,7 @@ impl UnifiedParser for Gemma4UnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         Gemma4UnifiedParser::reset(self)
     }
 }
@@ -229,7 +289,9 @@ fn parse_next_gemma4_event(
         Gemma4Mode::Text => parse_text_event(input),
         Gemma4Mode::Reasoning => parse_reasoning_event(input),
         Gemma4Mode::Header => tool_call_header_event(input),
-        Gemma4Mode::ToolCall { args_scan, .. } => tool_call_args_event(input, args_scan),
+        Gemma4Mode::ToolCall {
+            body, args_scan, ..
+        } => tool_call_args_event(input, *body, args_scan),
     }
 }
 
@@ -270,24 +332,32 @@ fn tool_call_start_event(input: &mut Gemma4Input<'_>) -> ModalResult<Gemma4Event
     literal(TOOL_CALL_START).value(Gemma4Event::ToolCallStart).parse_next(input)
 }
 
-/// Parse a Gemma4 tool-call header.
+/// Parse a Gemma4 tool-call header, or a whole name-only call.
 fn tool_call_header_event(input: &mut Gemma4Input<'_>) -> ModalResult<Gemma4Event> {
-    let (name,) = seq!(
-        _: literal(CALL_PREFIX),
+    let (name, body) = seq!(
+        _: alt((literal(CALL_PREFIX), literal(BARE_CALL_PREFIX))),
         gemma4_tool_name,
-        _: literal("{"),
+        alt((
+            literal("{").value(Some(Gemma4CallBody::Braced)),
+            literal("(").value(Some(Gemma4CallBody::Parenthesized)),
+            literal(TOOL_CALL_END).value(None),
+        )),
     )
     .parse_next(input)?;
-    Ok(Gemma4Event::ToolCallHeader { name })
+    Ok(match body {
+        Some(body) => Gemma4Event::ToolCallHeader { name, body },
+        None => Gemma4Event::NameOnlyToolCall { name },
+    })
 }
 
 /// Parse complete Gemma4 tool-call arguments.
 fn tool_call_args_event(
     input: &mut Gemma4Input<'_>,
+    body: Gemma4CallBody,
     args_scan: &mut Gemma4ArgsScanState,
 ) -> ModalResult<Gemma4Event> {
     let raw_args = gemma4_raw_args_until_tool_call_end(input, args_scan)?;
-    let Some(args_input) = raw_args.strip_suffix('}') else {
+    let Some(args_input) = raw_args.strip_suffix(body.closer()) else {
         return Err(ErrMode::Cut(ContextError::new()));
     };
     let args = parse_gemma4_args(args_input)?;
@@ -295,9 +365,9 @@ fn tool_call_args_event(
     Ok(Gemma4Event::ToolCall { args })
 }
 
-/// Parse a Gemma4 tool name.
+/// Parse a Gemma4 tool name, up to the call body opener or the end marker.
 fn gemma4_tool_name(input: &mut Gemma4Input<'_>) -> ModalResult<String> {
-    let name = take_until(1.., "{").parse_next(input)?.trim();
+    let name = take_till(1.., ['{', '(', '<']).parse_next(input)?.trim();
     if name.is_empty() {
         return Err(ErrMode::Cut(ContextError::new()));
     }
@@ -493,7 +563,7 @@ fn parse_gemma4_scalar(value: &str) -> Value {
     if matches!(value, "null" | "none" | "nil" | "NULL" | "None" | "NIL") {
         return Value::Null;
     }
-    if value.contains('.') {
+    if value.contains(['.', 'e', 'E']) {
         if let Ok(parsed) = value.parse::<f64>()
             && let Some(number) = Number::from_f64(parsed)
         {
@@ -512,7 +582,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
-    use vllm_tokenizer::test_utils::TestTokenizer;
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
     use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
     use winnow::combinator::{eof, terminated};
     use winnow::error::ErrMode;
@@ -568,7 +638,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     UnifiedParserEvent::Reasoning(_) | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
@@ -578,8 +648,8 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
-                    UnifiedParserEvent::Text(_) | UnifiedParserEvent::ToolCall(_) => None,
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { .. } | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
         }
@@ -588,7 +658,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(_) | UnifiedParserEvent::Reasoning(_) => None,
+                    UnifiedParserEvent::Text { .. } | UnifiedParserEvent::Reasoning(_) => None,
                     UnifiedParserEvent::ToolCall(call) => Some(call),
                 })
                 .collect()
@@ -755,7 +825,7 @@ mod tests {
 
         let error = parser.parse_chunk(&input).unwrap_err();
         assert!(error.to_report_string().contains("parser recursion limit exceeded"));
-        assert_eq!(parser.reset(), input);
+        assert_eq!(parser.reset().text, input);
     }
 
     #[test]
@@ -772,6 +842,94 @@ mod tests {
             serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
             json!({ "location": "London" })
         );
+    }
+
+    #[test]
+    fn gemma4_accepts_bare_tool_call_opener_at_every_split() {
+        let wire = concat!(
+            "Hello: world",
+            "<|tool_call>:get_weather{location:<|\"|>London<|\"|>}<tool_call|>",
+            "<|tool_call>call:set{flag:true}<tool_call|>",
+        );
+        let assert_output = |output: &UnifiedParserOutput, case: &str| {
+            assert_eq!(output.normal_text(), "Hello: world", "{case}");
+            let calls = output
+                .calls()
+                .into_iter()
+                .map(|call| {
+                    let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap();
+                    (call.name.clone(), arguments)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                calls,
+                [
+                    (
+                        Some("get_weather".to_string()),
+                        json!({ "location": "London" })
+                    ),
+                    (Some("set".to_string()), json!({ "flag": true })),
+                ],
+                "{case}"
+            );
+        };
+
+        let output = test_parser().parse_complete(wire).unwrap();
+        assert_output(&output, "complete");
+        for split in 0..=wire.len() {
+            let output = collect_stream(&[&wire[..split], &wire[split..]]);
+            assert_output(&output, &format!("split {split}"));
+        }
+    }
+
+    #[test]
+    fn gemma4_accepts_parenthesized_and_name_only_calls_at_every_split() {
+        let wire = concat!(
+            "<|tool_call>call:write_file(content:<|\"|>echo (hi)<|\"|>,mode:0)<tool_call|>",
+            "<|tool_call>call:get_status<tool_call|>",
+            "<|tool_call>call:set{flag:true}<tool_call|>",
+            "done",
+        );
+        let assert_output = |output: &UnifiedParserOutput, case: &str| {
+            assert_eq!(output.normal_text(), "done", "{case}");
+            let calls = output
+                .calls()
+                .into_iter()
+                .map(|call| {
+                    let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap();
+                    (call.tool_index, call.name.clone(), arguments)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                calls,
+                [
+                    (
+                        0,
+                        Some("write_file".to_string()),
+                        json!({ "content": "echo (hi)", "mode": 0 })
+                    ),
+                    (1, Some("get_status".to_string()), json!({})),
+                    (2, Some("set".to_string()), json!({ "flag": true })),
+                ],
+                "{case}"
+            );
+        };
+
+        let output = test_parser().parse_complete(wire).unwrap();
+        assert_output(&output, "complete");
+        for split in 0..=wire.len() {
+            let output = collect_stream(&[&wire[..split], &wire[split..]]);
+            assert_output(&output, &format!("split {split}"));
+        }
+    }
+
+    #[test]
+    fn gemma4_parenthesized_call_requires_its_own_closer() {
+        let mut parser = test_parser();
+        let input = "<|tool_call>call:set(flag:true}<tool_call|>";
+
+        let _error = parser.parse_chunk(input).unwrap_err();
+        assert_eq!(parser.reset().text, input);
     }
 
     #[test]
@@ -882,6 +1040,20 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
             json!({ "count": 42 })
+        );
+    }
+
+    #[test]
+    fn gemma4_parses_numbers_with_an_exponent() {
+        let output = collect_stream(&[
+            "<|tool_call>",
+            "call:set{small:1e-05,large:[1e+21,2E3],name:eel}",
+            "<tool_call|>",
+        ]);
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
+            json!({ "small": 1e-5, "large": [1e21, 2000.0], "name": "eel" })
         );
     }
 
@@ -1121,7 +1293,7 @@ mod tests {
         let raw = parser.reset();
 
         assert_eq!(
-            raw,
+            raw.text,
             "<|tool_call>call:write_file{content:<|\"|>hello world<|\"|>"
         );
     }
@@ -1134,7 +1306,34 @@ mod tests {
         let _error = parser.parse_chunk(input).unwrap_err();
         let raw = parser.reset();
 
-        assert_eq!(raw, input);
+        assert_eq!(raw.text, input);
+    }
+
+    /// A failed call returns its original pieces, so the recovered text keeps
+    /// the tokens of the opener and header it had already consumed.
+    #[test]
+    fn gemma4_reset_keeps_the_attributions_of_a_failed_call() {
+        let mut parser = test_parser();
+        let chunks = [
+            "before<|tool_call>call:ok{}<tool_call|>",
+            "<|tool_call>:set",
+            "{bro",
+            "ken}<tool_call|>",
+        ];
+        let mut decoded = decode_chunks(&tokenizer(), &chunks);
+        let mut expected = DecodedText::default();
+        for piece in &decoded[1..] {
+            expected.append(piece.clone());
+        }
+        let last = decoded.pop().unwrap();
+        let mut output = UnifiedParserOutput::default();
+        for chunk in decoded {
+            parser.parse_into(chunk, &mut output).unwrap();
+        }
+        let _error = parser.parse_into(last, &mut output).unwrap_err();
+
+        // The completed call before it is not returned.
+        assert_eq!(parser.reset(), expected);
     }
 
     #[test]
@@ -1145,6 +1344,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -1156,6 +1356,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
             }]
             .into_iter()

@@ -43,9 +43,11 @@ void fused_experts_fp_kernel_impl(
   constexpr int64_t BLOCK_N = block_size_n();
 
   // stage 1: intermediate_cache0 = hidden_states @ w1
+  //   w1 : [E, N1, K], N1 = 2N for gated activations and N for relu2_no_mul
+  const int64_t N1 = act_func == CPUActMethod::relu2_no_mul ? N : 2 * N;
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
-  const int64_t NB = div_up(2 * N, BLOCK_N);
-  int64_t scale_size_N = div_up(2 * N, block_size_N);
+  const int64_t NB = div_up(N1, BLOCK_N);
+  int64_t scale_size_N = div_up(N1, block_size_N);
   int64_t scale_size_K = div_up(K, block_size_K);
   int64_t blocks_n_per_group = block_size_N / BLOCK_N;
   std::function<int64_t(int64_t)> scale_offset_per_block;
@@ -57,7 +59,7 @@ void fused_experts_fp_kernel_impl(
 
   const int64_t packed_K = get_row_size<packed_t>(K);
 
-  const int64_t stride_e = 2 * N * packed_K;
+  const int64_t stride_e = N1 * packed_K;
   const int64_t stride_n = packed_K;
 
   int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N);
@@ -70,14 +72,14 @@ void fused_experts_fp_kernel_impl(
     bool use_brgemm = false;
 
     loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t n_size = std::min(2 * N - nb * BLOCK_N, BLOCK_N);
+      int64_t n_size = std::min(N1 - nb * BLOCK_N, BLOCK_N);
 
       // B shape [K, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
       const packed_t* __restrict__ B = packed_w1 + expert_id * stride_e + nb * BLOCK_N * stride_n;
       const param_t* __restrict__ Bs =
           w1s + expert_id * scale_size_N * scale_size_K + scale_offset_per_block(nb) * scale_size_K;
-      const float* __restrict__ B_bias = with_bias ? w1_bias + expert_id * 2 * N + nb * BLOCK_N : nullptr;
+      const float* __restrict__ B_bias = with_bias ? w1_bias + expert_id * N1 + nb * BLOCK_N : nullptr;
 
       // do unpacking for the first row or a new expert
       int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
@@ -103,7 +105,7 @@ void fused_experts_fp_kernel_impl(
       tinygemm_kernel<scalar_t>(
           /*   A            */ A,
           /*   B            */ B,
-          /*   C            */ ic0 + offset * 2 * N + nb * BLOCK_N,
+          /*   C            */ ic0 + offset * N1 + nb * BLOCK_N,
           /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * K,
           /*   Ctmp         */ C_tmp + tid * 2 * BLOCK_M * BLOCK_N,
           /*   Bbias        */ B_bias,
@@ -113,7 +115,7 @@ void fused_experts_fp_kernel_impl(
           /*   K            */ K,
           /*   lda          */ K,
           /*   ldb          */ n_size,
-          /*   ldc          */ 2 * N,
+          /*   ldc          */ N1,
           /*   brg          */ brg,
           /*   block_size_K */ block_size_K,
           /*   do_unpack    */ do_unpack);
@@ -124,11 +126,29 @@ void fused_experts_fp_kernel_impl(
     }
   });
 
-  // stage 1.5: intermediate_cache1 = silu(intermediate_cache0)
+  // stage 1.5: intermediate_cache1 = activation(intermediate_cache0)
   if (act_func == CPUActMethod::silu_and_mul) {
     at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
         silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+      }
+    });
+  } else if (act_func == CPUActMethod::gelu_and_mul) {
+    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        gelu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+      }
+    });
+  } else if (act_func == CPUActMethod::gelu_tanh_and_mul) {
+    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        gelu_tanh_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+      }
+    });
+  } else if (act_func == CPUActMethod::relu2_no_mul) {
+    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        relu2_stub(ic1 + m * N, ic0 + m * N, N);
       }
     });
   } else if (act_func == CPUActMethod::swiglu) {
@@ -201,11 +221,10 @@ void fused_experts_fp_kernel_impl(
           /*   do_unpack    */ do_unpack);
 
       // 2.b copy from C to ic2 in original order
-      //   and also mul topk_weights in float32
+      //   topk_weights are applied in float32 in stage 3
       for (int64_t m = 0; m < m_size; ++m) {
         int32_t index = A_ids[m];
-        float weight = topk_weights[index];
-        copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
+        copy_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, n_size);
       }
     });
 
@@ -213,11 +232,11 @@ void fused_experts_fp_kernel_impl(
       at::native::cpublas::brgemm_release();
     }
   });
-  // stage 3: out = intermediate_cache2.sum(dim=1)
-  //   from [M, topk, K] to [M, K]
+  // stage 3: out = (intermediate_cache2 * topk_weights).sum(dim=1)
+  //   from [M, topk, K] to [M, K], in float32
   at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
-      sum_stub(output + m * K, ic2 + m * topk * K, topk, K);
+      weighted_sum_stub(output + m * K, ic2 + m * topk * K, topk_weights + m * topk, topk, K);
     }
   });
 }

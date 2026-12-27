@@ -284,6 +284,34 @@ def test_sparse_mla_sink_validation(sinks: torch.Tensor, match: str) -> None:
         )
 
 
+def test_sparse_mla_sink_rejects_dcp_on_direct_construction(monkeypatch) -> None:
+    """Models that pass the backend explicitly skip the selector's DCP check;
+    each rank would add the sink mass before the merge, counting it N times."""
+    from vllm.distributed import parallel_state
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseImpl,
+    )
+
+    monkeypatch.setattr(
+        parallel_state, "get_dcp_world_size_and_rank", lambda enabled=True: (2, 0)
+    )
+    with pytest.raises(ValueError, match="DCP not supported with attention sinks"):
+        ROCMAiterMLASparseImpl(
+            num_heads=4,
+            head_size=Q_HEAD_DIM,
+            scale=SM_SCALE,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="bfloat16",
+            logits_soft_cap=None,
+            attn_type="decoder",
+            kv_sharing_target_layer_name=None,
+            sinks=torch.zeros(4, dtype=torch.float32),
+            kv_lora_rank=V_HEAD_DIM,
+        )
+
+
 def test_sparse_mla_backend_reports_sink_support_for_current_hardware() -> None:
     from vllm.platforms.rocm import get_cdna_version
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
@@ -293,7 +321,8 @@ def test_sparse_mla_backend_reports_sink_support_for_current_hardware() -> None:
     assert ROCMAiterMLASparseBackend.supports_sink() == (get_cdna_version() in (3, 4))
 
 
-def test_sparse_mla_backend_rejects_dcp() -> None:
+def test_sparse_mla_backend_rejects_dcp_with_sinks() -> None:
+    """Each DCP rank would add the sink mass before the LSE merge."""
     from vllm.platforms.rocm import RocmPlatform
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -466,7 +495,7 @@ def test_sparse_mla_sink_forward_mqa_preserves_split_query(dtype):
     kv = torch.randn(2, 2, block_size, Q_HEAD_DIM, device="cuda").to(dtype)[:, 1]
     selected = torch.tensor([[1, 7, 18], [0, 3, 20]], dtype=torch.int32, device="cuda")
     sinks = torch.linspace(-3.0, 5.0, num_heads, device="cuda")
-    impl = object.__new__(ROCMAiterMLASparseImpl)
+    impl = ROCMAiterMLASparseImpl.__new__(ROCMAiterMLASparseImpl)
     impl.num_heads = num_heads
     impl.kv_lora_rank = V_HEAD_DIM
     impl.kv_cache_dtype = "auto"
@@ -478,6 +507,7 @@ def test_sparse_mla_sink_forward_mqa_preserves_split_query(dtype):
     impl.topk_indices_buffer[:, : selected.shape[1]] = selected
     impl.owns_indexer = True
     impl.index_epoch = 0
+    impl.dcp_world_size = 1
     impl.q_concat_buffer = torch.empty_like(q)
     metadata = SimpleNamespace(
         attn_out_dtype=dtype,
@@ -489,6 +519,7 @@ def test_sparse_mla_sink_forward_mqa_preserves_split_query(dtype):
         max_seq_len=kv.shape[0],
         block_size=block_size,
         topk_tokens=impl.topk_indices_buffer.shape[1],
+        topk_start=0,
         req_id_per_token=torch.zeros(num_tokens, dtype=torch.int32, device="cuda"),
         block_table=torch.tensor([[0, 1]], dtype=torch.int32, device="cuda"),
         qo_indptr=torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda"),

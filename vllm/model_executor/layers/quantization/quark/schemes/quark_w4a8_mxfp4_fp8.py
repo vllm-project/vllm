@@ -7,6 +7,7 @@ from fractions import Fraction
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -20,6 +21,7 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
     PerTensorScaleParameter,
 )
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
 from .quark_scheme import QuarkScheme
@@ -36,7 +38,9 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
     """- Weights: MXFP4 with E8M0 scales per block of 32
     - Activations: FP8 E4M3 (static per-tensor quantization)
 
-    Uses the AITER Triton kernel and falls back to emulation if AITER not available.
+    By default, uses the AITER Triton kernel on supported MX hardware or
+    FlyDSL on RDNA4. Falls back to emulation if the corresponding kernel
+    is unavailable.
     """
 
     supported_activation_quant_keys = [kFp8StaticTensorSym]
@@ -56,8 +60,41 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
         self.fp8_min, self.fp8_max = get_fp8_min_max()
         self.fp8_dtype = current_platform.fp8_dtype()
 
+        self.kernel = None
+        self.use_aiter_kernel = False
         kernel_supported_gpu = False
         if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_rdna4
+
+            if on_rdna4():
+                from vllm.model_executor.kernels.linear import (
+                    Rdna4Mxfp4LinearKernel,
+                    _get_linear_backend,
+                    _resolve_linear_activation_key,
+                    init_mxfp4_linear_kernel,
+                )
+
+                backend = _get_linear_backend(quantization="mxfp4")
+                kernel_name = Rdna4Mxfp4LinearKernel.__name__
+                # Quark's local emulation always quantizes inputs as static FP8.
+                # Dispatch other activation requests even without FlyDSL.
+                activation_quant_key = _resolve_linear_activation_key(
+                    activation_quant_key
+                )
+                if (
+                    activation_quant_key != kFp8StaticTensorSym
+                    or backend == "flydsl"
+                    or (
+                        backend == "auto"
+                        and kernel_name not in envs.VLLM_DISABLED_KERNELS
+                        and Rdna4Mxfp4LinearKernel.is_supported()[0]
+                    )
+                ):
+                    self.kernel = init_mxfp4_linear_kernel(
+                        activation_quant_key, has_static_input_scale=True
+                    )
+                    return
+
             kernel_supported_gpu = current_platform.supports_mx()
 
         self.use_aiter_kernel = is_aiter_found_and_supported() and kernel_supported_gpu
@@ -130,21 +167,16 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
         layer.register_parameter("input_scale", input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Ensuring weights & scales are non-trainable
-        layer.weight = torch.nn.Parameter(layer.weight.data, requires_grad=False)
-        layer.weight_scale = torch.nn.Parameter(
-            layer.weight_scale.data, requires_grad=False
-        )
-
         input_scale = layer.input_scale.data
         # For fused modules (QKV), take the max scale
         if input_scale.numel() != 1:
             input_scale = input_scale.max()
 
-        layer.input_scale = torch.nn.Parameter(
-            torch.tensor(input_scale, dtype=torch.float32),
-            requires_grad=False,
+        replace_parameter(
+            layer, "input_scale", torch.tensor(input_scale, dtype=torch.float32)
         )
+        if self.kernel is not None:
+            self.kernel.process_weights_after_loading(layer)
 
     def apply_weights(
         self,
@@ -152,6 +184,8 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.kernel is not None:
+            return self.kernel.apply_weights(layer, x, bias)
         if self.use_aiter_kernel:
             return self._apply_aiter_kernel(layer, x, bias)
         else:
