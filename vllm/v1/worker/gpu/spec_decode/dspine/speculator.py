@@ -340,7 +340,14 @@ class DSpine2Speculator(DraftModelSpeculator):
                 mask = md.spec_sequence_masks[:num_reqs].bool()
                 spec_row = (mask.long().cumsum(0) - 1).clamp_min(0)
                 other_row = ((~mask).long().cumsum(0) - 1).clamp_min(0)
-                slot = torch.where(mask, spec[spec_row, col], other[other_row])
+                # The backend may trim padding from the mask or only from
+                # its compact slot arrays. Both gather branches are evaluated.
+                live = committed[: len(mask)] > 0
+                spec_row.masked_fill_(~live | ~mask, 0)
+                other_row.masked_fill_(~live | mask, 0)
+                slot = torch.where(
+                    mask, spec[spec_row, col[: len(mask)]], other[other_row]
+                )
         if slot.shape[0] < num_reqs:
             slot = torch.nn.functional.pad(slot, (0, num_reqs - slot.shape[0]))
         return slot.int().clamp_min(0).masked_fill(committed == 0, 0)
@@ -519,6 +526,9 @@ class DSpine2Speculator(DraftModelSpeculator):
             input_batch.seq_lens[:num_reqs].long() - num_rejected[:num_reqs]
         ).clamp_min(0)
         c_rows.masked_fill_(idx < 0, 0)
+        # Padded rows may carry the previous occupant's nonzero sequence
+        # length. Do not issue sparse KV reads using its stale block table.
+        committed_len.masked_fill_(c_rows == 0, 0)
         should_draft = (c_rows > 0) & (num_sampled[:num_reqs] > 0)
 
         qsa_positions, qsa_counts = {}, {}
