@@ -123,6 +123,7 @@ def test_async_eplb_worker_stops_before_model_teardown(
         enable_eplb=True,
         eplb_config={
             "use_async": True,
+            "policy": "lpt_2d",
             "step_interval": 4,
             "window_size": 2,
             "num_redundant_experts": 2,

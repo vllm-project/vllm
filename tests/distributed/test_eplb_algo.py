@@ -1004,3 +1004,69 @@ def test_lpt_2d_placement_invariants_under_skewed_workloads(
         phy2log = policy.rebalance_experts(stats)
         assert phy2log.shape == (num_layers, num_replicas)
         _check_placement(phy2log, num_experts, num_gpus)
+
+
+@pytest.mark.parametrize(
+    "layers, experts, replicas, groups, nodes, ranks",
+    [
+        (2, 12, 16, 4, 2, 8),
+        (4, 32, 40, 3, 2, 8),
+        (61, 256, 320, 8, 8, 64),
+    ],
+)
+def test_eplb_c_matches_python_reference(
+    layers, experts, replicas, groups, nodes, ranks
+):
+    """Native eplb_C matches the pure-Python DefaultEplbPolicy bit-for-bit."""
+    from vllm.distributed.eplb.policy import default as default_mod
+
+    if default_mod._eplb_C is None:
+        pytest.skip("vllm.eplb_C extension not built")
+
+    gen = torch.Generator().manual_seed(42)
+    policy = DefaultEplbPolicy()
+    old_map = None
+    for load in (
+        torch.zeros(layers, experts),
+        torch.ones(layers, experts),
+        torch.rand(layers, experts, generator=gen) * 1000.0,
+    ):
+        stats = EplbStats(load, replicas, groups, nodes, ranks)
+        actual = policy.rebalance_experts(stats, old_map)
+        w_np = load.float().numpy()
+        g, n = (groups, nodes) if groups % nodes == 0 else (1, 1)
+        expected_np = policy.rebalance_experts_hierarchical(w_np, replicas, g, n, ranks)
+        if old_map is not None:
+            expected_np = policy.preserve_intragpu_slots(
+                expected_np, ranks, old_map.numpy()
+            )
+        assert torch.equal(actual, torch.from_numpy(expected_np))
+        old_map = actual
+
+
+def test_eplb_c_rejects_readonly_output_and_bad_shapes():
+    """Native eplb_C rejects non-writable output buffers and bad dimensions."""
+    from vllm.distributed.eplb.policy import default as default_mod
+
+    if default_mod._eplb_C is None:
+        pytest.skip("vllm.eplb_C extension not built")
+
+    w = np.ones((1, 4), dtype=np.float32)
+    with pytest.raises(BufferError):
+        default_mod._eplb_C.rebalance_experts_default(
+            w, 1, 4, 4, 1, 1, 1, None, bytes(32)
+        )
+    out = np.empty((1, 3), dtype=np.int64)
+    with pytest.raises(ValueError):
+        default_mod._eplb_C.rebalance_experts_default(w, 1, 4, 3, 1, 1, 1, None, out)
+
+
+def test_default_policy_releases_gil_not_inherited_by_subclasses():
+    """Subclasses overriding DefaultEplbPolicy keep EplbPolicyProcess isolation."""
+    from vllm.distributed.eplb.policy import default as default_mod
+
+    class _CustomPolicy(DefaultEplbPolicy):
+        pass
+
+    assert DefaultEplbPolicy().releases_gil is (default_mod._eplb_C is not None)
+    assert not _CustomPolicy().releases_gil

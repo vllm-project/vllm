@@ -149,6 +149,20 @@ define_extension_target(
   WITH_SOABI)
 
 #
+# eplb extension (pure CXX; must stay above the non-CUDA device branch
+# so CPU builds define the target before the early return).
+# GIL-releasing placement planner for DefaultEplbPolicy.
+#
+define_extension_target(
+  eplb_C
+  DESTINATION vllm
+  NO_TORCH
+  LANGUAGE CXX
+  SOURCES csrc/eplb_ops.cpp
+  USE_SABI 3.11
+  WITH_SOABI)
+
+#
 # Forward the non-CUDA device extensions to external CMake scripts.
 #
 if (NOT VLLM_TARGET_DEVICE STREQUAL "cuda" AND
