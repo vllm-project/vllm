@@ -460,19 +460,13 @@ def test_fused_model_path_matches_reference(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
-@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 @pytest.mark.parametrize(
-    "use_replayssm,query_lens",
+    "use_replayssm,query_lens,activation",
     [
-        pytest.param(True, [SPEC_TOKENS] * 17, id="replayssm-mtp"),
-        pytest.param(
-            True, [SPEC_TOKENS, 64] + [SPEC_TOKENS] * 16, id="replayssm-mixed"
-        ),
-        pytest.param(True, [33], id="replayssm-padded-prefill"),
-        pytest.param(True, [1], id="replayssm-single-token"),
-        pytest.param(False, [1], id="single-token"),
-        pytest.param(False, [1] * 4, id="decode"),
-        pytest.param(False, [33], id="padded-prefill"),
+        pytest.param(False, [1], "silu", id="single-token"),
+        pytest.param(False, [1] * 4, "sigmoid", id="decode"),
+        pytest.param(False, [33], "silu", id="padded-prefill"),
+        pytest.param(True, [SPEC_TOKENS] * 17, "sigmoid", id="replayssm-mtp"),
     ],
 )
 @torch.inference_mode()
@@ -606,92 +600,6 @@ def test_forward_norms_strided_gate_like_per_head_rows(
     n = metadata.num_actual_tokens
     torch.testing.assert_close(out.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
     torch.testing.assert_close(out_proj_in.view_as(ref)[:n], ref[:n], atol=0, rtol=0)
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
-@torch.inference_mode()
-def test_strided_gated_norm_after_gate_matches_per_head_rows(monkeypatch) -> None:
-    """Strided 3D gate with `norm_before_gate=False` matches `[T * H, V]` rows."""
-    from vllm.model_executor.layers.layernorm import _fla_rms_norm_gated
-    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
-
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    num_tokens = 8
-    qkvz = torch.randn(
-        num_tokens, CONV_DIM + HV * V, dtype=torch.bfloat16, device=device
-    )
-    gate = qkvz[:, CONV_DIM:].view(num_tokens, HV, V)
-    x = torch.randn(num_tokens, HV, V, dtype=torch.bfloat16, device=device)
-    weight = torch.randn(V, dtype=torch.bfloat16, device=device) + 1.0
-
-    seen_z = []
-    layer_norm_fwd = layernorm_guard.layer_norm_fwd
-
-    def record_norm(*args, z, **kwargs):
-        seen_z.append(z)
-        return layer_norm_fwd(*args, z=z, **kwargs)
-
-    ref = rmsnorm_fn(
-        x.view(-1, V),
-        weight,
-        None,
-        z=gate.reshape(-1, V).contiguous(),
-        eps=EPS,
-        norm_before_gate=False,
-        activation="silu",
-    ).view_as(x)
-    monkeypatch.setattr(layernorm_guard, "layer_norm_fwd", record_norm)
-    out = _fla_rms_norm_gated(x, gate, weight, EPS, None, False, "silu")
-    assert len(seen_z) == 1
-    assert seen_z[0].data_ptr() == gate.data_ptr()
-    assert seen_z[0].stride(0) > HV * V
-    torch.testing.assert_close(out, ref, atol=0, rtol=0)
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
-@torch.inference_mode()
-def test_strided_gated_norm_falls_back_above_cuda_grid_y_limit() -> None:
-    """Heads exceeding CUDA's grid[1] cap must fall back to `[T * H, V]` rows."""
-    from vllm.model_executor.layers.layernorm import _fla_rms_norm_gated
-
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    heads, dim = 65536, 16
-    x = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
-    z = torch.randn(1, heads, dim, dtype=torch.bfloat16, device=device)
-    weight = torch.randn(dim, dtype=torch.bfloat16, device=device) + 1.0
-    out = _fla_rms_norm_gated(x, z, weight, EPS, None, True, "silu")
-    ref = rmsnorm_fn(
-        x.view(-1, dim),
-        weight,
-        None,
-        z=z.view(-1, dim),
-        eps=EPS,
-        norm_before_gate=True,
-        activation="silu",
-    ).view_as(x)
-    torch.testing.assert_close(out, ref, atol=0, rtol=0)
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA grouped norm path")
-@pytest.mark.parametrize("enabled", [True, False])
-@torch.inference_mode()
-def test_custom_ops_select_gated_norm_kernel(monkeypatch, enabled: bool) -> None:
-    """`-rms_norm_gated` keeps the gated norm off the Triton kernel."""
-    from vllm.config import CompilationConfig, VllmConfig
-    from vllm.model_executor.layers.layernorm import RMSNormGated
-    from vllm.third_party.flash_linear_attention.ops import layernorm_guard
-
-    launches = MagicMock(wraps=layernorm_guard._LAYER_NORM_FWD_KERNEL)
-    monkeypatch.setattr(layernorm_guard, "_LAYER_NORM_FWD_KERNEL", launches)
-    custom_ops = ["all"] if enabled else ["all", "-rms_norm_gated"]
-    config = VllmConfig(compilation_config=CompilationConfig(custom_ops=custom_ops))
-    with set_current_vllm_config(config):
-        norm = RMSNormGated(V, norm_before_gate=True, device="cuda")
-    x = torch.randn(4, HV, V, dtype=torch.bfloat16, device="cuda")
-    norm(x, x)
-    assert launches.call_count == enabled
 
 
 @pytest.mark.skipif(

@@ -112,7 +112,7 @@ def test_qwen_gdn_fused_mtp_warmup_covers_reachable_tile_sizes(
 def test_gated_rms_norm_warmup_covers_strided_gate(tp_size: int) -> None:
     """RMSNormGated reads Flash-Next's gate from packed QKVZ without compiling
     after the warmup."""
-    from vllm.model_executor.layers.layernorm import _fla_rms_norm_gated
+    import vllm.model_executor.layers.layernorm  # noqa: F401
     from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
         layer_norm_fwd_kernel,
     )
@@ -133,12 +133,12 @@ def test_gated_rms_norm_warmup_covers_strided_gate(tp_size: int) -> None:
     assert warmed > 0
 
     weight = torch.ones(v, dtype=config.norm_weight_dtype, device=device)
-    for n in (1, 4, 16, 33, max_num_tokens):
+    for n in (1, 4, 8, 16, 33, max_num_tokens):
         qkvz = torch.zeros(
             n, config.conv_dim + hv * v, dtype=config.conv_dtype, device=device
         )
         gate = qkvz[:, config.conv_dim :].view(n, hv, v)
-        _fla_rms_norm_gated(
+        torch.ops.vllm.fla_rms_norm_gated(
             torch.zeros_like(gate, memory_format=torch.contiguous_format),
             gate,
             weight,
