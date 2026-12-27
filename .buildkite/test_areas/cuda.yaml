@@ -78,6 +78,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies:
+  - tests/config_utils.py
   - tests/v1/cudagraph
   - vllm/config/compilation.py
   - vllm/config/vllm.py
@@ -88,7 +89,10 @@ steps:
   - vllm/v1/worker/encoder_cudagraph.py
   - vllm/v1/worker/encoder_cudagraph_defs.py
   - vllm/model_executor/models/encoder_cudagraph_utils.py
+  - vllm/model_executor/models/glm4_1v.py
   - vllm/model_executor/models/qwen2_5_vl.py
+  - vllm/model_executor/models/qwen2_vl.py
+  - vllm/model_executor/models/qwen3_vl.py
   - vllm/v1/worker/gpu/model_runner.py
   - vllm/v1/worker/gpu/ubatch_utils.py
   working_dir: "/vllm-workspace/"

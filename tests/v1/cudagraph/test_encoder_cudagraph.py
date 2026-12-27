@@ -24,7 +24,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from transformers import Glm4vConfig, Qwen2_5_VLConfig, Qwen2VLConfig, Qwen3VLConfig
 
+from tests.config_utils import create_test_vllm_config
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.encoder_cudagraph_utils import (
     Qwen2VLEncoderCudaGraphMixin,
 )
@@ -1182,25 +1185,9 @@ class TestSupportsBatch:
 # ---------------------------------------------------------------------------
 
 
-class _StubQwen2VLVisual:
-    spatial_merge_size = 2
-    patch_embed = SimpleNamespace(
-        proj=SimpleNamespace(in_channels=3), patch_size=2, temporal_patch_size=1
-    )
-    input_norm = SimpleNamespace(input_dtype=None)
-    rotary_pos_emb = SimpleNamespace(max_position_embeddings=8192)
-
-    def __init__(self):
-        self.metadata_calls: list[tuple[list[list[int]], dict[str, Any]]] = []
-
-    def prepare_encoder_metadata(self, grid_thw, **kwargs):
-        self.metadata_calls.append((grid_thw, kwargs))
-        return {"cu_seqlens": torch.zeros(len(grid_thw) + 1, dtype=torch.int32)}
-
-
 class _Qwen2VLHost(Qwen2VLEncoderCudaGraphMixin):
     def __init__(self):
-        self.visual = _StubQwen2VLVisual()
+        self.visual = SimpleNamespace(spatial_merge_size=2)
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         return EncoderCudaGraphConfig(
@@ -1252,83 +1239,74 @@ class TestQwen2VLEncoderCudaGraphMixin:
         assert empty["pixel_values_videos"].shape == (0, 1)
 
     @pytest.mark.parametrize(
-        ("token_budget", "max_batch_size", "max_frames_per_batch", "widths"),
-        [
-            (10, 2, 6, [10, 10]),
-            # 324 / 8 does not divide, so the remainder is spread over the rows.
-            (324, 8, 0, [82] * 4 + [80] * 4),
-            # One row of 10240 patches would exceed the rotary table.
-            (5120, 1, 600, [5120] * 2),
-        ],
+        "config_cls", [Qwen2VLConfig, Qwen2_5_VLConfig, Qwen3VLConfig, Glm4vConfig]
     )
-    def test_capture_buffers_match_budget(
-        self, token_budget, max_batch_size, max_frames_per_batch, widths
-    ):
-        host = _Qwen2VLHost()
-        values = host.prepare_encoder_cudagraph_capture_inputs(
-            token_budget=token_budget,
-            max_batch_size=max_batch_size,
-            max_frames_per_batch=max_frames_per_batch,
-            device=torch.device("cpu"),
-            dtype=torch.float32,
-        ).values
-
-        ((grid, kwargs),) = host.visual.metadata_calls
-        assert grid == [[1, 2, w] for w in widths]
-        # The tower pads cu_seqlens to one entry per frame for video replays.
-        assert kwargs["max_frames_per_batch"] == max_frames_per_batch
-        assert kwargs["max_seqlen_override"] == token_budget * 4
-        assert values["pixel_values"].shape == (token_budget * 4, 12)
-        assert list(values) == ["cu_seqlens", "pixel_values"]
-
     @pytest.mark.parametrize(
         ("token_budget", "max_batch_size", "max_frames_per_batch", "grid_thw"),
         [
             # A video with more frames than there are rows.
-            (80, 8, 32, [[20, 4, 4]]),
+            (80, 8, 48, [[40, 2, 4]]),
             # Tiny images next to a long one need more windows than there are rows.
             (160, 64, 0, [[1, 2, 2]] * 63 + [[1, 2, 194]]),
             # One row of 10240 patches would exceed the rotary table.
             (5120, 1, 0, [[1, 128, 160]]),
         ],
     )
-    def test_qwen2_5_vl_capture(
-        self, dist_init, token_budget, max_batch_size, max_frames_per_batch, grid_thw
+    def test_capture_matches_budget(
+        self,
+        dist_init,
+        config_cls,
+        token_budget,
+        max_batch_size,
+        max_frames_per_batch,
+        grid_thw,
     ):
         """Capture holds exactly the budget, and a batch that fills it replays."""
-        from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
-            Qwen2_5_VLVisionConfig,
+        config = config_cls(
+            architectures=[
+                config_cls.__name__.replace("Config", "ForConditionalGeneration")
+            ],
+            text_config=dict(
+                hidden_size=64,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+            ),
+            vision_config=dict(
+                depth=1,
+                embed_dim=64,
+                hidden_size=64,
+                intermediate_size=64,
+                num_heads=2,
+                out_hidden_size=64,
+                patch_size=14,
+            ),
         )
-
-        from vllm.model_executor.models.qwen2_5_vl import (
-            Qwen2_5_VisionTransformer,
-            Qwen2_5_VLForConditionalGeneration,
-        )
-
-        model = object.__new__(Qwen2_5_VLForConditionalGeneration)
-        torch.nn.Module.__init__(model)
-        model.visual = Qwen2_5_VisionTransformer(
-            Qwen2_5_VLVisionConfig(
-                depth=1, hidden_size=64, intermediate_size=64, num_heads=2
-            )
-        )
+        device = torch.device(current_platform.device_type)
+        model = initialize_model(create_test_vllm_config(config)).to(device)
         captured = model.prepare_encoder_cudagraph_capture_inputs(
             token_budget,
             max_batch_size,
             max_frames_per_batch,
-            torch.device("cpu"),
+            device,
             torch.float32,
         ).values
-        assert captured["pixel_values"].shape[0] == token_budget * 4
-        # Baked into the graph, so they must cover one item using the full budget.
-        assert captured["max_seqlen_full"] == token_budget * 4
-        assert captured["max_seqlen_window"] == 64
+        assert captured["pixel_values"].shape == (token_budget * 4, 3 * 2 * 14 * 14)
+        # Baked into the graph, so it must cover one item using the full budget.
+        if config_cls is Qwen2_5_VLConfig:
+            assert captured["max_seqlen_full"] == token_budget * 4
+            assert captured["max_seqlen_window"] == 64  # One window of 8x8 patches.
+        else:
+            assert captured["max_seqlen"] == token_budget * 4
 
-        num_patches = sum(t * h * w for t, h, w in grid_thw)
         modality = "video" if max_frames_per_batch else "image"
         pixels = "pixel_values_videos" if modality == "video" else "pixel_values"
         replay = model.prepare_encoder_cudagraph_replay_buffers(
-            {pixels: torch.zeros(num_patches, 1176), f"{modality}_grid_thw": grid_thw},
+            {
+                pixels: torch.zeros_like(captured["pixel_values"]),
+                f"{modality}_grid_thw": grid_thw,
+            },
             max_batch_size,
             max_frames_per_batch,
         ).values
