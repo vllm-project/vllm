@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -343,6 +344,14 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             access_mode=access_mode,
         )
+        if self.access_mode.can_write and any(
+            t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
+        ):
+            raise ValueError(
+                "A writable P2P secondary tier only supports "
+                "store_trigger='on_compute'; set 'access_mode': 'read' on the "
+                "p2p tier or use store_trigger='on_compute'."
+            )
         try:
             timeout_s = float(unbound_store_timeout_s)
         except (TypeError, ValueError):
