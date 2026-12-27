@@ -235,14 +235,13 @@ async def _run_dp2_ep(
         engine.shutdown()
 
 
-@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize(
+    ("ep", "fully_sharded_loras"),
+    [(False, False), (True, False), (False, True)],
+)
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
+def test_olmoe_lora_dp2(olmoe_lora_files, ep, fully_sharded_loras):
     """LoRA must work when the other DP rank is idle or serving base requests."""
-    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
-
-
-@multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_fully_sharded(olmoe_lora_files):
-    """Without EP, the expert LoRA shards span both DP ranks even at TP=1."""
-    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep=False, fully_sharded_loras=True))
+    asyncio.run(
+        _run_dp2_ep(olmoe_lora_files, ep, fully_sharded_loras=fully_sharded_loras)
+    )
