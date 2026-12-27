@@ -49,6 +49,7 @@ MODEL=meta-llama/Llama-3.3-70B-Instruct SYSTEM=TPU TP=8 DOWNLOAD_DIR='' INPUT_LE
 | `MAX_MODEL_LEN` | **Required.** Max model length. | `4096` |
 | `MIN_CACHE_HIT_PCT` | Prefix cache hit rate in percentage (0-100). Set to `0` to disable. | `60` |
 | `MAX_LATENCY_ALLOWED_MS` | The maximum allowed P99 end-to-end latency in milliseconds. Set to a very large number (e.g., `100000000000`) to effectively ignore the latency constraint. | `500` |
+| `RATE_SEARCH_NUM_PROMPTS` | Number of requests per finite request-rate trial. Defaults to `100`. | `1000` |
 | `NUM_SEQS_LIST` | A space-separated string of `max-num-seqs` values to test. | `"128 256"` |
 | `NUM_BATCHED_TOKENS_LIST` | A space-separated string of `max-num-batched-tokens` values to test. | `"1024 2048 4096"` |
 | `GPU_MEMORY_UTILIZATION` | Optional. A fixed `gpu-memory-utilization` that skips the search below. Leave it unset on GPU unless the GPU is shared; see [GPU Memory Utilization](../../docs/configuration/optimization.md#gpu-memory-utilization). | `""` |
@@ -145,7 +146,8 @@ The script follows a systematic process to find the optimal parameters:
     - The vLLM server is started.
     - A benchmark is first run with an infinite request rate (`--request-rate inf`).
     - If the resulting P99 E2E latency is within the `MAX_LATENCY_ALLOWED_MS` limit, this throughput is considered the maximum for this configuration.
-    - If the latency is too high, the script performs a search by iteratively decreasing the request rate until the latency constraint is met. This finds the highest sustainable throughput for the given parameters and latency requirement.
+    - If the latency is too high, the script performs a search by iteratively decreasing the request rate until the latency constraint is met. The search stops at the first tested rate whose observed P99 meets the limit.
+    - The initial unlimited-rate run uses 1,000 requests. Each finite-rate trial uses 100 by default. At 100 requests, the interpolated P99 depends on the two slowest responses, and a short run can end before a queue builds up. Set `RATE_SEARCH_NUM_PROMPTS=1000` to use the same sample count for both phases. This increases the work at every finite rate and can change which rates are tried. The final 100-request profiling run does not reselect the winner.
 
 4. **Track Best Result**: Throughout the process, the script tracks the parameter combination that has yielded the highest valid throughput so far.
 
