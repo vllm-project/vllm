@@ -636,8 +636,11 @@ class CPUOffloadingManager(OffloadingManager):
             protected |= state.seen_keys
 
         keys_to_retry: list[OffloadKey] = []
-        # A store without a request has no next step to retry in.
-        if allow_partial and req_context is not None:
+        # A request-free offer gets the same group-aligned cut: the chunks
+        # that fit are stored, the rest are reported in keys_to_retry and
+        # dropped by the caller (their blocks were reallocated this step,
+        # so they cannot be re-offered).
+        if allow_partial:
             # Protected chunks are not evicted, so they are not room for the offer.
             num_storable_slots = (
                 self._get_num_free_chunks()

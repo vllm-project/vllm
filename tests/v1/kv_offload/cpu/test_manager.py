@@ -4287,6 +4287,33 @@ def test_overwrite_store_needs_no_request_context():
     assert manager.lookup([keys[0]], _EMPTY_REQ_CTX) == [LookupResult.HIT]
 
 
+def test_overwrite_store_admits_the_chunks_that_fit():
+    """A request-free offer gets the same partial cut as a request's store.
+
+    The chunks that fit are stored; the rest are reported in keys_to_retry
+    and dropped by the caller, whose blocks were reallocated this step.
+    """
+    manager = make_cpu_manager(num_chunks=2)
+    resident = to_keys([0])[0]
+    assert manager.prepare_store(
+        [resident], [16], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    manager.complete_store([resident], [16], None, trigger=StoreTrigger.ON_OVERWRITE)
+    keys = to_keys([1, 2, 3])
+
+    output = manager.prepare_store(
+        keys, [16, 32, 48], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+
+    assert output is not None
+    assert output.keys_to_store == keys[:2]
+    assert output.keys_to_retry == keys[2:]
+    manager.complete_store(
+        output.keys_to_store, [16, 32], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+    assert manager.lookup(keys[:2], _EMPTY_REQ_CTX) == [LookupResult.HIT] * 2
+
+
 def test_overwrite_store_of_an_in_flight_key_needs_no_request_context():
     manager = make_cpu_manager()
     [key] = to_keys([1])
