@@ -61,7 +61,8 @@ ENV VLLM_TARGET_DEVICE=xpu \
 COPY --from=vllm-source . .
 RUN --mount=type=bind,source=${WHEEL_DIR},target=/tmp/wheels \
     set -eu; \
-    for wheel in /tmp/wheels/torch-*.whl; do printf 'torch @ file://%s\n' "$wheel"; done > /tmp/dpclang-overrides.txt; \
+    cp requirements/test/kv_connectors_xpu.overrides /tmp/dpclang-overrides.txt; \
+    for wheel in /tmp/wheels/torch-*.whl; do printf 'torch @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
     for wheel in /tmp/wheels/triton_xpu-*.whl; do printf 'triton-xpu @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
     sed '/^triton==/d' requirements/xpu.txt > requirements/xpu-dpclang.txt; \
     uv pip install --overrides /tmp/dpclang-overrides.txt --index-strategy unsafe-best-match \
