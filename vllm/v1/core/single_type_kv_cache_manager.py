@@ -2618,7 +2618,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
-            needs_cow = (
+            has_partial_hit = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
                 )
@@ -2633,7 +2633,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 retention_interval,
             )
             num_new_blocks = (
-                num_table_new_blocks + int(needs_cow) + int(checkpoint_position > 0)
+                num_table_new_blocks
+                + int(has_partial_hit)
+                + int(checkpoint_position > 0)
             )
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
@@ -2666,7 +2668,7 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             partial_hit = self._partial_hit_reqs.get(request_id)
             tail = self._pending_tails.pop(request_id, None)
-            needs_cow = partial_hit is not None or tail is not None
+            has_partial_hit = partial_hit is not None or tail is not None
             prev_block_len = len(req_blocks)
             blocks_allocated = request_id in self._allocated_block_reqs
 
@@ -2707,7 +2709,7 @@ class MambaManager(SingleTypeKVCacheManager):
             else:
                 num_table_new_blocks = 0
 
-            num_new_blocks = num_table_new_blocks + int(needs_cow)
+            num_new_blocks = num_table_new_blocks + int(has_partial_hit)
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
             # over-allocated at last round.
             if num_new_blocks == 0:
