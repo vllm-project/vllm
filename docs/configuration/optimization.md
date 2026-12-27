@@ -70,6 +70,18 @@ with KV connectors that share or register the KV cache in ways it doesn't suppor
 (LMCache's multi-process connector; NIXL, Mooncake or MoRIIO on ROCm), and with NIXL
 within a host that has no IMEX channel.
 
+### Models without a KV cache
+
+For CUDA models without a KV cache, such as encoder-only embedding models,
+`--gpu-memory-utilization` defaults to 0.92. After loading the model, vLLM
+applies the budget to PyTorch's native CUDA allocator. All code using that
+allocator in the same process on that GPU shares the limit. If reservations
+still exceed the budget after vLLM releases unused cached memory, startup fails.
+
+The limit does not preallocate memory or cover allocations outside that
+allocator. Warmup or inference can still run out of memory. With no KV cache
+to size, `--kv-cache-memory-bytes` has no effect on this limit.
+
 ## Preemption
 
 Due to the autoregressive nature of transformer architecture, there are times when KV cache space is insufficient to handle all batched requests.
