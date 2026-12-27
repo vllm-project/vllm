@@ -260,3 +260,43 @@ def test_gdn2_chunk_dispatch(threshold):
     torch.testing.assert_close(
         final[1], layer.kv_cache[1], rtol=0, atol=0.02 if threshold <= 127 else 0
     )
+
+
+@torch.inference_mode()
+def test_gdn2_decode_fp32_input_bf16_conv_cache():
+    torch.manual_seed(82)
+    cfg, layer, pages = _layer(2, 64, 48, 4, torch.bfloat16)
+    initial = pages.clone()
+    xs = _inputs(1, 2, 64, 48, torch.float32)
+    with set_current_vllm_config(cfg):
+        with set_forward_context({PREFIX: _meta([1], [3], [True])}, cfg):
+            expected = layer(*xs)
+        final = pages.clone()
+        pages.copy_(initial)
+        with set_forward_context({PREFIX: _meta([1], [3], decodes=1)}, cfg):
+            actual = layer(*xs)
+    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=1e-2)
+    assert torch.equal(pages, final)
+
+
+@torch.inference_mode()
+def test_gdn2_unaligned_chunk_falls_back_to_scan():
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+    torch.manual_seed(83)
+    # The 2292-byte convolution history leaves the FP32 state off a 16-byte boundary.
+    cfg, layer, pages = _layer(1, 128, 126, 4, torch.bfloat16, threshold=64)
+    initial = pages.clone()
+    xs = _inputs(65, 1, 128, 126, torch.bfloat16)
+    m = _meta([65], [3], [True])
+    m.chunk_indices = prepare_chunk_indices(
+        torch.tensor([0, 65], dtype=torch.int32), 64
+    ).cuda()
+    with set_current_vllm_config(cfg), set_forward_context({PREFIX: m}, cfg):
+        actual = layer(*xs)
+        final = pages.clone()
+        pages.copy_(initial)
+        layer.chunk_threshold = None
+        expected = layer(*xs)
+    assert torch.equal(actual, expected)
+    assert torch.equal(pages, final)

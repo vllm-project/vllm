@@ -219,6 +219,10 @@ class GatedDeltaNet2Attention(PluggableLayer, MambaBase):
             or envs.VLLM_BATCH_INVARIANT
         ):
             return False
+        # scatter_states requires every FP32 state row to be 16-byte aligned.
+        state = self.kv_cache[-1]
+        if state.storage_offset() % 4 or state.stride(0) % 4:
+            return False
         # The longest recurrence determines the tail. Only inspect host offsets
         # when the batch totals alone cannot determine the answer.
         if m.num_prefill_tokens >= threshold * m.num_prefills:
@@ -245,9 +249,11 @@ class GatedDeltaNet2Attention(PluggableLayer, MambaBase):
         # excludes the leading single-token decodes.
         split = m.convolve_decodes_separately
         n = m.num_decode_tokens if split else 0
+        decoded = None
         if not m.num_prefills or split:
             size = n if split else x.size(0)
-            causal_conv1d_update(
+            # A cast to the cache dtype can leave the original x unchanged.
+            decoded = causal_conv1d_update(
                 x[:size],
                 state,
                 weight,
@@ -256,8 +262,8 @@ class GatedDeltaNet2Attention(PluggableLayer, MambaBase):
                 query_start_loc=starts[: m.num_decodes + 1] if split else starts,
                 max_query_len=1,
             )
-        if not m.num_prefills:
-            return x
+            if not m.num_prefills:
+                return decoded
         assert m.has_initial_state is not None
         offset = m.num_decodes if split else 0
         prefill = causal_conv1d_fn(
@@ -271,7 +277,7 @@ class GatedDeltaNet2Attention(PluggableLayer, MambaBase):
             query_start_loc=m.prefill_query_start_loc if split else starts,
             metadata=m,
         ).T
-        return torch.cat((x[:n], prefill)) if split else prefill
+        return torch.cat((decoded, prefill)) if decoded is not None else prefill
 
     def forward(
         self,
