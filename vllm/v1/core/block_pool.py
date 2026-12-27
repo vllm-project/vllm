@@ -518,6 +518,8 @@ class BlockPool:
         num_tokens: int,
         kv_cache_group_id: int,
         block_size: int,
+        *,
+        materialized: bool = False,
     ) -> BlockHashWithGroupId | None:
         """Register a partial prefix-cache entry for an existing block.
 
@@ -545,6 +547,7 @@ class BlockPool:
                 entry hash itself is always the prefix-chain hash at
                 `num_tokens`; `block_size` must be a multiple of the hash
                 block size.
+            materialized: Whether the block already holds the committed state.
 
         Returns:
             The hash key with group ID if a partial entry can be registered;
@@ -582,7 +585,7 @@ class BlockPool:
             block,
             num_tokens=num_hash_blocks * self.hash_block_size,
         )
-        if newly_populated:
+        if newly_populated and not materialized:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events and not already_cached:
             parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
@@ -712,28 +715,6 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
-
-    def move_block_hashes(
-        self,
-        src_block: KVCacheBlock,
-        dst_block: KVCacheBlock,
-    ) -> list[BlockHashWithGroupId]:
-        """Move prefix-cache entries to `dst_block` and return their hashes.
-
-        Used when the request owning `src_block` keeps writing into it
-        : the prefix cache holds a private copy (`dst_block`)
-        under the same hashes instead. Entries stay live; no events emitted.
-        """
-        assert dst_block.block_hash is None
-        assert dst_block.block_id not in self.cached_block_hashes_by_block
-        num_tokens = src_block.block_hash_num_tokens
-        moved_hashes = self._remove_cached_block_hashes(src_block)
-        for block_hash in moved_hashes:
-            # `num_tokens` only applies to the first (primary) insertion.
-            self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
-        if moved_hashes:
-            self._unmaterialized_block_ids.add(dst_block.block_id)
-        return moved_hashes
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.

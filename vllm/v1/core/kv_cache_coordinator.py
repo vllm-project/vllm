@@ -639,6 +639,9 @@ class KVCacheCoordinator(ABC):
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
         self._snapshot_cursor.pop(request.request_id, None)
+        if not self.block_pool.use_block_based_apc:
+            for manager in self.single_type_managers:
+                manager.finalize_partial_tail_offload(request)
         if self.snapshot_cache is not None:
             processed = min(
                 request.num_computed_tokens - request.num_in_flight_tokens,

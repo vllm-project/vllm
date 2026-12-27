@@ -9,8 +9,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
-    get_block_hash,
-    get_group_id,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 
@@ -39,24 +37,6 @@ class SnapshotBlockPool(BlockPool):
         if block.block_hash is None:
             self.free_block_queue.move_to_end(block)
         super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
-
-    def move_block_hashes(
-        self, src_block: KVCacheBlock, dst_block: KVCacheBlock
-    ) -> list[BlockHashWithGroupId]:
-        moved_hashes = super().move_block_hashes(src_block, dst_block)
-        # Snapshots referencing the partial tail must follow the private copy.
-        for key in moved_hashes:
-            if not src_block.cache_ref_cnt:
-                break
-            assert self.snapshot_cache is not None
-            node = self.snapshot_cache.nodes.get(get_block_hash(key))
-            blocks = node.blocks[get_group_id(key)] if node else None
-            if blocks and blocks[-1] is src_block:
-                blocks[-1] = dst_block
-                self.release_cache_blocks((src_block,))
-                self.retain_cache_blocks((dst_block,))
-        assert not src_block.cache_ref_cnt
-        return moved_hashes
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Allocate from the free queue, keeping excess eviction returns for later."""

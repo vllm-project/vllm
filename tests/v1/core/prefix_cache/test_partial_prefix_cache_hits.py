@@ -412,6 +412,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
     assert num_computed == 0
     blocks = manager.allocate_slots(req0, 6, num_computed, computed_blocks)
     assert blocks is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -500,37 +501,32 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert partial_mamba_block is not None
-    partial_mamba_block_id = partial_mamba_block[0].block_id
-    assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
+    source = manager.get_blocks("0").blocks[1][1]
+    partial_mamba_block_id = source.block_id
+    assert source.block_hash is None
+    assert manager.block_pool.get_cached_block(partial_mamba_hash, [1]) is None
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
+    manager.new_step_starts()
     req0.num_computed_tokens = 6
     req0.append_output_token_ids([3])
     new_blocks = manager.allocate_slots(req0, 1)
     assert new_blocks is not None
 
-    # Reversed CoW for the owning request: it keeps its own block (the
-    # worker's block table is append-only), and no new mamba block is handed
-    # to the worker. The prefix-cache entry is moved to a private copy that
-    # the queued block copy fills before the next forward.
+    # The running request keeps its slot. Only the copy gets the key.
     assert new_blocks.get_block_ids()[1] == []
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
     copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in copies if c.src_block_id == partial_mamba_block_id)
     assert cow_copy.dst_block_id != partial_mamba_block_id
-    # The source block gave up the hash; the copy target now owns the entry.
-    assert partial_mamba_block[0].block_hash is None
-    moved = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert moved is not None
-    assert moved[0].block_id == cow_copy.dst_block_id
-    assert get_block_hash(moved[0].block_hash) == partial_mamba_hash
-    assert get_group_id(moved[0].block_hash) == 1
-    assert moved[0].block_hash_num_tokens == 6
+    assert source.block_hash is None
+    cached = manager.block_pool.get_cached_block(partial_mamba_hash, [1])
+    assert cached is not None
+    assert cached[0].block_id == cow_copy.dst_block_id
+    assert get_block_hash(cached[0].block_hash) == partial_mamba_hash
+    assert get_group_id(cached[0].block_hash) == 1
+    assert cached[0].block_hash_num_tokens == 6
+    assert manager.block_pool.is_block_unmaterialized(cached[0])
 
 
 def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
@@ -548,6 +544,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     owner = make_request("owner", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(owner)
     assert manager.allocate_slots(owner, 6, num_computed, computed_blocks) is not None
+    owner.num_computed_tokens = 6
     manager.free(owner)
     manager.new_step_starts()
 
@@ -966,10 +963,15 @@ def test_hash_aligned_query_end_uses_regular_partial_tail():
     assert sum(not block.is_null for block in mamba_blocks) == 1
 
     partial_hash = request.block_hashes[14 // hash_block_size - 1]
+    assert manager.block_pool.get_cached_block(partial_hash, [1]) is None
+    request.num_computed_tokens = 14
+    manager.free(request)
     cached = manager.block_pool.get_cached_block(partial_hash, [1])
     assert cached is not None
     assert cached[0] is mamba_blocks[14 // mamba_block_size]
     assert cached[0].block_hash_num_tokens == 14
+    assert not manager.block_pool.is_block_unmaterialized(cached[0])
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
 
 @pytest.mark.parametrize("case", ["local", "local_junction", "external"])
@@ -1118,12 +1120,8 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
 
     source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
     partial_hash = request.block_hashes[14 // hash_block_size - 1]
-    partial_block = manager.block_pool.get_cached_block(
-        partial_hash, kv_cache_group_ids=[1]
-    )
-    assert partial_block is not None
-    assert partial_block[0].block_id == source_block_id
-
+    assert manager.block_pool.get_cached_block(partial_hash, [1]) is None
+    manager.new_step_starts()
     request.num_computed_tokens = 14
     continuation_blocks = manager.allocate_slots(request, num_new_tokens=1)
     assert continuation_blocks is not None
@@ -1134,9 +1132,9 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
     cow_copy = next(c for c in copies if c.src_block_id == source_block_id)
     assert cow_copy.dst_block_id != source_block_id
 
-    moved = manager.block_pool.get_cached_block(partial_hash, kv_cache_group_ids=[1])
-    assert moved is not None
-    assert moved[0].block_id == cow_copy.dst_block_id
+    cached = manager.block_pool.get_cached_block(partial_hash, kv_cache_group_ids=[1])
+    assert cached is not None
+    assert cached[0].block_id == cow_copy.dst_block_id
 
 
 def test_boundary_state_offloads_returns_cow_target():
@@ -1187,11 +1185,9 @@ def test_boundary_state_offloads_returns_cow_target():
     assert drain_boundary_state_offloads(manager) == {}
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    source_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert source_block is not None
-    source_block_id = source_block[0].block_id
+    source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
+    assert manager.block_pool.get_cached_block(partial_mamba_hash, [1]) is None
+    manager.new_step_starts()
 
     # Step B: the producer continues, triggering the CoW X->Y.
     req0.num_computed_tokens = 6
@@ -1260,7 +1256,13 @@ def test_finished_partial_tail_uses_table_source_once():
     source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
 
     req0.num_computed_tokens = 6
+    key = req0.block_hashes[2]
+    assert manager.block_pool.get_cached_block(key, [1]) is None
     offloads = manager.finalize_partial_tail_offloads(req0)
+    cached = manager.block_pool.get_cached_block(key, [1])
+    assert cached is not None and cached[0].block_id == source_block_id
+    assert not manager.block_pool.is_block_unmaterialized(cached[0])
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
     assert offloads == [(1, source_block_id, 6)]
     assert manager.finalize_partial_tail_offloads(req0) == []
@@ -1283,6 +1285,24 @@ def test_finished_partial_tail_uses_table_source_once():
     req1.num_computed_tokens = 7
     assert advanced_manager.finalize_partial_tail_offloads(req1) == []
     assert advanced_manager.finalize_partial_tail_offloads(req1) == []
+
+
+@pytest.mark.parametrize("computed,in_flight", [(0, 0), (6, 6), (7, 0)])
+def test_partial_tail_free_discards_uncommitted_or_advanced_state(computed, in_flight):
+    manager = make_full_mamba_manager(dcp_world_size=1)
+    req = make_request("owner", list(range(7)), 2, sha256)
+    assert manager.allocate_slots(req, 6) is not None
+    req.num_computed_tokens = computed
+    req.num_in_flight_tokens = in_flight
+    manager.free(req)
+    manager.new_step_starts()
+    assert manager.block_pool.get_cached_block(req.block_hashes[2], [1]) is None
+    assert manager.take_kv_cache_block_copies() == ([], [])
+    assert manager.take_boundary_state_offloads() == {}
+    # Reusing the ID after preemption must not copy from the released slot.
+    replay = make_request("owner", list(range(7)), 2, sha256)
+    assert manager.allocate_slots(replay, 6) is not None
+    assert manager.take_kv_cache_block_copies() == ([], [])
 
 
 def test_connector_finish_registers_partial_tail_before_cleanup():
@@ -1461,6 +1481,7 @@ def test_truncate_computed_blocks_preserves_sparse_prefix_positions():
     producer = make_request("producer", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(producer)
     assert manager.allocate_slots(producer, 6, num_computed, blocks) is not None
+    producer.num_computed_tokens = 6
     manager.free(producer)
     manager.new_step_starts()
 
@@ -1516,6 +1537,7 @@ def test_truncate_computed_blocks_allows_short_mamba_group_only():
     producer = make_request("producer", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     blocks, num_computed, _ = manager.get_computed_blocks(producer)
     assert manager.allocate_slots(producer, 6, num_computed, blocks) is not None
+    producer.num_computed_tokens = 6
     manager.free(producer)
     manager.new_step_starts()
 
@@ -1583,21 +1605,16 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit(full_block
     assert num_computed == 0
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
-    partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
-    assert partial_mamba_block is not None
-    partial_mamba_block_id = partial_mamba_block[0].block_id
-
+    partial_mamba_block_id = manager.get_blocks("0").get_block_ids()[1][1]
+    manager.new_step_starts()
     req0.num_computed_tokens = 6
     manager.cache_blocks(req0)
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
-    # The owner moved the prefix-cache entry to a private copy; capture its id.
+    # Only the checkpoint copy should be visible to a later request.
     owner_copies, _ = manager.take_kv_cache_block_copies()
     cow_copy = next(c for c in owner_copies if c.src_block_id == partial_mamba_block_id)
-    moved_block_id = cow_copy.dst_block_id
+    checkpoint_id = cow_copy.dst_block_id
     if full_block_size == 4:
         # Completing the attention block must preserve the six-token hit.
         req0.num_computed_tokens = 7
@@ -1608,29 +1625,26 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit(full_block
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 4, 4], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
-    # The later request hits the moved (private-copy) entry, not the source.
-    assert computed_blocks.get_block_ids()[1][1] == moved_block_id
+    assert computed_blocks.get_block_ids()[1][1] == checkpoint_id
 
     new_blocks = manager.allocate_slots(req1, 2, num_computed, computed_blocks)
     assert new_blocks is not None
     mamba_new_block_ids = new_blocks.get_block_ids()[1]
     assert len(mamba_new_block_ids) == 1
-    assert mamba_new_block_ids[0] != moved_block_id
-    # The hitting request CoWs from the moved entry into its own private block.
+    assert mamba_new_block_ids[0] != checkpoint_id
+    # The reader copies the checkpoint into its own private block.
     copies, _ = manager.take_kv_cache_block_copies()
     assert (
         KVCacheBlockCopy(
-            src_block_id=moved_block_id,
+            src_block_id=checkpoint_id,
             dst_block_id=mamba_new_block_ids[0],
         )
         in copies
     )
 
 
-def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit():
-    """The owner's move re-arms the same-step guard: the moved entry is
-    filled by this step's copy, and chained same-step copies read stale
-    sources, so a request hitting it in the move step must be deferred."""
+def test_hybrid_mamba_deferred_partial_entry_defers_same_step_hit():
+    """A sibling cannot copy from the checkpoint until the next step."""
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -1670,19 +1684,18 @@ def test_hybrid_mamba_moved_partial_entry_defers_same_step_hit():
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
     manager.new_step_starts()
 
-    # The owning request continues decoding: the partial entry moves to a
-    # private copy in this step.
+    # The writer continues, publishing its copy destination.
     req0.num_computed_tokens = 6
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
 
-    # A request hitting the moved entry in the SAME step must be deferred.
+    # The copy has not run yet, so the sibling must wait.
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 4, 4], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
     assert manager.allocate_slots(req1, 2, num_computed, computed_blocks) is None
 
-    # Next step the moved entry is consumable.
+    # Next step the checkpoint is consumable.
     manager.new_step_starts()
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
@@ -1727,6 +1740,7 @@ def test_hybrid_full_attention_partial_hash_hit_uses_cow():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert num_computed == 0
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -1801,6 +1815,7 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert num_computed == 0
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -1973,7 +1988,7 @@ def test_cow_retained_blocks_returned_for_release():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
-    # The owner's move queues a copy and retains both endpoints.
+    # Continuing queues a copy and retains both endpoints.
     req0.num_computed_tokens = 6
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
@@ -2422,6 +2437,7 @@ def test_opted_out_scratch_group_keeps_partial_hash_hits():
     req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 
@@ -2490,6 +2506,7 @@ def test_kpool_tail_supports_128_token_partial_hash_hits():
         manager.allocate_slots(req0, len(shared_prefix), num_computed, computed_blocks)
         is not None
     )
+    req0.num_computed_tokens = len(shared_prefix)
     manager.free(req0)
     manager.new_step_starts()
 
@@ -2513,6 +2530,7 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
     req0 = make_request("dcp-owner", [0, 0, 1, 1, 2, 2, 3], 2, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
+    req0.num_computed_tokens = 6
     manager.free(req0)
     manager.new_step_starts()
 

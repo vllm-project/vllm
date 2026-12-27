@@ -1307,11 +1307,7 @@ class KVCacheManager:
         """
         offloads: list[tuple[int, int, int]] = []
         for mgr in self.coordinator.single_type_managers:
-            finalized = mgr.finalize_partial_tail_offload(
-                request.request_id,
-                request.num_computed_tokens,
-                request.num_in_flight_tokens,
-            )
+            finalized = mgr.finalize_partial_tail_offload(request)
             if finalized is None:
                 continue
             group_id, block, boundary_tokens = finalized

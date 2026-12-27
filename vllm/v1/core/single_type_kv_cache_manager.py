@@ -16,11 +16,11 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashList,
     BlockHashListWithBlockSize,
-    BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
     resolve_block_hashes,
 )
+from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
@@ -641,9 +641,7 @@ class SingleTypeKVCacheManager(ABC):
 
     def finalize_partial_tail_offload(
         self,
-        request_id: str,
-        num_computed_tokens: int,
-        num_in_flight_tokens: int,
+        request: Request,
     ) -> tuple[int, KVCacheBlock, int] | None:
         """Finalize a producer partial tail when its request finishes."""
         return None
@@ -2220,11 +2218,9 @@ class MambaManager(SingleTypeKVCacheManager):
             # Block indices left holding a mid-block input state when a prefill
             # chunk started inside that block and crossed its boundary.
             self._mid_block_states: dict[str, set[int]] = {}
-            # Requests that registered their own last-prompt-boundary partial
-            # tail (producers). A later CoW hands its private copy to the
-            # connector; a request that finishes first hands off this table
-            # source directly.
-            self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
+            # A partial state lives in the writer's slot until it continues
+            # or finishes. Publish only the block that will keep the state.
+            self._pending_tails: dict[str, tuple[Request, KVCacheBlock, int]] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
 
             if self.block_pool.use_block_based_apc:
@@ -2563,11 +2559,12 @@ class MambaManager(SingleTypeKVCacheManager):
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
-            has_partial_hit = (
+            needs_cow = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
                 )
                 or request_id in self._partial_hit_reqs
+                or request_id in self._pending_tails
             )
             checkpoint_position = self._select_prefill_checkpoint(
                 total_computed_tokens,
@@ -2577,9 +2574,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 retention_interval,
             )
             num_new_blocks = (
-                num_table_new_blocks
-                + int(has_partial_hit)
-                + int(checkpoint_position > 0)
+                num_table_new_blocks + int(needs_cow) + int(checkpoint_position > 0)
             )
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
@@ -2611,7 +2606,8 @@ class MambaManager(SingleTypeKVCacheManager):
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
             partial_hit = self._partial_hit_reqs.get(request_id)
-            has_partial_hit = partial_hit is not None
+            tail = self._pending_tails.pop(request_id, None)
+            needs_cow = partial_hit is not None or tail is not None
             prev_block_len = len(req_blocks)
             blocks_allocated = request_id in self._allocated_block_reqs
 
@@ -2653,7 +2649,7 @@ class MambaManager(SingleTypeKVCacheManager):
             else:
                 num_table_new_blocks = 0
 
-            num_new_blocks = num_table_new_blocks + int(has_partial_hit)
+            num_new_blocks = num_table_new_blocks + int(needs_cow)
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
             # over-allocated at last round.
             if num_new_blocks == 0:
@@ -2666,40 +2662,22 @@ class MambaManager(SingleTypeKVCacheManager):
             assert num_table_new_blocks <= max_table_new_blocks
             new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             returned_blocks = req_blocks[prev_block_len:]
-            if partial_hit is not None:
+            if tail is not None:
+                # Keep the writer on its current block. The pre-forward copy
+                # fills the checkpoint before the writer overwrites the source.
+                assert partial_hit is None
+                request, source_block, boundary = tail
+                assert req_blocks[boundary // self.block_size] is source_block
+                cow_block, *new_blocks = new_blocks
+                self._pending_cow_copies.append((source_block, cow_block))
+                source_block.ref_cnt += 1
+                self._publish_partial_tail(request, cow_block, boundary)
+                self._record_cached_boundary(request_id, cow_block)
+            elif partial_hit is not None:
                 block_idx, source_block = partial_hit
-                cow_block = new_blocks[0]
-                new_blocks = new_blocks[1:]
-                if blocks_allocated:
-                    # The worker block table of a running request is
-                    # append-only, so the request must stay on
-                    # source_block. Move the cache entry to cow_block
-                    # instead; the queued copy fills it before forward
-                    # overwrites source_block.
-                    assert req_blocks[block_idx] is source_block
-                    self.block_pool.move_block_hashes(source_block, cow_block)
-                    self._pending_cow_copies.append((source_block, cow_block))
-                    source_block.ref_cnt += 1
-                    producer_tail = self._producer_partial_tail_reqs.pop(
-                        request_id, None
-                    )
-                    if producer_tail is not None:
-                        marker_block, boundary_tokens = producer_tail
-                        assert marker_block is source_block
-                        # This CoW preserved a producer's own boundary
-                        # state in cow_block; hand it to the connector for
-                        # partial-tail offload once the copy has run.
-                        self._pending_boundary_state_offloads.append(
-                            (
-                                request_id,
-                                self.kv_cache_group_id,
-                                cow_block,
-                                boundary_tokens,
-                            )
-                        )
-                else:
-                    self._apply_cow(request_id, block_idx, source_block, cow_block)
-                    returned_blocks = [cow_block] + returned_blocks
+                cow_block, *new_blocks = new_blocks
+                self._apply_cow(request_id, block_idx, source_block, cow_block)
+                returned_blocks = [cow_block] + returned_blocks
             req_blocks.extend(new_blocks)
             self._allocated_block_reqs.add(request_id)
             self._partial_hit_reqs.pop(request_id, None)
@@ -2794,21 +2772,46 @@ class MambaManager(SingleTypeKVCacheManager):
         req_blocks.append(block)
         req_blocks[block_idx] = self._null_block
 
+    def _publish_partial_tail(
+        self,
+        request: Request,
+        block: KVCacheBlock,
+        boundary: int,
+        *,
+        materialized: bool = False,
+    ) -> None:
+        pool = self.block_pool
+        pool.cache_partial_block(
+            request,
+            block,
+            boundary,
+            self.kv_cache_group_id,
+            self.block_size,
+            materialized=materialized,
+        )
+        # The coordinator already scanned this boundary during prefill.
+        if (
+            isinstance(pool, SnapshotBlockPool)
+            and pool.snapshot_cache is not None
+            and boundary % pool.snapshot_cache.hit_granularity == 0
+        ):
+            pool.snapshot_cache.insert(request, boundary)
+
     def finalize_partial_tail_offload(
         self,
-        request_id: str,
-        num_computed_tokens: int,
-        num_in_flight_tokens: int,
+        request: Request,
     ) -> tuple[int, KVCacheBlock, int] | None:
         if not self.prefix_caching:
             return None
-        producer_tail = self._producer_partial_tail_reqs.pop(request_id, None)
-        if producer_tail is None:
+        tail = self._pending_tails.pop(request.request_id, None)
+        if tail is None:
             return None
-        source_block, boundary_tokens = producer_tail
-        if num_in_flight_tokens != 0 or num_computed_tokens != boundary_tokens:
+        _, source, boundary = tail
+        if request.num_in_flight_tokens or request.num_computed_tokens != boundary:
             return None
-        return self.kv_cache_group_id, source_block, boundary_tokens
+        self._publish_partial_tail(request, source, boundary, materialized=True)
+        self._record_tip(request.request_id, source)
+        return self.kv_cache_group_id, source, boundary
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
@@ -2818,7 +2821,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 self._req_hit.pop(request_id, None)
             self._allocated_block_reqs.discard(request_id)
             self._mid_block_states.pop(request_id, None)
-            self._producer_partial_tail_reqs.pop(request_id, None)
+            self._pending_tails.pop(request_id, None)
             self._req_tip.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
@@ -2906,7 +2909,9 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_retained_blocks(self, request: Request) -> None:
-        """Make the latest complete decode state available for transfer."""
+        """Publish a completed partial tail or retained decode state."""
+        if self.prefix_caching and self._pending_tails:
+            self.finalize_partial_tail_offload(request)
         if not self.block_pool.use_block_based_apc:
             boundary = round_down(
                 request.num_computed_tokens - request.num_in_flight_tokens,
@@ -3049,10 +3054,10 @@ class MambaManager(SingleTypeKVCacheManager):
         self,
         request: Request,
         num_tokens: int,
-    ) -> BlockHashWithGroupId | None:
+    ) -> None:
         hash_block_size = self.block_pool.hash_block_size
         if num_tokens <= 0 or num_tokens % hash_block_size != 0:
-            return None
+            return
         latest_prompt_hash_boundary = get_reusable_prefix_length(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
@@ -3068,44 +3073,36 @@ class MambaManager(SingleTypeKVCacheManager):
             and num_tokens == request.shared_prefix_boundary
             and request.num_computed_tokens < num_tokens <= request.num_prompt_tokens
         ):
-            return None
+            return
         # A later scheduled chunk overwrites the state in place.
         if request.num_computed_tokens > num_tokens:
-            return None
+            return
 
         block_idx = cdiv(num_tokens, self.block_size) - 1
         blocks = self.req_to_blocks[request.request_id]
         if block_idx >= len(blocks):
-            return None
+            return
         source_block = blocks[block_idx]
         if source_block.is_null:
-            return None
+            return
         # Already keyed here by a hit or an earlier step; re-caching would
         # mark it cached this step and defer every sibling that hits it.
         if source_block.block_hash_num_tokens == num_tokens:
-            return None
+            return
 
-        partial_hash = self.block_pool.cache_partial_block(
-            request=request,
-            block=source_block,
-            num_tokens=num_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
-        if partial_hash is not None:
-            self._record_tip(request.request_id, source_block)
-        if partial_hash is not None and num_tokens % self.block_size:
-            self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
+        if num_tokens % self.block_size:
             self.num_cached_block[request.request_id] = block_idx
-            # Producer of this partial tail: the boundary state currently lives
-            # in ``source_block`` but the next step's forward overwrites it. The
-            # upcoming CoW copies it into a durable cow_block; record the req so
-            # allocate_new_blocks hands that block to the connector for offload.
-            self._producer_partial_tail_reqs[request.request_id] = (
+            self._pending_tails[request.request_id] = (
+                request,
                 source_block,
                 num_tokens,
             )
-        return partial_hash
+            return
+
+        self.block_pool.cache_partial_block(
+            request, source_block, num_tokens, self.kv_cache_group_id, self.block_size
+        )
+        self._record_tip(request.request_id, source_block)
 
 
 class CrossAttentionManager(SingleTypeKVCacheManager):

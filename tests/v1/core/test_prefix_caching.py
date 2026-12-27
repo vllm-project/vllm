@@ -8972,8 +8972,18 @@ def test_insert_snapshot_between_parent_and_children(group, length, preempt):
     manager.new_step_starts()
     short = make_request("short", prefix[:length] + [94], 8, sha256)
     assert manager.allocate_slots(short, length)
-    node = cache.nodes[short.block_hashes[length // 8 - 1]]
-    assert [c.parent for c in children] == [node, node, cache.root]
+    key = short.block_hashes[length // 8 - 1]
+    if length % 16:
+        # The running Mamba state is private until committed.
+        assert key not in cache.nodes
+        assert [c.parent for c in children] == [cache.root] * 3
+        if not preempt:
+            short.num_computed_tokens = length
+            manager.new_step_starts()
+            assert manager.allocate_slots(short, 1)
+    if not preempt or length % 16 == 0:
+        node = cache.nodes[key]
+        assert [c.parent for c in children] == [node, node, cache.root]
     held = [b.block_hash for b in manager.block_pool.blocks if b.cache_ref_cnt]
     assert len(held) == len(set(held))
 
