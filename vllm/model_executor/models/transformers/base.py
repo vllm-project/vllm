@@ -875,6 +875,7 @@ class Base(
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
         layer_types = getattr(text_config, "layer_types", None)
+        indexer_types = getattr(text_config, "indexer_types", None)
 
         # A config with `index_topk` but no `layer_types` has it in every layer
         default_type = None if index_topk is None else "indexed_attention"
@@ -897,6 +898,9 @@ class Base(
             attn_module = self.get_submodule(attn_prefix)
 
             layer_type = layer_types[i] if layer_types else default_type
+            # Transformers reuses a shared top-k whatever the layer type is
+            if indexer_types and indexer_types[i] == "shared":
+                layer_type = "indexed_attention"
             is_dsa = has_dsa and layer_type == "indexed_attention"
             # Any other type would silently run as full attention
             supported = (None, "full_attention", "sliding_attention")

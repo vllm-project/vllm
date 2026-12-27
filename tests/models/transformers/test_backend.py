@@ -1111,18 +1111,20 @@ def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_
 
 def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm):
     """Above `index_topk` tokens, `indexed_attention` layers and layers with an indexer
-    are sparse. No top-k is returned, or Transformers would build a quadratic mask."""
+    or a shared top-k are sparse. No top-k is returned, or Transformers would build a
+    quadratic mask."""
     # Records the arguments
     monkeypatch.setattr(base, "MLAAttention", SimpleNamespace)
-    # Layers without an indexer are dense (Dots3 Note) or reuse a top-k (GLM-5.2)
+    # Layers without an indexer share a top-k (GLM-5.2) or are dense (Dots3 Note)
     model = build_model("glm_moe_dsa", index_topk=64, index_topk_pattern="FSSS")
-    model.config.layer_types = ["full_attention", "full_attention", "indexed_attention"]
-    prefixes = [f"layers.{i}.self_attn" for i in range(3)]
+    model.config.layer_types = ["full_attention"] * 3 + ["indexed_attention"]
+    model.config.indexer_types = ["full", "shared", "full", "full"]
+    prefixes = [f"layers.{i}.self_attn" for i in range(4)]
     attn = model.layers[0].self_attn
     attn_fuser = get_fuser(attn, AttentionFuser)
     default_vllm_config.model_config = model_config = SimpleNamespace(
         hf_text_config=model.config,
-        model_arch_config=[SimpleNamespace(head_size=16)] * 3,
+        model_arch_config=[SimpleNamespace(head_size=16)] * 4,
         get_num_attention_heads=lambda *_: 4,
     )
     default_vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
@@ -1137,7 +1139,7 @@ def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm
         fusers={p: [get_fuser(model.get_submodule(p), MLAFuser)] for p in prefixes},
         get_submodule=model.get_submodule,
         _get_attn_cls=lambda: SimpleNamespace,
-        _pp_indices=lambda: (0, 3),
+        _pp_indices=lambda: (0, 4),
     )
 
     def is_sparse(max_model_len: int) -> list[bool]:
@@ -1145,7 +1147,7 @@ def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm
         Base._create_attention_instances(backend)
         return [hasattr(model.get_submodule(p).attn, "use_sparse") for p in prefixes]
 
-    assert is_sparse(64) == [False, False, False]
+    assert is_sparse(64) == [False] * 4
     assert "full attention" not in caplog_vllm.text
 
     attn.indexer = nn.Module()
@@ -1155,7 +1157,7 @@ def test_dsa_only_above_index_topk(monkeypatch, default_vllm_config, caplog_vllm
     attn.indexer.selector = SimpleNamespace(
         weights_proj=nn.Linear(4, 2), softmax_scale=1.0, n_heads=2
     )
-    assert is_sparse(65) == [True, False, True]
+    assert is_sparse(65) == [True, True, False, True]
 
     monkeypatch.setattr(dsa, "per_token_group_quant_fp8", lambda x, *_, **k: (x, x))
     selector = attn.get_submodule("indexer.selector")
