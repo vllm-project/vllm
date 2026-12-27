@@ -13,6 +13,7 @@ serde_json.workspace = true
 serde_with.workspace = true
 time.workspace = true
 tracing.workspace = true
+tracing-appender.workspace = true
 tracing-log.workspace = true
 tracing-subscriber.workspace = true
 
