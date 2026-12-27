@@ -119,9 +119,7 @@ def initialize_layerwise_reload(
 
         info = get_layerwise_info(layer)
 
-        # Still open from an update that never reached finalize: keep the saved
-        # kernel tensors (the layer is on meta), but drop what that update
-        # buffered so it neither counts toward nor is replayed into this one
+        # Drop buffered state from an aborted update while keeping saved tensors
         if info.can_load():
             info.load_numel = 0
             info.loaded_weights.clear()

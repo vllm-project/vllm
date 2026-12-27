@@ -3482,7 +3482,6 @@ async fn finish_weight_update_commits_no_version_when_one_engine_fails() {
     client.shutdown().await.unwrap();
 }
 
-/// Receive the next utility call, which must be `method`, and return its id.
 async fn recv_utility_call(dealer: &mut DealerSocket, method: &str) -> u64 {
     let utility = recv_engine_message(dealer).await;
     assert_eq!(utility[0].as_ref(), &[0x03]);

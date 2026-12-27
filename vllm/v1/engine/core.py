@@ -172,8 +172,6 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
-        # The version of the last successful finish, cleared by any later
-        # finish or manual version change.
         self._finished_weight_version: str | None = None
 
         # Setup Model.
@@ -1284,13 +1282,14 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def set_weight_version(self, weight_version: str) -> None:
+    def set_weight_version(
+        self, weight_version: str, from_finish: bool = False
+    ) -> None:
         self._weight_version = weight_version
-        self._finished_weight_version = None
+        if not from_finish:
+            self._finished_weight_version = None
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the open weight update on every worker. Repeating a successful
-        finish of `weight_version` is a no-op while no update is open or failed."""
         if (
             weight_version is not None
             and weight_version == self._finished_weight_version
@@ -1300,10 +1299,6 @@ class EngineCore:
         self._finished_weight_version = None
         self.collective_rpc("finish_weight_update")
         self._finished_weight_version = weight_version
-
-    def commit_weight_version(self, weight_version: str) -> None:
-        """Commit the version of an update that every engine has finished."""
-        self._weight_version = weight_version
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""

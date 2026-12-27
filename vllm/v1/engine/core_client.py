@@ -247,8 +247,6 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update on every engine, then commit its version, if
-        given, once all have finished."""
         raise NotImplementedError
 
     async def execute_dummy_batch_async(self) -> None:
@@ -530,7 +528,7 @@ class InprocClient(EngineCoreClient):
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.engine_core.finish_weight_update(weight_version)
         if weight_version is not None:
-            self.engine_core.commit_weight_version(weight_version)
+            self.engine_core.set_weight_version(weight_version, True)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.engine_core.add_lora(lora_request)
@@ -1219,7 +1217,7 @@ class SyncMPClient(MPClient):
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.call_utility("finish_weight_update", weight_version)
         if weight_version is not None:
-            self.call_utility("commit_weight_version", weight_version)
+            self.call_utility("set_weight_version", weight_version, True)
 
     def collective_rpc(
         self,
@@ -1532,11 +1530,9 @@ class AsyncMPClient(MPClient):
     async def finish_weight_update_async(
         self, weight_version: str | None = None
     ) -> None:
-        # With DP, DPLBAsyncMPClient.call_utility_async reaches every engine and
-        # fails if any does, so no engine commits a version another did not finish.
         await self.call_utility_async("finish_weight_update", weight_version)
         if weight_version is not None:
-            await self.call_utility_async("commit_weight_version", weight_version)
+            await self.call_utility_async("set_weight_version", weight_version, True)
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
         return await self.call_utility_consensus_async("add_lora", lora_request)

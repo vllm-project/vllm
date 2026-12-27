@@ -187,8 +187,6 @@ def test_cpu_offloaded_table_keeps_storage_and_loader_across_updates(monkeypatch
 
 
 class _DoublingMethod(QuantizeMethodBase):
-    """A kernel format that differs from the checkpoint format."""
-
     def create_weights(self, layer, *weight_args, **extra_weight_attrs):
         pass
 
@@ -200,29 +198,25 @@ class _DoublingMethod(QuantizeMethodBase):
         layer.bias.data.mul_(2)
 
 
-def _load(layer: torch.nn.Module, name: str, value: float) -> None:
-    param = getattr(layer, name)
-    loader = getattr(param, "weight_loader", default_weight_loader)
-    loader(param, torch.full(param.shape, value))
-
-
 def test_restart_after_an_unfinished_update_drops_its_buffered_weights(monkeypatch):
-    """An update that fails between chunks never reaches `finish_reload`, and the
-    worker lets the trainer start over. What it buffered for a half-loaded layer
-    must not count toward the new update, or the layer is processed one load
-    early and the trailing tensor is written unprocessed."""
     monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
     layer = torch.nn.Linear(4, 4)
     layer.quant_method = _DoublingMethod()
     record_metadata_for_reloading(layer)
     process_weights_after_loading(layer, _MODEL_CONFIG, _DEVICE)
 
-    start_reload(layer)
-    _load(layer, "weight", 9.0)  # the update fails before `bias` arrives
+    def load(name: str, value: float) -> None:
+        param = getattr(layer, name)
+        getattr(param, "weight_loader", default_weight_loader)(
+            param, torch.full(param.shape, value)
+        )
 
     start_reload(layer)
-    _load(layer, "weight", 2.0)
-    _load(layer, "bias", 2.0)
+    load("weight", 9.0)
+
+    start_reload(layer)
+    load("weight", 2.0)
+    load("bias", 2.0)
     finish_reload(layer, _MODEL_CONFIG, _DEVICE)
 
     assert torch.equal(layer.weight, torch.full((4, 4), 4.0))

@@ -16344,7 +16344,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":{\"names\":[\"model.embed_tokens.weight\"],\"dtype_names\":[\"bfloat16\"],\"shapes\":[[32,16]],\"is_checkpoint_format\":true}}]",
                     "collective_rpc [\"update_weights\",null,[],{\"update_info\":[{\"rank\":0,\"ipc_handles_pickled\":\"opaque-handle-0\"},{\"rank\":1,\"ipc_handles_pickled\":\"opaque-handle-1\"}]}]",
                     "finish_weight_update [\"step-1\"]",
-                    "commit_weight_version [\"step-1\"]",
+                    "set_weight_version [\"step-1\",true]",
                     "collective_rpc [\"start_draft_weight_update\",null,[],{}]",
                     "finish_weight_update [null]",
                     "set_weight_version [\"step-2\"]",

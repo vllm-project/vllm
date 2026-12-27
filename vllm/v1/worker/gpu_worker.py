@@ -1928,15 +1928,9 @@ class Worker(WorkerBase):
         return bool(self._incomplete_weight_updates)
 
     def start_weight_update(self) -> None:
-        """Start a new weight update session.
+        """Start a weight update session, restarting if one is already active.
 
-        Delegates engine-specific preparation (e.g. layerwise reload setup) to
-        the configured weight transfer engine. The worker only tracks that a
-        session is active.
-
-        A start while a session is active ends that session, as a failed chunk
-        would, and starts again, so a caller can retry a start whose reply it
-        lost.
+        Delegates preparation to the configured weight transfer engine.
         """
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update()
@@ -1970,7 +1964,6 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            # The weights stay incomplete until a full update finishes.
             self._end_weight_update(refresh=False)
 
         draft_model = self.get_draft_model() if is_draft else None
