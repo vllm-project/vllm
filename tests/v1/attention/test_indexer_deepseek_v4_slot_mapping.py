@@ -737,6 +737,21 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
     torch.testing.assert_close(valid_slots, expected)
 
 
+@pytest.mark.parametrize(
+    "keys, expected_rows", [(32900, 4064), (190080, 704), (253440, 528)]
+)
+def test_indexer_prefill_budget_includes_padded_mqa_logits(keys, expected_rows):
+    """The FP32 allocation includes both row tiles and the 1024-byte stride."""
+    budget = 512 * 2**20
+    split = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks
+    args = (torch.tensor([keys]), torch.tensor([7040]), keys, budget)
+    chunks = split(*args, prefill_mqa_heads=16)
+    assert [rows for _, rows in chunks] == [
+        slice(i, min(i + expected_rows, 7040)) for i in range(0, 7040, expected_rows)
+    ]
+    assert split(*args)[0][1].stop == budget // (4 * keys)
+
+
 @pytest.mark.parametrize("compress_ratio", [1, 4])
 @pytest.mark.parametrize("pcp,dcp", [(1, 1), (4, 1), (1, 4), (4, 4)])
 def test_indexer_prefill_budget_matches_compressed_workspace(

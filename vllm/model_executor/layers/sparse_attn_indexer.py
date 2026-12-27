@@ -79,6 +79,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    MIN_PACKED_MQA_KEYS,
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
@@ -973,7 +974,9 @@ def sparse_attn_indexer(
             # cu_seqlen_ks[i]. None means every row starts at column zero.
             row_starts: torch.Tensor | None = None
             # Rows per dense logits call under the logits budget.
-            dense_rows = dense_logits_rows(chunk.max_seqlen_k)
+            dense_rows = dense_logits_rows(
+                chunk.max_seqlen_k, prefill_mqa_heads=prefill_heads
+            )
             use_deep_select = False
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
@@ -1089,9 +1092,10 @@ def sparse_attn_indexer(
                         )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         q_rows = q_slice_cast[rows]
-                        # Only long KV spans amortize copying the unpadded
-                        # columns into contiguous DeepGEMM inputs.
-                        if prefill_heads is not None and chunk.max_seqlen_k >= 32768:
+                        if (
+                            prefill_heads is not None
+                            and chunk.max_seqlen_k >= MIN_PACKED_MQA_KEYS
+                        ):
                             q_rows = q_rows[:, :prefill_heads].contiguous()
                             chunk_weights = chunk_weights[
                                 :, :prefill_heads
