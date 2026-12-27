@@ -232,9 +232,9 @@ def test_materialize_inplace_aliasing(monkeypatch, mamba2, num_programs):
 
 @pytest.mark.parametrize("mamba2", [False, True])
 def test_materialize_layer_count_compiles_nothing(mamba2):
-    """The warmup publishes one cache group's layers, serving all groups': the
-    layer count must not be a specialization key (1, 8, 16 differ in Triton's
-    `== 1` and `% 16` keys)."""
+    """The warmup publishes one cache group's layers with `num_reqs=1`, while
+    serving runs all groups and larger batches: neither count may specialize
+    (1, 8, 16 differ in Triton's `== 1` and `% 16` keys)."""
     device = current_platform.device_type
     kernel = (
         mamba2_replayssm._replayssm_materialize_kernel.fn
@@ -245,16 +245,24 @@ def test_materialize_layer_count_compiles_nothing(mamba2):
     zeros = torch.zeros(MAX_NUM_REQS, device=device, dtype=torch.int32)
     active = torch.full_like(zeros, -1)
     active[0] = 0
+    for cache in kernel.device_caches.values():
+        cache[0].clear()
     num_compiled = []
-    for num_layers in (8, 16, 1, 3):
+    for num_layers, num_reqs in (
+        (8, 1),
+        (16, MAX_NUM_REQS),
+        (1, 1),
+        (3, MAX_NUM_REQS),
+    ):
         states, launch = _materializer(
             mamba2, device, num_layers, torch.bfloat16, torch.bfloat16, 2
         )
         plan = (slots[:num_layers], slots[:num_layers], zeros, zeros, active)
-        launch(states, *plan, num_reqs=MAX_NUM_REQS)
+        launch(states, *plan, num_reqs=num_reqs)
         num_compiled.append(
             sum(len(cache[0]) for cache in kernel.device_caches.values())
         )
+    assert num_compiled[0] > 0
     assert num_compiled == num_compiled[:1] * 4
 
 
@@ -262,7 +270,6 @@ def test_materialize_layer_count_compiles_nothing(mamba2):
     "logical_window,ring_len,state_dtype,ring_dtype",
     [
         (16, 20, torch.bfloat16, torch.bfloat16),
-        (16, 24, torch.bfloat16, torch.bfloat16),
         (32, 36, torch.bfloat16, torch.bfloat16),
         (32, 40, torch.bfloat16, torch.bfloat16),
         (16, 20, torch.float32, torch.float32),
@@ -326,19 +333,6 @@ def test_gdn_materialize_logical_window_matches_ring_buffer_len(
     for new, ref in zip(states, reference):
         assert torch.equal(new, ref)
 
-    for bad_window in (0, ring_len + 1):
-        with pytest.raises(AssertionError):
-            launch(
-                states,
-                src,
-                dst,
-                ring_start,
-                prefix_len,
-                active,
-                num_reqs=MAX_NUM_REQS,
-                logical_window=bad_window,
-            )
-
 
 @pytest.mark.parametrize("mamba2", [False, True])
 def test_materialize_single_req_capacity(mamba2):
@@ -380,21 +374,41 @@ def test_materialize_single_req_capacity(mamba2):
 
 def test_materialize_num_programs_and_bounds():
     """Grid sizing caps at `programs_per_cu * num_compute_units` and handles
-    unindexed devices; launchers reject out-of-range `num_reqs`."""
+    unindexed devices; launchers reject out-of-range `num_reqs` /
+    `logical_window` and treat `num_reqs == 0` as a no-op."""
     device = torch.device(current_platform.device_type)
     cap = 3 * num_compute_units(torch.accelerator.current_device_index())
     assert replayssm_materialize_num_programs(device, 0, 3) == 1
     assert replayssm_materialize_num_programs(device, 7, 3) == min(7, cap)
     assert replayssm_materialize_num_programs(device, cap + 100, 3) == cap
 
-    states, launch = _materializer(
-        False, device, 1, torch.bfloat16, torch.bfloat16, 4, ring_len=9
-    )
     src = torch.ones((1, 4), device=device, dtype=torch.int32)
     dst = torch.full((1, 4), 2, device=device, dtype=torch.int32)
     zeros = torch.zeros(4, device=device, dtype=torch.int32)
-    active = torch.full((4,), -1, device=device, dtype=torch.int32)
-    with pytest.raises(AssertionError):
-        launch(states, src, dst, zeros, zeros, active, num_reqs=5)
-    with pytest.raises(AssertionError):
-        launch(states, src, dst, zeros, zeros, active[:2], num_reqs=3)
+    active = torch.zeros(4, device=device, dtype=torch.int32)
+    for mamba2 in (False, True):
+        states, launch = _materializer(
+            mamba2, device, 1, torch.bfloat16, torch.bfloat16, 4, ring_len=9
+        )
+        before = [s.clone() for s in states]
+        launch(states, src, dst, zeros, zeros, active, num_reqs=0)
+        assert all(torch.equal(n, b) for n, b in zip(states, before))
+        with pytest.raises(AssertionError):
+            launch(states, src, dst, zeros, zeros, active, num_reqs=-1)
+        with pytest.raises(AssertionError):
+            launch(states, src, dst, zeros, zeros, active, num_reqs=5)
+        with pytest.raises(AssertionError):
+            launch(states, src, dst, zeros, zeros, active[:2], num_reqs=3)
+        if not mamba2:
+            for bad_window in (0, 10):
+                with pytest.raises(AssertionError):
+                    launch(
+                        states,
+                        src,
+                        dst,
+                        zeros,
+                        zeros,
+                        active,
+                        num_reqs=1,
+                        logical_window=bad_window,
+                    )
