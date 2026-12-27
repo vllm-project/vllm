@@ -713,3 +713,59 @@ def test_duplicate_prefix_announces_only_new_suffix():
     ]
     assert stored[0].parent_block_hash == original_block[0]
     assert stored[0].token_ids == list(range(4, 8))
+
+
+def test_block_mask_splits_events_into_aligned_runs():
+    block_size = 4
+    token_ids = list(range(24))
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    first = make_request("0", token_ids[:block_size], block_size, sha256)
+    pool.cache_full_blocks(
+        request=first,
+        blocks=pool.get_new_blocks(1),
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    first_events = pool.take_events()
+    assert len(first_events) == 1
+    assert isinstance(first_events[0], BlockStored)
+    assert len(first_events[0].block_hashes) == 1
+
+    replay = make_request("1", token_ids, block_size, sha256)
+    replay.sampling_params.skip_reading_prefix_cache = True
+    pool.cache_full_blocks(
+        request=replay,
+        blocks=pool.get_new_blocks(6),
+        num_cached_blocks=0,
+        num_full_blocks=6,
+        block_size=block_size,
+        kv_cache_group_id=0,
+        block_mask=[True, True, True, False, True, True],
+    )
+
+    stored = pool.take_events()
+    assert len(stored) == 2
+    assert all(isinstance(event, BlockStored) for event in stored)
+    external_hashes = [
+        kv_cache_utils.maybe_convert_block_hash(block_hash)
+        for block_hash in replay.block_hashes
+    ]
+
+    # Block 0 is already cached and block 3 is masked out, so the new hashes
+    # are announced as two runs of adjacent blocks.
+    expected_runs = [(1, 3), (4, 6)]
+    for event, (start_block, end_block) in zip(stored, expected_runs):
+        assert list(event.block_hashes) == external_hashes[start_block:end_block]
+        assert event.parent_block_hash == external_hashes[start_block - 1]
+        assert event.block_size == block_size
+        assert event.token_ids == token_ids[
+            start_block * block_size : end_block * block_size
+        ]
+        assert len(event.token_ids) == len(event.block_hashes) * event.block_size
