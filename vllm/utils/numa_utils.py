@@ -21,7 +21,7 @@ import psutil
 from vllm import envs
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig, VllmConfig
 
 logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
@@ -74,8 +74,8 @@ def _is_auto_numa_available(
 
     log = logger.warning if verbose else logger.debug
 
-    if not current_platform.is_cuda_alike():
-        log("Automatic NUMA binding requires a CUDA or ROCm platform.")
+    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+        log("Automatic NUMA binding requires a CUDA, ROCm, or XPU platform.")
         return False
 
     if not os.path.isdir("/sys/devices/system/node/node1"):
@@ -146,7 +146,7 @@ def _can_auto_bind(
 ) -> bool:
     """Validate and store this launcher's automatic GPU-to-NUMA topology.
 
-    Unlike ``--numa-bind``, this never fails startup or forces the ``spawn``
+    Unlike `--numa-bind`, this never fails startup or forces the `spawn`
     start method: any unmet requirement means starting unbound.
     """
     from shutil import which
@@ -273,11 +273,11 @@ _PROC_CPUINFO_PATH = "/proc/cpuinfo"
 
 
 def _pct_sku_from_cpuinfo() -> _PctSku | None:
-    """Return the ``_PctSku`` config for this host's SKU, or None.
+    """Return the `_PctSku` config for this host's SKU, or None.
 
-    Reads ``/proc/cpuinfo``'s ``model name`` and looks the SKU up in
-    ``_PCT_CAPABLE_SKUS``. Returns ``None`` when the host is not a known
-    PCT-capable Granite Rapids Xeon (or when ``/proc/cpuinfo`` is
+    Reads `/proc/cpuinfo`'s `model name` and looks the SKU up in
+    `_PCT_CAPABLE_SKUS`. Returns `None` when the host is not a known
+    PCT-capable Granite Rapids Xeon (or when `/proc/cpuinfo` is
     unreadable).
     """
     try:
@@ -297,15 +297,15 @@ def _pct_sku_from_cpuinfo() -> _PctSku | None:
 def _pct_sku_config() -> _PctSku | None:
     """Detect a PCT-capable Granite Rapids Xeon with PCT enabled.
 
-    See the comment block above ``_PCT_CAPABLE_SKUS`` for the full context
-    (why we hard-code SKUs, why we read CPPC ``highest_perf``, etc.).
+    See the comment block above `_PCT_CAPABLE_SKUS` for the full context
+    (why we hard-code SKUs, why we read CPPC `highest_perf`, etc.).
 
-    Returns the matching ``_PctSku`` config when both gates hold:
-      * ``/proc/cpuinfo`` ``model name`` contains an SKU listed in
-        ``_PCT_CAPABLE_SKUS``.
-      * ``/sys/devices/system/cpu/cpu0/acpi_cppc/highest_perf`` matches
-        that SKU's expected ``highest_perf``.
-    Otherwise returns ``None`` and the caller falls back to the default
+    Returns the matching `_PctSku` config when both gates hold:
+      * `/proc/cpuinfo` `model name` contains an SKU listed in
+        `_PCT_CAPABLE_SKUS`.
+      * `/sys/devices/system/cpu/cpu0/acpi_cppc/highest_perf` matches
+        that SKU's expected `highest_perf`.
+    Otherwise returns `None` and the caller falls back to the default
     NUMA-node bind.
     """
     sku = _pct_sku_from_cpuinfo()
@@ -344,22 +344,22 @@ def _get_numa_node(parallel_config, gpu_index: int) -> int:
 
 
 def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
-    """Return the union of PCT priority cores across ``numa_nodes`` (or None).
+    """Return the union of PCT priority cores across `numa_nodes` (or None).
 
     PCT (Priority Core Turbo) lets a subset of cores boost above the rest;
     we want workers and the EngineCore on those cores. The Linux kernel does
     not expose PCT membership without root, so we use the empirical heuristic
-    documented above ``_PCT_CAPABLE_SKUS``: priority cores within each NUMA
-    node satisfy ``cpu_id % stride in (0, 1)`` intersected with the node's
-    ``cpulist``, where ``stride`` is the SKU's logical CPUs per priority
+    documented above `_PCT_CAPABLE_SKUS`: priority cores within each NUMA
+    node satisfy `cpu_id % stride in (0, 1)` intersected with the node's
+    `cpulist`, where `stride` is the SKU's logical CPUs per priority
     group (16 on 64-core SKUs, 18 on 72-core SKUs). Only triggers on the
-    SKUs in ``_PCT_CAPABLE_SKUS`` with the expected CPPC ``highest_perf``
+    SKUs in `_PCT_CAPABLE_SKUS` with the expected CPPC `highest_perf`
     signal; on any other host it returns None and the caller falls back to
     the default NUMA-node bind.
 
-    Returns the sorted CPU ids as a ``list[int]``; the caller is expected
+    Returns the sorted CPU ids as a `list[int]`; the caller is expected
     to format them for the chosen tool (e.g. comma-joined for
-    ``numactl --physcpubind``).
+    `numactl --physcpubind`).
     """
     sku = _pct_sku_config()
     if sku is None:
@@ -465,13 +465,13 @@ def _get_numactl_enginecore_args(
 ) -> str:
     """Compute the numactl args for an EngineCore subprocess.
 
-    ``--numa-bind-cpus`` is deliberately ignored here: the user provides a
+    `--numa-bind-cpus` is deliberately ignored here: the user provides a
     per-worker CPU list, and binding EngineCore to any of those entries
-    would shrink its ``cpus_allowed`` below the strict-superset that the
-    workers' ``--physcpubind`` spawns require. We fall back to
-    ``--cpunodebind=<shard nodes>`` instead, which is always a safe
+    would shrink its `cpus_allowed` below the strict-superset that the
+    workers' `--physcpubind` spawns require. We fall back to
+    `--cpunodebind=<shard nodes>` instead, which is always a safe
     superset. PCT auto-detection still applies when the user did not pass
-    ``--numa-bind-cpus`` (its priority-core union across the shard nodes
+    `--numa-bind-cpus` (its priority-core union across the shard nodes
     is also a safe superset by construction).
     """
     shard_nodes = _get_enginecore_numa_nodes(parallel_config, dp_local_rank)
@@ -522,7 +522,7 @@ def log_current_affinity_state(label: str) -> None:
 
 
 def _probe_numactl_args(numactl_args: str) -> bool:
-    """Whether ``numactl <args> true`` succeeds in this (parent) environment."""
+    """Whether `numactl <args> true` succeeds in this (parent) environment."""
     try:
         result = subprocess.run(
             ["numactl", *numactl_args.split(), "true"],
@@ -554,19 +554,20 @@ def _resolve_numactl_args(numactl_args: str) -> str:
     return ""
 
 
-@contextmanager
-def configure_subprocess(
-    vllm_config: "VllmConfig",
-    local_rank: int,
+def resolve_numa_bind(
+    parallel_config: "ParallelConfig",
+    local_rank: int = 0,
     dp_local_rank: int | None = None,
-    process_kind: str = "worker",
-):
-    """Temporarily replace the multiprocessing executable with a numactl wrapper."""
-    parallel_config = vllm_config.parallel_config
+) -> bool:
+    """Resolve automatic NUMA binding (`numa_bind=None`) and return the result.
+
+    Resolve once in the launching process; spawned children inherit the
+    result through the pickled config instead of re-checking (a bound
+    EngineCore would fail the unconstrained-affinity check). Callers that
+    decide how to start processes must call this first: `None` can still
+    become `True`.
+    """
     if parallel_config.numa_bind is None:
-        # Resolve once in the launching process; spawned children inherit the
-        # result through the pickled config instead of re-checking (a bound
-        # EngineCore would fail the unconstrained-affinity check).
         parallel_config.numa_bind = _can_auto_bind(
             parallel_config, local_rank, dp_local_rank
         )
@@ -576,7 +577,19 @@ def configure_subprocess(
                 "Automatic NUMA binding unavailable on this host; starting "
                 "unbound. Enable debug logging for the skip reason."
             )
-    if not parallel_config.numa_bind:
+    return bool(parallel_config.numa_bind)
+
+
+@contextmanager
+def configure_subprocess(
+    vllm_config: "VllmConfig",
+    local_rank: int,
+    dp_local_rank: int | None = None,
+    process_kind: str = "worker",
+):
+    """Temporarily replace the multiprocessing executable with a numactl wrapper."""
+    parallel_config = vllm_config.parallel_config
+    if not resolve_numa_bind(parallel_config, local_rank, dp_local_rank):
         yield
         return
 

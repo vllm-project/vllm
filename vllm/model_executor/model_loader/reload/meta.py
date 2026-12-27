@@ -96,7 +96,9 @@ def _parameter_storage_ptrs(layer: torch.nn.Module) -> set[int]:
 
 
 def capture_layer_to_meta(layer: torch.nn.Module) -> LayerTensors:
-    if layer.__class__.__name__ in SKIP_MODULES:
+    if layer.__class__.__name__ in SKIP_MODULES or getattr(
+        layer, "_skip_layerwise_reload", False
+    ):
         return ({}, {})
 
     params, buffers = get_layer_params_buffers(layer)
@@ -120,7 +122,9 @@ def capture_layer_to_meta(layer: torch.nn.Module) -> LayerTensors:
 
 def restore_layer_on_meta(layer: torch.nn.Module, info: LayerReloadingInfo):
     """Restore a layer to model format with tensors on the meta device."""
-    if layer.__class__.__name__ in SKIP_MODULES:
+    if layer.__class__.__name__ in SKIP_MODULES or getattr(
+        layer, "_skip_layerwise_reload", False
+    ):
         return
 
     non_persistent = set(layer._non_persistent_buffers_set)
@@ -145,10 +149,12 @@ def restore_layer_on_meta(layer: torch.nn.Module, info: LayerReloadingInfo):
 
 def materialize_layer(layer: torch.nn.Module, info: LayerReloadingInfo):
     """Materialize all meta tensors in a layer to actual tensors."""
-    if layer.__class__.__name__ in SKIP_MODULES:
+    if layer.__class__.__name__ in SKIP_MODULES or getattr(
+        layer, "_skip_layerwise_reload", False
+    ):
         return
 
-    with info.restore_device:
+    with torch.device("cpu") if info.stage_on_cpu else info.restore_device:
         for name, tensor in get_layer_tensors(layer).items():
             if name not in SKIP_TENSORS and tensor.is_meta:
                 setattr(layer, name, materialize_meta_tensor(tensor))
@@ -167,7 +173,7 @@ class CopyCounter(TorchDispatchMode):
         super().__init__()
         self.copied_numel = 0
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
         if kwargs is None:
             kwargs = {}
 
@@ -195,15 +201,8 @@ def get_numel_loaded(
     with CopyCounter() as counter:
         return_value = weight_loader(*args.args, **args.kwargs)
 
-    # A weight loader fills a single destination parameter, so the number of
-    # loaded elements is at most that parameter's size. Some loaders copy into
-    # the parameter more than once -- e.g. ``composed_weight_loader`` runs an
-    # in-place post-load transform (``param.copy_(fn(param))``) on top of the
-    # initial copy -- which would make CopyCounter report twice the parameter
-    # size. Over-counting inflates the layer's loaded-element total and can
-    # finalize the layer before every parameter is loaded, silently dropping
-    # the trailing parameter(s) (e.g. Mamba ``mixer.D``). Cap the count at the
-    # destination size to keep the per-layer accounting correct.
+    # Cap at the destination size: a loader that copies into the parameter more
+    # than once would otherwise finalize the layer before its last parameters.
     numel = counter.copied_numel
     param = args.arguments.get("param", None)
     if isinstance(param, torch.Tensor):

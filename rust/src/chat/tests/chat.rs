@@ -12,8 +12,9 @@ use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _, ChatBackend, ChatEvent,
     ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatRole,
     ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    DynChatRenderer, FinishReason, GenerationPromptMode, NewChatOutputProcessorOptions,
-    ParserSelection, RenderedPrompt, ResolvedToolContext, SamplingParams,
+    DynChatRenderer, FinishReason, GenerationPromptMode, ModelRegistry,
+    NewChatOutputProcessorOptions, OperatorRole, ParserSelection, RenderedPrompt, ResolvedParsers,
+    ResolvedToolContext, SamplingParams, register_builtin_models,
 };
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
@@ -39,6 +40,13 @@ use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
 const SPECIAL_STOP_TOKEN_ID: u32 = 256;
 const UNKNOWN_DECODE_TOKEN_ID: u32 = 10_000;
+
+/// The registry with the model families built into `vllm-chat`.
+fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    registry
+}
 
 fn request_output(
     request_id: &str,
@@ -160,6 +168,7 @@ struct FakeChatBackend {
     has_template: bool,
     model_id: String,
     tokenizer: DynTokenizer,
+    parsers: ResolvedParsers,
 }
 
 fn fake_chat_tokenizer() -> TestTokenizer {
@@ -181,33 +190,74 @@ impl fmt::Debug for FakeChatBackend {
 
 impl FakeChatBackend {
     fn new() -> Self {
-        Self {
-            has_template: true,
-            model_id: "test-model".to_string(),
-            tokenizer: Arc::new(fake_chat_tokenizer()),
-        }
+        Self::with_model_id("test-model")
     }
 
     fn without_template() -> Self {
         Self {
             has_template: false,
-            model_id: "test-model".to_string(),
-            tokenizer: Arc::new(fake_chat_tokenizer()),
+            ..Self::new()
         }
     }
 
     fn with_model_id(model_id: impl Into<String>) -> Self {
+        let model_id = model_id.into();
+        let tokenizer: DynTokenizer = Arc::new(fake_chat_tokenizer());
+        let parsers = resolve_parsers(
+            &model_id,
+            &tokenizer,
+            ParserSelection::Auto,
+            ParserSelection::Auto,
+        );
         Self {
             has_template: true,
-            model_id: model_id.into(),
-            tokenizer: Arc::new(fake_chat_tokenizer()),
+            model_id,
+            tokenizer,
+            parsers,
         }
     }
 
+    /// Use `tokenizer`, resolving `auto` parser selections against it.
     fn with_tokenizer(mut self, tokenizer: DynTokenizer) -> Self {
+        self.parsers = resolve_parsers(
+            &self.model_id,
+            &tokenizer,
+            ParserSelection::Auto,
+            ParserSelection::Auto,
+        );
         self.tokenizer = tokenizer;
         self
     }
+
+    fn with_parser_selections(
+        mut self,
+        tool_call_parser: ParserSelection,
+        reasoning_parser: ParserSelection,
+    ) -> Self {
+        self.parsers = resolve_parsers(
+            &self.model_id,
+            &self.tokenizer,
+            tool_call_parser,
+            reasoning_parser,
+        );
+        self
+    }
+}
+
+fn resolve_parsers(
+    model_id: &str,
+    tokenizer: &DynTokenizer,
+    tool_call_parser: ParserSelection,
+    reasoning_parser: ParserSelection,
+) -> ResolvedParsers {
+    ResolvedParsers::new(
+        model_id,
+        Arc::clone(tokenizer),
+        &tool_call_parser,
+        &reasoning_parser,
+        &builtin_registry(),
+    )
+    .unwrap()
 }
 
 impl TextBackend for FakeChatBackend {
@@ -228,16 +278,21 @@ impl ChatBackend for FakeChatBackend {
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions<'_>,
+        options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
-            &self.model_id,
-            self.tokenizer(),
-            options.tool_call_parser,
-            options.reasoning_parser,
+            &self.parsers,
             options.tool_strict_level,
         )?))
+    }
+
+    fn tool_call_parser_name(&self) -> Option<&str> {
+        self.parsers.tool_call_parser_name()
+    }
+
+    fn reasoning_parser_name(&self) -> Option<&str> {
+        self.parsers.reasoning_parser_name()
     }
 }
 
@@ -248,8 +303,8 @@ impl ChatRenderer for FakeChatBackend {
         }
 
         let mut prompt = String::new();
-        if !request.tools().is_empty() {
-            let names = request.tools().iter().map(|tool| tool.name.as_str());
+        if !request.listed_tools().is_empty() {
+            let names = request.listed_tools().iter().map(|tool| tool.name.as_str());
             prompt.push_str(&format!("tools: {}\n", names.collect::<Vec<_>>().join(",")));
         }
         for message in &request.messages {
@@ -385,6 +440,7 @@ async fn chat_streams_text_events() {
         ChatEvent::Start {
             prompt_token_ids,
             prompt_logprobs: None,
+            ..
         } => {
             assert_eq!(
                 prompt_token_ids.len(),
@@ -398,25 +454,27 @@ async fn chat_streams_text_events() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "H".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "i".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -425,6 +483,7 @@ async fn chat_streams_text_events() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "Hi".to_string(),
+                phase: None,
             },
         }
     );
@@ -507,16 +566,17 @@ async fn chat_stream_waits_for_complete_utf8_before_emitting() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "你".to_string(),
-            token_count: None,
+            token_count: 3,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -525,6 +585,7 @@ async fn chat_stream_waits_for_complete_utf8_before_emitting() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "你".to_string(),
+                phase: None,
             },
         }
     );
@@ -594,16 +655,17 @@ async fn chat_stream_flushes_held_text_on_finish() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "ok st".to_string(),
-            token_count: None,
+            token_count: 5,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -612,6 +674,7 @@ async fn chat_stream_flushes_held_text_on_finish() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "ok st".to_string(),
+                phase: None,
             },
         }
     );
@@ -643,7 +706,7 @@ fn chat_request_rejects_conflicting_generation_modes() {
 
     assert!(matches!(
         error,
-        vllm_chat::Error::ContinueFinalAssistantWithoutFinalAssistant
+        vllm_chat::Error::InvalidContinueFinalMessage { .. }
     ));
 }
 
@@ -782,16 +845,17 @@ async fn chat_stream_preserves_terminal_stop_token_when_requested() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "Hi!".to_string(),
-            token_count: None,
+            token_count: 3,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -800,6 +864,7 @@ async fn chat_stream_preserves_terminal_stop_token_when_requested() {
             index: 0,
             block: AssistantContentBlock::Text {
                 text: "Hi!".to_string(),
+                phase: None,
             },
         }
     );
@@ -889,7 +954,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 0,
             kind: AssistantBlockKind::Reasoning,
             delta: "reason ".to_string(),
-            token_count: Some(7),
+            token_count: 7,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -898,7 +964,8 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 0,
             kind: AssistantBlockKind::Reasoning,
             delta: "more".to_string(),
-            token_count: Some(4),
+            token_count: 4,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -914,16 +981,17 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 1,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 1,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "answer".to_string(),
-            token_count: None,
+            token_count: 6,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -932,6 +1000,7 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             index: 1,
             block: AssistantContentBlock::Text {
                 text: "answer".to_string(),
+                phase: None,
             },
         }
     );
@@ -1076,15 +1145,16 @@ async fn chat_explicitly_disables_reasoning_parser() {
         },
     );
 
-    let backend: Arc<dyn ChatTextBackend> =
-        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"));
+    let backend: Arc<dyn ChatTextBackend> = Arc::new(
+        FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+            .with_parser_selections(ParserSelection::Auto, ParserSelection::None),
+    );
     let chat = connect_chat_llm_with_ipc(
         EngineCoreClientConfig::new_single(handshake_address),
         &ipc,
         backend,
     )
-    .await
-    .with_reasoning_parser(ParserSelection::None);
+    .await;
 
     let message = chat
         .chat(sample_request("chat-reasoning-disabled"))
@@ -1357,6 +1427,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         ChatEvent::Start {
             prompt_token_ids,
             prompt_logprobs,
+            ..
         } => {
             assert_eq!(
                 prompt_token_ids.len(),
@@ -1368,20 +1439,11 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
                 Some(DecodedPromptLogprobs {
                     first_token_id: b's' as u32,
                     first_token: "s".to_string(),
+                    detokenized: true,
                     scored_positions: vec![DecodedPositionLogprobs {
                         entries: vec![
-                            DecodedTokenLogprob {
-                                token_id: b'i' as u32,
-                                token: "i".to_string(),
-                                logprob: -0.3,
-                                rank: 1,
-                            },
-                            DecodedTokenLogprob {
-                                token_id: b'!' as u32,
-                                token: "!".to_string(),
-                                logprob: -0.4,
-                                rank: 1,
-                            },
+                            DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.3, 1),
+                            DecodedTokenLogprob::from_text(b'!' as u32, "!", -0.4, 1),
                         ],
                     }],
                 })
@@ -1393,16 +1455,17 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockStart {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
         }
     );
     assert_eq!(
         next_semantic(&mut stream).await.unwrap().unwrap(),
         ChatEvent::BlockDelta {
             index: 0,
-            kind: AssistantBlockKind::Text,
+            kind: AssistantBlockKind::Text { phase: None },
             delta: "H".to_string(),
-            token_count: None,
+            token_count: 1,
+            logprobs: Vec::new(),
         }
     );
     assert_eq!(
@@ -1411,18 +1474,8 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
             logprobs: Some(DecodedLogprobs {
                 positions: vec![DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'H' as u32,
-                            token: "H".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'h' as u32,
-                            token: "h".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'H' as u32, "H", -0.1, 1),
+                        DecodedTokenLogprob::from_text(b'h' as u32, "h", -0.2, 1),
                     ],
                 }],
             }),
@@ -1446,20 +1499,11 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         Some(DecodedPromptLogprobs {
             first_token_id: b's' as u32,
             first_token: "s".to_string(),
+            detokenized: true,
             scored_positions: vec![DecodedPositionLogprobs {
                 entries: vec![
-                    DecodedTokenLogprob {
-                        token_id: b'i' as u32,
-                        token: "i".to_string(),
-                        logprob: -0.3,
-                        rank: 1,
-                    },
-                    DecodedTokenLogprob {
-                        token_id: b'!' as u32,
-                        token: "!".to_string(),
-                        logprob: -0.4,
-                        rank: 1,
-                    },
+                    DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.3, 1),
+                    DecodedTokenLogprob::from_text(b'!' as u32, "!", -0.4, 1),
                 ],
             }],
         })
@@ -1470,121 +1514,19 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
             positions: vec![
                 DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'H' as u32,
-                            token: "H".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'h' as u32,
-                            token: "h".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'H' as u32, "H", -0.1, 1),
+                        DecodedTokenLogprob::from_text(b'h' as u32, "h", -0.2, 1),
                     ],
                 },
                 DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'i' as u32,
-                            token: "i".to_string(),
-                            logprob: -0.1,
-                            rank: 1,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'I' as u32,
-                            token: "I".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'i' as u32, "i", -0.1, 1),
+                        DecodedTokenLogprob::from_text(b'I' as u32, "I", -0.2, 1),
                     ],
                 },
             ],
         })
     );
-
-    let _ = shutdown_tx.send(());
-    engine_task.await.unwrap();
-    chat.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_rejects_unknown_tool_parser_before_engine_request() {
-    let ipc = IpcNamespace::new().unwrap();
-    let handshake_address = ipc.handshake_endpoint();
-    let engine_id = b"engine-chat-tool-no-model".to_vec();
-    let (shutdown_tx, engine_task) =
-        spawn_mock_engine_task(handshake_address.clone(), engine_id, |dealer, _| {
-            Box::pin(async move {
-                assert!(
-                    timeout(Duration::from_millis(100), recv_engine_message(dealer)).await.is_err(),
-                    "chat request should fail before any engine request is sent"
-                );
-            })
-        });
-
-    let backend: Arc<dyn ChatTextBackend> = Arc::new(FakeChatBackend::new());
-    let chat = connect_chat_llm_with_ipc(
-        EngineCoreClientConfig::new_single(handshake_address),
-        &ipc,
-        backend,
-    )
-    .await
-    .with_tool_call_parser(ParserSelection::Explicit(
-        "definitely_missing_tool_parser".into(),
-    ));
-    let error = match chat.chat(sample_tool_request("chat-tool-no-model")).await {
-        Ok(_) => panic!("unknown explicit tool parser should fail"),
-        Err(error) => error,
-    };
-
-    assert!(matches!(
-        error,
-        vllm_chat::Error::ParserUnavailableByName { name, .. }
-        if name == "definitely_missing_tool_parser"
-    ));
-
-    let _ = shutdown_tx.send(());
-    engine_task.await.unwrap();
-    chat.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_rejects_unknown_reasoning_parser_before_engine_request() {
-    let ipc = IpcNamespace::new().unwrap();
-    let handshake_address = ipc.handshake_endpoint();
-    let engine_id = b"engine-chat-reasoning-no-model".to_vec();
-    let (shutdown_tx, engine_task) =
-        spawn_mock_engine_task(handshake_address.clone(), engine_id, |dealer, _| {
-            Box::pin(async move {
-                assert!(
-                    timeout(Duration::from_millis(100), recv_engine_message(dealer)).await.is_err(),
-                    "chat request should fail before any engine request is sent"
-                );
-            })
-        });
-
-    let backend: Arc<dyn ChatTextBackend> = Arc::new(FakeChatBackend::new());
-    let chat = connect_chat_llm_with_ipc(
-        EngineCoreClientConfig::new_single(handshake_address),
-        &ipc,
-        backend,
-    )
-    .await
-    .with_reasoning_parser(ParserSelection::Explicit(
-        "definitely_missing_reasoning_parser".into(),
-    ));
-    let error = match chat.chat(sample_request("chat-reasoning-no-model")).await {
-        Ok(_) => panic!("unknown explicit reasoning parser should fail"),
-        Err(error) => error,
-    };
-
-    assert!(matches!(
-        error,
-        vllm_chat::Error::ParserUnavailableByName { name, .. }
-        if name == "definitely_missing_reasoning_parser"
-    ));
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -1606,14 +1548,15 @@ async fn chat_rejects_tool_requests_when_tool_parser_is_disabled() {
             })
         });
 
-    let backend: Arc<dyn ChatTextBackend> = Arc::new(FakeChatBackend::new());
+    let backend: Arc<dyn ChatTextBackend> = Arc::new(
+        FakeChatBackend::new().with_parser_selections(ParserSelection::None, ParserSelection::Auto),
+    );
     let chat = connect_chat_llm_with_ipc(
         EngineCoreClientConfig::new_single(handshake_address),
         &ipc,
         backend,
     )
-    .await
-    .with_tool_call_parser(ParserSelection::None);
+    .await;
     let error = match chat.chat(sample_tool_request("chat-tool-parser-disabled")).await {
         Ok(_) => panic!("tool requests should fail when tool parsing is disabled"),
         Err(error) => error,
@@ -1642,7 +1585,11 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
         let mut request = sample_request("exclude-tools");
         request.messages.insert(
             0,
-            ChatMessage::developer("Dynamic tools.", Some(vec![tool("lookup")])),
+            ChatMessage::tool_declaration_with_text(
+                vec![tool("lookup")],
+                OperatorRole::Developer,
+                "Dynamic tools.",
+            ),
         );
         request.tool_context = ResolvedToolContext::new(
             &request.messages,
@@ -1651,7 +1598,7 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
             true,
         )
         .unwrap();
-        let processor = ChatRequestProcessor::render_only(Arc::new(FakeChatBackend::new()))
+        let processor = ChatRequestProcessor::new(Arc::new(FakeChatBackend::new()), None, None)
             .with_exclude_tools_when_tool_choice_none(exclude);
         let text_request = processor.prepare_for_tokenization(request).await.unwrap();
         let Prompt::Text(prompt) = text_request.prompt else {

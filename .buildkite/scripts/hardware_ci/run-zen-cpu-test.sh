@@ -4,26 +4,56 @@
 
 set -euox pipefail
 
-# allow to bind to different cores
+# The zen5 host's agent environment hook gives each agent its own socket
+# (CORE_RANGE, NUMA_NODE) and slot (AGENT_SLOT); the defaults are for local runs.
+if [ -n "${BUILDKITE:-}" ] && [ -z "${CORE_RANGE:-}" ]; then
+    echo "WARNING: the agent did not set CORE_RANGE; jobs on this host may share cores"
+fi
 CORE_RANGE=${CORE_RANGE:-0-47}
 NUMA_NODE=${NUMA_NODE:-0}
-IMAGE_NAME="zen-cpu-test-$NUMA_NODE"
-FALLBACK_BASE_IMAGE="zen-cpu-base-$NUMA_NODE"
+AGENT_SLOT=${AGENT_SLOT:-}
+LOCAL_IMAGE="zen-cpu-test-${NUMA_NODE}${AGENT_SLOT:+-${AGENT_SLOT}}"
+FALLBACK_BASE_IMAGE="zen-cpu-base-${NUMA_NODE}${AGENT_SLOT:+-${AGENT_SLOT}}"
 TIMEOUT_VAL=$1
 TEST_COMMAND=$2
 
-# Install zentorch directly in Dockerfile.zen instead of `uv pip install
-# "vllm[zen]"`, which makes uv re-resolve vLLM and fail on its transitive
-# triton-cpu URL dependency. Keep in sync with the `zen` extra in setup.py.
-ZENTORCH_VERSION="${ZENTORCH_VERSION:-2.14.0.2}"
+# The zentorch the image must have: the `zen` extra in setup.py, which the
+# zen-cpu-image-build pin in cpu.yaml must match (test_zentorch_version_pin.py).
+# Dockerfile.zen installs it directly instead of `uv pip install "vllm[zen]"`,
+# which makes uv re-resolve vLLM and fail on its transitive triton-cpu URL
+# dependency.
+SETUP_PY="$(dirname "$0")/../../../setup.py"
+ZENTORCH_VERSION="${ZENTORCH_VERSION:-$(sed -nE 's/.*zentorch==([0-9][0-9A-Za-z.+-]*).*/\1/p' "$SETUP_PY" | head -1)}"
+if [ -z "$ZENTORCH_VERSION" ]; then
+    echo "ERROR: no zentorch==<version> pin found in $SETUP_PY"
+    exit 1
+fi
 
-CLEANUP_IMAGES=()
-cleanup() {
-    if [ "${#CLEANUP_IMAGES[@]}" -gt 0 ]; then
-        docker rmi -f "${CLEANUP_IMAGES[@]}" > /dev/null 2>&1 || true
+# Same disk policy as run-cpu-test.sh: prune only when the Docker root is under
+# pressure, keeping anything used within CACHE_MAX_AGE. Pulled registry images
+# are shared by the agents on the host, so they are left to this prune instead
+# of being removed when a job ends.
+DISK_USAGE_THRESHOLD=${DISK_USAGE_THRESHOLD:-80}
+CACHE_MAX_AGE=${CACHE_MAX_AGE:-24h}
+prune_if_disk_pressure() {
+    local docker_root disk_usage
+    docker_root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)
+    if [ -z "$docker_root" ]; then
+        return 0
+    fi
+    disk_usage=$(df "$docker_root" 2>/dev/null | tail -1 | awk '{print $5}' | tr -d '%')
+    if [ "${disk_usage:-0}" -gt "$DISK_USAGE_THRESHOLD" ]; then
+        echo "--- :broom: Disk usage ${disk_usage}% exceeds ${DISK_USAGE_THRESHOLD}%, reclaiming space"
+        docker system prune --force --all --filter "until=${CACHE_MAX_AGE}" || true
     fi
 }
+
+cleanup() {
+    docker image rm -f "$LOCAL_IMAGE" "$FALLBACK_BASE_IMAGE" > /dev/null 2>&1 || true
+    prune_if_disk_pressure
+}
 trap cleanup EXIT
+prune_if_disk_pressure
 
 # Published images (resolvable only when the Buildkite registry env vars are
 # present, i.e. in CI). Pulls from public ECR are anonymous.
@@ -37,30 +67,27 @@ fi
 if [ -n "$ZEN_IMAGE" ] && docker pull "$ZEN_IMAGE"; then
     # Fast path: reuse the prebuilt zen image; no local build.
     echo "--- :docker: Using published Zen image: $ZEN_IMAGE"
-    IMAGE_NAME="$ZEN_IMAGE"
-    CLEANUP_IMAGES+=("$ZEN_IMAGE")
+    RUN_IMAGE="$ZEN_IMAGE"
 else
     # Step 1: obtain the CPU base image that Dockerfile.zen layers on. Prefer
     # pulling the published `-cpu` image; fall back to building it from source.
     if [ -n "$SHARED_CPU_IMAGE" ] && docker pull "$SHARED_CPU_IMAGE"; then
         echo "--- :docker: Using published CPU image as base: $SHARED_CPU_IMAGE"
         BASE_IMAGE="$SHARED_CPU_IMAGE"
-        CLEANUP_IMAGES+=("$SHARED_CPU_IMAGE")
     else
         echo "--- :docker: Published CPU image unavailable; building base from source"
         docker build --progress plain --tag "$FALLBACK_BASE_IMAGE" \
             --target vllm-openai -f docker/Dockerfile.cpu .
         BASE_IMAGE="$FALLBACK_BASE_IMAGE"
-        CLEANUP_IMAGES+=("$FALLBACK_BASE_IMAGE")
     fi
 
     # Step 2: build the zen test image on top of the CPU base.
     echo "--- :docker: Building Zen test image"
-    docker build --progress plain --tag "$IMAGE_NAME" \
+    docker build --progress plain --tag "$LOCAL_IMAGE" \
         --build-arg BASE_IMAGE="$BASE_IMAGE" \
         --build-arg ZENTORCH_VERSION="$ZENTORCH_VERSION" \
         --target vllm-zen-test -f docker/Dockerfile.zen .
-    CLEANUP_IMAGES+=("$IMAGE_NAME")
+    RUN_IMAGE="$LOCAL_IMAGE"
 fi
 
 # Run the image, setting --shm-size=4g for tensor parallel. The in-container
@@ -77,7 +104,7 @@ docker run --rm \
     -e VLLM_CPU_CI_ENV=1 \
     -e VLLM_CPU_SIM_MULTI_NUMA=1 \
     --shm-size=4g \
-    "$IMAGE_NAME" \
+    "$RUN_IMAGE" \
     timeout "$TIMEOUT_VAL" bash -c "set -euox pipefail
 echo \"--- Print packages\"
 pip list

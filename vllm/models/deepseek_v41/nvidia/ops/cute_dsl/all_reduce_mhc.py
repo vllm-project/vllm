@@ -36,13 +36,13 @@ the RMSNorm then normalizes. The finalize variant also reads FP32 routing
 weights.
 
 Every rank receives every rank's whole contribution in LL, so its NVLink
-traffic grows with ``tp`` times the rows. From ``BT_MIN_ROWS`` rows on
-(``BT_MIN_FINALIZE_ROWS`` for the MoE finalize), the
+traffic grows with `tp` times the rows. From `BT_MIN_ROWS` rows on
+(`BT_MIN_FINALIZE_ROWS` for the MoE finalize), the
 two-shot protocol of FlashInfer's BT kernels takes over: the publish kernels
 store each token's contribution only into its owner rank's mailbox (token
-``t`` belongs to rank ``t % tp``), an owner kernel reduces its tokens and
+`t` belongs to rank `t % tp`), an owner kernel reduces its tokens and
 multicasts the BF16 sums into a second mailbox, and the same mHC consumer reads
-that one reduced value instead of ``tp`` contributions::
+that one reduced value instead of `tp` contributions::
 
     LL:  publish ──multicast──► mailbox[gen][rank][token] ─► consumer (sum, mHC)
     BT:  publish ──unicast to owner──► mailbox[gen][rank][token // tp]
@@ -54,7 +54,7 @@ The owner sums the ranks in the same order and precision as the LL consumer
 Optionally the consumer also writes the normalized output as MXFP8 with UE8M0
 scales in the swizzled 128x4 layout FlashInfer's MXFP8 GEMMs read. It quantizes
 the BF16-rounded output with FlashInfer's own quantize helpers, so the result is
-bit-identical to ``mxfp8_quantize`` of the BF16 output, without its launch.
+bit-identical to `mxfp8_quantize` of the BF16 output, without its launch.
 """
 
 from __future__ import annotations
@@ -128,10 +128,10 @@ SCALE_TILE_COLS = 4
 
 
 class _SharedOnlyPublishDeviceKernel:
-    """Publishes a rank's contribution. LL (``owner_capacity`` None): the
+    """Publishes a rank's contribution. LL (`owner_capacity` None): the
     Int64 argument is the mailbox's multicast address. BT: it is the address
     of an int64 table of every rank's unicast mailbox address, and each token
-    goes only to its owner's mailbox, ``owner_capacity`` tokens a rank."""
+    goes only to its owner's mailbox, `owner_capacity` tokens a rank."""
 
     def __init__(
         self,
@@ -312,7 +312,7 @@ class _SharedOnlyPublishDeviceKernel:
 
 class _QuadFinalizePublishDeviceKernel:
     """The MoE finalize (top-k weighted sum plus the shared expert) fused with
-    the publish, ``elements_per_thread`` (4 or 8) values a thread."""
+    the publish, `elements_per_thread` (4 or 8) values a thread."""
 
     def __init__(
         self,
@@ -331,6 +331,7 @@ class _QuadFinalizePublishDeviceKernel:
         fp32_weights: bool = False,
         owner_capacity: int | None = None,
         elements_per_thread: int = QUAD_BF16,
+        trigger_after_wait: bool = False,
     ) -> None:
         if elements_per_thread not in (QUAD_BF16, VEC_BF16):
             raise ValueError("elements_per_thread must be 4 or 8")
@@ -365,6 +366,9 @@ class _QuadFinalizePublishDeviceKernel:
         self.prefetch_group = prefetch_group
         self.prefetch_groups = (top_k + prefetch_group - 1) // prefetch_group
         self.fp32_weights = fp32_weights
+        # Trigger the consumer right after the wait so its prologue overlaps this
+        # kernel; its own wait still covers this whole grid.
+        self.trigger_after_wait = enable_pdl and trigger_after_wait
 
     def smem_size_in_bytes(self) -> int:
         return self.top_k * 8
@@ -466,6 +470,8 @@ class _QuadFinalizePublishDeviceKernel:
 
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
 
         if cutlass.const_expr(  # noqa: SIM102
             self.include_shared_expert and not self.load_shared_expert_before_pdl
@@ -587,15 +593,15 @@ class _QuadFinalizePublishDeviceKernel:
                 stage,
             )
         cute.arch.barrier()
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.enable_pdl and not self.trigger_after_wait):
             cute.arch.griddepcontrol_launch_dependents()
 
 
 class _OwnerReduceMulticastDeviceKernel:
-    """FlashInfer's BT ``_OwnerReduceMulticastDeviceKernel`` without its
+    """FlashInfer's BT `_OwnerReduceMulticastDeviceKernel` without its
     residual add: each rank waits for every rank's contribution to the tokens
     it owns, sums them in FP32 in rank order, and multicasts the BF16 sums into
-    every rank's reduced mailbox ``[generation][token]``. It then advances the
+    every rank's reduced mailbox `[generation][token]`. It then advances the
     generation and resets its contribution slots."""
 
     def __init__(
@@ -721,17 +727,19 @@ class _OwnerReduceMulticastDeviceKernel:
 
 
 class _LamportMHCDeviceKernel:
-    """FlashInfer's ``_LamportResidualRMSNormDeviceKernel`` with mHC.
+    """FlashInfer's `_LamportResidualRMSNormDeviceKernel` with mHC.
 
     The residual add and residual copy become the mHC post-mix of the hc
     streams, stored as the residual output, and their pre-mix collapse, which
-    the unchanged RMSNorm normalizes. With ``quantize``, the normalized output
+    the unchanged RMSNorm normalizes. With `quantize`, the normalized output
     is also written as MXFP8 with swizzled 128x4 UE8M0 scales, including the
     zero scales of the padding rows up to a multiple of 128. With
-    ``residual_only``, only the residual output is written; the pre-mix, gamma
-    and normalized output are unused. With ``reduced_input`` (BT), the mailbox
-    holds each token's reduced sum, ``[generation][token]``, from
-    ``_OwnerReduceMulticastDeviceKernel``, which also advanced the generation.
+    `residual_only`, only the residual output is written; the pre-mix, gamma
+    and normalized output are unused. With `reduced_input` (BT), the mailbox
+    holds each token's reduced sum, `[generation][token]`, from
+    `_OwnerReduceMulticastDeviceKernel`, which also advanced the generation.
+    `trigger_at` is where dependents may launch: "end" (after the mHC post),
+    "poll" (once the poll has seen every rank) or "start".
     """
 
     def __init__(
@@ -748,7 +756,10 @@ class _LamportMHCDeviceKernel:
         quantize: bool = False,
         residual_only: bool = False,
         reduced_input: bool = False,
+        trigger_at: str,
     ) -> None:
+        if trigger_at not in ("end", "poll", "start"):
+            raise ValueError("trigger_at must be 'end', 'poll' or 'start'")
         if rank_lanes not in (1, 2, 4, 8):
             raise ValueError("rank_lanes must be 1, 2, 4, or 8")
         if reduced_input and rank_lanes != 1:
@@ -786,6 +797,7 @@ class _LamportMHCDeviceKernel:
         self.rank_lanes = rank_lanes
         self.threads = threads
         self.enable_pdl = enable_pdl
+        self.trigger_at = trigger_at
         self.fragments = hidden // VEC_BF16
         self.scale_cols = hidden // MXFP8_BLOCK
         self.groups_per_cta = threads // rank_lanes
@@ -795,8 +807,8 @@ class _LamportMHCDeviceKernel:
         self.rank_waves = 1 if reduced_input else tp // rank_lanes
 
     def source_element(self, stage, source_rank, token, fragment) -> Int64:
-        """Mailbox element of a fragment: of ``source_rank``'s contribution,
-        or of the reduced sum (``reduced_input``)."""
+        """Mailbox element of a fragment: of `source_rank`'s contribution,
+        or of the reduced sum (`reduced_input`)."""
         if self.reduced_input:
             slot = Int64(stage) * self.capacity_m + Int64(token)
         else:
@@ -871,6 +883,10 @@ class _LamportMHCDeviceKernel:
         rank_lane = tidx % self.rank_lanes
         group = tidx // self.rank_lanes
         base_fragment = cluster_rank * self.groups_per_cta + group
+        # Dependents only start their prologues: their griddepcontrol.wait still
+        # waits for this whole grid, and they launch once every CTA of it runs.
+        if cutlass.const_expr(self.enable_pdl and self.trigger_at == "start"):
+            cute.arch.griddepcontrol_launch_dependents()
 
         prenorm_fragments = cute.make_rmem_tensor(
             cute.make_layout(
@@ -977,6 +993,10 @@ class _LamportMHCDeviceKernel:
                         dirty = dirty | fragment_has_negative_zero(packed)
                         for word in cutlass.range_constexpr(4):
                             lane_packed[wave, word] = packed[word]
+            if cutlass.const_expr(
+                self.enable_pdl and self.trigger_at == "poll" and trip == self.trips - 1
+            ):
+                cute.arch.griddepcontrol_launch_dependents()
 
             lane_sum = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
             lane_sum.fill(Float32(0.0))
@@ -1034,7 +1054,7 @@ class _LamportMHCDeviceKernel:
                     (stage_state.iterator + NEXT_STAGE).toint(),
                     (active_stage + Uint32(1)) % Uint32(LAMPORT_GENERATIONS),
                 )
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.enable_pdl and self.trigger_at == "end"):
             cute.arch.griddepcontrol_launch_dependents()
 
         for trip in cutlass.range_constexpr(self.trips):
@@ -1185,17 +1205,17 @@ class _Consumer(NamedTuple):
 class AllReduceMHC:
     """Lamport TP all-reduce fused with mHC post, collapse and RMSNorm.
 
-    ``__call__`` reduces ``x`` across the TP group, writes the post-mixed hc
+    `__call__` reduces `x` across the TP group, writes the post-mixed hc
     streams and the normalized collapse, and leaves the next mixes to the
-    caller. ``finalize`` does the same for an unfinalized MoE output, folding
+    caller. `finalize` does the same for an unfinalized MoE output, folding
     the top-k reduction and the shared-expert add into the publish. Each
     instance owns a Lamport mailbox; construction is collective over the TP
-    group. With ``quantize_layer_input``, both also accept ``mxfp8_out``
+    group. With `quantize_layer_input`, both also accept `mxfp8_out`
     buffers that receive the normalized collapse as MXFP8. With
-    ``residual_only``, both also accept ``pre`` and ``norm_weight`` of None and
+    `residual_only`, both also accept `pre` and `norm_weight` of None and
     then write only the post-mixed streams, for a consumer that collapses them
-    itself. Calls of ``bt_min_rows`` rows or more (finalize:
-    ``bt_min_finalize_rows``) use the two-shot BT protocol, with its own
+    itself. Calls of `bt_min_rows` rows or more (finalize:
+    `bt_min_finalize_rows`) use the two-shot BT protocol, with its own
     mailboxes and generation state.
     """
 
@@ -1209,6 +1229,9 @@ class AllReduceMHC:
         device: torch.device,
         quantize_layer_input: bool = False,
         residual_only: bool = False,
+        plain_trigger: str = "end",
+        quant_trigger: str = "end",
+        finalize_trigger_max_rows: int = 0,
     ) -> None:
         group = get_tp_group().device_group
         self.hidden_size = hidden = hidden_size
@@ -1216,7 +1239,9 @@ class AllReduceMHC:
         self.capacity = capacity = max_num_tokens
         self.top_k = top_k
         self.quantize_layer_input = quantize_layer_input
-        self.residual_only = residual_only
+        # LL finalize-publishes of up to this many rows trigger their consumer
+        # right after their wait (0: none).
+        self.finalize_trigger_max_rows = finalize_trigger_max_rows
         tp = dist.get_world_size(group)
         rank = dist.get_rank(group)
         device = torch.device(device)
@@ -1245,38 +1270,46 @@ class AllReduceMHC:
                 Int32(capacity),
                 current_cu_stream(),
             )
-            self._finalize_publish = cute.compile(
-                _QuadFinalizePublishDeviceKernel(
-                    hidden=hidden,
-                    top_k=top_k,
-                    tp=tp,
-                    rank=rank,
-                    capacity_m=capacity,
-                    threads=128,
-                    # DSV4.1's router folds the scale into the weights.
-                    routed_scaling_factor=1.0,
-                    include_shared_expert=True,
-                    load_shared_expert_before_pdl=False,
-                    enable_pdl=True,
-                    prefetch_group=top_k,
-                    fp32_weights=True,
-                ),
-                make_fake_dynamic_compact_tensor(
-                    BFloat16, alignment=16, divisibility=hidden
-                ),
-                make_fake_dynamic_compact_tensor(
-                    Float32, alignment=4, divisibility=top_k
-                ),
-                make_fake_dynamic_compact_tensor(
-                    Int32, alignment=4, divisibility=top_k
-                ),
-                make_fake_dynamic_compact_tensor(
-                    BFloat16, alignment=16, divisibility=hidden
-                ),
-                make_fake_compact_tensor(Int32, (2,), assumed_align=4),
-                Int64(0),
-                Int32(capacity),
-                current_cu_stream(),
+
+            def compile_finalize_publish(trigger_after_wait: bool):
+                return cute.compile(
+                    _QuadFinalizePublishDeviceKernel(
+                        hidden=hidden,
+                        top_k=top_k,
+                        tp=tp,
+                        rank=rank,
+                        capacity_m=capacity,
+                        threads=128,
+                        # DSV4.1's router folds the scale into the weights.
+                        routed_scaling_factor=1.0,
+                        include_shared_expert=True,
+                        load_shared_expert_before_pdl=False,
+                        enable_pdl=True,
+                        prefetch_group=top_k,
+                        fp32_weights=True,
+                        trigger_after_wait=trigger_after_wait,
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        BFloat16, alignment=16, divisibility=hidden
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        Float32, alignment=4, divisibility=top_k
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        Int32, alignment=4, divisibility=top_k
+                    ),
+                    make_fake_dynamic_compact_tensor(
+                        BFloat16, alignment=16, divisibility=hidden
+                    ),
+                    make_fake_compact_tensor(Int32, (2,), assumed_align=4),
+                    Int64(0),
+                    Int32(capacity),
+                    current_cu_stream(),
+                )
+
+            self._finalize_publish = compile_finalize_publish(False)
+            self._finalize_publish_early = (
+                compile_finalize_publish(True) if finalize_trigger_max_rows else None
             )
             # BT, for instances that can take BT_MIN_ROWS rows; a smaller one
             # (thresholds above its capacity) builds none of its kernels or
@@ -1287,7 +1320,7 @@ class AllReduceMHC:
             self.bt_min_finalize_rows = (
                 BT_MIN_FINALIZE_ROWS if bt_enabled else capacity + 1
             )
-            self._owner_capacity = owner_capacity = math.ceil(capacity / tp)
+            owner_capacity = math.ceil(capacity / tp)
             if bt_enabled:
                 self._compile_bt(hidden, top_k, tp, rank, capacity, owner_capacity)
             # Stand-ins for the MXFP8 outputs of the unquantized variants,
@@ -1297,7 +1330,10 @@ class AllReduceMHC:
             self._no_quant_args = (no_quant_cute, no_quant_cute)
 
             def compile_collective(
-                quantize: bool, residual_only: bool, reduced_input: bool
+                quantize: bool,
+                residual_only: bool,
+                reduced_input: bool,
+                trigger_at: str = "end",
             ):
                 if quantize:
                     quant_fakes = (
@@ -1325,6 +1361,7 @@ class AllReduceMHC:
                         quantize=quantize,
                         residual_only=residual_only,
                         reduced_input=reduced_input,
+                        trigger_at=trigger_at,
                     ),
                     make_fake_compact_tensor(
                         BFloat16,
@@ -1366,9 +1403,13 @@ class AllReduceMHC:
             # layer input) and "residual" (residual streams only).
             self._consumers: dict[tuple[bool, str], Any] = {}
             for bt in (False, True) if bt_enabled else (False,):
-                self._consumers[bt, "plain"] = compile_collective(False, False, bt)
+                self._consumers[bt, "plain"] = compile_collective(
+                    False, False, bt, "end" if bt else plain_trigger
+                )
                 if quantize_layer_input:
-                    self._consumers[bt, "quant"] = compile_collective(True, False, bt)
+                    self._consumers[bt, "quant"] = compile_collective(
+                        True, False, bt, "end" if bt else quant_trigger
+                    )
                 if residual_only:
                     self._consumers[bt, "residual"] = compile_collective(
                         False, True, bt
@@ -1491,7 +1532,7 @@ class AllReduceMHC:
         owner_capacity: int,
         device: torch.device,
     ) -> None:
-        """Allocate the BT mailboxes (collective over ``group``)."""
+        """Allocate the BT mailboxes (collective over `group`)."""
         # BT: contributions [generation][source rank][owned token] on each
         # owner, stored by unicast through a table of the owners' addresses,
         # and the owners' sums [generation][token] on every rank.
@@ -1546,12 +1587,12 @@ class AllReduceMHC:
             post: [M, hc(, 1)] FP32 post-mix.
             comb: [M, hc, hc] FP32 residual mix, indexed [source, target].
             pre: [M, hc] FP32 carried pre-mix for the collapse. None (with
-                ``norm_weight``, built with ``residual_only``): write only the
+                `norm_weight`, built with `residual_only`): write only the
                 residual streams and return no layer input.
             norm_weight: [hidden] BF16 RMSNorm weight.
             norm_eps: RMSNorm epsilon.
             mxfp8_out: optional [M, hidden] FP8 E4M3 values and swizzled
-                128x4 UE8M0 scales (``mxfp8_scale_bytes(M, hidden)`` bytes)
+                128x4 UE8M0 scales (`mxfp8_scale_bytes(M, hidden)` bytes)
                 that also receive the layer input as MXFP8.
 
         """
@@ -1583,7 +1624,7 @@ class AllReduceMHC:
         norm_eps: float,
         mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """``__call__`` for a MoE output left unfinalized.
+        """`__call__` for a MoE output left unfinalized.
 
         Args:
             gemm2_permuted: [rows, hidden] BF16 unweighted GEMM2 output in the
@@ -1596,10 +1637,10 @@ class AllReduceMHC:
             post: [M, hc(, 1)] FP32 post-mix.
             comb: [M, hc, hc] FP32 residual mix, indexed [source, target].
             pre: [M, hc] FP32 carried pre-mix for the collapse (None: residual
-                only, as in ``__call__``).
-            norm_weight: [hidden] BF16 RMSNorm weight (None with ``pre``).
+                only, as in `__call__`).
+            norm_weight: [hidden] BF16 RMSNorm weight (None with `pre`).
             norm_eps: RMSNorm epsilon.
-            mxfp8_out: as in ``__call__``.
+            mxfp8_out: as in `__call__`.
 
         """
         m = shared_output.shape[0]
@@ -1618,7 +1659,14 @@ class AllReduceMHC:
             raise ValueError("expanded_idx_to_permuted_idx must be int32 [M, top_k]")
         bt = m >= self.bt_min_finalize_rows
         consumer = self._consumer(residual, pre, norm_weight, m, mxfp8_out, bt)
-        (self._bt_finalize_publish if bt else self._finalize_publish)(
+        if bt:
+            finalize_publish = self._bt_finalize_publish
+        elif m <= self.finalize_trigger_max_rows:
+            assert self._finalize_publish_early is not None
+            finalize_publish = self._finalize_publish_early
+        else:
+            finalize_publish = self._finalize_publish
+        finalize_publish(
             to_cute_dynamic(gemm2_permuted.flatten(), 16, divisibility=hidden),
             to_cute_dynamic(expert_weights.flatten(), 4, divisibility=top_k),
             to_cute_dynamic(
@@ -1734,7 +1782,7 @@ class AllReduceMHC:
         bt: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Launch the call's reduction after its publish: for BT the owner
-        reduce, then the consumer that ``_consumer`` selected."""
+        reduce, then the consumer that `_consumer` selected."""
         hidden, hc = self.hidden_size, self.hc_mult
         if bt:
             # The owners reduce first; the consumer then reads their sums.

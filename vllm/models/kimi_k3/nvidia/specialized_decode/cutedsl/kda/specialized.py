@@ -17,7 +17,7 @@ One CTA per SM walks a contiguous range of (request, head) items with two roles:
 
 So the per-item input and output phases (half the instructions of KdaWide) run on
 their own warps, overlapped with the recurrence, and the scan warps only scan
-(``setmaxnreg``: 168 registers for scan threads, 88 for prep).
+(`setmaxnreg`: 168 registers for scan threads, 88 for prep).
 
 Per item the math is KdaWide's: the stock Triton formulas and instructions, BF16
 roundings of the convolution outputs, raw gates and recurrence outputs, FP32 state;
@@ -115,7 +115,7 @@ def pair_total(acc):
 
 @asm()
 def fence_async_shared():
-    """Order this thread's shared-memory writes before later bulk copies."""
+    """Order generic shared-memory accesses before later bulk copies."""
     return "fence.proxy.async.shared::cta;", "~{memory}", ()
 
 
@@ -159,8 +159,8 @@ def shared_bytes(tokens, conv_dim_first, window, conv_size):
 
 
 class KdaWS:
-    """KdaWide's operands and semantics (``tokens`` q, ``record``: RecoverSSM verify,
-    ``gate_mode`` the F_B chain order); ``ctas`` persistent CTAs (one per SM)."""
+    """KdaWide's operands and semantics (`tokens` q, `record`: RecoverSSM verify,
+    `gate_mode` the F_B chain order); `ctas` persistent CTAs (one per SM)."""
 
     def __init__(
         self,
@@ -180,7 +180,8 @@ class KdaWS:
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, self.ctas, THREADS, min_blocks_per_mp=1)
+        *args, pdl = args
+        launch(self.kernel, args, self.ctas, THREADS, pdl=pdl, min_blocks_per_mp=1)
 
     # ---------------------------------------------------------------- helpers
     @cute.jit
@@ -198,7 +199,7 @@ class KdaWS:
 
     @cute.jit
     def stage_conv(self, args, convs, p, head, conv_slot, offset):
-        """cp.async the item's convolution window (prep thread ``p``)."""
+        """cp.async the item's convolution window (prep thread `p`)."""
         conv_state = args[3]
         dim: cutlass.Constexpr = self.heads * K
         size: cutlass.Constexpr = conv_state.element_type.width // 8
@@ -244,7 +245,7 @@ class KdaWS:
     @cute.jit
     def block_sums(self, values, sums, p, count: cutlass.Constexpr):
         """Per-value totals over the 128 prep threads (each thread one channel):
-        ``values`` (a power-of-two list) -> sums[value, warp]; the caller syncs."""
+        `values` (a power-of-two list) -> sums[value, warp]; the caller syncs."""
         lane, warp = p % 32, p // 32
         total, selected = scatter_reduce(values, lane, count)
         if lane % (32 // count) == 0:
@@ -262,7 +263,7 @@ class KdaWS:
 
     @cute.jit
     def decay(self, a, raw_g, dt, lower_bound):
-        """``a`` = exp(A_log) (tl.exp)."""
+        """`a` = exp(A_log) (tl.exp)."""
         gate = lower_bound * triton_sigmoid(a * (raw_g + dt))
         return triton_exp(gate)
 
@@ -315,7 +316,7 @@ class KdaWS:
         fas = alloc(smem, BFloat16, (2, T, K), align=16)
         sums = alloc(smem, Float32, (2, 16, 4))
         out_sums = alloc(smem, Float32, (2, 8, 4))  # the scan's, by item parity
-        bars = smem.allocate(cutlass.Uint64, 12)
+        bars = smem.allocate_array(cutlass.Uint64, 12)
         state_full, state_empty, ops_full, done = bars, bars + 2, bars + 4, bars + 8
 
         if tid == 0:
@@ -395,8 +396,11 @@ class KdaWS:
             if t_g == 0:  # once every thread holds item j: item j + 1's page
                 wait(state_empty, j % 2, scope="cta")
                 if j + 1 < count:
+                    fence_async_shared()  # page: generic reads before the refill
                     self.load_page(args, page, following, state_full)
-            wait(ops_full + b, (j // 4) % 2, scope="cta")
+            cute.arch.mbarrier_wait(ops_full + b, (j // 4) % 2)
+            # Lets ptxas prove the warp is converged: no slow fallback copy of the scan.
+            cute.arch.sync_warp()
             if meta[b, 0] != 0:
                 request, head = meta[b, 1], meta[b, 2]
                 for t in cutlass.range_constexpr(T):

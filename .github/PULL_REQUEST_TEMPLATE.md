@@ -1,20 +1,22 @@
 <!-- markdownlint-disable -->
 
-## Overview
+### Motivation
 
-<!-- Summarize the change in 1-2 lines. Link relevant issues and PRs. -->
+<!-- Concisely state the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck). For bug fixes, give the root-cause analysis here: what caused the problem and how it was identified. Link relevant issues and PRs but ensure that the explanation here is self-contained. If more than a few lines are required, include more detail in the "details" section and reference it from here. -->
 
-## Claims
+### Modifications
 
-<!-- State the accomplishments in a few concrete bullets: speedups, feature support, bug fixes, etc. -->
+<!-- Concisely describe the changes contained in the PR, referencing specific components/files as appropriate. Often, a clear bulleted list is best for this. Keep the description short. If needed, more detail can be included in the "details" section and referenced from here. --> 
 
-## Validation
+### Result
 
-<!-- Show evidence that the claims are met by this change, and steps to reproduce validations. -->
+<!-- State the accomplishments in a few concrete, verifiable bullets: speedups, feature support, bug fixes, etc. Show evidence that the original goal was met by the changes, and steps to reproduce validations. For added tests, paste the exact pytest summary (including the time of newly added tests and modified tests) and the commit SHA the tests were run on. -->
 
-## Details
+---
 
-<!-- Explain motivation, design decisions, root cause, tradeoffs, and limitations concisely. Link or collapse lengthy supporting material. -->
+### Details
+
+<!-- Optional: Include additional details here, only if needed and relevant to the final state of the PR. -->
 
 ---
 

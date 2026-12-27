@@ -10,7 +10,9 @@ use axum::http::{Request, StatusCode};
 use serde_json::json;
 use serial_test::serial;
 use tower::Service as _;
-use vllm_engine_core_client::protocol::output::EngineCoreFinishReason;
+use vllm_engine_core_client::protocol::output::{
+    EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason,
+};
 
 use super::*;
 
@@ -62,6 +64,161 @@ async fn responses_stream_terminal(
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let mut payloads = sse_json_payloads(std::str::from_utf8(&body).expect("utf8 body"));
     payloads.pop().expect("terminal event")["response"].take()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_logs_complete_outputs_and_stream_deltas() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        logs.push(
+            output_logs_for_request(
+                log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+                reasoning_then_content_output_specs(),
+                "/v1/responses",
+                json!({"input": "hello", "stream": stream}),
+            )
+            .await,
+        );
+    }
+    expect_test::expect![[r#"
+        DEBUG message=generated response details token_ids=[61441, 71, 114, 101, 101, 116, 46, 61442, 72, 105, 33]
+        INFO message=generated response output="Hi!" finish_reason="length"
+        ---
+        DEBUG message=generated response details stream="delta" token_ids=[61441, 71, 114, 101, 101, 116, 46, 61442]
+        INFO message=generated response stream="delta" output="[reasoning: Greet.]"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 105]
+        INFO message=generated response stream="delta" output="Hi"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hi!" finish_reason="length""#]].assert_eq(&logs.join("\n---\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_omits_hidden_reasoning_deltas() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        reasoning_then_content_output_specs(),
+        "/v1/responses",
+        json!({"input": "hello", "stream": true, "include_reasoning": false}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 105]
+        INFO message=generated response stream="delta" output="Hi"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hi!" finish_reason="length""#]]
+    .assert_eq(&logs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_without_deltas_respects_max_log_len() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        let mut options = log_outputs(crate::config::OutputLogging::Complete);
+        options.log_outputs.max_log_len = Some(1);
+        logs.push(
+            output_logs_for_request(
+                options,
+                reasoning_then_content_output_specs(),
+                "/v1/responses",
+                json!({"input": "hello", "stream": stream}),
+            )
+            .await,
+        );
+    }
+    expect_test::expect![[r#"
+        DEBUG message=generated response details token_ids=[61441]
+        INFO message=generated response output="H" finish_reason="length"
+        ---
+        INFO message=generated response stream="complete" output="H" finish_reason="length""#]]
+    .assert_eq(&logs.join("\n---\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_disabled_logs_nothing() {
+    for stream in [false, true] {
+        let logs = output_logs_for_request(
+            log_outputs(crate::config::OutputLogging::Disabled),
+            reasoning_then_content_output_specs(),
+            "/v1/responses",
+            json!({"input": "hello", "stream": stream}),
+        )
+        .await;
+        assert!(logs.is_empty(), "{logs}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_describes_tool_calls_without_text() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        let output = output_logs_for_request(
+            log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+            weather_tool_call_output_specs(),
+            "/v1/responses",
+            json!({"input": "hello", "stream": stream, "tools": [weather_function_tool()]}),
+        )
+        .await;
+        logs.push(
+            output
+                .lines()
+                .filter(|line| line.starts_with("INFO"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    expect_test::expect![[r#"
+        INFO message=generated response output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="stop"
+        ---
+        INFO message=generated response stream="delta" output="[reasoning: Need tool.]"
+        INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="stop"
+        INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="stop""#]].assert_eq(&logs.join("\n---\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_flushes_text_released_at_finish() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        vec![(
+            token_ids("Hello<tool_ca"),
+            Some(EngineCoreFinishReason::Length),
+        )],
+        "/v1/responses",
+        json!({"input": "hello", "stream": true, "tools": [weather_function_tool()]}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111, 60, 116, 111, 111, 108, 95, 99, 97]
+        INFO message=generated response stream="delta" output="Hello<tool_ca" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hello<tool_ca" finish_reason="length""#]].assert_eq(&logs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_keeps_deltas_before_a_stream_error() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        vec![
+            (token_ids("Hello"), None),
+            (token_ids("!"), Some(EngineCoreFinishReason::Error)),
+        ],
+        "/v1/responses",
+        json!({"input": "hello", "stream": true}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!""#]]
+    .assert_eq(&logs);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -152,12 +309,16 @@ async fn responses_rejects_invalid_controls_before_inference() {
             .unwrap(),
         ),
         ("service_tier", json!("bogus")),
-        ("include", json!(["message.output_text.logprobs"])),
+        ("include", json!(["reasoning.reasoning_text.logprobs"])),
         ("include", json!(["unknown"])),
-        ("top_logprobs", json!(1)),
+        (
+            "include",
+            json!(["message.output_text.logprobs", "file_search_call.results"]),
+        ),
+        ("top_logprobs", json!(-1)),
+        ("top_logprobs", json!(21)),
         ("reasoning", json!({"summary": "unknown"})),
         ("text", json!({"verbosity": "unknown"})),
-        ("spaces_between_special_tokens", json!(false)),
         ("media_io_kwargs", json!({"image": {}})),
         ("mm_processor_kwargs", json!({})),
         ("enable_response_messages", json!(true)),
@@ -475,12 +636,75 @@ async fn responses_watermarking_defaults_and_opt_out_reach_engine_core() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn responses_per_request_metrics_follow_server_option() {
-    for (enabled, stream) in [(false, false), (true, false), (true, true)] {
-        let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
-            b"engine-openai-responses-metrics",
-            default_stream_output_specs(),
+async fn responses_thinking_token_budget_reaches_engine_core() {
+    for (budget, expected) in [(None, None), (Some(256), Some(256)), (Some(-1), None)] {
+        // Assert after the response drains, so a mismatch fails the test
+        // instead of stalling the mock engine mid-request.
+        let (budget_tx, budget_rx) = std::sync::mpsc::channel();
+        let (app, engine_task) = test_app_with_backend_and_engine_request_check(
             Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let params = request.sampling_params.as_ref().expect("sampling params");
+                budget_tx.send(params.thinking_token_budget).expect("send budget");
+            },
+        )
+        .await;
+
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "stream": true,
+        });
+        if let Some(budget) = budget {
+            body["thinking_token_budget"] = json!(budget);
+        }
+        let response = responses_call(&app, body).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
+        engine_task.await.expect("mock engine task");
+        assert_eq!(budget_rx.recv().expect("engine request"), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_per_request_metrics_follow_server_option() {
+    for (enabled, stream, empty_with_tool_parser) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+            b"engine-openai-responses-metrics",
+            move |request_id| {
+                let text: &[u8] = if empty_with_tool_parser { b"!" } else { b"Hi!" };
+                let mut output = request_output(
+                    request_id,
+                    bytes_to_token_ids(text),
+                    Some(EngineCoreFinishReason::Stop),
+                );
+                output.events = Some(vec![EngineCoreEvent {
+                    r#type: EngineCoreEventType::Scheduled,
+                    timestamp: 1.0,
+                }]);
+                RequestBatchOutputs {
+                    outputs: vec![output],
+                    timestamp: 2.0,
+                    ..Default::default()
+                }
+                .into()
+            },
+            |_| {},
+            Arc::new(FakeChatBackend::new().with_parser_selections(
+                if empty_with_tool_parser {
+                    ParserSelection::Explicit("hermes".to_string())
+                } else {
+                    ParserSelection::None
+                },
+                ParserSelection::Auto,
+            )),
         )
         .await;
         let app = build_router(Arc::new(
@@ -517,6 +741,18 @@ async fn responses_per_request_metrics_follow_server_option() {
             terminal
         };
         assert_eq!(final_response["metrics"].is_object(), enabled, "{text}");
+        if enabled {
+            let metrics = &final_response["metrics"];
+            assert_eq!(metrics["time_to_first_token_ms"], 1000.0);
+            if stream && !empty_with_tool_parser {
+                assert_eq!(
+                    metrics["time_to_first_content_token_ms"],
+                    metrics["time_to_first_token_ms"]
+                );
+            } else {
+                assert!(metrics["time_to_first_content_token_ms"].is_null());
+            }
+        }
         assert!(
             lifecycle.iter().all(|event| event["response"].get("metrics").is_none()),
             "{text}"
@@ -1051,6 +1287,10 @@ async fn responses_streaming_emits_ordered_event_sequence() {
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").and_then(|value| value.to_str().ok()),
+        Some("text/event-stream; charset=utf-8")
+    );
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
     let text = String::from_utf8(body.to_vec()).expect("utf8 body");
@@ -1123,6 +1363,114 @@ async fn responses_streaming_emits_ordered_event_sequence() {
     assert_eq!(completed["output"][0]["content"][0]["text"], "hi");
     assert_eq!(completed["usage"]["input_tokens"], 22);
     assert_eq!(completed["usage"]["output_tokens"], 3);
+}
+
+/// The fake tokenizer with Harmony's structural tokens.
+fn harmony_tokenizer() -> TestTokenizer {
+    [
+        "<|start|>",
+        "<|message|>",
+        "<|end|>",
+        "<|call|>",
+        "<|return|>",
+        "<|channel|>",
+        "<|constrain|>",
+    ]
+    .into_iter()
+    .zip(0xF200..)
+    .fold(fake_chat_tokenizer(), |tokenizer, (token, id)| {
+        tokenizer.with_special_token(token, id)
+    })
+}
+
+/// A backend that parses Harmony messages, for gpt-oss.
+fn harmony_backend() -> FakeChatBackend {
+    let tokenizer = Arc::new(harmony_tokenizer());
+    FakeChatBackend {
+        parsers: ResolvedParsers::new(
+            "openai/gpt-oss-20b",
+            tokenizer.clone(),
+            &ParserSelection::Auto,
+            &ParserSelection::Auto,
+            &crate::builtin_registry(),
+        )
+        .unwrap(),
+        tokenizer: Some(tokenizer),
+        ..FakeChatBackend::new()
+    }
+}
+
+/// The `phase` of each message item in `items`, `None` where the key is
+/// absent.
+fn message_phases<'a>(
+    items: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Vec<Option<&'a str>> {
+    items
+        .into_iter()
+        .filter(|item| item["type"] == "message")
+        .map(|item| item.get("phase").map(|phase| phase.as_str().unwrap()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_message_phase_agrees_across_events_and_output() {
+    let harmony = || {
+        let completion = [
+            "<|channel|>commentary<|message|>One.<|end|>",
+            "<|start|>assistant<|channel|>commentary<|message|>Two.<|end|>",
+            "<|start|>assistant<|channel|>final<|message|>Done.",
+        ]
+        .concat();
+        let tokens = harmony_tokenizer().encode(&completion, false).unwrap();
+        // '!' is the fake tokenizer's stop token.
+        let outputs = tokens
+            .chunks(3)
+            .map(|chunk| (chunk.to_vec(), None))
+            .chain([(vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop))])
+            .collect();
+        (Arc::new(harmony_backend()), outputs)
+    };
+    let positional = || {
+        (
+            Arc::new(FakeChatBackend::new()),
+            default_stream_output_specs(),
+        )
+    };
+    let labeled = [Some("commentary"), Some("final_answer")];
+    for ((backend, outputs), texts, phases) in [
+        (harmony(), &["One.\nTwo.", "Done."][..], &labeled[..]),
+        // A model that tells text apart only by position omits the key.
+        (positional(), &["hi"][..], &[None][..]),
+    ] {
+        for stream in [false, true] {
+            let (app, engine_task) =
+                test_app_with_backend_and_stream_output_specs(backend.clone(), outputs.clone())
+                    .await;
+            let payloads =
+                responses_payloads(&app, json!({ "input": "hello", "stream": stream })).await;
+            engine_task.await.expect("mock engine task");
+            let output = if stream {
+                let items = |kind: &str| -> Vec<_> {
+                    payloads
+                        .iter()
+                        .filter(|payload| payload["type"] == kind)
+                        .map(|payload| &payload["item"])
+                        .collect()
+                };
+                assert_eq!(message_phases(items("response.output_item.added")), phases);
+                assert_eq!(message_phases(items("response.output_item.done")), phases);
+                &payloads.last().unwrap()["response"]["output"]
+            } else {
+                &payloads[0]["output"]
+            };
+            let output = output.as_array().unwrap();
+            assert_eq!(message_phases(output), phases, "stream={stream}");
+            let output_texts: Vec<_> =
+                output.iter().map(|item| item["content"][0]["text"].as_str().unwrap()).collect();
+            assert_eq!(output_texts, texts, "stream={stream}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1297,6 +1645,51 @@ async fn responses_namespace_tool_call_reports_function_name_and_namespace() {
     }
 }
 
+/// Codex declares its tools through an `additional_tools` input item instead
+/// of `tools`; they reach the model and the echo like top-level tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_additional_tools_item_declares_tools() {
+    for stream in [false, true] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            namespaced_tool_call_output_specs(),
+        )
+        .await;
+        let request = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [computer_use_namespace_tool()]
+                },
+                {"role": "user", "content": "Inspect Google Chrome."}
+            ],
+        });
+        let json = if stream {
+            responses_stream_terminal(&app, request).await
+        } else {
+            let response = responses_call(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            serde_json::from_slice(&body).expect("decode json")
+        };
+        engine_task.await.expect("mock engine task");
+
+        let call = json["output"]
+            .as_array()
+            .expect("output items")
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap_or_else(|| panic!("function call item: {json}"));
+        assert_eq!(call["name"], "get_app_state", "{json}");
+        assert_eq!(call["namespace"], "mcp__computer_use", "{json}");
+        assert_eq!(json["tool_choice"], "auto", "{json}");
+        assert_eq!(json["tools"], json!([computer_use_namespace_tool()]));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_store_dependent_features_are_rejected() {
@@ -1372,7 +1765,7 @@ async fn responses_store_dependent_features_are_rejected() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
     let message = json["error"]["message"].as_str().expect("error message");
     assert!(
-        message.contains("tools[0]") && message.contains("web_search_preview"),
+        message.contains("tools.0.type") && message.contains("web_search_preview"),
         "{message}"
     );
 
@@ -1388,4 +1781,922 @@ async fn responses_store_dependent_features_are_rejected() {
     .await;
     engine_task.await.expect("mock engine task");
     assert_eq!(json["status"], "completed");
+}
+
+/// `/v1/responses/render` returns the tokens `/v1/responses` prefills for the
+/// same body: instructions, reasoning effort, tools, function call history and
+/// template kwargs all go through the route's own conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_render_matches_the_prompt_responses_prefills() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let body = json!({"max_output_tokens": 2048, "stream": true,
+        "instructions": "Be precise.",
+        "reasoning": {"effort": "high"},
+        "chat_template_kwargs": {"prompt_prefix": "history:"},
+        "tools": [weather_function_tool()], "tool_choice": "none",
+        "input": [{"role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+                "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "sunny"}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    render_body["request_id"] = json!("render");
+    let (status, rendered) = post_json(&mut render_app, "/v1/responses/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["request_id"], "resp_render");
+    assert_eq!(rendered["model"], "render-model");
+    assert_eq!(rendered["stream"], true);
+    assert!(rendered.get("stream_options").is_none(), "{rendered}");
+    assert_eq!(rendered["sampling_params"]["max_tokens"], 2048);
+    let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+    assert_eq!(
+        rendered_ids,
+        token_ids(
+            "history:high|true|system::Be precise.;user::Hi;assistant::;get_weather(call_1);tool::sunny;call_1;"
+        )
+    );
+
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), rendered_ids),
+    )
+    .await;
+    let mut served_body = body;
+    served_body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, response) = post_json(&mut app, "/v1/responses", served_body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+/// Like Python's stateless render endpoint, `previous_response_id` is a 400.
+#[tokio::test]
+async fn responses_render_rejects_previous_response_id() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "previous_response_id": "resp_1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "previous_response_id");
+}
+
+/// Responses render carries the request-level fields into the generate
+/// request, with the transfer params hoisted out of `vllm_xargs`, like
+/// Python's `render_responses_request`.
+#[tokio::test]
+async fn responses_render_carries_request_fields() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "max_output_tokens": 12,
+            "stream": true, "cache_salt": "request-salt", "priority": 3,
+            "kv_transfer_params": {"do_remote_prefill": true},
+            "ec_transfer_params": {"remote": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["model"], "render-model");
+    assert_eq!(json["stream"], true);
+    assert_eq!(json["sampling_params"]["max_tokens"], 12);
+    assert_eq!(json["cache_salt"], "request-salt");
+    assert_eq!(json["priority"], 3);
+    assert_eq!(
+        json["kv_transfer_params"],
+        json!({"do_remote_prefill": true})
+    );
+    assert_eq!(json["ec_transfer_params"], json!({"remote": true}));
+    assert!(
+        json["sampling_params"].get("vllm_xargs").is_none(),
+        "{json}"
+    );
+}
+
+fn tool_search_tool() -> serde_json::Value {
+    json!({"type": "tool_search", "execution": "client"})
+}
+
+/// The Jira namespace a tool search loads, with its function deferred.
+fn jira_namespace_tool() -> serde_json::Value {
+    json!({
+        "type": "namespace",
+        "name": "jira",
+        "description": "Jira tools.",
+        "tools": [{
+            "type": "function",
+            "name": "search_issues",
+            "description": "Search Jira issues with a JQL query.",
+            "defer_loading": true,
+            "parameters": {
+                "type": "object",
+                "properties": {"jql": {"type": "string", "description": "The JQL query."}},
+                "required": ["jql"],
+                "additionalProperties": false
+            }
+        }]
+    })
+}
+
+/// One tool call of `name` in the fake Qwen3 output format.
+fn qwen3_tool_call_output_specs(
+    name: &str,
+    arguments: &str,
+    finish_reason: EngineCoreFinishReason,
+) -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+    let call =
+        format!("<tool_call>\n{{\"name\":\"{name}\", \"arguments\":{arguments}}}\n</tool_call>");
+    vec![(bytes_to_token_ids(call.as_bytes()), Some(finish_reason))]
+}
+
+/// A call of the `tool_search` tool is a `tool_search_call` item, streamed as
+/// added and done with no argument events, and incomplete when the token
+/// limit cut generation; the tools are echoed as declared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tool_search_calls_are_tool_search_call_items() {
+    for (finish_reason, status) in [
+        (EngineCoreFinishReason::Stop, "completed"),
+        (EngineCoreFinishReason::Length, "incomplete"),
+    ] {
+        for stream in [false, true] {
+            let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+                Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+                qwen3_tool_call_output_specs("tool_search", r#"{"query":"jira"}"#, finish_reason),
+            )
+            .await;
+            let request = json!({
+                "input": "Find a tool that can search Jira, then list my open bugs.",
+                "tools": [tool_search_tool()],
+                "tool_choice": "required",
+                "stream": stream,
+            });
+            let response = responses_call(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            engine_task.await.expect("mock engine task");
+            let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+
+            let json = if stream {
+                let payloads = sse_json_payloads(&text);
+                let items = payloads
+                    .iter()
+                    .filter(|payload| payload["type"] != "response.created")
+                    .filter(|payload| payload["type"] != "response.in_progress")
+                    .map(|payload| payload["type"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                let terminal = if status == "completed" {
+                    "response.completed"
+                } else {
+                    "response.incomplete"
+                };
+                assert_eq!(
+                    items,
+                    [
+                        "response.output_item.added",
+                        "response.output_item.done",
+                        terminal
+                    ],
+                    "{text}"
+                );
+                let (added, done) = (&payloads[2]["item"], &payloads[3]["item"]);
+                assert_eq!(added["status"], "in_progress", "{text}");
+                assert_eq!(added["arguments"], json!({}), "{text}");
+                assert_eq!(
+                    (&added["id"], &added["call_id"]),
+                    (&done["id"], &done["call_id"])
+                );
+                let terminal = payloads.last().expect("terminal event")["response"].clone();
+                assert_eq!(terminal["output"], json!([done]));
+                terminal
+            } else {
+                serde_json::from_str(&text).expect("decode json")
+            };
+
+            let call = &json["output"][0];
+            assert_eq!(json["output"].as_array().unwrap().len(), 1, "{json}");
+            assert_eq!(call["type"], "tool_search_call", "{json}");
+            assert!(call["id"].as_str().unwrap().starts_with("tsc_"), "{json}");
+            assert!(
+                call["call_id"].as_str().unwrap().starts_with("call_"),
+                "{json}"
+            );
+            assert_eq!(call["execution"], "client", "{json}");
+            assert_eq!(call["status"], status, "{json}");
+            assert_eq!(call["arguments"], json!({"query": "jira"}), "{json}");
+            assert_eq!(json["tools"], json!([tool_search_tool()]));
+        }
+    }
+}
+
+/// A tool search result replayed in the input loads its tools, declared or
+/// not: the model may call them, and a call of a loaded namespace function is
+/// reported with its namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tool_search_results_load_callable_tools() {
+    for tools in [
+        json!([tool_search_tool(), jira_namespace_tool()]),
+        json!([tool_search_tool()]),
+    ] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            qwen3_tool_call_output_specs(
+                "jira__search_issues",
+                r#"{"jql":"assignee = currentUser()"}"#,
+                EngineCoreFinishReason::Stop,
+            ),
+        )
+        .await;
+        let response = responses_call(
+            &app,
+            json!({
+                "input": [
+                    {"role": "user", "content": "Find a tool that can search Jira, then list my open bugs."},
+                    {
+                        "type": "tool_search_call",
+                        "call_id": "call_1",
+                        "execution": "client",
+                        "arguments": {"query": "jira"}
+                    },
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "call_1",
+                        "execution": "client",
+                        "tools": [jira_namespace_tool()]
+                    }
+                ],
+                "tools": tools,
+                "tool_choice": "required",
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+
+        let call = &json["output"][0];
+        assert_eq!(call["type"], "function_call", "{json}");
+        assert_eq!(
+            (&call["namespace"], &call["name"]),
+            (&json!("jira"), &json!("search_issues")),
+            "{json}"
+        );
+        assert_eq!(call["arguments"], r#"{"jql":"assignee = currentUser()"}"#);
+        assert_eq!(json["tools"], tools);
+    }
+}
+
+/// A named tool choice may force a tool that only a search loaded, by its
+/// flat name or, for a namespace function, by its function name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tool_choice_can_force_a_tool_a_search_loaded() {
+    let jira_search = json!({
+        "type": "function",
+        "name": "jira_search",
+        "parameters": {"type": "object", "properties": {"jql": {"type": "string"}}}
+    });
+    for (chosen, called) in [
+        ("jira_search", "jira_search"),
+        ("jira__search_issues", "jira__search_issues"),
+        ("search_issues", "jira__search_issues"),
+    ] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            qwen3_tool_call_output_specs(
+                called,
+                r#"{"jql":"assignee = currentUser()"}"#,
+                EngineCoreFinishReason::Stop,
+            ),
+        )
+        .await;
+        let response = responses_call(
+            &app,
+            json!({
+                "input": [
+                    {"role": "user", "content": "List my open bugs."},
+                    {"type": "tool_search_call", "call_id": "call_1", "arguments": {"query": "jira"}},
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "call_1",
+                        "tools": [jira_search, jira_namespace_tool()]
+                    }
+                ],
+                "tools": [tool_search_tool()],
+                "tool_choice": {"type": "function", "name": chosen},
+            }),
+        )
+        .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        assert_eq!(status, StatusCode::OK, "{chosen}: {json}");
+        engine_task.await.expect("mock engine task");
+
+        assert_eq!(
+            json["tool_choice"],
+            json!({"type": "function", "name": called}),
+            "{chosen}"
+        );
+        let call = &json["output"][0];
+        assert_eq!(call["type"], "function_call", "{json}");
+        let reported = match call["namespace"].as_str() {
+            Some(namespace) => format!("{namespace}__{}", call["name"].as_str().unwrap()),
+            None => call["name"].as_str().unwrap().to_string(),
+        };
+        assert_eq!(reported, called, "{json}");
+    }
+}
+
+/// This frontend runs no tool search, and a search cannot load one.
+#[tokio::test]
+async fn responses_reject_tool_search_tools_the_client_does_not_run() {
+    for (tools, input, expected) in [
+        (
+            json!([{"type": "tool_search"}]),
+            json!("hi"),
+            "missing field `execution`",
+        ),
+        (
+            json!([{"type": "tool_search", "execution": "server"}]),
+            json!("hi"),
+            "unknown variant `server`, expected `client`",
+        ),
+        (
+            json!([tool_search_tool()]),
+            json!([
+                {"type": "tool_search_call", "call_id": "call_1", "arguments": {}},
+                {"type": "tool_search_output", "call_id": "call_1", "tools": [tool_search_tool()]}
+            ]),
+            "tool_search_output items cannot load a tool_search tool.",
+        ),
+    ] {
+        let (status, json) = post_json(
+            &mut test_render_app(),
+            "/v1/responses/render",
+            json!({"model": "render-model", "input": input, "tools": tools}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+/// A chat template that expands tool references from `tools` gets the search
+/// result as references when it lists every loaded tool, and as schema lines
+/// otherwise, as does a template that does not render references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_render_writes_tool_search_results_as_the_template_allows() {
+    const EXPANDS_REFERENCES: &str = "{%- for m in messages %}{{ m.role }}:\
+        {%- if m.content is string %}{{ m.content }}\
+        {%- else %}{%- for p in m.content %}\
+        {%- if p.type == 'tool_reference' %}{%- for t in tools %}\
+        {%- if t.function.name == p.name %}<{{ t.function.description }}>{%- endif %}\
+        {%- endfor %}{%- else %}{{ p.text }}{%- endif %}\
+        {%- endfor %}{%- endif %};{%- endfor %}";
+    const PRINTS_TEXT: &str = "{%- for m in messages %}{{ m.role }}:{{ m.content }};{%- endfor %}";
+    let mut results = Vec::new();
+    for (template, tools) in [
+        (
+            EXPANDS_REFERENCES,
+            json!([tool_search_tool(), jira_namespace_tool()]),
+        ),
+        (EXPANDS_REFERENCES, json!([tool_search_tool()])),
+        (
+            PRINTS_TEXT,
+            json!([tool_search_tool(), jira_namespace_tool()]),
+        ),
+    ] {
+        let backend = hf_chat_backend(template).await;
+        let mut app = build_render_router(Arc::new(RenderState {
+            model: "backend-model".to_string(),
+            served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+            max_model_len: None,
+            text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+            chat: ChatRequestProcessor::new(backend, None, None),
+            lora_modules: Vec::new(),
+        }));
+        let (status, rendered) = post_json(
+            &mut app,
+            "/v1/responses/render",
+            json!({
+                "model": "render-model",
+                "input": [
+                    {"role": "user", "content": "Find my open bugs."},
+                    {"type": "tool_search_call", "call_id": "call_1", "arguments": {}},
+                    {"type": "tool_search_output", "call_id": "call_1", "tools": [jira_namespace_tool()]}
+                ],
+                "tools": tools,
+                // The test model has no tool parser.
+                "tool_choice": "none",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        let prompt = fake_chat_tokenizer().decode(&ids, false).unwrap();
+        results.push(prompt.split_once("tool:").unwrap().1.to_string());
+    }
+    expect_test::expect![[r#"
+        <Search Jira issues with a JQL query.>;
+        {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};
+        {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};"#]].assert_eq(&results.join("\n"));
+}
+
+/// The sampled logprob of the generated token at `index`, distinct for every
+/// position.
+fn sampled_logprob(index: usize) -> f64 {
+    -1.0 - index as f64 * 0.125
+}
+
+/// Engine outputs that score every generated token: the sampled token ranks
+/// second, after `Z` and before `W`, with a score distinct per position.
+fn scored_outputs(
+    request_id: &str,
+    chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+) -> EngineCoreOutputs {
+    let mut index = 0;
+    let outputs = chunks
+        .into_iter()
+        .map(|(token_ids, finish_reason)| {
+            let positions = token_ids
+                .iter()
+                .map(|&token_id| {
+                    let entry = |token_id, logprob: f64, rank| TokenLogprob {
+                        token_id,
+                        logprob: logprob as f32,
+                        rank,
+                    };
+                    let row = PositionLogprobs {
+                        entries: vec![
+                            entry(token_id, sampled_logprob(index), 2),
+                            entry(u32::from(b'Z'), -0.5, 1),
+                            entry(token_id, sampled_logprob(index), 2),
+                            entry(u32::from(b'W'), -3.0, 3),
+                        ],
+                    };
+                    index += 1;
+                    row
+                })
+                .collect();
+            request_output_with_logprobs(
+                request_id,
+                token_ids,
+                finish_reason,
+                None,
+                Some(Logprobs { positions }),
+                None,
+            )
+        })
+        .collect();
+    RequestBatchOutputs {
+        outputs,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// An app whose engine scores the tokens of `chunks` and checks the
+/// requested candidate count.
+async fn scored_responses_app(
+    chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    engine_logprobs: Option<i32>,
+) -> (axum::Router, MockEngineTask) {
+    scored_responses_app_with(
+        FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+        ApiServerOptions::default(),
+        chunks,
+        engine_logprobs,
+    )
+    .await
+}
+
+/// [`scored_responses_app`] serving `backend` under `options`.
+async fn scored_responses_app_with(
+    backend: FakeChatBackend,
+    options: ApiServerOptions,
+    chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    engine_logprobs: Option<i32>,
+) -> (axum::Router, MockEngineTask) {
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-openai-responses-logprobs",
+        move |request_id| scored_outputs(request_id, chunks),
+        move |request| {
+            assert_eq!(
+                request.sampling_params.as_ref().unwrap().logprobs,
+                engine_logprobs
+            );
+        },
+        Arc::new(backend),
+    )
+    .await;
+    (
+        build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(options),
+        )),
+        engine_task,
+    )
+}
+
+/// The expected row of the single-byte token `token` generated at `index`,
+/// with `top_logprobs` candidates.
+fn expected_row(index: usize, token: u8, top_logprobs: usize) -> serde_json::Value {
+    let candidates = [
+        json!({"token": "Z", "bytes": [b'Z'], "logprob": -0.5}),
+        json!({"token": (token as char).to_string(), "bytes": [token], "logprob": sampled_logprob(index)}),
+        json!({"token": "W", "bytes": [b'W'], "logprob": -3.0}),
+    ];
+    json!({
+        "token": (token as char).to_string(),
+        "bytes": [token],
+        "logprob": sampled_logprob(index),
+        "top_logprobs": candidates[..top_logprobs],
+    })
+}
+
+/// `<think>Yes</think>Yes!`: the same text scored differently in reasoning
+/// and in the answer, which holds positions 5 to 7.
+fn yes_tokens() -> Vec<u32> {
+    let mut tokens = token_ids("<think>Yes</think>Yes");
+    tokens.push(u32::from(b'!'));
+    tokens
+}
+
+/// The chunkings of `tokens` to replay: one update per token, one update for
+/// all, and updates that straddle the reasoning boundary.
+fn chunkings(
+    tokens: &[u32],
+    splits: &[usize],
+) -> Vec<Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>> {
+    let finish = |chunks: Vec<Vec<u32>>| {
+        let last = chunks.len() - 1;
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                (
+                    chunk,
+                    (index == last).then_some(EngineCoreFinishReason::Stop),
+                )
+            })
+            .collect()
+    };
+    let mut straddling = Vec::new();
+    let mut start = 0;
+    for &end in splits.iter().chain([&tokens.len()]) {
+        straddling.push(tokens[start..end].to_vec());
+        start = end;
+    }
+    vec![
+        finish(tokens.iter().map(|&token| vec![token]).collect()),
+        finish(vec![tokens.to_vec()]),
+        finish(straddling),
+    ]
+}
+
+/// The payloads of a streamed request, or the buffered response.
+async fn responses_payloads(app: &axum::Router, body: serde_json::Value) -> Vec<serde_json::Value> {
+    let response = responses_call(app, body.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    if body["stream"] == json!(true) {
+        sse_json_payloads(std::str::from_utf8(&bytes).expect("utf8 body"))
+    } else {
+        vec![serde_json::from_slice(&bytes).expect("decode json")]
+    }
+}
+
+/// The `output_text` part of the only message item of a terminal response.
+fn message_part(response: &serde_json::Value) -> &serde_json::Value {
+    let messages: Vec<_> = response["output"]
+        .as_array()
+        .expect("output items")
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .collect();
+    assert_eq!(messages.len(), 1, "{response}");
+    &messages[0]["content"][0]
+}
+
+/// Every surface of a streamed answer part carries its own view of the rows:
+/// the delta rows spell the delta (when the expected rows spell the part),
+/// `output_text.done` and the items carry all rows, and the `content_part.*`
+/// events carry none.
+fn assert_streamed_answer_rows(payloads: &[serde_json::Value], expected: &[serde_json::Value]) {
+    let of_type = |kind: &str| -> Vec<&serde_json::Value> {
+        payloads.iter().filter(|payload| payload["type"] == kind).collect()
+    };
+    let expected_spelling: String =
+        expected.iter().map(|row| row["token"].as_str().unwrap()).collect();
+    let spells_part = of_type("response.output_text.done")
+        .iter()
+        .any(|done| done["text"] == expected_spelling.as_str());
+    let mut delta_rows = Vec::new();
+    for delta in of_type("response.output_text.delta") {
+        let rows = delta["logprobs"].as_array().expect("delta logprobs");
+        if spells_part {
+            let spelled: String = rows.iter().map(|row| row["token"].as_str().unwrap()).collect();
+            assert_eq!(spelled, delta["delta"].as_str().unwrap(), "{delta}");
+        }
+        delta_rows.extend(rows.iter().cloned());
+    }
+    assert_eq!(delta_rows, expected);
+    let [text_done] = of_type("response.output_text.done")[..] else {
+        panic!("one output_text.done");
+    };
+    assert_eq!(text_done["logprobs"].as_array().unwrap(), expected);
+    for kind in ["response.content_part.added", "response.content_part.done"] {
+        for event in of_type(kind) {
+            if event["part"]["type"] == "output_text" {
+                assert_eq!(event["part"]["logprobs"], json!([]), "{event}");
+            }
+        }
+    }
+    let message_done: Vec<_> = of_type("response.output_item.done")
+        .into_iter()
+        .filter(|event| event["item"]["type"] == "message")
+        .collect();
+    assert_eq!(message_done.len(), 1);
+    assert_eq!(
+        message_done[0]["item"]["content"][0]["logprobs"].as_array().unwrap(),
+        expected
+    );
+    let terminal = &payloads.last().expect("terminal event")["response"];
+    assert_eq!(
+        message_part(terminal)["logprobs"].as_array().unwrap(),
+        expected
+    );
+}
+
+/// The answer reports the scores of its own tokens, not those of the same
+/// text in reasoning, in every chunking, in both response modes, and whether
+/// reasoning is shown or not. `top_logprobs` lists the ranked candidates, so
+/// with 1 the sampled token, ranked second, is not among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprobs_follow_the_answer_tokens() {
+    let tokens = yes_tokens();
+    let expected: Vec<_> = (5..8).map(|index| expected_row(index, b"Yes"[index - 5], 1)).collect();
+    for chunks in chunkings(&tokens, &[2, 6]) {
+        for stream in [true, false] {
+            for include_reasoning in [true, false] {
+                let (app, engine_task) = scored_responses_app(chunks.clone(), Some(1)).await;
+                let payloads = responses_payloads(
+                    &app,
+                    json!({
+                        "input": "hello",
+                        "stream": stream,
+                        "include_reasoning": include_reasoning,
+                        "include": ["message.output_text.logprobs"],
+                        "top_logprobs": 1,
+                    }),
+                )
+                .await;
+                engine_task.await.expect("mock engine task");
+                let case =
+                    format!("{chunks:?} stream={stream} include_reasoning={include_reasoning}");
+                let terminal = if stream {
+                    assert_streamed_answer_rows(&payloads, &expected);
+                    &payloads.last().unwrap()["response"]
+                } else {
+                    &payloads[0]
+                };
+                assert_eq!(terminal["status"], "completed", "{case}");
+                assert_eq!(terminal["top_logprobs"], 1, "{case}");
+                let part = message_part(terminal);
+                assert_eq!(part["text"], "Yes", "{case}");
+                assert_eq!(part["logprobs"].as_array().unwrap(), &expected, "{case}");
+                let reasoning_items = terminal["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "reasoning")
+                    .count();
+                assert_eq!(reasoning_items, usize::from(include_reasoning), "{case}");
+            }
+        }
+    }
+}
+
+/// The count is echoed, normalized, and limits the candidates; `0` reports
+/// the sampled tokens alone. Without the selector nothing is scored and the
+/// answer surfaces carry empty lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_top_logprobs_count_and_selector() {
+    let tokens = yes_tokens();
+    for (top_logprobs, selected, echoed, engine_logprobs) in [
+        (json!(null), true, 0, Some(0)),
+        (json!(0), true, 0, Some(0)),
+        (json!(3), true, 3, Some(3)),
+        (json!(2), false, 2, None),
+    ] {
+        let (app, engine_task) = scored_responses_app(
+            vec![(tokens.clone(), Some(EngineCoreFinishReason::Stop))],
+            engine_logprobs,
+        )
+        .await;
+        let mut body = json!({"input": "hello", "stream": true, "top_logprobs": top_logprobs});
+        if selected {
+            body["include"] = json!(["message.output_text.logprobs"]);
+        }
+        let payloads = responses_payloads(&app, body).await;
+        engine_task.await.expect("mock engine task");
+        let expected: Vec<_> = if selected {
+            let count = usize::try_from(echoed).unwrap();
+            (5..8).map(|index| expected_row(index, b"Yes"[index - 5], count)).collect()
+        } else {
+            Vec::new()
+        };
+        assert_streamed_answer_rows(&payloads, &expected);
+        assert_eq!(
+            payloads.last().unwrap()["response"]["top_logprobs"],
+            echoed,
+            "{top_logprobs}"
+        );
+    }
+}
+
+/// A length-limited answer keeps the rows of the tokens it shows, and text
+/// around a tool call reports only its own tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprobs_skip_tool_calls_and_survive_truncation() {
+    let mut truncated = token_ids("<think>Yes</think>Ye");
+    let truncated_len = truncated.len();
+    let (app, engine_task) = scored_responses_app(
+        vec![
+            (truncated.drain(..4).collect(), None),
+            (truncated, Some(EngineCoreFinishReason::Length)),
+        ],
+        Some(1),
+    )
+    .await;
+    assert_eq!(truncated_len, 7);
+    let body = json!({
+        "input": "hello", "stream": true,
+        "include": ["message.output_text.logprobs"], "top_logprobs": 1,
+    });
+    let payloads = responses_payloads(&app, body.clone()).await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(payloads.last().unwrap()["type"], "response.incomplete");
+    assert_streamed_answer_rows(
+        &payloads,
+        &[expected_row(5, b'Y', 1), expected_row(6, b'e', 1)],
+    );
+
+    let mut tokens = bytes_to_token_ids(
+        b"Hi<tool_call>\n{\"name\":\"get_weather\", \"arguments\":{}}\n</tool_call>",
+    );
+    tokens.push(u32::from(b'!'));
+    let (app, engine_task) =
+        scored_responses_app(chunkings(&tokens, &[3])[2].clone(), Some(1)).await;
+    let mut body = body;
+    body["tools"] = json!([weather_function_tool()]);
+    let payloads = responses_payloads(&app, body).await;
+    engine_task.await.expect("mock engine task");
+    let terminal = &payloads.last().unwrap()["response"];
+    let types: Vec<_> = terminal["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].clone())
+        .collect();
+    assert_eq!(types, ["message", "function_call"], "{terminal}");
+    assert_streamed_answer_rows(
+        &payloads,
+        &[expected_row(0, b'H', 1), expected_row(1, b'i', 1)],
+    );
+}
+
+/// A token reports its row with its first byte. A token `\n\nA` after
+/// `</think>` starts in the framing the parser drops, so the answer `A` has
+/// no row, and the answer keeps only the row of `B`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprobs_follow_the_first_byte_of_a_split_token() {
+    const SPLIT: u32 = 0xF0F0;
+    let mut tokens = token_ids("<think>x</think>");
+    tokens.extend([SPLIT, u32::from(b'B'), u32::from(b'!')]);
+    for chunks in chunkings(&tokens, &[3, 4]) {
+        for stream in [true, false] {
+            let backend = FakeChatBackend {
+                tokenizer: Some(Arc::new(
+                    fake_chat_tokenizer().with_regular_token("\n\nA", SPLIT),
+                )),
+                ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+            };
+            let (app, engine_task) =
+                scored_responses_app_with(backend, Default::default(), chunks.clone(), Some(1))
+                    .await;
+            let payloads = responses_payloads(
+                &app,
+                json!({
+                    "input": "hello",
+                    "stream": stream,
+                    "include": ["message.output_text.logprobs"],
+                    "top_logprobs": 1,
+                }),
+            )
+            .await;
+            engine_task.await.expect("mock engine task");
+            let expected = [expected_row(4, b'B', 1)];
+            let terminal = if stream {
+                assert_streamed_answer_rows(&payloads, &expected);
+                &payloads.last().unwrap()["response"]
+            } else {
+                &payloads[0]
+            };
+            let case = format!("{chunks:?} stream={stream}");
+            let part = message_part(terminal);
+            assert_eq!(part["text"], "AB", "{case}");
+            assert_eq!(part["logprobs"].as_array().unwrap(), &expected, "{case}");
+        }
+    }
+}
+
+/// `--return-tokens-as-token-ids` labels the sampled token and every candidate
+/// `token_id:{id}` and leaves their bytes alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprob_tokens_follow_return_tokens_as_token_ids() {
+    let chunks = vec![
+        (vec![u32::from(b'A')], None),
+        (vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop)),
+    ];
+    let options = ApiServerOptions {
+        default_return_tokens_as_token_ids: true,
+        ..Default::default()
+    };
+    let backend = FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B");
+    let (app, engine_task) = scored_responses_app_with(backend, options, chunks, Some(2)).await;
+    let payloads = responses_payloads(
+        &app,
+        json!({
+            "input": "hello",
+            "include": ["message.output_text.logprobs"],
+            "top_logprobs": 2,
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    let part = message_part(&payloads[0]);
+    assert_eq!(part["text"], "A");
+    assert_eq!(
+        part["logprobs"],
+        json!([{
+            "token": "token_id:65",
+            "bytes": [b'A'],
+            "logprob": sampled_logprob(0),
+            "top_logprobs": [
+                {"token": "token_id:90", "bytes": [b'Z'], "logprob": -0.5},
+                {"token": "token_id:65", "bytes": [b'A'], "logprob": sampled_logprob(0)},
+            ],
+        }])
+    );
+}
+
+/// Rows report each token's raw bytes, not the UTF-8 of its label: the three
+/// byte tokens of `你` report one byte each, as sampled token and as candidate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprob_bytes_are_the_raw_token_bytes() {
+    let chunks = "你"
+        .bytes()
+        .map(|byte| (vec![u32::from(byte)], None))
+        .chain([(vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop))])
+        .collect();
+    let (app, engine_task) = scored_responses_app(chunks, Some(2)).await;
+    let payloads = responses_payloads(
+        &app,
+        json!({
+            "input": "hello",
+            "include": ["message.output_text.logprobs"],
+            "top_logprobs": 2,
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    let part = message_part(&payloads[0]);
+    assert_eq!(part["text"], "你");
+    let rows = part["logprobs"].as_array().unwrap();
+    let bytes: Vec<_> = rows.iter().map(|row| &row["bytes"]).collect();
+    assert_eq!(bytes, [&json!([0xE4]), &json!([0xBD]), &json!([0xA0])]);
+    for row in rows {
+        assert_eq!(row["top_logprobs"][1]["bytes"], row["bytes"], "{row}");
+    }
 }

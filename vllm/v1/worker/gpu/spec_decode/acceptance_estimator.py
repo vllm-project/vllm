@@ -28,6 +28,8 @@ def _accumulate_kernel(
     features_stride,
     pred_ptr,
     pred_stride,
+    valid_ptr,
+    valid_stride,
     counts_ptr,
     num_reqs,
     BLOCK_R: tl.constexpr,
@@ -59,10 +61,15 @@ def _accumulate_kernel(
         mask=req_mask,
         other=0.0,
     ).to(tl.float32)
+    valid = tl.load(
+        valid_ptr + req_state_block * valid_stride + step,
+        mask=req_mask,
+        other=False,
+    )
 
     # The accepted tokens and the first rejected draft token (if one exists) are
     # "observed" and given labels.
-    observed = req_mask & (step <= num_accepted) & (step < num_admitted)
+    observed = req_mask & valid & (step <= num_accepted) & (step < num_admitted)
     label = tl.where(step < num_accepted, 1.0, 0.0)
     w = tl.where(observed, pred * (1.0 - pred), 0.0)
     resid = tl.where(observed, label - pred, 0.0)
@@ -97,6 +104,8 @@ def _refit_kernel(
     NUM_SPECULATIVE_STEPS: tl.constexpr,
     L2: tl.constexpr,
     DAMPING: tl.constexpr,
+    MAX_LOGIT_STEP: tl.constexpr,
+    MAX_LOG_ODDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     k = tl.arange(0, BLOCK)
@@ -131,8 +140,16 @@ def _refit_kernel(
     # total sample count.
     total_n = tl.sum(n, axis=0)
     step_w *= total_n / (total_n + DAMPING)
-    # Mask out NaNs and steps that would drive the slope negative.
-    step_w = tl.where((step_w == step_w) & (w + step_w >= 0.0), step_w, 0.0)
+    # Mask out non-finite steps first, as the clamp below would turn ±inf into
+    # its bound.
+    step_w = tl.where(tl.abs(step_w) < float("inf"), step_w, 0.0)
+    # Bound the step so no prediction's logit moves by more than MAX_LOGIT_STEP:
+    # the slope may spend half of it on the most extreme feature. Clamping before
+    # the sign check lets a large negative step still move the slope down.
+    max_step_w = MAX_LOGIT_STEP / 2.0 / MAX_LOG_ODDS
+    step_w = tl.clamp(step_w, -max_step_w, max_step_w)
+    # Mask out steps that would drive the slope negative.
+    step_w = tl.where(w + step_w >= 0.0, step_w, 0.0)
     # Update the shared slope.
     new_w = w + step_w
 
@@ -140,8 +157,11 @@ def _refit_kernel(
     step_bias = (g1_k - b_k * step_w) / c_k
     # Damp by the position's sample count.
     step_bias *= n / (n + DAMPING)
-    # Mask out NaNs.
-    step_bias = tl.where(step_bias == step_bias, step_bias, 0.0)
+    # Mask out non-finite steps.
+    step_bias = tl.where(tl.abs(step_bias) < float("inf"), step_bias, 0.0)
+    # The intercepts get whatever the slope left of the logit budget.
+    max_step_bias = MAX_LOGIT_STEP - tl.abs(step_w) * MAX_LOG_ODDS
+    step_bias = tl.clamp(step_bias, -max_step_bias, max_step_bias)
     # Update the per-position intercepts.
     new_bias = bias + step_bias
 
@@ -158,6 +178,12 @@ def _refit_kernel(
 
 
 @triton.jit
+def _max_with_nan(a, b):
+    # tl.max takes no propagate_nan and drops NaN, which could hide a NaN logit.
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
 def _max_and_excl_sumexp(logits):
     """Block max, and its sumexp with one copy of that max left out.
 
@@ -167,7 +193,7 @@ def _max_and_excl_sumexp(logits):
     is gone as soon as it falls below an fp32 ulp of 1.0 (~6e-8), which a
     confident drafter reaches routinely.
     """
-    block_max = tl.max(logits, axis=0)
+    block_max = tl.reduce(logits, 0, _max_with_nan)
     # Excluding by value zeroes every entry tied for the max, so add back all
     # but one: the others are distinct tokens and belong to the complement.
     is_max = logits == block_max
@@ -244,6 +270,8 @@ def _predict_kernel(
     features_stride,
     pred_ptr,
     pred_stride,
+    valid_ptr,
+    valid_stride,
     conf_ptr,
     conf_stride,
     slope_ptr,
@@ -323,18 +351,24 @@ def _predict_kernel(
     complement_sumexp = tl.sum(
         excl_sumexps * scale + tl.where(blocks == best_block, 0.0, scale), axis=0
     )
+    # NaN for a NaN logit, a +inf max, or an all -inf row.
+    valid = complement_sumexp < float("inf")
 
     # Shifted by m*, the numerator is e^(m* - m*) = 1, so the feature is just the
     # negated complement log-sum-exponential. A genuinely one-hot row sends it to
     # infinity, so clamp to the min/max log-odds.
-    feature = -tl.log(complement_sumexp)
+    # Invalid rows use a finite fallback and do not contribute to the next fit.
+    feature = -tl.log(tl.where(valid, complement_sumexp, 1.0))
     feature = tl.minimum(tl.maximum(feature, -MAX_LOG_ODDS), MAX_LOG_ODDS)
     tl.store(features_ptr + req_state_idx * features_stride + step, feature)
+    tl.store(valid_ptr + req_state_idx * valid_stride + step, valid)
 
     # Predict the acceptance probability from the feature and current coefficients.
     weight = tl.load(slope_ptr)
     bias = tl.load(intercepts_ptr + step)
     prob = tl.sigmoid(weight * feature + bias)
+    # Zero confidence ranks invalid drafts last.
+    prob = tl.where(valid, prob, 0.0)
     tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
     tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
 
@@ -342,12 +376,12 @@ def _predict_kernel(
 class OnlineAcceptanceEstimator:
     """Predicts per-position acceptance, and calibrates itself while serving.
 
-    Lifecycle per step, driven by ``DraftModelSpeculator``:
+    Lifecycle per step, driven by `DraftModelSpeculator`:
 
-    1. ``step`` folds the previous step's drafts, now graded by the target,
+    1. `step` folds the previous step's drafts, now graded by the target,
        into the IRLS accumulators, and periodically solves for new coefficients,
        independently but identically on every rank.
-    2. ``predict`` runs inside the captured draft graph, turning this step's
+    2. `predict` runs inside the captured draft graph, turning this step's
        draft logits into acceptance probabilities for adaptive verification.
 
     Trimming starts immediately: survival is a running product of sigmoids, so it
@@ -365,6 +399,12 @@ class OnlineAcceptanceEstimator:
     DAMPING_OBSERVATIONS = 50.0
     # Ridge on the Newton solve.
     L2 = 1e-3
+    # Trust region on a refit: the most any prediction's logit can move. A
+    # saturated prediction contributes a residual but no curvature, p(1-p) = 0,
+    # so without this only L2 bounds the step, and a round of them can throw the
+    # coefficients out by ~1e5. Bounds above 4 let the clamped Newton iteration
+    # 2-cycle around the optimum instead of converging.
+    MAX_LOGIT_STEP = 2.0
 
     def __init__(
         self,
@@ -396,6 +436,8 @@ class OnlineAcceptanceEstimator:
         self.predictions = torch.zeros(
             max_num_reqs, num_speculative_steps, dtype=torch.float32, device=device
         )
+        # Invalid draft distributions must not train the logistic model.
+        self.valid = torch.zeros_like(self.features, dtype=torch.bool)
 
         # Per-round Newton-IRLS statistics, cleared after each refit. For observation
         # i the design row is xᵢ = [fᵢ, eₖ], the IRLS weight is wᵢ = pᵢ(1-pᵢ), and the
@@ -450,6 +492,8 @@ class OnlineAcceptanceEstimator:
             self.features.stride(0),
             self.predictions,
             self.predictions.stride(0),
+            self.valid,
+            self.valid.stride(0),
             self.counts,
             num_reqs,
             BLOCK_R=self._accumulate_block_r,
@@ -487,6 +531,8 @@ class OnlineAcceptanceEstimator:
             NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
             L2=self.L2,
             DAMPING=self.DAMPING_OBSERVATIONS,
+            MAX_LOGIT_STEP=self.MAX_LOGIT_STEP,
+            MAX_LOG_ODDS=_MAX_LOG_ODDS,
             BLOCK=triton.next_power_of_2(self.num_speculative_steps),
         )
 
@@ -524,6 +570,8 @@ class OnlineAcceptanceEstimator:
             self.features.stride(0),
             self.predictions,
             self.predictions.stride(0),
+            self.valid,
+            self.valid.stride(0),
             confidence_probs,
             confidence_probs.stride(0),
             self.slope,

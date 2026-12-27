@@ -6,15 +6,15 @@ That matters because per-position acceptance decays fast. While the GPU is memor
 
 Adaptive verification decides per step how much of the draft to verify instead. Every (request, position) draft slot is scored by its *survival probability*, the running product of that request's per-position acceptance estimates, and the highest-scoring slots are admitted until a global budget is spent. Slots compete across requests: position 5 of a confident request can outrank position 1 of a doubtful one, so one request keeps its full block while another could be trimmed after a token or two.
 
-The budget itself comes from a cost model profiled at startup. vLLM measures what a step costs at each shape, then picks the token count that maximizes expected accepted tokens per second.
+The budget itself comes from a cost model profiled at startup. It splits a step's cost into a part that grows with the step's token count and a part that grows with the KV cache the step reads, then picks the token count that maximizes expected accepted tokens per second. A request's KV is read once per step whatever its draft budget, so on long contexts extra drafts cost relatively little.
 
 The practical effect is that one configuration holds up across the whole load range, which removes most of the need to tune `num_speculative_tokens` per deployment.
 
 ## Support
 
-Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.) and for [suffix decoding](suffix.md#model-runner-v2) on Model Runner V2. The per-position acceptance estimates come from one of three sources:
+Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.) and for [suffix decoding](suffix.md#adaptive-verification). The per-position acceptance estimates come from one of three sources:
 
-- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly.
+- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead.
 - **Online acceptance estimator**: every other model-based drafter predicts acceptance from its draft logits with a small logistic model, recalibrated during serving against the target's verification results.
 - **Suffix acceptance statistics**: suffix decoding has no draft logits, so it estimates acceptance from the observed acceptance rate of past drafts with the same source (own history or corpus), match length and position.
 
@@ -51,6 +51,40 @@ vllm serve MiMo-V2.5-Pro-FP4-DFlash \
 
 Set `enable_adaptive_verification: false` to verify the full block for every request.
 
+## Draft early exit
+
+Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default. To use it:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4-Flash \
+...
+--speculative-config '{
+  "method": "mtp",
+  "num_speculative_tokens": 7,
+  "enable_adaptive_verification": true,
+  "draft_early_exit": true
+}'
+```
+
+`num_speculative_tokens` is then the maximum draft length. At least one token is always drafted.
+
+To see the effect, check `Mean draft length` in the periodic `SpecDecoding metrics` log line, or query it from `/metrics`:
+
+```promql
+rate(vllm:spec_decode_num_draft_tokens_total[1m]) / rate(vllm:spec_decode_num_drafts_total[1m])
+```
+
+Compared to adaptive verification alone, expect:
+
+| Metric | Expected change |
+| --- | --- |
+| Mean draft length | Drops below `num_speculative_tokens` and varies with load and text. |
+| Verified / drafted tokens | Rises, because fewer tokens are drafted and then left unverified. |
+| Accepted / drafted tokens | Rises, because unlikely tokens are no longer drafted. The drafter itself is not more accurate. |
+| Mean acceptance length | Drops slightly, because some skipped tokens would have been accepted. |
+
+See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitations.
+
 ## Requirements and limitations
 
 - The attention backend must tolerate device-decided query lengths, since the CPU lengths only bound them from above. Backends that plan off the CPU lengths are excluded by the attention selector, and rejected at startup for models that hard-wire their backend.
@@ -60,8 +94,10 @@ Set `enable_adaptive_verification: false` to verify the full block for every req
 
 ## Tuning the cost profile
 
-Step costs are profiled against a synthetic KV context, 8192 tokens by default. Deployments serving much longer contexts may want to raise it so the profiled step reads a more realistic amount of cache (this matters a bit less for sparse attention models like DeepSeek-v4 since the cheap indexer is the main cost that scales with context length).
+At startup, each step size is timed on the fewest requests that carry its tokens, at two synthetic KV contexts: `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (8192 tokens by default) and one eighth of it. The difference between the two gives the cost per KV token read, and each served step is charged for the KV its requests actually read. Deployments serving contexts far beyond the default may want to raise it, so the KV cost is measured on reads of a similar size (this matters less for sparse attention models like DeepSeek-v4, since the cheap indexer is the main cost that scales with context length).
 
 ```bash
 export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
+
+The KV cost is one linear term over all KV tokens, so it is an approximation for models whose KV read stops growing with context, such as sliding-window attention, or that read KV only in some layers, such as hybrid attention/state-space models.
