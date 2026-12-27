@@ -9,14 +9,16 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use tracing::info;
+use tracing::{info, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_tokenizer::{
     DynTokenizer, HuggingFaceTokenizer, TekkenTokenizer, TiktokenOptions, TiktokenTokenizer,
     Tokenizer, UnavailableTokenizer,
 };
 
-use self::config::{GenerationConfig, load_generation_config, parse_sampling_defaults};
+use self::config::{
+    GenerationConfig, SamplingDefaults, load_generation_config, parse_sampling_defaults,
+};
 pub use self::config::{
     HfChatTemplate, HfNamedChatTemplate, HfSpecialTokens, HfTokenizerConfig, ModelConfig,
     NamedSpecialToken, load_model_config, load_tokenizer_config,
@@ -193,6 +195,14 @@ fn build_sampling_hints(
     };
     sampling.extend(overrides.clone());
     let defaults = parse_sampling_defaults(sampling)?;
+    if mode == GenerationConfigMode::Auto && defaults != SamplingDefaults::default() {
+        warn!(
+            "Default vLLM sampling parameters have been overridden by the model's \
+             `generation_config.json`: `{}`. If this is not intended, please relaunch vLLM \
+             instance with `--generation-config vllm`.",
+            serde_json::to_string(&defaults).expect("sampling defaults serialize to JSON")
+        );
+    }
     // An operator-set `max_new_tokens` caps every request; the model's is a fallback.
     let default_max_tokens = defaults.max_new_tokens.map(|max_tokens| {
         if overrides.contains_key("max_new_tokens") {
