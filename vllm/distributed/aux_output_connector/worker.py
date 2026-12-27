@@ -204,12 +204,20 @@ class _ObjectRun:
             (start for _, start, _ in self.writes),
             default=max(start for _, start, _ in ready),
         )
-        for block in [block for block in self.blocks if block < keep // size]:
+        done = (
+            not self.writes
+            and self.window_end is not None
+            and max(end for _, _, end in ready) >= self.window_end
+        )
+        evict_blocks = (
+            list(self.blocks)
+            if done
+            else [block for block in self.blocks if block < keep // size]
+        )
+        for block in evict_blocks:
             evicted = self.blocks.pop(block)
             if recyclable is not None and self.array_pool is not None:
                 recyclable.extend(evicted.values())
-        if self.window_end is not None and ready[-1][2] >= self.window_end:
-            self.blocks.clear()
         return objects
 
     def _fields(self, start: int, end: int) -> dict[str, np.ndarray]:
@@ -859,6 +867,10 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             else 0
         )
         self._array_pool = _HostArrayPool()
+        self._submit_lock = Lock()
+        self._submit_queue: deque[
+            tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
+        ] = deque()
 
     def _submit_to_writer(
         self,
@@ -873,6 +885,24 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
         else:
             writer.put(objects)
+
+    def _enqueue_submit_locked(
+        self, objects: AuxObjects, recyclable: list[np.ndarray]
+    ) -> bool:
+        if not objects or self._writer is None:
+            return False
+        self._submit_queue.append((self._writer, objects, recyclable))
+        return True
+
+    def _drain_submit_queue(self) -> None:
+        # Drain under _submit_lock so writer.put() preserves take_ready() FIFO order.
+        with self._submit_lock:
+            while True:
+                with self._lock:
+                    if not self._submit_queue:
+                        return
+                    writer, objects, recyclable = self._submit_queue.popleft()
+                self._submit_to_writer(writer, objects, recyclable)
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
@@ -919,6 +949,8 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         for i, request_id in enumerate(input_batch.req_ids):
             lo, hi = map(int, input_batch.query_start_loc_np[i : i + 2])
             if (window := self._capture_windows.get(request_id)) is not None:
+                if window[1] <= window[0]:
+                    continue
                 upper = int(input_batch.num_computed_tokens_np[i])
                 # Unresolved draft rejections can lower the position by the slack.
                 lower = max(0, upper - self._position_slack)
@@ -941,7 +973,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         objects whose rows are all there. Returns no rows."""
         objects: AuxObjects = []
         recyclable: list[np.ndarray] = []
-        writer: AuxObjectWriter | None = None
+        has_submit = False
         with self._lock:
             try:
                 if self._writer is None or pending not in self._pending_outputs:
@@ -975,14 +1007,15 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         num_rows=kept.stop - kept.start,
                     )
                     objects.extend(run.take_ready(recyclable=recyclable))
-                writer = self._writer
+                has_submit = self._enqueue_submit_locked(objects, recyclable)
             finally:
                 if pending in self._pending_outputs:
                     self._pending_outputs.remove(pending)
                 pending.routed_experts_gpu = None
                 pending.field_tensors_gpu.clear()
                 pending.input_ids_gpu = None
-        self._submit_to_writer(writer, objects, recyclable)
+        if has_submit:
+            self._drain_submit_queue()
         return {}
 
     def take_dropped_objects(self) -> list[str] | None:
@@ -992,18 +1025,17 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def flush(self, timeout_s: float | None = None) -> None:
         """Wait for all queued asynchronous object-store writes to complete."""
+        if hasattr(self, "_submit_lock"):
+            self._drain_submit_queue()
         writer = self._writer
         if writer is not None:
             writer.flush(timeout_s=timeout_s)
 
-    def _flush_deferred_put(
-        self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
-    ) -> None:
-        self._submit_to_writer(*deferred)
+    def _flush_deferred_put(self, deferred: bool) -> None:
+        if deferred:
+            self._drain_submit_queue()
 
-    def _apply_metadata(
-        self, metadata: AuxOutputConnectorMetadata
-    ) -> tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]] | None:
+    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> bool | None:
         objects: AuxObjects = []
         recyclable: list[np.ndarray] = []
         for request_id, writes in (metadata.object_writes or {}).items():
@@ -1031,12 +1063,11 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 window_start=start,
                 window_end=end,
             )
-        if objects and self._writer is not None:
-            return (self._writer, objects, recyclable)
-        return None
+        return self._enqueue_submit_locked(objects, recyclable) or None
 
     def _close_output_storage(self) -> Callable[[], None]:
         writer, self._writer = self._writer, None
+        self._submit_queue.clear()
         array_pool = self._array_pool
 
         def _cleanup() -> None:

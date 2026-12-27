@@ -135,7 +135,7 @@ def _snapshot_hidden_state_layers(
     rows = torch.stack(
         [select_rows(state, ctx.row_slices) for state in selected], dim=1
     )
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, num_rows, copy=False)
+    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, rows.shape[0], copy=False)
     meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
     return {HIDDEN_STATES: tensor}, meta
 

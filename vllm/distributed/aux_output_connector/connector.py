@@ -650,7 +650,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         size = self._object_size
         for state in self._requests.values():
             # Only settled steps publish; most steps complete no span.
-            target = state.written + size
+            target = state.written - state.written % size + size
             if state.emit_end is not None:
                 target = min(target, state.emit_end)
             if (
@@ -736,13 +736,14 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 )
 
     def _write_window(self, state: _ObjectRequest, end: int) -> None:
-        if end <= state.written:
-            return
-        key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
-        span = (key, state.written, end)
-        state.listing.append(span)
-        self._writes.setdefault(state.request.request_id, []).append(span)
-        state.written = end
+        size = self._object_size
+        while state.written < end:
+            stop = min(end, state.written - state.written % size + size)
+            key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
+            span = (key, state.written, stop)
+            state.listing.append(span)
+            self._writes.setdefault(state.request.request_id, []).append(span)
+            state.written = stop
 
     def _end_run(
         self, state: _ObjectRequest, end: int, limit: int, tail: bool = True

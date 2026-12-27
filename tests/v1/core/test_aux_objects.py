@@ -37,6 +37,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     client_cache_salt,
     read_aux_rows,
     read_aux_tensors,
+    verify_aux_rows,
 )
 from vllm.distributed.aux_output_connector.params import (
     aux_output_window,
@@ -1166,3 +1167,133 @@ def test_window_listings_survive_preemption(end):
     assert any(request.num_preemptions for request in requests)
     assert len(engine.listings) == len(requests)
     engine.close()
+
+
+def test_finite_window_chunks_to_block_size_for_partial_reads():
+    """Long finite windows emit block-bounded spans for partial CP reads."""
+    engine = _Engine(
+        async_scheduling=True,
+        num_blocks=20,
+        max_num_batched_tokens=16,
+        max_model_len=256,
+    )
+    _add(
+        engine,
+        "long-win",
+        128,
+        20,
+        aux_output_start=10,
+        aux_output_end=138,
+    )
+    PipelinedEngine(engine.scheduler, queue_size=2).run()
+    engine.pause()
+    listing = engine.listings["long-win"]
+    assert all("/tail-" in key for key, _, _ in listing)
+    assert _spans(listing) == [
+        (10, 16),
+        (16, 32),
+        (32, 48),
+        (48, 64),
+        (64, 80),
+        (80, 96),
+        (96, 112),
+        (112, 128),
+        (128, 138),
+    ]
+    assert all(e - s <= _BLOCK for _, s, e in listing)
+    fetched: list[str] = []
+    orig_get_batch = engine.store.get_batch
+
+    def recording_get_batch(keys):
+        fetched.extend(keys)
+        return orig_get_batch(keys)
+
+    engine.store.get_batch = recording_get_batch  # type: ignore[method-assign]
+    partial_rows, partial_tokens, partial_pos = read_aux_tensors(
+        engine.store,
+        listing,
+        "routed_experts",
+        timeout_s=0,
+        token_ranges=[(16, 32), (112, 128)],
+    )
+    assert len(fetched) == 2
+    expected_pos = [*range(16, 32), *range(112, 128)]
+    assert partial_pos.tolist() == expected_pos
+    assert partial_rows[:, 0, 0].tolist() == expected_pos
+    verify_aux_rows(
+        np.array([p % _BLOCK for p in expected_pos], dtype=np.int32),
+        np.array(expected_pos, dtype=np.int64),
+        partial_tokens,
+        partial_pos,
+    )
+    engine.close()
+
+
+def test_short_finite_window_recycles_host_array_pool():
+    """Completed short finite windows return their host block arrays to the pool."""
+    engine = _Engine(max_num_batched_tokens=16)
+    pool = engine.worker._array_pool
+    assert pool is not None
+    acquires, hits = [0], [0]
+    orig_acquire = pool.acquire
+
+    def tracking_acquire(shape, dtype):
+        acquires[0] += 1
+        if pool._free.get((shape, np.dtype(dtype))):
+            hits[0] += 1
+        return orig_acquire(shape, dtype)
+
+    pool.acquire = tracking_acquire  # type: ignore[method-assign]
+    for i in range(8):
+        _turn(
+            engine,
+            f"short-{i}",
+            40,
+            max_tokens=2,
+            aux_output_start=3,
+            aux_output_end=11,
+        )
+        engine.pause()
+    assert acquires[0] >= 8
+    assert hits[0] >= acquires[0] - 2
+    assert pool._cached_bytes > 0
+    engine.close()
+
+
+def test_window_run_recycles_completed_blocks_and_handles_boundary_rollback():
+    """Completed finite windows recycle all blocks even after a spec-decode rollback."""
+    pool = aux_worker._HostArrayPool()
+    run = _ObjectRun(8, array_pool=pool, window_start=6, window_end=12)
+    run.add(0, {"token_ids": np.arange(8, dtype=np.int32)})
+    # Simulate a speculative draft rejection rewinding from 8 back to 6.
+    run.add(6, {"token_ids": np.arange(6, 14, dtype=np.int32) + 100})
+    run.writes = [
+        ("job/s/tail-0", 6, 8),
+        ("job/s/tail-1", 8, 12),
+    ]
+    recyclable: list[np.ndarray] = []
+    objs = run.take_ready(recyclable=recyclable)
+    assert [int(m["start"]) for _, _, m in objs] == [6, 8]
+    assert objs[0][1]["token_ids"].tolist() == [106, 107]
+    assert objs[1][1]["token_ids"].tolist() == [108, 109, 110, 111]
+    assert run.blocks == {}
+    assert len(recyclable) == 2
+    pool.release(recyclable)
+    assert pool._cached_bytes > 0
+
+
+def test_worker_submit_queue_preserves_fifo_order_across_threads():
+    """Concurrent process_output and begin_step submit to writer in take_ready order."""
+    worker = _worker(fake_store()[1])
+    submitted: list[list[str]] = []
+    worker._submit_to_writer = lambda _w, objs, _r: submitted.append(  # type: ignore[method-assign]
+        [k for k, _, _ in objs]
+    )
+    arr = np.arange(4, dtype=np.int32)
+    with worker._lock:
+        worker._enqueue_submit_locked([("k1", {"token_ids": arr}, {})], [])
+        worker._enqueue_submit_locked([("k2", {"token_ids": arr}, {})], [arr])
+    # Even if thread 2 reaches _drain_submit_queue first, k1 is submitted before k2.
+    worker._drain_submit_queue()
+    assert submitted == [["k1"], ["k2"]]
+    worker.close()

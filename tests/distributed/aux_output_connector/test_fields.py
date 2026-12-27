@@ -768,6 +768,37 @@ def test_hidden_state_layers_snapshot_rejects_missing_layers_and_short_rows():
         capturer.snapshot(4, FieldCaptureContext(hidden_states=(None, states)))
 
 
+def test_hidden_state_layers_slices_before_stack(monkeypatch):
+    """Window row_slices must slice each layer before stacking."""
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[0, 2, -1], object_key_prefix="aux"
+        )
+    )
+    capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
+    states = [torch.arange(128).reshape(32, 4).float() + i for i in (1, 2)]
+    final_hidden = torch.arange(128).reshape(32, 4).float() + 9
+    stack_shapes: list[list[tuple[int, ...]]] = []
+    orig_stack = torch.stack
+
+    def recording_stack(tensors, *args, **kwargs):
+        stack_shapes.append([tuple(t.shape) for t in tensors])
+        return orig_stack(tensors, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "stack", recording_stack)
+    tensors, meta = capturer.snapshot(
+        32,
+        FieldCaptureContext(
+            hidden_states=(final_hidden, states),
+            row_slices=[slice(5, 8)],
+        ),
+    )
+    assert stack_shapes == [[(3, 4), (3, 4), (3, 4)]]
+    expected = torch.stack([*states, final_hidden], dim=1)[5:8]
+    assert torch.equal(tensors[HIDDEN_STATES], expected)
+    assert json.loads(meta["hidden_state_layer_ids"]) == [0, 2, -1]
+
+
 def test_hidden_state_layer_export_validation_and_eagle3_compat():
     # Final-only [-1] does not require SupportsEagle3 or model taps.
     final_cfg = create_test_vllm_config(

@@ -29,7 +29,10 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.aux_output_connector.object_store import read_aux_tensors
+from vllm.distributed.aux_output_connector.object_store import (
+    read_aux_tensors,
+    verify_aux_rows,
+)
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -893,34 +896,61 @@ def test_aux_output_window_through_llm(
             for name in ("topk_token_ids", "topk_logprobs")
         }
         outputs = runner.llm.generate(
-            [prompt, prompt, prompt],
+            [prompt, prompt, prompt, prompt],
             [
                 sampling(aux_output_start=7, aux_output_end=19),
                 sampling(aux_output_start=39, aux_output_end=43),
+                sampling(aux_output_start=5, aux_output_end=45),
                 sampling(aux_output_end=0),
             ],
         )
         runner.llm.llm_engine.step()
-        window, rollout, off = [output.outputs[0] for output in outputs]
-        assert window.token_ids == rollout.token_ids == off.token_ids == full.token_ids
-        assert off.aux_objects == []
-        assert window.aux_objects is not None
-        got, _, positions = read_aux_tensors(store, window.aux_objects, "hidden_states")
-        assert positions.tolist() == list(range(7, 19))
-        assert torch.equal(got, reference[7:19])
-        assert rollout.aux_objects is not None
-        got, _, positions = read_aux_tensors(
-            store, rollout.aux_objects, "hidden_states"
+        window, rollout, long_win, off = [output.outputs[0] for output in outputs]
+        assert (
+            window.token_ids
+            == rollout.token_ids
+            == long_win.token_ids
+            == off.token_ids
+            == full.token_ids
         )
-        assert positions.tolist() == list(range(39, 43))
-        assert torch.equal(got, reference[39:43])
-        for objects, start, end in (
-            (window.aux_objects, 7, 19),
-            (rollout.aux_objects, 39, 43),
+        assert off.aux_objects == []
+        full_tokens = [*prompt_tokens, *full.token_ids]
+        for obj_out, start, end in (
+            (window, 7, 19),
+            (rollout, 39, 43),
+            (long_win, 5, 45),
         ):
+            assert obj_out.aux_objects is not None
+            assert all(e - s <= 16 for _, s, e in obj_out.aux_objects)
+            got, row_tokens, positions = read_aux_tensors(
+                store, obj_out.aux_objects, "hidden_states"
+            )
+            assert positions.tolist() == list(range(start, end))
+            assert torch.equal(got, reference[start:end])
+            verify_aux_rows(
+                full_tokens[start:end], list(range(start, end)), row_tokens, positions
+            )
             for name, expected in topk_reference.items():
-                actual, _, _ = read_aux_tensors(store, objects, name)
+                actual, _, _ = read_aux_tensors(store, obj_out.aux_objects, name)
                 assert torch.equal(actual, expected[start:end])
+        # Multi-block finite window supports CP-style partial range reads.
+        assert len(long_win.aux_objects) >= 3
+        cp_got, _, cp_pos = read_aux_tensors(
+            store, long_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
+        )
+        assert cp_pos.tolist() == list(range(16, 32))
+        assert torch.equal(cp_got, reference[16:32])
+
+        # All-opt-out batch skips field capture cleanly with identical outputs.
+        all_off = runner.llm.generate(
+            [prompt, prompt],
+            [sampling(aux_output_end=0), sampling(aux_output_end=0)],
+        )
+        runner.llm.llm_engine.step()
+        assert all(
+            o.outputs[0].aux_objects == [] and o.outputs[0].token_ids == full.token_ids
+            for o in all_off
+        )
 
         def collect(salt, start=None):
             output = runner.llm.generate(
