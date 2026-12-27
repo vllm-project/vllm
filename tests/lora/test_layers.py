@@ -1348,7 +1348,7 @@ def test_merged_column_parallel_variable_slice(
 
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("fully_sharded", [False, True])
-@pytest.mark.parametrize("output_sizes", [[16], [8, 8]])
+@pytest.mark.parametrize("output_sizes", [[16], [8, 8], [4, 12]])
 def test_merged_lora_b_matches_base_shard(
     default_vllm_config, dist_init, tp_rank, fully_sharded, output_sizes
 ):
@@ -1711,15 +1711,7 @@ def test_get_masked_input_and_mask():
 
 
 def test_variable_slice_lora_class_selection(default_vllm_config, dist_init):
-    """Test that MergedColumnParallelLinearVariableSliceWithLoRA is selected
-    only for nemotron-h style models (checkpoint has single weight but layer
-    has 3+ output slices).
-
-    This verifies that from_layer selects
-    MergedColumnParallelLinearVariableSliceWithLoRA
-    before ColumnParallelLinearWithLoRA for layers with 3+ output sizes, since
-    ColumnParallelLinearWithLoRA's slice_lora_b assumes exactly 2 slices.
-    """
+    """Check wrapper selection for fused and separately packed LoRA weights."""
     from vllm.lora.utils import from_layer
 
     lora_config = LoRAConfig(max_loras=8, max_lora_rank=8, lora_dtype=torch.float16)
@@ -1739,15 +1731,11 @@ def test_variable_slice_lora_class_selection(default_vllm_config, dist_init):
     ), "MergedColumnParallelLinearVariableSliceWithLoRA should handle 3+ slices"
 
     # ColumnParallelLinearWithLoRA should NOT match 3+ slices
-    # (its slice_lora_b assumes exactly 2 slices)
     assert not ColumnParallelLinearWithLoRA.can_replace_layer(
         source_layer=layer_3_slices,
         lora_config=lora_config,
         packed_modules_list=packed_modules_single,
-    ), (
-        "ColumnParallelLinearWithLoRA should NOT handle 3+ slices "
-        "(slice_lora_b assumes 2 slices)"
-    )
+    ), "ColumnParallelLinearWithLoRA should NOT handle 3+ slices"
 
     # Verify from_layer selects the correct class (Variable, not base)
     selected_layer = from_layer(

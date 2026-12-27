@@ -91,12 +91,6 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
 
     def __init__(self, base_layer: ColumnParallelLinear) -> None:
         super().__init__(base_layer)
-        # A single fused output (e.g. Qwen3-Next GDN) is sharded contiguously.
-        # Only two-output layers need a TP slice from each half of LoRA B.
-        self.split_lora_b = (
-            isinstance(base_layer, MergedColumnParallelLinear)
-            and len(base_layer.output_sizes) == 2
-        )
         self.output_size = self.base_layer.output_size_per_partition
         # There is only one LoRA layer
         self.n_slices = 1
@@ -105,25 +99,14 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         return lora_a
 
     def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
-        if self.split_lora_b:
-            shard_size = self.output_size // 2
-            offset = lora_b.shape[0] // 2
-
-            left_weight = lora_b[
-                self.tp_rank * shard_size : (self.tp_rank + 1) * shard_size, :
-            ]
-            right_weight = lora_b[
-                offset + self.tp_rank * shard_size : offset
-                + (self.tp_rank + 1) * shard_size,
-                :,
-            ]
-            lora_b = torch.cat([left_weight, right_weight], dim=0)
-        else:
-            shard_size = self.output_size
-            start_idx = self.tp_rank * shard_size
-            end_idx = (self.tp_rank + 1) * shard_size
-            lora_b = lora_b[start_idx:end_idx, :]
-        return lora_b
+        # The base layer stores local widths, but LoRA B contains global rows.
+        shards = []
+        offset = 0
+        for shard_size in self.base_layer.output_partition_sizes:
+            start = offset + self.tp_rank * shard_size
+            shards.append(lora_b[start : start + shard_size])
+            offset += shard_size * self.tp_size
+        return shards[0] if len(shards) == 1 else torch.cat(shards, dim=0)
 
     def forward(
         self, input_: torch.Tensor
@@ -168,9 +151,7 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         if isinstance(source_layer, maybe_get_oot_by_class(MergedColumnParallelLinear)):
             if len(packed_modules_list) != 1:
                 return False
-            # Exclude layers with 3+ output sizes - those are handled by
-            # MergedColumnParallelLinearVariableSliceWithLoRA since this
-            # class's slice_lora_b handles at most 2 slices.
+            # MergedColumnParallelLinearVariableSliceWithLoRA handles 3+ outputs.
             return not (
                 hasattr(source_layer, "output_sizes")
                 and len(source_layer.output_sizes) >= 3
