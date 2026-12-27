@@ -45,12 +45,20 @@ def init_speech_to_text_state(
     supported_tasks: tuple["SupportedTask", ...],
 ):
     if "transcription" in supported_tasks:
+        from vllm.entrypoints.common.cli_args import (
+            resolve_max_audio_preprocess_workers,
+        )
+
         from .transcription.serving import OpenAIServingTranscription
 
+        max_audio_preprocess_workers = resolve_max_audio_preprocess_workers(
+            args.max_audio_preprocess_workers
+        )
         state.openai_serving_transcription = OpenAIServingTranscription(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
+            max_audio_preprocess_workers=max_audio_preprocess_workers,
             enable_force_include_usage=args.enable_force_include_usage,
         )
 
@@ -60,6 +68,7 @@ def init_speech_to_text_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
+            max_audio_preprocess_workers=max_audio_preprocess_workers,
             enable_force_include_usage=args.enable_force_include_usage,
         )
 

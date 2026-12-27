@@ -447,6 +447,13 @@ pub struct ServerUnsupportedArgs {
     #[arg(long, env = "VLLM_MAX_TOKENIZE_TOKENS")]
     pub max_tokenize_tokens: Option<Unsupported>,
 
+    /// Maximum number of threads that decode and chunk audio, for each of the
+    /// transcription and translation endpoints.
+    ///
+    /// Accepted as a no-op: the Rust frontend does not serve these endpoints.
+    #[arg(long, hide = true)]
+    pub max_audio_preprocess_workers: Option<Noop>,
+
     /// Enable `features.kwargs_refs` in `/inference/v1/generate`, which loads
     /// processed multimodal tensors that clients upload to an S3-compatible
     /// store.

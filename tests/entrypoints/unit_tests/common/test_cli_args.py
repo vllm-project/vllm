@@ -12,6 +12,7 @@ from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
     resolve_keep_alive_on_engine_death,
+    resolve_max_audio_preprocess_workers,
     resolve_skip_model_name_validation,
     validate_parsed_serve_args,
 )
@@ -652,3 +653,28 @@ def test_keep_alive_on_engine_death_flag_wins_over_deprecated_env(monkeypatch):
     monkeypatch.setenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", "0")
 
     assert resolve_keep_alive_on_engine_death(True) is True
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected"),
+    [
+        ([], 5),
+        (["--max-audio-preprocess-workers", "3"], 3),
+    ],
+)
+def test_max_audio_preprocess_workers_deprecated_env(
+    serve_parser, monkeypatch, caplog_vllm, disable_log_dedup, cli_args, expected
+):
+    """The deprecated env var still works, warns, and loses to the flag."""
+    monkeypatch.setenv("VLLM_MAX_AUDIO_PREPROCESS_WORKERS", "5")
+    args = serve_parser.parse_args(args=cli_args)
+
+    workers = resolve_max_audio_preprocess_workers(args.max_audio_preprocess_workers)
+    assert workers == expected
+    assert any("VLLM_MAX_AUDIO_PREPROCESS_WORKERS" in m for m in caplog_vllm.messages)
+
+
+def test_max_audio_preprocess_workers_rejects_non_positive(serve_parser):
+    args = serve_parser.parse_args(args=["--max-audio-preprocess-workers", "0"])
+    with pytest.raises(ValueError, match="--max-audio-preprocess-workers"):
+        validate_parsed_serve_args(args)

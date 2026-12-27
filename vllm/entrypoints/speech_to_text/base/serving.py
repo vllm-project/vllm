@@ -102,6 +102,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
+        max_audio_preprocess_workers: int,
         return_tokens_as_token_ids: bool = False,
         task_type: Literal["transcribe", "translate"] = "transcribe",
         enable_force_include_usage: bool = False,
@@ -146,9 +147,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         # we keep separate thread pool for frontend preprocessing instead
         # of reusing the one from Renderer which showed lower throughput
         # https://github.com/vllm-project/vllm/pull/44612#issuecomment-4662757781
-        num_audio_preprocess_workers = envs.VLLM_MAX_AUDIO_PREPROCESS_WORKERS
         self._preprocess_executor = ThreadPoolExecutor(
-            max_workers=num_audio_preprocess_workers,
+            max_workers=max_audio_preprocess_workers,
             thread_name_prefix="stt-preprocess",
         )
         self._decode_and_chunk_speech_async = make_async_with_semaphore(
