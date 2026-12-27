@@ -934,6 +934,106 @@ def test_aiter_fa_shared_kv_matches_reference(
         )
 
 
+@pytest.fixture
+def shuffled_kv_layout(monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_ROCM_USE_AITER", "1")
+        m.setenv("VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT", "1")
+        rocm_aiter_ops.refresh_env_variables()
+        yield
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+@pytest.mark.parametrize("many_heads", [False, True])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_aiter_fa_shuffle_decode_applies_scale(
+    shuffled_kv_layout, many_heads, kv_cache_dtype
+):
+    """AITER switches decode kernels above two query heads per compute unit;
+    both must use the layer's scale, here Granite's 1 / head_size."""
+    from tests.config_utils import create_test_vllm_config
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+    )
+    from vllm.config import CacheConfig, set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionBackend,
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    _assert_aiter_supported()
+    set_random_seed(0)
+    num_heads, num_kv_heads, head_size, num_blocks = 32, 8, 128, 64
+    scale = 1 / head_size
+    num_cus = torch.cuda.get_device_properties(0).multi_processor_count
+    num_seqs = 2 * num_cus // num_heads + 1 if many_heads else 2
+    batch = BatchSpec(seq_lens=[300] * num_seqs, query_lens=[1] * num_seqs)
+    config = create_test_vllm_config(
+        {
+            "model_type": "granite",
+            "architectures": ["GraniteForCausalLM"],
+            "hidden_size": num_heads * head_size,
+            "num_attention_heads": num_heads,
+            "num_key_value_heads": num_kv_heads,
+            "attention_multiplier": scale,
+        },
+        model_config_kwargs={"dtype": "bfloat16"},
+        cache_config=CacheConfig(block_size=BLOCK_SIZE, cache_dtype=kv_cache_dtype),
+    )
+    device = torch.device("cuda")
+    cache_dtype = (
+        current_platform.fp8_dtype() if kv_cache_dtype == "fp8" else torch.bfloat16
+    )
+    with set_current_vllm_config(config), device:
+        layer = Attention(
+            num_heads,
+            head_size,
+            scale,
+            num_kv_heads,
+            cache_config=config.cache_config,
+            prefix="layer",
+            attn_backend=AiterFlashAttentionBackend,
+        )
+        layer.kv_cache = torch.empty(
+            2, num_blocks, BLOCK_SIZE, num_kv_heads * head_size, dtype=cache_dtype
+        ).transpose(0, 1)
+        # Scores with a standard deviation of 2.
+        magnitude = (2 / (scale * head_size**0.5)) ** 0.5
+        kv_shape = (num_blocks * BLOCK_SIZE, num_kv_heads, head_size)
+        key = (torch.randn(kv_shape) * magnitude).to(cache_dtype).bfloat16()
+        value = torch.randn(kv_shape).to(cache_dtype).bfloat16()
+        query = (torch.randn(num_seqs, num_heads, head_size) * magnitude).bfloat16()
+        layer.impl.do_kv_cache_update(
+            layer, key, value, layer.kv_cache, torch.arange(kv_shape[0])
+        )
+        builder = AiterFlashAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config), ["layer"], config, device
+        )
+        common = create_common_attn_metadata(batch, BLOCK_SIZE, device, num_blocks)
+        with torch.device("cpu"):
+            metadata = builder.build(0, common)
+        output = torch.empty_like(query)
+        layer.impl.forward(layer, query, None, None, layer.kv_cache, metadata, output)
+        expected = ref_paged_attn(
+            query.float(),
+            key.float().view(num_blocks, BLOCK_SIZE, num_kv_heads, head_size),
+            value.float().view(num_blocks, BLOCK_SIZE, num_kv_heads, head_size),
+            batch.query_lens,
+            batch.seq_lens,
+            common.block_table_tensor,
+            scale,
+        )
+    error = (output.float() - expected).norm() / expected.norm()
+    # The FP8 kernels also quantize the query and the softmax weights.
+    assert error < (0.12 if kv_cache_dtype == "fp8" else 0.01)
+
+
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
 @pytest.mark.parametrize("use_sinks", [True, False])
 def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_sinks):
