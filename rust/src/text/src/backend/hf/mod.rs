@@ -6,6 +6,7 @@ mod model_files;
 mod overrides;
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -25,7 +26,7 @@ pub use self::model_files::{
     HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
 };
 pub use self::overrides::HfOverrides;
-use crate::backend::{DefaultMaxTokens, GenerationConfigMode, SamplingHints, TextBackend};
+use crate::backend::{GenerationConfigMode, SamplingHints, TextBackend};
 use crate::error::Result;
 
 /// Load the tokenizer; a bare tiktoken file takes its split pattern and
@@ -191,16 +192,17 @@ fn build_sampling_hints(
         // `lower_sampling_params` applies vLLM fallback values instead.
         GenerationConfigMode::Vllm => Map::new(),
     };
+    // vLLM-specific, so only the override sets it.
+    sampling.remove("default_max_new_tokens");
     sampling.extend(overrides.clone());
     let defaults = parse_sampling_defaults(sampling)?;
-    // An operator-set `max_new_tokens` caps every request; the model's is a fallback.
-    let default_max_tokens = defaults.max_new_tokens.map(|max_tokens| {
-        if overrides.contains_key("max_new_tokens") {
-            DefaultMaxTokens::Cap(max_tokens)
-        } else {
-            DefaultMaxTokens::Fallback(max_tokens)
-        }
-    });
+    let default_max_tokens = (defaults.default_max_new_tokens)
+        .map(NonZeroU32::get)
+        .or(defaults.max_new_tokens);
+    // An operator-set `max_new_tokens` caps every request; the model's is only a
+    // default.
+    let max_tokens_cap =
+        (defaults.max_new_tokens).filter(|_| overrides.contains_key("max_new_tokens"));
 
     Ok(SamplingHints {
         primary_eos_token_id,
@@ -213,6 +215,7 @@ fn build_sampling_hints(
         default_presence_penalty: defaults.presence_penalty,
         default_frequency_penalty: defaults.frequency_penalty,
         default_max_tokens,
+        max_tokens_cap,
         default_skip_special_tokens: defaults.skip_special_tokens,
     })
 }
@@ -489,10 +492,9 @@ mod tests {
                         0.5,
                     ),
                     default_max_tokens: Some(
-                        Fallback(
-                            4096,
-                        ),
+                        4096,
                     ),
+                    max_tokens_cap: None,
                     default_skip_special_tokens: None,
                 },
                 SamplingHints {
@@ -510,6 +512,7 @@ mod tests {
                     default_presence_penalty: None,
                     default_frequency_penalty: None,
                     default_max_tokens: None,
+                    max_tokens_cap: None,
                     default_skip_special_tokens: None,
                 },
             )
@@ -575,9 +578,10 @@ mod tests {
                     default_presence_penalty: None,
                     default_frequency_penalty: None,
                     default_max_tokens: Some(
-                        Cap(
-                            64,
-                        ),
+                        64,
+                    ),
+                    max_tokens_cap: Some(
+                        64,
                     ),
                     default_skip_special_tokens: Some(
                         false,
@@ -598,9 +602,10 @@ mod tests {
                     default_presence_penalty: None,
                     default_frequency_penalty: None,
                     default_max_tokens: Some(
-                        Cap(
-                            64,
-                        ),
+                        64,
+                    ),
+                    max_tokens_cap: Some(
+                        64,
                     ),
                     default_skip_special_tokens: None,
                 },
@@ -620,5 +625,46 @@ mod tests {
             .default_skip_special_tokens,
             Some(true)
         );
+    }
+
+    #[test]
+    fn default_max_new_tokens_is_a_default_and_max_new_tokens_a_cap() {
+        let max_tokens = |model: &str, overrides: &str| {
+            build_sampling_hints(
+                GenerationConfigMode::Auto,
+                json_object(model),
+                &json_object(overrides),
+                None,
+                BTreeSet::new(),
+            )
+            .map(|hints| (hints.default_max_tokens, hints.max_tokens_cap))
+        };
+        let model = r#"{"max_new_tokens": 256, "default_max_new_tokens": 1}"#;
+
+        // The model's `max_new_tokens` is a default; its `default_max_new_tokens`
+        // is not read.
+        assert_eq!(max_tokens(model, "{}").unwrap(), (Some(256), None));
+        for model in [model, "{}"] {
+            assert_eq!(
+                max_tokens(model, r#"{"max_new_tokens": 64}"#).unwrap(),
+                (Some(64), Some(64))
+            );
+            assert_eq!(
+                max_tokens(model, r#"{"default_max_new_tokens": 8}"#).unwrap(),
+                (Some(8), None)
+            );
+            assert_eq!(
+                max_tokens(
+                    model,
+                    r#"{"default_max_new_tokens": 8, "max_new_tokens": 64}"#
+                )
+                .unwrap(),
+                (Some(8), Some(64))
+            );
+        }
+        for invalid in ["0", "-1", "1.5", r#""8""#] {
+            let overrides = format!(r#"{{"default_max_new_tokens": {invalid}}}"#);
+            assert!(max_tokens("{}", &overrides).is_err(), "{invalid}");
+        }
     }
 }

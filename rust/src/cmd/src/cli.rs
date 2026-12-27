@@ -428,7 +428,11 @@ pub struct SharedRuntimeArgs {
     /// used with `--generation-config auto`, the override parameters will be
     /// merged with the default config from the model. If used with
     /// `--generation-config vllm`, only the override parameters are used.
-    /// `max_new_tokens` here also caps every request's `max_tokens`.
+    /// `max_new_tokens` here is a server-wide limit on the output tokens of all
+    /// requests. The vLLM-specific `default_max_new_tokens` is only a default:
+    /// it applies to requests that do not set a limit, and requests may still
+    /// ask for more, up to `max_new_tokens` if that is set. It has no effect on
+    /// `/v1/completions`, whose `max_tokens` defaults to 16.
     #[arg(
         long,
         value_parser = parse_json::<Map<String, Value>>,

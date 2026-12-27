@@ -141,6 +141,27 @@ _ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
 
+_GENERATION_CONFIG_SAMPLING_PARAMS = (
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "max_new_tokens",
+    "skip_special_tokens",
+)
+
+_OVERRIDE_GENERATION_CONFIG_KEYS = frozenset(
+    {
+        *_GENERATION_CONFIG_SAMPLING_PARAMS,
+        "default_max_new_tokens",
+        # Read by Llama 4.
+        "attn_temperature_tuning",
+    }
+)
+
 _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
     "generate": [],
     "pooling": ["embed", "classify"],
@@ -396,21 +417,20 @@ class ModelConfig:
     generation config will be loaded from model path. If set to `"vllm"`, no
     generation config is loaded, vLLM defaults will be used. If set to a folder
     path, the generation config will be loaded from the specified folder path.
-    If `max_new_tokens` is specified in generation config, then it sets a
-    server-wide limit on the number of output tokens for all requests."""
+    `max_new_tokens` in the model's own generation config is a default for
+    requests that do not set a limit; in a generation config loaded from a
+    folder path it is a server-wide limit on the output tokens of all
+    requests."""
     override_generation_config: dict[str, Any] = field(default_factory=dict)
     """Overrides or sets generation config. e.g. `{"temperature": 0.5}`. If
     used with `--generation-config auto`, the override parameters will be
     merged with the default config from the model. If used with
-    `--generation-config vllm`, only the override parameters are used."""
-    default_max_tokens: int | None = Field(default=None, ge=1)
-    """Default number of output tokens for requests that do not set
-    `max_tokens`, `max_completion_tokens` or `max_output_tokens`. Unlike
-    `max_new_tokens` in `--override-generation-config`, which caps every
-    request, this is only a default: a request that asks for more output is
-    still served up to the remaining context length. Takes precedence over a
-    `max_new_tokens` default from the model's `generation_config.json`. No
-    effect on `/v1/completions`, whose `max_tokens` defaults to 16."""
+    `--generation-config vllm`, only the override parameters are used.
+    `max_new_tokens` here is a server-wide limit on the output tokens of all
+    requests. The vLLM-specific `default_max_new_tokens` is only a default:
+    it applies to requests that do not set a limit, and requests may still ask
+    for more, up to `max_new_tokens` if that is set. It has no effect on
+    `/v1/completions`, whose `max_tokens` defaults to 16."""
     masked_token_ids: list[int] | None = None
     """Token ids that are never sampled (their logits are set to -inf before
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
@@ -563,7 +583,6 @@ class ModelConfig:
             "mm_ipc_gpu_memory_gb",
             "checkpoint_prepare_on_startup",
             "masked_token_ids",
-            "default_max_tokens",
         }
 
         factors = get_compile_factors(self, ignored_factors)
@@ -1162,6 +1181,29 @@ class ModelConfig:
     @field_validator("tokenizer_mode", mode="after")
     def _lowercase_tokenizer_mode(cls, tokenizer_mode: str) -> str:
         return tokenizer_mode.lower()
+
+    @field_validator("override_generation_config", mode="after")
+    @classmethod
+    def _validate_override_generation_config(
+        cls, value: dict[str, Any]
+    ) -> dict[str, Any]:
+        default_max_tokens = value.get("default_max_new_tokens")
+        if default_max_tokens is not None and (
+            type(default_max_tokens) is not int or default_max_tokens < 1
+        ):
+            raise ValueError(
+                "`default_max_new_tokens` in `override_generation_config` must be "
+                f"a positive integer, got {default_max_tokens!r}."
+            )
+
+        if unknown := sorted(value.keys() - _OVERRIDE_GENERATION_CONFIG_KEYS):
+            logger.warning_once(
+                "Ignoring unsupported keys in `override_generation_config`: %s. "
+                "Supported keys: %s.",
+                ", ".join(unknown),
+                ", ".join(sorted(_OVERRIDE_GENERATION_CONFIG_KEYS)),
+            )
+        return value
 
     @field_validator("quantization", mode="before")
     @classmethod
@@ -2169,8 +2211,7 @@ class ModelConfig:
 
     def get_diff_sampling_param(self) -> dict[str, Any]:
         """This method returns a dictionary containing the non-default sampling
-        parameters with `override_generation_config` and `default_max_tokens`
-        applied.
+        parameters with `override_generation_config` applied.
 
         `max_tokens` in the returned dictionary is a default for requests that
         do not set one. Use `get_override_max_tokens` for the server-wide cap.
@@ -2180,8 +2221,11 @@ class ModelConfig:
 
         """
         diff_sampling_param = self._get_generation_config_sampling_param()
-        if self.default_max_tokens is not None:
-            diff_sampling_param["max_tokens"] = self.default_max_tokens
+        default_max_tokens = self.override_generation_config.get(
+            "default_max_new_tokens"
+        )
+        if default_max_tokens is not None:
+            diff_sampling_param["max_tokens"] = default_max_tokens
         return diff_sampling_param
 
     def get_override_max_tokens(self) -> int | None:
@@ -2191,7 +2235,8 @@ class ModelConfig:
         The cap is `max_new_tokens` from `--override-generation-config`, or
         from the generation config when `--generation-config` is a folder path.
         A `max_new_tokens` in the model's own `generation_config.json` and
-        `default_max_tokens` are defaults, not caps.
+        `default_max_new_tokens` in `--override-generation-config` are
+        defaults, not caps.
         """
         if self.generation_config in ("auto", "vllm"):
             return self.override_generation_config.get("max_new_tokens")
@@ -2219,20 +2264,11 @@ class ModelConfig:
         # Overriding with given generation config
         config.update(self.override_generation_config)
 
-        available_params = [
-            "repetition_penalty",
-            "presence_penalty",
-            "frequency_penalty",
-            "temperature",
-            "top_k",
-            "top_p",
-            "min_p",
-            "max_new_tokens",
-            "skip_special_tokens",
-        ]
-        if any(p in config for p in available_params):
+        if any(p in config for p in _GENERATION_CONFIG_SAMPLING_PARAMS):
             diff_sampling_param = {
-                p: config.get(p) for p in available_params if config.get(p) is not None
+                p: config.get(p)
+                for p in _GENERATION_CONFIG_SAMPLING_PARAMS
+                if config.get(p) is not None
             }
             # Huggingface definition of max_new_tokens is equivalent
             # to vLLM's max_tokens

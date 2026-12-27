@@ -584,6 +584,7 @@ impl TextLlm {
         let max_tokens = resolve_max_tokens(
             user_max_tokens,
             sampling_hints.default_max_tokens,
+            sampling_hints.max_tokens_cap,
             self.processor.max_model_len(),
             step_template.prompt_token_ids.len() as u32,
         )?;

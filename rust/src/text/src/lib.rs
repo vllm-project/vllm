@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 use std::time::Instant;
 
 pub use backend::{
-    DefaultMaxTokens, DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
+    DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
     TextBackend,
 };
 pub use beam_search::{BeamSearchParams, PreparedBeamSearch, validate_beam_search_request};

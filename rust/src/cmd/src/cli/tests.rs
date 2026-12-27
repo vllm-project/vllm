@@ -3542,7 +3542,6 @@ fn unsupported_args_fail_startup() {
             "enable_tower_connector_lora",
         ),
         ("--enable-elastic-ep", "true", "enable_elastic_ep"),
-        ("--default-max-tokens", "1024", "default_max_tokens"),
         (
             "--enable-tokenizer-info-endpoint",
             "true",
