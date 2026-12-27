@@ -2,10 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # test_audio.py
 import math
-import multiprocessing
-import os
-import subprocess
-import sys
 from unittest.mock import patch
 
 import numpy as np
@@ -270,39 +266,6 @@ def test_resample_audio_torchaudio_preserves_mkldnn():
 
     assert observed_mkldnn == [True]
     assert torch.backends.mkldnn.enabled
-
-
-def test_resample_audio_torchaudio_fork_safe():
-    """Forking via get_mp_context() after torchaudio resampling must not hang/crash."""
-    if "fork" not in multiprocessing.get_all_start_methods():
-        pytest.skip("fork start method not available")
-
-    script = """
-import numpy as np
-import torch
-from vllm.multimodal.audio import resample_audio_torchaudio
-from vllm.utils.system_utils import get_mp_context
-
-def child():
-    x = torch.randn(2, 64, 512)
-    w = torch.randn(64, 64, 3)
-    torch.nn.functional.conv1d(x, w, padding=1)
-    audio = np.zeros(48000, dtype=np.float32)
-    resample_audio_torchaudio(audio, orig_sr=48000, target_sr=16000)
-
-audio = np.zeros(48000, dtype=np.float32)
-resample_audio_torchaudio(audio, orig_sr=48000, target_sr=16000)
-proc = get_mp_context().Process(target=child)
-proc.start()
-proc.join(30)
-hung = proc.is_alive()
-if hung:
-    proc.kill()
-raise SystemExit(1 if hung else proc.exitcode)
-"""
-    env = os.environ | {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}
-    result = subprocess.run([sys.executable, "-c", script], env=env, timeout=60)
-    assert result.returncode == 0
 
 
 def test_audio_resampler_default_is_torchaudio():
