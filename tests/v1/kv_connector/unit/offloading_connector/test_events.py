@@ -2056,3 +2056,89 @@ def test_offloading_scheduler_reset_cache_emits_cpu_clear(
         assert list(scheduler.take_events()) == [AllBlocksCleared(medium=MEDIUM_CPU)]
     finally:
         scheduler.shutdown()
+
+
+def test_offloading_scheduler_reset_cache_preserves_drained_kvcr_store_and_removal(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Secondary stores drained during reset_cache() keep chunk metadata."""
+    vllm_config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=16,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "block_size": 8,
+            "self_describing_kv_events": True,
+        },
+    )
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="null",
+    )
+    raw_kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"],
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    kv_cache_config = as_single_stage(raw_kv_cache_config)
+    offload_config = build_offloading_config(vllm_config, kv_cache_config)
+    spec = CPUOffloadingSpec(offload_config)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    try:
+        group = scheduler.config.kv_group_configs[0]
+        req = _request(block_hashes=[_hash(0), _hash(1)], token_count=8)
+        [key] = _record_chunks(scheduler._events_tracker, req, group, num_chunks=1)
+
+        # Simulate TieringOffloadingManager.reset_cache() draining an in-flight
+        # KVCR inventory event (no req_id/positions) alongside the primary clear.
+        kvcr_events = [
+            _stored_event([key], ownership="kvcr", removal_expected=True),
+        ]
+        orig_on_step_end = scheduler.manager.on_step_end
+
+        def on_step_end(context):
+            result = orig_on_step_end(context)
+            if kvcr_events:
+                result.events.extend(kvcr_events)
+                kvcr_events.clear()
+            return result
+
+        monkeypatch.setattr(scheduler.manager, "on_step_end", on_step_end)
+
+        scheduler.reset_cache()
+        # A post-reset primary store recorded before take_events() must survive.
+        req2 = _request(block_hashes=[_hash(2), _hash(3)], token_count=8, req_id="r2")
+        [post_key] = _record_chunks(
+            scheduler._events_tracker, req2, group, num_chunks=1
+        )
+
+        cleared, stored = list(scheduler.take_events())
+        assert cleared == AllBlocksCleared(medium=MEDIUM_CPU)
+        assert isinstance(stored, BlockStored)
+        assert stored.ownership == "kvcr"
+        assert stored.block_hashes == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
+        assert stored.token_ids == list(req.all_token_ids)
+        assert post_key in scheduler._events_tracker._pending_event_metadata
+
+        kvcr_events.append(_removed_event([key], ownership="kvcr"))
+        [removed] = list(scheduler.take_events())
+        assert isinstance(removed, BlockRemoved)
+        assert removed.ownership == "kvcr"
+        assert removed.block_hashes == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
+    finally:
+        scheduler.shutdown()

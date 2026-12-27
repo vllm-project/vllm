@@ -265,15 +265,27 @@ def test_all_blocks_cleared_medium_hash_and_wire_compatibility():
 
     gpu_clear = AllBlocksCleared(medium="GPU")
     cpu_clear = AllBlocksCleared(medium="CPU")
+    local_cpu_clear = AllBlocksCleared(medium="CPU", locality="LOCAL")
+    kvcr_cpu_clear = AllBlocksCleared(medium="CPU", ownership="kvcr")
     assert hash(gpu_clear) == hash(AllBlocksCleared(medium="GPU"))
-    assert hash(gpu_clear) != hash(cpu_clear)
+    assert len({gpu_clear, cpu_clear, local_cpu_clear, kvcr_cpu_clear}) == 4
 
     new_payload = msgspec.msgpack.encode(gpu_clear)
     assert msgspec.msgpack.decode(new_payload) == {
         "type": "AllBlocksCleared",
         "medium": "GPU",
     }
-    assert isinstance(
-        msgspec.msgpack.decode(new_payload, type=_LegacyAllBlocksCleared),
-        _LegacyAllBlocksCleared,
+    scoped_payload = msgspec.msgpack.encode(
+        AllBlocksCleared(medium="CPU", locality="LOCAL", ownership="kvcr")
     )
+    assert msgspec.msgpack.decode(scoped_payload) == {
+        "type": "AllBlocksCleared",
+        "medium": "CPU",
+        "locality": "LOCAL",
+        "ownership": "kvcr",
+    }
+    for payload in (new_payload, scoped_payload):
+        assert isinstance(
+            msgspec.msgpack.decode(payload, type=_LegacyAllBlocksCleared),
+            _LegacyAllBlocksCleared,
+        )

@@ -4019,13 +4019,26 @@ def test_reset_cache_emits_clear_event_when_enabled(enable_events: bool):
     stale_key = to_key(1)
     assert manager.events is None if not enable_events else manager.events is not None
     if manager.events is not None:
-        manager.events.append(
-            OffloadingEvent(
-                keys=[stale_key],
-                medium=Medium.CPU,
-                removed=True,
-                metadata_only=True,
-            )
+        manager.events.extend(
+            [
+                OffloadingEvent(
+                    keys=[stale_key],
+                    medium=Medium.CPU,
+                    removed=False,
+                    removal_expected=True,
+                ),
+                OffloadingEvent(
+                    keys=[stale_key],
+                    medium=Medium.CPU,
+                    removed=True,
+                ),
+                OffloadingEvent(
+                    keys=[stale_key],
+                    medium=Medium.CPU,
+                    removed=True,
+                    metadata_only=True,
+                ),
+            ]
         )
 
     manager.reset_cache()
