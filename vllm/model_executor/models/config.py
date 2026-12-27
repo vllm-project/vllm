@@ -1738,6 +1738,28 @@ class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             )
 
 
+class Qwen35GDN2Config(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        if vllm_config.model_config.enforce_eager:
+            return
+        # Prefill dispatch depends on host sequence lengths. Only capture decode.
+        compilation = vllm_config.compilation_config
+        if compilation.mode:
+            raise ValueError("Qwen3.5 GDN2 requires compilation mode NONE")
+        compilation.mode = CompilationMode.NONE
+        if config_utils.is_runtime_default(compilation.cudagraph_mode):
+            compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        if compilation.cudagraph_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
+            raise ValueError("Qwen3.5 GDN2 supports decode-only CUDA graphs")
+
+
 class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2398,7 +2420,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
     "Qwen3VLNemotronEmbedModel": Qwen3VLNemotronEmbedModelConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
-    "Qwen35GDN2ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "Qwen35GDN2ForConditionalGeneration": Qwen35GDN2Config,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen3_5ForSlotDecision": Qwen3_5ForSlotDecisionConfig,
     "Qwen3_5MoeForCausalLM": Qwen3_5ForCausalLMConfig,

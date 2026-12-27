@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager inference for the Qwen3.5 GDN-2 conversion."""
+"""Inference for the Qwen3.5 GDN-2 conversion."""
 
 from collections.abc import Iterable
 
@@ -13,6 +13,24 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.mamba.gdn.gdn2 import GatedDeltaNet2Attention
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+
+class QwenGDN2Core(GatedDeltaNet2Attention):
+    def _should_chunk(
+        self, m: GDNAttentionMetadata, offsets_cpu: torch.Tensor | None
+    ) -> bool:
+        if not super()._should_chunk(m, offsets_cpu):
+            return False
+        if m.num_prefills == 1:
+            return True
+        # Keep short prompts on scan even when batched with long prompts.
+        # Chunk reductions can change BF16 greedy decisions on short sequences.
+        if offsets_cpu is None:
+            return False
+        assert self.chunk_threshold is not None
+        starts = offsets_cpu[m.num_decodes : m.num_decodes + m.num_prefills + 1]
+        return int(starts.diff().min()) >= self.chunk_threshold
 
 
 class QwenGDN2(nn.Module):
@@ -22,7 +40,6 @@ class QwenGDN2(nn.Module):
         mm = model.multimodal_config
         if (
             vllm_config.parallel_config.tensor_parallel_size != 1
-            or not model.enforce_eager
             or vllm_config.cache_config.enable_prefix_caching
             or vllm_config.cache_config.use_replayssm
             or vllm_config.speculative_config
@@ -30,7 +47,7 @@ class QwenGDN2(nn.Module):
             or (mm and not mm.language_model_only)
         ):
             raise NotImplementedError(
-                "Qwen3.5 GDN2 requires unquantized text-only eager inference "
+                "Qwen3.5 GDN2 requires unquantized text-only inference "
                 "with TP=1, no prefix caching, ReplaySSM or speculation."
             )
         self.hidden_size = config.hidden_size
@@ -50,7 +67,13 @@ class QwenGDN2(nn.Module):
         self.b_proj = nn.Linear(self.hidden_size, size, bias=False)
         self.w_proj = nn.Linear(self.hidden_size, size, bias=False)
         self.g_proj = nn.Linear(self.hidden_size, size, bias=False)
-        self.core = GatedDeltaNet2Attention(
+        extra = vllm_config.additional_config
+        threshold = (
+            extra.get("gdn2_chunk_threshold") if isinstance(extra, dict) else None
+        )
+        if threshold is not None and type(threshold) is not int:
+            raise ValueError("gdn2_chunk_threshold must be a positive integer")
+        self.core = QwenGDN2Core(
             num_heads=self.heads,
             key_dim=self.dim,
             value_dim=self.dim,
@@ -58,6 +81,7 @@ class QwenGDN2(nn.Module):
             prefix=f"{prefix}.core",
             dtype=model.dtype,
             conv_kernel_size=self.width,
+            chunk_threshold=threshold,
             normalize_qk=True,
         )
         self.A_log = nn.Parameter(torch.empty(self.heads))

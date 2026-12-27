@@ -103,16 +103,28 @@ def test_qwen3_5_text_only_mapper_accepts_vl_checkpoint(module: str):
     ]
 
 
-def test_qwen35_gdn2_greedy_decode():
+@pytest.mark.parametrize("graph,chunk", [(False, False), (True, False), (True, True)])
+def test_qwen35_gdn2_greedy_decode(graph, chunk):
     """Check packed prefill, cached decoding and reuse of request slots."""
     from vllm import LLM, SamplingParams
 
+    if chunk:
+        pytest.importorskip("fla.modules.l2norm")
+        pytest.importorskip("fla.ops.gdn2.chunk_fwd")
     llm = LLM(
         model="tysgydke/Qwen3.5-0.8B-GDN2",
         revision="d885043a270845bf3a20cdd8e4a95e43d77c0be9",
         language_model_only=True,
         trust_remote_code=False,
-        enforce_eager=True,
+        enforce_eager=not graph,
+        additional_config=(
+            {"gdn_prefill_backend": "triton", "gdn2_chunk_threshold": 64}
+            if chunk
+            else {}
+        ),
+        compilation_config=(
+            {"decode_cudagraph_capture_request_sizes": [1, 2]} if graph else {}
+        ),
         enable_prefix_caching=False,
         max_num_seqs=2,
         max_model_len=512,
@@ -125,10 +137,22 @@ def test_qwen35_gdn2_greedy_decode():
     # Greedy full-prefix Transformers oracle with use_cache=False.
     short = "The capital of France is"
     long = "Read the following facts about geography. " * 14 + short
-    expected = {short: [11751, 13, 198, 760], long: [11751, 13, 561, 6511]}
-    for prompts in ([short], [short, long], [long, short], [short]):
+    chinese = "中国的首都是"
+    expected = {
+        short: [11751, 13, 198, 760, 6511, 314, 9564, 369],
+        long: [11751, 13, 561, 6511, 314, 9564, 369, 19241],
+        chinese: [98116, 3709, 96051, 110161, 95726, 97128, 104001, 95761],
+    }
+    for prompts in (
+        [short],
+        [long],
+        [short, long],
+        [long, short],
+        [short],
+        [long, chinese],
+    ):
         outputs = llm.generate(
-            prompts, SamplingParams(temperature=0, max_tokens=4), use_tqdm=False
+            prompts, SamplingParams(temperature=0, max_tokens=8), use_tqdm=False
         )
         for prompt, result in zip(prompts, outputs, strict=True):
             assert list(result.outputs[0].token_ids) == expected[prompt]
