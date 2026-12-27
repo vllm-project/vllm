@@ -1043,8 +1043,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_shardq = self.dcp_world_size == 1 and any(
             getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
         )
-        self.use_sp_shardq = all(
-            getattr(layers.get(name), "use_sp_shardq", False)
+        self.use_q_proj_pcp = all(
+            getattr(layers.get(name), "use_q_proj_pcp", False)
             for name in self.layer_names
         )
         # KV compression (DeepseekV4). Default to 1 for no compression.
@@ -1598,12 +1598,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
             )
             if self.use_shardq
             else None
         )
-        if split is not None and split.sequence_parallel:
+        if split is not None and split.q_proj_pcp:
             # Score local decode rows through the same causal prefill chunks.
             num_decodes = num_decode_tokens = 0
             num_prefills, num_prefill_tokens = num_reqs, num_tokens
@@ -1644,7 +1644,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     - query_start_loc[token_to_req + 1]
                 )
                 query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
-                if split.sequence_parallel:
+                if split.q_proj_pcp:
                     # Q and head weights already arrive in the local row order.
                     shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(

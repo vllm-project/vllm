@@ -428,11 +428,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 kv_cache_spec, mla_layer, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
-        self.use_sp_shardq = (
+        self.use_q_proj_pcp = (
             self.use_shardq
             and self.dcp_world_size == 1
             and all(
-                getattr(layers[name], "use_sp_shardq", False) for name in layer_names
+                getattr(layers[name], "use_q_proj_pcp", False) for name in layer_names
             )
         )
 
@@ -545,7 +545,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         shardq_split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
             )
             if self.use_shardq
             else None
@@ -1019,17 +1019,17 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
         dcp_size = parallel_config.decode_context_parallel_size
-        qp_size = parallel_config.for_group(
-            ParallelGroup.ATTENTION
-        ).prefill_context_parallel_size
+        attention = parallel_config.for_group(ParallelGroup.ATTENTION)
+        attention_pcp_size = attention.prefill_context_parallel_size
         indexer = parallel_config.for_group(ParallelGroup.INDEXER)
+        indexer_dcp_size = indexer.decode_context_parallel_size
         # The indexer follows this layer's split of the tokens.
-        dcp_sizes = {dcp_size, indexer.decode_context_parallel_size}
         if (
             parallel_config.prefill_context_parallel_size == 1
-            and qp_size > 1
-            and dcp_sizes != {1}
-            and not dcp_sizes == {qp_size} == {parallel_config.tensor_parallel_size}
+            and attention_pcp_size > 1
+            and max(dcp_size, indexer_dcp_size) > 1
+            and {attention_pcp_size, dcp_size, indexer_dcp_size}
+            != {parallel_config.tensor_parallel_size}
         ):
             raise ValueError(
                 "ShardQ with DCP currently requires pcp.attention, dcp and "
@@ -1045,7 +1045,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         # The attention layer decides whether to use ShardQ.
         self.use_shardq = (
             self.supports_shardq
-            and qp_size > 1
+            and attention_pcp_size > 1
             and (
                 dcp_size == 1
                 or (

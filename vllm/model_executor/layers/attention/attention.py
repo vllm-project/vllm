@@ -414,9 +414,9 @@ class Attention(nn.Module, AttentionLayerBase):
             self.attn_backend = attn_backend
         parallel_config = vllm_config.parallel_config
         q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-        replicates_q = q_tp < parallel_config.tensor_parallel_size
+        self.replicates_q = q_tp < parallel_config.tensor_parallel_size
         backend = self.attn_backend.get_name()
-        if replicates_q and (num_output_heads is None or backend != "FLASH_ATTN"):
+        if self.replicates_q and (num_output_heads is None or backend != "FLASH_ATTN"):
             raise ValueError(f"-tp.q_proj is not supported by this model on {backend}.")
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False

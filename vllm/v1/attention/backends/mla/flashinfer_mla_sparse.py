@@ -920,8 +920,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             return
         heads = self.num_heads * self.dcp_world_size
         # ShardQ uses all heads in the attention group for this rank's tokens.
-        qp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
-        shardq_heads = self.num_heads * qp_size
+        attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
+        shardq_heads = self.num_heads * attention_pcp_size
         # Plan (and compile) every row capacity before serving starts.
         if self.topk_indices_buffer is not None:
             for num_heads in {heads, shardq_heads} if self.use_shardq else {heads}:
@@ -940,7 +940,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         steps = [(max_tokens, heads)]
         if self.use_shardq:
-            rank_tokens = shardq_rank_tokens(vllm_config, max_tokens, qp_size)
+            rank_tokens = shardq_rank_tokens(
+                vllm_config, max_tokens, attention_pcp_size
+            )
             steps.append((rank_tokens, shardq_heads))
         peak = max(self._prims_ts_peak_bytes(*step) for step in steps)
         _ = torch.empty(peak, dtype=torch.uint8, device=current_platform.device_type)

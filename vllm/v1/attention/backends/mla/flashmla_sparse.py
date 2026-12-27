@@ -919,11 +919,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 prefill_query_heads, self.prefill_padding
             )
             if self.use_shardq and not self.fp8_use_mixed_batch:
-                world = get_pcp_group(ParallelGroup.ATTENTION).world_size
+                attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 padded_head_rows = max(
                     padded_head_rows,
-                    shardq_rank_tokens(vllm_config, max_tokens, world)
-                    * round_up(num_heads * world, self.prefill_padding),
+                    shardq_rank_tokens(vllm_config, max_tokens, attention_pcp_size)
+                    * round_up(num_heads * attention_pcp_size, self.prefill_padding),
                 )
             self.workspace_specs.extend(
                 (shape, torch.bfloat16)
@@ -946,12 +946,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 max_tokens, num_heads
             )
             if self.use_shardq:
-                world = get_pcp_group(ParallelGroup.ATTENTION).world_size
+                attention_pcp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 self.mixed_batch_profile_bytes = max(
                     self.mixed_batch_profile_bytes,
                     self._mixed_batch_peak_bytes(
-                        shardq_rank_tokens(vllm_config, max_tokens, world),
-                        num_heads * world,
+                        shardq_rank_tokens(vllm_config, max_tokens, attention_pcp_size),
+                        num_heads * attention_pcp_size,
                     ),
                 )
 

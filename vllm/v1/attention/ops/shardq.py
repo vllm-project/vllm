@@ -4,12 +4,12 @@
 
 TP shards Q by heads, so every rank runs the indexer for all tokens and the
 sparse-MLA kernel pads its few local heads. ShardQ gives each rank of
-the attention layers' PCP group, `qp` adjacent ranks of their TP group, a
+the attention layers' PCP group, `pcp` adjacent ranks of their TP group, a
 slice of the query tokens instead: the indexer scores only the rank's tokens,
-an all-to-all moves Q from [T, H / tp, D] to [T_rank, qp * H / tp, D], attention
+an all-to-all moves Q from [T, H / tp, D] to [T_rank, pcp * H / tp, D], attention
 runs over the replicated KV cache, and a second all-to-all restores
-[T, H / tp, D_v]. Tokens split zigzag: each request cuts into `2 * qp` chunks
-and rank `r` owns chunks `r` and `2 * qp - 1 - r`, which balances the causal
+[T, H / tp, D_v]. Tokens split zigzag: each request cuts into `2 * pcp` chunks
+and rank `r` owns chunks `r` and `2 * pcp - 1 - r`, which balances the causal
 work. With `-pcp.q_proj`, Q is already projected on contiguous token shards and
 only the output moves.
 
@@ -53,11 +53,11 @@ class ShardQMetadata:
     `num_decode_tokens` head-sharded decode tokens (ids relative to the first
     of them), and the forward_mqa metadata of this rank's tokens.
 
-    With `sequence_parallel`, hidden states and Q are split by `sp_shard`, so
+    With `q_proj_pcp`, hidden states and Q are split by `sp_shard`, so
     the shards are its contiguous ones and include the decodes.
     """
 
-    sequence_parallel: bool
+    q_proj_pcp: bool
     num_decode_tokens: int
     num_tokens_per_rank: list[int]
     # Every rank's tokens grouped by rank, where each group starts, and this
@@ -73,14 +73,14 @@ class ShardQMetadata:
     gathered_context: "DcpShardQContext | None" = None
 
 
-def can_use_sequence_parallel_shardq(
-    sequence_parallel: bool,
+def can_use_q_proj_pcp(
+    q_proj_pcp: bool,
     common_attn_metadata: CommonAttentionMetadata,
     compilation_config: "CompilationConfig",
     tp_size: int,
 ) -> bool:
     """Whether local SP projections match this step's attention layout."""
-    if not sequence_parallel:
+    if not q_proj_pcp:
         return False
     num_tokens = common_attn_metadata.num_actual_tokens
     capture_limit = (
@@ -104,7 +104,7 @@ def can_use_sequence_parallel_shardq(
 def build_shardq_split(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
-    sequence_parallel: bool = False,
+    q_proj_pcp: bool = False,
 ) -> ShardQMetadata | None:
     """This step's split over the attention PCP ranks of the tokens after the
     decodes (requests of at most `max_decode_query_len` tokens). None when
@@ -151,13 +151,13 @@ def build_shardq_split(
             return None
     group = get_pcp_group(ParallelGroup.ATTENTION)
     world, rank = group.world_size, group.rank_in_group
-    sequence_parallel = can_use_sequence_parallel_shardq(
-        sequence_parallel,
+    q_proj_pcp = can_use_q_proj_pcp(
+        q_proj_pcp,
         common_attn_metadata,
         vllm_config.compilation_config,
         world,
     )
-    if sequence_parallel:
+    if q_proj_pcp:
         # Match sp_shard's contiguous, equally padded input shards. Include
         # decode rows so the local projections never need remote hidden states.
         num_tokens = int(query_lens.sum())
@@ -184,7 +184,7 @@ def build_shardq_split(
     device = common_attn_metadata.query_start_loc.device
     token_ids = async_tensor_h2d(np.concatenate(rank_token_ids), device=device)
     return ShardQMetadata(
-        sequence_parallel=sequence_parallel,
+        q_proj_pcp=q_proj_pcp,
         num_decode_tokens=num_decode_tokens,
         num_tokens_per_rank=num_tokens_per_rank,
         token_ids=token_ids,
@@ -337,7 +337,7 @@ def shard_q(
     if isinstance(q, tuple):
         q = torch.cat(q, dim=-1)
     decode_q, q = q[: metadata.num_decode_tokens], q[metadata.num_decode_tokens :]
-    if metadata.sequence_parallel:
+    if metadata.q_proj_pcp:
         # Q was projected on this rank's token shard.
         return decode_q, q
     _, heads, dim = q.shape

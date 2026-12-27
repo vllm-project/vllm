@@ -830,7 +830,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             batch_size=batch_size,
             max_seqlen_q=max_query_len,
             max_seqlen_k=max_seq_len,
-            num_heads_q=self.dcp_num_heads_q,
+            num_heads_q=self.num_gathered_q_heads,
             num_heads_kv=self.num_heads_kv,
             headdim=self.headdim,
             cache_seqlens=seqlens,
@@ -922,12 +922,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
-        # DCP combines one output shard per rank, even when Q is replicated.
-        output_heads = {layer.num_output_heads for layer in layers.values()}
-        assert len(output_heads) <= 1
-        self.dcp_num_heads_q = (
-            output_heads.pop() if output_heads else self.num_heads_q
-        ) * self.dcp_world_size
+        # Replicated queries already hold every head in the DCP group.
+        replicates_q = any(layer.replicates_q for layer in layers.values())
+        self.num_gathered_q_heads = self.num_heads_q * (
+            1 if replicates_q else self.dcp_world_size
+        )
 
         # Fused draft decode reuses the captured metadata object across draft
         # steps. For DCP, build-time host-side decisions such as
@@ -1770,11 +1769,11 @@ class FlashAttentionImpl(AttentionImpl):
         # A query that already holds the DCP group's heads needs no gathering;
         # its local attention covers them all and keeps this rank's.
         num_heads = output.shape[1]
-        group_query = query.shape[1] != num_heads
-        heads = slice(self.dcp_rank * num_heads, (self.dcp_rank + 1) * num_heads)
+        replicates_q = query.shape[1] != num_heads
+        local_heads = slice(self.dcp_rank * num_heads, (self.dcp_rank + 1) * num_heads)
         has_context = attn_metadata.max_dcp_context_kv_len != 0
         dcp_out_workspaces = []
-        if has_context or group_query:
+        if has_context or replicates_q:
             dcp_out_spec = (
                 (
                     max(n, self._dcp_max_num_tokens),
@@ -1784,9 +1783,9 @@ class FlashAttentionImpl(AttentionImpl):
                 self._dcp_dtype,
             )
             dcp_out_workspaces = current_workspace_manager().get_simultaneous(
-                *[dcp_out_spec] * (has_context + group_query)
+                *[dcp_out_spec] * (has_context + replicates_q)
             )
-        local_out = dcp_out_workspaces[-1][:n] if group_query else output
+        local_out = dcp_out_workspaces[-1][:n] if replicates_q else output
         if not has_context:
             flash_attn_varlen_func(
                 q=query,
@@ -1812,12 +1811,12 @@ class FlashAttentionImpl(AttentionImpl):
                 num_splits=attn_metadata.max_num_splits,
                 s_aux=self.sinks,
             )
-            if group_query:
-                output.copy_(local_out[:, heads])
+            if replicates_q:
+                output.copy_(local_out[:, local_heads])
             return output
 
         query_across_dcp = (
-            query if group_query else get_dcp_group().all_gather(query, dim=1)
+            query if replicates_q else get_dcp_group().all_gather(query, dim=1)
         )
         sliding_window_size = (
             list(self.sliding_window) if self.sliding_window is not None else None
@@ -1931,9 +1930,9 @@ class FlashAttentionImpl(AttentionImpl):
             num_splits=attn_metadata.max_num_splits,
             s_aux=self.sinks,
         )
-        if group_query:
-            query_attn_out = query_attn_out[:, heads].contiguous()
-            query_lse = query_lse[heads].contiguous()
+        if replicates_q:
+            query_attn_out = query_attn_out[:, local_heads].contiguous()
+            query_lse = query_lse[local_heads].contiguous()
         assert context_attn_out_cor.shape == query_attn_out.shape
         assert context_lse_cor.shape == query_lse.shape
         merge_attn_states(

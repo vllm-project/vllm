@@ -123,11 +123,9 @@ class DeepseekV32Indexer(nn.Module):
         fuse_indexer_wk_weights_proj(self)
 
 
-def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
+def _uses_q_proj_pcp(metadata: "MLACommonMetadata | None") -> bool:
     shardq = getattr(metadata, "shardq", None)
-    if shardq is not None and shardq.sequence_parallel:
-        return shardq.local_token_ids.shape[0]
-    return None
+    return shardq is not None and shardq.q_proj_pcp
 
 
 class DeepseekV32Attention(MLAAttention):
@@ -235,13 +233,11 @@ class DeepseekV32Attention(MLAAttention):
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
         self.num_local_heads = num_local_heads
-        self.use_sp_shardq = (
-            get_pcp_group(ParallelGroup.Q_PROJ).world_size
-            != parallel_config.prefill_context_parallel_size
-            and self.use_shardq
+        self.use_q_proj_pcp = (
+            get_pcp_group(ParallelGroup.Q_PROJ).world_size > 1 and self.use_shardq
         )
         if indexer is not None:
-            indexer.k_cache.use_sp_shardq = self.use_sp_shardq
+            indexer.k_cache.use_q_proj_pcp = self.use_q_proj_pcp
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
@@ -284,7 +280,7 @@ class DeepseekV32Attention(MLAAttention):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.q_b_proj",
-            disable_tp=self.use_sp_shardq,
+            disable_tp=self.use_q_proj_pcp,
             tp_rank=q_group.rank_in_group,
             tp_size=q_group.world_size,
         )
@@ -327,7 +323,7 @@ class DeepseekV32Attention(MLAAttention):
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
-        if self.use_sp_shardq:
+        if self.use_q_proj_pcp:
             replace_parameter(
                 self,
                 "W_UK_T_sp",
@@ -344,10 +340,10 @@ class DeepseekV32Attention(MLAAttention):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         layer_attn_metadata, _, _, mla_slot = get_attention_context(self.layer_name)
-        sequence_parallel = _local_query_tokens(layer_attn_metadata) is not None
+        q_proj_pcp = _uses_q_proj_pcp(layer_attn_metadata)
         full_num_tokens = positions.shape[0]
         cache_positions = positions
-        if sequence_parallel:
+        if q_proj_pcp:
             positions = sp_shard(positions)
             if hidden_states.shape[0] == full_num_tokens:
                 hidden_states = sp_shard(hidden_states)
@@ -359,7 +355,7 @@ class DeepseekV32Attention(MLAAttention):
             kw = None
 
         # SP-MoE also shards one-token batches, whose row counts are equal.
-        if not sequence_parallel and (
+        if not q_proj_pcp and (
             self.sequence_parallel_moe or hidden_states.shape[0] < full_num_tokens
         ):
             # Gather the smaller replicated projections, keeping TP weights intact.
@@ -383,7 +379,7 @@ class DeepseekV32Attention(MLAAttention):
             index_k = None
             index_weights = None
 
-        if sequence_parallel:
+        if q_proj_pcp:
             # Gather compact projection outputs, then use the original fused
             # normalization/RoPE/cache writer on every rank. Keeping its FP32
             # intermediates in registers avoids an extra rounding before FP8.
@@ -396,7 +392,7 @@ class DeepseekV32Attention(MLAAttention):
             kv_c, k_pe = cache_parts[:2]
             index_k = cache_parts[2] if index_k is not None else None
 
-        num_tokens = full_num_tokens if sequence_parallel else qkv_lora.shape[0]
+        num_tokens = full_num_tokens if q_proj_pcp else qkv_lora.shape[0]
         output = torch.empty(
             (num_tokens, self.num_local_heads * self.v_head_dim),
             dtype=hidden_states.dtype,
@@ -413,7 +409,7 @@ class DeepseekV32Attention(MLAAttention):
         hisparse_cache = self.hisparse_cache
         self.impl.prepare_for_batch(layer_attn_metadata)
 
-        prepare_mqa_query = sequence_parallel or self._should_prepare_mqa_query(
+        prepare_mqa_query = q_proj_pcp or self._should_prepare_mqa_query(
             layer_attn_metadata, forward_context.cudagraph_runtime_mode
         )
         if self.indexer is not None and not self.skip_topk:
@@ -494,14 +490,14 @@ class DeepseekV32Attention(MLAAttention):
             )
 
         q = self.q_b_proj(q_c)[0].unflatten(-1, (-1, self.qk_head_dim))
-        weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
+        weight = self.W_UK_T_sp if q_proj_pcp else self.W_UK_T
         if self.dcp_q_replicate:
             # The prefill token exchange only takes this TP rank's heads.
             if getattr(layer_attn_metadata, "shardq", None) is not None:
                 q = self._local_query_heads(q)
             else:
                 weight = self.W_UK_T_dcp_qrep
-        if self.use_sp_shardq and not sequence_parallel:
+        if self.use_q_proj_pcp and not q_proj_pcp:
             start = get_tp_group().rank_in_group * self.num_local_heads
             q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
@@ -610,7 +606,8 @@ class DeepseekV32Attention(MLAAttention):
             output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
-        local_tokens = _local_query_tokens(attn_metadata)
+        shardq = attn_metadata.shardq
+        q_proj_pcp = _uses_q_proj_pcp(attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
 
         if self.use_pcp:
@@ -641,7 +638,7 @@ class DeepseekV32Attention(MLAAttention):
             output.zero_()
             return
 
-        if local_tokens is None and self._use_sparse_mha(attn_metadata):
+        if not q_proj_pcp and self._use_sparse_mha(attn_metadata):
             assert kv_c is not None and k_pe is not None
             mha_q_pe = (
                 ir.ops.rotary_embedding_query_only(
@@ -666,8 +663,11 @@ class DeepseekV32Attention(MLAAttention):
 
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
-        num_query_tokens = local_tokens if local_tokens is not None else num_actual
-        if self.dcp_q_replicate and attn_metadata.shardq is not None:
+        num_query_tokens = num_actual
+        if q_proj_pcp:
+            assert shardq is not None
+            num_query_tokens = len(shardq.local_token_ids)
+        if self.dcp_q_replicate and shardq is not None:
             # A captured projection holds the DCP group's heads for every batch.
             ql_nope = self._local_query_heads(ql_nope)
             mqa_q = self._local_query_heads(mqa_q)
