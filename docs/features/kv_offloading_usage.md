@@ -229,7 +229,7 @@ Enable it on **every** instance that shares a secondary tier. The canonical form
 Requirements and limitations:
 
 - Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
-- Tensor and pipeline parallelism only: prefill context parallelism (PCP) and decode context parallelism (DCP) are not supported.
+- Tensor and pipeline parallelism only: prefill context parallelism (PCP) and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the `PP × TP` grid. Secondary tiers require the entire `PP × TP` grid on one node (spreading PP stages across nodes fails at startup).
 - Packed and cross-layer KV cache layouts are not supported.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.
 - If `FSOffloadingSpec` wrote blocks with `canonical_layout: true` before it was rejected, give the `fs` tier a fresh `root_dir`. Those files hold a single worker's KV under canonical names, and the `fs` tier skips storing blocks whose files already exist.

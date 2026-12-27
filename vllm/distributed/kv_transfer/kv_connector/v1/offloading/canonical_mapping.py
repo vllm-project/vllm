@@ -447,10 +447,11 @@ def canonical_row(
     vllm_config: "VllmConfig", kv_cache_groups: Sequence[KVCacheGroup]
 ) -> tuple[int, ...]:
     """Canonical bytes per block of each slot of the CPU chunk row of the whole
-    model's offloaded KV cache groups. Slot i holds the i-th layer of every
-    group, as a chunk holds blocks of one group, and is as large as the
-    canonical page of its largest layer. Specs alone decide it, so the
-    scheduler and the workers of every pipeline stage derive the same row."""
+    model's offloaded KV cache groups. Slot i holds the i-th layer of each group
+    in `group.kv_cache_specs` order, as a chunk holds blocks of one group, and
+    is as large as the canonical page of its largest layer. Specs alone decide
+    it, so the scheduler and the workers of every pipeline stage derive the
+    same row."""
     ctx = _rank_context(vllm_config, rank=0)
     slot_sizes = [0] * max((len(g.kv_cache_specs) for g in kv_cache_groups), default=0)
     for group in kv_cache_groups:
