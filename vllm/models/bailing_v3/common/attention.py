@@ -8,11 +8,12 @@ import torch
 import torch.nn as nn
 from transformers.configuration_utils import PreTrainedConfig
 
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import yarn_get_mscale
 
+from ..csa import get_ling_csa_indexer_cls
 from .quantization import _is_block_fp8_config, _is_fp8_module_excluded
 
 
@@ -68,15 +70,25 @@ def _build_mla_rotary_embedding(
             "bailing_mrope_yarn" if rope_type == "yarn" else "bailing_mrope"
         )
 
+    max_position = getattr(config, "max_position_embeddings", 8192)
+    if (
+        getattr(config, "index_compress_ratio", 1) > 1
+        and rope_parameters
+        and rope_parameters.get("rope_type") == "bailing_mrope"
+    ):
+        max_position = 4 * max_position + 1
+
     return get_rope(
         head_size=head_size,
-        max_position=getattr(config, "max_position_embeddings", 8192),
+        max_position=max_position,
         is_neox_style=False,
         rope_parameters=rope_parameters,
     )
 
 
 class BailingMoeV3MLAAttention(nn.Module):
+    mla_attention_cls: type[MLAAttention] = MLAAttention
+
     def __init__(
         self,
         config: PreTrainedConfig,
@@ -84,6 +96,9 @@ class BailingMoeV3MLAAttention(nn.Module):
         layer_id: int = 0,
         prefix: str = "attention",
         cache_config: CacheConfig | None = None,
+        topk_indices_buffer: torch.Tensor | None = None,
+        index_group_builder=None,
+        is_dspark_draft: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -150,8 +165,10 @@ class BailingMoeV3MLAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.kv_b_proj",
         )
-        self.gated_attention_proj_granularity_type = getattr(
-            config, "gated_attention_proj_granularity_type", None
+        self.gated_attention_proj_granularity_type = (
+            "head_wise"
+            if is_dspark_draft
+            else getattr(config, "gated_attention_proj_granularity_type", None)
         )
         if self.gated_attention_proj_granularity_type == "head_wise":
             g_out = self.num_heads
@@ -203,7 +220,26 @@ class BailingMoeV3MLAAttention(nn.Module):
             config,
             head_size=self.qk_rope_head_dim,
         )
+        self.indexer = None
+        if not is_dspark_draft and getattr(config, "index_topk", None) is not None:
+            if getattr(config, "index_compress_ratio", 1) <= 1:
+                raise NotImplementedError(
+                    "Bailing sparse bring-up currently requires CSA"
+                )
+            if topk_indices_buffer is None or self.q_lora_rank is None:
+                raise ValueError(
+                    "Ling CSA requires shared top-k storage and q_lora_rank"
+                )
+            indexer_cls = get_ling_csa_indexer_cls()
+            self.indexer = indexer_cls(
+                get_current_vllm_config(),
+                config,
+                topk_indices_buffer,
+                f"{prefix}.indexer",
+                quant_config,
+            )
         mla_modules = MLAModules(
+            mla_attention_cls=self.mla_attention_cls,
             kv_a_layernorm=self.kv_a_layernorm,
             kv_b_proj=self.kv_b_proj,
             rotary_emb=self.rotary_emb,
@@ -213,9 +249,10 @@ class BailingMoeV3MLAAttention(nn.Module):
             q_a_layernorm=self.q_a_layernorm,
             q_b_proj=self.q_b_proj,
             q_proj=self.q_proj,
-            indexer=None,
-            is_sparse=False,
-            topk_indices_buffer=None,
+            indexer=self.indexer,
+            is_sparse=self.indexer is not None,
+            topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
         self.mla_attn = MultiHeadLatentAttentionWrapper(
             self.hidden_size,
@@ -230,7 +267,9 @@ class BailingMoeV3MLAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
+            non_causal_multi_token_decode=is_dspark_draft,
         )
+        self.layer_name = self.mla_attn.mla_attn.layer_name
 
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor):
         attn_out = self.mla_attn(positions, hidden_states, skip_o_proj=True)
