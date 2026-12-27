@@ -550,7 +550,13 @@ def test_pooling(
 ):
     model = get_model(arch)
 
-    vllm_kwargs = dict(max_model_len=None, model_impl="transformers")
+    vllm_kwargs = dict(
+        max_model_len=None,
+        model_impl="transformers",
+        # `vllm_runner` only captures CUDA graphs for 4 tokens by default,
+        # which none of the prompts would replay
+        compilation_config={"cudagraph_capture_sizes": [32, 256]},
+    )
 
     hf_kwargs = dict()
     if arch == "TransformersEmbeddingModel":
