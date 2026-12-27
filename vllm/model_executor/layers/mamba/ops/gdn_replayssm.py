@@ -867,6 +867,7 @@ def gdn_replayssm_materialize(
     head_k_dim: int,
     head_v_dim: int,
     ring_buffer_len: int,
+    logical_window: int | None = None,
     pad_slot_id: int = NULL_BLOCK_ID,
 ) -> None:
     """Publish canonical prefix states for every GDN layer in one launch.
@@ -874,13 +875,16 @@ def gdn_replayssm_materialize(
     The tables hold one base pointer and slot stride (in elements) per layer;
     `src_slots`/`dst_slots` are `[layers, max_num_reqs]`; the first
     `num_reqs` entries of `active_request_indices` select requests (`-1`
-    skips); `replay_prefix_len[req]` rows from `ring_start[req]` are folded.
+    skips); `replay_prefix_len[req]` rows from `ring_start[req]` are folded
+    and must not exceed `logical_window` (defaults to `ring_buffer_len`).
     The grid does not depend on how many requests are active, which only the
     GPU knows.
     """
     num_layers, max_num_reqs = src_slots.shape
     assert 0 <= num_reqs <= max_num_reqs
     assert num_reqs <= active_request_indices.shape[0]
+    max_prefix = ring_buffer_len if logical_window is None else logical_window
+    assert 1 <= max_prefix <= ring_buffer_len
     if num_reqs == 0 or num_layers == 0:
         return
     block_v = min(head_v_dim, 64)
@@ -916,7 +920,7 @@ def gdn_replayssm_materialize(
         MAX_NUM_REQS=max_num_reqs,
         ACTIVE_BLOCK=triton.next_power_of_2(max_num_reqs),
         R=ring_buffer_len,
-        BH=max(triton.next_power_of_2(ring_buffer_len), 16),
+        BH=max(triton.next_power_of_2(max_prefix), 16),
         H=num_k_heads,
         HV=num_v_heads,
         K=head_k_dim,

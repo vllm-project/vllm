@@ -56,10 +56,12 @@ DTYPES = [
 ]
 
 
-def _materializer(mamba2, device, num_layers, state_dtype, ring_dtype, num_slots):
+def _materializer(
+    mamba2, device, num_layers, state_dtype, ring_dtype, num_slots, ring_len=9
+):
     """Random per-layer states and rings, and the launch that publishes into
     the states as a slot plan says."""
-    R, H, HV, K, V = 9, 2, 4, 128, 128  # GDN
+    R, H, HV, K, V = ring_len, 2, 4, 128, 128  # GDN
     NH, D, NG, N = 8, 24, 2, 48  # Mamba2
     if mamba2:
         shapes = ((NH, D, N), (NH, R, D), (NG, R, N))
@@ -82,7 +84,7 @@ def _materializer(mamba2, device, num_layers, state_dtype, ring_dtype, num_slots
             [-torch.rand(num_slots, HV, R, device=device) for _ in range(num_layers)],
         ]
 
-    def launch(states, *plan, num_reqs):
+    def launch(states, *plan, num_reqs, logical_window=None):
         tables = [
             t
             for c in (states, *rings)
@@ -115,6 +117,7 @@ def _materializer(mamba2, device, num_layers, state_dtype, ring_dtype, num_slots
                 head_k_dim=K,
                 head_v_dim=V,
                 ring_buffer_len=R,
+                logical_window=logical_window,
             )
 
     return states, launch
@@ -254,3 +257,85 @@ def test_materialize_layer_count_compiles_nothing(mamba2):
             sum(len(cache[0]) for cache in kernel.device_caches.values())
         )
     assert num_compiled == num_compiled[:1] * 4
+
+
+@pytest.mark.parametrize(
+    "logical_window,ring_len,state_dtype,ring_dtype",
+    [
+        (16, 20, torch.bfloat16, torch.bfloat16),
+        (16, 24, torch.bfloat16, torch.bfloat16),
+        (32, 36, torch.bfloat16, torch.bfloat16),
+        (32, 40, torch.bfloat16, torch.bfloat16),
+        (16, 20, torch.float32, torch.float32),
+        (32, 36, torch.bfloat16, torch.float32),
+    ],
+)
+def test_gdn_materialize_logical_window_matches_ring_buffer_len(
+    logical_window, ring_len, state_dtype, ring_dtype
+):
+    """Sizing BH by `logical_window` (< `ring_buffer_len`) must match the
+    ring-sized BH bit-for-bit, including `prefix_len == logical_window` and
+    wraparound across `ring_buffer_len`."""
+    set_random_seed(0)
+    device = current_platform.device_type
+    states, launch = _materializer(
+        False, device, NUM_LAYERS, state_dtype, ring_dtype, NUM_SLOTS, ring_len=ring_len
+    )
+    src, dst, _, _ = _plan(device, ring_len)
+    # Exercise wraparound near ring_len - 1 and prefix lengths up to logical_window.
+    ring_start = torch.tensor(
+        [(ring_len - 1 - i) % ring_len for i in range(MAX_NUM_REQS)],
+        device=device,
+        dtype=torch.int32,
+    )
+    prefix_vals = [
+        0,
+        1,
+        logical_window - 1,
+        logical_window,
+        logical_window,
+        logical_window // 2,
+    ]
+    prefix_len = torch.tensor(
+        [prefix_vals[i % len(prefix_vals)] for i in range(MAX_NUM_REQS)],
+        device=device,
+        dtype=torch.int32,
+    )
+    active = torch.arange(MAX_NUM_REQS, device=device, dtype=torch.int32)
+    active[2] = -1
+    reference = [s.clone() for s in states]
+    launch(
+        reference,
+        src,
+        dst,
+        ring_start,
+        prefix_len,
+        active,
+        num_reqs=MAX_NUM_REQS,
+        logical_window=None,
+    )
+    launch(
+        states,
+        src,
+        dst,
+        ring_start,
+        prefix_len,
+        active,
+        num_reqs=MAX_NUM_REQS,
+        logical_window=logical_window,
+    )
+    for new, ref in zip(states, reference):
+        assert torch.equal(new, ref)
+
+    for bad_window in (0, ring_len + 1):
+        with pytest.raises(AssertionError):
+            launch(
+                states,
+                src,
+                dst,
+                ring_start,
+                prefix_len,
+                active,
+                num_reqs=MAX_NUM_REQS,
+                logical_window=bad_window,
+            )
