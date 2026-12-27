@@ -41,7 +41,8 @@ Native offload core
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
-| `ManagerProcessClient` | A child process that runs one `OffloadingManager`, and the ordered channel to it. Never blocks a scheduler step. | Cache state, what a call means for a request. |
+| `ManagerProcessClient` | One scheduler's ordered call channel and pending replies. Owns the child only in private mode. | Cache state, what a call means for a request. |
+| `SharedManagerProcess` | Lifetime of a child serving a fixed set of manager views, one per scheduler endpoint. | Request state, slot allocation. |
 | CPU pool client (`cpu/pool.py`) | One scheduler's request IDs and live plans. All clients share one CPU manager and lock. | Chunk ownership, worker transfers, pool reset. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
@@ -61,6 +62,8 @@ Native offload core
    The tier-poll thread may invoke the connector's in-process `refresh_request`
    only when every readable secondary tier opts into off-thread polling; that
    call holds the manager lock and must never cross a process boundary.
+   A manager child takes one call per ready channel per round. It takes the
+   view's lock only for the local call and releases it before replying.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.

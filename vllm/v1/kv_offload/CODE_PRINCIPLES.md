@@ -129,6 +129,8 @@ together.
 - Clean up on every path: join threads, await futures, close resources. Shutdown
   is idempotent.
 - Every queue or buffer has a bound and a defined behavior at the bound.
+- Limit outstanding manager calls per client. Drain transfer reports before
+  closing its channel. Only the launcher can stop a shared manager process.
 
 ## Tests
 

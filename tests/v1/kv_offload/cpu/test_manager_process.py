@@ -8,8 +8,9 @@ import signal
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -29,7 +30,9 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadingManager,
     OffloadKey,
+    PrepareStoreOutput,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StepResult,
     StoreTrigger,
@@ -39,9 +42,12 @@ from vllm.v1.kv_offload.cpu import manager_process
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.manager_process import (
+    ManagerEndpoint,
     ManagerProcessClient,
     ManagerProcessError,
+    SharedManagerProcess,
 )
+from vllm.v1.kv_offload.cpu.pool import create_cpu_offloading_clients
 
 _R = TypeVar("_R")
 
@@ -56,12 +62,15 @@ StartClient = Callable[[Callable[[], OffloadingManager]], ManagerProcessClient]
 class _GatedManager(CPUOffloadingManager):
     """Its lookups wait until the test opens the gate."""
 
-    def __init__(self, gate: Event):
+    def __init__(self, gate: Event, entered: Event | None = None):
         super().__init__(num_chunks=1)
         self._gate = gate
+        self._entered = entered
 
     @override
     def lookup(self, *args, **kwargs) -> Sequence[LookupResult]:
+        if self._entered is not None:
+            self._entered.set()
         assert self._gate.wait(_TIMEOUT_S)
         return super().lookup(*args, **kwargs)
 
@@ -242,6 +251,201 @@ def can_store(client: ManagerProcessClient, key: OffloadKey) -> bool:
     )
     assert output is not None
     return output.keys_to_store == [key]
+
+
+@contextmanager
+def shared_clients(
+    make_managers: Callable[[], Sequence[OffloadingManager]],
+) -> Generator[tuple[ManagerProcessClient, ManagerProcessClient], None, None]:
+    with ExitStack() as cleanup:
+        group = SharedManagerProcess(2, make_managers)
+        cleanup.callback(group.shutdown)
+        first, second = group.endpoints
+        a = ManagerProcessClient(first)
+        cleanup.callback(a.shutdown)
+        b = ManagerProcessClient(second)
+        cleanup.callback(b.shutdown)
+        yield a, b
+
+
+_one_slot = partial(create_cpu_offloading_clients, num_clients=2, num_chunks=1)
+
+
+def _offer(
+    client: ManagerProcessClient, ctx: ReqContext, key: OffloadKey
+) -> PrepareStoreOutput:
+    offer = client.submit(
+        OffloadingManager.prepare_store, [key], [16], ctx, trigger=_ON_COMPUTE
+    )
+    result = result_of(client, offer)
+    assert result is not None
+    return result
+
+
+def _publish_in_peer(endpoint: ManagerEndpoint) -> None:
+    client = ManagerProcessClient(endpoint)
+    try:
+        ctx = ReqContext("same")
+        client.submit(OffloadingManager.on_new_request, ctx)
+        assert _offer(client, ctx, _A).keys_to_store == [_A]
+        # Close without polling the final call. It must arrive before shutdown.
+        transfer = CompletedTransfer([_A], [16], ctx, _ON_COMPUTE)
+        client.submit(OffloadingManager.on_step_end, StepEndContext([transfer]))
+    finally:
+        client.shutdown()
+
+
+def test_shared_manager_serves_clients_in_different_processes():
+    with ExitStack() as cleanup:
+        group = SharedManagerProcess(2, _one_slot)
+        cleanup.callback(group.shutdown)
+        reader, writer = group.endpoints
+        client = ManagerProcessClient(reader)
+        cleanup.callback(client.shutdown)
+        ctx = ReqContext("same")
+        client.submit(OffloadingManager.on_new_request, ctx)
+        run_in_process(partial(_publish_in_peer, writer))
+        hit = client.submit(OffloadingManager.lookup, [_A], ctx)
+        assert list(result_of(client, hit)) == [LookupResult.HIT]
+        commit = client.submit(OffloadingManager.commit_hits, [_A], [16], ctx)
+        hits = result_of(client, commit)
+        assert hits is not None and hits.readable
+        load = client.submit(OffloadingManager.prepare_load, [_A], [16], ctx)
+        spec = result_of(client, load)
+        assert isinstance(spec, CPULoadStoreSpec) and spec.chunk_ids.tolist() == [0]
+        complete(client, CompletedTransfer([_A], [16], ctx, None))
+        assert _offer(client, ctx, _B).evicted_keys == [_A]
+
+
+def test_shared_manager_keeps_peer_pins_through_an_empty_step_and_finish():
+    with shared_clients(_one_slot) as (a, b):
+        ctx = ReqContext("same")
+        store(a, _A, ctx)
+        b.submit(OffloadingManager.on_new_request, ctx)
+        commit = a.submit(OffloadingManager.commit_hits, [_A], [16], ctx)
+        assert result_of(a, commit) is not None
+        b.submit(OffloadingManager.on_schedule_end, ScheduleEndContext((), (), ()))
+        b.submit(OffloadingManager.on_request_finished, ctx)
+        b.submit(OffloadingManager.on_new_request, ctx)
+        assert _offer(b, ctx, _B).keys_to_retry == [_B]
+        a.shutdown()
+        assert _offer(b, ctx, _B).keys_to_store == [_B]
+
+
+def test_shared_manager_reserves_completion_and_cancel_capacity_per_client():
+    with shared_clients(_one_slot) as (a, b):
+        ctx = ReqContext("same")
+        for client in (a, b):
+            client.submit(OffloadingManager.on_new_request, ctx)
+        assert _offer(a, ctx, _A).keys_to_store == [_A]
+        while a.try_submit(OffloadingManager.lookup, [_A], ctx) is not None:
+            pass
+        peer = b.try_submit(OffloadingManager.lookup, [_A], ctx)
+        assert peer is not None
+        assert list(result_of(b, peer)) == [LookupResult.HIT_PENDING]
+        assert _offer(b, ctx, _A).keys_to_store == []
+        transfer = CompletedTransfer([_A], [16], ctx, _ON_COMPUTE)
+        a.submit(OffloadingManager.on_step_end, StepEndContext([transfer]))
+        commit = a.submit(OffloadingManager.commit_hits, [_A], [16], ctx)
+        finish = a.submit(OffloadingManager.on_request_finished, ctx)
+        result_of(a, finish)
+        assert commit.result(timeout=0) is not None
+        assert _offer(b, ctx, _B).evicted_keys == [_A]
+
+
+def _gated_pair(gate: Event, entered: Event) -> list[OffloadingManager]:
+    return [_GatedManager(gate, entered), CPUOffloadingManager(1)]
+
+
+def test_shared_manager_accepts_calls_while_the_child_is_busy():
+    ctx = multiprocessing.get_context("spawn")
+    gate, entered = ctx.Event(), ctx.Event()
+    with shared_clients(partial(_gated_pair, gate, entered)) as (a, b):
+        try:
+            lookup = a.submit(OffloadingManager.lookup, [_A], ReqContext("a"))
+            assert entered.wait(_TIMEOUT_S)
+            a.poll()
+            assert not lookup.done()
+            other = b.submit(OffloadingManager.config_info)
+            b.poll()
+            assert not other.done()
+        finally:
+            gate.set()
+        assert result_of(b, other) == [{}]
+        assert list(result_of(a, lookup)) == [LookupResult.MISS]
+
+
+def test_shared_manager_rejects_reset_without_disrupting_peers():
+    with shared_clients(_one_slot) as (a, b):
+        ctx = ReqContext("writer")
+        store(a, _A, ctx)
+        with pytest.raises(RuntimeError, match="cannot reset"):
+            b.submit(OffloadingManager.reset_cache)
+        for client in (a, b):
+            lookup = client.submit(OffloadingManager.lookup, [_A], ctx)
+            assert list(result_of(client, lookup)) == [LookupResult.HIT]
+
+
+def test_shared_manager_failure_reaches_an_idle_peer():
+    with shared_clients(_one_slot) as (a, b):
+        ctx = ReqContext("missing")
+        a.submit(OffloadingManager.on_new_request, ctx)
+        load = a.submit(OffloadingManager.prepare_load, [_A], [16], ctx)
+        with pytest.raises(ManagerProcessError, match="not found in cache"):
+            result_of(a, load)
+
+        def poll_peer() -> bool:
+            b.poll()
+            return False
+
+        with pytest.raises(ManagerProcessError, match="not found in cache"):
+            wait_until(poll_peer)
+        with pytest.raises(ManagerProcessError, match="not found in cache"):
+            b.submit(OffloadingManager.config_info)
+
+
+def test_shared_manager_exit_fails_pending_calls_on_both_channels():
+    ctx = multiprocessing.get_context("spawn")
+    gate, entered = ctx.Event(), ctx.Event()
+    with shared_clients(partial(_gated_pair, gate, entered)) as (a, b):
+        first = a.submit(OffloadingManager.lookup, [_A], ReqContext("a"))
+        assert entered.wait(_TIMEOUT_S)
+        second = b.submit(OffloadingManager.config_info)
+        child = client_process()
+        child.kill()
+        child.join(_TIMEOUT_S)
+        for client, call in ((a, first), (b, second)):
+            with pytest.raises(ManagerProcessError, match="exited"):
+                client.poll()
+            with pytest.raises(ManagerProcessError, match="exited"):
+                call.result(timeout=0)
+
+
+def _recording_pair(path: Path) -> list[OffloadingManager]:
+    return [_RecordingManager(path / name) for name in ("a", "b")]
+
+
+def test_shared_manager_closes_only_the_departing_view(tmp_path):
+    with shared_clients(partial(_recording_pair, tmp_path)) as (a, b):
+        a.submit(OffloadingManager.on_workers_ready)
+        a.shutdown()
+        assert (tmp_path / "a").read_text().split() == ["on_workers_ready", "shutdown"]
+        assert not (tmp_path / "b").exists()
+        b.submit(OffloadingManager.on_workers_ready)
+    for name in ("a", "b"):
+        assert (tmp_path / name).read_text().split() == ["on_workers_ready", "shutdown"]
+
+
+def test_shared_manager_startup_failure_before_all_clients_join():
+    others = set(multiprocessing.active_children())
+    group = SharedManagerProcess(3, _one_slot)
+    try:
+        with pytest.raises(ManagerProcessError, match="Expected 3 managers, got 2"):
+            ManagerProcessClient(group.endpoints[1])
+    finally:
+        group.shutdown()
+        group.shutdown()
+    assert set(multiprocessing.active_children()) == others
 
 
 def test_chunk_is_stored_loaded_and_evicted_in_the_child(start_client):

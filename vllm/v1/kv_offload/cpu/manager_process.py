@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runs an OffloadingManager in a child process.
 
-The client is the only caller of the manager. One ordered channel carries the
-calls, and the child serves them one at a time, so the manager sees the calls in
-the order they were submitted and the replies come back in the same order.
+Each client has its own ordered channel. The child serves one call per
+ready channel per round. Replies on a channel follow submission order.
 """
 
 import inspect
@@ -15,9 +14,12 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass
+from functools import partial
+from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.util import Finalize
 from types import GenericAlias
@@ -65,7 +67,7 @@ _MAX_CALLS = 65536
 # First frame of a message to the client.
 _OK = b"ok"
 _ERROR = b"error"
-# Sent in place of a method name to end the child.
+# Close this channel after its preceding calls.
 _STOP = b"stop"
 
 # The interface leaves the spec class open, but a decoder has to know it.
@@ -106,20 +108,109 @@ def _make_codecs() -> dict[str, _MethodCodec]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class ManagerEndpoint:
+    """Pass one endpoint to each scheduler at process creation."""
+
+    address: str
+    # EOF signals child exit to all clients. No client consumes the signal.
+    monitor: Connection
+
+
+class SharedManagerProcess:
+    """Own a fixed set of manager views in one child, independent of its clients.
+
+    The picklable factory builds one view per endpoint in the child. Pass
+    each endpoint to exactly one ManagerProcessClient. The launcher shuts
+    down the group after all clients have drained and closed.
+    """
+
+    def __init__(
+        self,
+        num_clients: int,
+        make_managers: Callable[[], Sequence[OffloadingManager]],
+    ) -> None:
+        if num_clients < 1:
+            raise ValueError(f"num_clients must be positive, got {num_clients}")
+        addresses = [get_open_zmq_ipc_path() for _ in range(num_clients)]
+        # The launcher signals group shutdown. Clients only watch for EOF.
+        self._monitor, control = multiprocessing.Pipe()
+        self.endpoints = tuple(
+            ManagerEndpoint(path, self._monitor) for path in addresses
+        )
+        self._process = _manager_process(addresses, make_managers, control)
+        try:
+            self._process.start()
+        except BaseException:
+            self._monitor.close()
+            raise
+        finally:
+            control.close()
+        self._finalizer = Finalize(None, self.shutdown, exitpriority=0)
+
+    def shutdown(self) -> None:
+        if self._monitor.closed:
+            return
+        self._finalizer.cancel()
+        try:
+            with suppress(OSError):
+                self._monitor.send_bytes(_STOP)
+        finally:
+            self._monitor.close()
+            _stop_process(self._process, _SHUTDOWN_TIMEOUT_S)
+
+
+def _single_manager(
+    make_manager: Callable[[], OffloadingManager],
+) -> list[OffloadingManager]:
+    return [make_manager()]
+
+
+def _manager_process(
+    addresses: list[str],
+    make_managers: Callable[[], Sequence[OffloadingManager]],
+    control: Connection | None = None,
+) -> BaseProcess:
+    # Spawn so the child inherits no device state, locks or memory.
+    return multiprocessing.get_context("spawn").Process(
+        target=_run_manager,
+        name=_PROCESS_NAME,
+        args=(addresses, make_managers, get_logging_config(), control),
+        daemon=True,
+    )
+
+
+def _stop_process(process: BaseProcess, timeout: float) -> int | None:
+    if process.pid is None:
+        return None
+    process.join(timeout)
+    exitcode = process.exitcode
+    if exitcode is None:
+        if timeout:
+            logger.warning(
+                "The offloading manager process did not shut down within "
+                "%.0f seconds; killing it",
+                timeout,
+            )
+        process.kill()
+        process.join()
+    process.close()
+    return exitcode
+
+
 class ManagerProcessClient:
-    """Starts a manager in a child process and calls it without waiting.
+    """Make ordered, nonblocking calls to one manager in a child process.
 
     Every method must be called from one thread. Only the constructor and
     shutdown() block.
     """
 
-    def __init__(self, make_manager: Callable[[], OffloadingManager]):
-        """Start the child and wait until it has built the manager.
+    def __init__(
+        self, make_manager: Callable[[], OffloadingManager] | ManagerEndpoint
+    ) -> None:
+        """Start a private manager from a picklable factory or join a shared one.
 
-        Args:
-            make_manager: builds the manager in the child, so it must be picklable.
-                The manager's specs must be CPULoadStoreSpec.
-
+        The manager's specs must be CPULoadStoreSpec.
         """
         self._codecs = _make_codecs()
         self._encoder = _Encoder()
@@ -132,22 +223,25 @@ class ManagerProcessClient:
         self._error: str | None = None
         self._shutdown_started = False
 
-        address = get_open_zmq_ipc_path()
-        # Spawned, so that the child holds no device state, locks or memory of
-        # this process.
-        self._process: BaseProcess = multiprocessing.get_context("spawn").Process(
-            target=_run_manager,
-            name=_PROCESS_NAME,
-            args=(address, make_manager, get_logging_config()),
-            daemon=True,
-        )
+        self._peer: BaseProcess | ManagerEndpoint
+        if isinstance(make_manager, ManagerEndpoint):
+            address = make_manager.address
+            self._peer = make_manager
+            if make_manager.monitor.closed:
+                self._fail("has already shut down")
+        else:
+            address = get_open_zmq_ipc_path()
+            self._peer = _manager_process(
+                [address], partial(_single_manager, make_manager)
+            )
         self._zmq_context = zmq.Context()
         try:
             self._socket: zmq.Socket = make_zmq_socket(
                 self._zmq_context, address, zmq.DEALER, bind=True, linger=0
             )
             try:
-                self._process.start()
+                if isinstance(self._peer, BaseProcess):
+                    self._peer.start()
                 self._wait_until_ready()
             finally:
                 # ZMQ leaves the file behind, and only the child connects to it.
@@ -157,18 +251,25 @@ class ManagerProcessClient:
             # The child ignores SIGTERM so the engine can drain requests.
             self._finalizer = Finalize(None, self.shutdown, exitpriority=0)
         except BaseException:
-            self._stop_process(timeout=0)
+            if isinstance(self._peer, BaseProcess):
+                _stop_process(self._peer, timeout=0)
+            self._zmq_context.destroy()
             raise
 
     def _wait_until_ready(self) -> None:
         poller = zmq.Poller()
         poller.register(self._socket, zmq.POLLIN)
-        poller.register(self._process.sentinel, zmq.POLLIN)
+        if isinstance(self._peer, BaseProcess):
+            poller.register(self._peer.sentinel, zmq.POLLIN)
+        else:
+            poller.register(self._peer.monitor.fileno(), zmq.POLLIN)
         ready = dict(poller.poll(_STARTUP_TIMEOUT_S * 1000))
         if self._socket in ready:
             self._receive()
         elif ready:
-            self._fail(f"exited with code {self._process.exitcode} during startup")
+            if isinstance(self._peer, BaseProcess):
+                self._fail(f"exited with code {self._peer.exitcode} during startup")
+            self._fail("exited during startup")
         else:
             self._fail(f"did not start within {_STARTUP_TIMEOUT_S:.0f} seconds")
 
@@ -189,6 +290,7 @@ class ManagerProcessClient:
 
         Raises:
             ManagerProcessError: the child failed or was shut down.
+            RuntimeError: an individual client requested a shared cache reset.
 
         """
         self._raise_if_ended()
@@ -200,6 +302,8 @@ class ManagerProcessClient:
                 self._fail(f"reached the limit of {_MAX_CALLS} pending calls")
         assert inspect.isfunction(method)
         name = method.__name__
+        if name == "reset_cache" and isinstance(self._peer, ManagerEndpoint):
+            raise RuntimeError("A single client cannot reset a shared CPU cache")
         codec = self._codecs[name]
         bound = codec.signature.bind(None, *args, **kwargs)
         bound.apply_defaults()
@@ -209,7 +313,9 @@ class ManagerProcessClient:
             self._socket.send_multipart(message, zmq.NOBLOCK)
         except zmq.Again:
             # A DEALER socket has no send limit here, so the child is gone.
-            self._fail(f"closed its connection, exit code {self._process.exitcode}")
+            if isinstance(self._peer, BaseProcess):
+                self._fail(f"closed its connection, exit code {self._peer.exitcode}")
+            self._fail("closed its connection")
         future: Future[_R] = Future()
         future.set_running_or_notify_cancel()
         if not self._calls:
@@ -237,11 +343,18 @@ class ManagerProcessClient:
 
         """
         self._raise_if_ended()
-        self._receive_available(len(self._calls))
+        # A peer can fail the shared manager even while this client is idle.
+        limit = len(self._calls)
+        if not limit and isinstance(self._peer, ManagerEndpoint):
+            limit = 1
+        self._receive_available(limit)
         if self._shutdown_started:
             return
-        if not self._process.is_alive():
-            self._fail(f"exited with code {self._process.exitcode}")
+        if isinstance(self._peer, ManagerEndpoint):
+            if self._peer.monitor.closed or self._peer.monitor.poll():
+                self._fail("exited while serving shared clients")
+        elif not self._peer.is_alive():
+            self._fail(f"exited with code {self._peer.exitcode}")
         if self._calls and time.monotonic() - self._waiting_since > _REPLY_TIMEOUT_S:
             self._fail(f"did not answer a call within {_REPLY_TIMEOUT_S:.0f} seconds")
 
@@ -291,7 +404,11 @@ class ManagerProcessClient:
         raise ManagerProcessError(self._error)
 
     def shutdown(self) -> None:
-        """Fail pending futures and give the child time to finish calls and exit."""
+        """Fail pending futures and let the child finish this channel's calls.
+
+        Queue all transfer completions before closing a shared client.
+        Closing releases plans but cannot establish that a transfer finished.
+        """
         if self._shutdown_started:
             return
         # Completing outstanding futures can call shutdown() again.
@@ -304,30 +421,43 @@ class ManagerProcessClient:
             if not failed:
                 self._end("was shut down")
         finally:
-            exitcode = self._stop_process(_SHUTDOWN_TIMEOUT_S)
-        if exitcode and not failed:
-            logger.warning(
-                "The offloading manager process exited with code %d during shutdown",
-                exitcode,
-            )
+            try:
+                if isinstance(self._peer, ManagerEndpoint):
+                    self._wait_for_close(self._peer.monitor)
+                else:
+                    exitcode = _stop_process(self._peer, _SHUTDOWN_TIMEOUT_S)
+                    if exitcode and not failed:
+                        logger.warning(
+                            "The offloading manager process exited with code %d "
+                            "during shutdown",
+                            exitcode,
+                        )
+            finally:
+                self._zmq_context.destroy()
 
-    def _stop_process(self, timeout: float) -> int | None:
-        exitcode = None
-        if self._process.pid is not None:
-            self._process.join(timeout)
-            exitcode = self._process.exitcode
-            if exitcode is None:
-                if timeout:
-                    logger.warning(
-                        "The offloading manager process did not shut down within "
-                        "%.0f seconds; killing it",
-                        timeout,
-                    )
-                self._process.kill()
-                self._process.join()
-            self._process.close()
-        self._zmq_context.destroy()
-        return exitcode
+    def _wait_for_close(self, monitor: Connection) -> None:
+        # Linger is zero. Keep this socket open until the peer has processed STOP.
+        if monitor.closed:
+            return
+        poller = zmq.Poller()
+        poller.register(self._socket, zmq.POLLIN)
+        poller.register(monitor.fileno(), zmq.POLLIN)
+        deadline = time.monotonic() + _SHUTDOWN_TIMEOUT_S
+        while (remaining := deadline - time.monotonic()) > 0:
+            ready = dict(poller.poll(int(remaining * 1000)))
+            if self._socket not in ready:
+                if ready:
+                    return
+                break
+            status, *frames = self._socket.recv_multipart()
+            if status == _STOP:
+                return
+            if status == _ERROR:
+                logger.warning(
+                    "Shared manager reported an error: %s", frames[0].decode()
+                )
+                return
+        logger.warning("The shared offloading manager did not acknowledge shutdown")
 
 
 def _exit_after_parent(parent: BaseProcess) -> None:
@@ -337,24 +467,11 @@ def _exit_after_parent(parent: BaseProcess) -> None:
     os._exit(1)
 
 
-def _receive_calls(
-    socket: zmq.Socket, parent_sentinel: int
-) -> Generator[tuple[str, list[bytes]]]:
-    """Yield each call until the client stops the child or its process is gone."""
-    poller = zmq.Poller()
-    poller.register(socket, zmq.POLLIN)
-    poller.register(parent_sentinel, zmq.POLLIN)
-    while parent_sentinel not in dict(poller.poll()):
-        name, *arguments = socket.recv_multipart()
-        if name == _STOP:
-            return
-        yield name.decode(), arguments
-
-
 def _run_manager(
-    address: str,
-    make_manager: Callable[[], OffloadingManager],
+    addresses: list[str],
+    make_managers: Callable[[], Sequence[OffloadingManager]],
     logging_config: "LoggingConfig | None",
+    control: Connection | None,
 ) -> None:
     # The engine may still be draining requests after a process group signal.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -368,40 +485,89 @@ def _run_manager(
     decorate_logs(_PROCESS_NAME)
     # Interpreter teardown can outlast the shutdown deadline, even on error.
     try:
-        _serve_manager(address, make_manager, parent.sentinel)
+        _serve_manager(addresses, make_managers, parent.sentinel, control)
     except Exception:
         traceback.print_exc()
         os._exit(1)
     os._exit(0)
 
 
+def _receive_calls(
+    sockets: Sequence[zmq.Socket], parent_sentinel: int, control: Connection | None
+) -> Iterator[tuple[zmq.Socket, bytes, list[bytes]]]:
+    """Take one call per ready client, leaving the launcher in charge of the group."""
+    poller = zmq.Poller()
+    poller.register(parent_sentinel, zmq.POLLIN)
+    if control is not None:
+        poller.register(control.fileno(), zmq.POLLIN)
+    for socket in sockets:
+        poller.register(socket, zmq.POLLIN)
+    while True:
+        for channel, _ in poller.poll():
+            if not isinstance(channel, zmq.Socket):
+                return
+            name, *arguments = channel.recv_multipart()
+            if name == _STOP:
+                if control is None:
+                    return
+                poller.unregister(channel)
+            yield channel, name, arguments
+
+
 def _serve_manager(
-    address: str, make_manager: Callable[[], OffloadingManager], parent_sentinel: int
+    addresses: list[str],
+    make_managers: Callable[[], Sequence[OffloadingManager]],
+    parent_sentinel: int,
+    control: Connection | None,
 ) -> None:
-    with (
-        zmq.Context() as context,
-        make_zmq_socket(context, address, zmq.DEALER, bind=False, linger=0) as socket,
-        ExitStack() as cleanup,
-    ):
-        calls = _receive_calls(socket, parent_sentinel)
+    with zmq.Context() as context, ExitStack() as cleanup:
+        sockets = [
+            cleanup.enter_context(
+                make_zmq_socket(context, address, zmq.DEALER, bind=False, linger=0)
+            )
+            for address in addresses
+        ]
+        calls = _receive_calls(sockets, parent_sentinel, control)
+        active: dict[zmq.Socket, OffloadingManager] = {}
         try:
-            # A plugin can register the cache policy that the manager uses.
             load_general_plugins()
-            manager = make_manager()
-            cleanup.callback(manager.shutdown)
+            managers = make_managers()
+            if len(managers) != len(sockets):
+                for manager in managers:
+                    cleanup.callback(manager.shutdown)
+                raise ValueError(
+                    f"Expected {len(sockets)} managers, got {len(managers)}"
+                )
+            active = dict(zip(sockets, managers, strict=True))
+            del managers
             codecs = _make_codecs()
             encoder = _Encoder()
-            socket.send(_OK)
-            for name, arguments in calls:
-                codec = codecs[name]
+            for socket in sockets:
+                socket.send(_OK)
+            for socket, name, arguments in calls:
+                if name == _STOP:
+                    active.pop(socket).shutdown()
+                    sockets.remove(socket)
+                    socket.send(_STOP)
+                    continue
+                manager = active[socket]
+                method = name.decode()
+                codec = codecs[method]
                 values = codec.arguments.decode(arguments)
                 with manager.lock:
-                    result = getattr(manager, name)(
+                    result = getattr(manager, method)(
                         **dict(zip(codec.parameters, values, strict=True))
                     )
                 socket.send_multipart([_OK, *encoder.encode(result)])
         except Exception:
-            socket.send_multipart([_ERROR, traceback.format_exc().encode()])
-            # Exiting now could drop the error before the client reads it.
-            for _ in calls:
-                pass
+            # Failure leaves the shared cache in an unknown state. Drain each
+            # channel until its client has seen the error or the launcher exits.
+            error = traceback.format_exc().encode()
+            for socket in sockets:
+                socket.send_multipart([_ERROR, error])
+            for socket, name, _ in calls:
+                if name == _STOP:
+                    socket.send(_STOP)
+        finally:
+            for manager in active.values():
+                cleanup.callback(manager.shutdown)
