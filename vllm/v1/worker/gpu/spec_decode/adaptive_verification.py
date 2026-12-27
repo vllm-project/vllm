@@ -186,17 +186,19 @@ def fit_verify_cost_model(
     for s in samples:
         by_size[s.num_target_tokens][s.num_kv_tokens].append(s.forward_ms)
     slopes = []
-    for by_kv in by_size.values():
+    slope_of: dict[int, float] = {}
+    for size, by_kv in by_size.items():
         if len(by_kv) < 2:
             continue
         lo, hi = min(by_kv), max(by_kv)
-        slopes.append(
-            (float(np.median(by_kv[hi])) - float(np.median(by_kv[lo]))) / (hi - lo)
-        )
+        slope = (float(np.median(by_kv[hi])) - float(np.median(by_kv[lo]))) / (hi - lo)
+        slopes.append(slope)
+        slope_of[size] = max(slope, 0.0)
     kv_ms = max(float(np.median(slopes)), 0.0) if slopes else 0.0
     dense_curve = []
     for size, by_kv in sorted(by_size.items()):
-        dense_ms = [ms - kv_ms * kv for kv, mss in by_kv.items() for ms in mss]
+        own = slope_of.get(size, kv_ms)
+        dense_ms = [ms - own * kv for kv, mss in by_kv.items() for ms in mss]
         dense_curve.append((size, float(np.median(dense_ms))))
     return dense_curve, kv_ms
 
@@ -453,16 +455,20 @@ class AdaptiveVerificationManager:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
-    def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
-        """Dummy-run kwargs whose step timings seed the cost tables.
-
-        Run these inside StepTimingCollector.collect(), then hand the block's
-        timings to set_initial_cost_curves."""
+    def batches_to_profile(
+        self,
+        capture_sizes: list[int],
+        *,
+        max_probe_reqs: int | None = None,
+        max_model_len: int | None = None,
+    ) -> Iterator[dict[str, int]]:
+        """Dummy-run kwargs whose step timings seed the cost tables."""
         max_num_tokens = self.req_states.max_num_batched_tokens
+        req_cap = self.req_states.max_num_reqs
+        if max_probe_reqs is not None:
+            req_cap = max(1, min(req_cap, max_probe_reqs))
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
-        # Also profile beyond the capture limit: real steps run there
-        # (piecewise/eager) and linear extrapolation badly underestimates
-        # them. These runs double as JIT warmup for the piecewise shapes.
+        # Also profile beyond the capture limit (piecewise/eager) and warm JIT.
         tail_sizes: set[int] = set()
         if size:
             tail_sizes.add(min(size + size // 2, max_num_tokens))
@@ -470,14 +476,20 @@ class AdaptiveVerificationManager:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
-        # The fewest requests that carry num_tokens, as when a decode batch
-        # verifies every draft: more requests would fold their KV reads into
-        # the per-token cost. Two context lengths separate the two costs.
-        long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
-        contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
+        # Fewest requests carrying num_tokens at two contexts separate KV cost.
         query_len = 1 + self.num_speculative_steps
+        long_ctx = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+        if max_model_len is not None:
+            long_ctx = min(long_ctx, max(0, max_model_len - query_len))
+        short_ctx = long_ctx // _PROFILE_SHORT_CONTEXT_FRACTION
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
+            num_reqs = min(-(-num_tokens // query_len), req_cap, num_tokens)
+            if max_model_len is not None:
+                max_ctx = max(0, max_model_len - -(-num_tokens // num_reqs))
+                lo, hi = min(short_ctx, max_ctx), min(long_ctx, max_ctx)
+                contexts = (lo,) if lo == hi else (lo, hi)
+            else:
+                contexts = (short_ctx, long_ctx)
             for context_len in contexts:
                 for _ in range(_PROFILE_REPLAYS):
                     yield {

@@ -1405,3 +1405,83 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         "init_runtime",
         "exit:runtime",
     ]
+
+
+@pytest.mark.parametrize("enable_ext", [True, False])
+def test_extensible_kv_cache_defers_av_profile_and_jit_monitor(
+    monkeypatch: pytest.MonkeyPatch, enable_ext: bool
+) -> None:
+    """When extensible KV cache is enabled, JIT monitoring waits until
+    `extend_kv_cache()` finishes deferred AV profiling against the final pool."""
+    from vllm.utils import jit_monitor
+
+    log: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True)
+    )
+    monkeypatch.setattr(gpu_worker, "PeakTracker", lambda device: Mock())
+    monkeypatch.setattr(gpu_worker, "kernel_warmup", lambda worker: None)
+    monkeypatch.setattr(gpu_worker, "warmup_kernels", lambda *args: None)
+    monkeypatch.setattr(
+        gpu_worker, "preserve_serving_state", lambda runner: nullcontext()
+    )
+    monkeypatch.setattr(gpu_worker, "run_kv_cache_sizing_warmup", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "freeze_gc_heap", lambda: None)
+    monkeypatch.setattr(gpu_worker, "maybe_attach_gc_debug_callback", lambda: None)
+    monkeypatch.setattr(gpu_worker, "set_random_seed", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "enable_gpu_sync_check", lambda: None)
+    monkeypatch.setattr(gpu_worker, "measure_kv_cache_blocks", lambda *a, **kw: 16)
+    monkeypatch.setattr(gpu_worker, "_min_across_ranks", lambda x: x)
+    monkeypatch.setattr(
+        gpu_worker, "extend_kv_cache", lambda *a, **kw: log.append("extend")
+    )
+    monkeypatch.setattr(jit_monitor, "activate", lambda **kw: log.append("jit_monitor"))
+
+    comp_cfg = SimpleNamespace(
+        mode=gpu_worker.CompilationMode.NONE,
+        compilation_time=0.0,
+        encoder_compilation_time=0.0,
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.vllm_config = SimpleNamespace(
+        compilation_config=comp_cfg,
+        kernel_config=SimpleNamespace(enable_jit_warmup=True),
+    )
+    worker.observability_config = SimpleNamespace(
+        jit_monitor_mode="error", jit_monitor_verbose=False
+    )
+    worker.cache_config = SimpleNamespace(
+        enable_extensible_kv_cache=enable_ext,
+        kv_cache_memory_bytes=None,
+        num_gpu_blocks=0,
+    )
+    worker.model_config = SimpleNamespace(enforce_eager=True, seed=0)
+    worker.parallel_config = SimpleNamespace(data_parallel_index=0)
+    worker.scheduler_config = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64)
+    worker.compilation_config = comp_cfg
+    worker.device = torch.device("cpu")
+    worker.init_free_memory = 1 << 30
+    worker.requested_memory = 1 << 28
+    worker._kv_cache_config = Mock()
+    worker.model_share_engine = None
+    worker.model_runner = SimpleNamespace(
+        model=None,
+        is_pooling_model=False,
+        maybe_remove_all_loras=lambda lora_config: None,
+        lora_config=None,
+        _dummy_run=lambda num_tokens, skip_eplb: (None, torch.zeros(num_tokens)),
+        _dummy_sampler_run=lambda hidden_states: None,
+        extensible_kv_cache=Mock(min_committed_blocks=1) if enable_ext else None,
+        adaptive_verification=object(),
+        profile_adaptive_verification=lambda: log.append(
+            f"profile_av:{worker.cache_config.num_gpu_blocks}"
+        ),
+    )
+
+    worker._compile_or_warm_up_model()
+    if enable_ext:
+        assert log == []
+        worker.extend_kv_cache(16)
+        assert log == ["extend", "profile_av:16", "jit_monitor"]
+    else:
+        assert log == ["jit_monitor"]
