@@ -29,7 +29,6 @@ from vllm.model_executor.models.encoder_cudagraph_utils import (
     Qwen2VLEncoderCudaGraphMixin,
 )
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
-from vllm.model_executor.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import (
     EncoderCudaGraphManager,
@@ -1190,9 +1189,6 @@ class _StubQwen2VLVisual:
     )
     input_norm = SimpleNamespace(input_dtype=None)
     rotary_pos_emb = SimpleNamespace(max_position_embeddings=8192)
-    # Read only by the Qwen2.5-VL override.
-    window_size, patch_size = 16, 2
-    get_encoder_cudagraph_max_window_seqs = MagicMock()
 
     def __init__(self):
         self.metadata_calls: list[tuple[list[list[int]], dict[str, Any]]] = []
@@ -1216,12 +1212,6 @@ class _Qwen2VLHost(Qwen2VLEncoderCudaGraphMixin):
 
     def get_max_frames_per_video(self) -> int:
         return 3
-
-
-class _Qwen2_5_VLHost(_Qwen2VLHost):
-    prepare_encoder_cudagraph_capture_inputs = (
-        Qwen2_5_VLForConditionalGeneration.prepare_encoder_cudagraph_capture_inputs
-    )
 
 
 @pytest.mark.parametrize(
@@ -1261,7 +1251,6 @@ class TestQwen2VLEncoderCudaGraphMixin:
         assert empty["video_grid_thw"] == []
         assert empty["pixel_values_videos"].shape == (0, 1)
 
-    @pytest.mark.parametrize("host_cls", [_Qwen2VLHost, _Qwen2_5_VLHost])
     @pytest.mark.parametrize(
         ("token_budget", "max_batch_size", "max_frames_per_batch", "widths"),
         [
@@ -1273,9 +1262,9 @@ class TestQwen2VLEncoderCudaGraphMixin:
         ],
     )
     def test_capture_buffers_match_budget(
-        self, host_cls, token_budget, max_batch_size, max_frames_per_batch, widths
+        self, token_budget, max_batch_size, max_frames_per_batch, widths
     ):
-        host = host_cls()
+        host = _Qwen2VLHost()
         values = host.prepare_encoder_cudagraph_capture_inputs(
             token_budget=token_budget,
             max_batch_size=max_batch_size,
@@ -1291,6 +1280,59 @@ class TestQwen2VLEncoderCudaGraphMixin:
         assert kwargs["max_seqlen_override"] == token_budget * 4
         assert values["pixel_values"].shape == (token_budget * 4, 12)
         assert list(values) == ["cu_seqlens", "pixel_values"]
+
+    @pytest.mark.parametrize(
+        ("token_budget", "max_batch_size", "max_frames_per_batch", "grid_thw"),
+        [
+            # A video with more frames than there are rows.
+            (80, 8, 32, [[20, 4, 4]]),
+            # Tiny images next to a long one need more windows than there are rows.
+            (160, 64, 0, [[1, 2, 2]] * 63 + [[1, 2, 194]]),
+            # One row of 10240 patches would exceed the rotary table.
+            (5120, 1, 0, [[1, 128, 160]]),
+        ],
+    )
+    def test_qwen2_5_vl_capture(
+        self, dist_init, token_budget, max_batch_size, max_frames_per_batch, grid_thw
+    ):
+        """Capture holds exactly the budget, and a batch that fills it replays."""
+        from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
+            Qwen2_5_VLVisionConfig,
+        )
+
+        from vllm.model_executor.models.qwen2_5_vl import (
+            Qwen2_5_VisionTransformer,
+            Qwen2_5_VLForConditionalGeneration,
+        )
+
+        model = object.__new__(Qwen2_5_VLForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.visual = Qwen2_5_VisionTransformer(
+            Qwen2_5_VLVisionConfig(
+                depth=1, hidden_size=64, intermediate_size=64, num_heads=2
+            )
+        )
+        captured = model.prepare_encoder_cudagraph_capture_inputs(
+            token_budget,
+            max_batch_size,
+            max_frames_per_batch,
+            torch.device("cpu"),
+            torch.float32,
+        ).values
+        assert captured["pixel_values"].shape[0] == token_budget * 4
+        # Baked into the graph, so they must cover one item using the full budget.
+        assert captured["max_seqlen_full"] == token_budget * 4
+        assert captured["max_seqlen_window"] == 64
+
+        num_patches = sum(t * h * w for t, h, w in grid_thw)
+        modality = "video" if max_frames_per_batch else "image"
+        pixels = "pixel_values_videos" if modality == "video" else "pixel_values"
+        replay = model.prepare_encoder_cudagraph_replay_buffers(
+            {pixels: torch.zeros(num_patches, 1176), f"{modality}_grid_thw": grid_thw},
+            max_batch_size,
+            max_frames_per_batch,
+        ).values
+        assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
 
 
 # ---------------------------------------------------------------------------
@@ -1738,6 +1780,11 @@ class TestInitInvariantValidation:
         mgr = self._make_mgr(max_mm_items=128, min_budget=64, max_budget=16384)
         assert mgr.max_batch_size == 128
         assert min(mgr.token_budgets) >= 128
+
+    def test_user_max_mm_items_above_max_budget(self):
+        mgr = self._make_mgr(max_mm_items=256, min_budget=64, max_budget=128)
+        assert mgr.max_batch_size == 128
+        assert mgr.token_budgets == [128]
 
     def test_user_max_mm_items_smaller_than_min_budget(self):
         # max_mm_items=2, model min=4 → budgets start at 4 (>= 2), OK

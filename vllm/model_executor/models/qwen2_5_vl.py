@@ -92,10 +92,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
-from .encoder_cudagraph_utils import (
-    Qwen2VLEncoderCudaGraphMixin,
-    get_capture_grid_thw,
-)
+from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin, get_capture_grid_thw
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle,
