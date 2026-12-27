@@ -303,6 +303,11 @@ def test_capture_uses_pcp_persistent_inputs():
     input_batch, _ = manager.prepare_inputs_for_capture_or_profile(dummy_batch)
 
     assert input_batch is not dummy_batch
+    # Capture slot mappings cover every PCP rank, so the layout is partitioned;
+    # the caller's batch (e.g. reused by a replicated draft) stays rank-local.
+    assert input_batch.pcp is not None
+    assert input_batch.pcp.global_query_lens_np is None
+    assert dummy_batch.pcp is None
     assert input_batch.req_ids == dummy_batch.req_ids
     for name in ("input_ids", "positions", "is_padding", "query_start_loc", "seq_lens"):
         actual = getattr(input_batch, name)
@@ -349,6 +354,9 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
         is_padding=not is_profile,
         is_prefill=partitioned,
     )
+    assert dummy.positions.tolist() == (
+        [0, 1, 0, 1, 2, 0, 1, 2] if partitioned else [0] * 8
+    )
     assert dummy.prefill_len_np.tolist() == ([2, 3, 3] if partitioned else [0, 0, 0])
     assert not dummy.num_computed_prefill_tokens_np.any()
     assert dummy.is_prefilling_np.tolist() == [partitioned] * 3
@@ -364,7 +372,11 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
     batch, state = manager.prepare_inputs_for_capture_or_profile(
         dummy, _profile_desc(dummy), dp_state
     )
-    assert (batch.pcp is not None) is partitioned
+    # Unsharded dummy/capture batches still use PCP-gathered dummy slot
+    # mappings (`pcp is not None`), while only sharded profiles carry a global
+    # batch to restore after the forward.
+    assert batch.pcp is not None
+    assert (batch.pcp.global_num_tokens is not None) is partitioned
     for name in ("input_ids", "positions", "query_start_loc", "seq_lens"):
         assert (
             getattr(batch, name).data_ptr()
@@ -389,6 +401,30 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
             2 * dummy.num_tokens if moe_gathers_tokens else dummy.num_tokens
         )
         assert batch.is_padding.shape[0] == expected_is_padding
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_make_dummy_is_prefill_contract(is_prefill: bool):
+    """Dummy prefill/decode batches set consistent state and zero padded tails."""
+    buffers = InputBuffers(8, 8, torch.device("cpu"))
+    buffers.positions.fill_(99)
+    batch = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=8,
+        input_buffers=buffers,
+        uniform_token_count=3,
+        is_prefill=is_prefill,
+    )
+    assert (batch.num_reqs, batch.num_reqs_after_padding) == (2, 8)
+    assert (batch.num_tokens, batch.num_tokens_after_padding) == (6, 8)
+    assert batch.positions.tolist() == (
+        [0, 1, 2, 0, 1, 2, 0, 0] if is_prefill else [0] * 8
+    )
+    assert batch.prefill_len_np.tolist() == ([3, 3] if is_prefill else [0, 0])
+    assert not np.shares_memory(batch.prefill_len_np, batch.num_scheduled_tokens)
+    assert batch.is_prefilling_np.tolist() == [is_prefill, is_prefill]
+    assert batch.has_prefill is is_prefill
+    assert batch.decode_graph_eligible is not is_prefill
 
 
 @pytest.mark.parametrize("pcp_rank", [0, 1])
@@ -423,6 +459,45 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
     expected = ([0, 3, 4, 7], [1, 2, 5, 6])[pcp_rank]
     assert batch.num_tokens == 4
     assert batch.input_ids.tolist() == expected
+    expected_pos = ([0, 3, 0, 3], [1, 2, 1, 2])[pcp_rank]
+    assert batch.positions.tolist() == expected_pos
+    assert (
+        batch.seq_lens[: batch.num_reqs].tolist()
+        == ([1, 4, 1, 4], [2, 3, 2, 3])[pcp_rank]
+    )
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_dummy_prefill_positions_preserve_seq_lens(monkeypatch, pcp_rank):
+    """Sharded dummy prefills set positions so PCP seq_lens >= query_lens."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=32,
+    )
+    dummy = InputBatch.make_dummy(
+        num_reqs=3,
+        num_tokens=20,
+        input_buffers=InputBuffers(4, 32, torch.device("cpu")),
+        max_query_len=8,
+        is_padding=False,
+        is_prefill=True,
+    )
+    assert dummy.positions.tolist() == [*range(6), *range(7), *range(7)]
+
+    batch, _ = manager.prepare_inputs_for_capture_or_profile(
+        dummy, _profile_desc(dummy)
+    )
+    local_query_lens = (
+        batch.query_start_loc[1 : batch.num_reqs + 1]
+        - batch.query_start_loc[: batch.num_reqs]
+    )
+    assert (local_query_lens > 1).any()
+    assert (batch.seq_lens[: batch.num_reqs] >= local_query_lens).all()
 
 
 def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
@@ -681,8 +756,12 @@ def test_replicated_draft_cache_inputs_keep_unexpanded_slot_mapping(monkeypatch)
     kv = torch.tensor([[11.0], [22.0], [0.0]])
     slot_mapping = torch.tensor([123, 456])
 
-    (cache_kv,), cache_slot_mapping = attention_pcp._gather_prefill_cache_inputs(
-        (kv,), slot_mapping, num_decode_tokens=2, shard_decode_requests=True
+    cache_kv, cache_slot_mapping = attention_pcp.maybe_gather_indexer_k(
+        kv,
+        slot_mapping,
+        num_decode_tokens=2,
+        pcp_partitioned=False,
+        pcp_shard_decode_requests=True,
     )
 
     assert torch.equal(cache_kv, kv[:2])
@@ -922,6 +1001,7 @@ def test_partition_defers_dcp_metadata_to_post_partition_batch():
     assert local_batch.dcp_local_seq_lens is None
     assert local_batch.seq_lens.tolist() == [17, 25, 0, 0]
     assert local_batch.pcp is not None
+    assert global_batch.pcp is None
     assert local_batch.pcp.dcp_local_seq_lens_cpu_upper_bound is not None
     expected_dcp_upper_bound = get_dcp_local_seq_lens(
         torch.tensor([17, 25], dtype=torch.int32), 2, 0, 1
@@ -1006,3 +1086,88 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+def test_dspark_speculator_preserves_physical_pcp_topology(tmp_path, monkeypatch):
+    """DFlash/DSpark must not rewrite prefill_context_parallel_size to 1:
+    TP1/PCP4/DCP4 stays valid without creating an invalid TP1/PCP1/DCP4 config."""
+    from transformers import DeepseekV3Config
+
+    from vllm.config import ModelConfig, SchedulerConfig, SpeculativeConfig
+    from vllm.platforms.cpu import CpuPlatform
+    from vllm.transformers_utils.configs.k3_dspark import K3DSparkConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    dims = dict(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        vocab_size=128,
+        q_lora_rank=64,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        max_position_embeddings=128,
+        n_routed_experts=0,
+        n_shared_experts=0,
+        num_experts_per_tok=0,
+    )
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"], **dims).save_pretrained(
+        target_path
+    )
+    K3DSparkConfig(
+        architectures=["K3DSparkModel"],
+        target_layer_ids=[0],
+        num_target_layers=1,
+        block_size=2,
+        mask_token_id=127,
+        **dims,
+    ).save_pretrained(draft_path)
+    if not torch.cuda.is_available():
+        monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
+        monkeypatch.setattr(
+            CpuPlatform,
+            "uses_standalone_cpu_model_runner",
+            classmethod(lambda cls: False),
+        )
+    model = ModelConfig(
+        model=str(target_path),
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=128,
+        enforce_eager=True,
+    )
+    parallel = ParallelConfig(
+        prefill_context_parallel_size=4,
+        decode_context_parallel_size=4,
+        distributed_executor_backend="mp",
+    )
+    spec = SpeculativeConfig(
+        model=str(draft_path),
+        method="dspark",
+        num_speculative_tokens=2,
+        target_model_config=model,
+        target_parallel_config=parallel,
+    )
+    config = VllmConfig(
+        model_config=model,
+        parallel_config=parallel,
+        speculative_config=spec,
+        scheduler_config=SchedulerConfig(
+            is_encoder_decoder=False,
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=2,
+        ),
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    drafter = DSparkSpeculator(config, device)
+    draft_parallel = drafter.vllm_config.parallel_config
+    assert draft_parallel.world_size == parallel.world_size == 4
+    assert draft_parallel.prefill_context_parallel_size == 4
+    assert draft_parallel.decode_context_parallel_size == 4
+    assert draft_parallel == parallel

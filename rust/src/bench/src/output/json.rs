@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use fs_err as fs;
 use serde_json::Value;
 
 use crate::backends::RequestFuncOutput;
@@ -673,7 +674,7 @@ fn add_metric_stats(
 /// Save result JSON to file (overwrite mode).
 pub fn save_result(json: &Value, file_path: &str) -> Result<()> {
     let content = serde_json::to_string(json)?;
-    std::fs::write(file_path, content)?;
+    fs::write(file_path, content)?;
     tracing::info!(path = file_path, "saved benchmark results");
     Ok(())
 }
@@ -682,7 +683,7 @@ pub fn save_result(json: &Value, file_path: &str) -> Result<()> {
 pub fn append_result(json: &Value, file_path: &str) -> Result<()> {
     use std::io::Write;
     let content = serde_json::to_string(json)?;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file_path)?;
+    let mut file = fs::OpenOptions::new().create(true).append(true).open(file_path)?;
     // If file is non-empty, prepend a newline
     let meta = file.metadata()?;
     if meta.len() > 0 {
@@ -716,7 +717,7 @@ pub fn save_point_result(
         .unwrap_or("unknown");
     let file_name = compute_result_filename(config, model_id, current_dt);
     if let Some(ref dir) = config.result_dir {
-        std::fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir)?;
     }
     if config.append_result {
         return append_result(result, &file_name);
@@ -1028,6 +1029,23 @@ mod tests {
         assert_eq!(content.lines().count(), 2);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_result_write_failures_name_the_file() {
+        let result = serde_json::json!({});
+        let path = "/nonexistent-vllm-bench-dir/result.json";
+
+        assert_eq!(
+            save_result(&result, path).unwrap_err().to_string(),
+            "IO error: failed to create file `/nonexistent-vllm-bench-dir/result.json`: \
+             No such file or directory (os error 2)"
+        );
+        assert_eq!(
+            append_result(&result, path).unwrap_err().to_string(),
+            "IO error: failed to open file `/nonexistent-vllm-bench-dir/result.json`: \
+             No such file or directory (os error 2)"
+        );
     }
 
     #[test]

@@ -936,6 +936,25 @@ class DeepSeekV2FusedQkvAProjLinear(MergedColumnParallelLinear):
             return super().forward(input_)
 
 
+def get_mla_q_proj_cls(
+    parallel_config: ParallelConfig, *, cuda_only: bool = False
+) -> type[ColumnParallelLinear]:
+    # The env var predates the config field and still wins if set explicitly.
+    qrep = (
+        envs.VLLM_DCP_Q_REPLICATE
+        if envs.is_set("VLLM_DCP_Q_REPLICATE")
+        else parallel_config.dcp_q_replicate
+    )
+    if (
+        qrep
+        and parallel_config.decode_context_parallel_size > 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and (not cuda_only or current_platform.is_cuda())
+    ):
+        return DCPGroupColumnParallelLinear
+    return ColumnParallelLinear
+
+
 class DeepseekV2MLAAttention(nn.Module):
     """Main reference: DeepseekV2 paper, and FlashInfer Implementation
     (https://arxiv.org/abs/2405.04434 and https://github.com/flashinfer-ai/flashinfer/pull/551).
@@ -1003,20 +1022,7 @@ class DeepseekV2MLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
-        # The env var predates the config field and still wins if set explicitly.
-        qrep_requested = (
-            envs.VLLM_DCP_Q_REPLICATE
-            if envs.is_set("VLLM_DCP_Q_REPLICATE")
-            else bool(vllm_config.parallel_config.dcp_q_replicate)
-        )
-        qrep_enabled = (
-            qrep_requested
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
-        )
-        q_proj_cls = (
-            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
-        )
+        q_proj_cls = get_mla_q_proj_cls(vllm_config.parallel_config)
         if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
             self.q_b_proj = q_proj_cls(

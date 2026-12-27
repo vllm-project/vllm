@@ -527,8 +527,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 topk_indices_buffer=topk_indices_buffer,
                 skip_rope=config.mla_use_nope,
                 # MTP draft steps reuse each token slot's top-k, which
-                # ShardQ's compact per-rank layout would break.
-                shardq_eligible=not is_mtp_layer,
+                # ShardQ's compact per-rank layout would break. The ROCm kpool
+                # indexer ignores shardq_gather_indices and scores every token.
+                shardq_eligible=not is_mtp_layer and not current_platform.is_rocm(),
             )
 
         # MTP layers sit past the base model's hidden layers (layer_idx >=
@@ -1225,7 +1226,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     ):  # noqa: E501
                         continue
                     # Remapping the name of FP8 kv-scale.
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                    remapped_name = _remap_glm5next_kv_scale_name(name, params_dict)
                     if remapped_name is None:
                         continue
                     name = remapped_name
@@ -1640,6 +1641,28 @@ def _fused_shared_expert_name(name: str, n_routed_experts: int) -> str:
     shared-expert slot, which follows the routed experts; other names are
     returned unchanged."""
     return name.replace("mlp.shared_experts.", f"mlp.experts.{n_routed_experts}.", 1)
+
+
+def _remap_glm5next_kv_scale_name(name: str, params_dict: dict) -> str | None:
+    """Map GLM5Next checkpoint cache scales to its nested MLA parameters.
+
+    GLM checkpoints use `self_attn.attn` (or bare `self_attn`) scale
+    names, while vLLM registers them under `self_attn.mla_attn.mla_attn`.
+    Keep this format-specific mapping here so other models using the shared
+    KV-scale remapper retain their existing naming behavior.
+    """
+    for scale in ("q", "k", "v"):
+        mla_suffix = f".self_attn.mla_attn.mla_attn.{scale}_scale"
+        for checkpoint_suffix in (
+            f".self_attn.attn.{scale}_scale",
+            f".self_attn.{scale}_scale",
+        ):
+            if name.endswith(checkpoint_suffix):
+                mla_name = name[: -len(checkpoint_suffix)] + mla_suffix
+                if mla_name in params_dict:
+                    return mla_name
+
+    return maybe_remap_kv_scale_name(name, params_dict)
 
 
 def _find_unique_weight_name(params_dict, name):

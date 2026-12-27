@@ -29,6 +29,7 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    ForwardAnchoredSends,
     contiguous_byte_ranges,
     pair_shards,
     serialize_layer_meta_tensors,
@@ -53,6 +54,7 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler, SchedulerOutput
@@ -68,8 +70,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheMemory,
     KVCacheSpec,
     KVCacheStage,
+    KVCacheViews,
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
@@ -79,6 +83,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.utils import allocate_kv_cache
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -152,8 +157,44 @@ def assert_scheduler_empty(scheduler: Scheduler):
         assert block.ref_cnt == 0
 
 
+def allocate_kv_caches(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
+    device: str | None = None,
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """Place `kv_cache_groups` as the engine core does and allocate them as a
+    worker does, with the resolved layout of `vllm_config`."""
+    kv_cache_config = get_kv_cache_config_from_groups(
+        vllm_config, kv_cache_groups, num_blocks
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(device or current_platform.device_type),
+        vllm_config.cache_config.get_resolved_kv_cache_layout(),
+    )
+    return kv_cache_config, kv_caches
+
+
+def kv_cache_views(
+    kv_cache_config: KVCacheConfig,
+    caches: dict[str, torch.Tensor],
+    kernel_block_sizes: tuple[int, ...] | None = None,
+) -> KVCacheViews:
+    """Wrap per-layer views the way `allocate_kv_cache` does.
+
+    For connectors that read only the views: the memory description is empty,
+    and an unset kernel block size means the group is not split.
+    """
+    sizes = kernel_block_sizes or tuple(
+        group.block_size for group in kv_cache_config.kv_cache_groups
+    )
+    return KVCacheViews(caches, KVCacheMemory((), (), (), {}), tuple(sizes))
+
+
 def create_vllm_config(
     model: str = "facebook/opt-125m",
+    revision: str | None = None,
     max_num_seqs: int = 16,
     max_num_batched_tokens: int = 64,
     block_size: int = 16,
@@ -174,7 +215,11 @@ def create_vllm_config(
 ) -> VllmConfig:
     """Initialize VllmConfig For Testing."""
     model_config = ModelConfig(
-        model=model, dtype=dtype, seed=42, hf_overrides=hf_overrides or {}
+        model=model,
+        revision=revision,
+        dtype=dtype,
+        seed=42,
+        hf_overrides=hf_overrides or {},
     )
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
@@ -445,6 +490,7 @@ def create_model_runner_output(
     token_id: int = 0,
     kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
     failed_recving: set[str] | None = None,
+    failed_sync_recving: set[str] | None = None,
 ) -> ModelRunnerOutput:
     """Make dummy model runner output for testing."""
     # Make request data.
@@ -462,6 +508,7 @@ def create_model_runner_output(
             and invalid_block_ids is None
             and kv_connector_worker_meta is None
             and failed_recving is None
+            and failed_sync_recving is None
         )
         else KVConnectorOutput(
             finished_sending=finished_sending,
@@ -469,6 +516,7 @@ def create_model_runner_output(
             invalid_block_ids=invalid_block_ids or set(),
             kv_connector_worker_meta=kv_connector_worker_meta,
             failed_recving=failed_recving or set(),
+            failed_sync_recving=failed_sync_recving or set(),
         )
     )
 
@@ -914,6 +962,7 @@ def make_nixl_push_scheduler(
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
+    sched.far = ForwardAnchoredSends(sched.kv_cache_config, enabled=False)
 
     # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
     # `_prefill_backoff` on both the P and D prefill paths.
