@@ -489,3 +489,224 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="CUDA Graph pointer stability test requires CUDA",
+)
+def test_causal_conv1d_fn_preserves_metadata_buffers_across_cudagraph():
+    """causal_conv1d_fn must not resize caller-owned metadata buffers (#74596)."""
+    from types import SimpleNamespace
+
+    set_random_seed(0)
+    dev = torch.device("cuda")
+    dim, width = 64, 4
+    weight = torch.randn(dim, width, dtype=torch.bfloat16, device=dev)
+    bias = torch.randn(dim, dtype=torch.bfloat16, device=dev)
+    conv_states = torch.zeros(4, dim, width - 1, dtype=torch.bfloat16, device=dev)
+    cache_indices = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    has_initial_state = torch.tensor([False, False], dtype=torch.bool, device=dev)
+
+    # Small batch captured inside a CUDA Graph with caller-owned metadata buffers.
+    qsl_small = torch.tensor([0, 8, 16], dtype=torch.int32, device=dev)
+    bp = torch.full((16,), -1, dtype=torch.int32, device=dev)
+    off = torch.full((16,), -1, dtype=torch.int32, device=dev)
+    meta_small = SimpleNamespace(
+        nums_dict={
+            8: {
+                "tot": 2,
+                "mlist": torch.tensor([0, 1], dtype=torch.int32, device=dev),
+                "mlist_len": 2,
+                "offsetlist": torch.tensor([0, 0], dtype=torch.int32, device=dev),
+                "batch_ptr": None,
+                "token_chunk_offset_ptr": None,
+            }
+        },
+        batch_ptr=bp,
+        token_chunk_offset_ptr=off,
+    )
+    x_small = torch.randn(16, dim, dtype=torch.bfloat16, device=dev).T
+
+    ref_small = causal_conv1d_fn(
+        x_small,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl_small,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=meta_small,
+        validate_data=False,
+    ).clone()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    cs_graph = conv_states.clone()
+    with torch.cuda.graph(graph):
+        out_graph = causal_conv1d_fn(
+            x_small,
+            weight,
+            bias,
+            conv_states=cs_graph,
+            query_start_loc=qsl_small,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation="silu",
+            metadata=meta_small,
+            validate_data=False,
+        )
+    torch.cuda.synchronize()
+
+    old_bp_ptr, old_off_ptr = bp.data_ptr(), off.data_ptr()
+    old_bp_snapshot, old_off_snapshot = bp.clone(), off.clone()
+
+    # Larger eager batch (mlist_len=64 > bp.numel()=16) reusing the same buffers.
+    seq_len_large = 256
+    chunks_per_seq = seq_len_large // 8
+    qsl_large = torch.tensor(
+        [0, seq_len_large, 2 * seq_len_large], dtype=torch.int32, device=dev
+    )
+    meta_large = SimpleNamespace(
+        nums_dict={
+            8: {
+                "tot": 2 * chunks_per_seq,
+                "mlist": torch.cat(
+                    [
+                        torch.zeros(chunks_per_seq, dtype=torch.int32, device=dev),
+                        torch.ones(chunks_per_seq, dtype=torch.int32, device=dev),
+                    ]
+                ),
+                "mlist_len": 2 * chunks_per_seq,
+                "offsetlist": torch.cat(
+                    [
+                        torch.arange(chunks_per_seq, dtype=torch.int32, device=dev),
+                        torch.arange(chunks_per_seq, dtype=torch.int32, device=dev),
+                    ]
+                ),
+                "batch_ptr": None,
+                "token_chunk_offset_ptr": None,
+            }
+        },
+        batch_ptr=bp,
+        token_chunk_offset_ptr=off,
+    )
+    x_large = torch.randn(2 * seq_len_large, dim, dtype=torch.bfloat16, device=dev).T
+    out_large = causal_conv1d_fn(
+        x_large,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl_large,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=meta_large,
+        validate_data=False,
+    )
+    torch.cuda.synchronize()
+
+    # Caller-owned metadata buffers must keep their original storage and contents.
+    assert bp.data_ptr() == old_bp_ptr
+    assert off.data_ptr() == old_off_ptr
+    assert bp.shape == old_bp_snapshot.shape
+    assert off.shape == old_off_snapshot.shape
+    assert torch.equal(bp, old_bp_snapshot)
+    assert torch.equal(off, old_off_snapshot)
+
+    # Larger eager call output matches reference.
+    ref_large = torch.cat(
+        [
+            causal_conv1d_ref(
+                x_large[:, :seq_len_large].unsqueeze(0),
+                weight,
+                bias,
+                activation="silu",
+            )[0].squeeze(0),
+            causal_conv1d_ref(
+                x_large[:, seq_len_large:].unsqueeze(0),
+                weight,
+                bias,
+                activation="silu",
+            )[0].squeeze(0),
+        ],
+        dim=-1,
+    )
+    torch.testing.assert_close(out_large, ref_large, rtol=1e-2, atol=5e-2)
+
+    # Replaying the previously captured CUDA Graph still produces exact output.
+    cs_graph.zero_()
+    out_graph.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_graph, ref_small, rtol=0, atol=0)
+
+    # Also verify pre-populated CPU entry["batch_ptr"] is transferred before launch
+    # and metadata=None handles mlist_len > 1024 cleanly.
+    meta_cpu_entry = SimpleNamespace(
+        nums_dict={
+            8: {
+                "tot": 2,
+                "mlist": torch.tensor([0, 1], dtype=torch.int32),
+                "mlist_len": 2,
+                "offsetlist": torch.tensor([0, 0], dtype=torch.int32),
+                "batch_ptr": torch.tensor([0, 1], dtype=torch.int32),
+                "token_chunk_offset_ptr": torch.tensor([0, 0], dtype=torch.int32),
+            }
+        },
+        batch_ptr=None,
+        token_chunk_offset_ptr=None,
+    )
+    out_cpu_entry = causal_conv1d_fn(
+        x_small,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl_small,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=meta_cpu_entry,
+        validate_data=False,
+    )
+    torch.testing.assert_close(out_cpu_entry, ref_small, rtol=0, atol=0)
+
+    # metadata=None with > 1024 chunks (1050 chunks across 2 sequences).
+    seq_len_gt_1024 = 4200
+    qsl_gt_1024 = torch.tensor(
+        [0, seq_len_gt_1024, 2 * seq_len_gt_1024], dtype=torch.int32, device=dev
+    )
+    x_gt_1024 = torch.randn(
+        2 * seq_len_gt_1024, dim, dtype=torch.bfloat16, device=dev
+    ).T
+    out_gt_1024 = causal_conv1d_fn(
+        x_gt_1024,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl_gt_1024,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=None,
+        validate_data=False,
+    )
+    ref_gt_1024 = torch.cat(
+        [
+            causal_conv1d_ref(
+                x_gt_1024[:, :seq_len_gt_1024].unsqueeze(0),
+                weight,
+                bias,
+                activation="silu",
+            )[0].squeeze(0),
+            causal_conv1d_ref(
+                x_gt_1024[:, seq_len_gt_1024:].unsqueeze(0),
+                weight,
+                bias,
+                activation="silu",
+            )[0].squeeze(0),
+        ],
+        dim=-1,
+    )
+    torch.testing.assert_close(out_gt_1024, ref_gt_1024, rtol=1e-2, atol=5e-2)
