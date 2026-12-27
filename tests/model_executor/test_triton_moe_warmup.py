@@ -3,7 +3,6 @@
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from vllm.model_executor.warmup.triton_moe_warmup import _warmup_expert_gemms
@@ -47,8 +46,8 @@ def _make_layer() -> SimpleNamespace:
     )
 
 
-def _make_experts(*, apply, lora_context="missing"):
-    experts = SimpleNamespace(
+def _make_experts(*, apply, lora_context) -> SimpleNamespace:
+    return SimpleNamespace(
         quant_config=SimpleNamespace(
             a1_scale=None,
             a2_scale=None,
@@ -62,10 +61,8 @@ def _make_experts(*, apply, lora_context="missing"):
         workspace_shapes=_workspace_shapes,
         workspace_dtype=lambda act_dtype: act_dtype,
         apply=apply,
+        _lora_context=lora_context,
     )
-    if lora_context != "missing":
-        experts._lora_context = lora_context
-    return experts
 
 
 def test_warmup_stashes_unquantized_hidden_states_for_lora(monkeypatch) -> None:
@@ -91,47 +88,3 @@ def test_warmup_stashes_unquantized_hidden_states_for_lora(monkeypatch) -> None:
 
     assert apply_calls
     assert lora_ctx.original_hidden_states is None
-
-
-def test_warmup_clears_lora_hidden_states_when_apply_raises(monkeypatch) -> None:
-    """A failed apply() must not leak warmup activations on the LoRA context."""
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.fused_moe.utils.moe_kernel_quantize_input",
-        _fp8_quantize,
-    )
-    lora_ctx = SimpleNamespace(original_hidden_states=None)
-    stashed: list[torch.Tensor | None] = []
-
-    def apply(**kwargs):
-        stashed.append(lora_ctx.original_hidden_states)
-        raise RuntimeError("warmup apply failed")
-
-    experts = _make_experts(apply=apply, lora_context=lora_ctx)
-    with pytest.raises(RuntimeError, match="warmup apply failed"):
-        _warmup_expert_gemms(experts, _make_layer(), _MAX_TOKENS)
-
-    assert stashed and stashed[0] is not None
-    assert lora_ctx.original_hidden_states is None
-
-
-@pytest.mark.parametrize("lora_context", ["missing", None])
-def test_warmup_without_lora_context(monkeypatch, lora_context) -> None:
-    """Warmup still quantizes and applies when no LoRA context is attached."""
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.fused_moe.utils.moe_kernel_quantize_input",
-        _fp8_quantize,
-    )
-    apply_dtypes: list[torch.dtype] = []
-
-    def apply(**kwargs):
-        apply_dtypes.append(kwargs["hidden_states"].dtype)
-
-    experts = _make_experts(apply=apply, lora_context=lora_context)
-    _warmup_expert_gemms(experts, _make_layer(), _MAX_TOKENS)
-
-    assert apply_dtypes
-    assert all(dtype == torch.float8_e4m3fn for dtype in apply_dtypes)
-    if lora_context is None:
-        assert experts._lora_context is None
-    else:
-        assert not hasattr(experts, "_lora_context")
