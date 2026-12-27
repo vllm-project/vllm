@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""When a request's commit holds and releases its chunks.
+"""When a request's commit holds and releases its chunks, and what a store answers.
 
 Fill the cache so a store can only reuse a released chunk.
 """
@@ -27,10 +27,11 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     ScheduleEndContext,
     StepEndContext,
+    StoreRetry,
     StoreTrigger,
     make_offload_key,
 )
-from vllm.v1.kv_offload.cpu import async_manager
+from vllm.v1.kv_offload.cpu import async_manager, manager_process
 from vllm.v1.kv_offload.cpu.async_manager import AsyncCPUOffloadingManager
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -63,8 +64,9 @@ def store_chunks(client: ManagerProcessClient, keys: list[OffloadKey]) -> list[i
 
 
 @pytest.fixture
-def client() -> Iterator[ManagerProcessClient]:
-    client = ManagerProcessClient(partial(CPUOffloadingManager, 1))
+def client(request) -> Iterator[ManagerProcessClient]:
+    num_chunks = getattr(request, "param", 1)
+    client = ManagerProcessClient(partial(CPUOffloadingManager, num_chunks))
     try:
         store_chunks(client, [_KEY])
         yield client
@@ -303,3 +305,92 @@ def test_request_reusing_an_id_commits_again(client, manager):
     assert hits is not None and not hits.readable
     end_step(manager)
     assert commit(manager) is None
+
+
+def test_store_is_undecided_until_it_is_answered(manager, monkeypatch):
+    def offer():
+        output = manager.prepare_store(
+            [_OTHER_KEY], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None
+        return output
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager_process, "_MAX_OPTIONAL_CALLS", 0)
+        assert offer().retry_reason is StoreRetry.PENDING
+        end_step(manager)
+    # Once the queue has room, send the offer and ask again before polling.
+    assert offer().retry_reason is StoreRetry.PENDING
+    output = offer()
+    assert output.keys_to_store == [] and output.keys_to_retry == [_OTHER_KEY]
+    assert output.retry_reason is StoreRetry.PENDING
+    end_step(manager)
+    output = offer()
+    assert output.keys_to_store == [_OTHER_KEY] and not output.keys_to_retry
+
+
+def test_new_group_in_an_offer_keeps_the_other_groups_reservation(manager):
+    reserved = make_offload_key(b"other", 1)
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([reserved], [16], _CTX, trigger=trigger)
+    end_step(manager)
+    output = manager.prepare_store(
+        [_OTHER_KEY, reserved], [16, 16], _CTX, trigger=trigger
+    )
+    assert output is not None
+    assert output.keys_to_store == [reserved]
+    assert output.keys_to_retry == [_OTHER_KEY]
+    assert output.retry_reason is StoreRetry.PENDING
+
+
+@pytest.mark.parametrize("client", [2], indirect=True)
+@pytest.mark.parametrize("retry_refused", [False, True])
+def test_repeated_group_tails_stop_retrying_after_partial_admission(
+    client, manager, retry_refused
+):
+    a, b = (make_offload_key(b"tail", group) for group in (1, 2))
+    hold = ReqContext("hold")
+    client.submit(OffloadingManager.prepare_load, [_KEY], [16], hold)
+    release = StepEndContext([CompletedTransfer([_KEY], [16], hold, trigger=None)])
+
+    def offer():
+        output = manager.prepare_store(
+            [a, b], [16, 16], _CTX, trigger=StoreTrigger.ON_COMPUTE, drain=True
+        )
+        assert output is not None
+        return output
+
+    assert offer().keys_to_retry == [a, b]
+    end_step(manager)
+    if not retry_refused:
+        manager.on_step_end(release)
+    first = offer()
+    assert first.keys_to_store == [a] and first.keys_to_retry == [b]
+    end_step(manager)
+
+    if retry_refused:
+        manager.on_step_end(release)
+        retry = offer()
+        assert retry.retry_reason is StoreRetry.RECHECKING
+        assert retry.keys_to_retry == [b]
+        end_step(manager)
+    last = offer()
+    assert last.keys_to_store == [b] and last.keys_to_retry == []
+
+
+@pytest.mark.parametrize("rescheduled", [False, True])
+def test_preempted_request_keeps_its_slots_only_if_rescheduled(
+    client, manager, rescheduled
+):
+    manager.prepare_store([_OTHER_KEY], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+    live = [_CTX.req_id] if rescheduled else []
+    manager.on_schedule_end(ScheduleEndContext((), [_CTX.req_id], live))
+    end_step(manager)
+    assert can_store(client, _KEY) is not rescheduled
+
+
+def test_store_that_cannot_wait_is_refused(client, manager):
+    assert (
+        manager.prepare_store([_OTHER_KEY], [16], _CTX, trigger=StoreTrigger.ON_HANDOFF)
+        is None
+    )

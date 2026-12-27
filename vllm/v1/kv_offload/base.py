@@ -190,6 +190,8 @@ class ScheduleEndContext(NamedTuple):
     # and those whose async load was accepted but deferred. A plan whose
     # request is absent releases its commit pins.
     live_plan_req_ids: Collection[str]
+    # Requests waiting for their next input. They offer no stores until then.
+    paused_req_ids: tuple[str, ...] = ()
 
 
 class CommittedHits(NamedTuple):
@@ -218,6 +220,14 @@ class SupportsChunkSelection(Protocol):
     def select_chunks(self, indices: Sequence[int]) -> LoadStoreSpec: ...
 
 
+class StoreRetry(Enum):
+    """Why a manager wants the same keys offered again."""
+
+    NO_SPACE = auto()
+    PENDING = auto()  # No answer yet.
+    RECHECKING = auto()  # Declined, but a later change may have made room.
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput(Generic[_LoadStoreSpecT]):
     # Accepted keys in offered order. When store_spec implements
@@ -225,11 +235,12 @@ class PrepareStoreOutput(Generic[_LoadStoreSpecT]):
     keys_to_store: list[OffloadKey]
     store_spec: _LoadStoreSpecT
     evicted_keys: list[OffloadKey]
-    # Offered keys to offer again because the manager had no room. Within a
-    # group (get_offload_group_idx), they are the offered keys from the first
-    # one that did not fit on, by token position, including keys that are
-    # already stored. Disjoint from keys_to_store.
+    # Keys to offer again. Within a group (get_offload_group_idx), these are
+    # the offered keys from the first one to retry on, by token position,
+    # including keys already stored. Disjoint from keys_to_store.
     keys_to_retry: list[OffloadKey] = field(default_factory=list)
+    # Only meaningful when keys_to_retry is nonempty.
+    retry_reason: StoreRetry = StoreRetry.NO_SPACE
 
 
 @dataclass(slots=True)

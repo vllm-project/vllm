@@ -155,6 +155,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     StepEndContext,
     StepResult,
+    StoreRetry,
     StoreTrigger,
     TierFilter,
     TierMatcher,
@@ -4496,7 +4497,12 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
 
 
-def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
+def _declining_drains(
+    scheduler,
+    num_steps: int,
+    drain_capacity=lambda: 0,
+    retry_reason=StoreRetry.NO_SPACE,
+):
     """Add a running request that stores one chunk per step, from block 100,
     so a transfer completes before every drain pass but the first. A drain
     offer stores at most `drain_capacity()` of its keys.
@@ -4514,6 +4520,8 @@ def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
         capacity = len(keys) if req_context.req_id == "other" else drain_capacity()
         output = generate_store_output(keys[:capacity])
         output.keys_to_retry = list(keys[capacity:])
+        if output.keys_to_retry:
+            output.retry_reason = retry_reason
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
@@ -4548,6 +4556,20 @@ def test_drain_abandoned_after_repeated_declines():
     reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
     assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
+
+
+def test_drain_is_not_abandoned_while_the_manager_has_not_decided():
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    num_steps = _MAX_DRAIN_DECLINES + 2
+    step = _declining_drains(scheduler, num_steps, retry_reason=StoreRetry.PENDING)
+
+    for index in range(num_steps):
+        step(index, {"req"} if index == 0 else None)
+
+    assert "req" in scheduler._req_status
+    reduced = scheduler._connector_stats.reduce()
+    assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
 
 
 def test_concurrent_drains_each_count_every_completed_transfer():
@@ -4748,6 +4770,23 @@ def test_drain_with_retention_interval_reports_nothing():
     reduced = scheduler._connector_stats.reduce()
     assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
     assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
+
+
+def test_drain_gets_one_last_step_when_the_manager_goes_idle():
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=1)
+    _as_mock(scheduler.manager.prepare_store).side_effect = lambda *a, **kw: None
+    _as_mock(scheduler.manager.on_step_end).side_effect = lambda _: StepResult()
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == ([], [])
+    assert scheduler.has_pending_push_work()
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+    assert not scheduler.has_pending_push_work()
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+    reduced = scheduler._connector_stats.reduce()
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
 
 
 def test_declined_drain_offer_is_retried_without_a_failure():

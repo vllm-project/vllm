@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence, Set
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import chain
 
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     CommittedHits,
+    CompletedTransfer,
     LoadStoreSpec,
     LookupResult,
     OffloadingEvent,
@@ -21,7 +23,9 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     StepEndContext,
     StepResult,
+    StoreRetry,
     StoreTrigger,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
@@ -78,19 +82,34 @@ class _Commit:
     rechecking: bool = False
 
 
+@dataclass
+class _StoreRequest:
+    """Chunks of one request that the child was asked to reserve slots for."""
+
+    positions: dict[OffloadKey, int]
+    req_context: ReqContext
+    answer: Future[PrepareStoreOutput | None]
+    # AsyncCPUOffloadingManager._num_changes when it was sent.
+    num_changes: int
+    # Chunks of earlier requests. A drain can offer them again while others wait.
+    decided: set[OffloadKey]
+
+
 class AsyncCPUOffloadingManager(OffloadingManager):
     """A CPUOffloadingManager in a child process, called without waiting for it.
 
     Until the first reply for a key, lookup() returns RETRY for that key.
     While a commit is pending, commit_hits() returns hits that are not readable
-    yet. Polling at step boundaries normally takes in the answers. A full queue
-    can also make progress during a submission.
+    yet. prepare_store() returns the undecided keys as keys to retry. Polling at
+    step boundaries normally takes in the answers. A full queue can also make
+    progress during a submission.
 
     The scheduler may not ask for a waiting request on every step. Its answers are
     kept until it starts, or others that need none would always go first. Its pins
     are kept until it was offered the hits and then does not ask on a step.
 
-    Stores are not supported.
+    Only StoreTrigger.ON_COMPUTE stores are accepted: the other triggers offer a
+    chunk once, so they cannot wait for an answer.
     """
 
     def __init__(self, client: ManagerProcessClient):
@@ -104,6 +123,13 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         self._commits: dict[str, _Commit] = {}
         # Requests that committed since the last on_schedule_end().
         self._committing_req_ids: set[str] = set()
+        # By req_id. The slots stay reserved until the request offers the chunks
+        # again, pauses, is preempted or finishes.
+        self._store_requests: dict[str, _StoreRequest] = {}
+        # Store requests that nothing will claim, until their answer arrives.
+        self._abandoned_store_requests: list[_StoreRequest] = []
+        # How many calls were sent to the child that can make room in the cache.
+        self._num_changes = 0
         # Answers to on_step_end() that were not returned yet, oldest first.
         self._step_results: deque[Future[StepResult]] = deque()
         # Whether the child was sent a call that may change what the hook does or
@@ -115,6 +141,7 @@ class AsyncCPUOffloadingManager(OffloadingManager):
 
     def _mark_changed(self) -> None:
         self._needs_schedule_end = self._needs_step_end = True
+        self._num_changes += 1
 
     def _check_invalidation(self, req_context: ReqContext, *, finished: bool) -> None:
         if not self._commits or req_context.kv_hints is None:
@@ -155,6 +182,9 @@ class AsyncCPUOffloadingManager(OffloadingManager):
             return []
         req_id = req_context.req_id
         hit, retry = LookupResult.HIT, LookupResult.RETRY
+        # Only a request that is not running looks up, so its blocks are gone. It would
+        # wait forever for the chunks it was to store itself.
+        self._abandon_store(req_id)
         first_lookup = req_id not in self._lookups
         if first_lookup and self._num_new_keys >= _MAX_NEW_KEYS_PER_STEP:
             return [retry] * len(keys)
@@ -292,13 +322,136 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        raise NotImplementedError(
-            "Stores are not supported in a child process; set access_mode to 'read'"
+        if trigger is not StoreTrigger.ON_COMPUTE:
+            return None
+        req_id = req_context.req_id
+        request = self._store_requests.get(req_id)
+        decided = request.decided if request else set()
+        offered = {
+            key: pos
+            for key, pos in zip(keys, positions, strict=True)
+            if key not in decided
+        }
+        if request is None:
+            self._request_store(offered, req_context, drain, decided)
+            return self._retry_all(offered, StoreRetry.PENDING)
+        if not request.answer.done():
+            return self._retry_all(offered, StoreRetry.PENDING)
+        output = request.answer.result()
+        if output is None or (output.keys_to_retry and not output.keys_to_store):
+            if not drain or request.num_changes != self._num_changes:
+                self._request_store(offered, req_context, drain, decided)
+                if drain:
+                    # Count the refusal even though a retry is in flight.
+                    return self._retry_all(offered, StoreRetry.RECHECKING)
+            return (
+                None
+                if output is None
+                else self._retry_all(offered, StoreRetry.NO_SPACE)
+            )
+
+        del self._store_requests[req_id]
+        assert isinstance(output.store_spec, CPULoadStoreSpec)
+        # The offer can have grown since, or have lost chunks whose source blocks
+        # were reused. Each group is retried from its first undecided key on.
+        answered = request.positions.keys() - set(output.keys_to_retry)
+        group_cuts: dict[int, int] = {}
+        for key in offered.keys() - answered:
+            group_idx = get_offload_group_idx(key)
+            position = offered[key]
+            group_cuts[group_idx] = min(position, group_cuts.get(group_idx, position))
+        to_retry = {
+            key: position
+            for key, position in offered.items()
+            if position >= group_cuts.get(get_offload_group_idx(key), position + 1)
+        }
+        claimed = [
+            index
+            for index, key in enumerate(output.keys_to_store)
+            if key in offered and key not in to_retry
+        ]
+        keys_to_store = [output.keys_to_store[index] for index in claimed]
+        self._release_slots(request, set(output.keys_to_store) - set(keys_to_store))
+        if to_retry:
+            decided.update(offered.keys() - to_retry.keys())
+            self._request_store(to_retry, req_context, drain, decided)
+        return PrepareStoreOutput(
+            keys_to_store,
+            output.store_spec.select_chunks(claimed),
+            output.evicted_keys,
+            list(to_retry),
+            retry_reason=StoreRetry.PENDING if to_retry else StoreRetry.NO_SPACE,
         )
+
+    @staticmethod
+    def _retry_all(
+        keys: Collection[OffloadKey], reason: StoreRetry
+    ) -> PrepareStoreOutput:
+        return PrepareStoreOutput([], CPULoadStoreSpec([]), [], list(keys), reason)
+
+    def _request_store(
+        self,
+        positions: dict[OffloadKey, int],
+        req_context: ReqContext,
+        drain: bool,
+        decided: set[OffloadKey],
+    ) -> None:
+        self._store_requests.pop(req_context.req_id, None)
+        # A full queue skips the offer; the connector repeats it on the next step.
+        answer = self._client.try_submit(
+            OffloadingManager.prepare_store,
+            list(positions),
+            list(positions.values()),
+            req_context,
+            trigger=StoreTrigger.ON_COMPUTE,
+            drain=drain,
+        )
+        if answer is not None:
+            self._needs_step_end = True
+            self._store_requests[req_context.req_id] = _StoreRequest(
+                positions, req_context, answer, self._num_changes, decided
+            )
+
+    def _abandon_store(self, req_id: str) -> None:
+        request = self._store_requests.pop(req_id, None)
+        if request is not None:
+            self._abandoned_store_requests.append(request)
+
+    def _release_slots(self, request: _StoreRequest, keys: Set[OffloadKey]) -> None:
+        """Give back reserved slots that no worker was told to write."""
+        if keys:
+            transfer = CompletedTransfer(
+                keys=list(keys),
+                positions=[request.positions[key] for key in keys],
+                req_context=request.req_context,
+                trigger=StoreTrigger.ON_COMPUTE,
+                success=False,
+            )
+            self._submit_step_end(StepEndContext([transfer]))
+
+    def _submit_step_end(self, context: StepEndContext) -> None:
+        self._needs_step_end = False
+        if context.transfers:
+            self._num_changes += 1
+        self._step_results.append(
+            self._client.submit(OffloadingManager.on_step_end, context)
+        )
+
+    def _poll(self) -> None:
+        """Take in the answers that arrived."""
+        self._client.poll()
+        waiting: list[_StoreRequest] = []
+        for request in self._abandoned_store_requests:
+            if not request.answer.done():
+                waiting.append(request)
+            elif (output := request.answer.result()) is not None:
+                self._release_slots(request, set(output.keys_to_store))
+        self._abandoned_store_requests = waiting
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._pop_load_plan(req_context.req_id)
+        self._abandon_store(req_context.req_id)
         self._client.submit(OffloadingManager.on_request_finished, req_context)
         self._check_invalidation(req_context, finished=True)
         self._mark_changed()
@@ -306,6 +459,10 @@ class AsyncCPUOffloadingManager(OffloadingManager):
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         live = context.live_plan_req_ids
+        for req_id in chain(context.preempted_req_ids, context.paused_req_ids):
+            if req_id not in live:
+                # It may never look up again, and others wait for its chunks.
+                self._abandon_store(req_id)
         for req_id, commit in list(self._commits.items()):
             if self._lookups[req_id].skip_load or (
                 commit.is_offered
@@ -324,21 +481,19 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         if self._needs_schedule_end:
             self._needs_schedule_end = False
             self._needs_step_end = True
+            self._num_changes += 1
             self._client.submit(
                 OffloadingManager.on_schedule_end,
                 context._replace(live_plan_req_ids=set(self._commits)),
             )
-        self._client.poll()
+        self._poll()
         return self._is_pending()
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         if context.transfers or self._needs_step_end:
-            self._needs_step_end = False
-            self._step_results.append(
-                self._client.submit(OffloadingManager.on_step_end, context)
-            )
-        self._client.poll()
+            self._submit_step_end(context)
+        self._poll()
         events: list[OffloadingEvent] = []
         stats: OffloadingStats | None = None
         while self._step_results and self._step_results[0].done():
@@ -361,6 +516,9 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         self._lookups.clear()
         self._committing_req_ids.clear()
         self._commits.clear()
+        # The child drops the reserved slots with the rest of its cache.
+        self._store_requests.clear()
+        self._abandoned_store_requests.clear()
         self._client.submit(OffloadingManager.reset_cache)
         self._mark_changed()
 

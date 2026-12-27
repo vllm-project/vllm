@@ -2509,6 +2509,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            paused_req_ids=tuple(
+                req_id
+                for req_id, req_status in self._req_status.items()
+                if req_status.req.status is RequestStatus.WAITING_FOR_STREAMING_REQ
+            ),
         )
 
         # Flush jobs for preempted requests.
@@ -2618,10 +2623,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
 
-        A drain keeps it stepping when a transfer completed while it was
-        pending, since a completion can free room for it.
+        A drain keeps it stepping until its chunks are stored or abandoned.
         """
-        return self._retry_drains or self._has_pending_work()
+        return self._has_pending_work() or bool(self._draining_req_ids)
 
     def _has_pending_work(self) -> bool:
         return (

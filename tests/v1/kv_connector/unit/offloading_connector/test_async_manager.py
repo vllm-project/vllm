@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Loads through the real scheduler and OffloadingConnector while the manager runs
-in a child process and answers late.
+"""Loads and stores through the real scheduler and OffloadingConnector while the
+manager runs in a child process and answers late.
 
-The child's manager waits in commit_hits() and on_step_end() while the test holds
-their gate closed, so the test decides how many steps an answer takes. The test
-plays the workers.
+The child's manager waits in commit_hits(), prepare_store() and on_step_end() while
+the test holds their gate closed, so the test decides how many steps an answer
+takes. The test plays the workers.
 """
 
 import multiprocessing
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from multiprocessing.synchronize import Event
 from typing import ClassVar
@@ -33,13 +33,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
+    on_compute,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     CompletedTransfer,
+    LookupResult,
+    OffloadingEvent,
     OffloadingManager,
     OffloadKey,
+    PrepareStoreOutput,
     ReqContext,
     StepEndContext,
     StepResult,
@@ -59,17 +65,25 @@ BS = 4  # tokens per block, and per offloaded chunk
 _TIMEOUT_S = 60.0
 _ON_COMPUTE = StoreTrigger.ON_COMPUTE
 _OTHER_KEY = make_offload_key(b"other", 0)
+_STORE_FAILURES = "vllm:kv_offload_allocation_failure"
+_COMPLETED_STORES = "test_completed_stores"
 
 
 class _GatedManager(CPUOffloadingManager):
-    """Its commits report that they were reached; they and step ends wait for a gate."""
+    """Its calls wait for a gate, and its commits report that they were reached."""
 
     def __init__(
-        self, num_chunks: int, reached: Event, commit_gate: Event, step_end_gate: Event
+        self,
+        num_chunks: int,
+        reached: Event,
+        commit_gate: Event,
+        store_gate: Event,
+        step_end_gate: Event,
     ):
-        super().__init__(num_chunks)
+        super().__init__(num_chunks, enable_events=True)
         self._reached = reached
         self._commit_gate = commit_gate
+        self._store_gate = store_gate
         self._step_end_gate = step_end_gate
 
     @override
@@ -79,17 +93,44 @@ class _GatedManager(CPUOffloadingManager):
         return super().commit_hits(*args, **kwargs)
 
     @override
+    def prepare_store(self, *args, **kwargs) -> PrepareStoreOutput | None:
+        assert self._store_gate.wait(_TIMEOUT_S)
+        return super().prepare_store(*args, **kwargs)
+
+    @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         assert self._step_end_gate.wait(_TIMEOUT_S)
-        return super().on_step_end(context)
+        result = super().on_step_end(context)
+        # A counter, unlike a gauge, shows a reply delivered twice.
+        for transfer in context.transfers:
+            if transfer.trigger is _ON_COMPUTE and transfer.success:
+                assert result.stats is not None
+                result.stats.increase_counter(_COMPLETED_STORES)
+        return result
+
+
+class _RecordingManager(AsyncCPUOffloadingManager):
+    """Keeps the events that the connector received."""
+
+    def __init__(self, client: ManagerProcessClient):
+        super().__init__(client)
+        self.events: list[OffloadingEvent] = []
+
+    @override
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        result = super().on_step_end(context)
+        self.events.extend(result.events)
+        return result
 
 
 class GatedProcessSpec(CPUOffloadingSpec):
     """Runs a _GatedManager in a child process."""
 
     client: ClassVar[ManagerProcessClient]
+    manager: ClassVar[_RecordingManager]
     reached: ClassVar[Event]
     commit_gate: ClassVar[Event]
+    store_gate: ClassVar[Event]
     step_end_gate: ClassVar[Event]
 
     @override
@@ -101,33 +142,42 @@ class GatedProcessSpec(CPUOffloadingSpec):
                 self.num_chunks,
                 cls.reached,
                 cls.commit_gate,
+                cls.store_gate,
                 cls.step_end_gate,
             )
         )
-        return AsyncCPUOffloadingManager(cls.client)
+        cls.manager = _RecordingManager(cls.client)
+        return cls.manager
 
 
 class _Engine:
-    """A real scheduler whose CPU cache holds the prompt of `request`."""
+    """A real scheduler whose CPU cache holds the prompt of `request`, if any."""
 
     def __init__(
         self,
         num_chunks: int,
         num_free_chunks: int = 0,
         kv_hints: KvHintsEnvelope | None = None,
+        access_mode: str = "read",
+        num_gpu_blocks: int = 64,
         max_num_seqs: int = 16,
+        max_num_batched_tokens: int = 4096,
+        enable_prefix_caching: bool = True,
     ):
         config = create_vllm_config(
-            block_size=BS, max_num_seqs=max_num_seqs, max_num_batched_tokens=4096
+            block_size=BS,
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
         )
         config.scheduler_config.async_scheduling = False
+        config.cache_config.enable_prefix_caching = enable_prefix_caching
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="OffloadingConnector",
             kv_role="kv_both",
             kv_connector_extra_config={
                 "spec_name": GatedProcessSpec.__name__,
                 "spec_module_path": __name__,
-                "access_mode": "read",
+                "access_mode": access_mode,
                 "cpu_bytes_to_use": (num_chunks + num_free_chunks)
                 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
             },
@@ -140,11 +190,20 @@ class _Engine:
         self.scheduler = create_scheduler(
             config,
             kv_cache_config=KVCacheConfig(
-                num_blocks=64,
+                num_blocks=num_gpu_blocks,
                 kv_cache_tensors=[],
                 kv_cache_groups=[new_kv_cache_group(["layer"], layer)],
             ),
         )
+        # The stores of the last step.
+        self.stores: dict[int, TransferJob] = {}
+        # The share of the CPU cache in use, as last reported by the engine, and all
+        # the store failures it reported.
+        self.cache_usage: float | None = None
+        self.num_store_failures = 0
+        self.completed_stores = 0
+        if not num_chunks:
+            return
         self.num_hit_tokens = num_chunks * BS
         self.request: Request = create_request(
             num_tokens=self.num_hit_tokens + 1, block_size=BS, max_tokens=1
@@ -155,11 +214,24 @@ class _Engine:
         assert len(self.slots) == num_chunks
         self.request.kv_hints = kv_hints
         self.scheduler.add_request(self.request)
-        # The share of the CPU cache in use, as last reported by the engine.
-        self.cache_usage: float | None = None
+
+    def add_request(self, num_chunks: int) -> Request:
+        """Add a request that runs for one token after a prompt of `num_chunks`."""
+        request = create_request(
+            num_tokens=num_chunks * BS + 1, block_size=BS, max_tokens=1
+        )
+        self.scheduler.add_request(request)
+        return request
 
     def store(self, keys: list[OffloadKey]) -> list[int]:
         """Store chunks past the connector; return the slots of the accepted ones."""
+        slots, transfer = self.start_store(keys)
+        self.finish_store(transfer)
+        return slots
+
+    def start_store(
+        self, keys: list[OffloadKey]
+    ) -> tuple[list[int], CompletedTransfer]:
         client = GatedProcessSpec.client
         ctx = ReqContext("other")
         future = client.submit(
@@ -173,43 +245,78 @@ class _Engine:
         output = future.result()
         assert output is not None and isinstance(output.store_spec, CPULoadStoreSpec)
         stored = output.keys_to_store
-        client.submit(
-            OffloadingManager.on_step_end,
-            StepEndContext(
-                [CompletedTransfer(stored, [BS] * len(stored), ctx, _ON_COMPUTE)]
-            ),
+        transfer = CompletedTransfer(stored, [BS] * len(stored), ctx, _ON_COMPUTE)
+        return output.store_spec.chunk_ids.tolist(), transfer
+
+    def finish_store(self, transfer: CompletedTransfer) -> None:
+        GatedProcessSpec.client.submit(
+            OffloadingManager.on_step_end, StepEndContext([transfer])
         )
-        client.submit(OffloadingManager.on_request_finished, ctx)
-        return output.store_spec.chunk_ids.tolist()
+        GatedProcessSpec.client.submit(
+            OffloadingManager.on_request_finished, transfer.req_context
+        )
+
+    def stored_slots(self, request: Request) -> list[int]:
+        """The slot of each chunk of the prompt, which must all be stored."""
+        client = GatedProcessSpec.client
+        future = client.submit(CPUOffloadingManager.get_load_spec, chunk_keys(request))
+        wait_until(lambda: client.poll() or future.done())
+        load_spec = future.result()
+        assert load_spec is not None, "A chunk of the prompt is not stored"
+        return load_spec.chunk_ids.tolist()
+
+    def readable_keys(self, *requests: Request) -> list[OffloadKey]:
+        """The requests' chunks that a lookup in the child finds, after every call
+        sent before it was answered."""
+        client = GatedProcessSpec.client
+        keys = [key for request in requests for key in chunk_keys(request)]
+        future = client.submit(OffloadingManager.lookup, keys, ReqContext("other"))
+        wait_until(lambda: client.poll() or future.done())
+        return [
+            key
+            for key, result in zip(keys, future.result(), strict=True)
+            if result is LookupResult.HIT
+        ]
 
     def step(self, complete: dict[int, TransferJob] | None = None):
-        """Run one engine step in which the workers finish the `complete` loads.
+        """Run one engine step in which the workers finish the `complete` jobs.
 
         Returns the loads the step sent, and the hit of each request it started.
         """
         scheduler = self.scheduler
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
-        assert isinstance(meta, OffloadingConnectorMetadata) and not meta.store_jobs
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        self.stores = meta.store_jobs
         started = {r.req_id: r.num_computed_tokens for r in output.scheduled_new_reqs}
         complete = complete or {}
-        engine_outputs = scheduler.update_from_output(
-            output,
-            create_model_runner_output(
-                [scheduler.requests[r] for r in output.num_scheduled_tokens],
-                finished_recving={job.req_id for job in complete.values()} or None,
-                kv_connector_worker_meta=OffloadingWorkerMetadata(
-                    completed_jobs=dict.fromkeys(complete, 1)
-                ),
+        requests = [scheduler.requests[r] for r in output.num_scheduled_tokens]
+        model_output = create_model_runner_output(
+            requests,
+            finished_recving={
+                job.req_id
+                for job in complete.values()
+                if isinstance(job.src_spec, CPULoadStoreSpec)
+            }
+            or None,
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(complete, 1)
             ),
         )
+        # A step that ends inside the prompt samples no token.
+        model_output.sampled_token_ids = [
+            [0] if r.num_computed_tokens == r.num_tokens else [] for r in requests
+        ]
+        engine_outputs = scheduler.update_from_output(output, model_output)
         for engine_output in engine_outputs.values():
             stats = engine_output.scheduler_stats
             if stats is not None and stats.kv_connector_stats:
-                gauges = flatten_stats(OffloadingStats(stats.kv_connector_stats))
-                self.cache_usage = gauges.get(
+                values = flatten_stats(OffloadingStats(stats.kv_connector_stats))
+                self.cache_usage = values.get(
                     CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, self.cache_usage
                 )
+                self.num_store_failures += values.get(_STORE_FAILURES, 0)
+                self.completed_stores += values.get(_COMPLETED_STORES, 0)
         return meta.load_jobs, started
 
     def step_until_load(self) -> dict[int, TransferJob]:
@@ -247,16 +354,44 @@ class _Engine:
         wait_until(is_started)
         return hits[0]
 
-    def step_until_idle(self) -> None:
-        """Step for as long as the engine loop would."""
+    def step_until_store(self) -> dict[int, TransferJob]:
+        def is_sent() -> bool:
+            assert self.scheduler.has_requests(), "The engine stopped too early"
+            self.step()
+            return bool(self.stores)
+
+        wait_until(is_sent)
+        return self.stores
+
+    def step_until_idle(
+        self, in_flight: dict[int, TransferJob] | None = None
+    ) -> list[TransferJob]:
+        """Step for as long as the engine loop would, with workers that finish each
+        store in the next step. Return the stores it sent."""
+        sent: list[TransferJob] = []
         deadline = time.monotonic() + _TIMEOUT_S
         while self.scheduler.has_requests():
             assert time.monotonic() < deadline, "Timed out"
-            self.step()
+            self.step(complete=in_flight)
+            in_flight = self.stores
+            sent.extend(in_flight.values())
+        return sent
 
     @property
     def holds_request(self) -> bool:
         return self.request.request_id in self.scheduler.requests
+
+
+def sent_slots(jobs: Iterable[TransferJob]) -> list[int]:
+    slots: list[int] = []
+    for job in jobs:
+        assert isinstance(job.dst_spec, CPULoadStoreSpec)
+        slots.extend(job.dst_spec.chunk_ids.tolist())
+    return slots
+
+
+def chunk_keys(request: Request) -> list[OffloadKey]:
+    return [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
 
 
 def wait_until(condition: Callable[[], bool]) -> None:
@@ -271,8 +406,10 @@ def start_engine() -> Iterator[Callable[..., _Engine]]:
     context = multiprocessing.get_context("spawn")
     GatedProcessSpec.reached = context.Event()
     GatedProcessSpec.commit_gate = context.Event()
+    GatedProcessSpec.store_gate = context.Event()
     GatedProcessSpec.step_end_gate = context.Event()
     GatedProcessSpec.commit_gate.set()
+    GatedProcessSpec.store_gate.set()
     GatedProcessSpec.step_end_gate.set()
     engines: list[_Engine] = []
 
@@ -282,9 +419,18 @@ def start_engine() -> Iterator[Callable[..., _Engine]]:
 
     yield start
     GatedProcessSpec.commit_gate.set()
+    GatedProcessSpec.store_gate.set()
     GatedProcessSpec.step_end_gate.set()
     for engine in engines:
         engine.scheduler.shutdown()
+
+
+@pytest.fixture
+def start_store_engine(start_engine) -> Callable[..., _Engine]:
+    """Starts an engine that also stores, with `num_chunks` free chunks."""
+    return lambda num_chunks, **kwargs: start_engine(
+        0, num_free_chunks=num_chunks, access_mode="readwrite", **kwargs
+    )
 
 
 def test_late_lookup_and_commit_replies_preserve_the_hit(start_engine):
@@ -471,3 +617,223 @@ def test_finished_request_retains_the_chunks_it_loaded(start_engine):
     (other_slot,) = engine.store([_OTHER_KEY])
     # The prompt's chunk is older, so only its lease keeps it.
     assert engine.store([make_offload_key(b"evicts", 0)]) == [other_slot]
+
+
+def test_late_store_reply_delays_the_store_of_a_finished_request(start_store_engine):
+    engine = start_store_engine(2)
+    GatedProcessSpec.store_gate.clear()
+    request = engine.add_request(2)
+    wait_until(lambda: engine.step() and request.is_finished())
+    for _ in range(3):
+        # No request is left to run, but the engine keeps stepping for the answer.
+        assert engine.scheduler.has_requests()
+        engine.step()
+        assert not engine.stores
+
+    GatedProcessSpec.store_gate.set()
+    stores = engine.step_until_store()
+    (job,) = stores.values()
+    assert sorted(job.dst_spec.chunk_ids.tolist()) == [0, 1]
+    assert engine.readable_keys(request) == []
+    engine.step(complete=stores)
+    assert engine.step_until_idle() == []
+    assert engine.readable_keys(request) == chunk_keys(request)
+
+
+def test_reply_is_used_only_for_the_chunks_whose_source_is_left(start_store_engine):
+    # One block is never allocated, so the second prompt takes two of the first
+    # one's three blocks: the unfinished one and that of the last chunk.
+    engine = start_store_engine(4, num_gpu_blocks=4)
+    GatedProcessSpec.store_gate.clear()
+    first = engine.add_request(2)
+    wait_until(lambda: engine.step() and first.is_finished())
+    second = engine.add_request(1)
+    assert engine.step() == ({}, {})
+
+    # Both answers arrive before the step that starts the second request.
+    GatedProcessSpec.store_gate.set()
+    assert engine.readable_keys(first, second) == []
+    assert engine.step() == ({}, {second.request_id: 0})
+    (job,) = engine.stores.values()
+    assert (job.req_id, len(job.dst_spec.chunk_ids)) == (first.request_id, 1)
+    engine.step_until_idle(in_flight=engine.stores)
+    keys = [chunk_keys(first)[0], *chunk_keys(second)]
+    assert engine.readable_keys(first, second) == keys
+    # The slot of the lost chunk is free again.
+    engine.store([_OTHER_KEY, make_offload_key(b"other2", 0)])
+    assert engine.readable_keys(first, second) == keys
+
+
+def test_reply_for_a_request_that_is_gone_gives_its_slots_back(start_store_engine):
+    # The second prompt waits for the first one's blocks, and takes all of them as
+    # soon as the first request finishes.
+    engine = start_store_engine(4, num_gpu_blocks=4)
+    GatedProcessSpec.store_gate.clear()
+    first, second = engine.add_request(2), engine.add_request(2)
+    wait_until(lambda: engine.step() and second.is_finished())
+    assert first.request_id not in engine.scheduler.requests
+
+    GatedProcessSpec.store_gate.set()
+    assert [job.req_id for job in engine.step_until_idle()] == [second.request_id]
+    engine.store([_OTHER_KEY, make_offload_key(b"other2", 0)])
+    assert engine.readable_keys(first, second) == chunk_keys(second)
+
+
+@pytest.mark.parametrize("is_answered", [False, True])
+def test_preempted_request_stores_its_chunks_again(start_store_engine, is_answered):
+    """It neither waits for its own store nor takes it for done."""
+    engine = start_store_engine(8, max_num_batched_tokens=16)
+    GatedProcessSpec.store_gate.clear()
+    request = engine.add_request(8)
+    wait_until(lambda: engine.step() and request.num_computed_tokens)
+    assert engine.scheduler.reset_prefix_cache(reset_running_requests=True)
+    if is_answered:
+        GatedProcessSpec.store_gate.set()
+        assert engine.readable_keys(request) == []
+    engine.step()
+    GatedProcessSpec.store_gate.set()
+    jobs = engine.step_until_idle()
+    assert sent_slots(jobs) == engine.stored_slots(request)
+
+
+def test_paused_stream_releases_its_slots_for_a_shared_prefix(start_store_engine):
+    engine = start_store_engine(2, enable_prefix_caching=False)
+    shared_prefix = partial(create_request, common_prefix_len=BS, block_size=BS)
+    stream = shared_prefix(request_id=1, num_tokens=2 * BS, max_tokens=1)
+    stream.resumable = True
+    engine.scheduler.add_request(stream)
+    assert engine.step_until_started() == 0
+    assert stream.status is RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert engine.step_until_idle() == []
+
+    other = shared_prefix(request_id=2, num_tokens=BS + 1, max_tokens=1)
+    engine.scheduler.add_request(other)
+    engine.step_until_idle()
+    assert other.is_finished()
+    assert engine.readable_keys(stream) == chunk_keys(other)
+
+    update = create_request(request_id=1, num_tokens=1, block_size=BS, max_tokens=2)
+    update.resumable = True
+    engine.scheduler.add_request(update)
+    engine.step()
+    # The reservation must be ready before the last token pauses the stream again.
+    assert engine.readable_keys(stream) == chunk_keys(other)
+    engine.step_until_idle()
+    assert engine.readable_keys(stream) == chunk_keys(stream)
+
+
+def test_prompt_computed_over_several_steps_is_stored_once(start_store_engine):
+    """The offer grows while the answer to a shorter one is on its way."""
+    engine = start_store_engine(20, max_num_batched_tokens=16)
+    GatedProcessSpec.store_gate.clear()
+    request = engine.add_request(20)
+    wait_until(lambda: engine.step() and request.num_computed_tokens >= 32)
+    GatedProcessSpec.store_gate.set()
+    stores: dict[int, TransferJob] = {}
+    for _ in range(2):
+        # The step after an answer sends its chunks and requests those computed since.
+        assert engine.readable_keys(request) == []
+        engine.step()
+        assert engine.stores
+        stores |= engine.stores
+    jobs = [*stores.values(), *engine.step_until_idle(in_flight=stores)]
+    assert sent_slots(jobs) == engine.stored_slots(request)
+    assert engine.num_store_failures == 0
+
+
+def test_partly_accepted_store_continues_when_room_appears(start_store_engine):
+    engine = start_store_engine(2)
+    (other_slot,), transfer = engine.start_store([_OTHER_KEY])
+    request = engine.add_request(2)
+    stores = engine.step_until_store()
+    (job,) = stores.values()
+    assert job.dst_spec.chunk_ids.tolist() == [1 - other_slot]
+    for _ in range(100):
+        engine.step()
+        assert not engine.stores
+
+    engine.finish_store(transfer)
+    engine.step(complete=stores)
+    (job,) = engine.step_until_idle()
+    assert job.dst_spec.chunk_ids.tolist() == [other_slot]
+    assert engine.readable_keys(request) == chunk_keys(request)
+
+
+def test_store_is_abandoned_when_nothing_can_make_room(start_store_engine):
+    engine = start_store_engine(1)
+    engine.start_store([_OTHER_KEY])
+    request = engine.add_request(1)
+    assert engine.step_until_idle() == []
+    assert request.request_id not in engine.scheduler.requests
+    assert engine.num_store_failures == 1
+
+
+def test_drain_counts_refusals_while_other_loads_complete(
+    start_store_engine, monkeypatch
+):
+    monkeypatch.setattr(on_compute, "_MAX_DRAIN_DECLINES", 3)
+    engine = start_store_engine(7)
+    readers = [engine.add_request(1) for _ in range(7)]
+    keys = [chunk_keys(reader)[0] for reader in readers]
+    assert len(engine.store(keys)) == len(keys)
+    # A second load keeps every slot pinned as the readers finish.
+    client = GatedProcessSpec.client
+    hold = ReqContext("hold")
+    positions = [BS] * len(keys)
+    client.submit(OffloadingManager.prepare_load, keys, positions, hold)
+    loads: dict[int, TransferJob] = {}
+
+    def all_sent() -> bool:
+        loads.update(engine.step()[0])
+        return len(loads) == len(readers)
+
+    wait_until(all_sent)
+    writer = engine.add_request(1)
+    wait_until(lambda: engine.step() and writer.is_finished())
+    for job_id, job in loads.items():
+        engine.step(complete={job_id: job})
+        # Wait for the child's answer before completing the next load.
+        assert not engine.readable_keys(writer)
+        assert not engine.stores
+    assert engine.num_store_failures == 1
+    transfer = CompletedTransfer(keys, positions, hold, trigger=None)
+    client.submit(OffloadingManager.on_step_end, StepEndContext([transfer]))
+    assert not engine.step_until_idle()
+    assert engine.num_store_failures == 1
+
+
+def test_running_request_stores_again_after_a_cache_reset(start_store_engine):
+    """The reset takes back the slots that were reserved for it."""
+    engine = start_store_engine(12, max_num_batched_tokens=16)
+    GatedProcessSpec.store_gate.clear()
+    request = engine.add_request(12)
+    wait_until(lambda: engine.step() and request.num_computed_tokens)
+    assert engine.scheduler.reset_connector_cache()
+    assert request.status is RequestStatus.RUNNING
+    GatedProcessSpec.store_gate.set()
+    jobs = engine.step_until_idle()
+    assert sent_slots(jobs) == engine.stored_slots(request)
+
+
+def test_last_store_reports_events_and_stats_once_before_the_engine_stops(
+    start_store_engine,
+):
+    engine = start_store_engine(1)
+    request = engine.add_request(1)
+    stores = engine.step_until_store()
+    GatedProcessSpec.step_end_gate.clear()
+    engine.step(complete=stores)
+    for _ in range(3):
+        assert engine.scheduler.has_requests()
+        engine.step()
+    assert GatedProcessSpec.manager.events == []
+    assert engine.completed_stores == 0
+
+    GatedProcessSpec.step_end_gate.set()
+    engine.step_until_idle()
+    assert engine.completed_stores == 1
+    engine.step()
+    assert engine.completed_stores == 1
+    (event,) = GatedProcessSpec.manager.events
+    assert (list(event.keys), event.removed) == (chunk_keys(request), False)
+    assert engine.cache_usage == 0
