@@ -3024,8 +3024,7 @@ class rocm_aiter_ops:
     def _aiter_has_kda_flashkda_long_prefill_fix() -> bool:
         # Before ROCm/aiter#9838, first in AITER v0.1.34, the recurrent state
         # drifts over the chunks of a long prefill on gfx950. The fix changes no
-        # signature, so only the version tells. gfx942's Triton kernels still
-        # drift (ROCm/aiter#10083).
+        # signature, so only the version tells. On gfx942 see kda_flashkda_prefill.
         try:
             version = importlib.metadata.version("amd-aiter")
         except importlib.metadata.PackageNotFoundError:
@@ -6540,7 +6539,14 @@ class rocm_aiter_ops:
         """
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
+        from vllm.platforms.rocm import on_gfx942
+
         logger.info_once("Dispatching AITER FlashKDA KDA prefill.")
+        if on_gfx942():
+            # Split into segments, a long prefill drifts on AITER's gfx942
+            # kernels (ROCm/aiter#10083). AITER reads this on every call; 0 keeps
+            # each sequence in one segment.
+            os.environ.setdefault("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", "0")
         extra = {}
         if query_lens_cpu is not None and len(query_lens_cpu) + 1 == cu_seqlens.numel():
             # Host bounds: AITER plans from them and never reads cu_seqlens back.

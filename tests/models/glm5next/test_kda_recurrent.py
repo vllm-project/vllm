@@ -493,7 +493,7 @@ def test_prefill_checkpoint_resumes_suffix(
         (32, [37, 100], [True, False]),
         # Tensor parallel size 4, and a 4096-token sequence that starts from a
         # cached state: long enough, with few enough heads, that AITER splits
-        # its recurrence into segments.
+        # its recurrence into segments on gfx950.
         (16, [37, 4096], [False, True]),
     ],
 )
@@ -642,3 +642,72 @@ def test_aiter_flashkda_prefill_matches_triton(
         actual, expected = actual.float(), expected.float()
         error = (actual - expected).norm() / expected.norm()
         assert error < 2e-2, f"relative L2 error {error:.2e}"
+
+
+@torch.inference_mode()
+def test_aiter_flashkda_long_prefill_keeps_slow_channels(monkeypatch):
+    """Over the chunks of a long prefill the recurrent state stays with the
+    Triton chunk path when half the channels barely decay. There AITER's
+    segmented scan drifts on gfx942, and did on gfx950 before v0.1.34."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.glm5next.common import kda
+
+    # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+        pytest.skip("requires gfx942/gfx950 and AITER FlashKDA with paged state")
+    # setenv first, so that the test's end restores what the prefill sets.
+    monkeypatch.setenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", "")
+    monkeypatch.delenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG")
+
+    torch.manual_seed(0)
+    device, heads, length, calls = torch.device("cuda"), 8, 4096, 4
+    slow = torch.rand(heads, D, device=device) < 0.5
+    # lower_bound * sigmoid(x) decays by 0.99999 per token at x = -13.1 and by
+    # 0.999999 at x = -15.4. Weak keys leave these channels to the decay.
+    noise = torch.rand(heads, D, device=device)
+    dt_bias = torch.where(slow, -13.1 - 2.3 * noise, -6.0 + 7.0 * noise).flatten()
+    key_scale = torch.where(slow, 0.03, 1.0).to(torch.bfloat16)
+    a_log = torch.zeros(heads, device=device)
+    cu_seqlens = torch.tensor([0, length], dtype=torch.int32, device=device)
+    state = torch.randn(1, heads, D, D, device=device)
+    triton_state = state.clone()
+    for _ in range(calls):
+        q, k, v, g = torch.randn(
+            4, 1, length, heads, D, device=device, dtype=torch.bfloat16
+        )
+        k, g = k * key_scale, g * 0.3
+        beta = torch.randn(1, length, heads, device=device, dtype=torch.bfloat16)
+        _, triton_state = kda.chunk_kda_with_fused_gate(
+            q=q,
+            k=k,
+            v=v.clone(),  # the Triton path writes into v
+            raw_g=g,
+            beta=kda._cast_sigmoid(beta.squeeze(0)).unsqueeze(0),
+            A_log=a_log,
+            g_bias=dt_bias,
+            initial_state=triton_state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+            safe_gate=True,
+            lower_bound=LOWER_BOUND,
+        )
+        rocm_aiter_ops.kda_flashkda_prefill(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            lower_bound=LOWER_BOUND,
+            cu_seqlens=cu_seqlens,
+            state_cache=state,
+            state_indices=torch.zeros(1, dtype=torch.int32, device=device),
+            has_initial_state=torch.ones(1, dtype=torch.bool, device=device),
+            out=torch.empty_like(v),
+            query_lens_cpu=[length],
+        )
+    error = (state - triton_state).norm() / triton_state.norm()
+    assert error < 1e-2, f"recurrent state off by {error:.2e}"
