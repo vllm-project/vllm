@@ -328,6 +328,7 @@ class AuxOutputWorkerConnector(ABC):
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
+    _uses_aux_hidden_states: bool = False
 
     def __init__(
         self,
@@ -347,6 +348,18 @@ class AuxOutputWorkerConnector(ABC):
             if aux_cfg.compact_layers:
                 capturer.set_capture_layers(layer_ids)
             self._capturer = capturer
+        tap_layers = getattr(aux_cfg, "intermediate_hidden_state_layers", ())
+        if tap_layers:
+            hf_text_cfg = getattr(
+                getattr(vllm_config, "model_config", None), "hf_text_config", None
+            )
+            configure_hidden_state_layers(
+                model,
+                tap_layers,
+                num_hidden_layers=getattr(hf_text_cfg, "num_hidden_layers", None),
+                spec_config=getattr(vllm_config, "speculative_config", None),
+            )
+            self._uses_aux_hidden_states = True
         # Field binders are bound on the owning output rank in
         # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
         # free of capture hooks.
@@ -364,6 +377,11 @@ class AuxOutputWorkerConnector(ABC):
         # Ring buffer of pinned host slabs for asynchronous device-to-host copies.
         self._d2h_slot_cursor = 0
         self._pinned_slabs = {}
+
+    @property
+    def uses_aux_hidden_states(self) -> bool:
+        """Whether the model forward must return auxiliary hidden states."""
+        return self._uses_aux_hidden_states
 
     def _next_d2h_slot(self) -> int:
         slot = self._d2h_slot_cursor
@@ -942,6 +960,44 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         return _cleanup
 
 
+def configure_hidden_state_layers(
+    model: torch.nn.Module,
+    layers: tuple[int, ...],
+    *,
+    num_hidden_layers: int | None = None,
+    spec_config: Any = None,
+) -> None:
+    """Configure model layer taps without overriding an active drafter layout."""
+    from vllm.model_executor.models.interfaces import (
+        get_eagle_decoder,
+        supports_eagle3,
+    )
+
+    if not supports_eagle3(model):
+        raise ValueError("Nonnegative hidden_state_layer_ids require SupportsEagle3.")
+    decoder = get_eagle_decoder(model)
+    end_layer = getattr(decoder, "end_layer", None)
+    limit = end_layer if isinstance(end_layer, int) else num_hidden_layers
+    if isinstance(limit, int) and layers[-1] > limit:
+        raise ValueError("hidden_state_layer_ids exceed the model's layer count.")
+    if spec_config is not None and spec_config.uses_aux_hidden_states:
+        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+            get_eagle3_aux_layers_from_config,
+        )
+
+        drafter_layers = (
+            getattr(decoder, "aux_hidden_state_layers", None)
+            or get_eagle3_aux_layers_from_config(spec_config)
+            or model.get_eagle3_default_aux_hidden_state_layers()
+        )
+        if layers != tuple(drafter_layers):
+            raise ValueError(
+                "hidden_state_layer_ids must match the drafter's auxiliary layers."
+            )
+    else:
+        model.set_aux_hidden_state_layers(layers)
+
+
 def get_aux_output_connector(
     model: torch.nn.Module, vllm_config: VllmConfig
 ) -> AuxOutputWorkerConnector:
@@ -950,3 +1006,14 @@ def get_aux_output_connector(
     if vllm_config.aux_output_config.object_key_prefix is not None:
         return ObjectAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
     return InlineAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
+
+
+def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
+    """Create and bind the runner's AuxOutput connector once enabled."""
+    connector = runner.aux_output_connector
+    if connector is None and runner.vllm_config.aux_output_config.enabled:
+        connector = get_aux_output_connector(runner.model, runner.vllm_config)
+        runner.aux_output_connector = connector
+        if connector.uses_aux_hidden_states:
+            runner.use_aux_hidden_state_outputs = True
+    return connector

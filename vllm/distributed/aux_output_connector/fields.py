@@ -11,8 +11,10 @@ TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -29,7 +31,17 @@ TOPK_TOKEN_IDS = "topk_token_ids"
 class FieldCaptureContext:
     """Per-step model outputs passed to every registered `FieldSnapshot`."""
 
-    hidden_states: torch.Tensor | None = None
+    hidden_states: (
+        torch.Tensor | tuple[torch.Tensor | None, list[torch.Tensor]] | None
+    ) = None
+
+
+def _unpack_hidden_states(
+    ctx: FieldCaptureContext,
+) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
+    if isinstance(ctx.hidden_states, tuple):
+        return ctx.hidden_states
+    return ctx.hidden_states, None
 
 
 FieldSnapshot = Callable[
@@ -55,6 +67,8 @@ def snapshot_field_tensor(
     field: str,
     tensor: torch.Tensor,
     num_rows: int,
+    *,
+    copy: bool = True,
 ) -> tuple[torch.Tensor, dict[str, str]]:
     """Copy the first `num_rows` rows of `tensor` into a contiguous GPU snapshot.
 
@@ -66,19 +80,59 @@ def snapshot_field_tensor(
     dtype_name = str(rows.dtype).removeprefix("torch.")
     if rows.dtype == torch.bfloat16:
         rows = rows.view(torch.int16)
-    return rows.clone(memory_format=torch.contiguous_format), {
-        f"{field}_dtype": dtype_name
-    }
+    if copy:
+        rows = rows.clone(memory_format=torch.contiguous_format)
+    return rows, {f"{field}_dtype": dtype_name}
 
 
 def _snapshot_hidden_states(
     num_rows: int,
     ctx: FieldCaptureContext,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    if ctx.hidden_states is None:
+    final_hidden, _ = _unpack_hidden_states(ctx)
+    if final_hidden is None:
         raise ValueError("enable_return_hidden_states requires LM-head hidden_states.")
-    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, ctx.hidden_states, num_rows)
+    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, final_hidden, num_rows)
     return {HIDDEN_STATES: tensor}, meta
+
+
+def _snapshot_hidden_state_layers(
+    num_rows: int,
+    ctx: FieldCaptureContext,
+    *,
+    layer_ids: tuple[int, ...],
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    final_hidden, states = _unpack_hidden_states(ctx)
+    include_final = layer_ids[-1] == -1
+    num_intermediate = len(layer_ids) - int(include_final)
+    selected: list[torch.Tensor] = []
+    if num_intermediate > 0:
+        if states is None or len(states) != num_intermediate:
+            raise ValueError("Hidden states do not match the configured layer IDs.")
+        if any(state.ndim != 2 or state.shape[0] < num_rows for state in states):
+            raise ValueError("Hidden states must cover all scheduled rows.")
+        selected.extend(state[:num_rows] for state in states)
+    if include_final:
+        if final_hidden is None:
+            raise ValueError(
+                "hidden_state_layer_ids=-1 requires LM-head hidden_states."
+            )
+        if final_hidden.ndim != 2 or final_hidden.shape[0] < num_rows:
+            raise ValueError("Hidden states must cover all scheduled rows.")
+        selected.append(final_hidden[:num_rows])
+    rows = torch.stack(selected, dim=1)
+    tensor, meta = snapshot_field_tensor(HIDDEN_STATES, rows, num_rows, copy=False)
+    meta["hidden_state_layer_ids"] = json.dumps(layer_ids)
+    return {HIDDEN_STATES: tensor}, meta
+
+
+def _bind_hidden_states(
+    model: torch.nn.Module, vllm_config: VllmConfig
+) -> FieldSnapshot:
+    layers = getattr(vllm_config.aux_output_config, "hidden_state_layer_ids", None)
+    if layers is None:
+        return _snapshot_hidden_states
+    return partial(_snapshot_hidden_state_layers, layer_ids=tuple(layers))
 
 
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
@@ -196,11 +250,12 @@ def _bind_topk_logprobs(
     def _snapshot(
         num_rows: int, ctx: FieldCaptureContext
     ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-        if ctx.hidden_states is None:
+        final_hidden, _ = _unpack_hidden_states(ctx)
+        if final_hidden is None:
             raise ValueError("return_topk_logprobs requires LM-head hidden_states.")
         return (
             _compute_topk_logprobs(
-                logits_processor, lm_head, ctx.hidden_states[:num_rows], k, chunk_size
+                logits_processor, lm_head, final_hidden[:num_rows], k, chunk_size
             ),
             {},
         )
@@ -209,7 +264,7 @@ def _bind_topk_logprobs(
 
 
 FIELD_BINDERS: dict[str, FieldBinder] = {
-    HIDDEN_STATES: lambda _model, _vllm_config: _snapshot_hidden_states,
+    HIDDEN_STATES: _bind_hidden_states,
     TOPK_LOGPROBS: FieldSpec(_bind_topk_logprobs, tp_collective=True),
 }
 
