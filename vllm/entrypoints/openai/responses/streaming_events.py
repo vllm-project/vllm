@@ -1329,22 +1329,52 @@ class SimpleStreamingEventProcessor:
         self.custom_tool_names = custom_tool_names(tools)
         self.tool_search_names = tool_search_names(tools)
         self.output_items: list[ResponseOutputItem] = []
-        self.pending_logprobs: list[response_output_text.Logprob] = []
+        # (text, logprobs) of each held step
+        self.pending_logprobs: list[tuple[str, list[response_output_text.Logprob]]] = []
 
     def defer_logprobs(
         self,
         output: CompletionOutput,
         get_logprobs: Callable[[CompletionOutput], list[response_output_text.Logprob]],
     ) -> None:
-        """Hold the logprobs of a step that produced no content text.
+        """Hold the logprobs of a step that produced no content delta.
 
-        Tokens with empty text (e.g. a partial UTF-8 byte sequence) yield no
-        content delta, so their logprobs are attached to the next content
-        delta instead of being dropped.
+        The next content delta decides which of them it covers, see
+        `_take_pending_logprobs`.
         """
         if self.state.current_state not in (_StateType.NONE, _StateType.CONTENT):
             return
-        self.pending_logprobs.extend(get_logprobs(output))
+        self.pending_logprobs.append((output.text, get_logprobs(output)))
+
+    def _take_pending_logprobs(
+        self, content: str, text: str
+    ) -> list[response_output_text.Logprob]:
+        """Return the held logprobs that belong to a content delta.
+
+        A step is held if its token has no text of its own (e.g. a partial
+        UTF-8 byte sequence), if the parser buffered its text to emit it later,
+        or if the parser consumed its text as markup (e.g. ``</think>``). Only
+        the first two are part of the output text, so locate `content` in the
+        text of the held steps followed by the current step's `text`, and drop
+        the steps that come before it.
+        """
+        pending, self.pending_logprobs = self.pending_logprobs, []
+        if not pending:
+            return []
+        held_text = "".join(step_text for step_text, _ in pending)
+        start = (held_text + text).rfind(content)
+        if start == -1:
+            # The parser rewrote the text: keep only the steps without text
+            # right before this delta.
+            start = len(held_text)
+
+        logprobs: list[response_output_text.Logprob] = []
+        end = 0
+        for step_text, step_logprobs in pending:
+            begin, end = end, end + len(step_text)
+            if begin >= start or end > start:
+                logprobs.extend(step_logprobs)
+        return logprobs
 
     def resolve_target_state(
         self, delta_message: DeltaMessage
@@ -1452,7 +1482,10 @@ class SimpleStreamingEventProcessor:
         elif self.state.current_state == _StateType.CONTENT:
             assert delta_message.content is not None
             logprobs = get_logprobs(output) if get_logprobs else []
-            logprobs = [*self.pending_logprobs, *logprobs]
-            self.pending_logprobs = []
+            if self.pending_logprobs:
+                logprobs = [
+                    *self._take_pending_logprobs(delta_message.content, output.text),
+                    *logprobs,
+                ]
             return handlers.delta_fn(self.state, delta_message.content, logprobs)
         return []
