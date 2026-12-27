@@ -4284,7 +4284,7 @@ def test_overwrite_store_needs_no_request_context():
     assert output is not None
     assert output.keys_to_store == keys
     manager.complete_store(keys, [16, 32], None, trigger=StoreTrigger.ON_OVERWRITE)
-    assert manager.lookup(keys[0], _EMPTY_REQ_CTX) == LookupResult.HIT
+    assert manager.lookup([keys[0]], _EMPTY_REQ_CTX) == [LookupResult.HIT]
 
 
 def test_overwrite_store_of_an_in_flight_key_needs_no_request_context():
