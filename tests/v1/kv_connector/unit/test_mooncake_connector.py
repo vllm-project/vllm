@@ -31,7 +31,12 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    KVTransferConfig,
+    SpeculativeConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_connector_may_load_foreign_kv,
 )
@@ -2915,13 +2920,98 @@ def test_coalesce_only_adjacent_bytes(src_gap, dst_gap):
     assert sizes == ([1000, 1000] if src_gap or dst_gap else [2000])
 
 
-def test_only_the_consumer_can_require_draft_kv_from_its_peer():
-    worker = _packed_mla_worker([0])
-    peer = worker._build_xfer_metadata({}, include_regions=True)
-    peer.requires_draft_context_kv = True
+@pytest.mark.cpu_test
+def test_peer_compatibility_rejects_same_layout_different_revision():
+    producer = _single_layer_worker(_make_worker_vllm_config("kv_producer"))
+    config = _make_worker_vllm_config("kv_consumer")
+    config.model_config.revision = "another-checkpoint"
+    consumer = _single_layer_worker(config)
+    meta = consumer._build_xfer_metadata({}, include_regions=True)
+    peer = producer._xfer_meta_decoder.decode(consumer._encoder.encode(meta))
+    with pytest.raises(ValueError, match="model"):
+        producer._prepare_push_plan(peer)
+    with pytest.raises(ValueError, match="model"):
+        producer._prepare_layerwise_regions(peer)
+    with pytest.raises(ValueError, match="model"):
+        consumer._prepare_pull_plan(
+            producer._build_xfer_metadata({}, include_regions=True)
+        )
+    assert producer._lookup_peer_layout(peer) is None
+    # Older peers omit the field.
+    legacy = msgspec.structs.replace(peer, kv_compat=None)
+    assert producer._prepare_push_plan(legacy).by_group
+
+
+@pytest.mark.cpu_test
+def test_peer_compatibility_accepts_equivalent_cache_dtypes():
+    producer = _single_layer_worker(_make_worker_vllm_config("kv_producer"))
+    config = _make_worker_vllm_config("kv_consumer")
+    config.cache_config.cache_dtype = "float16"
+    assert _tp_plan(producer, _single_layer_worker(config)).by_group
+
+
+def _draft_worker(
+    role, method=None, *, mode="request", revision=None, dtype=None, aux=None
+):
+    config = _make_worker_vllm_config(role, {"transfer_mode": mode})
+    if method is None:
+        return _single_layer_worker(config)
+    spec = SpeculativeConfig(
+        method="draft_model",
+        model=config.model_config.model,
+        target_model_config=config.model_config,
+        target_parallel_config=config.parallel_config,
+        num_speculative_tokens=1,
+    )
+    # Exercise each handshake with the same target and draft layer layout.
+    spec.method = method
+    spec.kv_cache_dtype = dtype
+    spec.draft_model_config.revision = revision
+    spec.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids = aux
+    config.speculative_config = spec
+    group = make_kv_cache_group(
+        ["model.layers.0.self_attn", "draft_model.model.layers.0.self_attn"],
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16),
+    )
+    kv, caches = _allocate_kv_caches([group])
+    with mooncake_register_worker(kv, vllm_config=config) as (worker, _):
+        worker.register_kv_caches(caches)
+    return worker
+
+
+@pytest.mark.cpu_test
+def test_peer_compatibility_draft_layers():
+    producer = _draft_worker("kv_producer", "dflash")
+    consumer = _draft_worker("kv_consumer", "dflash")
+    assert _tp_plan(producer, consumer).by_group
     with pytest.raises(ValueError, match="Configure the same drafter"):
-        worker._prepare_push_plan(peer)
-    assert worker._prepare_pull_plan(peer).by_group
+        _tp_plan(_draft_worker("kv_producer"), consumer)
+    with pytest.raises(ValueError, match="same drafter on decode"):
+        _tp_plan(producer, _draft_worker("kv_consumer"))
+
+    layerwise = _draft_worker("kv_producer", "dflash", mode="layerwise")
+    consumer = _draft_worker("kv_consumer", mode="layerwise")
+    peer = consumer._build_pull_metadata({}, include_layout=True)
+    assert list(layerwise._prepare_layerwise_regions(peer)) == [
+        "model.layers.0.self_attn"
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "method,change",
+    [
+        ("draft_model", {"revision": "another-checkpoint"}),
+        ("mtp", {"dtype": "fp8_e4m3"}),
+        ("eagle3", {"aux": [1, 3]}),
+        ("dflash", {"revision": "another-checkpoint"}),
+    ],
+)
+def test_peer_compatibility_rejects_different_draft_kv(method, change):
+    producer = _draft_worker("kv_producer", method)
+    consumer = _draft_worker("kv_consumer", method, **change)
+    with pytest.raises(ValueError, match="draft"):
+        _tp_plan(producer, consumer)
 
 
 def test_registration_invalidates_peer_plans():
@@ -2930,6 +3020,7 @@ def test_registration_invalidates_peer_plans():
     plan = worker._prepare_push_plan(meta)
     steady = worker._build_xfer_metadata({}, include_regions=False)
     assert not steady.regions and not steady.physical_blocks_per_group
+    assert "kv_compat" not in msgspec.msgpack.decode(worker._encoder.encode(steady))
     assert worker._lookup_peer_layout(steady) is plan
     _, caches = _allocate_packed_mla([0, 1])
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):

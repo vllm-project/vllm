@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import torch
+from huggingface_hub import ResolvedRevision
 
 from vllm.config import (
     VllmConfig,
@@ -53,6 +54,13 @@ BlockIds = tuple[list[int], ...] | list[list[int]]
 # --language-model-only) cannot derive this, and would otherwise place every
 # token it computes as if the prompt were plain text.
 MROPE_POSITION_DELTA_KEY = "mrope_position_delta"
+
+
+def revision_compat_factor(revision: str | None) -> str | None:
+    """Hash the resolved commit only when `--revision` was explicitly passed."""
+    if isinstance(revision, ResolvedRevision):
+        return revision.resolved if revision.initial is not None else None
+    return revision
 
 
 def get_transferred_mrope_position_delta(
