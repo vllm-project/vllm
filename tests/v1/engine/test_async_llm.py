@@ -118,6 +118,7 @@ def _mock_async_llm_dependencies(monkeypatch: pytest.MonkeyPatch):
 
 def _mock_vllm_config() -> MagicMock:
     vllm_config = MagicMock()
+    vllm_config.lora_config = None
     vllm_config.logging_config = LoggingConfig()
     vllm_config.observability_config.otlp_traces_endpoint = None
     vllm_config.scheduler_config.stream_interval = 1
@@ -678,13 +679,21 @@ async def test_multi_abort(output_kind: RequestOutputKind):
                 )
             )
 
-        # Let requests start generating, use a longer sleep to ensure all
-        # requests have exited prefill and produced at least one
-        # decode token before we abort.
-        await asyncio.sleep(1.0)
-
         # Use multi-abort to abort multiple requests at once
         abort_request_ids = [request_ids[i] for i in REQUEST_IDS_TO_ABORT]
+
+        # Wait until each request to abort is registered and has produced a token.
+        processor = engine.output_processor
+
+        def has_token(request_id: str) -> bool:
+            return any(
+                processor.request_states[i].detokenizer.num_output_tokens() > 0
+                for i in processor.external_req_ids.get(request_id, ())
+            )
+
+        async with asyncio.timeout(60):
+            while not all(has_token(r) for r in abort_request_ids):
+                await asyncio.sleep(0.1)
         await engine.abort(abort_request_ids, internal=False)
 
         # Wait for all tasks to complete
@@ -943,8 +952,6 @@ async def test_header_dp_rank_argument():
             model_config=engine.model_config,
             renderer=engine.renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         # Create serving chat instance
@@ -953,8 +960,6 @@ async def test_header_dp_rank_argument():
             models=models,
             response_role="assistant",
             online_renderer=online_renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
             request_logger=None,
         )
         # Create a chat completion request

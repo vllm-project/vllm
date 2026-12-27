@@ -6,9 +6,12 @@ plugin. `ci_gpu.py` runs once per command, outside pytest workers, when
 `nvidia-smi` is available. It queries up to 16 container-visible NVIDIA devices
 once per second without importing PyTorch or creating a CUDA context.
 Set `CI_INFRA_GPU_SAMPLING=0` in the job environment to disable sampling.
-In a root shell the sampler drops privileges with `setpriv`: to the owner of
-`/workdir` on Docker agents, otherwise (Kubernetes pods) to `nobody`. Without
-`setpriv` it does not run.
+In a root shell the sampler uses `setpriv` to switch to the owner of `/workdir`
+on Docker agents or to `nobody` elsewhere. If the switch fails, sampling stops.
+The isolated `b200-k8s` and `b200-k8s-hami` pods cannot change users. Only
+when the checkout mount is absent and the pod has the expected capability
+limit, no-new-privileges flag and seccomp filter does the sampler run as the
+pod's existing UID 0 with Python bytecode and site hooks disabled.
 
 Samples contain device UUID, index, name, utilization percent, and used/total
 device memory in bytes. They are `ci.gpu.sample` OTLP events inside
@@ -43,6 +46,12 @@ helper initializes the CUDA driver and reads only CUDA-visible device UUIDs,
 without creating CUDA contexts or importing Torch. NVML verifies each MIG handle.
 Discovery or permission failures remain unknown; NVML sibling instances are never
 enumerated. MIG utilization stays absent.
+
+HAMi reports per-device memory only when the total from `nvidia-smi` matches
+the job's per-GPU `VLLM_CI_HAMI_GPUMEM_MIB` quota and usage is within that
+quota. Missing or inconsistent readings stay unknown. The sampler omits
+HAMi utilization because the physical GPU is shared across jobs.
+
 CPU jobs and AMD mirrors do not collect GPU samples.
 
 Run the helper tests without loading vLLM or requiring a GPU:

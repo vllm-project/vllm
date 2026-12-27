@@ -88,10 +88,6 @@ class StringDecoratorAttentionBackend(AttentionBackend):
     def get_builder_cls():
         return None
 
-    @staticmethod
-    def get_required_kv_cache_layout():
-        return None
-
 
 class StringDecoratorMambaBackend(AttentionBackend):
     """Mock mamba backend defined at module level so get_class() can
@@ -107,10 +103,6 @@ class StringDecoratorMambaBackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        return None
-
-    @staticmethod
-    def get_required_kv_cache_layout():
         return None
 
 
