@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Gemma4 MTP (Multi-Token Prediction) speculator for speculative decoding.
+
+The Gemma4 assistant model runs all decoder layers per draft step
+(producing one token), and all its attention layers share KV cache
+with the target model via cross-model KV sharing.
+"""
+
+import torch.nn as nn
+
+from vllm.compilation.backends import set_model_tag
+from vllm.model_executor.model_loader import get_model
+from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+    TargetDependentARSpeculator,
+)
+
+
+def _copy_target_kv_scales(attn: nn.Module, target_attn: nn.Module) -> None:
+    """Copy target KV scales while preserving their tensor representation.
+
+    Default attention scales are scalar buffers, while some quantization
+    methods replace them with length-one or per-head parameters. Preserve the
+    draft layer's registration type so the shared KV cache is interpreted with
+    the target's values and shapes without aliasing target parameters.
+    """
+    for scale_name in ("_k_scale", "_v_scale"):
+        draft_scale = getattr(attn, scale_name)
+        target_scale = getattr(target_attn, scale_name)
+        scale = target_scale.detach().clone()
+        if isinstance(draft_scale, nn.Parameter):
+            scale = nn.Parameter(scale, requires_grad=False)
+        setattr(attn, scale_name, scale)
+    for scale_name in ("_k_scale_float", "_v_scale_float"):
+        setattr(attn, scale_name, getattr(target_attn, scale_name))
+    for scale_name in ("_k_scale_cpu", "_v_scale_cpu"):
+        getattr(attn, scale_name).copy_(getattr(target_attn, scale_name))
+
+
+class Gemma4Speculator(TargetDependentARSpeculator):
+    @property
+    def advance_draft_positions(self) -> bool:
+        # Gemma4 MTP is Q-only and reads K/V from the target's existing cache.
+        # No new KV slots are written, so positions and seq_lens stay fixed.
+        return False
+
+    def load_draft_model(
+        self,
+        target_model: nn.Module,
+        target_attn_layer_names: set[str],
+    ) -> nn.Module:
+        # The draft keeps the target's model_config, with only the draft EPLB
+        # settings applied: Gemma4MTPModel reads its own config from
+        # speculative_config.draft_model_config, and pairing the dense draft
+        # with the target's parallel_config fails validation under expert
+        # parallelism.
+        draft_vllm_config = self.speculative_config.apply_draft_eplb_overrides(
+            self.vllm_config
+        )
+        with set_model_tag("eagle_head"):
+            draft_model = get_model(
+                vllm_config=draft_vllm_config,
+                model_config=self.speculative_config.draft_model_config,
+                load_config=get_draft_load_config(draft_vllm_config),
+            )
+        self._share_target_kv_scales(draft_model)
+        self._share_embeddings(draft_model, target_model)
+        return draft_model
+
+    def _share_target_kv_scales(self, model: nn.Module) -> None:
+        """KV-cache sharing aliases the cache tensor during allocation, but the
+        quantization scales live on the Attention modules themselves. The BF16
+        draft model has no quantization config, so its K/V scales otherwise
+        remain at the default 1.0 while it reads the target's calibrated FP8
+        cache."""
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for layer in model.model.layers:
+            attn = layer.self_attn.attn
+            _copy_target_kv_scales(attn, layers[attn.kv_sharing_target_layer_name])
+
+    def _share_embeddings(
+        self,
+        draft_model: nn.Module,
+        target_model: nn.Module,
+    ) -> None:
+        target_language_model = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        maybe_share_target_embed(
+            draft_model, draft_model.model, target_language_model.model
+        )

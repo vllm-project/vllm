@@ -7,6 +7,7 @@
 #!/usr/bin/env python3
 import abc
 import math
+import typing
 from typing import Any, Literal
 
 import numpy as np
@@ -17,7 +18,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointWrapper,
 )
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
 from vllm.model_executor.models.phi4mm_utils import (
     AbsolutePositionalEncoding,
@@ -29,9 +30,9 @@ from vllm.model_executor.models.phi4mm_utils import (
     NemoConvSubsampling,
     T5RelativeAttentionLogitBias,
     adaptive_enc_mask,
-    get_offset,
     unfold_tensor,
 )
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 class ConformerEncoderLayer(nn.Module):
@@ -127,13 +128,14 @@ class ConformerEncoderLayer(nn.Module):
               default False.
         use_pt_scaled_dot_product_attention: bool, optional
             if set to True, use pytorch's scaled dot product attention
-            implementation in training.
+            implementation in training. Default: True.
         attn_group_sizes: int, optional
             the number of groups to use for attention, default 1
             (Multi-Head Attention),
             1 = typical Multi-Head Attention,
             1 < attn_group_sizes < attention_heads = Grouped-Query Attention
             attn_group_sizes = attention_heads = Multi-Query Attention
+
     """
 
     def __init__(
@@ -151,7 +153,7 @@ class ConformerEncoderLayer(nn.Module):
         batch_norm: bool = False,
         activation: str = "relu",
         chunk_se: int = 0,
-        chunk_size: int = 18,
+        chunk_size: int | list[int] = 18,
         conv_activation: str = "relu",
         conv_glu_type: str = "sigmoid",
         bias_in_glu: bool = True,
@@ -160,7 +162,7 @@ class ConformerEncoderLayer(nn.Module):
         attention_glu_type: str = "swish",
         activation_checkpointing: str = "",
         export: bool = False,
-        use_pt_scaled_dot_product_attention: bool = False,
+        use_pt_scaled_dot_product_attention: bool = True,
         attn_group_sizes: int = 1,
     ) -> None:
         super().__init__()
@@ -230,6 +232,7 @@ class ConformerEncoderLayer(nn.Module):
             mask: mask for x (batch, max_time_in)
             relative_attention_bias: bias added to attention logits w.r.t.
                 relative positions (1, n_head, time1, time2)
+
         """
         x = x + 0.5 * self.feed_forward_in(x)
         norm_x = self.layer_norm_att(x)
@@ -252,7 +255,7 @@ class ConformerEncoderLayer(nn.Module):
 
 
 class TransformerEncoderBase(abc.ABC, nn.Module):
-    """The Base class for Transformer based encoders
+    """The Base class for Transformer based encoders.
 
     Please set causal = True in streaming model
     Args:
@@ -349,7 +352,6 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         self.input_layer = input_layer
         self.chunk_size = chunk_size
         self.left_chunk = left_chunk
-        self.attention_dim = attention_dim
         self.num_heads = attention_heads
         self.attention_group_size = attention_group_size
         self.time_reduction = time_reduction
@@ -391,6 +393,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
             else None
         )
         if self.relative_attention_bias_type == "t5":
+            assert relative_attention_bias_args is not None
             assert self.num_heads % self.attention_group_size == 0, (
                 "attention_group_size must divide n_head"
             )
@@ -404,6 +407,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         else:
             raise NotImplementedError
 
+        assert self.encoder_embedding_config is not None
         self.encoder_embedding = MeanVarianceNormLayer(
             self.encoder_embedding_config["input_size"]
         )
@@ -420,6 +424,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         the cases and return one of them.  Torchscript does support that.
         """
         if self.input_layer == "nemo_conv":
+            assert self.nemo_conv_settings is not None
             # Handle the special causal case
             subsampling_causal_cond = self.nemo_conv_settings.get(
                 "subsampling", "dw_striding"
@@ -430,19 +435,19 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
             ]
             is_causal = self.nemo_conv_settings.get("is_causal", False)
             if is_causal and subsampling_causal_cond:
-                lens_change = (
-                    torch.ceil(feature_lens / self.time_reduction).long()
-                    if isinstance(feature_lens, Tensor)
-                    else math.ceil(feature_lens / self.time_reduction)
-                )
                 feature_lens_remainder = feature_lens % self.time_reduction
                 if isinstance(feature_lens, Tensor):
+                    lens_change = torch.ceil(feature_lens / self.time_reduction).long()
                     lens_change[feature_lens_remainder != 1] += 1
-                elif feature_lens_remainder != 1:
+                    return lens_change
+
+                lens_change = math.ceil(feature_lens / self.time_reduction)
+                if feature_lens_remainder != 1:
                     lens_change += 1
                 return lens_change
             ceil_func = math.ceil if isinstance(feature_lens, int) else torch.ceil
             return ceil_func(feature_lens / self.time_reduction)
+        raise ValueError("unknown input_layer: " + self.input_layer)
 
     @abc.abstractmethod
     def forward(self) -> Any:
@@ -454,7 +459,6 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         left_chunk: int | list[int] | None = None,
     ) -> tuple[int, int]:
         """If chunk size is a list, we will randomly select a chunk size."""
-
         if chunk_size is None:
             chunk_size = self.chunk_size
         if left_chunk is None:
@@ -475,6 +479,8 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
                 )
             left_chunk_train_eff = left_chunk[chunk_size_index]
         else:
+            assert chunk_size is not None
+            assert isinstance(left_chunk, int)
             chunk_size_train_eff = chunk_size
             left_chunk_train_eff = left_chunk
 
@@ -515,7 +521,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         seq_len: int,
         batch_size: int,
         chunk_size: int | list[int],
-        left_chunk: int | list[int],
+        left_chunk: int | list[int] | None,
     ) -> torch.Tensor:
         chunk_size_train_eff, left_chunk_train_eff = self._chunk_size_selection(
             chunk_size, left_chunk
@@ -533,6 +539,37 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
             .expand([batch_size, -1, -1])
         )
         return enc_streaming_mask
+
+    @typing.overload
+    def forward_embeddings(
+        self,
+        xs_pad: torch.Tensor,
+        masks: torch.Tensor,
+        chunk_size_nc: None = None,
+        left_chunk_nc: int | list[int] | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]: ...
+
+    @typing.overload
+    def forward_embeddings(
+        self,
+        xs_pad: torch.Tensor,
+        masks: torch.Tensor,
+        chunk_size_nc: int | list[int],
+        left_chunk_nc: int | list[int] | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]: ...
 
     def forward_embeddings(
         self,
@@ -557,7 +594,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
             torch.Tensor,
         ]
     ):
-        """Forwarding the inputs through the top embedding layers
+        """Forwarding the inputs through the top embedding layers.
 
         Args:
             xs_pad: torch.Tensor
@@ -568,6 +605,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
                             non-causal layers
             left_chunk_nc: (optional, default is None) # of left chunks for
                             non-causal layers
+
         """
         # pylint: disable=R0915
         # get new lens.
@@ -586,9 +624,7 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
             seq_len, batch_size, self.chunk_size, self.left_chunk
         )
         device = xs_pad.device
-        enc_streaming_mask = enc_streaming_mask.contiguous().to(
-            device, non_blocking=True
-        )
+        enc_streaming_mask = async_tensor_h2d(enc_streaming_mask.contiguous(), device)
         xs_pad = xs_pad.to(device)
 
         input_tensor = xs_pad
@@ -607,8 +643,8 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
                 seq_len, batch_size, chunk_size_nc, left_chunk_nc
             )
             if device.type != "cpu":
-                enc_streaming_mask_nc = enc_streaming_mask_nc.contiguous().to(
-                    device, non_blocking=True
+                enc_streaming_mask_nc = async_tensor_h2d(
+                    enc_streaming_mask_nc.contiguous(), device
                 )
             if masks is not None:
                 hs_mask_nc = masks & enc_streaming_mask_nc
@@ -622,15 +658,6 @@ class TransformerEncoderBase(abc.ABC, nn.Module):
         if chunk_size_nc is None:
             return input_tensor, pos_k, pos_v, hs_mask, masks
         return input_tensor, pos_k, pos_v, hs_mask, masks, hs_mask_nc
-
-    def get_offset(self) -> int:
-        """Returns offset used when retaining inputs for decoding.
-
-        This is essentially, how many additional frames have to be added to
-        the front-end CNN input to ensure it can produce a single output.
-        So if the "padding" parameter is 0, typically offset will be > 0.
-        """
-        return get_offset(self.input_layer, self.time_reduction)
 
 
 class ConformerEncoder(TransformerEncoderBase):
@@ -770,7 +797,7 @@ class ConformerEncoder(TransformerEncoderBase):
             default 4
         use_pt_scaled_dot_product_attention: whether to use pytorch scaled
             dot product attention in training.
-            Default: False
+            Default: True
         nemo_conv_settings: dict, optional
             A dictionary of settings for NeMo Subsampling.
             default: None
@@ -798,8 +825,6 @@ class ConformerEncoder(TransformerEncoderBase):
             Attention
             attention_group_size = attention_heads = Multi-Query Attention
     """
-
-    extra_multi_layer_output_idxs: list[int]
 
     def __init__(  # pylint: disable-all
         self,
@@ -835,7 +860,7 @@ class ConformerEncoder(TransformerEncoderBase):
         activation_checkpointing: str = "",
         relative_attention_bias_args: dict[str, Any] | None = None,
         time_reduction: int = 4,
-        use_pt_scaled_dot_product_attention: bool = False,
+        use_pt_scaled_dot_product_attention: bool = True,
         nemo_conv_settings: dict[str, Any] | None = None,
         conv2d_extra_padding: Literal["feat", "feat_time", "none", True] = "none",
         replication_pad_for_subsample_embedding: bool = False,
@@ -861,15 +886,10 @@ class ConformerEncoder(TransformerEncoderBase):
             encoder_embedding_config=encoder_embedding_config,
         )
         self.num_blocks = num_blocks
-        self.num_lang = num_lang
         self.kernel_size = kernel_size
-        self.replication_pad_for_subsample_embedding: bool = (
-            replication_pad_for_subsample_embedding
-        )
         assert self.num_heads % attention_group_size == 0, (
             "attention_group_size must divide n_head"
         )
-        self.num_heads_k = self.num_heads // attention_group_size
 
         self.encoders = MultiSequential(
             *[
@@ -902,7 +922,6 @@ class ConformerEncoder(TransformerEncoderBase):
             ]
         )
         self.extra_layer_output_idx = extra_layer_output_idx
-        self.extra_multi_layer_output_idxs = extra_multi_layer_output_idxs
         # Make a zeros scalar we can use in get_initial_state to determine
         # the device and the needed dtype:
         self.register_buffer("dev_type", torch.zeros(()), persistent=False)
@@ -912,6 +931,7 @@ class ConformerEncoder(TransformerEncoderBase):
     ) -> torch.Tensor | None:
         if self.relative_attention_bias_layer:
             return self.relative_attention_bias_layer(input_tensor)
+        return None
 
     def calculate_hs_mask(
         self, xs_pad: torch.Tensor, device: torch.device, mask: torch.Tensor | None
@@ -921,9 +941,7 @@ class ConformerEncoder(TransformerEncoderBase):
         enc_streaming_mask = self._streaming_mask(
             max_audio_length, batch_size, self.chunk_size, self.left_chunk
         )
-        enc_streaming_mask = enc_streaming_mask.contiguous().to(
-            device, non_blocking=True
-        )
+        enc_streaming_mask = async_tensor_h2d(enc_streaming_mask.contiguous(), device)
         if mask is None:
             return enc_streaming_mask
 
@@ -940,13 +958,14 @@ class ConformerEncoder(TransformerEncoderBase):
     def forward(
         self, xs_pad: torch.Tensor, masks: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Conformer Forward function
+        """Conformer Forward function.
 
         Args:
             xs_pad: torch.Tensor
                 input tensor
             masks: torch.Tensor
                 post-embedding input lengths
+
         """
         xs_pad = self.encoder_embedding(xs_pad)
         input_tensor, pos_k, pos_v, hs_mask, masks = self.forward_embeddings(
@@ -1007,7 +1026,7 @@ class ConformerEncoder(TransformerEncoderBase):
         if _simplified_path:
             input_tensor, *_ = self.encoders(input_tensor, pos_k, pos_v, hs_mask)
         else:
-            for i, layer in enumerate(self.encoders):
+            for layer in self.encoders:
                 input_tensor, _, _, _ = layer(
                     input_tensor,
                     pos_k,
@@ -1030,7 +1049,7 @@ class ConformerEncoder(TransformerEncoderBase):
 
 
 class WindowQformer(nn.Module):
-    """Window-level Qformer"""
+    """Window-level Qformer."""
 
     def __init__(
         self,
@@ -1072,7 +1091,7 @@ class WindowQformer(nn.Module):
         mask: torch.Tensor | None,
         embed_len: int | None = None,
     ) -> tuple[torch.Tensor, int | None]:
-        """forward decoder"""
+        """Forward decoder."""
         # audio_embed: N x T x D => N x D x T
 
         audio_embed = audio_embed.transpose(1, 2)
@@ -1114,7 +1133,7 @@ class WindowQformer(nn.Module):
 class AudioEmbedding(nn.Module):
     """Image embedding."""
 
-    def __init__(self, config: PretrainedConfig, **kwargs: Any) -> None:
+    def __init__(self, config: PreTrainedConfig, **kwargs: Any) -> None:
         super().__init__()
         self.config = config
         # n_embed or hidden_size for text LM
@@ -1136,13 +1155,10 @@ class AudioEmbedding(nn.Module):
             self.encoder = ConformerEncoder(**encoder_config)
 
             audio_dim_out = encoder_config["attention_dim"]
-            n_mels = encoder_config["input_size"]
         else:
             raise NotImplementedError("")
 
         assert audio_dim_out is not None, "Remember to set values for audio_dim_out"
-        self.audio_dim_out = audio_dim_out
-        self.audio_dim_in = n_mels
 
         self.freeze_audio_processor = kwargs.get("freeze_audio_processor", False)
 
@@ -1151,7 +1167,7 @@ class AudioEmbedding(nn.Module):
         if kwargs.get("use_qformer", False):
             qformer_config = kwargs.get("qformer_config", {})
             qformer_config["attention_dim"] = audio_dim_out
-            self.qformer = WindowQformer(**qformer_config)
+            self.qformer: WindowQformer | None = WindowQformer(**qformer_config)
         else:
             self.qformer = None
 
@@ -1178,7 +1194,7 @@ class AudioEmbedding(nn.Module):
                         "{i} should be specified outside of the NeMo dictionary"
                     )
 
-            self.conv_ds = NemoConvSubsampling(
+            self.conv_ds: NemoConvSubsampling | None = NemoConvSubsampling(
                 **default_nemo_conv_settings,
             )
         else:
@@ -1215,14 +1231,6 @@ class AudioEmbedding(nn.Module):
 
         # TODO: audio sequence compression - Qformer
         self.vocab_size = config.vocab_size
-        self.input_embeds = None
-        self.audio_embed_sizes = None
-
-    def set_audio_embeds(self, input_embeds: torch.Tensor) -> None:
-        self.input_embeds = input_embeds
-
-    def set_audio_embed_sizes(self, audio_embed_sizes: torch.Tensor) -> None:
-        self.audio_embed_sizes = audio_embed_sizes
 
     def get_audio_features(
         self,
@@ -1230,9 +1238,9 @@ class AudioEmbedding(nn.Module):
         audio_attention_mask: torch.Tensor | None = None,
         audio_projection_mode: str = "speech",
     ) -> torch.Tensor:
-        """
-        arguments:
-            input_embeds: audio features (B, T, D)  B: num audios in a sequence
+        """arguments:
+        input_embeds: audio features (B, T, D)  B: num audios in a sequence
+
         """
         if self.freeze_audio_processor:
             with torch.no_grad():
@@ -1284,12 +1292,12 @@ class AudioEmbedding(nn.Module):
         audio_attention_mask: torch.Tensor | None = None,
         audio_projection_mode: str = "speech",
     ) -> torch.Tensor:
-        """
-        arguments:
+        """arguments:
             audio_features: audio features (T, D)
 
-        returns:
+        Returns:
             audio_embeds: audio embeddings (num_audio_tokens, hidden_dim)
+
         """
         audio_embeds = self.get_audio_features(
             audio_features.unsqueeze(0),

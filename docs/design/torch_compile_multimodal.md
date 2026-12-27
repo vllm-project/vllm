@@ -1,5 +1,11 @@
 # torch.compile with Multimodal Encoders
 
+!!! warning "Deprecated"
+    `compile_mm_encoder` is deprecated, has no effect, and will be removed in v0.37.0.
+    Multimodal encoders now run eagerly with fused Triton kernels (such as fused
+    residual-add + LayerNorm and fused input normalization) and encoder CUDA graphs
+    (`cudagraph_mm_encoder`).
+
 `torch.compile` can now be applied to multimodal encoders and miscellaneous nn modules in vLLM, including vision-language models like LLaMA 4, Qwen-VL,
 and similar encoder-based architectures.
 
@@ -88,7 +94,7 @@ If compilation fails for a multimodal model:
 
 1. **Disable and test**: First verify the model works without compilation:
    ```bash
-   VLLM_TORCH_COMPILE_LEVEL=0 vllm serve <model> --compilation-config='{"compile_mm_encoder":"false"}'
+   vllm serve <model> --compilation-config='{"mode":0,"compile_mm_encoder":"false"}'
    ```
 
 2. **Check logs**: Enable debug logging to see compilation details:

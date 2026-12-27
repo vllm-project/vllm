@@ -1,5 +1,8 @@
 #include "cpu_attn_dispatch_generated.h"
 
+// Runtime check for AMX-FP8, implemented in cpu_isa.cpp.
+extern bool runtime_has_amx_fp8();
+
 // Maps kv_cache_dtype string to Fp8KVCacheDataType enum.
 // "auto" -> kAuto(0); "fp8"/"fp8_e4m3" -> kFp8E4M3; "fp8_e5m2" -> kFp8E5M2.
 static inline cpu_attention::Fp8KVCacheDataType parse_fp8_kv_dtype(
@@ -11,16 +14,42 @@ static inline cpu_attention::Fp8KVCacheDataType parse_fp8_kv_dtype(
   return cpu_attention::Fp8KVCacheDataType::kAuto;
 }
 
+bool cpu_attn_has_isa(const std::string& isa) {
+  if (isa == "rvv") {
+#if defined(__riscv) && defined(__riscv_v_min_vlen) && \
+    (__riscv_v_min_vlen == 128 || __riscv_v_min_vlen == 256)
+    return true;
+#else
+    return false;
+#endif
+  }
+  if (isa == "amx_fp8") {
+#ifdef CPU_CAPABILITY_AMXFP8
+    // Guard with runtime CPUID check: the binary may be compiled with
+    // -mamx-fp8 (CPU_CAPABILITY_AMXFP8 defined) but run on a CPU that
+    // has AMX-BF16 without AMX-FP8 (e.g. Sapphire Rapids, Emerald Rapids).
+    return runtime_has_amx_fp8();
+#else
+    return false;
+#endif
+  }
+  return false;
+}
+
 torch::Tensor get_scheduler_metadata(
     const int64_t num_req, const int64_t num_heads_q,
     const int64_t num_heads_kv, const int64_t head_dim,
-    const torch::Tensor& seq_lens, at::ScalarType dtype,
-    const torch::Tensor& query_start_loc, const bool casual,
-    const int64_t window_size, const std::string& isa_hint,
-    const bool enable_kv_split) {
+    const int64_t head_dim_v, const torch::Tensor& seq_lens,
+    at::ScalarType dtype, const torch::Tensor& query_start_loc,
+    const bool causal, const int64_t window_size, const std::string& isa_hint,
+    const bool enable_kv_split,
+    const std::optional<torch::Tensor>& dynamic_causal,
+    const std::string& kv_cache_dtype) {
   cpu_attention::ISA isa;
   if (isa_hint == "amx") {
     isa = cpu_attention::ISA::AMX;
+  } else if (isa_hint == "amx_fp8") {
+    isa = cpu_attention::ISA::AMX_FP8;
   } else if (isa_hint == "vec") {
     isa = cpu_attention::ISA::VEC;
   } else if (isa_hint == "vec16") {
@@ -42,30 +71,23 @@ torch::Tensor get_scheduler_metadata(
   input.num_heads_q = num_heads_q;
   input.num_heads_kv = num_heads_kv;
   input.head_dim = head_dim;
+  input.head_dim_v = head_dim_v;
   input.query_start_loc = query_start_loc.data_ptr<int32_t>();
   input.seq_lens = seq_lens.data_ptr<int32_t>();
-  if (window_size != -1) {
-    input.left_sliding_window_size = window_size - 1;
-    if (casual) {
-      input.right_sliding_window_size = 0;
-    } else {
-      input.right_sliding_window_size = window_size - 1;
-    }
-  } else {
-    input.left_sliding_window_size = -1;
-    if (casual) {
-      input.right_sliding_window_size = 0;
-    } else {
-      input.right_sliding_window_size = -1;
-    }
-  }
-  input.casual = casual;
+
+  input.sliding_window_size = window_size;
+  input.causal = causal;
   input.isa = isa;
   input.enable_kv_split = enable_kv_split;
+  input.dynamic_causal = dynamic_causal.has_value()
+                             ? dynamic_causal->data_ptr<int32_t>()
+                             : nullptr;
 
+  const int64_t kv_cache_idx =
+      static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));
   VLLM_DISPATCH_FLOATING_TYPES(dtype, "get_scheduler_metadata", [&]() {
-    CPU_ATTN_DISPATCH(head_dim, isa, 0, [&]() {
-      input.elem_size = sizeof(scalar_t);
+    CPU_ATTN_DISPATCH(head_dim, head_dim_v, isa, kv_cache_idx, [&]() {
+      input.elem_size = sizeof(attn_impl::kv_cache_t);
       input.q_buffer_elem_size = sizeof(attn_impl::q_buffer_t);
       input.logits_buffer_elem_size = sizeof(attn_impl::logits_buffer_t);
       input.output_buffer_elem_size =
@@ -82,11 +104,11 @@ torch::Tensor get_scheduler_metadata(
 
 void cpu_attn_reshape_and_cache(
     const torch::Tensor& key,    // [token_num, head_num, head_size]
-    const torch::Tensor& value,  // [token_num, head_num, head_size]
+    const torch::Tensor& value,  // [token_num, head_num, head_size_v]
     torch::Tensor&
         key_cache,  // [num_blocks, num_kv_heads, block_size, head_size]
     torch::Tensor&
-        value_cache,  // [num_blocks, num_kv_heads, block_size, head_size]
+        value_cache,  // [num_blocks, num_kv_heads, block_size, head_size_v]
     const torch::Tensor& slot_mapping, const std::string& isa,
     const double k_scale = 1.0, const double v_scale = 1.0,
     const std::string& kv_cache_dtype = "auto") {
@@ -96,6 +118,8 @@ void cpu_attn_reshape_and_cache(
   TORCH_CHECK_EQ(value_cache.dim(), 4);
   TORCH_CHECK_EQ(key.stride(2), 1);
   TORCH_CHECK_EQ(value.stride(2), 1);
+  TORCH_CHECK_EQ(key_cache.stride(0), value_cache.stride(0));
+  TORCH_CHECK_EQ(key_cache.stride(1), value_cache.stride(1));
 
   const int64_t kv_cache_idx =
       static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));
@@ -116,6 +140,7 @@ void cpu_attn_reshape_and_cache(
   const int64_t token_num = key.size(0);
   const int64_t head_num = key.size(1);
   const int64_t head_dim = key.size(2);
+  const int64_t head_dim_v = value.size(2);
   const int64_t num_blocks = key_cache.size(0);
   const int64_t num_blocks_stride = key_cache.stride(0);
   const int64_t cache_head_num_stride = key_cache.stride(1);
@@ -125,6 +150,8 @@ void cpu_attn_reshape_and_cache(
   cpu_attention::ISA isa_tag = [&]() {
     if (isa == "amx") {
       return cpu_attention::ISA::AMX;
+    } else if (isa == "amx_fp8") {
+      return cpu_attention::ISA::AMX_FP8;
     } else if (isa == "vec") {
       return cpu_attention::ISA::VEC;
     } else if (isa == "vec16") {
@@ -144,13 +171,14 @@ void cpu_attn_reshape_and_cache(
 
   if (is_fp8) {
     TORCH_CHECK(isa_tag == cpu_attention::ISA::AMX ||
+                    isa_tag == cpu_attention::ISA::AMX_FP8 ||
                     isa_tag == cpu_attention::ISA::VEC,
-                "FP8 KV cache is only supported on x86 (AMX/VEC) ISA");
+                "FP8 KV cache is only supported on x86 (AMX_FP8/AMX/VEC) ISA");
   }
 
   VLLM_DISPATCH_FLOATING_TYPES(
       key.scalar_type(), "cpu_attn_reshape_and_cache", [&]() {
-        CPU_ATTN_DISPATCH(head_dim, isa_tag, kv_cache_idx, [&]() {
+        CPU_ATTN_DISPATCH(head_dim, head_dim_v, isa_tag, kv_cache_idx, [&]() {
           using kv_t = typename attn_impl::kv_cache_t;
           attn_impl::reshape_and_cache(
               key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(),
@@ -169,22 +197,28 @@ void cpu_attention_with_kv_cache(
     const torch::Tensor&
         key_cache,  // [num_blocks, num_kv_heads, block_size, head_size]
     const torch::Tensor&
-        value_cache,        // [num_blocks, num_kv_heads, block_size, head_size]
-    torch::Tensor& output,  // [num_tokens, num_heads, head_size]
+        value_cache,  // [num_blocks, num_kv_heads, block_size, head_size_v]
+    torch::Tensor& output,  // [num_tokens, num_heads, head_size_v]
     const torch::Tensor& query_start_loc,  // [num_tokens + 1]
     const torch::Tensor& seq_lens,         // [num_tokens]
     const double scale, const bool causal,
     const std::optional<torch::Tensor>& alibi_slopes,  // [num_heads]
-    const int64_t sliding_window_left, const int64_t sliding_window_right,
+    const int64_t sliding_window,
     const torch::Tensor& block_table,  // [num_tokens, max_block_num]
     const double softcap, const torch::Tensor& scheduler_metadata,
-    const std::optional<torch::Tensor>& s_aux,  // [num_heads]
+    const std::optional<torch::Tensor>& s_aux,           // [num_heads]
+    const std::optional<torch::Tensor>& dynamic_causal,  // [num_reqs]
     const double k_scale = 1.0, const double v_scale = 1.0,
     const std::string& kv_cache_dtype = "auto") {
   TORCH_CHECK_EQ(query.dim(), 3);
   TORCH_CHECK_EQ(query.stride(2), 1);
   TORCH_CHECK_EQ(key_cache.dim(), 4);
   TORCH_CHECK_EQ(value_cache.dim(), 4);
+  TORCH_CHECK_EQ(key_cache.stride(0), value_cache.stride(0));
+  TORCH_CHECK_EQ(key_cache.stride(1), value_cache.stride(1));
+  const int64_t head_dim_v = value_cache.size(3);
+  TORCH_CHECK(output.is_contiguous() && output.size(2) == head_dim_v,
+              "output must be contiguous [num_tokens, num_heads, head_size_v]");
 
   const int64_t kv_cache_idx =
       static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));
@@ -219,28 +253,41 @@ void cpu_attention_with_kv_cache(
   input.block_table = block_table.data_ptr<int32_t>();
   input.alibi_slopes =
       alibi_slopes.has_value() ? alibi_slopes->data_ptr<float>() : nullptr;
-  input.s_aux = s_aux.has_value() ? s_aux->data_ptr<c10::BFloat16>() : nullptr;
+  // Attention sinks may be bf16 (native path) or fp32. Anything that is not
+  // bf16 must be provided as fp32 and is executed in full float precision.
+  if (s_aux.has_value()) {
+    TORCH_CHECK(s_aux->scalar_type() == at::ScalarType::BFloat16 ||
+                    s_aux->scalar_type() == at::ScalarType::Float,
+                "cpu_attention_with_kv_cache: s_aux (attention sinks) dtype ",
+                s_aux->scalar_type(), " must be bfloat16 or float32");
+    input.s_aux = s_aux->data_ptr();
+    input.s_aux_is_bf16 = s_aux->scalar_type() == at::ScalarType::BFloat16;
+  } else {
+    input.s_aux = nullptr;
+    input.s_aux_is_bf16 = false;
+  }
+  input.dynamic_causal = dynamic_causal.has_value()
+                             ? dynamic_causal->data_ptr<int32_t>()
+                             : nullptr;
   input.scale = scale;
   input.causal = causal;
-  input.sliding_window_left = sliding_window_left;
-  input.sliding_window_right = sliding_window_right;
-  if (input.causal) {
-    input.sliding_window_right = 0;
-  }
+  input.sliding_window_size = sliding_window;
   input.softcap = static_cast<float>(softcap);
 
   if (is_fp8) {
     input.k_scale_fp8 = static_cast<float>(k_scale);
     input.v_scale_fp8 = static_cast<float>(v_scale);
     TORCH_CHECK(input.metadata->isa == cpu_attention::ISA::AMX ||
+                    input.metadata->isa == cpu_attention::ISA::AMX_FP8 ||
                     input.metadata->isa == cpu_attention::ISA::VEC,
-                "FP8 KV cache is only supported on x86 (AMX/VEC) ISA");
+                "FP8 KV cache is only supported on x86 (AMX_FP8/AMX/VEC) ISA");
   }
 
   VLLM_DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "cpu_attention_with_kv_cache", [&]() {
         CPU_ATTN_DISPATCH(
-            query.size(2), input.metadata->isa, kv_cache_idx, [&]() {
+            query.size(2), head_dim_v, input.metadata->isa, kv_cache_idx,
+            [&]() {
               TORCH_CHECK_EQ(input.block_size % attn_impl::BlockSizeAlignment,
                              0);
               cpu_attention::AttentionMainLoop<attn_impl> mainloop;

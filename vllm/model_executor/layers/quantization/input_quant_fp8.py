@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -28,8 +29,7 @@ _FP8_MIN_SCALING_FACTOR = 1.0 / (_FP8_MAX * 512.0)
 # --8<-- [start:quant_fp8]
 @CustomOp.register("quant_fp8")
 class QuantFP8(CustomOp):
-    """
-    Quantize input tensor to FP8 (per-tensor, per-token, per-channel, or per-group).
+    """Quantize input tensor to FP8 (per-tensor, per-token, per-channel, or per-group).
     This CustomOp supports both static and dynamic quantization.
     """
 
@@ -45,17 +45,18 @@ class QuantFP8(CustomOp):
         use_ue8m0: bool | None = None,  # for Torch compile
         compile_native: bool = True,
     ):
-        """
-        :param static: static or dynamic quantization
-        :param group_shape: quantization group shape (PER_TOKEN, PER_TENSOR,
+        """Args:
+        static: static or dynamic quantization
+        group_shape: quantization group shape (PER_TOKEN, PER_TENSOR,
             PER_CHANNEL, or arbitrary block size)
-        :param num_token_padding: Pad the token dimension of output to this
+        num_token_padding: Pad the token dimension of output to this
             size
-        :param tma_aligned_scales: For group quantization, output scales in
+        tma_aligned_scales: For group quantization, output scales in
             TMA-aligned layout
-        :param column_major_scales: For group quantization, output scales in
+        column_major_scales: For group quantization, output scales in
             column major format
-        :param compile_native: Manually compile forward_native if compile mode > None
+        compile_native: Manually compile forward_native if compile mode > None
+
         """
         super().__init__(compile_native=compile_native)
         self.static = static
@@ -93,6 +94,8 @@ class QuantFP8(CustomOp):
             self.is_group_quant
             and self.use_ue8m0
             and self.use_deep_gemm_supported
+            and not self.static
+            and self.group_size == 128
             and (DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0)
         ):
             return fp8_utils.per_token_group_quant_fp8_packed_for_deepgemm(
@@ -120,6 +123,8 @@ class QuantFP8(CustomOp):
             and scale_ub.numel() == 1
         )
 
+        if scale is None:
+            scale = self._padding_masked_scale(x)
         return ops.scaled_fp8_quant(
             x,
             scale,
@@ -138,11 +143,6 @@ class QuantFP8(CustomOp):
         scale_ub: torch.Tensor | None = None,
         use_triton: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.is_group_quant and use_triton:
-            assert scale is None, "Dynamic group quantization does not use scale"
-
-            return torch.ops.vllm.triton_per_token_group_quant_fp8(x, self.group_size)
-
         use_aiter_quant = self.use_aiter and scale_ub is None and x.is_contiguous()
         use_aiter_per_tensor_quant = (
             use_aiter_quant and self.group_shape.is_per_tensor()
@@ -154,17 +154,17 @@ class QuantFP8(CustomOp):
         if use_aiter_per_group_quant:
             return rocm_aiter_ops.group_fp8_quant(x, self.group_size)
         if use_aiter_per_tensor_quant:
+            if scale is None:
+                scale = self._padding_masked_scale(x)
             return rocm_aiter_ops.per_tensor_quant(x, _FP8_DTYPE, scale)
         if use_aiter_per_token_quant:
             return rocm_aiter_ops.per_token_quant(x, _FP8_DTYPE, scale)
 
-        # Fallback to native implementation for group quantization.
-        if self.is_group_quant:
-            assert scale is None, "Dynamic group quantization does not use scale"
-            return self._quantize_group_native(x)
-
-        # Fallback to CUDA implementation
-        return self.forward_cuda(x, scale, scale_ub)
+        # Fall back to the CUDA implementation. Dispatch on the class, not
+        # through self: a subclass may override forward_cuda with a different
+        # signature (_DecodeConcatQuantFP8 does), and a virtual call would
+        # re-enter it with mismatched arguments.
+        return QuantFP8.forward_cuda(self, x, scale, scale_ub)
 
     def forward_xpu(
         self,
@@ -173,8 +173,18 @@ class QuantFP8(CustomOp):
         scale_ub: torch.Tensor | None = None,
         use_triton: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # XPU can use same code path as CUDA.
-        return self.forward_cuda(x, scale, scale_ub, use_triton)
+        if self.is_group_quant and not self.static:
+            from vllm.model_executor.layers.quantization.utils import fp8_utils
+
+            return fp8_utils.per_token_group_quant_fp8(
+                x,
+                group_size=self.group_size,
+                column_major_scales=self.column_major_scales,
+                dtype=_FP8_DTYPE,
+                use_ue8m0=self.use_ue8m0,
+            )
+        # Dispatch on the class, for the same reason as in forward_hip.
+        return QuantFP8.forward_cuda(self, x, scale, scale_ub, use_triton)
 
     def forward_native(
         self,
@@ -195,8 +205,10 @@ class QuantFP8(CustomOp):
         )
 
         if scale is None:
+            scale = self._padding_masked_scale(x)
+        if scale is None:
             if self.group_shape == GroupShape.PER_TOKEN:
-                x_max, _ = x.abs().max(dim=-1)
+                x_max = x.abs().amax(dim=-1)
                 x_max = x_max.unsqueeze(-1).to(torch.float32)
                 if scale_ub is not None:
                     x_max = x_max.clamp(max=scale_ub)
@@ -225,6 +237,21 @@ class QuantFP8(CustomOp):
 
         return out, scale
 
+    def _padding_masked_scale(self, x: torch.Tensor) -> torch.Tensor | None:
+        """Dynamic per-tensor scale over the non-padding rows of x.
+
+        CUDA graph padding rows hold undefined values, which must not set the
+        scale shared with the real tokens. None when no padding mask matches x.
+        """
+        if not self.group_shape.is_per_tensor() or not is_forward_context_available():
+            return None
+        is_padding = get_forward_context().is_padding
+        if is_padding is None or is_padding.shape[0] != x.shape[0]:
+            return None
+        row_max = torch.linalg.vector_norm(x, float("inf"), dim=-1)
+        x_max = row_max.masked_fill(is_padding, 0.0).max().to(torch.float32)
+        return (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR).view(1)
+
     def _quantize_group_native(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -238,11 +265,18 @@ class QuantFP8(CustomOp):
             x = F.pad(x, (0, padding), mode="constant", value=0.0)
 
         x_grouped = x.view(-1, num_groups, self.group_size)
-        absmax = x_grouped.abs().max(dim=-1, keepdim=True)[0].float()
-        scales_raw = absmax / _FP8_MAX
-        if self.use_ue8m0:
-            scales_raw = torch.exp2(torch.ceil(torch.log2(scales_raw)))
-        scales = (scales_raw).clamp(min=_FP8_MIN_SCALING_FACTOR)
+        x_abs = x_grouped.abs()
+        if current_platform.is_cuda():
+            # Match the CUDA kernel's fmaxf. NaNs in CUDA graph padding
+            # would otherwise reach DeepGEMM's UE8M0 packer.
+            x_abs = x_abs.nan_to_num(nan=0.0, posinf=float("inf"))
+        absmax = x_abs.amax(dim=-1, keepdim=True).float()
+        scales_raw = (absmax / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
+        scales = (
+            torch.exp2(torch.ceil(torch.log2(scales_raw)))
+            if self.use_ue8m0
+            else scales_raw
+        )
 
         x_scaled = x_grouped / scales
         x_quant = x_scaled.clamp(_FP8_MIN, _FP8_MAX).to(_FP8_DTYPE)

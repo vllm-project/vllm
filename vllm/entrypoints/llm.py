@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable, Sequence
+import warnings
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import cloudpickle
 import torch.nn as nn
 from pydantic import ValidationError
 from tqdm.auto import tqdm
-from typing_extensions import TypeVar, overload
 
 from vllm.config import (
     AttentionConfig,
@@ -28,60 +28,41 @@ from vllm.config.model import (
     TokenizerMode,
 )
 from vllm.config.quantization import QuantizationConfigArgs
-from vllm.distributed.weight_transfer.base import (
-    WeightTransferInitRequest,
-    WeightTransferUpdateRequest,
-)
 from vllm.engine.arg_utils import EngineArgs
-from vllm.entrypoints.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-    load_chat_template,
-)
+from vllm.entrypoints.common.offline import _O, _R, OfflineInferenceMixin
+from vllm.entrypoints.common.startup import log_non_default_args
 from vllm.entrypoints.generate.beam_search.offline import BeamSearchOfflineMixin
 from vllm.entrypoints.pooling.offline import PoolingOfflineMixin
-from vllm.entrypoints.utils import log_non_default_args
-from vllm.inputs import (
-    EngineInput,
-    PromptType,
-)
-from vllm.logger import init_logger
+from vllm.entrypoints.rl.offline import RLOfflineMixin
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import PromptType
+from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.platforms import current_platform
-from vllm.pooling_params import PoolingParams
-from vllm.renderers import ChatParams, merge_kwargs
-from vllm.renderers.inputs.preprocess import (
-    conversation_to_seq,
-    parse_model_prompt,
-    prompt_to_seq,
+from vllm.renderers.chat_utils import (
+    ChatCompletionMessageParam,
+    ChatTemplateConfig,
+    ChatTemplateContentFormatOption,
 )
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.counter import Counter
-from vllm.utils.mistral import is_mistral_tokenizer
-from vllm.utils.tqdm_utils import maybe_tqdm
 from vllm.v1.engine import PauseMode
 from vllm.v1.engine.llm_engine import LLMEngine
-from vllm.v1.sample.logits_processor import LogitsProcessor
+from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsProcessor
 
 if TYPE_CHECKING:
     from vllm.v1.metrics.reader import Metric
 
 logger = init_logger(__name__)
 
-_O = TypeVar(
-    "_O",
-    bound=RequestOutput | PoolingRequestOutput,
-    default=RequestOutput | PoolingRequestOutput,
-)
-_P = TypeVar("_P", bound=SamplingParams | PoolingParams | None)
-_R = TypeVar("_R", default=Any)
 
-
-class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
+class LLM(
+    BeamSearchOfflineMixin, PoolingOfflineMixin, RLOfflineMixin, OfflineInferenceMixin
+):
     """An LLM for generating texts from given prompts and sampling parameters.
 
     This class includes a tokenizer, a language model (possibly distributed
@@ -93,8 +74,8 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
     Args:
         model: The name or path of a HuggingFace Transformers model.
         tokenizer: The name or path of a HuggingFace Transformers tokenizer.
-        tokenizer_mode: The tokenizer mode. "auto" will use the fast tokenizer
-            if available, and "slow" will always use the slow tokenizer.
+        tokenizer_mode: The tokenizer mode. See
+            [ModelConfig.tokenizer_mode][vllm.config.ModelConfig.tokenizer_mode].
         skip_tokenizer_init: If true, skip initialization of tokenizer and
             detokenizer. Expect valid prompt_token_ids and None for prompt
             from the input.
@@ -122,13 +103,24 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             a tag name, or a commit id.
         tokenizer_revision: The specific tokenizer version to use. It can be a
             branch name, a tag name, or a commit id.
-        chat_template: The chat template to apply.
+        chat_template: Deprecated. Use `chat_template_config` instead.
+        chat_template_config: Default settings for rendering chat, including the
+            template, message content format, and template kwargs. The template
+            can be inline Jinja, a file path (`str` or `Path`), or a built-in
+            template name. A template set in this config takes precedence over
+            `chat_template`, which serves as a fallback when the config leaves
+            the template unset.
         seed: The seed to initialize the random number generator for sampling.
         gpu_memory_utilization: The ratio (between 0 and 1) of GPU memory to
             reserve for the model weights, activations, and KV cache. Higher
             values will increase the KV cache size and thus improve the model's
             throughput. However, if the value is too high, it may cause out-of-
-            memory (OOM) errors.
+            memory (OOM) errors. Defaults to 1.0 with the extensible KV cache
+            (which sizes the cache from measured memory) and to 0.92 otherwise.
+            With the extensible KV cache (the default on CUDA and ROCm), leave
+            it unset unless the GPU is shared with other processes or
+            something else needs memory that vLLM does not measure; see the
+            "GPU Memory Utilization" section of the optimization guide.
         kv_cache_memory_bytes: Size of KV Cache per GPU in bytes. By default,
             this is set to None and vllm can automatically infer the kv cache
             size based on gpu_memory_utilization. However, users may want to
@@ -137,6 +129,10 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             compared with using gpu_memory_utilization. Note that
             kv_cache_memory_bytes (when not-None) ignores
             gpu_memory_utilization
+        enable_extensible_kv_cache: Reserve the KV cache address range with
+            device virtual memory and commit physical pages after warmup, so
+            the cache is sized from the memory actually free after CUDA graph
+            capture. Defaults to on for CUDA and ROCm (off on XPU).
         cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data
@@ -180,6 +176,8 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             dictionary or an AttentionConfig instance. If a dictionary, it will
             be converted to an AttentionConfig. Allows specifying the attention
             backend and other attention-related settings.
+        return_sampling_mask: Return each sampled token's post-processing
+            support set. Requires Model Runner V2 and processed log probabilities.
         spec_method: Top-level alias for `speculative_config["method"]`.
         spec_model: Top-level alias for `speculative_config["model"]`.
         spec_tokens: Top-level alias for
@@ -189,6 +187,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
     Note:
         This class is intended to be used for offline inference. For online
         serving, use the [AsyncLLMEngine][vllm.AsyncLLMEngine] class instead.
+
     """
 
     def __init__(
@@ -209,8 +208,9 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         revision: str | None = None,
         tokenizer_revision: str | None = None,
         chat_template: Path | str | None = None,
+        chat_template_config: ChatTemplateConfig | None = None,
         seed: int = 0,
-        gpu_memory_utilization: float = 0.92,
+        gpu_memory_utilization: float | None = None,
         cpu_offload_gb: float = 0,
         offload_group_size: int = 0,
         offload_num_in_group: int = 1,
@@ -218,6 +218,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         offload_params: set[str] | None = None,
         enforce_eager: bool = False,
         enable_return_routed_experts: bool = False,
+        return_sampling_mask: bool = False,
         disable_custom_all_reduce: bool = False,
         hf_token: bool | str | None = None,
         hf_overrides: HfOverrides | None = None,
@@ -229,6 +230,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         profiler_config: dict[str, Any] | ProfilerConfig | None = None,
         attention_config: dict[str, Any] | AttentionConfig | None = None,
         kv_cache_memory_bytes: int | None = None,
+        enable_extensible_kv_cache: bool | None = None,
         compilation_config: int | dict[str, Any] | CompilationConfig | None = None,
         quantization_config: dict[str, Any] | QuantizationConfigArgs | None = None,
         logits_processors: list[str | type[LogitsProcessor]] | None = None,
@@ -238,18 +240,6 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         **kwargs: Any,
     ) -> None:
         """LLM constructor."""
-
-        if "swap_space" in kwargs:
-            kwargs.pop("swap_space")
-            import warnings
-
-            warnings.warn(
-                "The 'swap_space' parameter is deprecated and ignored. "
-                "It will be removed in a future version.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-
         if "disable_log_stats" not in kwargs:
             kwargs["disable_log_stats"] = True
 
@@ -275,9 +265,10 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                     raw_config_dict,
                     e,
                 )
-                # Consider re-raising a more specific vLLM error or ValueError
-                # to provide better context to the user.
-                raise ValueError(f"Invalid 'kv_transfer_config' provided: {e}") from e
+                raise VLLMValidationError(
+                    f"Invalid 'kv_transfer_config' provided: {e}",
+                    parameter="kv_transfer_config",
+                ) from e
 
         if hf_overrides is None:
             hf_overrides = {}
@@ -313,12 +304,20 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             and not _distributed_executor_backend == "external_launcher"
             and not current_platform.is_tpu()
         ):
-            raise ValueError(
+            raise VLLMValidationError(
                 f"LLM(data_parallel_size={_dp_size}) is not supported for single-"
                 "process usage and may hang. Please use "
                 "the explicit multi-process data-parallel example at "
-                "'examples/features/data_parallel/data_parallel_offline.py'."
+                "'examples/features/data_parallel/data_parallel_offline.py'.",
+                parameter="data_parallel_size",
+                value=_dp_size,
             )
+
+        # The synchronous offline renderer never uses the renderer thread pool,
+        # so keep it at one worker unless the caller asks for more.
+        # `from_engine_args()` forwards an explicit `None`, so check the value.
+        if kwargs.get("renderer_num_workers") is None:
+            kwargs["renderer_num_workers"] = 1
 
         engine_args = EngineArgs(
             model=model,
@@ -338,6 +337,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             seed=seed,
             gpu_memory_utilization=gpu_memory_utilization,
             kv_cache_memory_bytes=kv_cache_memory_bytes,
+            enable_extensible_kv_cache=enable_extensible_kv_cache,
             cpu_offload_gb=cpu_offload_gb,
             offload_group_size=offload_group_size,
             offload_num_in_group=offload_num_in_group,
@@ -345,6 +345,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             offload_params=offload_params or set(),
             enforce_eager=enforce_eager,
             enable_return_routed_experts=enable_return_routed_experts,
+            return_sampling_mask=return_sampling_mask,
             disable_custom_all_reduce=disable_custom_all_reduce,
             hf_token=hf_token,
             hf_overrides=hf_overrides,
@@ -362,6 +363,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             **kwargs,
         )
 
+        configure_logging_if_needed(engine_args.create_logging_config())
         log_non_default_args(engine_args)
 
         self.llm_engine = LLMEngine.from_engine_args(
@@ -378,14 +380,38 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
 
         self.runner_type = self.model_config.runner_type
         self.renderer = self.llm_engine.renderer
-        self.chat_template = load_chat_template(chat_template)
         self.input_processor = self.llm_engine.input_processor
+
+        if chat_template is not None:
+            warning = (
+                "LLM(chat_template=...) is deprecated. "
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
+            )
+            if (
+                chat_template_config is not None
+                and chat_template_config.chat_template is not None
+            ):
+                warning += (
+                    " chat_template_config.chat_template overrides chat_template."
+                )
+            warnings.warn(warning, DeprecationWarning, stacklevel=2)
+
+        chat_template_config = ChatTemplateConfig.resolve_offline_chat_template_config(
+            chat_template_config, legacy_chat_template=chat_template
+        )
+        self.renderer.set_chat_template_config(chat_template_config)
+        self.renderer.warmup()
 
         # The renderer thread pool is only consumed by the async renderer
         # path; the synchronous `LLM` entrypoint runs multimodal
         # preprocessing serially. Warn so the setting is not a silent
         # no-op. See vllm-project/vllm#42901.
-        if self.model_config.renderer_num_workers > 1:
+        renderer_num_workers = self.model_config.renderer_num_workers
+        if (
+            renderer_num_workers is not None
+            and renderer_num_workers > 1
+            and self.runner_type != "pooling"
+        ):
             logger.warning_once(
                 "`renderer_num_workers=%d` was set, but the offline `LLM` "
                 "entrypoint uses the synchronous renderer path and runs "
@@ -393,13 +419,12 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                 "renderer thread pool is only consumed by the async "
                 "renderer path used by `vllm serve` / `AsyncLLM`, so this "
                 "setting has no effect here.",
-                self.model_config.renderer_num_workers,
+                renderer_num_workers,
             )
 
         PoolingOfflineMixin.__init__(self)
 
-        # Cache for __repr__ to avoid repeated collective_rpc calls
-        self._cached_repr: str | None = None
+        self._cached_model_inspection: str | None = None
 
     @classmethod
     def from_engine_args(cls, engine_args: EngineArgs) -> "LLM":
@@ -410,16 +435,16 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         return self.llm_engine.get_tokenizer()
 
     def get_world_size(self, include_dp: bool = True) -> int:
-        """Get the world size from the parallel config.
+        """Return the configured world size.
+
+        The world size is normally `PP × PCP × TP` (pipeline, prefill context,
+        and tensor parallel sizes). With `external_launcher`, it already
+        includes the explicitly configured data parallel size.
 
         Args:
-            include_dp: If True (default), returns the world size including
-                data parallelism (TP * PP * DP). If False, returns the world
-                size without data parallelism (TP * PP).
+            include_dp: If True (the default), multiply the configured world
+                size by `data_parallel_size`.
 
-        Returns:
-            The world size (tensor_parallel_size * pipeline_parallel_size),
-            optionally multiplied by data_parallel_size if include_dp is True.
         """
         parallel_config = self.llm_engine.vllm_config.parallel_config
         if include_dp:
@@ -444,7 +469,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         *,
         use_tqdm: bool | Callable[..., tqdm] = True,
         lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        priority: list[int] | None = None,
+        priority: int | Sequence[int] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> list[RequestOutput]:
@@ -470,19 +495,20 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             lora_request: LoRA request to use for generation, if any.
             priority: The priority of the requests, if any.
                 Only applicable when priority scheduling policy is enabled.
-                If provided, must be a list of integers matching the length
-                of `prompts`, where each priority value corresponds to the prompt
-                at the same index.
+                When it is a single value, it is applied to every prompt.
+                When it is a list, the list must have the same length as the
+                prompts and it is paired one by one with the prompt.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             mm_processor_kwargs: Overrides for `processor.__call__`.
 
         Returns:
             A list of `RequestOutput` objects containing the
             generated completions in the same order as the input prompts.
+
         """
         runner_type = self.model_config.runner_type
         if runner_type != "generate":
-            raise ValueError(
+            raise RuntimeError(
                 "LLM.generate() is only supported for generative models. "
                 "Try passing `--runner generate` to use the model as a "
                 "generative model."
@@ -507,7 +533,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         prompts: PromptType | Sequence[PromptType],
         sampling_params: SamplingParams | Sequence[SamplingParams] | None = None,
         lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        priority: list[int] | None = None,
+        priority: int | Sequence[int] | None = None,
         use_tqdm: bool | Callable[..., tqdm] = True,
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
@@ -523,16 +549,21 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             sampling_params: The sampling parameters for text generation.
             lora_request: LoRA request to use for generation, if any.
             priority: The priority of the requests, if any.
+                Only applicable when priority scheduling policy is enabled.
+                When it is a single value, it is applied to every prompt.
+                When it is a list, the list must have the same length as the
+                prompts and it is paired one by one with the prompt.
             use_tqdm: If True, shows a tqdm progress bar while adding requests.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             mm_processor_kwargs: Overrides for `processor.__call__`.
 
         Returns:
             A list of request IDs for the enqueued requests.
+
         """
         runner_type = self.model_config.runner_type
         if runner_type != "generate":
-            raise ValueError("LLM.enqueue() is only supported for generative models.")
+            raise RuntimeError("LLM.enqueue() is only supported for generative models.")
 
         if sampling_params is None:
             sampling_params = self.get_default_sampling_params()
@@ -574,68 +605,18 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         and returns their outputs. Use after enqueue() to get results.
 
         Args:
-            output_type: The expected output type, defaults to RequestOutput.
+            output_type: The expected output type(s). If not provided, accepts
+                both RequestOutput and PoolingRequestOutput.
             use_tqdm: If True, shows a tqdm progress bar.
 
         Returns:
             A list of output objects for all completed requests.
+
         """
         if output_type is None:
             output_type = (RequestOutput, PoolingRequestOutput)
 
         return self._run_engine(output_type, use_tqdm=use_tqdm)
-
-    def _resolve_mm_lora(
-        self,
-        prompt: EngineInput,
-        lora_request: LoRARequest | None,
-    ) -> LoRARequest | None:
-        if prompt["type"] != "multimodal":
-            return lora_request
-
-        lora_config = self.llm_engine.vllm_config.lora_config
-        default_mm_loras = None if lora_config is None else lora_config.default_mm_loras
-        if not default_mm_loras:
-            return lora_request
-
-        prompt_modalities = prompt["mm_placeholders"].keys()
-        intersection = set(prompt_modalities).intersection(default_mm_loras.keys())
-        if not intersection:
-            return lora_request
-
-        if len(intersection) > 1:
-            # TODO: Would be nice to be able to have multiple loras per prompt
-            logger.warning(
-                "Multiple modality specific loras were registered and would be "
-                "used by a single prompt consuming several modalities; "
-                "currently we only support one lora per request; as such, "
-                "lora(s) registered with modalities: %s will be skipped",
-                intersection,
-            )
-            return lora_request
-
-        # Build the LoRA request; the ID of the default mm lora is the
-        # index of the modality name sorted alphabetically + 1.
-        modality_name = intersection.pop()
-        modality_lora_path = default_mm_loras[modality_name]
-        modality_lora_id = sorted(default_mm_loras).index(modality_name) + 1
-
-        # If we have a collision, warn if there is a collision,
-        # but always send the explicitly provided request.
-        if lora_request:
-            if lora_request.lora_int_id != modality_lora_id:
-                logger.warning(
-                    "A modality with a registered lora and a lora_request "
-                    "with a different ID were provided; falling back to the "
-                    "lora_request as we only apply one LoRARequest per prompt"
-                )
-            return lora_request
-
-        return LoRARequest(
-            modality_name,
-            modality_lora_id,
-            modality_lora_path,
-        )
 
     def collective_rpc(
         self,
@@ -644,8 +625,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        """
-        Execute an RPC call on all workers.
+        """Execute an RPC call on all workers.
 
         Args:
             method: Name of the worker method to execute, or a callable that
@@ -665,13 +645,12 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         Note:
             It is recommended to use this API to only pass control messages,
             and set up data-plane communication to pass data.
-        """
 
+        """
         return self.llm_engine.collective_rpc(method, timeout, args, kwargs)
 
     def apply_model(self, func: Callable[[nn.Module], _R]) -> list[_R]:
-        """
-        Run a function directly on the model inside each worker,
+        """Run a function directly on the model inside each worker,
         returning the result for each of them.
 
         !!! warning
@@ -682,139 +661,6 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         """
         return self.llm_engine.apply_model(func)
 
-    def _preprocess_cmpl(
-        self,
-        prompts: Sequence[PromptType],
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> Sequence[EngineInput]:
-        """
-        Convert prompt inputs from LLM APIs (other than [LLM.chat][]) into
-        a format that can be passed to `_add_request`.
-
-        Refer to [LLM.generate][] for a complete description of the arguments.
-
-        Returns:
-            A list of `EngineInput` objects ready to be passed into LLMEngine.
-        """
-        renderer = self.renderer
-        model_config = self.model_config
-
-        parsed_prompts = [
-            parse_model_prompt(model_config, prompt) for prompt in prompts
-        ]
-        tok_params = renderer.default_cmpl_tok_params.with_kwargs(
-            **(tokenization_kwargs or {})
-        )
-        prompt_extras = (
-            None
-            if mm_processor_kwargs is None
-            else {"mm_processor_kwargs": mm_processor_kwargs}
-        )
-
-        return renderer.render_cmpl(
-            parsed_prompts,
-            tok_params,
-            prompt_extras=prompt_extras,
-        )
-
-    def _preprocess_cmpl_one(
-        self,
-        prompt: PromptType,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> EngineInput:
-        (engine_input,) = self._preprocess_cmpl(
-            [prompt],
-            tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        return engine_input
-
-    def _preprocess_chat(
-        self,
-        conversations: Sequence[list[ChatCompletionMessageParam]],
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        chat_template_kwargs: dict[str, Any] | None = None,
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
-        tools: list[dict[str, Any]] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> Sequence[EngineInput]:
-        """
-        Convert a list of conversations into prompts so that they can then
-        be used as input for other LLM APIs.
-
-        Refer to [LLM.chat][] for a complete description of the arguments.
-
-        Returns:
-            A list of `EngineInput` objects ready to be passed into LLMEngine.
-        """
-        renderer = self.renderer
-
-        chat_params = ChatParams(
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
-            chat_template_kwargs=merge_kwargs(
-                chat_template_kwargs,
-                dict(
-                    add_generation_prompt=add_generation_prompt,
-                    continue_final_message=continue_final_message,
-                    tools=tools,
-                    tokenize=(
-                        is_mistral_tokenizer(renderer.tokenizer)
-                        or self.model_config.enable_prompt_embeds
-                    ),
-                ),
-            ),
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        tok_params = renderer.default_chat_tok_params.with_kwargs(
-            **(tokenization_kwargs or {})
-        )
-        prompt_extras = (
-            None
-            if mm_processor_kwargs is None
-            else {"mm_processor_kwargs": mm_processor_kwargs}
-        )
-
-        _, engine_inputs = renderer.render_chat(
-            conversations,
-            chat_params,
-            tok_params,
-            prompt_extras=prompt_extras,
-        )
-
-        return engine_inputs
-
-    def _preprocess_chat_one(
-        self,
-        conversation: list[ChatCompletionMessageParam],
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        chat_template_kwargs: dict[str, Any] | None = None,
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
-        tools: list[dict[str, Any]] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> EngineInput:
-        (engine_input,) = self._preprocess_chat(
-            [conversation],
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
-            chat_template_kwargs=chat_template_kwargs,
-            add_generation_prompt=add_generation_prompt,
-            continue_final_message=continue_final_message,
-            tools=tools,
-            tokenization_kwargs=tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-
-        return engine_input
-
     def chat(
         self,
         messages: list[ChatCompletionMessageParam]
@@ -822,6 +668,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         sampling_params: SamplingParams | Sequence[SamplingParams] | None = None,
         use_tqdm: bool | Callable[..., tqdm] = True,
         lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
+        priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         add_generation_prompt: bool = True,
@@ -831,8 +678,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> list[RequestOutput]:
-        """
-        Generate responses for a chat conversation.
+        """Generate responses for a chat conversation.
 
         The chat conversation is converted into a text prompt using the
         tokenizer and calls the [generate][vllm.LLM.generate] method to generate
@@ -857,8 +703,13 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                 it is used to create the progress bar.
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
+            priority: The priority of the requests, if any.
+                Only applicable when priority scheduling policy is enabled.
+                When it is a single value, it is applied to every prompt.
+                When it is a list, the list must have the same length as the
+                prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
-                If not provided, the model's default chat template will be used.
+                Defaults to the configured template, then the model's template.
             chat_template_content_format: The format to render message content.
 
                 - "string" will render the content as a string.
@@ -876,15 +727,17 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                 template.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             mm_processor_kwargs: Overrides for `processor.__call__`.
+            tools: Tools to make available to the model, if any.
 
         Returns:
             A list of `RequestOutput` objects containing the generated
             responses in the same order as the input messages.
+
         """
         model_config = self.model_config
         runner_type = model_config.runner_type
         if runner_type != "generate":
-            raise ValueError(
+            raise RuntimeError(
                 "LLM.chat() is only supported for generative models. "
                 "Try passing `--runner generate` to use the model as a "
                 "generative model."
@@ -899,6 +752,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             output_type=RequestOutput,
             use_tqdm=use_tqdm,
             lora_request=lora_request,
+            priority=priority,
             chat_template=chat_template,
             chat_template_content_format=chat_template_content_format,
             chat_template_kwargs=chat_template_kwargs,
@@ -916,7 +770,7 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
         sampling_params: SamplingParams | Sequence[SamplingParams] | None = None,
         use_tqdm: bool | Callable[..., tqdm] = True,
         lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        priority: list[int] | None = None,
+        priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         add_generation_prompt: bool = True,
@@ -943,6 +797,10 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                 conversations.
             lora_request: LoRA request to use for generation, if any.
             priority: The priority of the requests, if any.
+                Only applicable when priority scheduling policy is enabled.
+                When it is a single value, it is applied to every prompt.
+                When it is a list, the list must have the same length as the
+                prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
             chat_template_content_format: The format to render message content.
             add_generation_prompt: If True, adds a generation template
@@ -957,11 +815,12 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
 
         Returns:
             A list of request IDs for the enqueued requests.
+
         """
         model_config = self.model_config
         runner_type = model_config.runner_type
         if runner_type != "generate":
-            raise ValueError(
+            raise RuntimeError(
                 "LLM.enqueue_chat() is only supported for generative models. "
                 "Try passing `--runner generate` to use the model as a "
                 "generative model."
@@ -986,15 +845,34 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             mm_processor_kwargs=mm_processor_kwargs,
         )
 
-    def start_profile(self, profile_prefix: str | None = None) -> None:
-        """Start profiling with optional custom trace prefix.
+    def start_profile(
+        self,
+        profile_prefix: str | None = None,
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+        profiler_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Start profiling with optional per-session overrides.
 
         Args:
             profile_prefix: Optional prefix for the trace file names. If provided,
                            trace files will be named as "<prefix>_dp<X>_pp<Y>_tp<Z>".
                            If not provided, default naming will be used.
+            delay_iterations: Optional number of worker iterations to skip before
+                profiling starts.
+            max_iterations: Optional maximum number of worker iterations to profile.
+                Zero means no limit.
+            profiler_kwargs: Optional dictionary of keyword arguments to pass to
+                the underlying profiler.
+
         """
-        self.llm_engine.start_profile(profile_prefix)
+        self.llm_engine.start_profile(
+            profile_prefix,
+            delay_iterations=delay_iterations,
+            max_iterations=max_iterations,
+            profiler_kwargs=profiler_kwargs,
+        )
 
     def stop_profile(self) -> None:
         self.llm_engine.stop_profile()
@@ -1006,9 +884,14 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             reset_running_requests, reset_connector
         )
 
-    def sleep(self, level: int = 1, mode: PauseMode = "abort"):
-        """
-        Put the engine to sleep. The engine should not process any requests.
+    def reset_encoder_cache(self) -> None:
+        """Drop cached encoder outputs, e.g. after a weight update."""
+        self.llm_engine.reset_encoder_cache()
+
+    def sleep(
+        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+    ):
+        """Put the engine to sleep. The engine should not process any requests.
         The caller should guarantee that no requests are being processed
         during the sleep period, before `wake_up` is called.
 
@@ -1021,19 +904,36 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                            sleeping and waking up the engine to run the same
                            model again. Please make sure there's enough CPU
                            memory to store the model weights.
-                - Level 2: Discard all GPU memory (weights + KV cache).
-                           Good for sleeping and waking up the engine to run
-                           a different model or update the model, where
-                           previous model weights are not needed. It reduces
+                - Level 2: Discard model parameters and KV cache, and offload
+                           the rest of the model's GPU state to CPU.
+                           Good for sleeping and waking up the engine to update
+                           the model's weights, where the previous weights are
+                           not needed. It reduces
                            CPU memory pressure.
             mode: How to handle any existing requests, can be "abort", "wait",
                 or "keep".
-        """
-        self.llm_engine.sleep(level=level, mode=mode)
+            reset_connector: Also reset the KV connector's cache, such as
+                blocks offloaded to CPU. Set `False` only if the weights do
+                not change before `wake_up`. Ignored at level 0.
 
-    def wake_up(self, tags: list[str] | None = None):
         """
-        Wake up the engine from sleep mode. See the [sleep][vllm.LLM.sleep]
+        self.llm_engine.sleep(level=level, mode=mode, reset_connector=reset_connector)
+
+    def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
+        """Release the GPU physical memory backing the KV cache.
+
+        Requires a completed `sleep(level=0)` and resident executor memory.
+        Restore with `wake_up(tags=["kv_cache"])`; kept requests are recomputed.
+
+        Args:
+            reset_connector: Also reset the KV connector's cache; see
+                [sleep][vllm.LLM.sleep].
+
+        """
+        self.llm_engine.release_kv_cache_memory(reset_connector)
+
+    def wake_up(self, tags: list[str] | None = None) -> bool:
+        """Wake up the engine from sleep mode. See the [sleep][vllm.LLM.sleep]
         method for more details.
 
         Args:
@@ -1043,468 +943,33 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
                 is reallocated. wake_up should be called with all tags
                 (or None) before the engine is used again.
                 Use tags=["scheduling"] to resume from level 0 sleep.
+
+        Returns:
+            Whether the engine is fully awake.
+
         """
-        self.llm_engine.wake_up(tags)
+        return self.llm_engine.wake_up(tags)
 
     def get_metrics(self) -> list["Metric"]:
         """Return a snapshot of aggregated metrics from Prometheus.
 
         Returns:
-            A `MetricSnapshot` instance capturing the current state
+            A `list[Metric]` capturing the current state
             of all aggregated metrics from Prometheus.
 
         Note:
             This method is only available with the V1 LLM engine.
+
         """
         return self.llm_engine.get_metrics()
 
-    def _params_to_seq(
-        self,
-        params: _P | Sequence[_P],
-        num_requests: int,
-    ) -> Sequence[_P]:
-        if isinstance(params, Sequence):
-            if len(params) != num_requests:
-                raise ValueError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and params ({len(params)}) must be the same."
-                )
-
-            return params
-
-        return [params] * num_requests
-
-    def _lora_request_to_seq(
-        self,
-        lora_request: LoRARequest | None | Sequence[LoRARequest | None],
-        num_requests: int,
-    ) -> Sequence[LoRARequest | None]:
-        if isinstance(lora_request, Sequence):
-            if len(lora_request) != num_requests:
-                raise ValueError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and lora_request ({len(lora_request)}) must be the same."
-                )
-
-            return lora_request
-
-        return [lora_request] * num_requests
-
-    def _priority_to_seq(
-        self,
-        priority: list[int] | None,
-        num_requests: int,
-    ) -> Sequence[int]:
-        if priority is not None:
-            if len(priority) != num_requests:
-                raise ValueError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and priority ({len(priority)}) must be the same."
-                )
-
-            return priority
-
-        return [0] * num_requests
-
-    def _add_completion_requests(
-        self,
-        prompts: PromptType | Sequence[PromptType],
-        params: SamplingParams
-        | PoolingParams
-        | Sequence[SamplingParams | PoolingParams],
-        *,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-        lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        priority: list[int] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> list[str]:
-        seq_prompts = prompt_to_seq(prompts)
-        seq_params = self._params_to_seq(params, len(seq_prompts))
-        seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_prompts))
-        seq_priority = self._priority_to_seq(priority, len(seq_prompts))
-
-        return self._render_and_add_requests(
-            prompts=(
-                self._preprocess_cmpl_one(
-                    prompt,
-                    tokenization_kwargs,
-                    mm_processor_kwargs=mm_processor_kwargs,
-                )
-                for prompt in maybe_tqdm(
-                    seq_prompts,
-                    use_tqdm=use_tqdm,
-                    desc="Rendering prompts",
-                )
-            ),
-            params=seq_params,
-            lora_requests=seq_lora_requests,
-            priorities=seq_priority,
-        )
-
-    def _run_completion(
-        self,
-        prompts: PromptType | Sequence[PromptType],
-        params: SamplingParams
-        | PoolingParams
-        | Sequence[SamplingParams | PoolingParams],
-        output_type: type[_O],
-        *,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-        lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        priority: list[int] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ):
-        self._add_completion_requests(
-            prompts=prompts,
-            params=params,
-            use_tqdm=use_tqdm,
-            lora_request=lora_request,
-            priority=priority,
-            tokenization_kwargs=tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        return self._run_engine(use_tqdm=use_tqdm, output_type=output_type)
-
-    def _run_chat(
-        self,
-        messages: list[ChatCompletionMessageParam]
-        | Sequence[list[ChatCompletionMessageParam]],
-        params: SamplingParams
-        | PoolingParams
-        | Sequence[SamplingParams | PoolingParams],
-        output_type: type[_O],
-        *,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-        lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
-        tools: list[dict[str, Any]] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ):
-        self._add_chat_requests(
-            messages=messages,
-            params=params,
-            use_tqdm=use_tqdm,
-            lora_request=lora_request,
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
-            chat_template_kwargs=chat_template_kwargs,
-            add_generation_prompt=add_generation_prompt,
-            continue_final_message=continue_final_message,
-            tools=tools,
-            tokenization_kwargs=tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        return self._run_engine(output_type=output_type, use_tqdm=use_tqdm)
-
-    def _add_chat_requests(
-        self,
-        messages: list[ChatCompletionMessageParam]
-        | Sequence[list[ChatCompletionMessageParam]],
-        params: SamplingParams
-        | PoolingParams
-        | Sequence[SamplingParams | PoolingParams],
-        *,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-        lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-        priority: list[int] | None = None,
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
-        tools: list[dict[str, Any]] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> list[str]:
-        seq_convs = conversation_to_seq(messages)
-        seq_params = self._params_to_seq(params, len(seq_convs))
-        seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
-        seq_priority = self._priority_to_seq(priority, len(seq_convs))
-
-        # When thinking is enabled or tools are provided, and the model
-        # uses special tokens for structured output (e.g. Gemma4's
-        # <|channel>, <|tool_call>, <|"|>), automatically set
-        # skip_special_tokens=False so these tokens are preserved in
-        # output.text for downstream parsing.
-        needs_parsing = (
-            chat_template_kwargs and chat_template_kwargs.get("enable_thinking")
-        ) or tools
-        if needs_parsing:
-            self._adjust_params_for_parsing(seq_params)
-
-        return self._render_and_add_requests(
-            prompts=(
-                self._preprocess_chat_one(
-                    conversation,
-                    chat_template=chat_template,
-                    chat_template_content_format=chat_template_content_format,
-                    chat_template_kwargs=chat_template_kwargs,
-                    add_generation_prompt=add_generation_prompt,
-                    continue_final_message=continue_final_message,
-                    tools=tools,
-                    tokenization_kwargs=tokenization_kwargs,
-                    mm_processor_kwargs=mm_processor_kwargs,
-                )
-                for conversation in maybe_tqdm(
-                    seq_convs,
-                    use_tqdm=use_tqdm,
-                    desc="Rendering conversations",
-                )
-            ),
-            params=seq_params,
-            lora_requests=seq_lora_requests,
-            priorities=seq_priority,
-        )
-
-    def _adjust_params_for_parsing(
-        self, params: Sequence[SamplingParams | PoolingParams]
-    ) -> None:
-        """Set ``skip_special_tokens=False`` when the model encodes
-        structured output syntax as special tokens.
-
-        Models like Gemma4 register thinking delimiters
-        (``<|channel>``/``<channel|>``) and tool call tokens
-        (``<|tool_call>``/``<tool_call|>``/``<|"|>``) as special tokens.
-        The default ``skip_special_tokens=True`` strips them from
-        ``output.text``, breaking parsing of both reasoning blocks and
-        tool calls.
-
-        This is a no-op for models whose structured tokens are regular
-        text tokens (e.g. DeepSeek's ``<think>``/``</think>``).
-        """
-        # The offline API currently lacks a unified rendering pipeline.
-        # Until the planned Renderer refactor is complete, we hardcode
-        # this token preservation logic specifically for Gemma4 models
-        # to avoid regressions on other models.
-        hf_config = getattr(self.model_config, "hf_config", None)
-        architectures = getattr(hf_config, "architectures", [])
-
-        if any("Gemma4" in arch for arch in architectures):
-            tokenizer = self.renderer.get_tokenizer()
-            vocab = tokenizer.get_vocab()
-            special_ids = set(getattr(tokenizer, "all_special_ids", []))
-
-            # Tokens used for thinking delimiters and tool call syntax
-            # that some models (Gemma4) register as special tokens.
-            structured_tokens = (
-                "<|channel>",
-                "<channel|>",  # thinking delimiters
-                "<|tool_call>",
-                "<tool_call|>",  # tool call delimiters
-                '<|"|>',  # string quoting in tool args
-            )
-            needs_special = any(
-                vocab.get(tok) in special_ids
-                for tok in structured_tokens
-                if tok in vocab
-            )
-            if needs_special:
-                for sp in params:
-                    if isinstance(sp, SamplingParams) and sp.skip_special_tokens:
-                        sp.skip_special_tokens = False
-
-    def _render_and_run_requests(
-        self,
-        prompts: Iterable[EngineInput],
-        params: Sequence[SamplingParams | PoolingParams],
-        output_type: type[_O],
-        *,
-        lora_requests: Sequence[LoRARequest | None] | None = None,
-        priorities: Sequence[int] | None = None,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-    ):
-        if isinstance(prompts, (list, tuple)):
-            logger.warning_once(
-                "Rendering all prompts before adding them to the engine "
-                "is less efficient than performing both on the same prompt "
-                "before processing the next prompt. You should instead pass "
-                "a generator that renders one prompt per iteration, as that allows "
-                "engine execution to begin for the first prompt while processing "
-                "the next prompt."
-            )
-
-        self._render_and_add_requests(
-            prompts=prompts,
-            params=params,
-            lora_requests=lora_requests,
-            priorities=priorities,
-        )
-
-        return self._run_engine(output_type, use_tqdm=use_tqdm)
-
-    def _render_and_add_requests(
-        self,
-        prompts: Iterable[EngineInput],
-        params: Sequence[SamplingParams | PoolingParams],
-        *,
-        lora_requests: Sequence[LoRARequest | None] | None = None,
-        priorities: Sequence[int] | None = None,
-    ) -> list[str]:
-        added_request_ids: list[str] = []
-
-        try:
-            for i, prompt in enumerate(prompts):
-                request_id = self._add_request(
-                    prompt,
-                    params[i],
-                    lora_request=self._resolve_mm_lora(
-                        prompt,
-                        None if lora_requests is None else lora_requests[i],
-                    ),
-                    priority=0 if priorities is None else priorities[i],
-                )
-                added_request_ids.append(request_id)
-        except Exception as e:
-            if added_request_ids:
-                self.llm_engine.abort_request(added_request_ids, internal=True)
-            raise e
-
-        return added_request_ids
-
-    def _add_request(
-        self,
-        prompt: EngineInput,
-        params: SamplingParams | PoolingParams,
-        lora_request: LoRARequest | None = None,
-        priority: int = 0,
-    ) -> str:
-        if isinstance(params, SamplingParams):
-            # We only care about the final output
-            params.output_kind = RequestOutputKind.FINAL_ONLY
-
-        request_id = str(next(self.request_counter))
-
-        return self.llm_engine.add_request(
-            request_id,
-            prompt,
-            params,
-            lora_request=lora_request,
-            priority=priority,
-        )
-
-    def _run_engine(
-        self,
-        output_type: type[_O] | tuple[type[_O], ...],
-        *,
-        use_tqdm: bool | Callable[..., tqdm] = True,
-    ) -> list[_O]:
-        # Initialize tqdm.
-        if use_tqdm:
-            num_requests = self.llm_engine.get_num_unfinished_requests()
-            tqdm_func = use_tqdm if callable(use_tqdm) else tqdm
-            pbar = tqdm_func(
-                total=num_requests,
-                desc="Processed prompts",
-                dynamic_ncols=True,
-                postfix=(f"est. speed input: {0:.2f} toks/s, output: {0:.2f} toks/s"),
-            )
-
-        # Run the engine.
-        outputs: list[_O] = []
-        total_in_toks = 0
-        total_out_toks = 0
-        while self.llm_engine.has_unfinished_requests():
-            step_outputs = self.llm_engine.step()
-            for output in step_outputs:
-                assert isinstance(output, output_type)
-                if output.finished:
-                    outputs.append(output)  # type: ignore[arg-type]
-                    if use_tqdm:
-                        if isinstance(output, RequestOutput):
-                            # Calculate tokens only for RequestOutput
-                            n = len(output.outputs)
-                            assert output.prompt_token_ids is not None
-                            total_in_toks += len(output.prompt_token_ids) * n
-                            in_spd = total_in_toks / pbar.format_dict["elapsed"]
-                            total_out_toks += sum(
-                                len(stp.token_ids) for stp in output.outputs
-                            )
-                            out_spd = total_out_toks / pbar.format_dict["elapsed"]
-                            pbar.postfix = (
-                                f"est. speed input: {in_spd:.2f} toks/s, "
-                                f"output: {out_spd:.2f} toks/s"
-                            )
-                            pbar.update(n)
-                        else:
-                            pbar.update(1)
-                        if pbar.n == num_requests:
-                            pbar.refresh()
-
-        if use_tqdm:
-            pbar.close()
-        # Sort the outputs by request ID.
-        # This is necessary because some requests may be finished earlier than
-        # its previous requests.
-        return sorted(outputs, key=lambda x: int(x.request_id))
-
-    def init_weight_transfer_engine(
-        self, request: WeightTransferInitRequest | dict
-    ) -> None:
-        """
-        Initialize weight transfer for RL training.
-
-        Args:
-            request: Weight transfer initialization request with backend-specific info
-        """
-        init_info_dict = (
-            request["init_info"] if isinstance(request, dict) else request.init_info
-        )
-
-        self.llm_engine.collective_rpc(
-            "init_weight_transfer_engine", kwargs={"init_info": init_info_dict}
-        )
-
-    def start_weight_update(self, is_checkpoint_format: bool = True) -> None:
-        """
-        Start a new weight update.
-
-        Args:
-            is_checkpoint_format: Whether incoming weights are in checkpoint
-                format (need layerwise processing) or kernel format (direct
-                copy).
-        """
-        self.llm_engine.collective_rpc(
-            "start_weight_update",
-            kwargs={"is_checkpoint_format": is_checkpoint_format},
-        )
-
-    def update_weights(self, request: WeightTransferUpdateRequest | dict) -> None:
-        """
-        Update the weights of the model.
-
-        Args:
-            request: Weight update request with backend-specific update info
-        """
-        update_info_dict = (
-            request["update_info"] if isinstance(request, dict) else request.update_info
-        )
-
-        self.llm_engine.collective_rpc(
-            "update_weights", kwargs={"update_info": update_info_dict}
-        )
-
-    def finish_weight_update(self) -> None:
-        """
-        Finish the current weight update.
-        """
-        self.llm_engine.collective_rpc("finish_weight_update")
+    def get_model_inspection(self) -> str:
+        """Return a cached transformers-style hierarchical view of the model."""
+        if self._cached_model_inspection is None:
+            results = self.llm_engine.collective_rpc("get_model_inspection")
+            self._cached_model_inspection = results[0] if results else repr(self)
+        return self._cached_model_inspection
 
     def __repr__(self) -> str:
-        """Return a transformers-style hierarchical view of the model."""
-        # Cache the result to avoid repeated collective_rpc calls
-        if self._cached_repr is None:
-            results = self.llm_engine.collective_rpc("get_model_inspection")
-            # In distributed settings, we get results from all workers
-            # Just return the first one (they should all be the same)
-            if results:
-                self._cached_repr = results[0]
-            else:
-                self._cached_repr = f"LLM(model={self.model_config.model!r})"
-        return self._cached_repr
+        """Return a local model summary without querying workers."""
+        return f"LLM(model={self.model_config.model!r})"

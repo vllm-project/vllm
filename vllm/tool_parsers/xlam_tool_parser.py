@@ -10,8 +10,8 @@ import regex as re
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
-from vllm.entrypoints.chat_utils import make_tool_call_id
-from vllm.entrypoints.openai.engine.protocol import (
+from vllm.renderers.chat_utils import make_tool_call_id
+from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
     DeltaToolCall,
@@ -165,7 +165,7 @@ class xLAMToolParser(ToolParser):
                     function=FunctionCall(
                         name=call["name"],
                         arguments=(
-                            json.dumps(call["arguments"])
+                            json.dumps(call["arguments"], ensure_ascii=False)
                             if isinstance(call["arguments"], dict)
                             else call["arguments"]
                         ),
@@ -260,10 +260,7 @@ class xLAMToolParser(ToolParser):
 
             # Check for test-specific state setup (current_tools_sent)
             # This handles the case where tests manually set current_tools_sent
-            if (
-                hasattr(self, "current_tools_sent")  # type: ignore
-                and len(self.current_tools_sent) > 0
-            ):
+            if hasattr(self, "current_tools_sent") and len(self.current_tools_sent) > 0:
                 # If current_tools_sent is set to [False], it means the test wants us to send the name
                 if (
                     len(self.current_tools_sent) == 1
@@ -285,7 +282,7 @@ class xLAMToolParser(ToolParser):
                                     id=tool_id,
                                     function=DeltaFunctionCall(
                                         name=function_name
-                                    ).model_dump(exclude_none=True),  # type: ignore
+                                    ).model_dump(exclude_none=True),
                                 )
                             ]
                         )
@@ -388,7 +385,7 @@ class xLAMToolParser(ToolParser):
                                 id=tool_id,
                                 function=DeltaFunctionCall(name=tool_name).model_dump(
                                     exclude_none=True
-                                ),  # type: ignore
+                                ),
                             )
                         ]
                     )
@@ -439,7 +436,7 @@ class xLAMToolParser(ToolParser):
                                             index=current_idx,
                                             function=DeltaFunctionCall(
                                                 arguments="{}"
-                                            ).model_dump(exclude_none=True),  # type: ignore
+                                            ).model_dump(exclude_none=True),
                                         )
                                     ]
                                 )
@@ -473,7 +470,9 @@ class xLAMToolParser(ToolParser):
                             ):
                                 current_tool = parsed_tools[current_idx]
                                 if isinstance(current_tool.get("arguments"), dict):
-                                    args_text = json.dumps(current_tool["arguments"])
+                                    args_text = json.dumps(
+                                        current_tool["arguments"], ensure_ascii=False
+                                    )
                                 else:
                                     args_text = str(current_tool.get("arguments", "{}"))
                         except (json.JSONDecodeError, KeyError, IndexError):
@@ -507,7 +506,7 @@ class xLAMToolParser(ToolParser):
                                     index=current_idx,
                                     function=DeltaFunctionCall(
                                         arguments="{"
-                                    ).model_dump(exclude_none=True),  # type: ignore
+                                    ).model_dump(exclude_none=True),
                                 )
                             ]
                         )
@@ -535,7 +534,7 @@ class xLAMToolParser(ToolParser):
                                         index=current_idx,
                                         function=DeltaFunctionCall(
                                             arguments=args_diff
-                                        ).model_dump(exclude_none=True),  # type: ignore
+                                        ).model_dump(exclude_none=True),
                                     )
                                 ]
                             )

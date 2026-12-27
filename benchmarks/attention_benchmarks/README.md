@@ -108,7 +108,6 @@ python benchmark.py \
     --backends flash triton flashinfer \
     --batch-specs "q2k" "8q1s1k" "2q2k_32q1s1k" \
     --num-layers 10 \
-    --repeats 5 \
     --output-csv results.csv
 ```
 
@@ -152,6 +151,36 @@ python benchmark.py \
     --output-csv threshold_sweep.csv
 ```
 
+### FlashMLA Sparse Small-Head A/B
+
+Compares the native small-head ETAP kernel with the padded kernel (8/16/32
+heads padded to 64) at the attention-layer level. The config sweeps
+`num_q_heads` over 8/16/32/64; 64 heads are a sanity anchor because both arms
+run the same 64-head kernel.
+
+```bash
+# Native arm (ETAP kernel for 8/16/32 heads at every batch size)
+python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+    --flashmla-small-head-kernel native
+
+# Padded arm (always pad to 64 heads)
+python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+    --flashmla-small-head-kernel padded
+
+# Sweep the top-k width (the padded arm requires a multiple of 128)
+python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+    --flashmla-small-head-kernel native --index-topk 8192 \
+    --output-csv native_topk8192.csv
+```
+
+`--flashmla-small-head-kernel native|padded` forces the kernel choice for
+8/16/32 heads on the benchmarked impl instance. Without it the config follows
+the production dispatch.
+
+The config sets `cuda_graphs: false`: with CUDA graphs the capture fails for
+`FLASHMLA_SPARSE` in `IndexGroup._convert_once`, which runs the layer-0 index
+conversion on a side stream.
+
 ### All Command-Line Options
 
 ```text
@@ -164,14 +193,19 @@ python benchmark.py \
 # Model configuration
 --num-layers N                      # Number of layers
 --head-dim N                        # Head dimension
+--v-head-dim N                      # Value head dimension (defaults to --head-dim)
 --num-q-heads N                     # Query heads
 --num-kv-heads N                    # KV heads
 --block-size N                      # Block size
+--kv-lora-rank N                    # MLA KV LoRA rank
+--qk-nope-head-dim N                # MLA non-RoPE QK head dim
+--qk-rope-head-dim N                # MLA RoPE QK head dim
+--index-topk N                      # Sparse MLA top-k width (default 2048)
+--flashmla-small-head-kernel K     # Force native/padded FlashMLA small-head kernel
 
 # Benchmark settings
 --device DEVICE                     # Device (default: cuda:0)
---repeats N                         # Repetitions
---warmup-iters N                    # Warmup iterations
+--warmup-ms N                       # Warmup window in ms for triton do_bench
 --profile-memory                    # Profile memory usage
 
 # Parameter sweeps
@@ -211,8 +245,6 @@ config = BenchmarkConfig(
     num_kv_heads=1,
     block_size=128,
     device="cuda:0",
-    repeats=5,
-    warmup_iters=3,
 )
 
 # CUTLASS MLA with specific num_kv_splits
@@ -253,14 +285,10 @@ formatter.save_json(results, "output.json")
 
 ## Tips
 
-**1. Warmup matters** - Use `--warmup-iters 10` for stable results
+**1. Save results** - Always use `--output-csv` or `--output-json`
 
-**2. Multiple repeats** - Use `--repeats 20` for low variance
+**2. Test incrementally** - Start with `--num-layers 1`
 
-**3. Save results** - Always use `--output-csv` or `--output-json`
+**3. Extended grammar** - Leverage spec decode, chunked prefill patterns
 
-**4. Test incrementally** - Start with `--num-layers 1 --repeats 1`
-
-**5. Extended grammar** - Leverage spec decode, chunked prefill patterns
-
-**6. Parameter sweeps** - Use `--sweep-param` and `--sweep-values` to find optimal values
+**4. Parameter sweeps** - Use `--sweep-param` and `--sweep-values` to find optimal values

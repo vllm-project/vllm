@@ -6,12 +6,13 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import ClassVar, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import torch
 import torch._dynamo.decorators
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import (
+    AuxRequest,
     BlockMask,
     _mask_mod_signature,
     _score_mod_signature,
@@ -22,12 +23,14 @@ from torch.nn.attention.flex_attention import (
 )
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import is_quantized_kv_cache, is_torch_equal_or_newer
+from vllm.utils.torch_utils import (
+    async_tensor_h2d,
+)
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -37,15 +40,20 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, EncoderOnlyAttentionSpec
-
-logger = init_logger(__name__)
+from vllm.v1.attention.backends.utils import get_attn_type_from_layers
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    is_quantized_kv_cache,
+)
 
 torch._dynamo.config.recompile_limit = 16
-create_block_mask_compiled = torch.compile(
-    create_block_mask, fullgraph=True, mode="reduce-overhead"
-)
+# Masks can outlive subsequent builds, so their tensors must not be backed by
+# the reusable output buffers of Inductor CUDA graph trees.
+create_block_mask_compiled = torch.compile(create_block_mask, fullgraph=True)
 flex_attention_compiled = torch.compile(flex_attention, fullgraph=True)
+
+_MAX_DIRECT_BUILD_BLOCK_N = 64
 
 
 def _offsets_to_doc_ids_tensor(
@@ -57,7 +65,7 @@ def _offsets_to_doc_ids_tensor(
     doc_ids = torch.repeat_interleave(
         torch.arange(len(counts), dtype=torch.int32), counts
     )
-    return doc_ids.to(device, non_blocking=True)
+    return async_tensor_h2d(doc_ids, device=device)
 
 
 def pad_to_multiple(x: torch.Tensor, multiple: int, dim: int):
@@ -96,6 +104,14 @@ class FlexAttentionBackend(AttentionBackend):
         return "FLEX_ATTENTION"
 
     @classmethod
+    def supports_rswa(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_sliding_window(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return True
 
@@ -109,6 +125,12 @@ class FlexAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Flex flattens the (B, N) block/token axes into a single token dim, which
+        # only LBNHC's strides allow as a zero-copy view of the layer cache.
+        return (KVCacheLayout.LBNHC,)
+
+    @classmethod
     def supports_mm_prefix(cls) -> bool:
         """FlexAttention supports full attention for image tokens."""
         return True
@@ -118,29 +140,15 @@ class FlexAttentionBackend(AttentionBackend):
         return FlexAttentionImpl
 
     @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        return (2, num_blocks, block_size, num_kv_heads, head_size)
-
-    @staticmethod
     def get_builder_cls() -> type["FlexAttentionMetadataBuilder"]:
         return FlexAttentionMetadataBuilder
-
-    @staticmethod
-    def use_cascade_attention(*args, **kwargs) -> bool:
-        return False
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return []
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [MultipleOf(16)]
 
 
@@ -151,8 +159,7 @@ def physical_to_logical_mapping(
     block_size: int,
     total_blocks: int,
 ) -> torch.Tensor:
-    """
-    Creates an inverse mapping from physical block locations to logical indices.
+    """Creates an inverse mapping from physical block locations to logical indices.
 
     The original block_table maps from logical blocks to physical locations:
 
@@ -225,6 +232,7 @@ def physical_to_logical_mapping(
         A tensor of shape [max_reqs, total_blocks] where each entry
         physical_to_logical[req_id, physical_block] contains the logical
         block index for that physical block, or -1 if unused.
+
     """
     max_reqs, max_num_blocks = block_table.shape
     device = block_table.device
@@ -261,8 +269,7 @@ def unique_static_unsorted(
     ignored_val: int = 0,  # value to ignore
     pad_val: int = -1,  # sentinel for unused slots
 ) -> torch.Tensor:
-    """
-    - Keeps the first occurrence of each non-zero value while preserving order,
+    """- Keeps the first occurrence of each non-zero value while preserving order,
       then left-packs those uniques and fills the rest with `pad_val`.
     - Returns (packed, keep_mask) with the *same shape* as `x`.
     - Requires that all values be in the range [0, M]
@@ -272,6 +279,7 @@ def unique_static_unsorted(
 
     Example:
     x =[3, 1, 0, 1, 2], M=3, ignored_val=0 => [3, 1, 2, -1, -1]
+
     """
     if not (-1 <= pad_val <= M):
         raise ValueError("`pad_val` must lie in [-1, M]")
@@ -335,6 +343,7 @@ class BlockSparsityHint(NamedTuple):
         hint_fn: (q_block_idx [num_tokens, 1], kv_block_idx [1, num_kv_blocks],
             block_size int) -> bool Tensor [num_tokens, num_kv_blocks].
             Returns True for block pairs that may contain non-masked elements.
+
     """
 
     hint_fn: _block_sparsity_hint_signature
@@ -358,13 +367,6 @@ class FlexAttentionMetadata:
     max_seq_len: int
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-
-    use_cascade: bool
-    common_prefix_len: int
-    cu_prefix_query_lens: torch.Tensor | None
-    prefix_kv_lens: torch.Tensor | None
-    suffix_kv_lens: torch.Tensor | None
 
     # Block info
     total_cache_tokens: int
@@ -394,7 +396,15 @@ class FlexAttentionMetadata:
     transformed_score_mod: _score_mod_signature | None = None
     sliding_window: int | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
+    use_mm_prefix: bool = True
     block_sparsity_hint: BlockSparsityHint | None = None
+    # Shared only by encoder layers in this batch that alternate window sizes.
+    encoder_masks_by_window: dict[int | None, BlockMask] | None = None
+    # Reference Sliding Window Attention (R-SWA): per-request prefix length
+    # (prompt/image tokens stay globally visible) plus a sliding window over
+    # generated tokens. Both must be set to enable.
+    rswa_prefix_lens: torch.Tensor | None = None
+    rswa_window: int | None = None
 
     @cached_property
     def logical_block_ids(self):
@@ -416,6 +426,7 @@ class FlexAttentionMetadata:
 
         Returns:
             tuple of (is_valid, logical_q_idx, logical_kv_idx)
+
         """
         # Map query indices to corresponding request indices
         q_req = request_lookup[q_idx]
@@ -493,14 +504,15 @@ class FlexAttentionMetadata:
         Note that the sliding window mask here is bidirectional, we need
         to mask it with the bidirectional/causal mask for encoder/decoder.
         """
-
         if self.sliding_window is None:
             raise ValueError("sliding_window must be set for sliding window attention")
+
+        window = self.sliding_window
 
         def sliding_window_mask_mod(
             b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
         ):
-            return torch.abs(q_idx - kv_idx) < self.sliding_window
+            return torch.abs(q_idx - kv_idx) < window
 
         def final_mask_mod(
             b: torch.Tensor,
@@ -521,7 +533,6 @@ class FlexAttentionMetadata:
 
     def get_prefix_lm_mask_mod(self) -> _mask_mod_signature:
         """Creates the prefix LM mask_mod function for FlexAttention."""
-
         assert self.doc_ids is not None
         request_lookup = self.doc_ids
 
@@ -558,6 +569,51 @@ class FlexAttentionMetadata:
 
         return final_mask_mod
 
+    def get_rswa_mask_mod(self) -> _mask_mod_signature:
+        """Creates the Reference Sliding Window Attention (R-SWA) mask_mod.
+
+        R-SWA keeps the whole prefix (image + prompt tokens, i.e. logical index
+        `< prefix_len`) globally visible while generated tokens additionally
+        attend a fixed sliding window of recent tokens. This term is combined
+        with the base causal mask via logical AND, so it only ever *removes*
+        far-away generated tokens that fall outside the window and outside the
+        prefix.
+        """
+        assert self.doc_ids is not None
+        assert self.rswa_prefix_lens is not None
+        assert self.rswa_window is not None
+        doc_ids = self.doc_ids
+        prefix_lens = self.rswa_prefix_lens
+        window = self.rswa_window
+
+        def rswa_mask_mod(
+            q_req: torch.Tensor,
+            logical_q_idx: torch.Tensor,
+            logical_kv_idx: torch.Tensor,
+        ) -> torch.Tensor:
+            prefix_len = prefix_lens[q_req]
+            in_prefix = logical_kv_idx < prefix_len
+            in_window = (logical_q_idx - logical_kv_idx) < window
+            return in_prefix | in_window
+
+        def final_mask_mod(
+            b: torch.Tensor,
+            h: torch.Tensor,
+            q_idx: torch.Tensor,
+            physical_kv_idx: torch.Tensor,
+        ) -> torch.Tensor:
+            (is_valid, logical_q_idx, logical_kv_idx) = (
+                self._convert_physical_to_logical(doc_ids, q_idx, physical_kv_idx)
+            )
+            q_req = doc_ids[q_idx]
+            return torch.where(
+                is_valid,
+                rswa_mask_mod(q_req, logical_q_idx, logical_kv_idx),
+                False,
+            )
+
+        return final_mask_mod
+
     def get_mask_mod(self):
         # Stage-1: initialize the base mask_mod
         # (causal mask for decoder or bidirectional mask for encoder)
@@ -571,10 +627,14 @@ class FlexAttentionMetadata:
             # Add sliding window mask for sliding window attention
             sliding_window_mask_mod = self.get_sliding_window_mask_mod()
             mask_mod = and_masks(mask_mod, sliding_window_mask_mod)
-        if self.mm_prefix_range:
+        if self.use_mm_prefix and self.mm_prefix_range:
             # Add prefix LM mask for vision-language prefix LM attention
             prefix_lm_mask_mod = self.get_prefix_lm_mask_mod()
             mask_mod = or_masks(mask_mod, prefix_lm_mask_mod)
+        if self.rswa_window is not None and self.rswa_prefix_lens is not None:
+            # Reference Sliding Window Attention: AND with the base causal mask
+            # (prefix stays global, generated tokens use a sliding window).
+            mask_mod = and_masks(mask_mod, self.get_rswa_mask_mod())
         return mask_mod
 
     def get_transformed_score_mod(self) -> _score_mod_signature | None:
@@ -650,9 +710,21 @@ class FlexAttentionMetadata:
             self.doc_ids, : cdiv(self.max_seq_len, self.block_size)
         ]
 
-        custom_hint = self.block_sparsity_hint is not None
+        # block_table slots beyond each request's seq_len may contain garbage
+        # physical page ids (see physical_to_logical_mapping). With batched
+        # decode, max_seq_len is the batch max while shorter requests still
+        # index all columns up to that max unless masked here.
+        num_blocks = self.num_blocks_per_seq[self.doc_ids]
+        past_seq = self.logical_block_ids[None, :] >= num_blocks[:, None]
+        used_pages.masked_fill_(past_seq, 0)
 
-        if self.sliding_window or custom_hint:
+        custom_hint = self.block_sparsity_hint is not None
+        use_rswa = self.rswa_window is not None and self.rswa_prefix_lens is not None
+        needs_per_q_pruning = (
+            self.causal or self.sliding_window or custom_hint or use_rswa
+        )
+
+        if needs_per_q_pruning:
             device = used_pages.device
             assert self.doc_ids is not None
             token_indices = torch.arange(
@@ -663,6 +735,12 @@ class FlexAttentionMetadata:
                 - self.query_start_loc[self.doc_ids]
                 + self.decode_offset[self.doc_ids]
             )
+            block_starts = self.logical_block_ids * self.block_size
+            block_ends = block_starts + self.block_size
+
+            if self.causal:
+                future_blocks = block_starts[None, :] > logical_q_idx[:, None]
+                used_pages.masked_fill_(future_blocks, 0)
 
             if self.sliding_window:
                 assert self.sliding_window is not None
@@ -672,6 +750,23 @@ class FlexAttentionMetadata:
                 min_block_idx = min_kv_idx // self.block_size
                 sliding_mask = self.logical_block_ids >= min_block_idx[:, None]
                 used_pages.masked_fill_(~sliding_mask, 0)
+            if use_rswa:
+                # R-SWA keeps prefix KV globally visible and applies a sliding
+                # window over generated tokens. Prune blocks that fall entirely
+                # in the "hole" between prefix_len and the current window so
+                # FlexAttention does not gather invalid paged-KV slots (this
+                # mirrors uniform sliding-window block pruning above).
+                assert self.rswa_prefix_lens is not None
+                assert self.rswa_window is not None
+                prefix_len = self.rswa_prefix_lens[self.doc_ids]
+                min_kv_window = torch.maximum(
+                    prefix_len,
+                    logical_q_idx - (self.rswa_window - 1),
+                )
+                in_gap = (block_starts[None, :] >= prefix_len[:, None]) & (
+                    block_ends[None, :] <= min_kv_window[:, None]
+                )
+                used_pages.masked_fill_(in_gap, 0)
             if custom_hint:
                 assert self.block_sparsity_hint is not None
                 q_block_idx = logical_q_idx // self.block_size
@@ -705,19 +800,19 @@ class FlexAttentionMetadata:
             "full_kv_indices": None,
             "BLOCK_SIZE": (self.q_block_size, self.kv_block_size),
             "mask_mod": self.mask_mod,
+            "compute_q_blocks": False,
         }
-
-        # compute_q_blocks parameter is available in PyTorch 2.9+
-        if is_torch_equal_or_newer("2.9.0.dev0"):
-            block_mask_kwargs["compute_q_blocks"] = False
         return BlockMask.from_kv_blocks(**block_mask_kwargs)
 
     def build_block_mask(self) -> BlockMask:
+        cache = self.encoder_masks_by_window
+        if cache is not None and self.sliding_window in cache:
+            return cache[self.sliding_window]
         mask_mod = self.get_mask_mod()
         kv_len = (
             self.total_cache_tokens if self.uses_paged_kv else self.num_actual_tokens
         )
-        return create_block_mask_compiled(
+        mask = create_block_mask_compiled(
             mask_mod,
             None,
             None,
@@ -727,12 +822,11 @@ class FlexAttentionMetadata:
             BLOCK_SIZE=(self.q_block_size, self.kv_block_size),
         )
 
+        if cache is not None:
+            cache[self.sliding_window] = mask
+        return mask
+
     def __post_init__(self):
-        assert self.use_cascade is False, "Not implemented yet."
-        assert self.common_prefix_len == 0, "Not implemented yet."
-        assert self.cu_prefix_query_lens is None, "Not implemented yet."
-        assert self.prefix_kv_lens is None, "Not implemented yet."
-        assert self.suffix_kv_lens is None, "Not implemented yet."
         # Create a lookup mapping from query indices -> request number
         self.doc_ids = _offsets_to_doc_ids_tensor(
             self.query_start_loc_cpu, self.query_start_loc.device
@@ -767,13 +861,25 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.headdim = self.model_config.get_head_size()
         self.block_size = kv_cache_spec.block_size
         self.kv_cache_spec = kv_cache_spec
-        supports_small_blocks = is_torch_equal_or_newer("2.9.0.dev0")
-        self.direct_build: bool = supports_small_blocks
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        self.uses_paged_kv = (
+            get_attn_type_from_layers(vllm_config, layer_names)
+            != AttentionType.ENCODER_ONLY
+        )
+        uses_paged_kv = self.uses_paged_kv
+        sliding_windows = {
+            getattr(layer.impl, "sliding_window", None) for layer in layers.values()
+        }
+        self.mixed_encoder_windows = not uses_paged_kv and len(sliding_windows) > 1
+        self.sliding_window = (
+            sliding_windows.pop() if len(sliding_windows) == 1 else None
+        )
+        self.direct_build: bool = True
 
         self.q_block_size, self.kv_block_size = self._get_block_sizes(
             vllm_config.attention_config,
-            supports_small_blocks,
             self.block_size,
+            uses_paged_kv,
         )
 
         if self.direct_build and self.kv_block_size != self.block_size:
@@ -785,12 +891,42 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.max_num_query_groups = cdiv(max_num_batched_tokens, self.q_block_size)
         max_num_pages_per_seq = cdiv(self.max_model_len, self.block_size)
         self.max_num_kv_indices = self.q_block_size * max_num_pages_per_seq
+        # R-SWA uses q_block_size=1 so block lists are not merged across requests
+        # in a q-group (mixed-length batches otherwise gather foreign paged-KV).
+        self.max_num_rswa_query_groups = max_num_batched_tokens
+        # +1 sentinel column: the flex-attention kernel's get_offset_for_next_block
+        # always prefetches kv_indices[q, kv_num_blocks] (one past the last valid
+        # entry) to compute the jump offset for the next loop iteration.  When
+        # kv_num_blocks[q] == W (every page of the sequence is live), that prefetch
+        # reads column W of the persistent buffer.  Without the extra column this
+        # would land on stale data from a previous step (the buffer is wider than W
+        # but is never fully zeroed), producing an out-of-bounds K/V pointer and a
+        # CUDA illegal memory access.  Allocating W_max+1 columns and initialising
+        # the whole buffer to -1 ensures the sentinel slot is always safe to read.
+        self.max_num_rswa_kv_indices = max_num_pages_per_seq + 1
         self.persistent_kv_num_blocks = torch.empty(
             self.max_num_query_groups, dtype=torch.int32, device=device
+        )
+        self.persistent_rswa_kv_num_blocks = torch.empty(
+            self.max_num_rswa_query_groups, dtype=torch.int32, device=device
         )
         self.persistent_offset_tensor = torch.empty(
             max_num_seqs, dtype=torch.int32, device=device
         )
+        self.persistent_query_start_loc = torch.empty(
+            max_num_seqs + 1, dtype=torch.int32, device=device
+        )
+        self.persistent_seq_lens = torch.empty(
+            max_num_seqs, dtype=torch.int32, device=device
+        )
+        # Persistent buffer for R-SWA per-request prefix lengths so the device
+        # address stays stable across steps (required for CUDA graph replay).
+        self.rswa_window: int | None = self.model_config.rswa_window
+        self.persistent_rswa_prefix_lens: torch.Tensor | None = None
+        if self.rswa_window is not None:
+            self.persistent_rswa_prefix_lens = torch.empty(
+                max_num_seqs, dtype=torch.int32, device=device
+            )
         self.persistent_doc_ids = torch.empty(
             max_num_batched_tokens, dtype=torch.int32, device=device
         )
@@ -798,15 +934,29 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         # initialize later when we can access block_table
         self.persistent_physical_to_logical = None
         self.persistent_kv_indices = None
+        self.persistent_rswa_kv_indices = None
+
+        self.custom_logical_mask_mod: _mask_mod_signature | None = None
+        if self._uses_full_cudagraphs():
+            layers = get_layers_from_vllm_config(
+                vllm_config, Attention, self.layer_names
+            )
+            self.custom_logical_mask_mod = self._maybe_get_custom_mask_mod(layers)
 
     @staticmethod
     def _get_block_sizes(
         attn_cfg,
-        supports_small_blocks: bool,
         cache_block_size: int,
+        uses_paged_kv: bool,
     ) -> tuple[int, int]:
-        q_block_size = 16 if supports_small_blocks else 128
-        kv_block_size = cache_block_size if supports_small_blocks else 128
+        # Small blocks are efficient with the direct mask builder, which maps
+        # logical blocks to paged KV cache blocks without materializing and
+        # sorting a generic block mask. Encoder-only attention has no paged KV
+        # cache and therefore cannot use that path. Keeping its generic path at
+        # 16-token blocks creates very large mask-conversion graphs and makes
+        # Inductor compilation dominate the first request.
+        q_block_size = 16 if uses_paged_kv else 128
+        kv_block_size = cache_block_size if uses_paged_kv else 128
 
         q_block_size = attn_cfg.flex_attn_q_block_size or q_block_size
         if (q_block_size & (q_block_size - 1)) != 0 or (
@@ -820,12 +970,12 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             )
 
         kv_block_size = attn_cfg.flex_attn_kv_block_size or kv_block_size
-        if (kv_block_size & (kv_block_size - 1)) != 0 or (
+        if kv_block_size % 16 != 0 or (
             attn_cfg.flex_attn_block_n is not None
             and kv_block_size % attn_cfg.flex_attn_block_n != 0
         ):
             raise ValueError(
-                f"flex_attn_kv_block_size must be a power of 2 "
+                f"flex_attn_kv_block_size must be a multiple of 16 "
                 f"and divisible by flex_attn_block_n, got "
                 f"{kv_block_size}, {attn_cfg.flex_attn_block_n}"
             )
@@ -845,6 +995,33 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             common_prefix_len=0, common_attn_metadata=common_attn_metadata
         )
 
+    def _maybe_get_custom_mask_mod(self, layers) -> _mask_mod_signature | None:
+        mask_mods = {
+            getattr(layer, "logical_mask_mod", None) for layer in layers.values()
+        }
+        if len(mask_mods) > 1:
+            raise ValueError(
+                f"Found differing mask mods {mask_mods}, "
+                "cannot use alternating mask mods w/ full CUDA graphs"
+            )
+        return next(iter(mask_mods), None)
+
+    def _uses_full_cudagraphs(self) -> bool:
+        return self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+
+    def _make_metadata(self, **kwargs: Any) -> FlexAttentionMetadata:
+        """Create the metadata `build` returns and builds the block mask of. A
+        subclass may return its own subclass, e.g. with another `get_mask_mod`
+        and extra fields filled from this builder."""
+        metadata = FlexAttentionMetadata(**kwargs)
+        if (
+            self.mixed_encoder_windows
+            and not metadata.mm_prefix_range
+            and metadata.rswa_window is None
+        ):
+            metadata.encoder_masks_by_window = {}
+        return metadata
+
     def build(
         self,
         common_prefix_len: int,
@@ -860,18 +1037,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
         num_blocks_per_seq = cdiv(seq_lens, self.block_size)
-
-        use_cascade = common_prefix_len > 0
-        cu_prefix_query_lens = None
-        prefix_kv_lens = None
-        suffix_kv_lens = None
-        if use_cascade:
-            raise NotImplementedError(
-                "Cascade prefix attention is not yet implemented "
-                "for FlexAttention backend"
-            )
 
         block_size = self.kv_cache_spec.block_size
         max_possible_seq_len = self.model_config.max_model_len
@@ -901,54 +1067,86 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 dtype=torch.int32,
                 device=self.device,
             )
+        if self.persistent_rswa_kv_indices is None:
+            # Initialise to -1 so the +1 sentinel column (see max_num_rswa_kv_indices)
+            # is always a safe pad value for the flex kernel's prefetch.
+            self.persistent_rswa_kv_indices = torch.full(
+                (self.max_num_rswa_query_groups, self.max_num_rswa_kv_indices),
+                fill_value=-1,
+                dtype=torch.int32,
+                device=self.device,
+            )
 
-        inverse_block_table = copy_to_persistent(
-            self.persistent_physical_to_logical, inverse_block_table
+        use_rswa = self.rswa_window is not None
+        q_block_size = 1 if use_rswa else self.q_block_size
+        persistent_kv_indices = (
+            self.persistent_rswa_kv_indices if use_rswa else self.persistent_kv_indices
+        )
+        persistent_kv_num_blocks = (
+            self.persistent_rswa_kv_num_blocks
+            if use_rswa
+            else self.persistent_kv_num_blocks
         )
 
-        offset_tensor = common_attn_metadata.compute_num_computed_tokens()
-        offset_tensor = copy_to_persistent(self.persistent_offset_tensor, offset_tensor)
+        copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
 
-        uses_paged_kv = not isinstance(self.kv_cache_spec, EncoderOnlyAttentionSpec)
+        offset_tensor = common_attn_metadata.compute_num_computed_tokens()
+        copy_to_persistent(self.persistent_offset_tensor, offset_tensor)
+        copy_to_persistent(self.persistent_query_start_loc, query_start_loc)
+        copy_to_persistent(self.persistent_seq_lens, seq_lens)
+
+        rswa_prefix_lens = common_attn_metadata.rswa_prefix_lens
+        if use_rswa and rswa_prefix_lens is not None:
+            assert self.persistent_rswa_prefix_lens is not None
+            copy_to_persistent(self.persistent_rswa_prefix_lens, rswa_prefix_lens)
+            rswa_prefix_lens = self.persistent_rswa_prefix_lens
+
+        uses_paged_kv = self.uses_paged_kv
         logical_mask_mod = (
             bidirectional_mask_mod
             if uses_paged_kv and not common_attn_metadata.causal
             else causal_mask_mod
         )
 
-        out = FlexAttentionMetadata(
+        sliding_window = None
+        if self._uses_full_cudagraphs():
+            if self.custom_logical_mask_mod is not None:
+                logical_mask_mod = self.custom_logical_mask_mod
+            sliding_window = self.sliding_window
+
+        out = self._make_metadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
+            sliding_window=sliding_window,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
-            query_start_loc=query_start_loc,
+            # Mask closures only index active requests, so retain full-capacity
+            # tensor shapes to avoid recompiling when the batch shrinks to one.
+            query_start_loc=self.persistent_query_start_loc,
             query_start_loc_cpu=query_start_loc_cpu,
             max_seq_len=max_seq_len,
-            seq_lens=seq_lens,
+            seq_lens=self.persistent_seq_lens,
             block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
-            use_cascade=use_cascade,
-            common_prefix_len=common_prefix_len,
-            cu_prefix_query_lens=cu_prefix_query_lens,
-            prefix_kv_lens=prefix_kv_lens,
-            suffix_kv_lens=suffix_kv_lens,
             block_size=block_size,
             max_possible_sequence_length=max_possible_seq_len,
             num_reqs=num_reqs,
-            physical_to_logical=inverse_block_table,
+            physical_to_logical=self.persistent_physical_to_logical,
             total_cache_tokens=total_cache_tokens,
-            decode_offset=offset_tensor,
+            decode_offset=self.persistent_offset_tensor,
             num_blocks_per_seq=num_blocks_per_seq,
             uses_paged_kv=uses_paged_kv,
             # FIXME(Isotr0py): direct build has issue to build bidirectional
             # attention block mask for encoder-only models, disable it temporarily.
             # see: https://github.com/vllm-project/vllm/pull/27329#issuecomment-3431484053
             direct_build=self.direct_build and uses_paged_kv,
-            q_block_size=self.q_block_size,
+            q_block_size=q_block_size,
             kv_block_size=self.kv_block_size,
-            persistent_kv_indices=self.persistent_kv_indices,
-            persistent_kv_num_blocks=self.persistent_kv_num_blocks,
+            persistent_kv_indices=persistent_kv_indices,
+            persistent_kv_num_blocks=persistent_kv_num_blocks,
             persistent_doc_ids=self.persistent_doc_ids,
+            mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
+            rswa_prefix_lens=rswa_prefix_lens,
+            rswa_window=self.rswa_window,
         )
 
         # Pre-build block_mask so it is ready before CUDA graph capture.
@@ -961,9 +1159,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 out.block_mask = out.build_block_mask()
 
         return out
-
-    def use_cascade_attention(self, *args, **kwargs) -> bool:
-        return False
 
 
 class FlexAttentionImpl(AttentionImpl):
@@ -1018,7 +1213,6 @@ class FlexAttentionImpl(AttentionImpl):
             )
 
         assert self.num_heads % self.num_kv_heads == 0
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         if kv_sharing_target_layer_name is not None:
             raise NotImplementedError("FlexAttention does not support kv sharing yet.")
@@ -1035,6 +1229,18 @@ class FlexAttentionImpl(AttentionImpl):
             self.block_m = block_m
         if block_n is not None:
             self.block_n = block_n
+
+        # Use the smaller Triton configuration reported for 512-wide heads
+        # on B200 (pytorch/pytorch#160018).
+        self.use_small_encoder_tiles = (
+            attn_type == AttentionType.ENCODER_ONLY
+            and head_size == 512
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        )
+
+        # Optional post-attention epilogue transform
+        self.out_transform = kwargs.get("out_transform")
 
     @staticmethod
     def view_as_4d(tensor: torch.Tensor) -> torch.Tensor:
@@ -1055,7 +1261,8 @@ class FlexAttentionImpl(AttentionImpl):
         if self.attn_type == AttentionType.ENCODER_ONLY:
             return
 
-        key_cache, value_cache = kv_cache.unbind(0)
+        # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         torch.ops._C_cache_ops.reshape_and_cache_flash(
             key,
             value,
@@ -1082,14 +1289,22 @@ class FlexAttentionImpl(AttentionImpl):
         """Forward pass with FLexAttention.
 
         Args:
+            layer: The attention layer, providing the q/k/v quantization scales.
             query: shape = [num_tokens, num_heads, head_size]
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size]
             kv_cache: shape =
-                [2, num_blocks, block_size, num_kv_heads, head_size]
+                [num_blocks, num_kv_heads, block_size, 2 * head_size]
             attn_metadata: Metadata for attention.
+            output: Tensor that the attention result is written into.
+            output_scale: Scale for fused output quantization; not supported
+                by this backend.
+            output_block_scale: Block scale for fused output quantization;
+                not supported by this backend.
+
         Returns:
             shape = [num_tokens, num_heads * head_size]
+
         """
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError(
@@ -1112,6 +1327,14 @@ class FlexAttentionImpl(AttentionImpl):
             if attn_metadata.direct_build:
                 # update mask mod in attention metadata
                 attn_metadata.mask_mod = attn_metadata.get_mask_mod()
+            needs_rebuild_block_mask = True
+
+        if (
+            attn_metadata.mm_prefix_range
+            and attn_metadata.use_mm_prefix != layer.use_mm_prefix
+        ):
+            attn_metadata.use_mm_prefix = layer.use_mm_prefix
+            attn_metadata.mask_mod = attn_metadata.get_mask_mod()
             needs_rebuild_block_mask = True
 
         if self.mm_prefix_range != getattr(attn_metadata, "mm_prefix_range", None):
@@ -1160,9 +1383,11 @@ class FlexAttentionImpl(AttentionImpl):
 
         else:
             assert self.attn_type == AttentionType.DECODER
-            key_cache, value_cache = kv_cache.unbind(0)
+            kv_cache = kv_cache.transpose(1, 2)
+            hs = self.head_size
+            key_cache, value_cache = kv_cache.split(hs, dim=-1)
 
-            # View out the block_size dim
+            # Flatten (num_blocks, block_size) into a single token dim.
             key_cache = key_cache.view(-1, self.num_kv_heads, self.head_size)
             value_cache = value_cache.view(-1, self.num_kv_heads, self.head_size)
             query, key_tensor, value_tensor = map(
@@ -1181,6 +1406,10 @@ class FlexAttentionImpl(AttentionImpl):
         kernel_options = get_kernel_options(
             query, block_m, block_n, attn_metadata.direct_build
         )
+        if self.use_small_encoder_tiles:
+            kernel_options["BLOCK_M"] = min(block_m, 16)
+            kernel_options["BLOCK_N"] = 16
+            kernel_options["num_stages"] = 1
 
         if self.block_m is not None:
             kernel_options["BLOCK_M"] = self.block_m
@@ -1197,7 +1426,12 @@ class FlexAttentionImpl(AttentionImpl):
             self.scale,
             enable_gqa=enable_gqa,
             kernel_options=kernel_options,
+            return_aux=AuxRequest(lse=True) if self.out_transform is not None else None,
         )
+
+        if self.out_transform is not None:
+            out, aux = out
+            out = self.out_transform(out, aux.lse)
 
         # Flex doesn't have an out variant today, rely on epilogue fusion
         out = out.permute(0, 2, 1, 3).squeeze(0)
@@ -1229,7 +1463,7 @@ def get_kernel_options(
 
     if use_direct_build:
         kernel_options["BLOCK_M"] = block_m
-        kernel_options["BLOCK_N"] = block_n
+        kernel_options["BLOCK_N"] = math.gcd(block_n, _MAX_DIRECT_BUILD_BLOCK_N)
         return kernel_options
     else:
         preferred_block = 32 if query.dtype == torch.float32 else 64

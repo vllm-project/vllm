@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
-from typing import TypeAlias
+from typing import Annotated, TypeAlias
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from vllm import PoolingParams
-from vllm.entrypoints.openai.engine.protocol import OpenAIBaseModel, UsageInfo
-from vllm.logger import init_logger
+from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.utils import random_uuid
 
 from ..base.protocol import (
@@ -17,9 +16,8 @@ from ..base.protocol import (
     CompletionRequestMixin,
     FixedMaxLenTokenizeParamsMixin,
     PoolingBasicRequestMixin,
+    reject_removed_pooling_parameters,
 )
-
-logger = init_logger(__name__)
 
 
 class ClassificationCompletionRequest(
@@ -48,9 +46,10 @@ class ClassificationChatRequest(
         )
 
 
-ClassificationRequest: TypeAlias = (
-    ClassificationCompletionRequest | ClassificationChatRequest
-)
+ClassificationRequest: TypeAlias = Annotated[
+    ClassificationCompletionRequest | ClassificationChatRequest,
+    BeforeValidator(reject_removed_pooling_parameters),
+]
 
 
 class ClassificationData(OpenAIBaseModel):

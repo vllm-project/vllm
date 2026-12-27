@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
-from typing import Any, TypeAlias
+from typing import Any
 
 from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
     MoEActivation,
     activation_without_mul,
     apply_moe_activation,
@@ -13,14 +14,14 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+    RoutedScaleMode,
     RoutingMethodType,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.layer import (
-    FusedMoE,
-    FusedMoeWeightScaleSupported,
+    FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
@@ -28,10 +29,17 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEExpertsModular,
     FusedMoEPrepareAndFinalizeModular,
 )
+from vllm.model_executor.layers.fused_moe.routed_experts import (
+    FusedMoeWeightScaleSupported,
+    RoutedExperts,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    MoERunner,
+)
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
 )
@@ -41,10 +49,6 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 from vllm.triton_utils import HAS_TRITON
 
 _config: dict[str, Any] | None = None
-
-
-# Temporary alias for FusedMoE, eventually we be its own class.
-RoutedExperts: TypeAlias = FusedMoE
 
 
 @contextmanager
@@ -61,7 +65,8 @@ def get_config() -> dict[str, Any] | None:
 
 
 __all__ = [
-    "FusedMoE",
+    "ApplyMoEActivationConfig",
+    "FusedMoEFactory",
     "FusedMoERouter",
     "FusedMoEConfig",
     "FusedMoEQuantConfig",
@@ -74,6 +79,8 @@ __all__ = [
     "FusedMoEActivationFormat",
     "FusedMoEPrepareAndFinalizeModular",
     "GateLinear",
+    "MoERunner",
+    "RoutedScaleMode",
     "RoutingMethodType",
     "RoutedExperts",
     "SharedExperts",
@@ -93,7 +100,6 @@ if HAS_TRITON:
         CutlassBatchedExpertsFp8,
         CutlassExpertsFp8,
         CutlassExpertsW4A8Fp8,
-        cutlass_moe_w4a8_fp8,
     )
     from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
         DeepGemmExperts,
@@ -102,7 +108,11 @@ if HAS_TRITON:
         BatchedTritonExperts,
     )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterExperts,
+        AiterFp8BlockExperts,
+        AiterFp8ChannelExperts,
+        AiterFp8TensorExperts,
+        AiterMxfp4Experts,
+        AiterUnquantizedExperts,
     )
     from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
         TritonOrDeepGemmExperts,
@@ -114,7 +124,7 @@ if HAS_TRITON:
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
         XPUExperts,
         XPUExpertsFp8,
-        XPUExpertsMXFp4,
+        XPUExpertsMxFp4,
     )
     from vllm.model_executor.layers.fused_moe.fused_moe import (
         fused_experts,
@@ -128,12 +138,15 @@ if HAS_TRITON:
     )
 
     __all__ += [
-        "AiterExperts",
+        "AiterUnquantizedExperts",
+        "AiterFp8BlockExperts",
+        "AiterFp8TensorExperts",
+        "AiterFp8ChannelExperts",
+        "AiterMxfp4Experts",
         "fused_topk",
         "fused_experts",
         "get_config_file_name",
         "GroupedTopk",
-        "cutlass_moe_w4a8_fp8",
         "CutlassExpertsFp8",
         "CutlassBatchedExpertsFp8",
         "CutlassExpertsW4A8Fp8",
@@ -145,7 +158,9 @@ if HAS_TRITON:
         "TritonOrDeepGemmExperts",
         "XPUExperts",
         "XPUExpertsFp8",
-        "XPUExpertsMXFp4",
+        "XPUExpertsBlockFp8",
+        "XPUExpertsMxFp8",
+        "XPUExpertsMxFp4",
     ]
 else:
     # Some model classes directly use the custom ops. Add placeholders

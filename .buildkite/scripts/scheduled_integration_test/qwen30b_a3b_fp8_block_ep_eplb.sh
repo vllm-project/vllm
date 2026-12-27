@@ -18,9 +18,9 @@ wait_for_server() {
     done'
 }
 
-MODEL="QWen/Qwen3-30B-A3B-FP8"
+MODEL="Qwen/Qwen3-30B-A3B-FP8"
 # Set BACKENDS based on platform
-if command -v rocm-smi &> /dev/null || [[ -d /opt/rocm ]] || [[ -n "${ROCM_PATH:-}" ]]; then
+if command -v amd-smi &> /dev/null || [[ -d /opt/rocm ]] || [[ -n "${ROCM_PATH:-}" ]]; then
   # ROCm platform
   BACKENDS=("allgather_reducescatter")
   # Disable MOE padding for ROCm since it is causing eplb to fail
@@ -28,6 +28,12 @@ if command -v rocm-smi &> /dev/null || [[ -d /opt/rocm ]] || [[ -n "${ROCM_PATH:
 else
   # Non-ROCm platform (CUDA/other)
   BACKENDS=("deepep_high_throughput" "deepep_low_latency")
+  # Single node: DeepEP-LL reaches its EP peers over NVLink, so keep NVSHMEM
+  # off the NICs. Otherwise its IB transport setup can fail (ibv_modify_qp),
+  # e.g. when the GPUs sit on different NUMA sockets, and the server hangs
+  # until the startup timeout. Same settings as tests/kernels/moe/test_moe_layer.py.
+  export NVSHMEM_REMOTE_TRANSPORT=none
+  export NVSHMEM_HCA_LIST=none
 fi
 
 cleanup() {
@@ -48,11 +54,10 @@ for BACK in "${BACKENDS[@]}"; do
     --enforce-eager \
     --enable-eplb \
     --all2all-backend "$BACK" \
-    --eplb-config '{"window_size":10, "step_interval":100, "num_redundant_experts":0, "log_balancedness":true}' \
+    --eplb-config '{"window_size":10, "step_interval":100, "num_redundant_experts":0, "log_balancedness":true, "use_async":false}' \
     --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
     --data-parallel-size "${DATA_PARALLEL_SIZE}" \
     --enable-expert-parallel \
-    --trust-remote-code \
     --max-model-len 2048 \
     --port "$PORT" &
   SERVER_PID=$!

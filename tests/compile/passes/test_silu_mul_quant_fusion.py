@@ -28,11 +28,11 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.kernels.linear import (
-    CutlassFP8ScaledMMLinearKernel,
-    FlashInferFP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    ROCmFP8ScaledMMLinearKernel,
+    CutlassFp8LinearKernel,
+    FlashInferFp8LinearKernel,
+    Fp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
+    ROCmFp8LinearKernel,
 )
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
@@ -60,7 +60,7 @@ class TestSiluMulFp8QuantModel(torch.nn.Module):
     def __init__(
         self,
         hidden_size: int,
-        force_kernel: FP8ScaledMMLinearKernel,
+        force_kernel: type[Fp8LinearKernel],
         dtype: torch.dtype,
         **kwargs,
     ):
@@ -158,13 +158,6 @@ class TestSiluMulGroupFp8QuantModel(torch.nn.Module):
             input_dtype=dtype,
         )
 
-        if not current_platform.is_fp8_fnuz():
-            kernel = self.w8a8_block_fp8_linear.kernel
-            orig_quant = kernel.quant_fp8
-            kernel.quant_fp8 = lambda *a, use_triton=False, **kw: orig_quant(
-                *a, use_triton=True, **kw
-            )
-
         self.enable_silu_mul_custom_op = self.silu_and_mul.enabled()
 
     def forward(self, x):
@@ -175,9 +168,7 @@ class TestSiluMulGroupFp8QuantModel(torch.nn.Module):
     def ops_in_model_before(self):
         return [
             SILU_MUL_OP if self.enable_silu_mul_custom_op else torch.ops.aten.mul,
-            rocm_aiter_ops.get_group_quant_op()
-            if current_platform.is_fp8_fnuz()
-            else torch.ops.vllm.triton_per_token_group_quant_fp8.default,
+            rocm_aiter_ops.get_group_quant_op(),
         ]
 
     def ops_in_model_after(self):
@@ -226,11 +217,11 @@ class TestSiluMulBlockQuantModel(torch.nn.Module):
         return [FUSED_OPS[self.quant_key]]
 
 
-ROCM_KERNELS = [ROCmFP8ScaledMMLinearKernel, PerTensorTorchFP8ScaledMMLinearKernel]
+ROCM_KERNELS = [ROCmFp8LinearKernel, PerTensorTorchFp8LinearKernel]
 CUDA_KERNELS = [
-    FlashInferFP8ScaledMMLinearKernel,
-    CutlassFP8ScaledMMLinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
+    FlashInferFp8LinearKernel,
+    CutlassFp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
 ]
 TEST_KERNELS = ROCM_KERNELS if current_platform.is_rocm() else CUDA_KERNELS
 
@@ -291,7 +282,7 @@ def test_fusion_silu_and_mul_quant(
     ],
     enable_silu_mul_custom_op: bool,
     enable_quant_fp8_custom_op: bool,
-    force_kernel: FP8ScaledMMLinearKernel | None,
+    force_kernel: type[Fp8LinearKernel] | None,
     monkeypatch: pytest.MonkeyPatch,
 ):
     if model_class is TestSiluMulNvfp4QuantModel and not is_nvfp4_supported():
@@ -339,7 +330,10 @@ def test_fusion_silu_and_mul_quant(
         passes = [NoOpEliminationPass(config), *fusion_passes, PostCleanupPass(config)]
         backend = TestBackend(*passes)
         model = model_class(
-            hidden_size=hidden_size, force_kernel=force_kernel, x=x, dtype=dtype
+            hidden_size=hidden_size,
+            force_kernel=force_kernel,
+            x=x,
+            dtype=dtype,
         )
 
         # First dimension dynamic

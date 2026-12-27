@@ -3,8 +3,16 @@
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize as quant_mxfp8,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp8Dynamic,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -27,25 +35,68 @@ class XPUMxFp8LinearKernel(Mxfp8LinearKernel):
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
+    def input_quant_key(self) -> QuantKey | None:
+        return kMxfp8Dynamic
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Checkpoint scale is [N, K//32] (one E8M0 scale per 32 elements).
+        # oneDNN fp8_gemm requires contiguous [K//32, N] layout. Store the
+        # transposed contiguous buffer as a .t() view so that:
+        #   - dequantization consumers still see the checkpoint shape
+        #   - apply_weights recovers the oneDNN layout via .t() at zero cost
         weight_scale = layer.weight_scale.view(torch.float8_e8m0fnu)
-        weight_scale = weight_scale.t().contiguous()
-        replace_parameter(layer, "weight", layer.weight.t())
-        replace_parameter(layer, "weight_scale", weight_scale.data)
+        scale_kn = weight_scale.data.t().contiguous()
+        replace_parameter(layer, "weight_scale", scale_kn.t())
+
+        if getattr(layer, "is_bmm", False):
+            self._prepare_bmm_params(layer, scale_kn)
+
+    def _prepare_bmm_params(
+        self, layer: torch.nn.Module, scale_kn: torch.Tensor
+    ) -> None:
+        """Precompute batched weight and scale for grouped fp8_bmm (e.g. wo_a).
+
+        Splits scale [K//32, N_total] into [G, K//32, N_per_group] and weight
+        [N_total, K] into contiguous [G, K, N_per_group] for batch GEMM.
+        """
+        batch = layer.bmm_batch_size
+        k_blocks, n_blocks = scale_kn.shape
+        layer.bmm_scale = (
+            scale_kn.reshape(k_blocks, batch, n_blocks // batch)
+            .permute(1, 0, 2)
+            .contiguous()
+        )
+        w = layer.weight
+        n_total, k = w.shape
+        layer.bmm_weight = (
+            w.reshape(batch, n_total // batch, k).permute(0, 2, 1).contiguous()
+        )
 
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out_dtype = x.dtype
-        x_fp8, x_scale = quant_mxfp8(x)
-        return torch.ops._xpu_C.fp8_gemm(
+        qa = as_quantized_activation(x, self.input_quant_key())
+        if qa is not None:
+            x_fp8, x_scale = qa.data, qa.scale
+            out_dtype = qa.orig_dtype
+            out_shape = qa.orig_shape[:-1] + (layer.weight.shape[0],)
+        else:
+            assert isinstance(x, torch.Tensor)
+            out_dtype = x.dtype
+            out_shape = x.shape[:-1] + (layer.weight.shape[0],)
+            x_fp8, x_scale = quant_mxfp8(x.reshape(-1, x.shape[-1]))
+        # Weight is [N, K]; .t() gives a [K, N] view without copying.
+        # Scale is stored as [N, K//32]; .t() recovers the contiguous
+        # [K//32, N] buffer that oneDNN expects.
+        out = torch.ops._xpu_C.fp8_gemm(
             x_fp8,
-            layer.weight,
+            layer.weight.t(),
             out_dtype,
             x_scale,
-            layer.weight_scale,
+            layer.weight_scale.t(),
             bias,
         )
+        return out.reshape(out_shape)

@@ -7,6 +7,7 @@ from concurrent.futures.process import ProcessPoolExecutor
 from functools import cache
 from typing import Any
 
+import regex as re
 import torch
 
 
@@ -15,6 +16,17 @@ def cuda_is_initialized() -> bool:
     if not torch.cuda._is_compiled():
         return False
     return torch.cuda.is_initialized()
+
+
+def cuda_is_in_bad_fork() -> bool:
+    """Check if this process was forked from one that had initialized CUDA.
+
+    torch reports CUDA as uninitialized in such a child, yet CUDA cannot be
+    initialized there, nor in any process forked from it.
+    """
+    if not torch.cuda._is_compiled():
+        return False
+    return torch.cuda._is_in_bad_fork()
 
 
 def xpu_is_initialized() -> bool:
@@ -49,9 +61,9 @@ def is_pin_memory_available() -> bool:
 @cache
 def is_uva_available() -> bool:
     """Check if Unified Virtual Addressing (UVA) is available."""
-    # UVA requires pinned memory.
-    # TODO: Add more requirements for UVA if needed.
-    return is_pin_memory_available()
+    from vllm.platforms import current_platform
+
+    return current_platform.is_uva_available()
 
 
 @cache
@@ -60,3 +72,12 @@ def num_compute_units(device_id: int = 0) -> int:
     from vllm.platforms import current_platform
 
     return current_platform.num_compute_units(device_id)
+
+
+@cache
+def get_device_name_as_file_name(device_id: int = 0) -> str:
+    from vllm.platforms import current_platform
+
+    name = current_platform.get_device_name(device_id)
+    name = re.sub(r"[\s/]+", "_", name)
+    return name

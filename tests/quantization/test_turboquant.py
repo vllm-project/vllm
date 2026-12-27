@@ -6,6 +6,7 @@ Run: .venv/bin/python -m pytest tests/quantization/test_turboquant.py -v
 """
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -247,7 +248,7 @@ class TestHybridAttentionIndices:
         mc = self._fake_model_config(text_cfg=cfg)
         assert _get_full_attention_layer_indices(mc) == [2, 4, 5]
 
-    def test_layers_block_type_jamba(self):
+    def test_layers_block_type_zamba2(self):
         from vllm.model_executor.layers.quantization.turboquant.config import (
             _get_full_attention_layer_indices,
         )
@@ -274,6 +275,164 @@ class TestHybridAttentionIndices:
 
         mc = self._fake_model_config()
         assert _get_full_attention_layer_indices(mc) == []
+
+
+class TestTurboQuantKVCacheSpec:
+    @pytest.mark.parametrize("preset", ALL_PRESETS)
+    def test_kv_cache_spec_sets_kv_quant_mode(self, preset):
+        from vllm.model_executor.layers.attention.attention import Attention
+        from vllm.v1.attention.backends.turboquant_attn import (
+            TurboQuantAttentionBackend,
+        )
+        from vllm.v1.kv_cache_interface import AttentionSpec
+
+        layer = SimpleNamespace(
+            attn_type="decoder",
+            kv_cache_dtype=preset,
+            kv_cache_torch_dtype=torch.uint8,
+            head_size=128,
+            head_size_v=128,
+            num_kv_heads=4,
+            sliding_window=None,
+            get_attn_backend=lambda: TurboQuantAttentionBackend,
+        )
+        vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=32))
+
+        # The layer builds an unpacked spec; the worker's spec-collection
+        # loop applies TQ slot packing via the backend's customize_spec hook.
+        layer_config = Attention.get_kv_cache_config(layer, vllm_config)
+        assert layer_config is not None
+        spec = layer_config.spec
+        assert isinstance(spec, AttentionSpec)
+        assert spec.kv_quant_mode.is_turboquant
+        assert spec.state_content_bytes is None
+
+        spec = TurboQuantAttentionBackend.customize_spec(spec)
+        expected_slot = TurboQuantConfig.from_cache_dtype(preset, 128).slot_size_aligned
+        assert spec.state_content_bytes == expected_slot
+
+
+class TestTurboQuantWorkspaceReservation:
+    @staticmethod
+    def _fake_vllm_config(
+        *,
+        max_num_seqs: int = 16,
+        max_num_batched_tokens: int = 4096,
+        enable_chunked_prefill: bool = True,
+        max_model_len: int = 8192,
+        dtype: torch.dtype = torch.float16,
+        max_num_kv_splits: int = 4,
+    ):
+        return SimpleNamespace(
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=max_num_batched_tokens,
+                enable_chunked_prefill=enable_chunked_prefill,
+            ),
+            model_config=SimpleNamespace(
+                max_model_len=max_model_len,
+                dtype=dtype,
+                get_num_attention_heads=lambda parallel_config: 8,
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=2,
+                decode_context_parallel_size=1,
+            ),
+            attention_config=SimpleNamespace(
+                tq_max_kv_splits_for_cuda_graph=max_num_kv_splits
+            ),
+        )
+
+    @staticmethod
+    def _fake_kv_cache_spec():
+        from vllm.v1.kv_cache_interface import AttentionSpec
+
+        return AttentionSpec(
+            block_size=32,
+            num_kv_heads=4,
+            head_size=128,
+            head_size_v=128,
+            dtype=torch.uint8,
+            state_content_bytes=102,
+        )
+
+    def test_metadata_builder_reserves_decode_and_continuation_prefill_workspace(
+        self, monkeypatch
+    ):
+        from vllm.v1.attention.backends import turboquant_attn
+
+        calls = []
+
+        class FakeWorkspaceManager:
+            def get_simultaneous(self, *shapes_and_dtypes):
+                calls.append(shapes_and_dtypes)
+
+        monkeypatch.setattr(
+            turboquant_attn,
+            "current_workspace_manager",
+            lambda: FakeWorkspaceManager(),
+        )
+        monkeypatch.setattr(
+            turboquant_attn,
+            "is_workspace_manager_initialized",
+            lambda: True,
+        )
+
+        turboquant_attn.TurboQuantMetadataBuilder(
+            kv_cache_spec=self._fake_kv_cache_spec(),
+            layer_names=["layers.0.self_attn.attn"],
+            vllm_config=self._fake_vllm_config(),
+            device=torch.device("cuda"),
+        )
+
+        assert calls == [
+            (
+                ((16, 8, 4, 129), torch.float32),
+                ((16, 8, 128), torch.float16),
+                ((16, 8), torch.float32),
+            ),
+            (
+                ((1, 4, 8192, 128), torch.float16),
+                ((1, 4, 8192, 128), torch.float16),
+            ),
+        ]
+
+    def test_metadata_builder_skips_continuation_prefill_when_disabled(
+        self, monkeypatch
+    ):
+        from vllm.v1.attention.backends import turboquant_attn
+
+        calls = []
+
+        class FakeWorkspaceManager:
+            def get_simultaneous(self, *shapes_and_dtypes):
+                calls.append(shapes_and_dtypes)
+
+        monkeypatch.setattr(
+            turboquant_attn,
+            "current_workspace_manager",
+            lambda: FakeWorkspaceManager(),
+        )
+        monkeypatch.setattr(
+            turboquant_attn,
+            "is_workspace_manager_initialized",
+            lambda: True,
+        )
+
+        turboquant_attn.TurboQuantMetadataBuilder(
+            kv_cache_spec=self._fake_kv_cache_spec(),
+            layer_names=["layers.0.self_attn.attn"],
+            vllm_config=self._fake_vllm_config(enable_chunked_prefill=False),
+            device=torch.device("cuda"),
+        )
+
+        assert calls == [
+            (
+                ((16, 8, 4, 129), torch.float32),
+                ((16, 8, 128), torch.float16),
+                ((16, 8), torch.float32),
+            )
+        ]
 
 
 # ============================================================================
@@ -623,3 +782,35 @@ class TestStoreDecodeRoundTrip:
             assert cos_sim > threshold, (
                 f"Preset {preset} head {h}: cosine_sim={cos_sim:.4f} < {threshold}"
             )
+
+    @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
+    def test_soa_store_into_padded_pages(self, preset):
+        """Slot 16 writes block 1 and leaves block 0 and the padding row zero."""
+        from vllm.v1.attention.ops.turboquant_soa import triton_turboquant_store as soa
+
+        cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim=128)
+        device = DEVICE_TYPE
+        storage = torch.zeros(
+            2, 17, 1, cfg.slot_size_aligned, device=device, dtype=torch.uint8
+        )
+        centroids = get_centroids(128, cfg.centroid_bits).to(device)
+        token = torch.arange(128, device=device, dtype=torch.float16).view(1, 1, -1)
+
+        soa.triton_turboquant_store(
+            key=token,
+            value=token,
+            kv_cache=storage[:, :16],
+            slot_mapping=torch.tensor([16], device=device, dtype=torch.int32),
+            PiT=_build_hadamard(128, device),
+            midpoints=(centroids[:-1] + centroids[1:]) / 2,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=cfg.key_fp8,
+            centroids=centroids,
+            norm_correction=cfg.norm_correction,
+        )
+
+        assert not storage[0].any()
+        assert storage[1, 0].any()
+        assert not storage[1, 16].any()

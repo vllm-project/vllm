@@ -1,29 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import defaultdict
-from unittest.mock import MagicMock, patch
+from dataclasses import replace
+from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    make_kv_cache_group_from_specs,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+    TransferJob,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.backends.utils import set_kv_cache_layout
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    GPULoadStoreSpec,
+    LoadStoreSpec,
+    OffloadingManager,
     OffloadingSpec,
+    OffloadingWorker,
+    StoreTrigger,
+    TransferResult,
+)
+from vllm.v1.kv_offload.config import (
+    OffloadingCacheConfig,
+    OffloadingConfig,
+    OffloadingModelConfig,
+    OffloadingParallelConfig,
 )
 
 NUM_BLOCKS = 10
@@ -31,6 +51,7 @@ BLOCK_SIZE = 16
 NUM_KV_HEADS = 4
 HEAD_SIZE = 64
 DTYPE = torch.float16
+DEVICE_TYPE = current_platform.device_type
 
 # Attention backends to test
 ATTN_BACKENDS: list[str] = []
@@ -43,74 +64,157 @@ if current_platform.is_cuda():
     ]
 elif current_platform.is_rocm():
     ATTN_BACKENDS = ["TRITON_ATTN"]
+elif current_platform.is_xpu():
+    ATTN_BACKENDS = ["TRITON_ATTN", "FLASH_ATTN"]
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
-def _allocate_and_reshape_kv_caches(
+def _allocate_kv_caches(
     kv_cache_config: KVCacheConfig,
     attn_groups: list[list],
     device: torch.device,
 ):
-    """
-    Use the real GPUModelRunner allocation and reshape methods to produce
-    kv_caches, just like the model runner does during initialization.
-    """
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    """Allocate kv_caches exactly as the model runner does at startup."""
+    from vllm.v1.worker.utils import allocate_kv_cache
 
-    # Some backends (e.g. FlashAttention) query the KV cache layout during
-    # reshape, which ultimately calls get_current_vllm_config(). Setting
-    # the layout override avoids needing a full VllmConfig context.
-    set_kv_cache_layout("NHD")
-    try:
-        runner = object.__new__(GPUModelRunner)
-        runner.device = device
-        runner.runner_only_attn_layers = set()
-        runner.attn_groups = attn_groups
-        runner.kv_cache_config = kv_cache_config
-        runner.cache_config = MagicMock(cache_dtype="auto")
-        runner.shared_kv_cache_layers = {}
-        runner.model_config = MagicMock()
-        runner.model_config.hf_config.model_type = ""
-        runner.compilation_config = MagicMock(
-            static_forward_context=defaultdict(MagicMock)
-        )
-        runner.kv_caches = []
-
-        kernel_block_sizes = [BLOCK_SIZE] * len(kv_cache_config.kv_cache_groups)
-        return runner.initialize_kv_cache_tensors(kv_cache_config, kernel_block_sizes)
-    finally:
-        set_kv_cache_layout(None)
+    kernel_block_sizes = [BLOCK_SIZE] * len(kv_cache_config.kv_cache_groups)
+    return allocate_kv_cache(
+        kv_cache_config, device, KVCacheLayout.LBNHC, kernel_block_sizes
+    )
 
 
-def _make_mock_layer(backend_cls: type[AttentionBackend]):
-    """
-    Create a mock AttentionLayerBase whose get_attn_backend returns backend_cls.
-    """
-    layer = MagicMock()
-    layer.get_attn_backend.return_value = backend_cls
-    return layer
+def _single_rank_vllm_config(total_kv_heads: int):
+    """A one-rank (TP=1) parallel config, as canonical mappings are derived
+    from it."""
+    vllm_config = MagicMock()
+    parallel_config = vllm_config.parallel_config
+    parallel_config.tensor_parallel_size = 1
+    parallel_config.decode_context_parallel_size = 1
+    parallel_config.prefill_context_parallel_size = 1
+    parallel_config.cp_kv_cache_interleave_size = 1
+    parallel_config.world_size = 1
+    parallel_config.rank = 0
+    vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    return vllm_config
 
 
-def _make_worker(kv_cache_config: KVCacheConfig):
-    """
-    Create an OffloadingConnectorWorker with mocked dependencies.
-    """
+def _make_worker(
+    kv_cache_config: KVCacheConfig,
+    replicated_layout: bool = False,
+    rank: int = 0,
+    canonical_layout: bool = False,
+    config_replicated_layout: bool = True,
+    store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+):
+    """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
     )
 
     spec = MagicMock(spec=OffloadingSpec)
-    spec.kv_cache_config = kv_cache_config
-    spec.vllm_config = MagicMock()
-    spec.get_handlers.return_value = iter([])
+    spec.replicated_layout = replicated_layout
+    spec.async_init = False
+    spec.store_triggers = store_triggers
+    spec.config = MagicMock()
+    spec.config.replicated_layout = replicated_layout and config_replicated_layout
+    spec.config.canonical_layout = canonical_layout
+    spec.config.parallel.rank = rank
+    spec.config.parallel.local_world_size = 4
+    spec.get_worker.return_value = MagicMock()
 
-    worker = OffloadingConnectorWorker(spec=spec)
+    worker = OffloadingConnectorWorker(
+        spec=spec,
+        vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
+        kv_cache_config=kv_cache_config,
+    )
     worker.worker = MagicMock()
 
+    page_size = 128
+    tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
+    worker._kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=page_size)],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size)]
+        ],
+    )
+
     return worker, spec
+
+
+def _store_metadata(
+    job_id: int,
+    *,
+    src_block_id: int = 0,
+    dst_spec: LoadStoreSpec | None = None,
+    jobs_to_flush: set[int] | None = None,
+) -> OffloadingConnectorMetadata:
+    return OffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={
+            job_id: TransferJob(
+                req_id="req",
+                src_spec=GPULoadStoreSpec(
+                    [src_block_id], group_sizes=(1,), block_indices=(0,)
+                ),
+                dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+            )
+        },
+        jobs_to_flush=jobs_to_flush,
+    )
+
+
+def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetadata:
+    return OffloadingConnectorMetadata(
+        load_jobs={
+            job_id: TransferJob(
+                req_id="req",
+                src_spec=LoadStoreSpec(),
+                dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+                sync=sync,
+            )
+        },
+        store_jobs={},
+    )
+
+
+def _empty_metadata() -> OffloadingConnectorMetadata:
+    return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+
+
+def _offloading_config(rank: int = 0) -> OffloadingConfig:
+    return OffloadingConfig(
+        groups=(),
+        worker_kv_bytes_per_block=0,
+        enable_kv_cache_events=False,
+        extra_config={},
+        engine_id="test-engine",
+        model=OffloadingModelConfig(name="test-model", dtype="float16"),
+        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        parallel=OffloadingParallelConfig(
+            rank=rank,
+            world_size=2,
+            local_world_size=2,
+            tp_size=2,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+            data_parallel_index=0,
+            data_parallel_size=1,
+            data_parallel_rank_local=None,
+            is_parallelism_agnostic=False,
+        ),
+    )
+
+
+class BareExternalOffloadingSpec(OffloadingSpec):
+    def get_manager(self, offloading_parent) -> OffloadingManager:
+        raise NotImplementedError
+
+    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        raise NotImplementedError
 
 
 # ---------------------------------------------------------------------------
@@ -118,29 +222,308 @@ def _make_worker(kv_cache_config: KVCacheConfig):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backend", ATTN_BACKENDS)
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.offloading"
-    ".worker.get_layers_from_vllm_config"
+@pytest.mark.parametrize(("rank", "config_replicated"), [(1, True), (4, False)])
+def test_prepare_store_kv_non_writer_marks_completed_without_submit(
+    rank, config_replicated
+):
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        replicated_layout=True,
+        config_replicated_layout=config_replicated,
+        rank=rank,
+    )
+
+    worker.prepare_store_kv(_store_metadata(7))
+    worker.start_kv_transfers(_empty_metadata())
+
+    assert worker._unsubmitted_store_jobs == []
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_not_called()
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {7: 1}
+
+
+@pytest.mark.parametrize(
+    "rank,canonical_layout", [(0, False), (4, False), (0, True), (1, True)]
 )
-def test_register_kv_caches(mock_get_layers, backend):
+def test_prepare_store_kv_writer_submits_store(rank, canonical_layout):
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        replicated_layout=True,
+        rank=rank,
+        canonical_layout=canonical_layout,
+    )
+
+    worker.prepare_store_kv(_store_metadata(8))
+    assert worker.build_connector_worker_meta() is None
+    worker.start_kv_transfers(_empty_metadata())
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+
+
+def test_prepare_store_kv_non_replicated_rank_gt_zero_queues_store():
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        replicated_layout=False,
+        rank=1,
+    )
+
+    worker.prepare_store_kv(_store_metadata(9))
+    assert worker.build_connector_worker_meta() is None
+    assert len(worker._unsubmitted_store_jobs) == 1
+
+    worker.start_kv_transfers(_empty_metadata())
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    assert worker._unsubmitted_store_jobs == []
+
+
+def test_handle_preemptions_non_writer_acks_flushed_store():
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        replicated_layout=True,
+        rank=1,
+    )
+    metadata = _store_metadata(10)
+    metadata.jobs_to_flush = {10}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_not_called()
+    worker.worker.make_compute_wait.assert_called_once_with({10})
+    worker.worker.wait.assert_not_called()
+    assert metadata.store_jobs == {}
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {10: 1}
+
+
+def test_start_kv_transfers_non_writer_still_submits_load():
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        replicated_layout=True,
+        rank=1,
+    )
+
+    worker.start_kv_transfers(_load_metadata(10))
+
+    assert worker.worker is not None
+    worker.worker.submit_load.assert_called_once()
+    assert worker.build_connector_worker_meta() is None
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_load_completion(sync: bool):
+    """Sync loads are submitted expedited and waited on, skip
+    finished_recving, and count as loads."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+
+    worker.start_kv_transfers(_load_metadata(11, sync=sync))
+
+    assert worker.worker is not None
+    worker.worker.submit_load.assert_called_once()
+    expedited = worker.worker.submit_load.call_args.kwargs.get("expedited", False)
+    assert expedited == sync
+    if sync:
+        worker.worker.wait.assert_called_once_with({11})
+    else:
+        worker.worker.wait.assert_not_called()
+
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
+    ]
+    assert worker.get_finished(set()) == (set(), set() if sync else {"req"})
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {11: 1}
+    assert meta.transfer_stats.load.bytes == 64
+    assert meta.transfer_stats.store.is_empty()
+
+
+def _kv_cache_config(num_groups: int) -> KVCacheConfig:
+    return KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[MagicMock() for _ in range(num_groups)],
+    )
+
+
+def _failed(job_id: int) -> list[TransferResult]:
+    return [TransferResult(job_id=job_id, success=False)]
+
+
+def test_failed_store_is_dropped_and_still_completes():
+    """A failed store is a future cache miss, not an error.
+
+    It must still be marked completed, or the scheduler's per-job pending
+    count never reaches zero, and marked failed so it is not published.
+    """
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(11))
+    worker.start_kv_transfers(_empty_metadata())
+    worker.worker.get_finished.return_value = _failed(11)
+
+    finished_sending, finished_recving = worker.get_finished(set())
+
+    assert finished_sending == set()
+    assert finished_recving == set()
+    assert worker.take_failed_recving() == set()
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {11: 1}
+    assert meta.failed_jobs == {11}
+
+
+def test_failed_load_fails_its_request():
+    """A failed load leaves undefined KV in its destination blocks.
+
+    The request is reported as finished, per the base contract, and as failed,
+    which the scheduler handles for any number of KV cache groups.
+    """
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.start_kv_transfers(_load_metadata(12))
+    worker.worker.get_finished.return_value = _failed(12)
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
+    assert worker.get_block_ids_with_load_errors() == set()
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {12: 1}
+    assert meta.failed_jobs == {12}
+
+
+def test_failed_sync_load_raises():
+    """A sync load's request already ran on the KV it was meant to load."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.start_kv_transfers(_load_metadata(13, sync=True))
+    worker.worker.get_finished.return_value = _failed(13)
+
+    with pytest.raises(RuntimeError, match="sync load job 13 failed"):
+        worker.get_finished(set())
+
+
+def test_store_submit_rejected_marks_it_failed():
+    """A direction that stopped taking work must not trip the connector's assert."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(14))
+    worker.worker.submit_store.return_value = False
+
+    worker.start_kv_transfers(_empty_metadata())
+
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {14: 1}
+    assert meta.failed_jobs == {14}
+
+
+def test_async_load_submit_rejected_fails_its_request():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.worker.submit_load.return_value = False
+    worker.worker.get_finished.return_value = []
+
+    worker.start_kv_transfers(_load_metadata(15))
+
+    _, finished_recving = worker.get_finished(set())
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {15: 1}
+    assert meta.failed_jobs == {15}
+
+
+def test_sync_load_submit_rejected_raises():
+    """A sync load's request runs this step, so a rejection must fail loudly."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.worker.submit_load.return_value = False
+
+    with pytest.raises(RuntimeError, match="sync load job 16 failed"):
+        worker.start_kv_transfers(_load_metadata(16, sync=True))
+
+
+def test_fatal_store_is_reported_as_fatal():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(17))
+    worker.start_kv_transfers(_empty_metadata())
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=17, success=False, fatal=True)
+    ]
+
+    worker.get_finished(set())
+
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.failed_jobs == {17}
+    assert meta.fatal_jobs == {17}
+
+
+def test_fatal_load_is_terminal():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.start_kv_transfers(_load_metadata(18))
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=18, success=False, fatal=True)
+    ]
+
+    with pytest.raises(RuntimeError, match="load job 18 failed fatally"):
+        worker.get_finished(set())
+
+
+def test_async_load_failure_with_multiple_groups_uses_failed_recving():
+    worker, _ = _make_worker(_kv_cache_config(2))
+    worker.start_kv_transfers(_load_metadata(20))
+    worker.worker.get_finished.return_value = _failed(20)
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == {"req"}
+    assert worker.get_block_ids_with_load_errors() == set()
+
+
+def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+
+    spec = BareExternalOffloadingSpec(_offloading_config(rank=1))
+
+    OffloadingConnectorWorker(
+        spec=spec,
+        vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
+        kv_cache_config=KVCacheConfig(
+            num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+        ),
+    )
+
+    assert spec.replicated_layout is False
+
+
+@pytest.mark.parametrize("backend", ATTN_BACKENDS)
+def test_register_kv_caches(backend):
     """Test register_kv_caches with multiple groups covering all layer types.
 
     Creates one FullAttention group, one MLA group, one Mamba group, and
     one Mamba-padded group. Each group has GROUP_SIZE layers.
 
-    KVCacheTensors are shared across all groups mirroring the real allocation
-    in kv_cache_utils.py: tensor i is shared by layer i from every group.
-    The padded-mamba group has a different page size so its layers get their
-    own dedicated tensors.
-
-    Uses the real GPUModelRunner.initialize_kv_cache_tensors to produce
-    kv_caches, which automatically applies
-    _update_hybrid_attention_mamba_layout for hybrid models.
+    KVCacheTensors mirror the real allocation in kv_cache_utils.py: each group is one
+    run of the shared allocation starting at offset 0, so layer i of every group
+    aliases the same bytes.
 
     Verifies that the canonicalized CanonicalKVCaches has the correct
     block tensors, tensor_idx references, and page sizes across all groups.
     """
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerBackend,
     )
@@ -159,8 +542,9 @@ def test_register_kv_caches(mock_get_layers, backend):
     ALIGNED_SSM_STATE_SHAPE = (BLOCK_SIZE * NUM_KV_HEADS, HEAD_SIZE)
 
     backend_cls = AttentionBackendEnum[backend].get_class()
+    indexer_backend_cls = cast(type[AttentionBackend], DeepseekV32IndexerBackend)
 
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
@@ -222,28 +606,21 @@ def test_register_kv_caches(mock_get_layers, backend):
         aligned_mamba_layer_names,
     ]
 
-    kv_cache_tensors: list[KVCacheTensor] = []
-    for i in range(GROUP_SIZE):
-        shared_by: list[str] = []
-        for group_layer_names in layer_groups:
-            if len(group_layer_names) > i:
-                shared_by.append(group_layer_names[i])
-        kv_cache_tensors.append(
-            KVCacheTensor(
-                size=PAGE_SIZE_BYTES * NUM_BLOCKS,
-                shared_by=shared_by,
-            )
+    kv_cache_tensors: list[KVCacheTensor] = [
+        KVCacheTensor(
+            size=PAGE_SIZE_BYTES * NUM_BLOCKS * GROUP_SIZE,
+            layers=group_layer_names,
+            layer_stride=PAGE_SIZE_BYTES * NUM_BLOCKS,
+            block_stride=PAGE_SIZE_BYTES,
         )
+        for group_layer_names in layer_groups
+    ]
 
     kv_cache_groups = [
-        KVCacheGroupSpec(layer_names=attn_layer_names, kv_cache_spec=attn_spec),
-        KVCacheGroupSpec(layer_names=mla_layer_names, kv_cache_spec=mla_spec),
-        KVCacheGroupSpec(
-            layer_names=unaligned_mamba_layer_names, kv_cache_spec=unaligned_mamba_spec
-        ),
-        KVCacheGroupSpec(
-            layer_names=aligned_mamba_layer_names, kv_cache_spec=aligned_mamba_spec
-        ),
+        make_kv_cache_group(attn_layer_names, attn_spec),
+        make_kv_cache_group(mla_layer_names, mla_spec),
+        make_kv_cache_group(unaligned_mamba_layer_names, unaligned_mamba_spec),
+        make_kv_cache_group(aligned_mamba_layer_names, aligned_mamba_spec),
     ]
 
     attn_groups = [
@@ -255,19 +632,19 @@ def test_register_kv_caches(mock_get_layers, backend):
                 kv_cache_group_id=0,
             ),
             AttentionGroup(
-                backend=DeepseekV32IndexerBackend,
+                backend=indexer_backend_cls,
                 layer_names=mla_layer_names,
                 kv_cache_spec=mla_spec,
                 kv_cache_group_id=1,
             ),
             AttentionGroup(
-                backend=DeepseekV32IndexerBackend,  # unused for mamba
+                backend=indexer_backend_cls,  # unused for mamba
                 layer_names=unaligned_mamba_layer_names,
                 kv_cache_spec=unaligned_mamba_spec,
                 kv_cache_group_id=2,
             ),
             AttentionGroup(
-                backend=DeepseekV32IndexerBackend,  # unused for mamba
+                backend=indexer_backend_cls,  # unused for mamba
                 layer_names=aligned_mamba_layer_names,
                 kv_cache_spec=aligned_mamba_spec,
                 kv_cache_group_id=3,
@@ -281,23 +658,16 @@ def test_register_kv_caches(mock_get_layers, backend):
         kv_cache_groups=kv_cache_groups,
     )
 
-    kv_caches = _allocate_and_reshape_kv_caches(
+    kv_caches = _allocate_kv_caches(
         kv_cache_config,
         attn_groups,
-        device=torch.device("cuda:0"),
+        device=torch.device(f"{DEVICE_TYPE}:0"),
     )
-
-    mock_layers: dict[str, MagicMock] = {}
-    for layer_name in attn_layer_names:
-        mock_layers[layer_name] = _make_mock_layer(backend_cls)
-    for layer_name in mla_layer_names:
-        mock_layers[layer_name] = _make_mock_layer(DeepseekV32IndexerBackend)
-    mock_get_layers.return_value = mock_layers
 
     worker, spec = _make_worker(kv_cache_config)
     worker.register_kv_caches(kv_caches)
 
-    canonical = spec.get_handlers.call_args[0][0]
+    canonical = spec.get_worker.call_args[0][0]
     assert isinstance(canonical, CanonicalKVCaches)
 
     # -- Expected block tensors ----------------------------------------------
@@ -357,19 +727,178 @@ def test_register_kv_caches(mock_get_layers, backend):
         for actual, expected in zip(actual_refs, exp_refs):
             assert actual.tensor_idx == expected.tensor_idx
             assert actual.page_size_bytes == expected.page_size_bytes
+            # Every layer gets a canonical mapping, certified or opaque
+            assert actual.mapping is not None
+
+
+def test_register_packed_kv_caches_skips_scratch_group():
+    attn_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    page = attn_spec.page_size_bytes
+    layers = ["layer0", "layer1"]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * page * NUM_BLOCKS,
+                layers=layers,
+                layer_stride=page,
+                block_stride=2 * page,
+            )
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(layers, attn_spec),
+            make_kv_cache_group(
+                ["scratch"],
+                AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=DTYPE),
+                CircularBufferManager,
+            ),
+        ],
+    )
+    kv_caches = _allocate_kv_caches(
+        kv_cache_config, [], device=torch.device(f"{DEVICE_TYPE}:0")
+    )
+    worker, spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = spec.get_worker.call_args[0][0]
+    assert len(canonical.tensors) == 1
+    assert canonical.tensors[0].tensor.shape == (NUM_BLOCKS, 2 * page)
+    assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]
+
+
+def test_register_split_padded_pages_raises():
+    """Offloading reads each page's payload from its start, which a padded page
+    split into kernel blocks does not keep: its padding sits after every
+    kernel block."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    unpadded = AttentionSpec(
+        block_size=4 * BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    ).page_size_bytes
+    spec = AttentionSpec(
+        block_size=4 * BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+        page_size_padded=unpadded + 4 * 64,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * NUM_BLOCKS,
+                layers=["layer0"],
+                layer_stride=spec.page_size_bytes * NUM_BLOCKS,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(f"{DEVICE_TYPE}:0"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE],
+    )
+    worker, _ = _make_worker(kv_cache_config)
+    with pytest.raises(NotImplementedError, match="split into kernel blocks"):
+        worker.register_kv_caches(kv_caches)
+
+
+def _assert_registers_whole_blocks(
+    kv_cache_config: KVCacheConfig, layout: KVCacheLayout
+) -> None:
+    """Row b of the registered tensors holds every byte of block b of every
+    layer and nothing else."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), layout, [BLOCK_SIZE]
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    for canonical_tensor in canonical.tensors:
+        canonical_tensor.tensor[3] = 1
+    for cache in kv_caches.values():
+        assert (cache[3] != 0).all()
+        assert not cache[:3].any() and not cache[4:].any()
+
+
+@pytest.mark.parametrize("layout", list(KVCacheLayout))
+def test_register_kv_caches_covers_whole_page(layout):
+    """Registration covers whole blocks whichever dim order the layout uses."""
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    layers = ["layer0", "layer1"]
+    layer_stride, block_stride, *_ = compute_layout_strides(
+        spec, NUM_BLOCKS, len(layers), layout
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layers) * spec.page_size_bytes * NUM_BLOCKS,
+                layers=layers,
+                layer_stride=layer_stride,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec)],
+    )
+    _assert_registers_whole_blocks(kv_cache_config, layout)
+
+
+def test_register_kv_caches_with_block_stride_past_page():
+    """Layers whose block stride is aligned past their page still each own
+    their block slots, so every layer is offloaded, not the first one's slots
+    as if the layers were packed into them."""
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    stride = 3 * spec.page_size_bytes // 2
+    spec = replace(spec, block_stride_alignment=stride)
+    layers = ["layer0", "layer1"]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layers) * stride * NUM_BLOCKS,
+                layers=layers,
+                layer_stride=stride * NUM_BLOCKS,
+                block_stride=stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec)],
+    )
+    _assert_registers_whole_blocks(kv_cache_config, KVCacheLayout.LBNHC)
 
 
 @pytest.mark.parametrize("backend", ATTN_BACKENDS)
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.offloading"
-    ".worker.get_layers_from_vllm_config"
-)
-def test_register_kv_caches_uniform_type(mock_get_layers, backend):
-    """Test register_kv_caches with UniformTypeKVCacheSpecs.
+def test_register_kv_caches_uniform_type(backend):
+    """Test register_kv_caches with a group whose layer layouts differ.
 
     Two attention layers use the same backend but different num_kv_heads,
     giving them different per-layer page sizes. Each has its own
-    KVCacheTensor and are wrapped in a UniformTypeKVCacheSpecs group.
+    KVCacheTensor and they share one KV cache group.
     Verifies that each layer gets the correct tensor_idx and
     page_size_bytes in its block data ref.
     """
@@ -379,13 +908,13 @@ def test_register_kv_caches_uniform_type(mock_get_layers, backend):
 
     layer_a = "model.layers.0.self_attn"
     layer_b = "model.layers.1.self_attn"
-    spec_a = FullAttentionSpec(
+    spec_a = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
         dtype=DTYPE,
     )
-    spec_b = FullAttentionSpec(
+    spec_b = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS * 2,
         head_size=HEAD_SIZE,
@@ -393,28 +922,28 @@ def test_register_kv_caches_uniform_type(mock_get_layers, backend):
     )
     assert spec_a.page_size_bytes != spec_b.page_size_bytes
 
-    uniform_spec = UniformTypeKVCacheSpecs(
-        block_size=BLOCK_SIZE,
-        kv_cache_specs={layer_a: spec_a, layer_b: spec_b},
-    )
-
+    # The group packs its two layers densely, one run each as their pages differ:
+    # layer_a occupies the first page of every block, layer_b the rest.
+    window = spec_a.page_size_bytes + spec_b.page_size_bytes
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=spec_a.page_size_bytes * NUM_BLOCKS,
-                shared_by=[layer_a],
+                size=window * NUM_BLOCKS,
+                layers=[layer_a],
+                layer_stride=spec_a.page_size_bytes * NUM_BLOCKS,
+                block_stride=spec_a.page_size_bytes,
             ),
             KVCacheTensor(
-                size=spec_b.page_size_bytes * NUM_BLOCKS,
-                shared_by=[layer_b],
+                size=window * NUM_BLOCKS,
+                layers=[layer_b],
+                layer_stride=spec_b.page_size_bytes * NUM_BLOCKS,
+                block_stride=spec_b.page_size_bytes,
+                offset=spec_a.page_size_bytes * NUM_BLOCKS,
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=[layer_a, layer_b],
-                kv_cache_spec=uniform_spec,
-            )
+            make_kv_cache_group_from_specs({layer_a: spec_a, layer_b: spec_b})
         ],
     )
 
@@ -435,25 +964,17 @@ def test_register_kv_caches_uniform_type(mock_get_layers, backend):
         ]
     ]
 
-    kv_caches = _allocate_and_reshape_kv_caches(
+    kv_caches = _allocate_kv_caches(
         kv_cache_config,
         attn_groups,
-        device=torch.device("cuda:0"),
+        device=torch.device(f"{DEVICE_TYPE}:0"),
     )
-
-    mock_get_layers.return_value = {
-        layer_a: _make_mock_layer(backend_cls),
-        layer_b: _make_mock_layer(backend_cls),
-    }
 
     worker, spec = _make_worker(kv_cache_config)
     worker.register_kv_caches(kv_caches)
 
-    canonical = spec.get_handlers.call_args[0][0]
+    canonical = spec.get_worker.call_args[0][0]
     assert isinstance(canonical, CanonicalKVCaches)
-
-    unbinds = backend_cls.get_name() in ("FLASH_ATTN", "FLEX_ATTENTION")
-    tensors_per_layer = 2 if unbinds else 1
 
     for block_tensor in canonical.tensors:
         assert block_tensor.tensor.dtype == torch.int8
@@ -461,44 +982,412 @@ def test_register_kv_caches_uniform_type(mock_get_layers, backend):
     # Single group with refs from both layers
     assert len(canonical.group_data_refs) == 1
     group_refs = canonical.group_data_refs[0]
-    assert len(group_refs) == 2 * tensors_per_layer
+    assert len(group_refs) == 2
 
-    if unbinds:
-        half_a = spec_a.page_size_bytes // 2
-        half_b = spec_b.page_size_bytes // 2
+    assert len(canonical.tensors) == 2
+    assert canonical.tensors[0].page_size_bytes == spec_a.page_size_bytes
+    assert canonical.tensors[1].page_size_bytes == spec_b.page_size_bytes
+    assert canonical.tensors[0].tensor.shape == (NUM_BLOCKS, spec_a.page_size_bytes)
+    assert canonical.tensors[1].tensor.shape == (NUM_BLOCKS, spec_b.page_size_bytes)
 
-        assert len(canonical.tensors) == 4
-        assert canonical.tensors[0].page_size_bytes == half_a
-        assert canonical.tensors[1].page_size_bytes == half_a
-        assert canonical.tensors[2].page_size_bytes == half_b
-        assert canonical.tensors[3].page_size_bytes == half_b
-        assert canonical.tensors[0].tensor.shape == (NUM_BLOCKS, half_a)
-        assert canonical.tensors[1].tensor.shape == (NUM_BLOCKS, half_a)
-        assert canonical.tensors[2].tensor.shape == (NUM_BLOCKS, half_b)
-        assert canonical.tensors[3].tensor.shape == (NUM_BLOCKS, half_b)
+    for ref, expected_tensor_idx, expected_spec in (
+        (group_refs[0], 0, spec_a),
+        (group_refs[1], 1, spec_b),
+    ):
+        assert ref.tensor_idx == expected_tensor_idx
+        assert ref.page_size_bytes == expected_spec.page_size_bytes
+        assert ref.mapping is not None
 
-        assert group_refs[0] == CanonicalKVCacheRef(
-            tensor_idx=0, page_size_bytes=half_a
-        )
-        assert group_refs[1] == CanonicalKVCacheRef(
-            tensor_idx=1, page_size_bytes=half_a
-        )
-        assert group_refs[2] == CanonicalKVCacheRef(
-            tensor_idx=2, page_size_bytes=half_b
-        )
-        assert group_refs[3] == CanonicalKVCacheRef(
-            tensor_idx=3, page_size_bytes=half_b
-        )
-    else:
-        assert len(canonical.tensors) == 2
-        assert canonical.tensors[0].page_size_bytes == spec_a.page_size_bytes
-        assert canonical.tensors[1].page_size_bytes == spec_b.page_size_bytes
-        assert canonical.tensors[0].tensor.shape == (NUM_BLOCKS, spec_a.page_size_bytes)
-        assert canonical.tensors[1].tensor.shape == (NUM_BLOCKS, spec_b.page_size_bytes)
+    # Only layer_a matches the model's total KV head count, so layer_b gets an
+    # opaque mapping rather than a certified, parallelism-agnostic one
+    layer_a_mapping = group_refs[0].mapping
+    layer_b_mapping = group_refs[1].mapping
+    assert layer_a_mapping is not None
+    assert layer_b_mapping is not None
+    assert layer_a_mapping.parallelism_agnostic
+    assert not layer_b_mapping.parallelism_agnostic
 
-        assert group_refs[0] == CanonicalKVCacheRef(
-            tensor_idx=0, page_size_bytes=spec_a.page_size_bytes
+
+def _cpu_worker(worker, runtime=None):
+    from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+    from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+
+    endpoint = LocalCPUEndpoint(
+        kv_caches=worker._kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=NUM_BLOCKS,
+        runtime=runtime,
+    )
+    return CPUOffloadingWorker(endpoint=endpoint)
+
+
+def test_make_compute_wait_covers_every_direction_handler():
+    """Store, regular load and expedited load leave the host unblocked."""
+    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker, runtime=MagicMock(spec=DeviceRuntime))
+    handlers = (
+        worker._store_handler,
+        worker._load_handler,
+        worker._expedited_load_handler,
+    )
+    for handler in handlers:
+        handler.make_compute_wait = MagicMock()
+
+    worker.make_compute_wait({3})
+
+    for handler in handlers:
+        handler.make_compute_wait.assert_called_once_with({3})
+
+
+def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _store_metadata(25)
+    metadata.jobs_to_flush = {25}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({25})
+    worker.worker.wait.assert_not_called()
+
+
+def test_the_flush_copy_goes_out_before_the_background_ones():
+    """A flush copy must not queue behind work submitted earlier."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(60))
+    metadata = _store_metadata(61)
+    metadata.jobs_to_flush = {61}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    submitted = [c.args[0] for c in worker.worker.submit_store.call_args_list]
+    assert submitted == [61, 60]
+
+
+def test_no_flush_submits_the_deferred_stores_without_a_wait():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(70))
+    meta = _store_metadata(71)
+
+    worker.handle_preemptions(meta)
+
+    assert worker.worker is not None
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [70]
+    assert list(meta.store_jobs) == [71]
+    worker.worker.make_compute_wait.assert_not_called()
+
+    worker.prepare_store_kv(meta)
+    worker.handle_preemptions(_empty_metadata())
+    assert [c.args[0] for c in worker.worker.submit_store.call_args_list] == [70, 71]
+
+
+def test_a_flushed_load_job_makes_compute_wait():
+    """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.start_kv_transfers(_load_metadata(77))
+    metadata = _empty_metadata()
+    metadata.jobs_to_flush = {77}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({77})
+    worker.worker.wait.assert_not_called()
+
+
+def test_make_compute_wait_covers_only_the_flush_jobs():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(50))
+    metadata = _store_metadata(51)
+    metadata.jobs_to_flush = {51}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({51})
+
+
+@pytest.mark.parametrize(
+    ("jobs_to_flush", "expected"),
+    [
+        ({59, 60, 62}, [("wait", {59}), ("submit", 62), ("wait", {60, 62})]),
+        ({60, 62}, [("submit", 62), ("wait", {60, 62})]),
+        ({58, 60, 62}, [("wait", {58}), ("submit", 62), ("wait", {60, 62})]),
+    ],
+    ids=["async-load", "stores-only", "sync-load"],
+)
+def test_flushed_loads_are_fenced_before_current_stores(
+    jobs_to_flush: set[int], expected: list[tuple[str, object]]
+):
+    """Submit flushed stores in order and leave background stores until last."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit", job_id)) or True
+    )
+    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+        ("wait", set(job_ids))
+    )
+
+    worker.start_kv_transfers(_load_metadata(58, sync=True))
+    worker.start_kv_transfers(_load_metadata(59, sync=False))
+    worker.prepare_store_kv(_store_metadata(60))
+    worker.prepare_store_kv(_store_metadata(61))
+    worker.handle_preemptions(_store_metadata(62, jobs_to_flush=jobs_to_flush))
+
+    assert events == [("submit", 60), *expected, ("submit", 61)]
+
+
+@pytest.mark.parametrize(
+    ("jobs_to_flush", "expected_events"),
+    [
+        ({62}, [("submit_store", 62), ("compute_wait", {62}), ("submit_store", 63)]),
+        (None, [("submit_store", 62), ("submit_store", 63)]),
+    ],
+)
+def test_preemption_stores_submit_in_handle_preemptions(
+    jobs_to_flush: set[int] | None,
+    expected_events: list[tuple[str, object]],
+):
+    worker, _ = _make_worker(
+        _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
+    )
+    events: list[tuple[str, object]] = []
+    assert worker.worker is not None
+    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+        events.append(("submit_store", job_id)) or True
+    )
+    worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
+        ("compute_wait", set(job_ids))
+    )
+
+    meta = _store_metadata(62, jobs_to_flush=jobs_to_flush)
+    meta.store_jobs.update(_store_metadata(63, src_block_id=1).store_jobs)
+
+    worker.handle_preemptions(meta)
+    assert events == expected_events
+    assert meta.store_jobs == {}
+    worker.prepare_store_kv(meta)
+    assert worker._unsubmitted_store_jobs == []
+
+    # Later reuse fences background store 63 once without resubmitting it.
+    events.clear()
+    later = _empty_metadata()
+    later.jobs_to_flush = {63}
+    worker.handle_preemptions(later)
+    assert events == [("compute_wait", {63})]
+
+
+def test_preemption_non_writer_acks_in_handle_preemptions():
+    non_writer, _ = _make_worker(
+        _kv_cache_config(1),
+        replicated_layout=True,
+        rank=1,
+        store_triggers=(StoreTrigger.ON_PREEMPTION,),
+    )
+    meta = _store_metadata(80)
+    non_writer.handle_preemptions(meta)
+    assert non_writer.worker is not None
+    non_writer.worker.submit_store.assert_not_called()
+    assert meta.store_jobs == {}
+    wmeta = non_writer.build_connector_worker_meta()
+    assert wmeta is not None and wmeta.completed_jobs == {80: 1}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_preemption_store_runs_async_and_fences_on_later_reuse():
+    """Flushed urgent stores fence compute before overwrite, and background
+    preemption stores submitted in handle_preemptions() preserve source bytes
+    when fenced on a later step's reuse."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(
+        _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
+    )
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    try:
+        kv_tensor = connector_worker._kv_caches.tensors[0].tensor
+        kv_tensor[1].fill_(33)  # urgent reused block
+        kv_tensor[2].fill_(44)  # background block reused on a later step
+        kv_tensor[3].zero_()
+        kv_tensor[4].zero_()
+
+        metadata = _store_metadata(
+            1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]), jobs_to_flush={1}
         )
-        assert group_refs[1] == CanonicalKVCacheRef(
-            tensor_idx=1, page_size_bytes=spec_b.page_size_bytes
+        metadata.store_jobs.update(
+            _store_metadata(
+                2, src_block_id=2, dst_spec=CPULoadStoreSpec([1])
+            ).store_jobs
         )
+        connector_worker.handle_preemptions(metadata)
+        assert metadata.store_jobs == {}
+
+        # Overwriting urgent block 1 must wait for job 1 via make_compute_wait.
+        kv_tensor[1].fill_(99)
+
+        # Next step reuses background block 2: handle_preemptions() fences job 2.
+        later = _empty_metadata()
+        later.jobs_to_flush = {2}
+        connector_worker.handle_preemptions(later)
+        kv_tensor[2].fill_(88)
+        torch.accelerator.current_stream().synchronize()
+        worker.wait({1, 2})
+        finished = worker.get_finished()
+        assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
+
+        load_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([3, 4], group_sizes=(2,), block_indices=(0,)),
+            connector_worker._kv_caches,
+        )
+        assert worker.submit_load(3, CPULoadStoreSpec([0, 1]), load_ptrs)
+        worker.wait({3})
+        assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 33))
+        assert torch.equal(kv_tensor[4], torch.full_like(kv_tensor[4], 44))
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
+    """A pre-reset deferred store must not overwrite a post-reset flushed store
+    that reuses the same CPU chunk."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    try:
+        kv_tensor = connector_worker._kv_caches.tensors[0].tensor
+        kv_tensor[1].fill_(11)  # stale pre-reset KV
+        kv_tensor[2].fill_(22)  # fresh post-reset KV
+        kv_tensor[3].zero_()
+
+        connector_worker.prepare_store_kv(
+            _store_metadata(1, src_block_id=1, dst_spec=CPULoadStoreSpec([0]))
+        )
+        connector_worker.handle_preemptions(
+            _store_metadata(
+                2,
+                src_block_id=2,
+                dst_spec=CPULoadStoreSpec([0]),
+                jobs_to_flush={1, 2},
+            )
+        )
+        torch.accelerator.current_stream().synchronize()
+
+        finished = worker.get_finished()
+        assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
+
+        load_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([3], group_sizes=(1,), block_indices=(0,)),
+            connector_worker._kv_caches,
+        )
+        assert worker.submit_load(3, CPULoadStoreSpec([0]), load_ptrs)
+        worker.wait({3})
+        assert torch.equal(kv_tensor[3], torch.full_like(kv_tensor[3], 22))
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
+    """A fresh store makes compute wait without blocking the host."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    device_ptrs = resolve_device_pointers(
+        GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+        connector_worker._kv_caches,
+    )
+    assert worker.submit_store(1, device_ptrs, CPULoadStoreSpec([0]))
+
+    worker.make_compute_wait({1})
+    torch.accelerator.current_stream().synchronize()
+
+    finished = worker.get_finished()
+    assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+def test_block_error_recovery_requires_one_full_attention_group():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        _supports_block_error_recovery,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+        SlidingWindowManager,
+    )
+
+    def config(params, count: int = 1):
+        group = SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+        )
+        return SimpleNamespace(kv_cache_groups=[group] * count)
+
+    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
+    assert not _supports_block_error_recovery(
+        config(SlidingWindowManager.Params(sliding_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(SingleTypeKVCacheManager.Params(), count=2)
+    )
+
+
+def test_register_mamba_cache_block_stride_exceeds_page():
+    """Row b of the registered tensors is block b of a Mamba layer whose block
+    stride exceeds its page (e.g. the HiSparse HMA slab rounds its block stride
+    up to whole hot-cache rows), so offloading must address Mamba blocks by
+    stride(0), not by page size."""
+    spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((BLOCK_SIZE * NUM_KV_HEADS, HEAD_SIZE),),
+        dtypes=(DTYPE,),
+    )
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    page = spec.page_size_bytes
+    block_stride = page + 192
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=NUM_BLOCKS * block_stride,
+                layers=["mamba0"],
+                layer_stride=page,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["mamba0"], spec)],
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(f"{DEVICE_TYPE}:0"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE],
+    )
+    cache = kv_caches["mamba0"]
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    assert canonical.tensors
+    for canonical_tensor in canonical.tensors:
+        assert canonical_tensor.tensor.stride(0) == block_stride
+        canonical_tensor.tensor[3] = 1
+    assert (cache[3] != 0).all()
+    assert not cache[:3].any() and not cache[4:].any()
