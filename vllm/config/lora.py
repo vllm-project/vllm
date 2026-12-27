@@ -62,8 +62,9 @@ class LoRAConfig:
     """Maximum number of LoRAs to store in CPU memory. Must be >= than
     `max_loras`."""
     lora_dtype: torch.dtype | LoRADType = "auto"
-    """Data type for LoRA. If auto, will default to base model dtype. On CUDA and
-    ROCm, an explicit value must match the base model dtype."""
+    """Data type for LoRA weights. If "auto", will use the base model data type.
+    On CUDA and ROCm, an explicit float16 or bfloat16 must match the base model
+    data type."""
     target_modules: list[str] | None = None
     """Restrict LoRA to specific module suffixes (e.g., ["o_proj", "qkv_proj"]).
     An explicit list takes precedence over `enable_lora_embedding_modules`."""
