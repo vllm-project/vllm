@@ -210,8 +210,9 @@ def test_hopper_generic_matmul_config_fallback(mock_cuda_capability):
     )
 
 
-def test_sm120_generic_matmul_config_fallback(mock_cuda_capability):
-    mock_cuda_capability(12, 0)
+@pytest.mark.parametrize("minor", [0, 1])
+def test_sm120_generic_matmul_config_fallback(mock_cuda_capability, minor):
+    mock_cuda_capability(12, minor)
     default = {"BLOCK_SIZE_M": 128}
     for m, block_m in (
         (1, 16),
