@@ -43,7 +43,11 @@ from vllm.parser.inkling import (
     inkling_config,
 )
 from vllm.parser.parser_manager import ParserManager
-from vllm.parser.utils import JsonMemberScan, extract_json_member_object
+from vllm.parser.utils import (
+    JsonMemberScan,
+    extract_json_member_object,
+    partial_escape_start,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
 
@@ -402,6 +406,39 @@ class TestIncrementalArgScan:
                 assert ParserEngine._safe_arg_prefix_tail(
                     span, scan.last_colon, scan.last_comma, scan.last_key, None
                 ) == ParserEngine._safe_arg_prefix(span)
+
+    @pytest.mark.parametrize(
+        "text, held",
+        [
+            ("ab", ""),
+            ("ab\\", "\\"),
+            ("ab\\\\", ""),
+            ("ab\\\\\\", "\\"),
+            ("ab\\n", ""),
+            ("ab\\u", "\\u"),
+            ("ab\\u12a", "\\u12a"),
+            ("ab\\u12ab", ""),
+            ("ab\\\\u12", ""),
+            ("ab\\uzz", ""),
+        ],
+    )
+    def test_partial_escape_start(self, text, held):
+        assert text[partial_escape_start(text) :] == held
+
+    def test_open_string_never_streams_part_of_an_escape(
+        self, mock_tokenizer, mock_request
+    ):
+        """Text appended to an open string is held back while an escape is open."""
+        args = '{"s":"a\\"b\\\\c\\u00e9 d\\n"}'
+        text = f'{TOOL_JSON}{{"name":"f","args":{args}}}{END_MESSAGE}'
+        results = _stream(InklingParser(mock_tokenizer), mock_request, text, 1)
+        streamed = ""
+        for delta, _ in results:
+            for call in (delta.tool_calls if delta else None) or []:
+                if call.function and call.function.arguments:
+                    streamed += call.function.arguments
+                    assert streamed == args or json.loads(streamed + '"}')
+        assert streamed == args
 
     def test_string_value_extends_from_its_opening_quote(self):
         scan = JsonMemberScan("args")

@@ -1907,7 +1907,8 @@ class TestSafeArgPrefix:
         """A string value for a key the schema may coerce is withheld with its key."""
         json_str = '{"path": "README.md", "count": "1'
         assert (
-            ParserEngine._safe_arg_prefix(json_str, {"path"}) == '{"path": "README.md"'
+            ParserEngine._safe_arg_prefix(json_str, {"path"})[0]
+            == '{"path": "README.md"'
         )
 
 

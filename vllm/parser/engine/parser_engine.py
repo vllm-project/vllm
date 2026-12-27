@@ -30,7 +30,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.utils import JsonMemberScan
+from vllm.parser.utils import JsonMemberScan, partial_escape_start
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -71,6 +71,7 @@ class ToolCallSlot:
         "_streamed_joined",
         "extend_open_value",
         "open_value_streams",
+        "held_escape",
         "_name_window",
         "_name_parts_seen",
         "_json_name",
@@ -89,6 +90,8 @@ class ToolCallSlot:
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
+        # An unfinished escape of the open string, not streamed yet.
+        self.held_escape: str = ""
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
@@ -481,32 +484,18 @@ class ParserEngine(Parser):
             return (json_str[:last_comma] if last_comma >= 0 else ""), False
 
         escape = False
-        escape_start = -1
-        hex_left = 0
         for i in range(end + 1, len(json_str)):
             c = json_str[i]
-            if hex_left:
-                hex_left -= 1
-                if hex_left == 0:
-                    escape_start = -1
-                continue
             if escape:
                 escape = False
-                if c == "u":
-                    hex_left = 4
-                else:
-                    escape_start = -1
                 continue
             if c == "\\":
                 escape = True
-                escape_start = i
                 continue
             if c == '"':
                 return json_str[:i], True
-        if escape_start >= 0:
-            # Never end on a partial escape: ``\u12`` has no valid completion.
-            return json_str[:escape_start], True
-        return json_str, True
+        # Never end on a partial escape: `\u12` has no valid completion.
+        return json_str[: partial_escape_start(json_str)], True
 
     @staticmethod
     def _streamable_string_keys(properties: dict) -> set[str] | None:
@@ -1248,6 +1237,11 @@ class ParserEngine(Parser):
             if diff is not None:
                 if not diff or not slot.open_value_streams:
                     return None
+                diff = slot.held_escape + diff
+                cut = partial_escape_start(diff)
+                diff, slot.held_escape = diff[:cut], diff[cut:]
+                if not diff:
+                    return None
                 slot.append_streamed(diff)
                 return diff
             slot.extend_open_value = None
@@ -1288,6 +1282,8 @@ class ParserEngine(Parser):
             # Deltas that only extend the open value skip the conversion above.
             slot.extend_open_value = self._new_value_extender(slot)
             slot.open_value_streams = value_streams
+            rest = current_json[len(safe_json) :]
+            slot.held_escape = rest if rest.startswith("\\") else ""
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:

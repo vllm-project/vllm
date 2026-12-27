@@ -70,6 +70,7 @@ def count_history_tool_calls(
 
 
 _JSON_WS = " \t\r\n"
+_HEX_DIGITS = "0123456789abcdefABCDEF"
 
 
 def scan_json_object_end(raw: str, start: int) -> int | None:
@@ -100,6 +101,22 @@ def scan_json_object_end(raw: str, start: int) -> int | None:
             if depth == 0:
                 return i + 1
     return None
+
+
+def partial_escape_start(text: str) -> int:
+    """Return the index where an unfinished JSON escape (`\\` or `\\u12`) at the
+    end of string content *text* starts, or `len(text)` when there is none."""
+    start = text.rfind("\\", max(0, len(text) - 5))
+    if start < 0:
+        return len(text)
+    rest = text[start + 1 :]
+    if rest and (rest[0] != "u" or rest[1:].strip(_HEX_DIGITS)):
+        return len(text)
+    # A backslash that is itself escaped starts nothing.
+    run = start
+    while run > 0 and text[run - 1] == "\\":
+        run -= 1
+    return len(text) if (start - run) % 2 else start
 
 
 def extract_json_member_object(raw: str, key: str) -> str | None:
