@@ -40,8 +40,8 @@ def generate_timeline_plot(
             - prompt_len: Number of prompt tokens
             - output_tokens: Number of output tokens
         output_path: Path where the HTML file will be saved
-        colors: List of colors for ITL categories (default: green, orange, red, black)
-        itl_thresholds: ITL thresholds in seconds (default: [1.0, 4.0, 6.0])
+        colors: Colors for ITL categories (default: green, orange, red)
+        itl_thresholds: ITL thresholds in seconds (default: [0.025, 0.050])
         labels: Labels for ITL categories (default based on thresholds)
 
     """

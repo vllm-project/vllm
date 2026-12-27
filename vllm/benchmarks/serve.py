@@ -2201,6 +2201,15 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     print(redact_sensitive_namespace(args, _SENSITIVE_ARG_FIELDS))
     if args.max_concurrency is not None and args.max_concurrency <= 0:
         raise ValueError("--max-concurrency must be greater than 0")
+    if args.num_warmups < 0:
+        raise ValueError("--num-warmups must be non-negative")
+
+    metadata = {}
+    for item in args.metadata or []:
+        if "=" not in item:
+            raise ValueError("Invalid metadata format. Please use KEY=VALUE format.")
+        key, value = item.split("=", 1)
+        metadata[key.strip()] = value.strip()
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -2214,6 +2223,11 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
             if len(itl_thresholds) != 2:
                 raise ValueError(
                     f"Expected 2 ITL threshold values, got {len(itl_thresholds)}"
+                )
+            low, high = itl_thresholds
+            if not 0 <= low < high < math.inf:
+                raise ValueError(
+                    "Expected two finite, non-negative thresholds in increasing order"
                 )
         except ValueError as e:
             raise ValueError(f"Invalid --timeline-itl-thresholds format: {e}") from e
@@ -2460,15 +2474,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     result_json["num_prompts"] = args.num_prompts
 
     # Metadata
-    if args.metadata:
-        for item in args.metadata:
-            if "=" in item:
-                kvstring = item.split("=", 1)
-                result_json[kvstring[0].strip()] = kvstring[1].strip()
-            else:
-                raise ValueError(
-                    "Invalid metadata format. Please use KEY=VALUE format."
-                )
+    result_json.update(metadata)
 
     # Traffic
     result_json["request_rate"] = (
