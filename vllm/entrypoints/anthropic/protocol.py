@@ -22,6 +22,7 @@ class AnthropicError(BaseModel):
 
     type: str
     message: str
+    details: dict[str, Any] | None = None
 
 
 class AnthropicErrorResponse(BaseModel):
@@ -311,6 +312,10 @@ class AnthropicMessagesRequest(_AnthropicChatTemplateRequest):
     tools: list[AnthropicTool] | None = None
     top_k: int | None = Field(None, le=_INT64_MAX)
     top_p: float | None = None
+    # Anthropic message threads. vLLM does not store conversations, so a
+    # request that asks for a thread is rejected with
+    # `thread_unsupported_request` and the SDK re-sends the full history.
+    thread: dict[str, Any] | None = None
 
     # vLLM-specific fields that are not in Anthropic spec
     mm_payload: MMPayload = Field(
