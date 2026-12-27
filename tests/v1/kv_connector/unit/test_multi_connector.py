@@ -1372,6 +1372,252 @@ def test_default_first_hit_and_async_saves():
     )
 
 
+def test_multi_connector_deduplicates_finished_recving(mc: MultiConnector):
+    # Step 1: Connector 0 completes loading for req-1
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"}
+    )
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults()
+
+    out1 = mc.get_transfer_results(finished_req_ids=set())
+    assert out1.finished_recving == {"req-1"}
+
+    # Step 2: Connector 1 (slower path) completes loading for req-1 later
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults()
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"}
+    )
+
+    out2 = mc.get_transfer_results(finished_req_ids=set())
+    # Should deduplicate and not re-emit req-1
+    assert out2.finished_recving == set()
+
+    # Step 3: Request finishes and retires, cleanup happens
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults()
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults()
+    mc.get_transfer_results(finished_req_ids={"req-1"})
+    assert "req-1" not in mc._completed_recving
+
+
+def test_multi_connector_ignores_failed_recving_after_successful_recving(
+    mc: MultiConnector,
+):
+    # Connector 0 succeeds
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"req-1"}
+    )
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults()
+    out1 = mc.get_transfer_results(finished_req_ids=set())
+    assert out1.finished_recving == {"req-1"}
+
+    # Connector 1 fails later for the same request
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults()
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults(
+        failed_recving={"req-1"}
+    )
+    out2 = mc.get_transfer_results(finished_req_ids=set())
+    # The request already successfully loaded its KV,
+    # so failed_recving should be suppressed.
+    assert out2.failed_recving == set()
+
+
+def test_multi_connector_waits_for_all_children_finished_sending(
+    mc: MultiConnector,
+):
+    # Simulate request with 2 async saves initiated (extra_pending = 1)
+    mc._extra_async_saves["req-1"] = 1
+
+    # Step 1: Child connector 0 finishes sending, but connector 1 is still saving.
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_sending={"req-1"}
+    )
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults()
+
+    out1 = mc.get_transfer_results(finished_req_ids={"req-1"})
+    # First child finished, but waiting for second child ->
+    # finished_sending must be empty
+    assert out1.finished_sending == set()
+    assert "req-1" not in mc._extra_async_saves
+
+    # Step 2: Child connector 1 finishes sending on the next step.
+    mc._connectors[0].get_transfer_results.return_value = KVConnectorTransferResults()
+    mc._connectors[1].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_sending={"req-1"}
+    )
+
+    out2 = mc.get_transfer_results(finished_req_ids={"req-1"})
+    # All children have finished -> request ID must now be emitted
+    assert out2.finished_sending == {"req-1"}
+
+
+@pytest.mark.parametrize("policy", [None, "range_aware"])
+@pytest.mark.cpu_test
+def test_multi_connector_allows_second_load_after_preemption(policy):
+    options = [{"endpoint": 16, "async": True}, {"endpoint": 0, "async": True}]
+    sched_mc = _range_connector(options, policy=policy, role=KVConnectorRole.SCHEDULER)
+    worker_mc = _range_connector(options, policy=policy, role=KVConnectorRole.WORKER)
+
+    req = create_request(num_tokens=48)
+    blocks = KVCacheBlocks(([1, 2],))
+
+    # Load 1 starts on scheduler (connector 0) and reaches worker metadata.
+    num_ext1, is_async1 = sched_mc.get_num_new_matched_tokens(req, 0)
+    assert is_async1
+    assert num_ext1 == 16
+    sched_mc.update_state_after_alloc(req, blocks, num_ext1)
+    meta1 = sched_mc.build_connector_meta(MagicMock())
+    assert isinstance(meta1, MultiKVConnectorMetadata)
+    assert meta1.started_loads == {req.request_id}
+
+    worker_mc.bind_connector_metadata(meta1)
+    worker_mc._connectors[0].completions = KVConnectorTransferResults(
+        finished_recving={req.request_id}
+    )
+    out1 = worker_mc.get_transfer_results(set())
+    assert out1.finished_recving == {req.request_id}
+    assert req.request_id in worker_mc._completed_recving
+    worker_mc._connectors[0].completions = KVConnectorTransferResults()
+
+    # Duplicate completion without a new load is still deduplicated.
+    worker_mc._connectors[0].completions = KVConnectorTransferResults(
+        finished_recving={req.request_id}
+    )
+    assert worker_mc.get_transfer_results(set()).finished_recving == set()
+    worker_mc._connectors[0].completions = KVConnectorTransferResults()
+
+    # Request is preempted and reloads from connector 1 without finished_req_ids.
+    sched_c0, sched_c1 = sched_mc.sub_connectors
+    assert isinstance(sched_c0, RangeTransport)
+    assert isinstance(sched_c1, RangeTransport)
+    sched_c0.options["endpoint"] = 0
+    sched_c1.options["endpoint"] = 48
+
+    blocks2 = KVCacheBlocks(([3, 4, 5],))
+
+    num_ext2, is_async2 = sched_mc.get_num_new_matched_tokens(req, 0)
+    assert is_async2
+    assert num_ext2 == 48
+    sched_mc.update_state_after_alloc(req, blocks2, num_ext2)
+    meta2 = sched_mc.build_connector_meta(MagicMock())
+    assert isinstance(meta2, MultiKVConnectorMetadata)
+    assert meta2.started_loads == {req.request_id}
+
+    worker_mc.bind_connector_metadata(meta2)
+    assert req.request_id not in worker_mc._completed_recving
+
+    worker_mc._connectors[1].completions = KVConnectorTransferResults(
+        finished_recving={req.request_id}
+    )
+    out2 = worker_mc.get_transfer_results(set())
+    assert out2.finished_recving == {req.request_id}
+
+
+@pytest.mark.parametrize("policy", [None, "range_aware"])
+@pytest.mark.cpu_test
+def test_scheduler_preemption_between_loads_allows_second_load(policy):
+    options = [{"endpoint": 16, "async": True}, {"endpoint": 0, "async": True}]
+    config = _range_config(options, policy=policy)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=7,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+                ),
+            )
+        ],
+    )
+    scheduler = create_scheduler(config, num_blocks=7, kv_cache_config=kv_cache_config)
+    worker = MultiConnector(config, KVConnectorRole.WORKER, kv_cache_config)
+    initial_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+
+    req1 = create_request(num_tokens=48, max_tokens=10)
+    req2 = create_request(num_tokens=48, max_tokens=10)
+    scheduler.add_request(req1)
+    scheduler.add_request(req2)
+
+    # Step 1: Both requests start async KV load 1 from connector 0.
+    output1 = scheduler.schedule()
+    assert req1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert output1.kv_connector_metadata is not None
+
+    worker.bind_connector_metadata(output1.kv_connector_metadata)
+    assert isinstance(worker._connectors[0], RangeTransport)
+    worker._connectors[0].completions = KVConnectorTransferResults(
+        finished_recving={req1.request_id, req2.request_id}
+    )
+    xfer1 = worker.get_transfer_results(output1.finished_req_ids)
+    assert xfer1.finished_recving == {req1.request_id, req2.request_id}
+    worker._connectors[0].completions = KVConnectorTransferResults()
+
+    scheduler.update_from_output(
+        output1, create_model_runner_output([], finished_recving=xfer1.finished_recving)
+    )
+    assert req1.request_id in scheduler.finished_recving_kv_req_ids
+    assert req2.request_id in scheduler.finished_recving_kv_req_ids
+
+    # Step 2: Both requests prefill and consume 3 blocks each (6 of 7 usable blocks).
+    output2 = scheduler.schedule()
+    assert req1.status == RequestStatus.RUNNING
+    assert req2.status == RequestStatus.RUNNING
+    scheduler.update_from_output(output2, create_model_runner_output([req1, req2]))
+
+    # Step 3: Decode grows both requests across block boundary; req2 is preempted.
+    output3 = scheduler.schedule()
+    assert req2.status == RequestStatus.PREEMPTED
+    assert req2.request_id not in output3.finished_req_ids
+    scheduler.update_from_output(
+        output3, create_model_runner_output([req1], use_eos=True)
+    )
+    assert req1.is_finished()
+
+    # Switch hit to connector 1 before req2 resumes.
+    assert isinstance(scheduler.connector, MultiConnector)
+    sched_c0, sched_c1 = scheduler.connector.sub_connectors
+    assert isinstance(sched_c0, RangeTransport)
+    assert isinstance(sched_c1, RangeTransport)
+    sched_c0.options["endpoint"] = 0
+    sched_c1.options["endpoint"] = 48
+
+    # Step 4: req2 reloads from connector 1; worker must accept second finished_recving.
+    output4 = scheduler.schedule()
+    assert req2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert output4.kv_connector_metadata is not None
+
+    worker.bind_connector_metadata(output4.kv_connector_metadata)
+    assert isinstance(worker._connectors[1], RangeTransport)
+    worker._connectors[1].completions = KVConnectorTransferResults(
+        finished_recving={req2.request_id}
+    )
+    xfer4 = worker.get_transfer_results(output4.finished_req_ids)
+    assert req2.request_id in xfer4.finished_recving
+    worker._connectors[1].completions = KVConnectorTransferResults()
+
+    scheduler.update_from_output(
+        output4, create_model_runner_output([], finished_recving=xfer4.finished_recving)
+    )
+    assert req2.request_id in scheduler.finished_recving_kv_req_ids
+
+    # Step 5: req2 finishes cleanly and frees all KV blocks.
+    output5 = scheduler.schedule()
+    assert req2.status == RequestStatus.RUNNING
+    scheduler.update_from_output(
+        output5, create_model_runner_output([req2], use_eos=True)
+    )
+    assert req2.is_finished()
+
+    output6 = scheduler.schedule()
+    worker.bind_connector_metadata(output6.kv_connector_metadata)
+    worker.get_transfer_results(output6.finished_req_ids)
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+        == initial_free_blocks
+    )
+
+
 # Helper function to compare directories recursively
 def _compare_directories(dir1: Path, dir2: Path) -> bool:
     """Compares two directories recursively for identical content."""

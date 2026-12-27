@@ -92,6 +92,7 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
     metadata: tuple[KVConnectorMetadata, ...]
     extra_async_saves: dict[str, int] | None = None
     pending_async_loads: dict[str, tuple[int, ...]] | None = None
+    started_loads: set[str] | None = None
 
 
 @dataclass
@@ -266,6 +267,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._async_load_connectors_to_send: dict[str, tuple[int, ...]] = {}
         self._async_load_progress: dict[str, AsyncLoadProgress] = {}
 
+        # Requests whose external load completed on the worker; deduplicates
+        # repeat finished_recving / stale failed_recving notices across
+        # sub-connectors or steps. Cleared when a request finishes or when
+        # the scheduler starts a new load for it (e.g. after preemption).
+        self._completed_recving: set[str] = set()
+        self._started_loads: set[str] = set()
+
         # Keeps track of *additional* remaining async saves (beyond 1) to be
         # finished per request. Propagated from scheduler to worker side via
         # the connector metadata.
@@ -428,6 +436,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
         if connector_metadata.extra_async_saves:
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
+        if connector_metadata.started_loads:
+            # A resumed request (e.g. after preemption) may legitimately reload
+            # from another sub-connector; allow its new completion through.
+            self._completed_recving.difference_update(connector_metadata.started_loads)
         if self._range_load and connector_metadata.pending_async_loads:
             self._async_load_progress.update(
                 {
@@ -544,8 +556,30 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             results.kv_checksums.update(child_results.kv_checksums)
             results.failed_sync_recving.update(child_results.failed_sync_recving)
             if not self._range_load:
-                results.finished_recving.update(child_results.finished_recving)
-                results.failed_recving.update(child_results.failed_recving)
+                # Check failed_recving before recording finished_recving from
+                # this same connector so a failing load reported alongside
+                # finished_recving is preserved while post-completion failures
+                # from slower connectors remain suppressed.
+                for req_id in child_results.failed_recving:
+                    if req_id not in self._completed_recving:
+                        results.failed_recving.add(req_id)
+                    else:
+                        logger.debug(
+                            "Ignoring failed_recving for %s from %s as load already "
+                            "completed",
+                            req_id,
+                            c.__class__.__name__,
+                        )
+                for req_id in child_results.finished_recving:
+                    if req_id not in self._completed_recving:
+                        self._completed_recving.add(req_id)
+                        results.finished_recving.add(req_id)
+                    else:
+                        logger.debug(
+                            "Ignoring duplicate finished_recving for %s from %s",
+                            req_id,
+                            c.__class__.__name__,
+                        )
             else:
                 for req_id in child_results.failed_recving:
                     progress = self._async_load_progress.get(req_id)
@@ -562,10 +596,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         progress.unfinished_connector_indices.remove(i)
                         if progress.unfinished_connector_indices:
                             continue
-                        if progress.has_error:
-                            results.failed_recving.add(req_id)
                         if progress.request_finished:
                             completed_loads.append(req_id)
+                    if req_id in self._completed_recving:
+                        logger.debug(
+                            "Ignoring duplicate finished_recving for %s from %s",
+                            req_id,
+                            c.__class__.__name__,
+                        )
+                        continue
+                    self._completed_recving.add(req_id)
+                    if progress is not None:
+                        if progress.has_error:
+                            results.failed_recving.add(req_id)
                     elif req_id in child_results.failed_recving:
                         results.failed_recving.add(req_id)
                     results.finished_recving.add(req_id)
@@ -585,6 +628,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Keep completed entries through this poll to suppress duplicate notices.
         for req_id in completed_loads:
             del self._async_load_progress[req_id]
+        for req_id in finished_req_ids:
+            self._completed_recving.discard(req_id)
         return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -942,6 +987,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 self._load_plans[req_id] = plan
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices
+                    self._started_loads.add(req_id)
                 assignments = {a.connector_index: a for a in plan.assignments}
             else:
                 assignments = {}
@@ -960,6 +1006,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         chosen_connector = self._requests_to_connector.get(req_id, -1)
+        if num_external_tokens > 0 and chosen_connector >= 0:
+            self._started_loads.add(req_id)
         for i, c in enumerate(self._connectors):
             if i == chosen_connector:
                 # Forward call to the chosen connector (if any).
@@ -989,6 +1037,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._range_load and self._async_load_connectors_to_send:
             metadata.pending_async_loads = self._async_load_connectors_to_send
             self._async_load_connectors_to_send = {}
+        if self._started_loads:
+            metadata.started_loads = self._started_loads
+            self._started_loads = set()
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -1080,6 +1131,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if async_saves > 1:
             self._extra_async_saves[request.request_id] = async_saves - 1
 
+        self._completed_recving.discard(request.request_id)
+        self._started_loads.discard(request.request_id)
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
         self._async_load_connectors_to_send.pop(request.request_id, None)
@@ -1254,5 +1307,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def reset_cache(self) -> bool:
+        self._completed_recving.clear()
+        self._started_loads.clear()
         results = [c.reset_cache() is not False for c in self._connectors]
         return all(results)
