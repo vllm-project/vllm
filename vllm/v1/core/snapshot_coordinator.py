@@ -56,6 +56,12 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         self.lookup_groups = full + limited
         # A longer full-attention match tells prefill where to save window state.
         self._detect_shared_prefix = bool(full and limited)
+        # Like block-based caching, don't retain decode windows. Offloading would
+        # copy them to CPU, where they push out prompt windows.
+        # TODO: Keep them on GPU and have the connectors skip them.
+        self._retain_prompt_only = self.retention_interval == 0 and any(
+            g.manager_cls.sliding_window_reach(g.manager_config) for g in limited
+        )
         # Per request, how far we have checked completed tokens for snapshots.
         self._snapshot_cursor: dict[str, int] = {}
 
@@ -98,13 +104,16 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         )
         if request.shared_prefix_boundary:
             boundaries = (*boundaries, request.shared_prefix_boundary)
-        if self.retention_interval == 0:
-            # Keep each window completed during decode.
-            step = self.scheduler_block_size
-            start = max(start, request.num_prompt_tokens)
-        else:
-            step = self.retention_interval or self.hit_granularity
-        return (*boundaries, *range(round_down(start, step), end + step, step))
+        if not self._retain_prompt_only:
+            if self.retention_interval == 0:
+                # Keep each state completed during decode.
+                step = self.scheduler_block_size
+                start = max(start, request.num_prompt_tokens)
+            else:
+                step = self.retention_interval or self.hit_granularity
+            steps = range(round_down(start, step), end + step, step)
+            boundaries = (*boundaries, *steps)
+        return boundaries
 
     def cache_blocks(
         self,

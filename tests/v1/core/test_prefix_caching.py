@@ -9079,14 +9079,10 @@ def test_insert_snapshot_after_losing_draft_block():
 
 
 @pytest.mark.parametrize("group", ["sliding_window", "dflash"])
-@pytest.mark.parametrize(
-    "enable_snapshot_cache,computed,expected",
-    [(False, 48, 16), (False, 49, 16), (True, 47, 32), (True, 48, 48)],
-)
-def test_deferred_free_caches_decode_window(
-    group, enable_snapshot_cache, computed, expected
-):
-    """Opt-out retains the prompt only. Snapshots include scheduled decode blocks."""
+@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+@pytest.mark.parametrize("computed", [48, 49])
+def test_sparse_retention_skips_decode_windows(group, enable_snapshot_cache, computed):
+    """Only prompt windows are retained, with or without snapshots."""
     manager = _make_hybrid_manager(
         ["full", group],
         retention_interval=0,
@@ -9105,4 +9101,4 @@ def test_deferred_free_caches_decode_window(
     request.status = RequestStatus.FINISHED_STOPPED
     manager.free_blocks(manager.pop_blocks_for_free(request))
     probe = make_request("next", list(range(49)), 16, sha256)
-    assert manager.get_computed_blocks(probe)[1] == expected
+    assert manager.get_computed_blocks(probe)[1] == 16
