@@ -19,31 +19,17 @@ if current_platform.is_cuda():
 else:
     _flashmla_C_AVAILABLE = False
 
-if current_platform.is_cuda():
-    try:
-        import vllm._flashmla_extension_C  # noqa: F401
-
-        _flashmla_extension_C_AVAILABLE = True
-    except ImportError:
-        _flashmla_extension_C_AVAILABLE = False
-else:
-    _flashmla_extension_C_AVAILABLE = False
-
 
 def _is_flashmla_available() -> tuple[bool, str | None]:
-    if not _flashmla_C_AVAILABLE:
-        missing = "vllm._flashmla_C"
-    elif not _flashmla_extension_C_AVAILABLE:
-        missing = "vllm._flashmla_extension_C"
-    else:
+    if _flashmla_C_AVAILABLE:
         return True, None
 
     return (
         False,
         (
-            f"{missing} could not be loaded. Building FlashMLA from source requires "
-            "CUDA Toolkit 12.9 or newer and a supported GPU architecture in "
-            "TORCH_CUDA_ARCH_LIST."
+            "vllm._flashmla_C could not be loaded. Building FlashMLA from source "
+            "requires CUDA Toolkit 12.9 or newer and a supported GPU architecture "
+            "in TORCH_CUDA_ARCH_LIST."
         ),
     )
 
