@@ -56,11 +56,13 @@ class Targets:
     by storage and by name. Writes name their tensor, for readable plans and
     tests; `by_name` looks it up."""
 
-    def __init__(self, model: torch.nn.Module):
+    def __init__(self, model: torch.nn.Module, *, layerwise: bool = False):
         self.by_storage: dict[int, Target] = {}
         self.by_name: dict[tuple[str, str], Target] = {}
         for name, t in loadable_tensors(model):
-            if hasattr(t, "_ckpt"):
+            # Layerwise models have no _ckpt tags. Guard live destinations
+            # during a filter-only trace too, including constant writes.
+            if layerwise or hasattr(t, "_ckpt"):
                 module, _, key = name.rpartition(".")
                 target = Target(module, key, t, t.storage_offset() * t.dtype.itemsize)
                 # writes into a storage are labelled with its first target

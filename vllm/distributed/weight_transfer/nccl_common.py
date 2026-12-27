@@ -111,9 +111,9 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     """Write received tensors or sparse patches of the target model through a
     load plan built from `metadata` at the first weight update (see
     `NCCLTrainerInitInfo.use_load_plan` and
-    `SparseNCCLTrainerInitInfo.use_load_plan`). The server must reload directly
-    (the default with weight updates) and run without EPLB; init refuses
-    otherwise."""
+    `SparseNCCLTrainerInitInfo.use_load_plan`). Plans require direct reload and
+    no EPLB, except that sparse NCCL can use checkpoint boxes for filtering
+    on compatible layerwise models."""
     metadata: list[tuple[str, str, list[int]]] | None = None
     """(name, dtype name, shape) of every tensor the trainer sends; required
     with `use_load_plan`."""

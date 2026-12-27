@@ -20,7 +20,10 @@ import torch
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-    from vllm.model_executor.model_loader.reload import SparsePlan
+    from vllm.model_executor.model_loader.reload.plan import (
+        SparseFilterPlan,
+        SparsePlan,
+    )
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
@@ -88,8 +91,9 @@ class SparseNCCLTrainerInitInfo(TrainerInitInfo):
     master_port: int
     world_size: int
     use_load_plan: bool = False
-    """Scatter patches straight into live weights through a load plan instead of
-    NaN staging through `load_weights`; requires `metadata`."""
+    """Use `metadata` to plan sparse updates. Scatter directly on direct-reload
+    models, or filter checkpoint coordinates before native loading on compatible
+    layerwise models."""
     metadata: Sequence[ParamMeta] | None = None
     """Checkpoint parameter metadata `(name, dtype, shape)` sent to the workers
     at init when `use_load_plan` is enabled."""
@@ -177,7 +181,7 @@ class SparseNCCLWeightTransferEngine(
         # built from it at the first update.
         self._plan_manifest: Manifest | None = None
         self._plan_metadata: list[ParamMeta] | None = None
-        self._plan: SparsePlan | None = None
+        self._plan: SparsePlan | SparseFilterPlan | None = None
 
     def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
         return worker_init_process_group(init_info, self.parallel_config)
@@ -185,6 +189,10 @@ class SparseNCCLWeightTransferEngine(
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize the NCCL process group with the trainer."""
         from vllm.model_executor.model_loader.reload import check_sparse_plannable
+        from vllm.model_executor.model_loader.reload.direct import (
+            direct_reload_refusal,
+            reloads_directly,
+        )
 
         self.shutdown()
         self.model_update_group = self._init_process_group(init_info)
@@ -197,7 +205,25 @@ class SparseNCCLWeightTransferEngine(
                         "Sparse NCCL weight transfer: use_load_plan needs the "
                         "trainer's metadata in the init info"
                     )
-                check_sparse_plannable(self._default_model)
+                if not reloads_directly(self._default_model):
+                    if self.parallel_config.enable_elastic_ep:
+                        raise RuntimeError("sparse filter plan: unsupported elastic EP")
+                    if self.parallel_config.enable_eplb:
+                        raise RuntimeError("sparse filter plan: unsupported EPLB")
+                    if self.vllm_config.lora_config is not None:
+                        raise RuntimeError("sparse filter plan: unsupported LoRA")
+                    if self.vllm_config.quant_config is not None:
+                        raise RuntimeError(
+                            "sparse filter plan: unsupported quantization"
+                        )
+                    if reason := direct_reload_refusal(self.vllm_config):
+                        raise RuntimeError(f"sparse load plan: unsupported {reason}")
+                    fmt = self.vllm_config.load_config.load_format
+                    if fmt in ("ipc_cache", "model_share"):
+                        raise RuntimeError(
+                            f"sparse load plan: {fmt} can load pre-processed weights"
+                        )
+                check_sparse_plannable(self._default_model, allow_layerwise=True)
                 self._plan_metadata = parse_metadata(init_info.metadata)
             except Exception:
                 self.shutdown()
@@ -215,11 +241,19 @@ class SparseNCCLWeightTransferEngine(
             and self._plan is None
             and self.model is self._default_model
         ):
-            from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+            from vllm.model_executor.model_loader.reload.direct import reloads_directly
+            from vllm.model_executor.model_loader.reload.plan import (
+                SparseFilterPlan,
+                SparsePlan,
+                plan_loads,
+            )
 
             try:
-                plan = plan_loads(self.model, self._plan_metadata, in_place=True)
-                self._plan = SparsePlan(plan)
+                if reloads_directly(self.model):
+                    plan = plan_loads(self.model, self._plan_metadata, in_place=True)
+                    self._plan = SparsePlan(plan)
+                else:
+                    self._plan = SparseFilterPlan(self.model, self._plan_metadata)
             except Exception as e:
                 self._plan_metadata = self._plan_manifest = None
                 e.add_note(
@@ -315,8 +349,14 @@ class SparseNCCLWeightTransferEngine(
                     if plan is None:
                         load_checkpoint_weight_patches(self.model, patches)
                     else:
-                        numels = [math.prod(p.shape) for p in patches]
-                        validate_sparse_batch(indices, received, counts, numels)
+                        from vllm.model_executor.model_loader.reload.plan import (
+                            SparseFilterPlan,
+                        )
+
+                        # The filter plan validates through the native loader.
+                        if not isinstance(plan, SparseFilterPlan):
+                            numels = [math.prod(p.shape) for p in patches]
+                            validate_sparse_batch(indices, received, counts, numels)
                         plan.apply(self.model, patches)
                 except Exception as e:
                     # Otherwise the traceback keeps the batch's tensors alive.

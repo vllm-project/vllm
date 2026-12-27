@@ -322,7 +322,16 @@ for patches in patch_chunks:
 client.finish_weight_update()
 ```
 
-Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. By default, checkpoint application uses `O(N)` NaN staging through the native loader; pass `use_load_plan=True` with checkpoint `metadata` on `SparseNCCLTrainerInitInfo` to build a `LoadPlan` once at the first update and scatter received entries directly into live rank-local storage (skipping foreign EP experts and other PP stages without staging full checkpoint tensors). It requires direct reload without EPLB and the constraints in the warning above. The caller owns export/diff state and restart or reseed after a partial failure.
+Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. By default, checkpoint application uses `O(N)` NaN staging through the native loader. The caller owns export/diff state and restart or reseed after a partial failure.
+
+Pass `use_load_plan=True` with checkpoint `metadata` on `SparseNCCLTrainerInitInfo` to trace the loader once at the first update. Each rank still receives and validates the entire batch.
+
+- With direct reload, the plan scatters entries into live rank-local storage.
+- With layerwise reload (for example, `VLLM_RELOAD_MODE=layerwise`) and compatible cold-start metadata, the plan drops unneeded names and keeps only indices inside this rank's checkpoint slices before calling the native loader. A retained tensor still needs full-shape NaN staging. Untraceable names pass through in full.
+
+Filtering helps most when entire tensors can be skipped. If every tensor has updates on every rank, compacting the indices can add time and temporary memory.
+
+Both paths require stable ownership, no EPLB and the layout constraints in the warning above. Layerwise filtering also excludes elastic EP, LoRA, weight offloading and loaders that can start from preprocessed weights (`ipc_cache` and `model_share`). A failed trace raises an error.
 
 [`rlhf_sparse_nccl.py`](../../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
 

@@ -16,7 +16,8 @@ The plan holds for every later update of the same model.
 
 `load_planned` loads full checkpoint tensors through `get_dest`; the NCCL
 engine uses it. `SparsePlan` scatters sparse patches into the same
-destinations (sparse NCCL). `get_boxes` (with `get_dest`) is for engines
+destinations. `SparseFilterPlan` uses only source boxes for sparse NCCL
+on layerwise models. `get_boxes` (with `get_dest`) is for engines
 that send or read only the slices a rank needs (sharded RDT, NCCL M2N).
 """
 
@@ -27,6 +28,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import accumulate
 from math import prod
 from typing import TYPE_CHECKING
 
@@ -42,6 +44,7 @@ from vllm.model_executor.utils import storage_view
 from .bake import Copy, Targets, Traced, trace_loads
 from .direct import (
     check_checkpoint_layout_kept,
+    check_layerwise_layout_kept,
     direct_reload_active,
     mark_loaded,
     reloads_directly,
@@ -65,6 +68,7 @@ logger = init_logger(__name__)
 __all__ = [
     "Box",
     "LoadPlan",
+    "SparseFilterPlan",
     "SparsePlan",
     "check_plannable",
     "check_sparse_plannable",
@@ -148,6 +152,22 @@ def plan_loads(
                 "load plan: call plan_loads between start_reload and finish_reload; "
                 "the plan takes its layout from what the direct reload restored"
             )
+    t0 = time.perf_counter()
+    targets = Targets(model)
+    entries = _trace_entries(model, metadata, targets)
+    dests = {
+        name: tuple((w.src, _dest(targets, w, e.dtype)) for w in e.writes)
+        for name, e in entries.items()
+        if e.writes is not None
+    }
+    plan = LoadPlan(entries=entries, dests=dests)
+    _report(plan, time.perf_counter() - t0)
+    return plan
+
+
+def _trace_entries(
+    model: torch.nn.Module, metadata: "Iterable[ParamMeta]", targets: Targets
+) -> dict[str, Entry]:
     metas: dict[str, ParamMeta] = {}
     for meta in metadata:
         if meta.name in metas:
@@ -157,8 +177,6 @@ def plan_loads(
     # checkpoint names minus `is_unused_checkpoint_weight` and
     # VLLM_DIRECT_RELOAD_EXCLUDE_REGEX) is missing from `metas`.
 
-    t0 = time.perf_counter()
-    targets = Targets(model)
     # the trace loads nothing: keep it out of the update's completeness record
     loaded = model.__dict__.pop("_loaded_params", None)
     try:
@@ -175,15 +193,7 @@ def plan_loads(
         )
     for name, reason in _overlaps(traced, targets).items():
         traced.reasons.setdefault(name, reason)
-    entries = {name: _entry(meta, traced, targets) for name, meta in metas.items()}
-    dests = {
-        name: tuple((w.src, _dest(targets, w, e.dtype)) for w in e.writes)
-        for name, e in entries.items()
-        if e.writes is not None
-    }
-    plan = LoadPlan(entries=entries, dests=dests)
-    _report(plan, time.perf_counter() - t0)
-    return plan
+    return {name: _entry(meta, traced, targets) for name, meta in metas.items()}
 
 
 def load_planned(
@@ -245,6 +255,100 @@ def _copy_all(batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]) -
 
 
 _SCATTER_CHUNK = 1 << 22  # patch elements mapped at once
+
+
+class SparseFilterPlan:
+    """Keep only checkpoint boxes. The native loader owns all actual writes."""
+
+    def __init__(self, model: torch.nn.Module, metadata: "Iterable[ParamMeta]"):
+        check_sparse_plannable(model, allow_layerwise=True)
+        targets = Targets(model, layerwise=not reloads_directly(model))
+        entries = _trace_entries(model, metadata, targets)
+        self.boxes = {name: e.boxes for name, e in entries.items()}
+        logger.info(
+            "Sparse load plan: filtering patches before native loading "
+            "(%d of %d names unneeded on this rank)",
+            sum(b is None for b in self.boxes.values()),
+            len(self.boxes),
+        )
+
+    def apply(
+        self, model: torch.nn.Module, patches: Iterable[CheckpointWeightPatch]
+    ) -> None:
+        """Use the native loader for both batch validation and installation."""
+        load_checkpoint_weight_patches(model, patches, sparse_filter=self._filter)
+
+    def _filter(
+        self, patches: list[CheckpointWeightPatch]
+    ) -> list[CheckpointWeightPatch]:
+        # Nonzero synchronizes on CUDA. Batch names with the same slice
+        # (e.g. projections in different layers) and restore input order.
+        groups: dict[tuple, list[int]] = defaultdict(list)
+        local: list[CheckpointWeightPatch] = []
+        for patch in patches:
+            boxes = self.boxes[patch.name]
+            if not boxes or not patch.values.numel():
+                continue
+            # Untraceable loaders also have a full box: keep the entire patch.
+            if tuple((0, n) for n in patch.shape) not in boxes:
+                groups[patch.shape, boxes, patch.dtype].append(len(local))
+            local.append(patch)
+        for (_, boxes, _), positions in groups.items():
+            _filter_group(local, positions, boxes)
+        return [p for p in local if p.values.numel()]
+
+
+def _filter_group(
+    patches: list[CheckpointWeightPatch], positions: list[int], boxes: tuple[Box, ...]
+) -> None:
+    """Compact equal slices together. Release scratch before NaN staging."""
+    group = [patches[i] for i in positions]
+    indices = group[0].indices
+    assert indices is not None
+    if len(group) > 1:
+        indices = torch.cat([p.indices for p in group if p.indices is not None])
+    keep = _keep_indices(indices, group[0].shape, boxes)
+    if keep.numel() == indices.numel():
+        return
+    if not keep.numel():
+        for i in positions:
+            patches[i] = patches[i]._replace(
+                indices=indices[:0], values=group[0].values[:0]
+            )
+        return
+    values = group[0].values
+    splits = []
+    if len(group) > 1:
+        # keep is sorted by original position, even for unsorted updates.
+        ends = list(accumulate(p.values.numel() for p in group[:-1]))
+        splits = torch.searchsorted(keep, keep.new_tensor(ends)).tolist()
+        values = torch.cat([p.values for p in group])
+    for i, idx, val in zip(
+        positions,
+        indices.index_select(0, keep).tensor_split(splits),
+        values.index_select(0, keep).tensor_split(splits),
+        strict=True,
+    ):
+        patches[i] = patches[i]._replace(indices=idx, values=val)
+
+
+def _keep_indices(
+    indices: torch.Tensor, shape: tuple[int, ...], boxes: tuple[Box, ...]
+) -> torch.Tensor:
+    """Positions inside the union of partial boxes, in original patch order."""
+    parts = [_merge_box(shape, box) for box in boxes]
+    wide = prod(shape) >= 2**31
+    masks = []
+    for chunk in indices.split(_SCATTER_CHUNK):
+        index = chunk.long() if wide else chunk
+        masks.append(
+            functools.reduce(
+                operator.or_,
+                (_inside(_unravel(index, s), s, b) for s, b in parts),
+            )
+        )
+    mask = masks[0] if len(masks) == 1 else torch.cat(masks)
+    return mask.nonzero().squeeze(1)
 
 
 class SparsePlan:
@@ -338,12 +442,7 @@ class SparsePlan:
             )
         if box != tuple((0, n) for n in shape):  # keep what lands in the box
             coords = _unravel(index, shape)
-            inside = [
-                (c >= a) & (c < b)
-                for c, (a, b), n in zip(coords, box, shape)
-                if (a, b) != (0, n)
-            ]
-            keep = functools.reduce(operator.and_, inside).nonzero().squeeze(1)
+            keep = _inside(coords, shape, box).nonzero().squeeze(1)
             index = None  # row-major position in the box
             for c, (a, b) in zip(coords, box):
                 c = c[keep] - a if a else c[keep]
@@ -355,6 +454,20 @@ class SparsePlan:
             offset = (c * s if s != 1 else c) + offset
         flat = self._flat[key]
         flat.index_copy_(0, offset, values.to(flat.dtype))
+
+
+def _inside(
+    coords: list[torch.Tensor], shape: tuple[int, ...], box: Box
+) -> torch.Tensor:
+    """Membership in a non-full checkpoint box."""
+    return functools.reduce(
+        operator.and_,
+        (
+            (c >= a) & (c < b)
+            for c, (a, b), n in zip(coords, box, shape)
+            if (a, b) != (0, n)
+        ),
+    )
 
 
 def _unravel(index: torch.Tensor, shape: tuple[int, ...]) -> list[torch.Tensor]:
@@ -393,7 +506,7 @@ def _merge_strided(shape: tuple[int, ...], stride: tuple[int, ...]) -> tuple:
 
 
 def check_plannable(model: torch.nn.Module) -> None:
-    """Refuse a configuration no load plan supports: a reload mode other than
+    """Refuse a configuration a destination plan cannot use: a reload mode other than
     direct, EPLB, and online quantization (its loaders quantize what they
     load). Reads only configuration, so an engine can call it
     before `start_reload` changes the model. Direct reload's own refusals
@@ -408,6 +521,10 @@ def check_plannable(model: torch.nn.Module) -> None:
             "load plan: requires direct reload; this rank reloads layerwise "
             "(see its startup log)"
         )
+    _check_plan_modules(model)
+
+
+def _check_plan_modules(model: torch.nn.Module) -> None:
     for name, module in model.named_modules():
         moe_config = getattr(module, "moe_config", None)
         parallel = getattr(moe_config, "moe_parallel_config", None)
@@ -417,14 +534,16 @@ def check_plannable(model: torch.nn.Module) -> None:
             raise RuntimeError(f"load plan: online quantization ({name})")
 
 
-def check_sparse_plannable(model: torch.nn.Module) -> None:
+def check_sparse_plannable(
+    model: torch.nn.Module, *, allow_layerwise: bool = False
+) -> None:
     """Refuse a model whose live tensors are not its checkpoint bytes, beyond
     `check_plannable`: post-load processing changed a layout or loader
     attribute, quantized, or repacked MoE weights, so sparse writes would land
-    wrong.
+    wrong. Only a filter-only plan can use layerwise reload metadata.
 
     Raises:
-        RuntimeError: the model cannot take sparse in-place writes.
+        RuntimeError: the model cannot use the requested sparse plan.
 
     """
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
@@ -439,8 +558,12 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
         UnquantizedEmbeddingMethod,
     )
 
-    check_plannable(model)
-    check_checkpoint_layout_kept(model)
+    if allow_layerwise and not reloads_directly(model):
+        _check_plan_modules(model)
+        check_layerwise_layout_kept(model)
+    else:
+        check_plannable(model)
+        check_checkpoint_layout_kept(model)
     # These repack, reorder or pad expert weights after loading.
     repacked = {
         UnquantizedMoeBackend.FLASHINFER_TRTLLM,

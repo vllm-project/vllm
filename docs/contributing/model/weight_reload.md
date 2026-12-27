@@ -164,13 +164,17 @@ slice-only. The first update logs
 fallbacks grouped by reason; every name and its reason is logged at debug.
 Check that log when you add a model or change a loader.
 
-`check_plannable` refuses a configuration no plan supports, before the first
+`check_plannable` refuses configurations that cannot use a direct plan before the first
 update: a rank that reloads layerwise (see
 [Known Limitations](../../training/weight_updates/direct_reload.md#known-limitations)),
 EPLB, and online quantization (layers that quantize on load). The engine
 raises at init. Instead, use the NCCL engine without `use_load_plan`, which
 sends every tensor through `load_weights` (with EPLB, see the
 [known limitation](../../training/weight_updates/direct_reload.md#known-limitations)).
+
+[Sparse NCCL](../../training/weight_updates/engines/nccl.md#sparse-nccl) can
+also use the traced checkpoint slices for filtering on compatible layerwise
+models. In that case, the native loader still applies the retained patches.
 
 Not yet supported on main: several checkpoint tensors that view one fused
 storage (the sparse-attention indexer's `wk` and `weights_proj`). The plan

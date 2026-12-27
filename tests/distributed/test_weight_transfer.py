@@ -495,6 +495,97 @@ def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
     assert engine.model_update_group is None
 
 
+@pytest.mark.parametrize(
+    "bad_indices,bad_values",
+    [([4], [1.0]), ([1], [float("nan")]), ([1, 1], [2.0, 3.0])],
+)
+def test_sparse_nccl_layerwise_plan_validates_remote_patches(
+    monkeypatch, default_vllm_config, bad_indices, bad_values
+):
+    """Validate skipped patches before writing and drain the remaining broadcasts."""
+    import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+            self.names = []
+
+        def load_weights(self, weights):
+            for name, weight in weights:
+                self.names.append(name)
+                if name == "local":
+                    self.weight.copy_(weight[2:])
+
+    # The second update has a bad remote patch after a valid local patch.
+    wire = iter(
+        tensor
+        for ids, values in [
+            ([0, 2], [1.0, 7.0]),
+            ([3, *bad_indices], [8.0, *bad_values]),
+            ([2], [9.0]),
+        ]
+        for tensor in (torch.tensor(ids, dtype=torch.int32), torch.tensor(values))
+    )
+
+    class Wire:
+        device = torch.device("cpu")
+
+        def broadcast(self, tensor, **kwargs):
+            tensor.copy_(next(wire))
+
+        def destroy(self):
+            pass
+
+    monkeypatch.setattr(sparse, "worker_init_process_group", lambda *_: Wire())
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_: None)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
+    model = Model()
+    record_metadata_for_reloading(model)
+    engine = SparseNCCLWeightTransferEngine(
+        WeightTransferConfig(backend="sparse_nccl"),
+        default_vllm_config,
+        torch.device("cpu"),
+        model,
+    )
+    names = ["remote", "local"]
+    engine.init_transfer_engine(
+        NCCLWeightTransferInitInfo(
+            master_address="127.0.0.1",
+            master_port=12345,
+            rank_offset=1,
+            world_size=2,
+            use_load_plan=True,
+            metadata=[(n, "float32", [4]) for n in names],
+        )
+    )
+    info = SparseNCCLWeightTransferUpdateInfo(
+        names=names,
+        dtype_names=["float32"] * 2,
+        shapes=[[4], [4]],
+        num_updates_list=[1, 1],
+        wire_batch_bytes=16,
+    )
+    engine.start_weight_update()
+    engine.receive_weights(info)
+    engine.finish_weight_update()
+    engine.start_weight_update()
+    invalid = SparseNCCLWeightTransferUpdateInfo(
+        names=["local", "remote", "local"],
+        dtype_names=["float32"] * 3,
+        shapes=[[4]] * 3,
+        num_updates_list=[1, len(bad_indices), 1],
+        wire_batch_bytes=8 * (1 + len(bad_indices)),
+    )
+    with pytest.raises(ValueError, match="Sparse checkpoint patches"):
+        engine.receive_weights(invalid)
+    assert next(wire, None) is None  # drained the last local batch after failure
+    assert model.names == ["remote", "local", "local"]  # trace once, load only local
+    assert model.weight.tolist() == [7, 0]
+    engine.shutdown()
+
+
 def test_nccl_update_must_match_the_load_plan_manifest():
     manifest = build_manifest(
         [ParamMeta("w", torch.float32, (4,)), ParamMeta("v", torch.float32, (4,))]
