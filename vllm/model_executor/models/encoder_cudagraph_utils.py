@@ -16,6 +16,22 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
 )
 
 
+def get_capture_grid_thw(
+    token_budget: int, max_batch_size: int, merge_size: int, max_width: int
+) -> list[list[int]]:
+    """Split `token_budget` exactly into `(t, h, w)` items one merged row high.
+
+    A replay runs every captured patch, so rounding the budget up slows down
+    every request. `max_width` is the widest row, in patches, that the vision
+    tower supports, usually the size of its rotary table.
+    """
+    num_rows = max(max_batch_size, cdiv(token_budget, max_width // merge_size))
+    tokens, extra = divmod(token_budget, num_rows)
+    return [
+        [1, merge_size, (tokens + (i < extra)) * merge_size] for i in range(num_rows)
+    ]
+
+
 class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     """Encoder CUDA graph support for Qwen2-VL-style vision towers.
 
@@ -106,12 +122,12 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         m = self.visual.spatial_merge_size
-        # A replay runs every captured patch, so split the budget exactly, into
-        # rows no wider than the tower's rotary table.
-        max_row_tokens = self.visual.rotary_pos_emb.max_position_embeddings // m
-        num_rows = max(max_batch_size, cdiv(token_budget, max_row_tokens))
-        tokens, extra = divmod(token_budget, num_rows)
-        grid_config = [[1, m, (tokens + (i < extra)) * m] for i in range(num_rows)]
+        grid_config = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            m,
+            self.visual.rotary_pos_emb.max_position_embeddings,
+        )
 
         # Overwritten on replay; uint8 when normalization is fused on-device.
         patch_embed = self.visual.patch_embed

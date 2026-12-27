@@ -92,7 +92,10 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
-from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
+from .encoder_cudagraph_utils import (
+    Qwen2VLEncoderCudaGraphMixin,
+    get_capture_grid_thw,
+)
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle,
@@ -1760,39 +1763,12 @@ class Qwen2_5_VLForConditionalGeneration(
         max_window_seqs_per_batch = self.visual.get_encoder_cudagraph_max_window_seqs(
             token_budget, max_batch_size, max_frames_per_batch
         )
-        # Use ceil here (not floor) so total captured capacity is never smaller
-        # than token_budget when token_budget is not divisible by max_batch_size
-        # (e.g., 324 budget with max_batch_size=8). Floor under-allocates
-        # input_buffer and can fail replay copy for valid single-item batches.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-
-        frames_per_item = max_frames_per_batch // max_batch_size
-        if frames_per_item > 1:
-            # Build the capture grid using a video-format layout so that
-            # cu_seqlens is sized for video replays from the start.
-            # cu_seqlens has one entry per attention sequence (one per frame),
-            # so using T > 1 per item makes the buffer large enough without
-            # relying solely on padding.
-            # Ceiling ensures frames_per_item * tokens_per_frame >= per_mm_item_output
-            # so the pixel_values buffer covers any valid single-item replay.
-            tokens_per_frame = (
-                per_mm_item_output + frames_per_item - 1
-            ) // frames_per_item
-            # Video-format grid_config (T=frames_per_item).
-            grid_config = [
-                [
-                    frames_per_item,
-                    spatial_merge_size,
-                    tokens_per_frame * spatial_merge_size,
-                ]
-                for _ in range(max_batch_size)
-            ]
-        else:
-            # Image-format grid_config (T=1).
-            grid_config = [
-                [1, spatial_merge_size, per_mm_item_output * spatial_merge_size]
-                for _ in range(max_batch_size)
-            ]
+        grid_config = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            spatial_merge_size,
+            self.visual.rotary_pos_emb.max_position_embeddings,
+        )
 
         # Create dummy pixel_values; uint8 when normalization is fused
         # on-device. Contents are overwritten before every replay.

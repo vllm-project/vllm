@@ -29,6 +29,7 @@ from vllm.model_executor.models.encoder_cudagraph_utils import (
     Qwen2VLEncoderCudaGraphMixin,
 )
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
+from vllm.model_executor.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import (
     EncoderCudaGraphManager,
@@ -1189,6 +1190,9 @@ class _StubQwen2VLVisual:
     )
     input_norm = SimpleNamespace(input_dtype=None)
     rotary_pos_emb = SimpleNamespace(max_position_embeddings=8192)
+    # Read only by the Qwen2.5-VL override.
+    window_size, patch_size = 16, 2
+    get_encoder_cudagraph_max_window_seqs = MagicMock()
 
     def __init__(self):
         self.metadata_calls: list[tuple[list[list[int]], dict[str, Any]]] = []
@@ -1212,6 +1216,12 @@ class _Qwen2VLHost(Qwen2VLEncoderCudaGraphMixin):
 
     def get_max_frames_per_video(self) -> int:
         return 3
+
+
+class _Qwen2_5_VLHost(_Qwen2VLHost):
+    prepare_encoder_cudagraph_capture_inputs = (
+        Qwen2_5_VLForConditionalGeneration.prepare_encoder_cudagraph_capture_inputs
+    )
 
 
 @pytest.mark.parametrize(
@@ -1251,6 +1261,7 @@ class TestQwen2VLEncoderCudaGraphMixin:
         assert empty["video_grid_thw"] == []
         assert empty["pixel_values_videos"].shape == (0, 1)
 
+    @pytest.mark.parametrize("host_cls", [_Qwen2VLHost, _Qwen2_5_VLHost])
     @pytest.mark.parametrize(
         ("token_budget", "max_batch_size", "max_frames_per_batch", "widths"),
         [
@@ -1262,9 +1273,9 @@ class TestQwen2VLEncoderCudaGraphMixin:
         ],
     )
     def test_capture_buffers_match_budget(
-        self, token_budget, max_batch_size, max_frames_per_batch, widths
+        self, host_cls, token_budget, max_batch_size, max_frames_per_batch, widths
     ):
-        host = _Qwen2VLHost()
+        host = host_cls()
         values = host.prepare_encoder_cudagraph_capture_inputs(
             token_budget=token_budget,
             max_batch_size=max_batch_size,
