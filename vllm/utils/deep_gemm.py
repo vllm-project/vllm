@@ -273,7 +273,7 @@ def _import_deep_gemm():
     """
     # DeepGEMM reads its JIT cache directory once, on the first call that needs
     # its runtime (`set_pdl` is one), so set the default before any call.
-    if not os.environ.get("DG_JIT_CACHE_DIR"):
+    if not os.environ.get("DG_JIT_CACHE_DIR", os.environ.get("DJ_JIT_CACHE_DIR")):
         os.environ["DG_JIT_CACHE_DIR"] = os.path.join(envs.VLLM_CACHE_ROOT, "deep_gemm")
 
     # 1. Try the external (pip-installed) package first.

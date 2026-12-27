@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
-import sys
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -106,26 +103,3 @@ def test_deep_gemm_needs_nvcc_13_on_sm12x(
     _set_capability(monkeypatch, *capability)
     _make_nvcc(default_cuda_home, release)
     assert dg.is_deep_gemm_supported() is supported
-
-
-def test_jit_cache_dir_is_set_before_first_deep_gemm_call(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    """DeepGEMM reads the variable once, on its first runtime call (`set_pdl`)."""
-    seen: list[str | None] = []
-    fake = SimpleNamespace(
-        __name__="deep_gemm",
-        set_pdl=lambda _: seen.append(os.environ.get("DG_JIT_CACHE_DIR")),
-    )
-    monkeypatch.setitem(sys.modules, "deep_gemm", fake)
-    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
-    monkeypatch.setenv("DG_JIT_CACHE_DIR", "")
-    monkeypatch.setattr(dg, "_pdl_configured", False)
-    monkeypatch.setattr(dg.torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(dg.current_platform, "is_arch_support_pdl", lambda: True)
-    dg._import_deep_gemm.cache_clear()
-    try:
-        dg._maybe_configure_pdl()
-    finally:
-        dg._import_deep_gemm.cache_clear()
-    assert seen == [str(tmp_path / "deep_gemm")]

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_NVFP4,
 )
 from vllm.model_executor.warmup import deep_gemm_warmup
+from vllm.utils.deep_gemm import is_deep_gemm_supported
 
 
 def _block_fp8_layer(n: int, k: int, scale_name: str = "weight_scale"):
@@ -446,3 +447,23 @@ def test_count_warmup_iterations_counts_each_fp8_einsum_shape_once(
     model = SimpleNamespace(modules=lambda: iter(layers))
 
     assert deep_gemm_warmup._count_warmup_iterations(model, 3) == 3
+
+
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires DeepGEMM kernels")
+def test_kernels_are_compiled_into_vllm_cache_root(
+    vllm_runner, monkeypatch, tmp_path
+) -> None:
+    """A restart that keeps only `VLLM_CACHE_ROOT` finds its kernels again."""
+    for name in ("DG_JIT_CACHE_DIR", "DJ_JIT_CACHE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        quantization="fp8_per_block",
+        linear_backend="deep_gemm",
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        enforce_eager=True,
+    ):
+        assert list(tmp_path.glob("deep_gemm/**/*.cubin"))
