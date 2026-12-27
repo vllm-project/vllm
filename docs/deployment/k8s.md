@@ -499,7 +499,7 @@ For production deployments, vLLM can drain in-flight requests before it exits, s
 
 When the vLLM process receives `SIGTERM` (sent by Kubernetes when a pod terminates):
 
-1. The server stops taking new requests. On a single API server, a request that still reaches it during the drain fails with HTTP 500 before any generation starts.
+1. The server stops taking new requests. A request that still reaches it during the drain fails, so clients should retry it on another replica.
 1. In-flight requests keep running until they finish, for at most `--shutdown-timeout` seconds.
 1. The engine and the server exit.
 
@@ -512,7 +512,7 @@ Enable drain shutdown by setting `--shutdown-timeout` to a non-zero value:
 | `--shutdown-timeout=0`       | Yes     | Immediate shutdown: in-flight requests are aborted on `SIGTERM`         |
 | `--shutdown-timeout=SECONDS` |         | Drain shutdown: wait up to SECONDS for in-flight requests to complete   |
 
-With `--shutdown-timeout=0`, an aborted request ends with `finish_reason` set to `"abort"` (followed by `data: [DONE]` when streaming) if the abort reaches the client before the engine process exits; otherwise the connection closes mid-response. Clients should treat either outcome as an incomplete answer rather than a finished one.
+With `--shutdown-timeout=0`, clients of in-flight requests may see `finish_reason` set to `"abort"`, an error, or a connection that closes mid-response. Treat any of these as an incomplete answer rather than a finished one.
 
 ### Example Deployment
 
@@ -551,7 +551,7 @@ spec:
 
 - **Pre-stop hook**: Kubernetes removes a terminating pod from the Service endpoints at the same time as it starts terminating the containers, and the removal takes a few seconds to reach every node. The `preStop` sleep delays `SIGTERM` until then. The readiness probe does not shorten this: a terminating pod is already marked not ready, whatever the probe reports. A value of 15 seconds is typically sufficient.
 
-- **Proxies and retries**: The `preStop` sleep keeps new connections away from a draining pod, but a proxy can still send requests over keep-alive connections it opened earlier. By default, proxies such as nginx and Istio do not retry a POST that fails with HTTP 500. If you enable retries for these requests, the same setting also retries genuine server errors.
+- **Proxies and retries**: The `preStop` sleep keeps new connections away from a draining pod, but a proxy can still send requests over keep-alive connections it opened earlier. Depending on the vLLM version and frontend, such a request gets an HTTP 5xx error or a refused or closed connection. Configure the proxy to retry these on another replica; nginx, for example, does not retry a POST by default. Retrying on 5xx also retries genuine server errors.
 
 - **Choosing a timeout**: Pick a value that covers most of your requests, for example the p99 of `vllm:e2e_request_latency_seconds` from `/metrics`. As a rough guide, 40 seconds is enough to generate about 2000 tokens at 50 tokens/s per request. Increase `--shutdown-timeout`, and `terminationGracePeriodSeconds` with it, for workloads with longer requests.
 
