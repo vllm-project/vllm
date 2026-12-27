@@ -45,6 +45,8 @@ class PCPBatchMetadata:
     global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    # Maximum number of request segments over all PCP ranks, at least one.
+    max_num_segments: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -696,6 +698,7 @@ class PCPManager:
                     local_to_global_batch_req_idx_np
                 ],
                 dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+                max_num_segments=max(1, max(map(len, segments_by_rank))),
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
