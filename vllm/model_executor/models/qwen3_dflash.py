@@ -612,6 +612,7 @@ class DFlashQwen3Model(nn.Module):
         vllm_config: VllmConfig,
         start_layer_id: int = 0,
         prefix: str = "",
+        skip_embed_tokens_init: bool = False,
     ) -> None:
         super().__init__()
         # derived from the weights after loading, refilled in place on reloads
@@ -643,10 +644,14 @@ class DFlashQwen3Model(nn.Module):
 
         current_vllm_config = get_current_vllm_config()
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
+        self.embed_tokens = (
+            None
+            if skip_embed_tokens_init
+            else VocabParallelEmbedding(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )
         )
 
         # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
@@ -699,6 +704,7 @@ class DFlashQwen3Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # A shared target embedding may be wider (Ergo embeds in fp32).
+        assert self.embed_tokens is not None
         embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
             # Replace masked slots with the dedicated mask embedding.
