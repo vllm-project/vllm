@@ -24,10 +24,11 @@ The caches and the threshold's counts start empty, and a threshold fills the tie
 several times slower than `store all`. `--window 1200 inf` takes the first 20 minutes as
 a warm-up, replayed but not counted (the synthetic trace is shorter than that).
 
-`--storage-tier` puts a storage tier behind the CPU tier, through vLLM's own
-`TieringOffloadingManager`. Every block stored in the CPU tier also goes to storage,
-which never evicts. `TieringOffloadingSpec` does not accept `store_threshold`, so that
-row shows what the option would do there.
+`--storage-tokens` puts a storage tier of that size behind the CPU tier, through vLLM's
+own `TieringOffloadingManager`. Every block stored in the CPU tier also goes to storage,
+which evicts the block that was written or loaded longest ago; `inf` never evicts.
+`TieringOffloadingSpec` does not accept `store_threshold`, so that row shows what the
+option would do there.
 
 Any JSONL trace works if each request has a `timestamp`, an `input_length` and
 `hash_ids`. The defaults fit the Mooncake traces. The four Qwen-Bailian ones (Git LFS
@@ -84,14 +85,16 @@ SCHEDULE_END = ScheduleEndContext(
 
 
 class StorageTier(SecondaryTierManager):
-    """Storage that never evicts and finishes every transfer at once."""
+    """An LRU of blocks that finishes every transfer at once."""
 
     medium = Medium.STORAGE
 
-    def __init__(self, parent_ctx: ParentContext) -> None:
+    def __init__(self, parent_ctx: ParentContext, max_blocks: float) -> None:
         offloading_spec: Any = None  # only tiers that move bytes read it
         super().__init__(offloading_spec, parent_ctx, tier_type="storage")
-        self.keys: set[OffloadKey] = set()
+        self.max_blocks = max_blocks
+        self.keys: OrderedDict[OffloadKey, None] = OrderedDict()
+        self.written = 0
         self.results: list[JobResult] = []
 
     def lookup(
@@ -102,12 +105,23 @@ class StorageTier(SecondaryTierManager):
         ]
 
     def submit_store(self, job_metadata: TransferJob) -> None:
-        self.keys.update(job_metadata.keys)
+        self.written += sum(key not in self.keys for key in job_metadata.keys)
+        self.use(job_metadata.keys)
+        while len(self.keys) > self.max_blocks:
+            self.keys.popitem(last=False)
         self.results.append(JobResult(job_metadata.job_id, success=True))
 
     def submit_load(self, job_metadata: TransferJob) -> None:
         success = job_metadata.materialize()
+        if success:
+            self.use(job_metadata.keys)
         self.results.append(JobResult(job_metadata.job_id, success))
+
+    def use(self, keys: Iterable[OffloadKey]) -> None:
+        # Evict the end of a prompt first.
+        for key in reversed(list(keys)):
+            self.keys[key] = None
+            self.keys.move_to_end(key)
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results, self.results = self.results, []
@@ -117,19 +131,22 @@ class StorageTier(SecondaryTierManager):
         pass
 
 
-def make_manager(args: argparse.Namespace, store_threshold: int) -> OffloadingManager:
+def make_manager(
+    args: argparse.Namespace, store_threshold: int
+) -> tuple[OffloadingManager, StorageTier | None]:
     options: dict[str, Any] = {
         "num_chunks": args.cpu_tokens // args.block_size,
         "cache_policy": args.eviction_policy,
         "store_threshold": store_threshold,
         "max_tracker_size": args.tracker_tokens // args.block_size,
     }
-    if not args.storage_tier:
-        return CPUOffloadingManager(**options)
+    if not args.storage_tokens:
+        return CPUOffloadingManager(**options), None
     lock = threading.Lock()
     cpu_tier = CPUPrimaryTierOffloadingManager(mmap_region=None, **options)
-    storage = StorageTier(ParentContext(lock, cpu_tier.get_kv_memoryview()))
-    return TieringOffloadingManager(lock, cpu_tier, [storage])
+    parent_ctx = ParentContext(lock, cpu_tier.get_kv_memoryview())
+    storage = StorageTier(parent_ctx, args.storage_tokens / args.block_size)
+    return TieringOffloadingManager(lock, cpu_tier, [storage]), storage
 
 
 def block_keys(
@@ -178,6 +195,7 @@ def replay(
     requests: Sequence[dict[str, Any]],
     stores: Sequence[bool],
     manager: OffloadingManager,
+    storage: StorageTier | None,
     gpu_blocks: int,
     block_size: int,
     chunk_hash_size: int,
@@ -194,6 +212,7 @@ def replay(
     for i, (req, store) in enumerate(zip(requests, stores)):
         ctx = ReqContext(req_id=str(i))
         manager.on_new_request(ctx)
+        written = storage.written if storage else 0
         keys = block_keys(req, block_size, chunk_hash_size)
         positions = {key: (i + 1) * block_size for i, key in enumerate(keys)}
 
@@ -252,6 +271,8 @@ def replay(
                 sources = committed.sources.values()
                 from_storage = sum(s is not CacheHitSource.HOST for s in sources)
                 tokens["from_storage"] += from_storage * block_size
+            if storage:
+                tokens["to_storage"] += (storage.written - written) * block_size
     return tokens
 
 
@@ -272,9 +293,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     add("--store-threshold", type=int, default=2, help="N of store_threshold N")
     add(
-        "--storage-tier",
-        action="store_true",
-        help="add a storage tier behind the CPU tier; it never evicts",
+        "--storage-tokens",
+        type=float,
+        default=0,
+        help="size of a storage tier behind the CPU tier, `inf` for one that never "
+        "evicts (default: no storage tier)",
     )
     add("--eviction-policy", default="lru", help="lru or arc")
     add("--max-prompt-tokens", type=int, default=32_768, help="skip longer prompts")
@@ -333,7 +356,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         columns = ["Policy", "Prefix hit rate", "Tokens loaded", "Tokens stored"]
         columns += ["Stored tokens reused"]
-        columns += ["Loaded from storage"] if args.storage_tier else []
+        storage_columns = ["Loaded from storage", "Written to storage"]
+        columns += storage_columns if args.storage_tokens else []
         print(f"| {' | '.join(columns)} |")
         print("| --- " * len(columns) + "|")
 
@@ -353,7 +377,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             tokens = replay(
                 requests,
                 stores,
-                make_manager(args, store_threshold),
+                *make_manager(args, store_threshold),
                 args.gpu_tokens // args.block_size,
                 args.block_size,
                 args.chunk_hash_size,
@@ -364,7 +388,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             row = [name, f"{hit_rate:.1%}"]
             row += [f"{tokens[count]:,}" for count in ("loaded", "stored")]
             row += [f"{reused:.1%}"]
-            row += [f"{tokens['from_storage']:,}"] if args.storage_tier else []
+            if args.storage_tokens:
+                row += [f"{tokens['from_storage']:,}", f"{tokens['to_storage']:,}"]
             print(f"| {' | '.join(row)} |", flush=True)
 
 
