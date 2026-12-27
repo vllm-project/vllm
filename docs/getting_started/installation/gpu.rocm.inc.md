@@ -216,8 +216,9 @@ build:
   download the pre-compiled wheel.
 - `VLLM_PRECOMPILED_WHEEL_VARIANT`: specify the ROCm variant subdirectory, e.g.,
   `rocm72` or `rocm101`. If not specified, the variant is auto-detected based
-  on your system's ROCm version. An explicitly specified variant must match the
-  detected environment.
+  on your system's ROCm version. An explicitly specified ROCm variant must match
+  the detected environment. A non-ROCm variant, e.g., `cpu`, selects that wheel
+  even if ROCm is detected.
 
 You can find more information about vLLM's wheels in
 [Install the latest code](#install-the-latest-code).
