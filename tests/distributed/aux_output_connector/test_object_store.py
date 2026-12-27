@@ -2288,11 +2288,15 @@ def test_packed_read_mr_handles_mixed_and_small_then_large_without_cliff(monkeyp
         return out
 
     orig_get_into = native.batch_get_into
-    native.batch_get_replica_desc = _batch_desc  # type: ignore[attr-defined]
-    native.batch_get_into = lambda ks, ptrs, szs: (  # type: ignore[method-assign]
-        seen_sizes.append(list(szs)),
-        orig_get_into(ks, ptrs, szs),
-    )[1]
+    monkeypatch.setattr(native, "batch_get_replica_desc", _batch_desc, raising=False)
+    monkeypatch.setattr(
+        native,
+        "batch_get_into",
+        lambda ks, ptrs, szs: (
+            seen_sizes.append(list(szs)),
+            orig_get_into(ks, ptrs, szs),
+        )[1],
+    )
     monkeypatch.setattr(_mooncake, "_READ_MR_TARGET_SLAB_BYTES", 256 * 1024)
 
     writer = AuxObjectWriter(store, timeout_s=5.0)
