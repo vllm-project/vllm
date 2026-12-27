@@ -662,6 +662,10 @@ _MULTIMODAL_MODELS = {
         "qwen3_vl_moe",
         "Qwen3VLMoeForConditionalGeneration",
     ),
+    "Qwen35GDN2ForConditionalGeneration": (
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+    ),
     "Qwen3_5ForConditionalGeneration": (
         "vllm.models.qwen3_5",
         "Qwen3_5ForConditionalGeneration",

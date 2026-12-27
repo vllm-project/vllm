@@ -101,3 +101,34 @@ def test_qwen3_5_text_only_mapper_accepts_vl_checkpoint(module: str):
         "model.embed_tokens.weight",
         "score.weight",
     ]
+
+
+def test_qwen35_gdn2_greedy_decode():
+    """Check packed prefill, cached decoding and reuse of request slots."""
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(
+        model="tysgydke/Qwen3.5-0.8B-GDN2",
+        revision="d885043a270845bf3a20cdd8e4a95e43d77c0be9",
+        language_model_only=True,
+        trust_remote_code=False,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=2,
+        max_model_len=512,
+        max_num_batched_tokens=512,
+        gpu_memory_utilization=0.73,
+        attention_backend="TRITON_ATTN",
+        dtype="bfloat16",
+    )
+    assert llm.llm_engine.vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
+    # Greedy full-prefix Transformers oracle with use_cache=False.
+    short = "The capital of France is"
+    long = "Read the following facts about geography. " * 14 + short
+    expected = {short: [11751, 13, 198, 760], long: [11751, 13, 561, 6511]}
+    for prompts in ([short], [short, long], [long, short], [short]):
+        outputs = llm.generate(
+            prompts, SamplingParams(temperature=0, max_tokens=4), use_tqdm=False
+        )
+        for prompt, result in zip(prompts, outputs, strict=True):
+            assert list(result.outputs[0].token_ids) == expected[prompt]

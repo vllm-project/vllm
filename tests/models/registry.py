@@ -1439,6 +1439,14 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "Qwen/Qwen3-VL-30B-A3B-Instruct",
         max_model_len=4096,
     ),
+    "Qwen35GDN2ForConditionalGeneration": _HfExamplesInfo(
+        "tysgydke/Qwen3.5-0.8B-GDN2",
+        revision="d885043a270845bf3a20cdd8e4a95e43d77c0be9",
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=1,
+        max_model_len=512,
+    ),
     "Qwen3_5ForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3.5-0.8B",
         extras={"4b": "Qwen/Qwen3.5-4B"},
