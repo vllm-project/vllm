@@ -547,6 +547,8 @@ class Qwen3MoeForCausalLM(
     MixtureOfExperts,
     SupportsQuant,
 ):
+    # The outer loader forwards model.layers.* to this backbone unchanged.
+    sparse_weight_filter_backbone = Qwen3MoeModel
     hf_to_vllm_mapper = Qwen3MoeModel.hf_to_vllm_mapper
     packed_modules_mapping = {
         "qkv_proj": [

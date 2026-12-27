@@ -28,6 +28,7 @@ owner's `begin`.
 import weakref
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
+from types import MethodType
 
 import torch
 
@@ -168,6 +169,14 @@ def track_loaded_params(model: torch.nn.Module) -> None:
             return loaded
 
         tracked._tracks_loads = True  # type: ignore[attr-defined]
+        # A tracker can wrap a custom loader, and functools.wraps can copy
+        # its attributes. Remember the exact tracker of the class method.
+        if (
+            isinstance(load_weights, MethodType)
+            and load_weights.__self__ is model
+            and load_weights.__func__ is getattr(type(model), "load_weights", None)
+        ):
+            model._tracked_class_loader = tracked
         model.load_weights = tracked
     model._loaded_params = set()
 

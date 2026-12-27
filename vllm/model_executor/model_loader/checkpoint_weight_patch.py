@@ -13,7 +13,8 @@ parameter, multi-stage loaders, and custom-write loaders are unsupported.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from functools import cache
 from typing import NamedTuple
 
 import torch
@@ -246,6 +247,95 @@ def _validate_sparse_patches(
         )
 
 
+def _sparse_weight_filter(
+    model: torch.nn.Module,
+) -> Callable[[CheckpointWeightPatch], bool] | None:
+    """Use the opted-in backbone's name mapping before checking ownership."""
+    # A subclass can replace load_weights and redirect a remote name locally.
+    if "sparse_weight_filter_backbone" not in vars(type(model)):
+        return None
+    backbone = getattr(model, "model", None)
+    if (
+        backbone is None
+        or type(backbone) is not model.sparse_weight_filter_backbone
+        or "load_weights" in vars(backbone)
+        or getattr(backbone, "quant_config", None) is not None
+    ):
+        return None
+    if "load_weights" in vars(model):
+        tracked = vars(model).get("_tracked_class_loader")
+        if tracked is None or model.load_weights is not tracked:
+            return None
+
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper
+
+    mapper = getattr(backbone, "hf_to_vllm_mapper", None)
+    if type(mapper) is not WeightsMapper or mapper.weights_transforms:
+        return None
+
+    # Never retain a placement decision across wire batches.
+    @cache
+    def remote_weights(layer: torch.nn.Module, block: str) -> set[str]:
+        mlp = layer._modules.get(block)
+        runner = getattr(mlp, "experts", None)
+        if type(runner) is not MoERunner or "load_weights" in vars(runner):
+            return set()
+        routed = runner.routed_experts
+        # Custom loaders (including expert substitution) can change ownership.
+        if (
+            type(routed) is not RoutedExperts
+            or routed.quant_config is not None
+            or "load_weights" in vars(routed)
+        ):
+            return set()
+        manager = routed.expert_map_manager
+        if (
+            not manager.use_ep
+            or manager.moe_parallel_config.enable_eplb
+            or manager.num_fused_shared_experts
+            or routed.moe_config.num_experts != routed.moe_config.num_logical_experts
+            or manager.global_num_experts != routed.moe_config.num_experts
+        ):
+            return set()
+        # Only exact per-expert projection weights, never scales or fused tensors.
+        return {
+            name + "weight"
+            for _, name, expert_id, _ in routed.get_expert_mapping()
+            if not manager.is_local_expert(expert_id)
+        }
+
+    def skip(patch: CheckpointWeightPatch) -> bool:
+        name = patch.name
+        if (
+            len(patch.shape) != 2
+            or patch.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or not name.startswith("model.layers.")
+            or not name.endswith(".weight")
+        ):
+            return False
+        relative = name.removeprefix("model.")
+        mapped = mapper.map_name(relative)
+        if mapped is None:
+            return False
+        index, _, tail = relative.removeprefix("layers.").partition(".")
+        if not mapped.startswith(f"layers.{index}."):
+            return False
+        layer = backbone.layers._modules.get(index)
+        if isinstance(layer, PPMissingLayer):
+            return True
+        block, _, key = tail.partition(".")
+        return (
+            layer is not None
+            and key.startswith("experts.")
+            and mapped == relative
+            and key in remote_weights(layer, block)
+        )
+
+    return skip
+
+
 @torch.no_grad()
 def load_checkpoint_weight_patches(
     model: torch.nn.Module,
@@ -253,14 +343,15 @@ def load_checkpoint_weight_patches(
     *,
     max_chunk_bytes: int = _DEFAULT_PATCH_CHUNK_BYTES,
     validate_unique_indices: bool = True,
+    filter_non_local: bool = False,
 ) -> set[str]:
     """Load ordered patches through the model's checkpoint loader.
 
     A call may contain either dense or sparse patches, but not both. A repeated
     name starts a new loader call, so patches for that weight are applied in input
     order. A later patch may update positions changed by an earlier patch. Each
-    sparse patch creates a full checkpoint-shaped tensor whose NaNs mark unchanged
-    elements. Each locally applied sparse patch must use one final same-shaped
+    staged sparse patch creates a full checkpoint-shaped tensor whose NaNs mark
+    unchanged elements. Each locally applied sparse patch must use one final same-shaped
     floating-point `Tensor.copy_`. Intermediate or unrelated `copy_` calls,
     loaders that transform the stored parameter, and custom write paths are
     unsupported. `max_chunk_bytes` is a batching target; one tensor may exceed
@@ -286,6 +377,8 @@ def load_checkpoint_weight_patches(
             each patch. Repeated patches may update the same positions. Disable
             only for a trusted producer that already guarantees unique positions
             within each patch.
+        filter_non_local: Skip staging validated non-local sparse weights on
+            models that opt in. Leave disabled for plan fallbacks.
 
     Returns:
         Union of the weight names reported by all `model.load_weights` calls.
@@ -311,7 +404,10 @@ def load_checkpoint_weight_patches(
     chunk_names: set[str] = set()
     chunk_bytes = 0
 
+    skip = _sparse_weight_filter(model) if sparse and filter_non_local else None
     for patch, numel in zip(patch_list, patch_numels, strict=True):
+        if skip is not None and skip(patch):
+            continue
         # Count the full checkpoint tensor, including sparse NaN staging.
         checkpoint_tensor_bytes = (
             numel * torch.empty((), dtype=patch.dtype).element_size()

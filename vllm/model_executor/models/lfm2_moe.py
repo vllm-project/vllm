@@ -506,6 +506,8 @@ class Lfm2MoeForCausalLM(
     SupportsQuant,
     MixtureOfExperts,
 ):
+    # The outer loader forwards model.layers.* to this backbone unchanged.
+    sparse_weight_filter_backbone = Lfm2MoeModel
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
