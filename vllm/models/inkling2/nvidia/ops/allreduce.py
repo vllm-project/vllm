@@ -15,6 +15,7 @@ optional residual update) and the AttnRes mix + RMSNorm in the same kernel.
 import torch
 import torch.distributed as dist
 
+from vllm import envs
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.math_utils import round_up
 
@@ -69,8 +70,12 @@ class Inkling2AllReduceWorkspace:
     def create(
         cls, group: dist.ProcessGroup, hidden_size: int
     ) -> "Inkling2AllReduceWorkspace | None":
+        # `plan` picks the one-shot, two-shot or unfused path by token count,
+        # and the fused kernels sum the AttnRes mix statistics in another
+        # order: under batch invariance every batch takes the plain all-reduce.
         if (
-            group.size() not in (2, 4, 8)
+            envs.VLLM_BATCH_INVARIANT
+            or group.size() not in (2, 4, 8)
             or hidden_size not in _HIDDEN_SIZES
             or not hasattr(torch.ops._C, "inkling2_allreduce_conv_mix")
             or not has_flashinfer()
