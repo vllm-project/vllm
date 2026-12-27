@@ -43,6 +43,20 @@ if current_platform.is_xpu():
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
 
+def _with_tanh_clamp(
+    hook: Callable[[torch.Tensor, torch.Tensor], None] | None, limit: float
+) -> Callable[[torch.Tensor, torch.Tensor], None]:
+    """Make the relu2 kernel compute CLAMPED_RELU2_NO_MUL by soft-clamping
+    GEMM1's output, after `hook`, as `apply_moe_activation` does."""
+
+    def clamp_hook(gemm1_output: torch.Tensor, row_map: torch.Tensor) -> None:
+        if hook is not None:
+            hook(gemm1_output, row_map)
+        gemm1_output.copy_(limit * torch.tanh(gemm1_output.float() / limit))
+
+    return clamp_hook
+
+
 class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def __init__(
         self,
@@ -96,6 +110,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             MoEActivation.GELU_TANH,
             MoEActivation.SWIGLUOAI,
             MoEActivation.RELU2_NO_MUL,
+            MoEActivation.CLAMPED_RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -173,7 +188,12 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             w2_scales=self.w2_scale,
             w2_bias=self.w2_bias,
             n_experts_per_token=topk,
-            activation=activation.value,
+            # The kernel runs plain relu2; _apply_experts applies the tanh clamp.
+            activation=(
+                MoEActivation.RELU2_NO_MUL
+                if activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+                else activation
+            ).value,
             num_experts=self.moe_config.num_local_experts,
             ep_rank=self.moe_config.ep_rank,
             ep_size=self.moe_config.ep_size,
@@ -257,6 +277,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_weights,
                 topk_ids,
                 expert_map,
+            )
+        if (limit := self.moe_config.activation_clamped_relu2_limit) is not None:
+            hooks["activation_hook"] = _with_tanh_clamp(
+                hooks.get("activation_hook"), limit
             )
         self.fused_moe_impl.apply(
             output=output,
