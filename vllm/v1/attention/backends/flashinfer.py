@@ -955,6 +955,43 @@ def _is_xqa_head_dim_supported(head_dim: int) -> bool:
     return 16 <= head_dim <= 256 and head_dim % 16 == 0
 
 
+def _trtllm_api_decode_kernel(
+    num_qo_heads: int, num_kv_heads: int, head_dim: int, nvfp4_fa2: bool, use_dcp: bool
+) -> FlashInferDecodeKernel | None:
+    """The XQA or trtllm-gen decode kernel, or None for native FlashInfer decode."""
+    # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
+    # must be selected statically for FULL cudagraph capture.
+    # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
+    if not can_use_trtllm_attention(num_qo_heads, num_kv_heads, is_prefill=False) or (
+        nvfp4_fa2 and not current_platform.is_device_capability_family(120)
+    ):
+        return None
+    kernel = FlashInferMetadataBuilder._get_flashinfer_trtllm_api_decode_kernel()
+    if kernel != FlashInferDecodeKernel.XQA:
+        return kernel
+    # The dedicated FlashInfer XQA API accepts head dimensions in
+    # [16, 256] that are divisible by 16. Some hybrid-attention models
+    # (for example Gemma 4) use XQA-compatible sliding-attention groups
+    # alongside global-attention groups with head_dim=512. Resolve the
+    # backend per KV-cache group so the eligible groups still use XQA and
+    # the wider groups fall back to native FlashInfer decode.
+    if not _is_xqa_head_dim_supported(head_dim):
+        logger.warning_once(
+            "FlashInfer XQA decode does not support head_dim=%d; "
+            "reverting this KV-cache group to native FlashInfer decode.",
+            head_dim,
+        )
+        return None
+    if use_dcp:
+        logger.warning_once(
+            "FlashInfer XQA decode does not support returning LSE and "
+            "therefore does not support DCP, reverting to native FlashInfer "
+            "decode."
+        )
+        return None
+    return kernel
+
+
 @dataclass(slots=True)
 class TRTLLMPrefill:
     """Metadata for the TRTLLM prefill pathway."""
@@ -1200,53 +1237,21 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.q_data_type_prefill = self.get_q_data_type(is_prefill=True)
         self.q_data_type_decode = self.get_q_data_type(is_prefill=False)
 
-        # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
-        # must be selected statically for FULL cudagraph capture.
-        # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
-        can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
-            self.num_qo_heads, self.num_kv_heads, is_prefill=False
-        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        kernel = _trtllm_api_decode_kernel(
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.nvfp4_fa2,
+            self.use_dcp,
+        )
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
         assert self.page_size <= 64 or (
-            current_platform.is_device_capability_family(100)
-            and can_use_xqa_or_trtllm_gen_decode
+            kernel == FlashInferDecodeKernel.TRTLLM_GEN
             and self.num_qo_heads // self.num_kv_heads > 1
         ), f"Unexpected FlashInfer page size {self.page_size} without trtllm-gen GQA"
-        self.use_trtllm_decode_attention = can_use_xqa_or_trtllm_gen_decode
-        self.flashinfer_trtllm_api_decode_kernel: FlashInferDecodeKernel | None = (
-            self._get_flashinfer_trtllm_api_decode_kernel()
-            if can_use_xqa_or_trtllm_gen_decode
-            else None
-        )
-        # The dedicated FlashInfer XQA API accepts head dimensions in
-        # [16, 256] that are divisible by 16. Some hybrid-attention models
-        # (for example Gemma 4) use XQA-compatible sliding-attention groups
-        # alongside global-attention groups with head_dim=512. Resolve the
-        # backend per KV-cache group so the eligible groups still use XQA and
-        # the wider groups fall back to native FlashInfer decode.
-        if (
-            self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
-            and not _is_xqa_head_dim_supported(self.head_dim)
-        ):
-            logger.warning_once(
-                "FlashInfer XQA decode does not support head_dim=%d; "
-                "reverting this KV-cache group to native FlashInfer decode.",
-                self.head_dim,
-            )
-            self.use_trtllm_decode_attention = False
-            self.flashinfer_trtllm_api_decode_kernel = None
-        if (
-            self.use_dcp
-            and self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
-        ):
-            logger.warning_once(
-                "FlashInfer XQA decode does not support returning LSE and "
-                "therefore does not support DCP, reverting to native FlashInfer "
-                "decode."
-            )
-            self.use_trtllm_decode_attention = False
-            self.flashinfer_trtllm_api_decode_kernel = None
+        self.use_trtllm_decode_attention = kernel is not None
+        self.flashinfer_trtllm_api_decode_kernel = kernel
         self.use_xqa = (
             self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
         )
@@ -2568,6 +2573,21 @@ class FlashInferImpl(AttentionImpl):
             self.dcp_combine = partial(dcp_a2a_lse_reduce, is_lse_base_on_e=False)
         else:
             self.dcp_combine = partial(cp_lse_ag_out_rs, is_lse_base_on_e=False)
+
+    def prepare_capture_state(self) -> None:
+        # The builder's decode choice: only XQA/trtllm-gen read this shared
+        # workspace, and trtllm prefill or DCP context imply trtllm-gen decode.
+        if (
+            _trtllm_api_decode_kernel(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+                self.nvfp4_fa2,
+                self.dcp_world_size > 1,
+            )
+            is not None
+        ):
+            _get_trtllm_workspace_buffer()
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
         if quant_key == kNvfp4Dynamic and self.is_kvcache_nvfp4:

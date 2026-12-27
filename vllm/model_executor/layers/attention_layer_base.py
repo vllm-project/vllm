@@ -7,7 +7,11 @@ from abc import ABC, abstractmethod
 import torch
 
 from vllm.config import VllmConfig
-from vllm.v1.attention.backend import AttentionBackend, AttentionImpl
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionImpl,
+    AttentionImplBase,
+)
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 
@@ -33,6 +37,12 @@ class AttentionLayerBase(ABC):
         override this to unpack the raw buffer into per-state views.
         """
         self.kv_cache = kv_cache
+
+    def prepare_capture_state(self) -> None:
+        """See `AttentionImplBase.prepare_capture_state`."""
+        impl = getattr(self, "impl", None)
+        if isinstance(impl, AttentionImplBase):
+            impl.prepare_capture_state()
 
     @abstractmethod
     def get_attn_backend(self) -> type[AttentionBackend]:

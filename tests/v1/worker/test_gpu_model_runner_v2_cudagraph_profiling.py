@@ -17,10 +17,13 @@ from typing import Any
 
 import pytest
 import torch
+import torch.nn as nn
 
 from tests.utils import create_new_process_for_each_test
 from vllm.compilation.counter import compilation_counter
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.v1.attention.backend import AttentionImplBase
 from vllm.v1.worker.gpu import cudagraph_utils as cgu
 from vllm.v1.worker.gpu import model_runner as mrv2
 from vllm.v1.worker.gpu.eplb_utils import EPLBController
@@ -471,3 +474,108 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
     cgu._teardown_profiling_state(runner)
 
     assert runner.model_state._mamba_ctx is None
+
+
+class _LazyWorkspaceImpl(AttentionImplBase):
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
+
+    def prepare_capture_state(self) -> None:
+        self.events.append("prepare")
+
+
+class _Attention(nn.Module, AttentionLayerBase):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self.impl = _LazyWorkspaceImpl(events)
+
+    def get_attn_backend(self):
+        raise NotImplementedError
+
+    def get_kv_cache_config(self, vllm_config):
+        return None
+
+
+def test_prepare_capture_state_reaches_each_layer_once():
+    """Target layers are in both the model and the static forward context,
+    draft layers only in the latter; each impl builds its state once."""
+    target_events: list[str] = []
+    draft_events: list[str] = []
+    target = _Attention(target_events)
+    runner: Any = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    runner.model = nn.Sequential(target, nn.Linear(2, 2))
+    runner.compilation_config = CompilationConfig()
+    runner.compilation_config.static_forward_context.update(
+        target=target, draft=_Attention(draft_events)
+    )
+
+    cgu.prepare_capture_state(runner)
+
+    assert target_events == draft_events == ["prepare"]
+
+
+def test_prepare_capture_state_reaches_both_composite_variants():
+    from vllm.v1.attention.backend import subclass_attention_backend_with_overrides
+    from vllm.v1.attention.backends.composite import (
+        MMPrefixAttentionRouting,
+        create_composite_attention_backend,
+    )
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    def backend(prefix):
+        return subclass_attention_backend_with_overrides(
+            prefix, TritonAttentionBackend, {"get_impl_cls": lambda: _LazyWorkspaceImpl}
+        )
+
+    composite = create_composite_attention_backend(
+        backend("General"),
+        backend("Causal"),
+        name="WorkspaceBackend",
+        backend_name="CUSTOM",
+        module=__name__,
+        routing_policy=MMPrefixAttentionRouting,
+    )
+    impl = composite.get_impl_cls()()
+    impl.prepare_capture_state()
+
+    general, causal = impl.get_impl_variants()
+    assert isinstance(general, _LazyWorkspaceImpl)
+    assert isinstance(causal, _LazyWorkspaceImpl)
+    assert general.events == causal.events == ["prepare"]
+
+
+@pytest.mark.parametrize(
+    "head_size,kv_cache_dtype", [(512, "auto"), (128, "nvfp4")], ids=["xqa_head", "fa2"]
+)
+def test_flashinfer_prepare_capture_state_skips_native_decode(
+    monkeypatch, head_size, kv_cache_dtype
+):
+    """On SM90, decode falls back from XQA to native FlashInfer for head sizes
+    XQA lacks and for an NVFP4 KV cache; that never reads the trtllm workspace,
+    so the hook must not build it."""
+    from vllm.v1.attention.backends import flashinfer as fi
+
+    monkeypatch.setattr(fi, "trtllm_workspace_buffer", None)
+    # Emulate SM90 with trtllm-capable FlashInfer.
+    monkeypatch.setattr(fi, "can_use_trtllm_attention", lambda *args, **kwargs: True)
+    monkeypatch.setattr(fi, "_nvfp4_kv_on_fa2", lambda: True)
+    monkeypatch.setattr(
+        fi.FlashInferMetadataBuilder,
+        "_get_flashinfer_trtllm_api_decode_kernel",
+        staticmethod(lambda: fi.FlashInferDecodeKernel.XQA),
+    )
+    impl = fi.FlashInferImpl(
+        num_heads=8,
+        head_size=head_size,
+        scale=1.0,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    # Guard against passing vacuously: XQA is selected for other layers.
+    assert fi._trtllm_api_decode_kernel(8, 8, 128, False, False) is not None
+
+    impl.prepare_capture_state()
+
+    assert fi.trtllm_workspace_buffer is None
