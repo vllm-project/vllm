@@ -1131,6 +1131,19 @@ def test_open_start_keeps_external_hits():
     engine.close()
 
 
+def test_window_past_the_prompt_keeps_whole_prompt_external_hits():
+    """A P/D load of the whole prompt serves a window on generated rows only."""
+    engine = _Engine(num_blocks=10, max_model_len=128)
+    decode_only, straddling = (
+        _requests([name], 64, 8, aux_output_start=start, aux_output_end=start + 8)[0]
+        for name, start in (("decode-only", 64), ("straddling", 60))
+    )
+    assert engine.connector.cap_external_hit(decode_only, 0, 64) == 64
+    assert engine.connector.cap_external_hit(straddling, 0, 64) == 0
+    assert engine.connector.cap_external_hit(straddling, 0, 48) == 48
+    engine.close()
+
+
 def test_open_start_past_the_end_stores_every_span():
     """Spans hashed by decoded tokens are stored though none is listed."""
     engine = _Engine(async_scheduling=True, max_num_batched_tokens=16)
