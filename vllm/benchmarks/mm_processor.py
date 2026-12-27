@@ -179,6 +179,8 @@ def calculate_mm_processor_metrics(
 
 def validate_args(args):
     """Validate command-line arguments for mm_processor benchmark."""
+    if getattr(args, "num_warmups", 0) < 0:
+        raise ValueError("--num-warmups must be non-negative")
     if not getattr(args, "tokenizer", None):
         args.tokenizer = args.model
     if not hasattr(args, "dataset_path"):
@@ -213,6 +215,11 @@ def benchmark_multimodal_processor(
     from vllm import LLM, SamplingParams
 
     validate_args(args)
+    selected_percentiles = [
+        float(p) for p in getattr(args, "metric_percentiles", "99").split(",")
+    ]
+    if not all(0 <= p <= 100 for p in selected_percentiles):
+        raise ValueError("--metric-percentiles must be between 0 and 100")
 
     if args.seed is None:
         args.seed = 0
@@ -228,7 +235,7 @@ def benchmark_multimodal_processor(
         >= (request.prompt_len + request.expected_output_len)
         for request in requests
     ), (
-        "Please ensure that max_model_len is greater than the sum of "
+        "Please ensure that max_model_len is at least the sum of "
         "prompt_len and expected_output_len for all requests."
     )
 
@@ -244,10 +251,6 @@ def benchmark_multimodal_processor(
             watermarking=False,
         )
         for output_len in expected_output_lens
-    ]
-
-    selected_percentiles = [
-        float(p) for p in getattr(args, "metric_percentiles", "99").split(",")
     ]
 
     freeze_gc_heap()

@@ -54,7 +54,7 @@ def run_vllm(
         >= (request.prompt_len + request.expected_output_len)
         for request in all_requests
     ), (
-        "Please ensure that max_model_len is greater than the sum of"
+        "Please ensure that max_model_len is at least the sum of"
         " prompt_len and expected_output_len for all requests."
     )
 
@@ -212,7 +212,7 @@ def run_vllm_chat(
         >= (request.prompt_len + request.expected_output_len)
         for request in all_requests
     ), (
-        "Please ensure that max_model_len is greater than the sum of "
+        "Please ensure that max_model_len is at least the sum of "
         "prompt_len and expected_output_len for all requests."
     )
 
@@ -321,7 +321,7 @@ async def run_vllm_async(
             >= (request.prompt_len + request.expected_output_len)
             for request in all_requests
         ), (
-            "Please ensure that max_model_len is greater than the sum of"
+            "Please ensure that max_model_len is at least the sum of"
             " prompt_len and expected_output_len for all requests."
         )
 
@@ -655,6 +655,8 @@ def validate_args(args):
         raise ValueError("--prequeue-requests requires --backend vllm or vllm-chat")
     if args.prequeue_requests and args.async_engine:
         raise ValueError("--prequeue-requests is not supported with --async-engine")
+    if args.num_warmups < 0:
+        raise ValueError("--num-warmups must be non-negative")
 
     # === Dataset Configuration ===
     if not args.dataset_path and args.dataset_name != "prefix_repetition":
