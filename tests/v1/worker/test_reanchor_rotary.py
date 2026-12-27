@@ -6,8 +6,8 @@ A key rotated at position `p` and then by `R(-d)` equals the key rotated at
 `p - d`. Query and keys shift together, so attention scores do not change.
 """
 
+from array import array
 from fractions import Fraction
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -22,6 +22,7 @@ from tests.v1.core.utils import (
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -139,6 +140,13 @@ def test_rerotate_cached_keys_uses_each_layer_spec(default_vllm_config):
         assert torch.equal(kv[others], old[others])
 
 
+def _new_request(req_id: str, block_ids: list[int]) -> NewRequestData:
+    packed_block_ids = (array("i", block_ids),)
+    return NewRequestData(
+        req_id, [1], [], None, None, packed_block_ids, 0, None, prefill_token_ids=[1]
+    )
+
+
 def test_rerotate_shifted_sessions_skips_null_blocks_and_other_sessions(
     default_vllm_config, monkeypatch
 ):
@@ -152,13 +160,12 @@ def test_rerotate_shifted_sessions_skips_null_blocks_and_other_sessions(
         64,
     )
     before = attn.kv_cache.clone()
-    scheduler_output = SimpleNamespace(
-        reanchor_reqs={"shifted": 2048},
-        scheduled_new_reqs=[
-            SimpleNamespace(req_id="other", block_ids=([1],)),
-            SimpleNamespace(req_id="shifted", block_ids=([0, 0, 3, 5],)),
-        ],
-    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.reanchor_reqs = {"shifted": 2048}
+    scheduler_output.scheduled_new_reqs = [
+        _new_request("other", [1]),
+        _new_request("shifted", [0, 0, 3, 5]),
+    ]
 
     rerotate_shifted_sessions(
         scheduler_output,

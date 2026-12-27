@@ -1521,10 +1521,6 @@ class Scheduler(SchedulerInterface):
                             request, num_computed_tokens, window_loaded
                         )
                         num_computed_tokens -= num_replay_tokens
-                    # Number of tokens to be scheduled.
-                    # We use `request.num_tokens` instead of
-                    # `request.num_prompt_tokens` to consider the resumed
-                    # requests, which have output tokens.
                     # Shift the session down before it reaches max_model_len.
                     if (
                         self.session_reanchor is not None
@@ -1536,6 +1532,10 @@ class Scheduler(SchedulerInterface):
                         # features again.
                         self._pending_encoder_input_ids.pop(request.request_id, None)
                         num_computed_tokens = request.num_computed_tokens
+                    # Number of tokens to be scheduled.
+                    # We use `request.num_tokens` instead of
+                    # `request.num_prompt_tokens` to consider the resumed
+                    # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
 
                     # Pad new decode requests to uniform spec decoding size to
