@@ -21,7 +21,7 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {}},
         },
     }
-    for name in ("set_alarm", "get_weather", "get_time")
+    for name in ("set_alarm", "get_weather", "get_time", "get-weather", "weather.get")
 ]
 
 
@@ -86,6 +86,13 @@ def _tool_calls(server, output, stream, stream_interval=None):
 def test_arguments_reach_the_client(server, stream, args, expected):
     output = f"{START}call:set_alarm{{{args}}}{END}"
     assert _tool_calls(server, output, stream) == [("set_alarm", expected)]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", ["get-weather", "weather.get"])
+def test_punctuated_tool_name_reaches_the_client(server, stream, name):
+    output = f"{START}call:{name}{{city:<escape>Paris<escape>}}{END}"
+    assert _tool_calls(server, output, stream) == [(name, {"city": "Paris"})]
 
 
 @pytest.mark.parametrize("stream_interval", [2, 3, 4])
