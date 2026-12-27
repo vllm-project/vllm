@@ -1091,6 +1091,65 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
     assert impl.kv_cache_dtype == kv_cache_dtype
 
 
+@pytest.mark.parametrize("dense", [False, True], ids=["sparse", "dense"])
+def test_qsa_step_runs_the_attention_its_metadata_selects(
+    monkeypatch: pytest.MonkeyPatch, dense: bool
+) -> None:
+    """A dense step leaves the top-k buffer unwritten, so it must skip the
+    scoring and not run the sparse attention, which reads that buffer."""
+    from vllm.models.qwen4_exp.amd import qsa
+    from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
+
+    calls: list[Any] = []
+    query = torch.zeros(2, 1, 8)
+
+    class Indexer:
+        output_width = 8
+        raw_key_cache = SimpleNamespace(prefix="indexer")
+
+        def __call__(self, *args: Any, skip_scoring: bool, **kwargs: Any) -> Any:
+            calls.append(("skip_scoring", skip_scoring))
+            return torch.empty(2, self.output_width), (query, None)
+
+    layer = SimpleNamespace(
+        layer_name="attn",
+        kv_cache=torch.zeros(1),
+        topk_indices_buffer=torch.empty(2, 8, dtype=torch.int32),
+        indexer=Indexer(),
+        impl=SimpleNamespace(
+            forward=lambda *args, **kwargs: calls.append("sparse"),
+            forward_dense=lambda *args, **kwargs: calls.append("dense"),
+        ),
+    )
+    metadata = {
+        "attn": Qwen4ExpQSAMetadata(
+            num_actual_tokens=2,
+            max_query_len=2,
+            block_table=torch.zeros(1, 1, dtype=torch.int32),
+            slot_mapping=torch.zeros(2, dtype=torch.int64),
+            use_dense_attention=dense,
+        ),
+        "indexer": SimpleNamespace(
+            query_start_loc=None, seq_lens=None, max_seq_len=2, token_to_req=None
+        ),
+    }
+    monkeypatch.setattr(
+        qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
+    )
+    hidden_states = torch.zeros(2, 8)
+    qsa.Qwen4ExpQSAAttention._run_qsa(
+        layer,
+        hidden_states,
+        torch.arange(2),
+        None,
+        None,
+        None,
+        torch.zeros(2, 1, 8),
+        gate=torch.ones(2),
+    )
+    assert calls == [("skip_scoring", dense), "dense" if dense else "sparse"]
+
+
 @requires_qsa_kernels
 # Qwen3.8-Flash-Next's 24 query and 2 KV heads per rank at TP 1, 2, 4 and 8.
 @pytest.mark.parametrize(
