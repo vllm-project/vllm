@@ -60,6 +60,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_serializer,
     field_validator,
     model_validator,
@@ -733,10 +734,20 @@ class ResponsesRequest(OpenAIBaseModel):
     def _normalize_prompt_cache_retention(cls, value: object) -> object:
         return "in_memory" if value == "in-memory" else value
 
-    @field_validator("top_logprobs", mode="before")
+    @field_validator(
+        "top_logprobs",
+        "max_output_tokens",
+        "max_tool_calls",
+        "top_k",
+        "priority",
+        "seed",
+        "min_tokens",
+        mode="before",
+    )
     @classmethod
-    def _validate_top_logprobs(cls, value: object) -> object:
-        return validate_integer_input(value, "top_logprobs")
+    def _validate_integer_fields(cls, value: object, info: ValidationInfo) -> object:
+        assert info.field_name is not None
+        return validate_integer_input(value, info.field_name)
 
     def build_chat_params(
         self, *, tools: list[dict[str, Any]] | None = None

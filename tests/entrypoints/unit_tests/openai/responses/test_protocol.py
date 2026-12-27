@@ -77,6 +77,54 @@ def test_top_logprobs_defaults_to_zero():
     assert request.top_logprobs == 0
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_output_tokens",
+        "max_tool_calls",
+        "top_k",
+        "priority",
+        "seed",
+        "min_tokens",
+    ],
+)
+@pytest.mark.parametrize("value", [True, False, 1.5, -0.5, "2"])
+def test_integer_fields_reject_non_integer_values(field, value):
+    with pytest.raises(VLLMValidationError) as exc_info:
+        ResponsesRequest(input="hello", **{field: value})
+
+    assert exc_info.value.parameter == field
+    assert exc_info.value.value == value
+    assert f"`{field}` must be an integer." in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_output_tokens",
+        "max_tool_calls",
+        "top_k",
+        "priority",
+        "seed",
+        "min_tokens",
+    ],
+)
+@pytest.mark.parametrize("value", [0, 2, 2.0])
+def test_integer_fields_accept_integer_values(field, value):
+    request = ResponsesRequest(input="hello", **{field: value})
+
+    assert getattr(request, field) == int(value)
+
+
+@pytest.mark.parametrize(
+    "field", ["max_output_tokens", "max_tool_calls", "top_k", "seed"]
+)
+def test_optional_integer_fields_accept_none(field):
+    request = ResponsesRequest(input="hello", **{field: None})
+
+    assert getattr(request, field) is None
+
+
 def test_normalize_openresponses_input_item_stamps_type() -> None:
     """A typeless assistant item must keep its role and content.
 
