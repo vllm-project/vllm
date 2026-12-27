@@ -4742,15 +4742,15 @@ def test_compression_rejects_kv_both_before_slot_allocation(extra_config):
 def test_compression_cannot_fall_through_to_raw_before_memory_init():
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
     worker._compression_configured = True
-    worker._inline_compression = None
+    worker._session_process = None
     with pytest.raises(RuntimeError, match="must be initialized"):
         worker.start_load_kv(MooncakeConnectorMetadata())
 
 
 def test_unsafe_compression_shutdown_retains_registered_memory():
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
-    worker._inline_compression = MagicMock()
-    worker._inline_compression.shutdown.side_effect = RuntimeError("writes pending")
+    worker._session_process = MagicMock()
+    worker._session_process.shutdown.side_effect = RuntimeError("writes pending")
     worker.compression = MagicMock()
     worker.async_zmq_ctx = MagicMock()
     worker.shutdown()
@@ -4758,149 +4758,110 @@ def test_unsafe_compression_shutdown_retains_registered_memory():
     worker.async_zmq_ctx.term.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_inline_abort_waits_for_inflight_mooncake_write(monkeypatch):
-    """A failed chunk cannot release a slot while another Mooncake write runs."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.compression import (
-        inline as inline_module,
+@pytest.mark.parametrize(
+    "extra_config",
+    [{"compression": {"enable-compression-pipeline": True}}, {"raw_aggregate": True}],
+)
+def test_compression_rejects_retired_inprocess_backend(monkeypatch, extra_config):
+    monkeypatch.setenv("KVSERVE_SESSION_PROCESS", "0")
+    config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = extra_config
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        pytest.raises(ValueError, match="no longer supported"),
+    ):
+        MooncakeConnector(config, KVConnectorRole.WORKER, _make_test_kv_cache_config())
+
+
+@pytest.mark.parametrize("compressed_layer", [0, 1, 2])
+def test_compression_transfers_swa_layers_in_unified_group(
+    monkeypatch, compressed_layer
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.session_ipc import (
+        OpenProducerJob,
     )
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.compression.protocol import (  # noqa: E501
-        CompressionAbort,
-        CompressionAbortAck,
-        CompressionChunkPull,
-        CompressionChunkReady,
-        CompressionResponse,
-        CompressionSessionOpen,
-        CompressionSessionOpened,
+
+    config = _make_worker_vllm_config(
+        "kv_producer", {"compression": {"enable-compression-pipeline": True}}
     )
+    config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    geometry = dict(
+        block_size=config.cache_config.block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    names = [f"model.layers.{i}.self_attn" for i in range(3)]
+    specs = {
+        name: FullAttentionManager.layer_config(AttentionSpec(**geometry))
+        if i == compressed_layer
+        else SlidingWindowManager.layer_config(
+            AttentionSpec(**geometry), sliding_window=32
+        )
+        for i, name in enumerate(names)
+    }
+    groups = get_kv_cache_groups(config, dict(specs))
+    assert len(groups) == 1
+    cache_config, local = _allocate_kv_caches(groups, num_blocks=4)
+    _, remote = _allocate_kv_caches(groups, num_blocks=4)
+    for i, name in enumerate(names):
+        local[name].fill_(i + 1)
+        remote[name].zero_()
 
-    first_started = threading.Event()
-    release_first = threading.Event()
-    calls_lock = threading.Lock()
-    calls = 0
+    def transfer(peer, srcs, dsts, lengths):
+        (source_buf,) = local.memory.base_tensors
+        (target_buf,) = remote.memory.base_tensors
+        for src, dst, length in zip(srcs, dsts, lengths, strict=True):
+            start = int(src) - source_buf.data_ptr()
+            end = int(dst) - target_buf.data_ptr()
+            size = int(length)
+            assert 0 <= start <= source_buf.nbytes - size
+            assert 0 <= end <= target_buf.nbytes - size
+            target_buf.view(torch.uint8).flatten()[end : end + size].copy_(
+                source_buf.view(torch.uint8).flatten()[start : start + size]
+            )
+        return 0
 
-    def transfer(engine, *args):
-        nonlocal calls
-        with calls_lock:
-            calls += 1
-            index = calls
-        if index == 1:
-            first_started.set()
-            assert release_first.wait(timeout=10)
-            return 0
-        assert first_started.wait(timeout=10)
-        return -1
-
-    monkeypatch.setattr(FakeMooncakeWrapper, "batch_transfer_sync_write", transfer)
-    config = _make_worker_vllm_config("kv_producer")
+    monkeypatch.setattr(
+        FakeMooncakeWrapper, "batch_transfer_sync_write", staticmethod(transfer)
+    )
     with set_current_vllm_config(config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-
-        slots = [object(), object()]
-        worker.compression = SimpleNamespace(
-            slots=slots,
-            config=SimpleNamespace(logical_blocks_per_chunk=1),
-            fa_group_indices={0},
-            streams=[SimpleNamespace(synchronize=lambda: None) for _ in slots],
-            shutdown=lambda: None,
-        )
-        provider = SimpleNamespace(
-            wire_profile="test-provider:fixed",
-            plan=lambda *args: args,
-            compress=lambda plan: SimpleNamespace(
-                buffers=((9, 8),), descriptor=b"opaque"
-            ),
-        )
-        monkeypatch.setattr(inline_module, "create_chunk_io", lambda runtime: provider)
-        inline = inline_module.InlineCompression(worker)
-        context = zmq.asyncio.Context()
-        router = context.socket(zmq.ROUTER)
-        port = router.bind_to_random_port("tcp://127.0.0.1")
-        dealer = context.socket(zmq.DEALER)
-        dealer.connect(f"tcp://127.0.0.1:{port}")
-        encoder = msgspec.msgpack.Encoder()
-        decoder = msgspec.msgpack.Decoder(CompressionResponse)
-
-        async def serve():
-            while True:
-                identity, payload = await router.recv_multipart()
-                inline.dispatch(identity, payload, router)
-
-        server = asyncio.create_task(serve())
+        source = MooncakeConnector(config, KVConnectorRole.WORKER, cache_config)
+        target = MooncakeConnector(config, KVConnectorRole.WORKER, cache_config)
         try:
-            metadata = MooncakeConnectorMetadata()
-            metadata.reqs_to_send = {"p": ("t", [])}
-            await worker.record_send_reqs(metadata)
-            metadata.reqs_to_send = {"p": ("t", [[1, 2]])}
-            metadata.num_tokens["p"] = 2 * worker.block_size
-            await worker.record_send_reqs(metadata)
-
-            pull = MooncakeXferMetadata(
-                remote_hostname="consumer",
-                remote_port=123,
-                remote_tp_size=1,
-                remote_tp_rank=0,
-                req_blocks={"d": ("t", [[10, 11]])},
-                regions=[],
+            source.register_kv_caches(local)
+            target.register_kv_caches(remote)
+            worker = source.connector_worker
+            assert worker is not None and target.connector_worker is not None
+            worker.compression = SimpleNamespace(
+                config=SimpleNamespace(pipeline=True, logical_blocks_per_chunk=2),
+                layout=SimpleNamespace(
+                    layer_parts=[SimpleNamespace(layer_name=names[compressed_layer])]
+                ),
+                fa_group_indices={0},
+                shutdown=lambda: None,
             )
-            await dealer.send(
-                encoder.encode(
-                    CompressionSessionOpen(
-                        pull, "nonce", "buffers-v1:test-provider:fixed"
-                    )
-                )
+            metadata = target.connector_worker._build_xfer_metadata(
+                {"d": ("xfer", [[0, 1]])}, include_regions=True
             )
-            opened = decoder.decode(await asyncio.wait_for(dealer.recv(), 5))
-            assert isinstance(opened, CompressionSessionOpened)
-            assert opened.total_chunks == 4
-            assert opened.profile == "buffers-v1:test-provider:fixed"
-            await dealer.send(
-                encoder.encode(
-                    CompressionSessionOpen(pull, "duplicate", opened.profile)
-                )
+            job = OpenProducerJob(
+                1, "xfer", "d", "n", metadata, [[1, 2]], 2 * geometry["block_size"]
             )
-            duplicate = decoder.decode(await asyncio.wait_for(dealer.recv(), 5))
-            assert isinstance(duplicate, CompressionSessionOpened)
-            assert duplicate.error is not None
-            for chunk in (0, 1):
-                await dealer.send(
-                    encoder.encode(
-                        CompressionChunkPull("t", "d", chunk, ((1, 8),), "nonce")
-                    )
-                )
-            failed = decoder.decode(await asyncio.wait_for(dealer.recv(), 5))
-            assert isinstance(failed, CompressionChunkReady)
-            assert failed.error is not None
-
-            await dealer.send(
-                encoder.encode(CompressionAbort("t", "d", "failed", "nonce"))
-            )
-            reply = asyncio.ensure_future(dealer.recv())
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(reply), 0.1)
-            assert not worker.finished_sending_reqs
-
-            release_first.set()
-            responses = [decoder.decode(await asyncio.wait_for(reply, 5))]
-            while not any(isinstance(item, CompressionAbortAck) for item in responses):
-                responses.append(
-                    decoder.decode(await asyncio.wait_for(dealer.recv(), 5))
-                )
-            assert isinstance(responses[0], CompressionChunkReady)
-            assert responses[0].lengths == (8,)
-            assert responses[0].descriptor == b"opaque"
-            assert responses[-1].error is None
-            assert worker.finished_sending_reqs == {"p"}
+            metadata.physical_blocks_per_group = [2]
+            with pytest.raises(ValueError, match="matching kernel block splits"):
+                worker._session_job_open_producer(job)
+            for name in names:
+                assert torch.count_nonzero(remote[name]) == 0
+            metadata.physical_blocks_per_group = [1]
+            result = worker._session_job_open_producer(job)
+            assert result.total_chunks == 2
+            for i, name in enumerate(names):
+                if i == compressed_layer:
+                    assert torch.count_nonzero(remote[name]) == 0
+                else:
+                    assert torch.equal(remote[name][:2], local[name][1:3])
         finally:
-            release_first.set()
-            server.cancel()
-            await asyncio.gather(server, return_exceptions=True)
-            dealer.close(linger=0)
-            router.close(linger=0)
-            context.term()
-            inline.shutdown()
-            worker.shutdown()
+            source.shutdown()
+            target.shutdown()
