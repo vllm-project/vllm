@@ -126,7 +126,7 @@ class AttentionConfig:
     qsa_prefill_indexer_sharding: bool | None = None
     """Shard BF16 indexer rows on single-node SM89 and SM90 TP4/TP8.
 
-    H20 TP2 supports explicit indexer sharding for single long prefills.
+    L20 and H20 support explicit TP2 indexer sharding for single long prefills.
     """
 
     indexer_kv_dtype: IndexerKVDType | str = "auto"

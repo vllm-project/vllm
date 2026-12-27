@@ -631,7 +631,7 @@ PyNccl. The sharded indexer uses four 128-dimensional query heads, a
 handles context parallelism, full mixed-batch graphs, batch-invariant execution,
 and configurations with disabled PyNccl or NCCL symmetric memory.
 
-On H20 TP2, set `--attention-config.qsa_prefill_indexer_sharding true`
+On L20 or H20 TP2, set `--attention-config.qsa_prefill_indexer_sharding true`
 to split indexer scoring for a single prefill with no concurrent decode.
 The step must have at least 4,096 new tokens and reach 65,536 context
 tokens. Each rank owns a distinct KV head, so attention stays local

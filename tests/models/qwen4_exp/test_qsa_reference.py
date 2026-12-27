@@ -3263,7 +3263,13 @@ def test_qsa_tp_prefill_configuration_fallbacks(
         opt_in
         and current_platform.is_cuda()
         and (
-            (tp in (4, 8) and current_platform.is_device_capability(89))
+            (
+                current_platform.is_device_capability(89)
+                and (
+                    tp in (4, 8)
+                    or (tp == 2 and "L20" in current_platform.get_device_name().split())
+                )
+            )
             or (
                 current_platform.is_device_capability(90)
                 and (

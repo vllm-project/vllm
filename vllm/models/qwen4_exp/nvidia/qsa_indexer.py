@@ -120,8 +120,16 @@ def _tp_prefill_sharding_supported(
                 parallel.tensor_parallel_size == 2
                 and not automatic
                 and current_platform.is_cuda()
-                and current_platform.is_device_capability(90)
-                and "H20" in current_platform.get_device_name().split()
+                and (
+                    (
+                        current_platform.is_device_capability(89)
+                        and "L20" in current_platform.get_device_name().split()
+                    )
+                    or (
+                        current_platform.is_device_capability(90)
+                        and "H20" in current_platform.get_device_name().split()
+                    )
+                )
             )
         )
         and parallel.nnodes == 1
