@@ -1734,21 +1734,43 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("name", "parameters", "ending"),
+    ("body", "name", "parameters"),
     [
+        *[
+            (
+                "<function=get_weather>\n<parameter=city>Paris</parameter>\n" + ending,
+                "get_weather",
+                {"city": "Paris"},
+            )
+            for ending in (
+                "</function>\n</tool_call><tool_call>\n<function=get",
+                "</tool_call>",
+                "</tool_call>\n<tool_call>",
+                "</tool_call>\n<tool_call>\n<function",
+                "</tool_call>Done.",
+            )
+        ],
+        *[
+            (
+                (
+                    "<function=write_file>\n"
+                    f"<parameter{sep}content>"
+                    "Use </tool_call> on its own line.</parameter>\n"
+                    "<parameter=path>notes.md</parameter>\n</function>\n</tool_call>"
+                ),
+                "write_file",
+                {"content": "Use </tool_call> on its own line.", "path": "notes.md"},
+            )
+            for sep in ("=", " = ")
+        ],
         (
+            (
+                "<function=write_file><parameter=content>unfinished</tool_call>\n"
+                "<tool_call>\n<function=get_weather><parameter=city>Paris</parameter>"
+                "</function></tool_call>"
+            ),
             "get_weather",
             {"city": "Paris"},
-            "</function>\n</tool_call><tool_call>\n<function=get",
-        ),
-        ("get_weather", {"city": "Paris"}, "</tool_call>"),
-        ("get_weather", {"city": "Paris"}, "</tool_call>\n<tool_call>"),
-        ("get_weather", {"city": "Paris"}, "</tool_call>\n<tool_call>\n<function"),
-        ("get_weather", {"city": "Paris"}, "</tool_call>Done."),
-        (
-            "write_file",
-            {"content": "Use </tool_call> on its own line.", "path": "notes.md"},
-            "</function>\n</tool_call>",
         ),
     ],
     ids=[
@@ -1758,19 +1780,19 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
         "next-prefix",
         "trailing-prose",
         "literal-tool-end",
+        "spaced-opener",
+        "restart",
     ],
 )
-async def test_qwen3_tool_call_boundaries(
-    qwen3_client, stream, name, parameters, ending
-):
+async def test_qwen3_tool_call_boundaries(qwen3_client, stream, body, name, parameters):
     """Only a closing tag outside a parameter can finish the call."""
     messages = [{"role": "user", "content": "Call the tool."}]
-    tools = [{"type": "function", "function": {"name": n}} for n in (name, "get")]
+    tools = [
+        {"type": "function", "function": {"name": n}}
+        for n in ("get_weather", "write_file", "get")
+    ]
     prompt = await _e2e_render_chat(qwen3_client, QWEN3_MODEL, messages, tools=tools)
-    args = "".join(
-        f"<parameter={key}>{value}</parameter>\n" for key, value in parameters.items()
-    )
-    output = f"</think><tool_call>\n<function={name}>\n{args}{ending}"
+    output = f"</think><tool_call>\n{body}"
     ids = _encode(get_tokenizer(QWEN3_MODEL), output)
     generated = _make_generate_response(ids, finish_reason="length")
     resp = await qwen3_client.post(
@@ -1792,7 +1814,7 @@ async def test_qwen3_tool_call_boundaries(
     choice = (data["chunk"] if stream else data)["choices"][0]
     message = choice["delta" if stream else "message"]
     # Batch content stops at the first call. Streaming forwards later text.
-    if stream and ending.endswith("Done."):
+    if stream and body.endswith("Done."):
         assert message["content"] == "Done."
     else:
         assert not message.get("content")

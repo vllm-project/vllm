@@ -191,10 +191,15 @@ Step 3.5, GLM-4.7, HY V3, Hermes and LongCat omit the unfinished call from
 non-streaming responses in automatic mode. They keep the text before the
 call and any earlier complete calls.
 
-Qwen3 Coder and Step 3.5 treat `</tool_call>` inside a parameter as text.
+Qwen3 Coder and Step 3.5 treat a lone `</tool_call>` inside a parameter
+as text, even with spaces around the `=` in `<parameter = content>`.
 If the model omits `</function>`, `</tool_call>` can still close the call
-after the last parameter or an empty argument list. A cut in the next
-call leaves the previous call intact.
+after the last parameter or an empty argument list.
+
+If a parameter never closes, the parser can still recover the next call.
+It looks for `</tool_call>` followed by `<tool_call>`, a complete function
+header and the first parameter or a closing tag. Whitespace between the
+tags is optional. A quoted header alone stays in the parameter value.
 
 Hermes and LongCat accept a complete JSON object without a closing tag.
 In non-streaming mode they keep literal examples such as

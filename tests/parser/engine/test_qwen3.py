@@ -23,6 +23,7 @@ from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.qwen3 import (
     TOOL_CALL_END,
     TOOL_CALL_START,
+    Qwen3Parser,
     qwen3_config,
 )
 
@@ -334,6 +335,69 @@ class TestNonStreaming:
 
 
 class TestStreaming:
+    @pytest.mark.parametrize("space", ["  ", "\t", "\n"])
+    def test_spaced_parameter_boundaries(self, mock_request, space):
+        parser = Qwen3Parser(
+            make_mock_tokenizer({}), chat_template_kwargs={"enable_thinking": False}
+        )
+        chunks = [
+            "<tool_call><function=write_file><parameter",
+            space,
+            "=content>Use ",
+            "</tool_call>",
+            " <tool_call>",
+            "<function=get> as text.",
+            "</parameter",
+            space,
+            ">",
+            "</tool_call>",
+        ]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        assert not collect_content(results)
+        assert collect_function_name(results) == "write_file"
+        assert json.loads(collect_tool_arguments(results)) == {
+            "content": "Use </tool_call> <tool_call><function=get> as text."
+        }
+
+    @pytest.mark.parametrize("published", [False, True])
+    def test_restart_after_unclosed_parameter(self, mock_request, published):
+        parser = Qwen3Parser(
+            make_mock_tokenizer({}), chat_template_kwargs={"enable_thinking": False}
+        )
+        opening = "<tool_call><function=write_file>"
+        value = "<parameter=content>draft"
+        restart = "</tool_call>\n<tool_call>\n<function=get_weather><parameter=city>"
+        chunks = (
+            [
+                opening + value,
+                "</tool_call>",
+                "\n",
+                "<tool_call>",
+                "\n",
+                "<function=get_weather>",
+                "<parameter=city>",
+            ]
+            if published
+            else [opening, value + restart]
+        )
+        chunks.append("Paris</parameter></function></tool_call>")
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        calls = [c for delta, _ in results if delta for c in delta.tool_calls or []]
+        assert [
+            (c.index, c.function.name) for c in calls if c.function and c.function.name
+        ] == (
+            [(0, "write_file"), (1, "get_weather")]
+            if published
+            else [(0, "get_weather")]
+        )
+        args = "".join(
+            c.function.arguments or ""
+            for c in calls
+            if c.function and c.index == int(published)
+        )
+        assert json.loads(args) == {"city": "Paris"}
+        assert not collect_content(results)
+
     def test_basic_streaming(self, parser, mock_request):
         chunks = [
             "<tool_call>\n",

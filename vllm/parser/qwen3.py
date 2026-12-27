@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import regex as re
 
-from vllm.parser.engine.events import EventType
+from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
     ArgValueExtender,
@@ -30,6 +31,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
+from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 
 if TYPE_CHECKING:
     from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
@@ -137,7 +139,8 @@ def _param_value_end_window(text: str) -> str:
     if start == -1:
         return ""
     tail = text[start:]
-    return tail if _PARAM_VALUE_END_RE.fullmatch(tail, partial=True) else ""
+    match = _PARAM_VALUE_END_RE.fullmatch(tail, partial=True)
+    return tail if match and match.partial else ""
 
 
 def _param_value_extender(
@@ -341,6 +344,116 @@ def qwen3_config(
     )
 
 
+_FUNC_HEADER = re.compile(r"<function=([^<>\s]+)>\s*")
+_RESTART = Transition(
+    ParserState.TOOL_ARGS,
+    (EventType.TOOL_CALL_INCOMPLETE, EventType.TOOL_CALL_START, EventType.TOOL_NAME),
+)
+
+
+class _Qwen3StreamingParserEngine(StreamingParserEngine):
+    def reset(self, initial_state: ParserState | None = None) -> None:
+        super().reset(initial_state)
+        self._param_tail = ""
+        self._wrapper = ""
+        self._header: str | None = None
+
+    def _take_pending(self) -> str:
+        pending = self._wrapper + (self._header or "") + self._param_tail
+        self._wrapper = self._param_tail = ""
+        self._header = None
+        return pending
+
+    def finish(self) -> list[SemanticEvent]:
+        events = super().finish()
+        # Keep a lone literal closer, but never append a cut next header.
+        lone = self._header is None
+        pending = self._take_pending()
+        if (
+            lone
+            and pending
+            and events
+            and events[-1].type == EventType.TOOL_CALL_INCOMPLETE
+        ):
+            events.insert(
+                -1, SemanticEvent(EventType.ARG_VALUE_CHUNK, pending, self.tool_index)
+            )
+        return events
+
+    def _on_terminal(
+        self, terminal: str, value: str, token_count: int = 0
+    ) -> list[SemanticEvent]:
+        if terminal == "CLOSE_ANGLE":
+            return super()._on_terminal(terminal, value, token_count)
+
+        # A wrapper pair can itself be file content. Wait for a complete
+        # function header and its first parameter or closing tag.
+        events = []
+        if self._wrapper:
+            if self._header is None and terminal == "TOOL_START":
+                self._wrapper += value
+                self._header = ""
+                return []
+            if self._header == "" and terminal == "FUNC_PREFIX":
+                self._header = value
+                return []
+            if self._header and terminal in ("PARAM_START", "FUNC_END", "TOOL_END"):
+                match = _FUNC_HEADER.fullmatch(self._header)
+                if match:
+                    self._take_pending()
+                    events = self._apply_transition(_RESTART, match[1])
+
+        if self._param_tail or self._wrapper:
+            events.extend(super()._emit_for_state(self._take_pending()))
+        if self.state == ParserState.TOOL_ARG_VALUE and terminal == "TOOL_END":
+            self._wrapper = value
+        else:
+            events.extend(super()._on_terminal(terminal, value, token_count))
+        return events
+
+    def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+        if self.state not in (ParserState.TOOL_ARGS, ParserState.TOOL_ARG_VALUE):
+            return super()._emit_for_state(text, token_count)
+
+        # The lexer already handles canonical tags. Buffer a possible spaced
+        # spelling until the same pattern used by the converter can decide.
+        if self._param_tail or "<" in text:
+            text = self._param_tail + text
+            self._param_tail = _param_value_end_window(text)
+            if self._param_tail:
+                text = text[: -len(self._param_tail)]
+                if not text:
+                    return []
+            for match in _PARAM_VALUE_END_RE.finditer(text):
+                if (
+                    self._header
+                    and match[0].endswith("=")
+                    and not text[: match.start()].strip()
+                ):
+                    events = self._on_terminal("PARAM_START", match[0])
+                    events.extend(super()._emit_for_state(text[match.end() :]))
+                    return events
+                self.state = (
+                    ParserState.TOOL_ARG_VALUE
+                    if match[0].endswith("=")
+                    else ParserState.TOOL_ARGS
+                )
+
+        if self._wrapper:
+            if self._header:
+                candidate = self._header + text
+                if _FUNC_HEADER.fullmatch(candidate, partial=True):
+                    self._header = candidate
+                    return []
+            elif not text.strip():
+                self._wrapper += text
+                return []
+            text = self._wrapper + (self._header or "") + text
+            self._wrapper = ""
+            self._header = None
+        return super()._emit_for_state(text, token_count)
+
+
 class Qwen3Parser(ParserEngine):
     """Qwen3 parser: `<think>`/`</think>` reasoning +
     `<tool_call>` XML tool calls in a single engine.
@@ -353,6 +466,7 @@ class Qwen3Parser(ParserEngine):
     below; everything else is inherited unchanged.
     """
 
+    _streaming_engine_cls = _Qwen3StreamingParserEngine
     CONFIG_NAME = "qwen3"
     THINK_START = THINK_START
     THINK_END = THINK_END
@@ -391,6 +505,43 @@ class Qwen3Parser(ParserEngine):
             self._arg_value_extender = functools.partial(
                 _qwen3_arg_value_extender, closed=closed
             )
+
+    def _feed(
+        self, delta_text: str, delta_token_ids: Sequence[int]
+    ) -> list[SemanticEvent]:
+        previous = self._engine.tool_index
+        events = super()._feed(delta_text, delta_token_ids)
+        if previous == self._engine.tool_index:
+            return events
+
+        abandoned = {
+            e.tool_index for e in events if e.type == EventType.TOOL_CALL_INCOMPLETE
+        }
+        if not abandoned:
+            return events
+
+        # Drop unsent fragments of abandoned calls. Only an index already
+        # visible to the client must stay reserved for the rest of the stream.
+        if (
+            previous in abandoned
+            and previous < len(self._tool_slots)
+            and not self._tool_slots[previous].name_sent
+        ):
+            self._tool_slots.pop()
+        kept = []
+        offset = 0
+        for event in events:
+            if event.tool_index in abandoned:
+                if (
+                    event.type == EventType.TOOL_CALL_INCOMPLETE
+                    and event.tool_index >= len(self._tool_slots)
+                ):
+                    offset += 1
+                continue
+            event.tool_index -= offset
+            kept.append(event)
+        self._engine.tool_index -= offset
+        return kept
 
     def extract_tool_calls_from_content(
         self, content: str, request: ChatCompletionRequest
