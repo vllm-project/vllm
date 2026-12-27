@@ -333,6 +333,7 @@ def test_dspine2_graph_refreshes_inputs_and_rejects_padded_buckets():
     desc = SimpleNamespace(num_reqs=2, cg_mode=CUDAGraphMode.FULL)
     manager.dispatch = Mock(return_value=desc)
     worker = object.__new__(DSpine2Speculator)
+    worker.max_num_reqs = 3
     worker.device = manager.device
     worker.hidden_size = 1
     worker._qsa_layer_ids = (23,)
@@ -347,6 +348,7 @@ def test_dspine2_graph_refreshes_inputs_and_rejects_padded_buckets():
         return result[:, None].expand(-1, 7), None
 
     def capture(prepare, label):
+        prepare(SimpleNamespace(num_reqs=3))
         forward = prepare(desc)
         manager.run_fullgraph = lambda d: forward(d.cg_mode)
 
@@ -354,6 +356,17 @@ def test_dspine2_graph_refreshes_inputs_and_rejects_padded_buckets():
     manager.capture = capture
     manager.capture_draft(worker)
     assert not manager.replay_draft(1, {})
+    for key in ("anc_tok", "aux_prev", "gdn_bnd_valid"):
+        assert manager.inputs[2][key].data_ptr() == manager.inputs[3][key].data_ptr()
+    assert (
+        manager.inputs[2]["gdn_bnd_x"][34].data_ptr()
+        == manager.inputs[3]["gdn_bnd_x"][34].data_ptr()
+    )
+    manager.dispatch.return_value = SimpleNamespace(
+        num_reqs=1, cg_mode=CUDAGraphMode.FULL
+    )
+    assert not manager.replay_draft(1, {})
+    manager.dispatch.return_value = desc
     from torch.utils._pytree import tree_map
 
     inputs = tree_map(torch.clone, manager.inputs[2])
@@ -362,6 +375,11 @@ def test_dspine2_graph_refreshes_inputs_and_rejects_padded_buckets():
         inputs["gdn_state_slots"][34].copy_(torch.tensor([4, 2]))
         assert manager.replay_draft(2, inputs)
         assert (worker.draft_tokens == 5 + offset).all()
+    manager.graphs = {}
+    manager.breakable_cg_runner = None
+    manager.release_graphs()
+    assert not manager.inputs
+    assert not manager.replay_draft(2, inputs)
 
 
 @pytest.mark.parametrize(

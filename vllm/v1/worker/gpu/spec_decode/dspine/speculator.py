@@ -172,13 +172,15 @@ class DSpine2GraphManager(CudaGraphManager):
     def capture_draft(self, worker: DSpine2Speculator) -> None:
         self.inputs: dict[int, dict[str, Any]] = {}
 
-        def prepare(desc: BatchExecutionDescriptor):
-            n = desc.num_reqs
-            assert n is not None
+        from torch.utils._pytree import tree_map
+
+        # Only one batch runs on the worker stream at a time. All capture
+        # sizes can read views into the same persistent staging allocation.
+        def allocate(n: int):
             hidden = worker._bnd[34].new_zeros((n, worker.hidden_size))
             index = torch.zeros(n, dtype=torch.int32, device=self.device)
             valid = torch.zeros(n, dtype=torch.bool, device=self.device)
-            args = dict(
+            return dict(
                 anc_tok=index.long(),
                 anc_pos=index.long(),
                 valid_prev=valid,
@@ -191,10 +193,24 @@ class DSpine2GraphManager(CudaGraphManager):
                 qsa_sel_counts={lid: index.clone() for lid in worker._qsa_layer_ids},
                 gdn_state_slots={lid: index.clone() for lid in _GDN_LAYERS},
                 gdn_bnd_x={
-                    lid: buf[:n].clone().zero_() for lid, buf in worker._bnd.items()
+                    lid: buf.new_zeros((n, *buf.shape[1:]))
+                    for lid, buf in worker._bnd.items()
                 },
                 gdn_bnd_valid=valid.new_zeros((n, 3)),
             )
+
+        staging = None
+
+        def prepare(desc: BatchExecutionDescriptor):
+            nonlocal staging
+            n = desc.num_reqs
+            assert n is not None and 0 < n <= worker.max_num_reqs
+            # FULL descriptors are captured largest first. Avoid allocating
+            # for scheduler slots that are never eligible for replay.
+            if staging is None:
+                staging = allocate(n)
+            assert n <= staging["anc_tok"].shape[0]
+            args = tree_map(lambda t: t[:n], staging)
             self.inputs[n] = args
             pools = {lid: worker._gdn_layers[lid].kv_cache[1] for lid in _GDN_LAYERS}
 
@@ -211,10 +227,18 @@ class DSpine2GraphManager(CudaGraphManager):
 
         self.capture(prepare, "Capturing DSpine2 draft graphs")
 
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self.inputs = {}
+
     def replay_draft(self, n: int, inputs: dict[str, Any]) -> bool:
         desc = self.dispatch(n, n, 1, 0)
         # Never let padded requests read a live target state or block table.
-        if desc.cg_mode != CUDAGraphMode.FULL or desc.num_reqs != n:
+        if (
+            desc.cg_mode != CUDAGraphMode.FULL
+            or desc.num_reqs != n
+            or n not in self.inputs
+        ):
             return False
         for name, dst in self.inputs[n].items():
             src = inputs[name]
@@ -283,6 +307,7 @@ class DSpine2Speculator(DraftModelSpeculator):
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
+        self.draft_graph = None
         self._remove_qsa_hooks()
         target_language_model = (
             target_model.get_language_model()
@@ -364,6 +389,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         kernel_block_sizes: list[int],
     ) -> None:
         del kernel_block_sizes
+        self.draft_graph = None
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
         self.block_tables = block_tables
