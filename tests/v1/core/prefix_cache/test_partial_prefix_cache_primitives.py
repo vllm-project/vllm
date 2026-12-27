@@ -765,7 +765,8 @@ def test_block_mask_splits_events_into_aligned_runs():
         assert list(event.block_hashes) == external_hashes[start_block:end_block]
         assert event.parent_block_hash == external_hashes[start_block - 1]
         assert event.block_size == block_size
-        assert event.token_ids == token_ids[
-            start_block * block_size : end_block * block_size
-        ]
+        assert (
+            event.token_ids
+            == token_ids[start_block * block_size : end_block * block_size]
+        )
         assert len(event.token_ids) == len(event.block_hashes) * event.block_size
