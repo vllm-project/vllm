@@ -646,6 +646,7 @@ def test_logprobs_mode(logprobs_mode: LogprobsMode):
         # 2 other llms alive during whole session; must also cover the
         # cudagraph memory reservation from startup profiling.
         gpu_memory_utilization=0.1,
+        max_num_seqs=16,
         max_model_len=16,
         logprobs_mode=logprobs_mode,
     )
@@ -687,6 +688,7 @@ def test_prompt_logprobs_mode():
             "facebook/opt-125m",
             enable_prefix_caching=False,
             gpu_memory_utilization=0.1,
+            max_num_seqs=16,
             max_model_len=16,
             logprobs_mode=mode,
         )
@@ -1619,6 +1621,123 @@ def test_token_logprobs_large_batch_int64_row_offset():
     )
 
 
+@pytest.mark.parametrize("vocab_size", [151936, 128256])
+def test_token_logprobs_match_fp32_log_softmax_under_batch_invariance(
+    vocab_size: int, monkeypatch: pytest.MonkeyPatch
+):
+    """Under batch invariance, BF16 logits and their FP32 copy must both give
+    log_softmax(logits.float()) bit for bit, the logprobs a trainer computes."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernel is Triton")
+    import vllm.envs as envs
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = 4 * torch.randn(256, vocab_size, device="cuda", generator=gen)
+    logits = logits.to(torch.bfloat16)
+    token_ids = torch.randint(vocab_size, (256, 4), device="cuda", generator=gen)
+    expected = log_softmax(logits.float()).gather(1, token_ids).view(torch.int32)
+    for x in (logits, logits.float()):
+        actual = compute_token_logprobs(x, token_ids).view(torch.int32)
+        rows = int((actual != expected).any(dim=1).sum())
+        assert rows == 0, f"{x.dtype} logits: {rows}/256 rows differ"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_token_logprobs_padded_unaligned_vocab_under_batch_invariance(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
+    """Under batch invariance, padded views of an unaligned vocab (e.g. GPT-2's
+    50257 padded to 50304) must match contiguous FP32 log_softmax bit for bit
+    at batch_size=1 (1-row prompt chunks) and batch_size>1 (head_dtype=float32),
+    without re-copying already-contiguous FP32 logits."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernel is Triton")
+    import vllm.envs as envs
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    vocab_size, padded_vocab, num_rows = 50257, 50304, 64
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    full = (4 * torch.randn(num_rows, padded_vocab, device="cuda", generator=gen)).to(
+        dtype
+    )
+    padded = full[:, :vocab_size]
+    assert padded.stride() == (padded_vocab, 1)
+
+    contiguous_fp32 = torch.empty_like(
+        padded, dtype=torch.float32, memory_format=torch.contiguous_format
+    ).copy_(padded)
+    assert contiguous_fp32.stride() == (vocab_size, 1)
+
+    token_ids = torch.randint(
+        vocab_size, (num_rows, 4), device="cuda", dtype=torch.int64, generator=gen
+    )
+    expected = log_softmax(contiguous_fp32).gather(1, token_ids).view(torch.int32)
+
+    multi = compute_token_logprobs(padded, token_ids).view(torch.int32)
+    diff_multi = int((multi != expected).any(dim=1).sum())
+    assert diff_multi == 0, f"{dtype} multi-row padded: {diff_multi}/{num_rows} differ"
+
+    singles = torch.cat(
+        [
+            compute_token_logprobs(padded[i : i + 1], token_ids[i : i + 1])
+            for i in range(num_rows)
+        ]
+    ).view(torch.int32)
+    diff_single = int((singles != expected).any(dim=1).sum())
+    assert diff_single == 0, (
+        f"{dtype} 1-row padded: {diff_single}/{num_rows} differ from expected"
+    )
+    assert torch.equal(singles, multi)
+
+    # 1-row prompt chunks through compute_prompt_logprobs_with_chunking must
+    # match multi-row chunks and contiguous FP32 log_softmax bit for bit.
+    prompt_tids = token_ids[:, 0]
+    _, chunked_multi, _ = compute_prompt_logprobs_with_chunking(
+        prompt_tids, full, lambda h: h[:, :vocab_size], 3
+    )
+    chunked_single = torch.cat(
+        [
+            compute_prompt_logprobs_with_chunking(
+                prompt_tids[i : i + 1],
+                full[i : i + 1],
+                lambda h: h[:, :vocab_size],
+                3,
+            )[1]
+            for i in range(num_rows)
+        ]
+    )
+    assert torch.equal(
+        chunked_single[:, 0].view(torch.int32),
+        chunked_multi[:, 0].view(torch.int32),
+    )
+    assert torch.equal(chunked_single[:, 0].view(torch.int32), expected[:, 0])
+
+    # Already-contiguous (vocab_size, 1) FP32 (e.g. sampler.py's copy) must not
+    # be copied again.
+    if dtype == torch.float32:
+        for batch in (contiguous_fp32[:1], contiguous_fp32):
+            tids = token_ids[: batch.shape[0]]
+            actual = compute_token_logprobs(batch, tids).view(torch.int32)
+            assert torch.equal(actual, expected[: batch.shape[0]])
+            before = torch.accelerator.memory_stats()["allocated_bytes.all.allocated"]
+            compute_token_logprobs(batch, tids)
+            after = torch.accelerator.memory_stats()["allocated_bytes.all.allocated"]
+            assert after - before < batch.nbytes, (
+                f"unexpected copy for contiguous FP32 {tuple(batch.shape)}: "
+                f"allocated {after - before} bytes >= {batch.nbytes}"
+            )
+
+
 @pytest.mark.parametrize("split_topk", [False, True])
 @pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
 def test_chunked_prompt_logprobs_match_unchunked(
@@ -1740,3 +1859,148 @@ def test_trace_replay_with_spec_decode():
                 rel_tol=5e-2,
                 abs_tol=2.5e-1,
             )
+
+
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
+@pytest.mark.parametrize("num_prompt_logprobs", [0, 3, -1])
+def test_prompt_logprobs_out_of_vocab(
+    logprobs_mode: LogprobsMode, num_prompt_logprobs: int
+) -> None:
+    """OOV prompt tokens score -inf without changing vocabulary scores."""
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        CHUNK_SIZE,
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    vocab_size = 32
+    device = current_platform.device_type
+    # A padded row makes an unguarded OOV read deterministic and in-allocation.
+    backing = torch.full((CHUNK_SIZE + 3, vocab_size + 1), 7.0, device=device)
+    logits = backing[:, :vocab_size]
+    logits[:] = torch.arange(vocab_size, device=device) / vocab_size
+    prompt_token_ids = torch.arange(len(logits), device=device) % vocab_size
+    prompt_token_ids[[0, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 2]] = vocab_size
+    oov_mask = prompt_token_ids == vocab_size
+
+    token_ids, scores, ranks = compute_prompt_logprobs_with_chunking(
+        prompt_token_ids,
+        logits,
+        lambda hidden_states: hidden_states,
+        num_prompt_logprobs,
+        logprobs_mode,
+    )
+
+    torch.testing.assert_close(token_ids[:, 0].long(), prompt_token_ids)
+    assert torch.isneginf(scores[oov_mask, 0]).all()
+    assert (ranks[oov_mask] == vocab_size + 1).all()
+    reference = logits if logprobs_mode == "raw_logits" else logits.log_softmax(-1)
+    expected = (
+        reference[~oov_mask].gather(1, prompt_token_ids[~oov_mask, None]).squeeze(1)
+    )
+    torch.testing.assert_close(scores[~oov_mask, 0], expected)
+    assert (ranks[~oov_mask] == vocab_size - prompt_token_ids[~oov_mask]).all()
+    num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+    expected_scores, expected_ids = reference.topk(num_logprobs, dim=-1)
+    torch.testing.assert_close(token_ids[:, 1:].long(), expected_ids)
+    torch.testing.assert_close(scores[:, 1:], expected_scores)
+
+
+@pytest.fixture(scope="module")
+def llava_oov_model_path(tmp_path_factory: pytest.TempPathFactory) -> str:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import (
+        CLIPImageProcessor,
+        CLIPVisionConfig,
+        LlamaConfig,
+        LlavaConfig,
+        LlavaForConditionalGeneration,
+        LlavaProcessor,
+        TokenizersBackend,
+    )
+
+    model_path = tmp_path_factory.mktemp("llava-oov-image-token")
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "hello": 3, "world": 4}
+    vocab.update({f"token{i}": i for i in range(5, 32)})
+    vocab["<image>"] = 32
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<unk>",
+        additional_special_tokens=["<image>"],
+    )
+    LlavaProcessor(
+        image_processor=CLIPImageProcessor(
+            size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}
+        ),
+        tokenizer=tokenizer,
+        patch_size=16,
+        num_additional_image_tokens=1,
+        vision_feature_select_strategy="default",
+    ).save_pretrained(model_path)
+    layer_config = dict(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+    )
+    config = LlavaConfig(
+        text_config=LlamaConfig(vocab_size=32, **layer_config),
+        vision_config=CLIPVisionConfig(image_size=32, patch_size=16, **layer_config),
+        image_token_index=32,
+        image_seq_length=4,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = LlavaForConditionalGeneration(config)
+        # Transformers 5 flattened CLIPVisionModel; write the checkpoint layout
+        # consumed by vLLM's CLIP vision tower.
+        state_dict = {
+            key.replace("model.vision_tower.", "model.vision_tower.vision_model.")
+            if key.startswith("model.vision_tower.")
+            and not key.startswith("model.vision_tower.vision_model.")
+            else key: value
+            for key, value in model.state_dict().items()
+        }
+        model.save_pretrained(model_path, state_dict=state_dict)
+    return str(model_path)
+
+
+def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) -> None:
+    from PIL import Image
+
+    image_token_id = 32
+    prompt = {
+        "prompt": "hello <image> world",
+        "multi_modal_data": {"image": Image.new("RGB", (32, 32), color="red")},
+    }
+    with vllm_runner(
+        llava_oov_model_path,
+        dtype="half",
+        max_model_len=64,
+        max_num_batched_tokens=4,
+        enable_chunked_prefill=True,
+        limit_mm_per_prompt={"image": 1},
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        # The module-scoped vllm_model fixture may still hold 40% of the GPU.
+        gpu_memory_utilization=0.1,
+        kv_cache_memory_bytes=16 << 20,
+    ) as model:
+        params = SamplingParams(temperature=0, max_tokens=2)
+        baseline = model.llm.generate(prompt, params, use_tqdm=False)[0]
+        params = SamplingParams(temperature=0, max_tokens=2, prompt_logprobs=1)
+        output = model.llm.generate(prompt, params, use_tqdm=False)[0]
+
+    assert output.outputs[0].token_ids == baseline.outputs[0].token_ids
+    assert output.prompt_token_ids == [3] + [image_token_id] * 4 + [4]
+    assert output.prompt_logprobs is not None
+    assert len(output.prompt_logprobs) == len(output.prompt_token_ids)
+    for entry in output.prompt_logprobs[1:-1]:
+        assert entry is not None
+        assert entry[image_token_id].logprob == -math.inf
+        assert entry[image_token_id].rank == image_token_id + 1

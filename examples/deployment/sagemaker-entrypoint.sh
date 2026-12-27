@@ -20,5 +20,8 @@ while IFS='=' read -r key value; do
     fi
 done < <(env | grep "^${PREFIX}")
 
+# SageMaker routes (/ping, /invocations) are served by the Python frontend only
+export VLLM_USE_RUST_FRONTEND=0
+
 # Pass the collected arguments to the main entrypoint
 exec standard-supervisor vllm serve "${ARGS[@]}"

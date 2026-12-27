@@ -15,13 +15,13 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
@@ -51,6 +52,8 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +160,30 @@ def get_kv_cache_layer_configs(
     return layer_configs
 
 
+def warn_if_kv_cache_dtype_recipe_unused(vllm_config: VllmConfig) -> None:
+    """KV cache dtype recipes assume interleaved full-attention and
+    sliding-window layers; otherwise one of the two dtypes goes unused."""
+    cache_config = vllm_config.cache_config
+    if cache_config.sliding_window_cache_dtype is None:
+        return
+    attn_layers = get_layers_from_vllm_config(vllm_config, Attention)
+    is_sliding = [layer.sliding_window is not None for layer in attn_layers.values()]
+    if any(is_sliding) and not all(is_sliding):
+        return
+    layout, dtype = (
+        ("only sliding-window", cache_config.sliding_window_cache_dtype)
+        if any(is_sliding)
+        else ("no sliding-window", cache_config.cache_dtype)
+    )
+    logger.warning_once(
+        "The KV cache dtype recipe targets models that interleave "
+        "full-attention and sliding-window layers, but this model has %s "
+        "attention layers. Use --kv-cache-dtype %s instead.",
+        layout,
+        dtype,
+    )
+
+
 def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
@@ -249,9 +276,7 @@ def init_attn_backend(
                     f"{attn_backend.get_name()}."
                 )
             if layer_name in fast_prefill_eligible_layers:
-                attn_backend = create_fast_prefill_custom_backend(
-                    "FastPrefill", attn_backend
-                )
+                attn_backend = attn_backend.get_fast_prefill_backend_cls()
 
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 
@@ -405,7 +430,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
@@ -427,9 +452,10 @@ def init_kv_cache(
                 kernel_block_sizes,
                 allocate=allocate,
             )
-    return bind_kv_caches(
+    bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )
+    return kv_caches
 
 
 def bind_kv_caches(
@@ -486,6 +512,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -506,8 +533,9 @@ def build_attn_metadata(
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and builder differ only in their state
-    # indices, so later groups re-gather those from the first group's metadata.
-    # Also at capture, so FULL graphs share the batch-level buffers.
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's metadata. Also at capture,
+    # so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
@@ -549,6 +577,7 @@ def build_attn_metadata(
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             causal=group_causal,
+            pcp_partitioned=pcp_partitioned,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=positions,
@@ -563,8 +592,10 @@ def build_attn_metadata(
         for attn_group in groups:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
             reuse_key = None
-            if attn_metadata_builder.supports_update_block_table and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                attn_metadata_builder.supports_update_block_table
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
             if reuse_key in cached_metadata:

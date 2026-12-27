@@ -30,10 +30,12 @@ model:
 
 features:
   tool_calling:
-    description: "OpenAI harmony tool-call parser with automatic tool choice"
+    description: "OpenAI harmony tool-call and reasoning parsers with automatic tool choice"
     args:
       - "--tool-call-parser"
       - "openai"
+      - "--reasoning-parser"
+      - "openai_gptoss"
       - "--enable-auto-tool-choice"
   spec_decoding:
     description: "EAGLE3 speculative decoding for accelerated inference"
@@ -244,7 +246,7 @@ guide: |
   For user-defined function calling:
 
   ```bash
-  vllm serve ... --tool-call-parser openai --enable-auto-tool-choice
+  vllm serve ... --tool-call-parser openai --reasoning-parser openai_gptoss --enable-auto-tool-choice
   ```
 
   ## Client Usage
