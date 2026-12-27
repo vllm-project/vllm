@@ -86,6 +86,19 @@ def test_getitem_moved_to_producer_subgraph():
     assert torch.allclose(output_original, output_split), "Output mismatch"
 
 
+def test_tensor_indexing_stays_in_its_subgraph():
+    def model_fn(x, i):
+        out = torch.zeros_like(x)
+        torch.ops.silly.attention(x, x, x, out)
+        return out[: out.relu().size(0)], out[i]
+
+    gm = fx.symbolic_trace(model_fn)
+    split_gm, _ = split_graph(gm, ["silly::attention"])
+
+    args = torch.randn(4, 3), torch.tensor([2, 0])
+    torch.testing.assert_close(split_gm(*args), gm(*args))
+
+
 def test_no_tuple_inputs_with_multiple_consumers():
     """Test that when a tuple is consumed by multiple split operations,
     getitem operations are properly moved to avoid tuple inputs.
