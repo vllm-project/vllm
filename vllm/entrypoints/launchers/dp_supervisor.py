@@ -305,6 +305,7 @@ class DPSupervisor:
         self._processes: list[BaseProcess] = []
         self._shutdown_event = asyncio.Event()
         self._shutdown_signal = signal.SIGTERM
+        self._probe_error: RuntimeError | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -462,20 +463,16 @@ class DPSupervisor:
                     ),
                     return_exceptions=True,
                 )
-                all_healthy = all(r is True for r in results)
-
-                if all_healthy:
-                    # If all healthy, we are ready to receive requests.
-                    # This conditional avoids a potential race condition
-                    # where shutdown is set, THEN the probe returns true.
-                    if not self._shutdown_event.is_set():
-                        self._is_ready = True
+                if self._shutdown_event.is_set():
+                    return
+                if all(r is True for r in results):
+                    self._is_ready = True
                 elif self._is_ready:
-                    # Once ready, any failure in the probe means vLLM is dead.
+                    # Closing the HTTP session can be cancelled during shutdown.
+                    # Record the failure before waking the monitor.
                     num_unhealthy = sum(1 for r in results if r is not True)
-                    logger.info(
-                        "DPSupervisor probe found %s unhealthy DP Servers.",
-                        num_unhealthy,
+                    self._probe_error = RuntimeError(
+                        f"DPSupervisor found {num_unhealthy} unhealthy DP servers."
                     )
                     self._is_ready = False
                     self._shutdown_event.set()
@@ -492,34 +489,25 @@ class DPSupervisor:
                     )
 
     async def _monitor_children(self) -> None:
-        """Main coroutine task that monitors the children vLLM servers.
+        """Monitor local DP servers until shutdown.
 
-        Before the vLLM servers are /ready:
-        - if the pid is dead, we will shut down
-        - if the probe fails, we try again after dp_supervisor_probe_interval_s
-
-        After the vLLM servers are /ready:
-        - if the pid is dead, we will shut down
-        - if the probe fails, we will shut down
+        An unexpected child exit or a failed health probe after readiness
+        causes a nonzero supervisor exit. Startup probes retry until ready.
+        SIGINT or SIGTERM received first initiates a normal shutdown.
         """
         probe_task = asyncio.create_task(
             self._probe_all_children(), name="dp-health-probe"
         )
+        probe_task.add_done_callback(lambda _: self._shutdown_event.set())
 
         try:
             while not self._shutdown_event.is_set():
-                # 1. Check for dead processes
-                n_failed = len([p for p in self._processes if not p.is_alive()])
-                if n_failed > 0:
-                    logger.info("DPSupervisor found %s exited DP Servers.", n_failed)
-                    break
-
-                # 2. Check if the probe background task crashed or failed.
-                if probe_task.done():
-                    # Extract exception if it crashed, or log failure
-                    exc = probe_task.exception() if not probe_task.cancelled() else None
-                    logger.info("DPSupervisor probe task stopped. Exception: %s", exc)
-                    break
+                for process in self._processes:
+                    if not process.is_alive():
+                        raise RuntimeError(
+                            f"{process.name} exited unexpectedly with code "
+                            f"{process.exitcode}."
+                        )
 
                 # Sleep for probe_interval seconds or until a shutdown.
                 with contextlib.suppress(asyncio.TimeoutError):
@@ -533,11 +521,14 @@ class DPSupervisor:
                     )
 
         finally:
-            # Cleanup probe task if needed.
-            if not probe_task.done():
-                probe_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await probe_task
+            self._shutdown_event.set()
+            # Await completed probes too so their failures reach the supervisor.
+            probe_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await probe_task
+
+        if self._probe_error is not None:
+            raise self._probe_error
 
     async def _shutdown_children(self) -> None:
         """Terminate the vLLM DP servers."""
