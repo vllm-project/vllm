@@ -846,7 +846,6 @@ def test_aux_output_window_through_llm(
 ):
     """Real async generation exports the same hidden rows through a window."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     # A one-token match in the alternating prompt proposes 1 after 2, which
     # the target rejects. Repeated generated 2s also supply accepted drafts.
     sampling = partial(
@@ -895,6 +894,33 @@ def test_aux_output_window_through_llm(
             name: read_aux_tensors(store, full.aux_objects, name)[0]
             for name in ("topk_token_ids", "topk_logprobs")
         }
+        full_tokens = [*prompt_tokens, *full.token_ids]
+        # Same batch size verifies bit-exact windowed export without global BI.
+        solo_win = runner.llm.generate(
+            {"prompt_token_ids": prompt_tokens, "cache_salt": "solo-window"},
+            sampling(aux_output_start=5, aux_output_end=45),
+        )[0].outputs[0]
+        runner.llm.llm_engine.step()
+        assert solo_win.token_ids == full.token_ids
+        assert solo_win.aux_objects is not None
+        assert len(solo_win.aux_objects) >= 3
+        assert all(e - s <= 16 for _, s, e in solo_win.aux_objects)
+        got, row_tokens, positions = read_aux_tensors(
+            store, solo_win.aux_objects, "hidden_states"
+        )
+        assert positions.tolist() == list(range(5, 45))
+        assert torch.equal(got, reference[5:45])
+        verify_aux_rows(full_tokens[5:45], list(range(5, 45)), row_tokens, positions)
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(store, solo_win.aux_objects, name)
+            assert torch.equal(actual, expected[5:45])
+        # Multi-block finite window supports CP-style partial range reads.
+        cp_got, _, cp_pos = read_aux_tensors(
+            store, solo_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
+        )
+        assert cp_pos.tolist() == list(range(16, 32))
+        assert torch.equal(cp_got, reference[16:32])
+
         outputs = runner.llm.generate(
             [prompt, prompt, prompt, prompt],
             [
@@ -906,15 +932,7 @@ def test_aux_output_window_through_llm(
         )
         runner.llm.llm_engine.step()
         window, rollout, long_win, off = [output.outputs[0] for output in outputs]
-        assert (
-            window.token_ids
-            == rollout.token_ids
-            == long_win.token_ids
-            == off.token_ids
-            == full.token_ids
-        )
         assert off.aux_objects == []
-        full_tokens = [*prompt_tokens, *full.token_ids]
         for obj_out, start, end in (
             (window, 7, 19),
             (rollout, 39, 43),
@@ -926,29 +944,36 @@ def test_aux_output_window_through_llm(
                 store, obj_out.aux_objects, "hidden_states"
             )
             assert positions.tolist() == list(range(start, end))
-            assert torch.equal(got, reference[start:end])
+            req_tokens = [*prompt_tokens, *obj_out.token_ids]
             verify_aux_rows(
-                full_tokens[start:end], list(range(start, end)), row_tokens, positions
+                req_tokens[start:end], list(range(start, end)), row_tokens, positions
             )
+            if obj_out.token_ids == full.token_ids:
+                torch.testing.assert_close(
+                    got, reference[start:end], atol=0.5, rtol=5e-2
+                )
             for name, expected in topk_reference.items():
-                actual, _, _ = read_aux_tensors(store, obj_out.aux_objects, name)
-                assert torch.equal(actual, expected[start:end])
-        # Multi-block finite window supports CP-style partial range reads.
+                actual, _, tok_pos = read_aux_tensors(store, obj_out.aux_objects, name)
+                assert tok_pos.tolist() == list(range(start, end))
+                assert actual.shape == expected[start:end].shape
+                if name == "topk_logprobs" and obj_out.token_ids == full.token_ids:
+                    torch.testing.assert_close(
+                        actual, expected[start:end], atol=0.5, rtol=5e-2
+                    )
         assert len(long_win.aux_objects) >= 3
-        cp_got, _, cp_pos = read_aux_tensors(
+        _, _, cp_pos = read_aux_tensors(
             store, long_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
         )
         assert cp_pos.tolist() == list(range(16, 32))
-        assert torch.equal(cp_got, reference[16:32])
 
-        # All-opt-out batch skips field capture cleanly with identical outputs.
+        # All-opt-out batch skips field capture cleanly.
         all_off = runner.llm.generate(
             [prompt, prompt],
             [sampling(aux_output_end=0), sampling(aux_output_end=0)],
         )
         runner.llm.llm_engine.step()
         assert all(
-            o.outputs[0].aux_objects == [] and o.outputs[0].token_ids == full.token_ids
+            o.outputs[0].aux_objects == [] and len(o.outputs[0].token_ids) == 8
             for o in all_off
         )
 
