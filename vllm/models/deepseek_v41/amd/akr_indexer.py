@@ -25,7 +25,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import covered
 from vllm.models.deepseek_v41.amd.akr_routes import (
     INDEXER_MAX_ENTRIES,
-    MAX_ROWS,
     indexer_bound,
     indexer_rows_ok,
     prepared,
@@ -34,6 +33,7 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
 logger = init_logger(__name__)
 
 TOPK = 512
+INDEXER_MAX_ROWS = 4096
 
 
 class IndexerState:
@@ -53,9 +53,9 @@ class Buffers:
 
     def __init__(self, device: torch.device) -> None:
         i32 = torch.int32
-        self.slots = torch.zeros(MAX_ROWS * TOPK, dtype=i32, device=device)
-        self.indptr = torch.zeros(MAX_ROWS + 1, dtype=i32, device=device)
-        self.lens = torch.zeros(MAX_ROWS, dtype=i32, device=device)
+        self.slots = torch.zeros(INDEXER_MAX_ROWS * TOPK, dtype=i32, device=device)
+        self.indptr = torch.zeros(INDEXER_MAX_ROWS + 1, dtype=i32, device=device)
+        self.lens = torch.zeros(INDEXER_MAX_ROWS, dtype=i32, device=device)
         self.scores: dict[int, torch.Tensor] = {}
 
     def scores_for(self, max_ctx: int) -> torch.Tensor | None:
@@ -67,7 +67,7 @@ class Buffers:
         buf = self.scores.get(cols)
         if buf is None:
             buf = torch.empty(
-                MAX_ROWS, cols, dtype=torch.float32, device=self.slots.device
+                INDEXER_MAX_ROWS, cols, dtype=torch.float32, device=self.slots.device
             )
             self.scores[cols] = buf
         return buf
@@ -106,7 +106,7 @@ def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
     rows = row_ends.shape[0]
     next_n = native.next_n
     if (
-        not 0 < rows <= MAX_ROWS
+        not 0 < rows <= INDEXER_MAX_ROWS
         or rows % next_n
         or not indexer_rows_ok(st.bound, rows, st.consumer)
         or not covered(st.topk.op, st.topk.blocker(q[:rows]))
