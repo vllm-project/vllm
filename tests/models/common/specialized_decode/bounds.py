@@ -266,17 +266,19 @@ def nearer(x: Bounded, round_to: Callable[[torch.Tensor], torch.Tensor]) -> Boun
     """`x` put through `round_to`, the rounding *emulated* into the reference
     rather than charged: the value becomes this reference's own value rounded,
     and what is left of the error is only the chance that the kernel's value
-    landed on a different grid point.
+    landed on a different grid point. `round_to` must be elementwise and
+    monotone, which every rule in `reference` is except `mx_quantize`, whose
+    E8M0 scale a group of 32 shares: moving one element there moves the scale,
+    so the three roundings below are not of the same function.
 
-    A rounding is monotone, so the kernel's value, somewhere within `x.error`
-    of `x.value`, rounds to a grid point somewhere between the two ends of that
-    interval rounded. Both ends are reachable, which makes the result *exact*
-    and not a bound: no smaller error is sound and no larger one is needed.
-    Most of the time the three roundings agree and the error is zero. Exact to
-    float64, that is: an error below float64's own spacing at the value moves
-    neither end and comes back settled. That needs an error more than 2^52
-    times smaller than the value carrying it, which a declaration that is not
-    already exactly zero does not produce.
+    Monotone is what makes this exact. The kernel's value, somewhere within
+    `x.error` of `x.value`, rounds to a grid point somewhere between the two
+    ends of that interval rounded, and both ends are reachable: no smaller
+    error is sound and no larger one is needed. Most of the time the three
+    roundings agree and the error is zero. Exact to float64, that is: an error
+    below float64's own spacing at the value moves neither end and comes back
+    settled, which takes an error more than 2^52 times smaller than the value
+    carrying it.
 
     Nothing here reasons about step sizes, which is the point. A half-step
     argument has to know which side of a binade boundary it is on, because the

@@ -1122,13 +1122,19 @@ def test_an_emulated_rounding_still_bounds_the_value_the_kernel_rounded(relative
 
     `relative=4.0` is the regime where a half-step-plus-the-error argument
     stops being a bound at all, because the error reaches across binades and
-    the step at the far end is no longer the step here."""
+    the step at the far end is no longer the step here. The two endpoints are
+    drawn explicitly rather than left to the sampling: that is the whole of
+    where the old derivation is unsound, by 1.8 at this width, and `rand` is
+    open at both ends, so sixteen interior draws never once see it."""
     value = _perturbed(seed=23, n=512)[0] * 1e2
     error = value.abs() * relative
     out = B.emulated_rounding(B.Bounded(value, error))
     generator = torch.Generator().manual_seed(24)
-    for _ in range(16):
-        offset = torch.rand(value.shape, generator=generator, dtype=R.F64) * 2 - 1
+    ends = torch.ones_like(value)
+    for offset in [-ends, ends] + [
+        torch.rand(value.shape, generator=generator, dtype=R.F64) * 2 - 1
+        for _ in range(16)
+    ]:
         kernel = R.bf16_rne(value + offset * error)
         assert ((kernel - out.value).abs() <= out.error).all(), (
             "an emulated rounding let the kernel's own grid point out of the "
@@ -1169,7 +1175,7 @@ def test_an_emulated_rounding_takes_the_format_it_is_given():
 
 def test_an_emulated_rounding_takes_a_rule_a_dtype_cannot_name():
     """`nearer` takes the rounding itself, the same way `Bounded.stored` does,
-    so a format with no torch dtype (an E4M3 scale, an MX block) is reached by
+    so an elementwise format with no torch dtype (an E4M3 scale) is reached by
     passing its rule rather than by extending a table."""
     value, error = _perturbed(seed=29, n=64)
     out = B.nearer(B.Bounded(value, error), lambda v: R.to_e4m3_rne(v, fnuz=False))
