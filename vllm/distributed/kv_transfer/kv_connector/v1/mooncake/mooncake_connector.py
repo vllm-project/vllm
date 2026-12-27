@@ -3526,6 +3526,12 @@ class MooncakeConnectorWorker:
             if src_splits[i] <= 0 or src_splits[i] != dst_splits[j]:
                 raise ValueError(f"Expected matching kernel block splits for {name}")
             pairs.append((src, dst))
+        if not partial and len(pairs) != len(consumer.layers):
+            # An uncovered decode layer would read stale KV after a successful load.
+            missing = next(
+                name for name in consumer.layers if name not in producer.layers
+            )
+            raise ValueError(f"No matching producer layer for {missing}")
         return pairs
 
     def _plan_layer_copies(

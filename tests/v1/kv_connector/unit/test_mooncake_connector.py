@@ -345,6 +345,7 @@ async def test_send_kv_to_decode_aligns_consumer_regions_by_layer_metadata(
     """Producer sends its PP layer shard to the matching consumer layer address."""
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
     vllm_config = _make_worker_vllm_config("kv_producer")
+    vllm_config.parallel_config.pipeline_parallel_size = 2
 
     with set_current_vllm_config(vllm_config), patch_worker_dependencies():
         prefill_worker = _single_layer_worker(vllm_config, layer=1)
@@ -3092,9 +3093,16 @@ def test_partial_shard_and_replica_keep_separate_block_ids():
 
 
 @pytest.mark.cpu_test
-def test_tp_shared_mla_rejects_missing_layer():
-    producer = _tp_worker(_shared_mla_groups(), KVCacheLayout.LBNHC, 1)
-    decoder = _tp_worker(_shared_mla_groups()[:1], KVCacheLayout.LBNHC, 2, 1)
+@pytest.mark.parametrize("missing_on_producer", [False, True])
+def test_tp_shared_mla_rejects_missing_layer(missing_on_producer):
+    """Equal PP stages must cover every required layer in both directions."""
+    groups = _shared_mla_groups()
+    producer = _tp_worker(
+        groups[:1] if missing_on_producer else groups, KVCacheLayout.LBNHC, 1
+    )
+    decoder = _tp_worker(
+        groups if missing_on_producer else groups[:1], KVCacheLayout.LBNHC, 2, 1
+    )
     for prepare, peer in (
         (producer._prepare_push_plan, decoder),
         (decoder._prepare_pull_plan, producer),
