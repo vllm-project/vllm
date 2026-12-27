@@ -75,7 +75,7 @@ def post_load(model, draft: bool) -> None:
             "akr_lm_head",
             prepared(
                 "lm_head",
-                prepare_bf16_gemm(w.data.clone(), shuffle=True),
+                prepare_bf16_gemm(w.data, shuffle=False),
             ),
         )
     if getattr(head, "akr_lm_head", None) is None:
