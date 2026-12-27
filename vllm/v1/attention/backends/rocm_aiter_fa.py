@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with AiterFlashAttention."""
 
-from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
 from typing import ClassVar
 
 import torch
@@ -19,7 +20,7 @@ from vllm.config import (
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, WarmupIntRange
 from vllm.model_executor.warmup.rocm_aiter_unified_attn_warmup import (
     AITER_UNIFIED_ATTENTION_WARMUP,
 )
@@ -607,6 +608,121 @@ class AiterFlashAttentionExtendKernel(
 
 _AITER_FA_EXTEND_KERNEL = AiterFlashAttentionExtendKernel()
 
+_PA_V1_DTYPES = {torch.bfloat16: "__hip_bfloat16", torch.float16: "_Float16"}
+
+
+class AiterPagedAttentionV1Kernel(
+    VllmJitKernel["AiterPagedAttentionV1Kernel.CompileKey"]
+):
+    """Build the paged_attention_v1 library of every decode context band."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        gqa_ratio: int
+        head_size: int
+        npar_loops: int
+        dtype: str
+        kv_dtype: str
+        fp8_kv_dtype: str
+        out_dtype: str
+        block_size: int
+        alibi_enabled: bool
+        logits_soft_cap_enabled: bool
+        sliding_window_enabled: bool
+
+    def dispatch(
+        self,
+        *,
+        dtype: torch.dtype,
+        kv_cache_dtype: str,
+        num_heads: int,
+        num_kv_heads: int,
+        head_size: int,
+        block_size: int,
+        max_seq_len: int,
+        warp_size: int,
+        has_alibi: bool,
+        logits_soft_cap: float,
+        sliding_window: int,
+    ) -> CompileKey:
+        # The template arguments AITER's paged_attention_v1 derives from the
+        # arguments `AiterFlashAttentionImpl.forward` passes it.
+        return self.CompileKey(
+            gqa_ratio=num_heads // num_kv_heads,
+            head_size=head_size,
+            npar_loops=cdiv(cdiv(max_seq_len, _PARTITION_SIZE_ROCM), warp_size),
+            dtype=_PA_V1_DTYPES[dtype],
+            kv_dtype=_PA_V1_DTYPES[dtype] if kv_cache_dtype == "auto" else "uint8_t",
+            fp8_kv_dtype=kv_cache_dtype,
+            out_dtype=_PA_V1_DTYPES[dtype],
+            block_size=block_size,
+            alibi_enabled=has_alibi,
+            logits_soft_cap_enabled=logits_soft_cap > 0,
+            sliding_window_enabled=sliding_window > 0,
+        )
+
+    def get_warmup_keys(  # type: ignore[override]
+        self,
+        *,
+        dtype: torch.dtype,
+        kv_cache_dtype: str,
+        num_heads: int,
+        num_kv_heads: int,
+        head_size: int,
+        block_size: int,
+        max_model_len: int,
+        has_alibi: bool,
+        logits_soft_cap: float,
+        sliding_window: int,
+    ) -> list[CompileKey]:
+        if kv_cache_dtype not in ("auto", "fp8", "fp8_e4m3"):
+            return []
+        props = torch.cuda.get_device_properties()
+        band = _PARTITION_SIZE_ROCM * props.warp_size
+        # The reduce kernel keeps npar_loops * warp_size + 1 floats in LDS, so
+        # longer contexts need a library that does not link.
+        max_npar_loops = (props.shared_memory_per_block // 4 - 1) // props.warp_size
+        max_seq_len = min(max_model_len, max_npar_loops * band)
+        if sliding_window > 0:
+            # Sliding-window decodes read the window-trimmed block table.
+            max_seq_len = min(max_seq_len, sliding_window + block_size - 1)
+        return self._trace_dispatch(self.dispatch)(
+            dtype=dtype,
+            kv_cache_dtype=kv_cache_dtype,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            block_size=block_size,
+            max_seq_len=WarmupIntRange(1, max_seq_len + 1, band),
+            warp_size=props.warp_size,
+            has_alibi=has_alibi,
+            logits_soft_cap=logits_soft_cap,
+            sliding_window=sliding_window,
+        )
+
+    def compile(self, compile_key: CompileKey) -> None:
+        import aiter  # noqa: F401  # puts AITER's csrc package on sys.path
+        from csrc.cpp_itfs.pa.pa_v1 import compile as compile_pa_v1
+
+        compile_pa_v1(**asdict(compile_key), partition_size=_PARTITION_SIZE_ROCM)
+        self._compiled_cache[compile_key] = True
+
+    def compile_many(self, compile_keys: Iterable[CompileKey]) -> None:
+        from aiter_worker_limits import get_worker_count_for
+
+        keys = list(compile_keys)
+        # The first build fills AITER's per-process cache of hipcc flag probes.
+        for key in keys[:1]:
+            self.compile(key)
+        # Each key builds in its own folder under its own lock. AITER copies its
+        # headers into each folder in Python, so more threads queue on the GIL.
+        workers = get_worker_count_for(len(keys) - 1, explicit=8)
+        with ThreadPoolExecutor(workers) as pool:
+            list(pool.map(self.compile, keys[1:]))
+
+
+_AITER_PA_V1_KERNEL = AiterPagedAttentionV1Kernel()
+
 
 class AiterFlashAttentionMetadataBuilder(
     AttentionMetadataBuilder[AiterFlashAttentionMetadata]
@@ -725,8 +841,9 @@ class AiterFlashAttentionMetadataBuilder(
                 num_window_blocks, dtype=torch.int64, device=device
             )
 
-        # Warm the decodes that forward() sends to unified_attention. The impl
-        # decides, so layers on the paged kernels get no sweep.
+        # Warm the decode kernel forward() picks for each layer: the
+        # unified_attention sweep or, for single-token decodes, the
+        # paged_attention_v1 bands.
         if not rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             for layer, impl in warmup_layers:
                 if impl.decode_uses_unified_attention(
@@ -738,6 +855,21 @@ class AiterFlashAttentionMetadataBuilder(
                         vllm_config=vllm_config,
                         prefills=False,
                         block_table_width=block_table_width,
+                    )
+                if not impl.decode_uses_unified_attention(
+                    1, self._swa_block_table is not None
+                ):
+                    _AITER_PA_V1_KERNEL.register_warmup(
+                        dtype=self.model_config.dtype,
+                        kv_cache_dtype=impl.kv_cache_dtype,
+                        num_heads=impl.num_heads,
+                        num_kv_heads=impl.num_kv_heads,
+                        head_size=impl.head_size,
+                        block_size=self.block_size,
+                        max_model_len=self.model_config.max_model_len,
+                        has_alibi=impl.alibi_slopes is not None,
+                        logits_soft_cap=impl.logits_soft_cap,
+                        sliding_window=impl.sliding_window[0] + 1,
                     )
 
         self._verify_map_buffers = (
