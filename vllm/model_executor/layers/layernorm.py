@@ -510,7 +510,8 @@ def _fla_rms_norm_gated(
         and group_size is None
         and z is not None
         and x.ndim == 3
-        and x.shape[1] <= _CUDA_MAX_GRID_DIM
+        and 0 < x.shape[1] <= _CUDA_MAX_GRID_DIM
+        and x.shape[1] * max(x.shape[0], x.shape[2]) < 2**31
         and z.shape == x.shape
         and x.is_contiguous()
         and z.stride(-1) == 1

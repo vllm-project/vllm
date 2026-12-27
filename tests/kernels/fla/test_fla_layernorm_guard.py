@@ -583,7 +583,9 @@ def test_fla_rms_norm_gated_strided_3d_matches_per_head_rows(
 
     set_random_seed(0)
     device = torch.device(DEVICE)
-    num_heads, head_dim, extra_cols = 8, 128, 256
+    # 24 heads (Flash-Next TP=2) makes T=17 and T=37 hit ROWS_PER_BLOCK=2 and 4
+    # on H100/H200/B200/GB300 so tail row masking is exercised.
+    num_heads, head_dim, extra_cols = 24, 128, 256
     qkvz = torch.randn(
         num_tokens,
         extra_cols + num_heads * head_dim,
@@ -618,11 +620,13 @@ def test_fla_rms_norm_gated_strided_3d_matches_per_head_rows(
     out = torch.ops.vllm.fla_rms_norm_gated(
         x, gate, weight, eps, None, norm_before_gate, activation
     )
+    assert len(seen_z) == 1
     if current_platform.is_cuda():
-        assert len(seen_z) == 1
         assert seen_z[0].data_ptr() == gate.data_ptr()
         if num_tokens > 1:
             assert seen_z[0].stride(0) > num_heads * head_dim
+    else:
+        assert seen_z[0].shape == (num_tokens * num_heads, head_dim)
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
