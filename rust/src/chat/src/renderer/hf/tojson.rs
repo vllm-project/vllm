@@ -3,10 +3,14 @@
 
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Error as MinijinjaError, ErrorKind, Value};
-use serde::Deserialize;
+use serde::ser::Error as _;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 use serde_json_fmt::{JsonFormat, JsonSyntaxError};
 use thiserror_ext::AsReport;
+
+use super::float::float_text;
 
 /// Hugging Face-compatible `tojson` filter for chat templates.
 ///
@@ -15,6 +19,7 @@ use thiserror_ext::AsReport;
 /// - no HTML escaping
 /// - extra kwargs such as `ensure_ascii`, `separators`, and `sort_keys`
 /// - Python-style `indent` handling
+/// - Python's spelling of floats (see [`super::float`])
 pub(super) fn hf_tojson_filter(
     Serde(value): Serde<JsonValue>,
     kwargs: Kwargs,
@@ -38,7 +43,7 @@ pub(super) fn hf_tojson_filter(
         };
 
         build_json_format(indent, separators.0, separators.1, ensure_ascii)?
-            .format_to_string(value_to_serialize)
+            .format_to_string(&PythonFloats(value_to_serialize))
             .map_err(|e| {
                 MinijinjaError::new(
                     ErrorKind::InvalidOperation,
@@ -48,6 +53,26 @@ pub(super) fn hf_tojson_filter(
     };
 
     Ok(Value::from_safe_string(json_str))
+}
+
+/// Serializes like the value, with floats spelled as in Python.
+struct PythonFloats<'a>(&'a JsonValue);
+
+impl Serialize for PythonFloats<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            JsonValue::Number(number) if number.is_f64() => {
+                RawValue::from_string(float_text(number))
+                    .map_err(S::Error::custom)?
+                    .serialize(serializer)
+            }
+            JsonValue::Array(items) => serializer.collect_seq(items.iter().map(PythonFloats)),
+            JsonValue::Object(map) => {
+                serializer.collect_map(map.iter().map(|(key, item)| (key, PythonFloats(item))))
+            }
+            value => value.serialize(serializer),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -208,15 +233,19 @@ mod tests {
     }
 
     #[test]
-    fn tojson_uses_standard_serde_json_number_spelling() {
-        let payload = serde_json::from_str(r#"{"x":2,"y":1.00}"#).unwrap();
+    fn tojson_spells_numbers_like_python() {
+        let payload =
+            serde_json::from_str(r#"{"x":2,"y":1.00,"z":[0.00001,{"w":6.02e23}],"e":[]}"#).unwrap();
         let rendered = render("{{ payload|tojson }}", payload);
 
         // TODO: we cannot preserve the original number precision by enabling `serde_json`'s
         // `arbitrary_precision` feature, otherwise the following test
         // `serialized_json_numbers_do_not_leak_serde_private_representation` will fail.
         // See issue: https://github.com/mitsuhiko/minijinja/issues/641
-        assert_eq!(rendered, "{\"x\": 2, \"y\": 1.0}");
+        assert_eq!(
+            rendered,
+            r#"{"x": 2, "y": 1.0, "z": [1e-05, {"w": 6.02e+23}], "e": []}"#
+        );
     }
 
     #[test]
