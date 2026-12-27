@@ -43,6 +43,7 @@ POOLING = dataclasses.replace(TEXT, runner_type="pooling")
 TRANSCRIPTION = dataclasses.replace(TEXT, supports_transcription=True)
 MULTIMODAL = dataclasses.replace(TEXT, supports_multimodal_inputs=True)
 RUST_ONLY = dataclasses.replace(MULTIMODAL, requires_rust_frontend=True)
+DEVICE_NORMALIZE = dataclasses.replace(MULTIMODAL, supports_mm_device_do_normalize=True)
 MISTRAL = dataclasses.replace(TEXT, mistral_tokenizer=True)
 
 SUPPORTED = None
@@ -346,6 +347,35 @@ def test_platform_hooks_choose_python(stub, monkeypatch, platform, expected):
     assert resolve_frontend(serve_args()) == expected
 
 
+@pytest.mark.parametrize("headless", [False, True])
+@pytest.mark.parametrize(
+    ("env", "argv", "facts", "dry_run", "expected"),
+    [
+        # By default, on when both the model and the Rust frontend support it.
+        ("1", [], DEVICE_NORMALIZE, SUPPORTED, True),
+        ("1", [], DEVICE_NORMALIZE, UNSUPPORTED, False),
+        ("1", [], DEVICE_NORMALIZE, BROKEN, False),
+        # An explicit value needs no dry run: the start refuses what it cannot
+        # serve.
+        ("1", ["--mm-device-do-normalize"], DEVICE_NORMALIZE, "unreached", True),
+        ("1", ["--no-mm-device-do-normalize"], DEVICE_NORMALIZE, "unreached", False),
+        # Left to the model config for other models and the Python frontend.
+        ("1", [], TEXT, "unreached", None),
+        ("0", [], None, "unreached", None),
+        ("0", ["--mm-device-do-normalize"], None, "unreached", True),
+        ("auto", [], DEVICE_NORMALIZE, "unreached", None),
+    ],
+)
+def test_mm_device_do_normalize(stub, headless, env, argv, facts, dry_run, expected):
+    """A node with only engines resolves the same value as the node that runs the
+    Rust frontend, which cannot tell afterwards that pixels were normalized twice
+    or never."""
+    stub(env, facts, dry_run)
+    args = serve_args(*argv)
+    select_frontend(args, headless=headless)
+    assert args.mm_device_do_normalize is expected
+
+
 @pytest.mark.parametrize(
     ("argv", "headless"),
     [
@@ -364,7 +394,7 @@ def test_starts_headless(argv, headless):
 
 @pytest.mark.parametrize(
     ("env", "facts", "resolved"),
-    [("0", None, "0"), ("1", None, "1"), ("auto", TEXT, "0"), ("auto", RUST_ONLY, "1")],
+    [("0", None, "0"), ("1", TEXT, "1"), ("auto", TEXT, "0"), ("auto", RUST_ONLY, "1")],
 )
 def test_headless_start_chooses_no_frontend(stub, monkeypatch, env, facts, resolved):
     """A headless start launches no frontend: a forced value stays, and `auto`
@@ -388,6 +418,16 @@ def test_rust_only_model_requires_rust_with_media_on(monkeypatch, argv, requires
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
     facts = lookup_model_facts(serve_args("zai-org/GLM-5.3-Flash", *argv))
     assert facts.requires_rust_frontend is requires
+
+
+@pytest.mark.parametrize(
+    "argv", [[], ["--limit-mm-per-prompt", '{"image": 0, "video": 0}']]
+)
+def test_lookup_reports_device_normalization_with_media_off(argv):
+    """The engine's own default ignores the limits too, so leaving the value to it
+    would disagree with the Rust frontend's."""
+    facts = lookup_model_facts(serve_args("Qwen/Qwen2.5-VL-3B-Instruct", *argv))
+    assert facts.supports_mm_device_do_normalize
 
 
 @pytest.mark.parametrize(

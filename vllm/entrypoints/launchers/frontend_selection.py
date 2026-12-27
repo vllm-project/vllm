@@ -59,6 +59,9 @@ class FrontendDecision:
     reason: str | None = None
     # The dry run broke, which hides a Rust bug behind the fallback.
     warn: bool = False
+    # The resolved `--mm-device-do-normalize` under the Rust frontend, or None to
+    # leave it to the model config.
+    mm_device_do_normalize: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,9 @@ class ModelFacts:
     # Declared by the model's multimodal processor, and only while media input
     # is on.
     requires_rust_frontend: bool
+    # Whether the model can normalize image and video pixels on device, whether or
+    # not media input is on.
+    supports_mm_device_do_normalize: bool = False
     # Python would render with `mistral_common`, which Rust does not implement.
     mistral_tokenizer: bool = False
     # For the dry run's arguments.
@@ -101,6 +107,9 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
         supports_multimodal_inputs=supports_mm,
         requires_rust_frontend=(
             supports_mm and MULTIMODAL_REGISTRY.requires_rust_frontend(model_config)
+        ),
+        supports_mm_device_do_normalize=(
+            model_config._model_info.supports_mm_device_do_normalize
         ),
         mistral_tokenizer=(
             not model_config.skip_tokenizer_init
@@ -229,6 +238,27 @@ def rust_dry_run(args: argparse.Namespace, facts: ModelFacts) -> str | None:
         raise DryRunError(f"unreadable verdict {result.stdout!r}") from e
 
 
+def rust_mm_device_do_normalize(
+    args: argparse.Namespace, facts: ModelFacts
+) -> bool | None:
+    """`--mm-device-do-normalize` under the Rust frontend: by default, on if both
+    the model and the Rust frontend's processors support it. None if the model
+    does not."""
+    if not facts.supports_mm_device_do_normalize:
+        return None
+    if args.mm_device_do_normalize is not None:
+        return args.mm_device_do_normalize
+    args = argparse.Namespace(**vars(args))
+    args.mm_device_do_normalize = True
+    try:
+        reason = rust_dry_run(args, facts)
+    except DryRunError as e:
+        reason = f"dry-run-error: {e}"
+    if reason is not None:
+        logger.info("Rust frontend: mm_device_do_normalize=False reason=%s", reason)
+    return reason is None
+
+
 def resolve_frontend(args: argparse.Namespace) -> FrontendDecision:
     forced = envs.VLLM_USE_RUST_FRONTEND
     if forced is False:
@@ -248,9 +278,12 @@ def resolve_frontend(args: argparse.Namespace) -> FrontendDecision:
                 "was not found next to the vllm package. Build vLLM with "
                 "setuptools-rust, or set VLLM_RUST_FRONTEND_PATH."
             )
-        if forced:
-            return FrontendDecision("rust", "forced")
-        return FrontendDecision("rust", "required", required)
+        return FrontendDecision(
+            "rust",
+            "forced" if forced else "required",
+            None if forced else required,
+            mm_device_do_normalize=rust_mm_device_do_normalize(args, facts),
+        )
     if reason := python_only_feature(args, facts):
         return FrontendDecision("python", "auto", reason)
     if reason := outside_rollout_scope(args, facts):
@@ -261,24 +294,36 @@ def resolve_frontend(args: argparse.Namespace) -> FrontendDecision:
         return FrontendDecision("python", "auto", f"dry-run-error: {e}", warn=True)
     if reason is not None:
         return FrontendDecision("python", "auto", reason)
-    return FrontendDecision("rust", "auto")
+    return FrontendDecision(
+        "rust", "auto", mm_device_do_normalize=rust_mm_device_do_normalize(args, facts)
+    )
 
 
 def select_frontend(args: argparse.Namespace, *, headless: bool) -> None:
     """Resolve the frontend once and write it back to `VLLM_USE_RUST_FRONTEND`
-    as `0` or `1`, which every later reader and child process sees. `headless`
-    is whether the start launches no frontend."""
+    as `0` or `1`, which every later reader and child process sees, and the
+    Rust frontend's `mm_device_do_normalize` to `args`. `headless` is whether the
+    start launches no frontend."""
     if headless:
         # No frontend to choose: whatever starts the frontend that serves these
         # engines decides, such as `vllm-rs serve`, which passes
         # `VLLM_USE_RUST_FRONTEND=1` to its engine. Under `auto`, only an engine
         # processor that leaves media to the Rust frontend reads the value.
-        if envs.VLLM_USE_RUST_FRONTEND is None:
-            requires = lookup_model_facts(args).requires_rust_frontend
+        forced = envs.VLLM_USE_RUST_FRONTEND
+        if forced is False or (forced and args.mm_device_do_normalize is not None):
+            return
+        facts = lookup_model_facts(args)
+        if forced is None:
+            requires = facts.requires_rust_frontend
             os.environ["VLLM_USE_RUST_FRONTEND"] = "1" if requires else "0"
+        if envs.VLLM_USE_RUST_FRONTEND:
+            # As on the node that starts the frontend, which must agree.
+            args.mm_device_do_normalize = rust_mm_device_do_normalize(args, facts)
         return
     decision = resolve_frontend(args)
     os.environ["VLLM_USE_RUST_FRONTEND"] = "1" if decision.frontend == "rust" else "0"
+    if decision.frontend == "rust":
+        args.mm_device_do_normalize = decision.mm_device_do_normalize
     log = logger.warning if decision.warn else logger.info
     log(
         "Frontend selection: frontend=%s mode=%s%s",

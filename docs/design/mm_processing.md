@@ -75,7 +75,7 @@ The transfer path **Entrypoint (API server / offline LLM) → Engine Core(schedu
 GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 - When `True`, normalisation and rescaling are done on the GPU using the `FusedMMInputNorm` layer; when `False`, we fall back to the old CPU‑side path.
-- The flag is **enabled by default** for all models that support it.
+- The flag is **enabled by default** for all models that support it. Under the Rust frontend, its own processor must be able to send `uint8` pixels too. `vllm-rs serve` leaves it off unless you pass `--mm-device-do-normalize`.
 - Currently, it’s on by default for these architectures:
 
 | name                       | Architecture                                  | Example HF Models                                     |
