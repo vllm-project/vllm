@@ -93,6 +93,21 @@ class BatchExecutionDescriptor:
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
 
+    def query_len_bound(self) -> int | None:
+        """Return the per-request query bound promised by this graph."""
+        bound = self.max_query_len or self.uniform_token_count
+        if bound is None and self.cg_mode == CUDAGraphMode.FULL:
+            return self.num_tokens
+        return bound
+
+    def is_mixed_full_cudagraph(self) -> bool:
+        """Whether this is a token-keyed FULL graph for arbitrary batch types."""
+        return (
+            self.cg_mode == CUDAGraphMode.FULL
+            and self.max_query_len is None
+            and self.uniform_token_count is None
+        )
+
 
 def make_cudagraph_stats(
     batch_desc: BatchExecutionDescriptor, num_tokens: int, is_decode: bool
@@ -873,7 +888,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 attn_groups,
                 kv_cache_config,
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
-                max_query_len=desc.max_query_len or desc.uniform_token_count,
+                max_query_len=desc.query_len_bound(),
+                is_mixed_full_cudagraph=desc.is_mixed_full_cudagraph(),
                 pcp_manager=pcp_manager,
             )
 
@@ -976,6 +992,7 @@ def prepare_inputs_to_capture(
     kv_cache_config: KVCacheConfig,
     full_cudagraph: bool,
     max_query_len: int | None = None,
+    is_mixed_full_cudagraph: bool = False,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
 ) -> AttentionState:
@@ -984,7 +1001,11 @@ def prepare_inputs_to_capture(
         # even when the dummy batch distributes one token to each request.
         max_query_len = num_tokens
     input_batch = InputBatch.make_dummy(
-        num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
+        num_reqs,
+        num_tokens,
+        input_buffers,
+        max_query_len=max_query_len,
+        is_mixed_full_cudagraph=is_mixed_full_cudagraph,
     )
     if pcp_manager is not None:
         input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)

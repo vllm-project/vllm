@@ -307,6 +307,7 @@ class DefaultModelState(ModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
             pcp_partitioned=input_batch.pcp is not None,
+            is_mixed_full_cudagraph=input_batch.is_mixed_full_cudagraph,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,

@@ -1725,6 +1725,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
+        max_query_len = None
+        if adaptive_verification is not None:
+            max_query_len = int(num_scheduled_tokens_upper_bound.max())
+        if (graph_query_len := batch_desc.query_len_bound()) is not None:
+            if max_query_len is not None:
+                assert max_query_len <= graph_query_len
+            max_query_len = graph_query_len
+
         prompt_lens = None
         if self.model_config.rswa_window is not None:
             # prompt_lens is only used in R-SWA case.
@@ -1766,11 +1774,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
-            max_query_len=(
-                int(num_scheduled_tokens_upper_bound.max())
-                if adaptive_verification is not None
-                else None
-            ),
+            max_query_len=max_query_len,
+            is_mixed_full_cudagraph=batch_desc.is_mixed_full_cudagraph(),
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
             ),
@@ -2114,7 +2119,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 dummy_num_reqs,
                 batch_desc.num_tokens,
                 self.input_buffers,
-                max_query_len=batch_desc.max_query_len,
+                max_query_len=batch_desc.query_len_bound(),
+                is_mixed_full_cudagraph=batch_desc.is_mixed_full_cudagraph(),
                 uniform_token_count=(
                     dp_sync_state.uniform_token_count
                     if dp_sync_state is not None
