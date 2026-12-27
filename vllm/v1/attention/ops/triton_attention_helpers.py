@@ -197,6 +197,8 @@ def compute_tile_loop_bounds(
     mm_prefix_range_ptr=None,
     seq_idx=0,
     segm_base_tile_or_0=0,
+    USE_SPEC_TREE: tl.constexpr = False,
+    tree_q_abs_lo=0,
 ):
     """Compute the tile-loop bounds `(loop_lo, loop_hi)` and the
     derived `max_seq_prefix_len` used for per-tile masking.
@@ -260,7 +262,7 @@ def compute_tile_loop_bounds(
         # where q_abs = context_len + q
         # The union of allowed key positions for this Q-block is:
         # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
-        q_abs = context_len + qpos_lo
+        q_abs = tree_q_abs_lo if USE_SPEC_TREE else context_len + qpos_lo
         if CHUNK_LOOKBACK > -1:
             first_allowed_key = ((q_abs // CHUNK_SIZE) - CHUNK_LOOKBACK) * CHUNK_SIZE
         else:
@@ -516,3 +518,79 @@ def softmax_step(S, M, L):
     # update constants
     L_new = L * alpha + l_j
     return m_j, L_new, P, alpha
+
+
+@triton.jit
+def _compute_spec_tree_masks_kernel(
+    parents_ptr,
+    parents_stride,
+    depths_ptr,
+    depths_stride,
+    anc_masks_ptr,
+    anc_masks_stride,
+    TREE_SIZE: tl.constexpr,
+    PADDED_TREE_SIZE: tl.constexpr,
+):
+    seq_idx = tl.program_id(0)
+    rows = tl.arange(0, PADDED_TREE_SIZE)
+    valid = rows < TREE_SIZE
+    raw_parents = tl.load(
+        parents_ptr + seq_idx * parents_stride + rows,
+        mask=valid,
+        other=-2,
+    )
+    parents = tl.where(
+        (rows > 0) & valid & (raw_parents >= 0) & (raw_parents < rows),
+        raw_parents,
+        tl.where((rows > 0) & valid & (raw_parents == -2), -2, rows - 1),
+    )
+    one_i64 = tl.full([], 1, dtype=tl.int64)
+    depth = tl.zeros([PADDED_TREE_SIZE], dtype=tl.int32)
+    anc_mask = tl.where(
+        rows == 0,
+        tl.full([PADDED_TREE_SIZE], 1, dtype=tl.int64),
+        tl.zeros([PADDED_TREE_SIZE], dtype=tl.int64),
+    )
+    for i in range(1, TREE_SIZE):
+        parent = tl.sum(tl.where(rows == i, parents, 0))
+        unused_i = parent == -2
+        parent_depth = tl.sum(tl.where(rows == parent, depth, 0))
+        parent_anc = tl.sum(tl.where(rows == parent, anc_mask, 0))
+        depth = tl.where(rows == i, tl.where(unused_i, 1, parent_depth + 1), depth)
+        anc_mask = tl.where(
+            rows == i,
+            tl.where(unused_i, one_i64, parent_anc) | (one_i64 << i),
+            anc_mask,
+        )
+    tl.store(depths_ptr + seq_idx * depths_stride + rows, depth, mask=valid)
+    tl.store(anc_masks_ptr + seq_idx * anc_masks_stride + rows, anc_mask, mask=valid)
+
+
+def compute_spec_tree_masks(spec_tree_parents):
+    """Compute `(depths, anc_masks)` from `[num_seqs, tree_size]` parents."""
+    import torch
+
+    num_seqs, tree_size = spec_tree_parents.shape
+    if tree_size > 63:
+        raise ValueError(
+            f"Tree attention supports at most 63 verify rows, got {tree_size}."
+        )
+    depths = torch.empty(
+        (num_seqs, tree_size), dtype=torch.int32, device=spec_tree_parents.device
+    )
+    anc_masks = torch.empty(
+        (num_seqs, tree_size), dtype=torch.int64, device=spec_tree_parents.device
+    )
+    if num_seqs > 0:
+        _compute_spec_tree_masks_kernel[(num_seqs,)](
+            spec_tree_parents,
+            spec_tree_parents.stride(0),
+            depths,
+            depths.stride(0),
+            anc_masks,
+            anc_masks.stride(0),
+            TREE_SIZE=tree_size,
+            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
+            num_warps=1,
+        )
+    return depths, anc_masks

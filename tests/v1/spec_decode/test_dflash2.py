@@ -1070,3 +1070,282 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+def test_dflash2_tree_config_specialization_and_refusals():
+    from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
+        DFlash2TreeSpeculatorConfig,
+    )
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        get_speculator_config_class,
+    )
+
+    spec_chain = SimpleNamespace(
+        custom_method=None,
+        method="dflash",
+        dflash2_selector=None,
+        dflash2_tau=None,
+        dflash2_gamma=None,
+        num_speculative_tokens=15,
+        draft_model_config=SimpleNamespace(
+            speculator_config_class=(
+                "vllm.v1.worker.gpu.spec_decode.dflash2.config.DFlash2SpeculatorConfig"
+            )
+        ),
+        target_model_config=None,
+    )
+    assert get_speculator_config_class(spec_chain) is DFlash2SpeculatorConfig
+    assert not DFlash2SpeculatorConfig.drafts_trees
+
+    spec_tree = SimpleNamespace(**{**spec_chain.__dict__, "dflash2_selector": "tree"})
+    assert get_speculator_config_class(spec_tree) is DFlash2TreeSpeculatorConfig
+    assert DFlash2TreeSpeculatorConfig.drafts_trees
+
+    bad_tau = SimpleNamespace(**{**spec_chain.__dict__, "dflash2_tau": 1.5})
+    with pytest.raises(ValueError, match="dflash2_selector='tree'"):
+        DFlash2SpeculatorConfig.apply_options(bad_tau)
+
+    bad_k = SimpleNamespace(**{**spec_tree.__dict__, "num_speculative_tokens": 63})
+    with pytest.raises(ValueError, match=r"\[1, 62\]"):
+        DFlash2TreeSpeculatorConfig.apply_options(bad_k)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_score_edges_calibrated_beta0_and_beta_deep():
+    torch.manual_seed(11)
+    vocab_size, batch, steps, top_k, rank = 64, 2, 15, 16, 256
+    pred_cb = torch.randn(vocab_size, rank, device="cuda", dtype=torch.bfloat16)
+    succ_cb = torch.randn(vocab_size, rank, device="cuda", dtype=torch.bfloat16)
+    cand_ids = torch.randint(0, vocab_size, (batch, steps, top_k), device="cuda")
+    unary = torch.randn(batch, steps, top_k, device="cuda", dtype=torch.float32)
+    hidden = torch.randn(batch, steps, rank, device="cuda", dtype=torch.bfloat16)
+    anchors = torch.randint(0, vocab_size, (batch,), device="cuda")
+
+    expected = _score_edges_reference(
+        pred_cb,
+        succ_cb,
+        cand_ids,
+        unary,
+        hidden,
+        anchors,
+        top_k,
+        beta0=0.5,
+        beta_deep=0.25,
+    )
+    actual = _score_edges(
+        pred_cb,
+        succ_cb,
+        cand_ids,
+        unary,
+        hidden,
+        anchors,
+        top_k,
+        beta0=0.5,
+        beta_deep=0.25,
+    )
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_calibrated_tree_builder_matches_cpu_and_cudagraph():
+    import itertools
+    import math
+
+    from vllm.v1.worker.gpu.spec_decode.dflash2.tree_builder import (
+        UNUSED_TREE_PARENT,
+        CalibratedTreeBuilder,
+        build_calibrated_tree_cpu,
+    )
+
+    device = torch.device("cuda")
+    # 1. Brute-force optimality on small lattice (rows=3, top_k=3, tree_size=4).
+    torch.manual_seed(123)
+    vocab, rows, top_k = 100, 3, 3
+    cands_sm = torch.tensor(
+        [[[10, 20, 30], [40, 50, 60], [70, 80, 90]]], device=device, dtype=torch.int64
+    )
+    scores_sm = torch.randn(1, rows, top_k, top_k, device=device, dtype=torch.float32)
+    scores_sm[0, 0, 1:] = scores_sm[0, 0, 0:1]
+    anchors_sm = torch.tensor([5], device=device, dtype=torch.int64)
+    mapping_sm = torch.zeros(rows, device=device, dtype=torch.int64)
+    draft_sm = torch.zeros(1, rows, device=device, dtype=torch.int64)
+    parents_sm = torch.zeros(1, rows + 1, device=device, dtype=torch.int32)
+    builder_sm = CalibratedTreeBuilder(1, rows, top_k, vocab, device)
+    builder_sm.build(
+        cands_sm,
+        scores_sm,
+        anchors_sm,
+        mapping_sm,
+        draft_sm,
+        parents_sm,
+        num_reqs=1,
+        tau=1.5,
+        gamma=1.0,
+    )
+    ref_toks, ref_pars, _, _ = build_calibrated_tree_cpu(
+        cands_sm[0].tolist(), scores_sm[0].tolist(), 5, vocab, tau=1.5, gamma=1.0
+    )
+    assert draft_sm[0].tolist() == ref_toks[1:]
+    assert parents_sm[0].tolist() == ref_pars
+
+    # Brute-force check top-3 non-root paths match exact probability sum.
+    def _sm(vals):
+        mx = max(vals)
+        e = [math.exp(v / 1.5 - mx / 1.5) for v in vals]
+        s = sum(e)
+        return [x / s for x in e]
+
+    p0 = _sm(scores_sm[0, 0, 0].tolist())
+    all_paths = []
+    for depth in range(1, rows + 1):
+        for path in itertools.product(range(top_k), repeat=depth):
+            pr = p0[path[0]]
+            for r in range(1, depth):
+                pr *= _sm(scores_sm[0, r, path[r - 1]].tolist())[path[r]]
+            all_paths.append(
+                (pr, tuple(cands_sm[0, r, path[r]].item() for r in range(depth)))
+            )
+    all_paths.sort(key=lambda item: -item[0])
+    expected_toks = {t[-1] for _, t in all_paths[:rows]}
+    assert set(ref_toks[1:]) == expected_toks
+
+    # 2. Full Tree-16 parity with sparse -2 padding, inert req_state=-1, CUDA graph.
+    steps, k16, vocab16, max_reqs = 15, 16, 2000, 3
+    cands = torch.randint(0, vocab16, (max_reqs, steps, k16), device=device)
+    scores = torch.randn(max_reqs, steps, k16, k16, device=device, dtype=torch.float32)
+    # Force req 1 sparse (only 2 valid candidates at step 0, rest invalid).
+    cands[1, 0, 2:] = -1
+    cands[1, 1:] = -1
+    anchors = torch.tensor([7, 8, 9], device=device, dtype=torch.int64)
+    # Req 2 is inert padding (-1): its target slot must remain untouched.
+    mapping = torch.tensor(
+        [2] * steps + [0] * steps + [-1] * steps, device=device, dtype=torch.int64
+    )
+    draft_out = torch.zeros(max_reqs, steps, device=device, dtype=torch.int64)
+    parents_out = torch.full(
+        (max_reqs, steps + 1), -9, device=device, dtype=torch.int32
+    )
+    builder = CalibratedTreeBuilder(max_reqs, steps, k16, vocab16, device)
+    builder.build(
+        cands,
+        scores,
+        anchors,
+        mapping,
+        draft_out,
+        parents_out,
+        num_reqs=max_reqs,
+        tau=1.5,
+        gamma=1.0,
+    )
+    for req_idx, slot in ((0, 2), (1, 0)):
+        rt, rp, _, _ = build_calibrated_tree_cpu(
+            cands[req_idx].tolist(),
+            scores[req_idx].tolist(),
+            int(anchors[req_idx].item()),
+            vocab16,
+            tau=1.5,
+            gamma=1.0,
+        )
+        assert draft_out[req_idx].tolist() == rt[1:]
+        assert parents_out[slot].tolist() == rp
+    # Req 1 must pad unused tail slots with -2.
+    assert parents_out[0, 3:].tolist() == [UNUSED_TREE_PARENT] * (steps - 2)
+    # Slot 1 was never targeted (req 2 was inert -1).
+    assert parents_out[1].tolist() == [-9] * (steps + 1)
+
+    # CUDA graph capture and replay with updated inputs.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        builder.build(
+            cands,
+            scores,
+            anchors,
+            mapping,
+            draft_out,
+            parents_out,
+            num_reqs=max_reqs,
+            tau=1.5,
+            gamma=1.0,
+        )
+    scores.mul_(-1.0)
+    graph.replay()
+    rt_flip, rp_flip, _, _ = build_calibrated_tree_cpu(
+        cands[0].tolist(),
+        scores[0].tolist(),
+        int(anchors[0].item()),
+        vocab16,
+        tau=1.5,
+        gamma=1.0,
+    )
+    assert draft_out[0].tolist() == rt_flip[1:]
+    assert parents_out[2].tolist() == rp_flip
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+def test_paged_kv_commit_and_tap_compaction():
+    from vllm.v1.worker.gpu.spec_decode.dflash2.tree_commit import (
+        PagedKVCommit,
+        compact_tree_taps_and_positions,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(99)
+    num_blocks, nkv, block_size, dim = 8, 2, 16, 256
+    # Test both bf16 (elem=2) and int8_per_token_head-shaped (elem=1) caches.
+    for dtype in (torch.bfloat16, torch.int8):
+        if dtype == torch.bfloat16:
+            cache = torch.randn(
+                num_blocks, nkv, block_size, dim, device=device, dtype=dtype
+            )
+        else:
+            cache = torch.randint(
+                -127,
+                127,
+                (num_blocks, nkv, block_size, dim + 8),
+                device=device,
+                dtype=dtype,
+            )
+        orig = cache.clone()
+        slots = torch.randperm(
+            num_blocks * block_size, device=device, dtype=torch.int64
+        )[:32]
+        commit = PagedKVCommit([cache], [slots], max_rows=16)
+        # Req 0: non-identity branching path [0, 2, 5, 11]; req 1: identity [0, 1, 2].
+        path = torch.zeros(2, 16, device=device, dtype=torch.int32)
+        path[0, :4] = torch.tensor([0, 2, 5, 11], device=device)
+        path[1, :3] = torch.tensor([0, 1, 2], device=device)
+        path_len = torch.tensor([4, 3], device=device, dtype=torch.int32)
+        qsl = torch.tensor([0, 16, 32], device=device, dtype=torch.int32)
+        commit(path, path_len, qsl, num_reqs=2)
+        for d, src_row in enumerate([0, 2, 5, 11]):
+            dst_s = int(slots[d].item())
+            src_s = int(slots[src_row].item())
+            torch.testing.assert_close(
+                cache[dst_s // block_size, :, dst_s % block_size],
+                orig[src_s // block_size, :, src_s % block_size],
+                rtol=0,
+                atol=0,
+            )
+
+    # Adjacent column-sliced aux_hidden_states compacted in one launch.
+    backing = torch.randn(32, 3 * 64, device=device, dtype=torch.bfloat16)
+    orig_backing = backing.clone()
+    aux = [backing[:, i * 64 : (i + 1) * 64] for i in range(3)]
+    positions = torch.cat(
+        [
+            torch.tensor([10, 11, 11, 12, 12, 13] + [14] * 10, device=device),
+            torch.arange(20, 36, device=device),
+        ]
+    )
+    cu_logits = torch.tensor([0, 16, 32], device=device, dtype=torch.int32)
+    qsl = torch.tensor([0, 16, 32], device=device, dtype=torch.int32)
+    path = torch.zeros(2, 16, device=device, dtype=torch.int32)
+    path[0, :4] = torch.tensor([0, 2, 5, 11], device=device)
+    path[1, :3] = torch.tensor([0, 1, 2], device=device)
+    path_len = torch.tensor([4, 3], device=device, dtype=torch.int32)
+    compact_tree_taps_and_positions(
+        aux, positions, path, path_len, qsl, cu_logits, num_reqs=2
+    )
+    assert positions[:16].tolist() == list(range(10, 26))
+    for d, src_row in enumerate([0, 2, 5, 11]):
+        torch.testing.assert_close(backing[d], orig_backing[src_row], rtol=0, atol=0)

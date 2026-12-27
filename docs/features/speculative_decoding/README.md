@@ -161,6 +161,67 @@ A preempted request's slot is freed without a hook, and the request is added
 again when it resumes, so keep such state per slot and reset it in
 `add_request`.
 
+To draft trees instead of chains, set `drafts_trees` on the speculator's
+`SpeculatorConfig` and, in `propose`, write `spec_tree_parents`: an int32
+`[max_num_reqs, num_speculative_tokens + 1]` tensor holding, per
+request-state slot, each verify row's parent (`-1` for the root). The model
+runner then:
+
+- positions each verify row at its depth in the tree; KV slots stay in chain
+  order;
+- passes the parents, in batch order, to attention as
+  `CommonAttentionMetadata.spec_tree_parents`, and refuses to start unless
+  every target attention backend, recurrent ones included, sets
+  `supports_spec_tree_verify`;
+- samples the target at every verify row and, from the root, accepts the
+  child whose draft token is its parent's sample. Each request's accepted
+  rows are the first `num_sampled` entries of `InputBatch.spec_tree_path`;
+- calls the speculator's `commit_spec_tree`, which must move every accepted
+  row's KV and recurrent state into chain order before the target's state is
+  post-processed (e.g. saved for prefix caching).
+
+Requests for logprobs, penalties, bad words, a thinking budget or structured
+outputs are rejected, since a tree's verify rows don't share the history these
+read; if `generation_config.json` sets a penalty, serve with
+`--generation-config vllm`. Startup is refused with watermarking, adaptive
+verification, a non-`standard` rejection sampling method, trace replay,
+sampling masks, batch-sharded sampling, microbatching, pipeline or prefill
+context parallelism, custom logits processors or a model-specific sampler.
+
+### Calibrated DFlash-2 Tree-16
+
+To enable calibrated best-first draft tree verification for DFlash-2 on
+`TRITON_ATTN` (default chain behavior is unchanged when unset), set
+`dflash2_selector` to `"tree"`:
+
+```json
+{
+  "method": "dflash",
+  "model": "<dflash2-draft-model>",
+  "num_speculative_tokens": 15,
+  "dflash2_selector": "tree"
+}
+```
+
+Optional DFlash-2 calibration settings:
+
+- `dflash2_selector`: `"chain"` (default when unset) or `"tree"`.
+- `dflash2_tau`: softmax calibration temperature for tree probabilities
+  (default `1.5` in tree mode).
+- `dflash2_beta0`: bilinear edge weight at draft step 0 (default `0.5` in tree
+  mode, `1.0` in chain mode).
+- `dflash2_beta_deep`: bilinear edge weight at draft steps `>= 1` (default
+  `0.5` in tree mode, `1.0` in chain mode).
+- `dflash2_gamma`: depth expansion discount factor in `(0, 1]` (default `1.0`
+  in tree mode).
+
+`TRITON_ATTN` verifies tree drafts with logical-depth causal and sliding-window
+masking across `auto`, `bfloat16`, `float16`, `fp8`, `int8_per_token_head`, and
+`fp8_per_token_head` KV caches (`int4_per_token_head` is rejected in tree
+mode). After verification, `DFlash2TreeSpeculator` compacts accepted target KV
+rows, `aux_hidden_states` taps, and positions into chain order on GPU with no
+host synchronization.
+
 ## `--speculative-config` schema
 
 Use `--speculative-config` to pass speculative decoding settings as a JSON

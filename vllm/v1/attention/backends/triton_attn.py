@@ -90,6 +90,9 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_depths: torch.Tensor | None = None
+    spec_tree_anc_masks: torch.Tensor | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -303,6 +306,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.rswa_prefix_lens = persistent_prefix_lens
             attn_metadata.rswa_window = self.rswa_window
 
+        attn_metadata.spec_tree_parents = common_attn_metadata.spec_tree_parents
+        attn_metadata.spec_tree_depths = common_attn_metadata.spec_tree_depths
+        attn_metadata.spec_tree_anc_masks = common_attn_metadata.spec_tree_anc_masks
+
         return attn_metadata
 
     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
@@ -310,6 +317,8 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 
 
 class TritonAttentionBackend(AttentionBackend):
+    supports_spec_tree_verify: ClassVar[bool] = True
+
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """Per-token-head modes pack inline fp32 scales after each head's
@@ -717,6 +726,14 @@ class TritonAttentionImpl(AttentionImpl):
         if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
             mm_prefix_range_tensor = None
 
+        if (
+            attn_metadata.spec_tree_parents is not None
+            and self._kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD
+        ):
+            raise NotImplementedError(
+                "INT4_PER_TOKEN_HEAD KV cache does not support tree verification."
+            )
+
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,
@@ -754,6 +771,9 @@ class TritonAttentionImpl(AttentionImpl):
             mm_prefix_clamp_sliding_window=getattr(
                 layer, "mm_prefix_clamp_sliding_window", False
             ),
+            spec_tree_parents=attn_metadata.spec_tree_parents,
+            spec_tree_depths=attn_metadata.spec_tree_depths,
+            spec_tree_anc_masks=attn_metadata.spec_tree_anc_masks,
         )
 
         return output
