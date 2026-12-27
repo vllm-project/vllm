@@ -606,7 +606,6 @@ class DeepseekV32Attention(MLAAttention):
             output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
-        shardq = attn_metadata.shardq
         q_proj_pcp = _uses_q_proj_pcp(attn_metadata)
         self.impl.prepare_for_batch(attn_metadata)
 
@@ -665,9 +664,9 @@ class DeepseekV32Attention(MLAAttention):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
         num_query_tokens = num_actual
         if q_proj_pcp:
-            assert shardq is not None
-            num_query_tokens = len(shardq.local_token_ids)
-        if self.dcp_q_replicate and shardq is not None:
+            assert attn_metadata.shardq is not None
+            num_query_tokens = len(attn_metadata.shardq.local_token_ids)
+        if self.dcp_q_replicate and attn_metadata.shardq is not None:
             # A captured projection holds the DCP group's heads for every batch.
             ql_nope = self._local_query_heads(ql_nope)
             mqa_q = self._local_query_heads(mqa_q)
