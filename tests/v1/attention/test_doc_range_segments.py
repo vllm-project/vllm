@@ -52,10 +52,31 @@ def _metadata(ranges, q_lens, seq_lens, block_table) -> CommonAttentionMetadata:
             [13, 8],
             ([0, 2, 5, 7], [0, 0, 1], [10, 13, 8], [0, 1, 1], 13),
         ),
+        # Adjacent one-token inclusive ranges stay dense (no causal gap).
+        (
+            {0: [(0, 31), (32, 32), (33, 33)]},
+            [34],
+            [34],
+            ([0, 32, 33, 34], [0, 0, 0], [32, 33, 34], False, 34),
+        ),
+        (
+            {0: [(0, 0), (1, 1)]},
+            [2],
+            [2],
+            ([0, 1, 2], [0, 0], [1, 2], False, 2),
+        ),
         # No blocks in the step.
         ({}, [1, 5], [30, 12], None),
     ],
-    ids=["mixed_batch", "cache_hit", "ends_at_prefix", "past_blocks", "no_blocks"],
+    ids=[
+        "mixed_batch",
+        "cache_hit",
+        "ends_at_prefix",
+        "past_blocks",
+        "trailing_singletons",
+        "all_singletons",
+        "no_blocks",
+    ],
 )
 def test_split(ranges, q_lens, seq_lens, expected):
     block_table = torch.arange(len(q_lens), dtype=torch.int32)[:, None]

@@ -58,7 +58,13 @@ def block_causal_model(monkeypatch):
     )
 
 
-def make_scheduler(async_scheduling: bool = False, budget: int = 16) -> Scheduler:
+def make_scheduler(
+    async_scheduling: bool = False,
+    budget: int = 16,
+    pipeline_parallel_size: int = 1,
+    long_prefill_token_threshold: int = 0,
+    long_prefill_token_threshold_adaptive: bool = False,
+) -> Scheduler:
     return create_scheduler(
         max_num_batched_tokens=budget,
         max_model_len=64,
@@ -66,6 +72,9 @@ def make_scheduler(async_scheduling: bool = False, budget: int = 16) -> Schedule
         block_size=4,
         skip_tokenizer_init=True,
         async_scheduling=async_scheduling,
+        pipeline_parallel_size=pipeline_parallel_size,
+        long_prefill_token_threshold=long_prefill_token_threshold,
+        long_prefill_token_threshold_adaptive=long_prefill_token_threshold_adaptive,
         scheduler_cls=BlockCausalScheduler,
     )
 
@@ -175,3 +184,63 @@ def test_a_block_larger_than_a_step_is_refused():
     assert result.error is not None
     assert "has 41 tokens, more than one step computes (16)" in result.error.message
     assert request.is_finished()
+
+
+def test_pp_microbatch_cap_fits_active_block_and_restores_min():
+    """With PP>1, the microbatch cap rises to fit the largest active block so
+    an indivisible prompt is not deferred, and restores the configured minimum
+    once that request finishes."""
+    scheduler = make_scheduler(budget=48, pipeline_parallel_size=2)
+    assert scheduler.pp_microbatch_cap is not None
+    scheduler.scheduler_config.pp_microbatch_min_tokens = 16
+    scheduler.pp_microbatch_cap.min_tokens = 16
+
+    indivisible = [*range(2000, 2039), READ]
+    assert len(indivisible) == 40
+    assert run(scheduler, make_request("big", indivisible)) == [(0, 40)]
+    assert scheduler.pp_microbatch_cap.min_tokens == 16
+
+    assert run(scheduler, make_request("split", PROMPT)) == [
+        (0, 20),
+        (20, 10),
+        (30, 11),
+    ]
+
+
+@pytest.mark.parametrize("adaptive,first_chunk", [(False, 10), (True, 20)])
+def test_long_prefill_threshold_allows_next_whole_block(
+    adaptive: bool, first_chunk: int
+):
+    """Admission checks the step budget, not long_prefill_token_threshold; the
+    threshold still caps splittable requests (fixed or adaptive) while allowing
+    at least the next whole block within the remaining budget."""
+    scheduler = make_scheduler(
+        budget=45,
+        long_prefill_token_threshold=15,
+        long_prefill_token_threshold_adaptive=adaptive,
+    )
+    splittable = make_request("split", PROMPT)
+    indivisible = make_request("whole", [*range(2000, 2024), READ])
+    assert len(indivisible.prompt_token_ids) == 25
+    scheduler.add_request(splittable)
+    scheduler.add_request(indivisible)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["split"] == first_chunk
+    assert output.num_scheduled_tokens["whole"] == 25
+
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(["split", "whole"], [[], [0]]),
+    )
+    assert indivisible.is_finished()
+    assert not splittable.is_finished()
+
+    while not splittable.is_finished():
+        step_out = scheduler.schedule()
+        assert step_out.num_scheduled_tokens["split"] > 0
+        done = splittable.num_computed_tokens == splittable.num_prompt_tokens
+        scheduler.update_from_output(
+            step_out, ModelRunnerOutput(["split"], [[0] if done else []])
+        )
+    assert splittable.is_finished()

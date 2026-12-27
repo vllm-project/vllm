@@ -231,7 +231,8 @@ def build_doc_range_segments(
         for start, end in ranges.get(req, ()):
             left = first + max(0, start - context)
             right = min(stop, first + end + 1 - context)
-            if start >= end or left >= right:
+            # Keep adjacent singletons dense so FA2/3 need no per-row mask.
+            if start > end or left >= right:
                 continue
             has_block = True
             segments[left] = (req, True)

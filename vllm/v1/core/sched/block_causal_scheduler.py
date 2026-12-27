@@ -80,6 +80,8 @@ class BlockCausalScheduler(Scheduler):
         assert spec is not None, "a block-causal scheduler for a bidirectional read"
         self.block_causal = spec
         self.layouts: dict[str, BlockLayout] = {}
+        self._active_largest_blocks: dict[str, int] = {}
+        self._step_long_prefill_threshold = 0
         self.block_hasher = None
         cache_config = self.vllm_config.cache_config
         if cache_config.enable_prefix_caching:
@@ -87,6 +89,13 @@ class BlockCausalScheduler(Scheduler):
                 self.hash_block_size,
                 get_hash_fn_by_name(cache_config.prefix_caching_hash_algo),
                 self.layouts,
+            )
+
+    def _sync_pp_microbatch_cap(self) -> None:
+        if self.pp_microbatch_cap is not None:
+            self.pp_microbatch_cap.min_tokens = max(
+                self.scheduler_config.pp_microbatch_min_tokens,
+                max(self._active_largest_blocks.values(), default=0),
             )
 
     def add_request(self, request: Request) -> None:
@@ -103,13 +112,12 @@ class BlockCausalScheduler(Scheduler):
             request.update_block_hashes()
         super().add_request(request)
         budget = self.max_num_scheduled_tokens
-        if (threshold := self.scheduler_config.long_prefill_token_threshold) > 0:
-            budget = min(budget, threshold)
+        largest = layout.largest_block()
         error = None
         if request.resumable:
             # More input would change the blocks of computed tokens.
             error = "Block-causal reads do not take streamed inputs."
-        elif (largest := layout.largest_block()) > budget:
+        elif largest > budget:
             error = (
                 f"A block of this block-causal prompt has {largest} tokens, more "
                 f"than one step computes ({budget}). Raise --max-num-batched-tokens."
@@ -118,10 +126,23 @@ class BlockCausalScheduler(Scheduler):
             self.grammar_compile_error_reqs[request.request_id] = RequestError(
                 code="validation_error", message=error
             )
+        elif self.pp_microbatch_cap is not None:
+            self._active_largest_blocks[request.request_id] = largest
+            self._sync_pp_microbatch_cap()
 
     def _free_request(self, request: Request, *args, **kwargs):
         self.layouts.pop(request.request_id, None)
+        if self._active_largest_blocks.pop(request.request_id, None) is not None:
+            self._sync_pp_microbatch_cap()
         return super()._free_request(request, *args, **kwargs)
+
+    def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
+        # Apply the threshold in _clip_prefill_chunk_end so a block larger than
+        # the threshold can still run whole within the remaining step budget.
+        self._step_long_prefill_threshold = super()._effective_long_prefill_threshold(
+            num_eligible_reqs
+        )
+        return 0
 
     def _clip_prefill_chunk_end(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -132,9 +153,16 @@ class BlockCausalScheduler(Scheduler):
         layout = self.layouts.get(request.request_id)
         if layout is None or num_new_tokens <= 0:
             return num_new_tokens
-        end = layout.chunk_end(
-            num_computed_tokens, num_computed_tokens + num_new_tokens
-        )
+        max_end = num_computed_tokens + num_new_tokens
+        threshold = self._step_long_prefill_threshold
+        if 0 < threshold < num_new_tokens and num_computed_tokens < layout.prompt_len:
+            end = layout.chunk_end(num_computed_tokens, num_computed_tokens + threshold)
+            if end == num_computed_tokens:
+                next_end = layout.block_end(num_computed_tokens)
+                if next_end <= max_end:
+                    end = next_end
+        else:
+            end = layout.chunk_end(num_computed_tokens, max_end)
         logger.debug(
             "Block-causal prefill of %s: tokens [%d, %d) of %d.",
             request.request_id,
