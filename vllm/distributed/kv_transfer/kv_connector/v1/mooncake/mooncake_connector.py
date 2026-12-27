@@ -385,19 +385,31 @@ def _descriptors(
     src = np.asarray(src_ids, dtype=np.uint64)
     dst = np.asarray(dst_ids, dtype=np.uint64)
     runs = None
+    geometry = None
+    offsets = None
     for copy in copies:
-        if copy.size == copy.src_stride == copy.dst_stride:
-            if runs is None:
-                starts, lengths = _contiguous_runs(src, dst)
-                runs = src[starts], dst[starts], lengths.astype(np.uint64)
-            left, right, counts = runs
-            sizes = counts * np.uint64(copy.size)
-        else:
-            left, right = src, dst
-            sizes = np.full(len(src), copy.size, dtype=np.uint64)
+        # Layers with the same block geometry differ only in their base addresses.
+        key = (copy.size, copy.src_stride, copy.dst_stride)
+        if offsets is None or key != geometry:
+            if copy.size == copy.src_stride == copy.dst_stride:
+                if runs is None:
+                    starts, lengths = _contiguous_runs(src, dst)
+                    runs = src[starts], dst[starts], lengths.astype(np.uint64)
+                left, right, counts = runs
+                sizes = counts * np.uint64(copy.size)
+            else:
+                left, right = src, dst
+                sizes = np.full(len(src), copy.size, dtype=np.uint64)
+            offsets = (
+                left * np.uint64(copy.src_stride),
+                right * np.uint64(copy.dst_stride),
+                sizes,
+            )
+            geometry = key
+        src_offsets, dst_offsets, sizes = offsets
         yield (
-            left * np.uint64(copy.src_stride) + np.uint64(copy.src),
-            right * np.uint64(copy.dst_stride) + np.uint64(copy.dst),
+            src_offsets + np.uint64(copy.src),
+            dst_offsets + np.uint64(copy.dst),
             sizes,
         )
 

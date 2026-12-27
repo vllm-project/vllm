@@ -2898,6 +2898,39 @@ def test_plan_writes_fragmented_block_ids(kv_block_len):
     np.testing.assert_array_equal(lengths, sizes * len(local_regions))
 
 
+def test_plan_writes_repeated_and_mixed_block_geometry():
+    """Reusing layer offsets must preserve the base addresses and each stride."""
+    copies = [
+        BlockCopy(1000, 10000, 256, 256, 256),
+        BlockCopy(2000, 20000, 256, 256, 256),
+        BlockCopy(3000, 30000, 128, 256, 512),
+        BlockCopy(4000, 40000, 128, 256, 512),
+        BlockCopy(5000, 50000, 256, 256, 256),
+    ]
+    request = mooncake_connector.TransferRequest("d", [[3, 4, 9]], [[7, 8, 2]])
+    plan = TransferPlan({((0, 0),): copies}, (1,))
+    src, dst, sizes, errors, msg = mooncake_connector.plan_transfer_descriptors(
+        [request], plan
+    )
+    assert errors == [] and msg is None
+    expected = []
+    for copy in copies:
+        runs = (
+            [(3, 7, 2), (9, 2, 1)]
+            if copy.size == copy.src_stride == copy.dst_stride
+            else [(3, 7, 1), (4, 8, 1), (9, 2, 1)]
+        )
+        expected.extend(
+            (
+                copy.src + s * copy.src_stride,
+                copy.dst + d * copy.dst_stride,
+                count * copy.size,
+            )
+            for s, d, count in runs
+        )
+    np.testing.assert_array_equal(np.stack([src, dst, sizes], axis=1), expected)
+
+
 @pytest.mark.parametrize("src_gap,dst_gap", [(0, 0), (24, 0), (0, 24), (24, 24)])
 def test_coalesce_only_adjacent_bytes(src_gap, dst_gap):
     """A gap in either row may contain a different shard or layer."""
