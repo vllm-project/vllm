@@ -568,7 +568,7 @@ def parse_chat_message_content_part(
     return MODALITY_PLACEHOLDERS_MAP[modality] if interleave_strings else None
 
 
-_CLAUDE_CODE_BILLING_HEADER = "x-anthropic-billing-header"
+_CLAUDE_CODE_BILLING_HEADER = "x-anthropic-billing-header:"
 
 
 def strip_claude_code_billing_header(
@@ -583,8 +583,11 @@ def strip_claude_code_billing_header(
     """
     out: list[ChatCompletionMessageParam] = []
     for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "system":
+            out.append(message)
+            continue
         content = message.get("content")
-        if message["role"] != "system" or content is None:
+        if content is None:
             out.append(message)
         elif isinstance(content, str):
             parts = _strip_billing_header_parts([content])

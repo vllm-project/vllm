@@ -5,6 +5,7 @@
 import asyncio
 
 import pytest
+from openai_harmony import Message, Role
 
 from vllm.renderers import ChatParams
 from vllm.renderers.base import BaseRenderer
@@ -71,6 +72,9 @@ def test_requests_differing_only_in_cch_strip_identically():
         {"role": "system", "content": "You are a Claude agent."},
         {"role": "system", "content": "Quote: " + HEADER},
         {"role": "user", "content": HEADER + "Hello"},
+        {"role": "system", "content": "x-anthropic-billing-header is a header."},
+        # Chat requests also accept Harmony messages, which are not dicts.
+        Message.from_role_and_content(Role.USER, "Hello"),
     ],
 )
 def test_other_content_is_unchanged(message):
