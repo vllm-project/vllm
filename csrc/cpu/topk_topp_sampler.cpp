@@ -7,6 +7,13 @@
 #include <limits>
 #include <vector>
 
+#if defined(__aarch64__)
+  #include "neon/topk_topp_sampler_neon.hpp"
+  #if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
+    #include "sve/topk_topp_sampler_sve.hpp"
+  #endif
+#endif
+
 namespace {
 constexpr float kPadSentinel = -1e30f;      // logits below this are PAD
 constexpr float kBoundaryTol = 1e-5f;       // tie tolerance for top-p cut
@@ -81,25 +88,10 @@ namespace {
 
 // FP64 accumulator for softmax sum over FP32Vec16 chunks.
 // FP32 accumulation over 128K elements loses ~3 ULP; FP64 avoids this.
-#if defined(__aarch64__)
-struct Fp64Acc16 {
-  float64x2_t acc[8] = {vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0),
-                        vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0),
-                        vdupq_n_f64(0.0), vdupq_n_f64(0.0)};
-  inline void add(const vec_op::FP32Vec16& v) {
-    for (int i = 0; i < 4; ++i) {
-      const float32x4_t x = v.reg.val[i];
-      acc[2 * i] = vaddq_f64(acc[2 * i], vcvt_f64_f32(vget_low_f32(x)));
-      acc[2 * i + 1] =
-          vaddq_f64(acc[2 * i + 1], vcvt_f64_f32(vget_high_f32(x)));
-    }
-  }
-  inline double reduce() const {
-    float64x2_t sum = acc[0];
-    for (int i = 1; i < 8; ++i) sum = vaddq_f64(sum, acc[i]);
-    return vaddvq_f64(sum);
-  }
-};
+#if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
+using ExpAccumulator = topk_topp_sve::ExpAccumulator;
+#elif defined(__aarch64__)
+using ExpAccumulator = topk_topp_neon::ExpAccumulator;
 #elif defined(__powerpc__) || defined(__s390x__)
 using vf32 = __vector float;
 using vi32 = __vector signed int;
@@ -127,6 +119,8 @@ struct Fp64Acc16 {
   }
 };
 
+using ExpAccumulator = Fp64Acc16;
+
 // VSX / VXE exp() clamps its input, so exp(-inf) yields ~1e-38 instead of 0.
 // Zero PAD lanes to match the scalar and NEON paths.
 static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
@@ -145,18 +139,7 @@ FORCE_INLINE static double sum_gt_to_double(const float* buf, int n,
   double s = 0.0;
   int j = 0;
 #if defined(__aarch64__)
-  Fp64Acc16 acc;
-  const float32x4_t thr = vdupq_n_f32(threshold);
-  const float32x4_t zero = vdupq_n_f32(0.0f);
-  for (; j + 16 <= n; j += 16) {
-    float32x4x4_t masked;
-    for (int r = 0; r < 4; ++r) {
-      const float32x4_t v = vld1q_f32(buf + j + 4 * r);
-      masked.val[r] = vbslq_f32(vcgtq_f32(v, thr), v, zero);
-    }
-    acc.add(vec_op::FP32Vec16(masked));
-  }
-  s = acc.reduce();
+  s = topk_topp_neon::sum_gt_to_double(buf, n, threshold, j);
 #elif defined(__powerpc__) || defined(__s390x__)
   Fp64Acc16 acc;
   const vf32 thr = vec_splats(threshold);
@@ -181,15 +164,7 @@ FORCE_INLINE static int count_within_tol(const float* row, int V, float center,
   int n = 0;
   int i = 0;
 #if defined(__aarch64__)
-  const float32x4_t c = vdupq_n_f32(center);
-  const float32x4_t t = vdupq_n_f32(tol);
-  for (; i + 16 <= V; i += 16) {
-    for (int r = 0; r < 4; ++r) {
-      const float32x4_t v = vld1q_f32(row + i + 4 * r);
-      const uint32x4_t mask = vcltq_f32(vabsq_f32(vsubq_f32(v, c)), t);
-      n += (int)vaddvq_u32(vshrq_n_u32(mask, 31));
-    }
-  }
+  n = topk_topp_neon::count_within_tol(row, V, center, tol, i);
 #elif defined(__powerpc__) || defined(__s390x__)
   const vf32 c = vec_splats(center);
   const vf32 t = vec_splats(tol);
@@ -212,15 +187,7 @@ FORCE_INLINE static void mask_write_below(float* row, int V, float threshold,
                                           float fill) {
   int i = 0;
 #if defined(__aarch64__)
-  const float32x4_t thr = vdupq_n_f32(threshold);
-  const float32x4_t fv = vdupq_n_f32(fill);
-  for (; i + 16 <= V; i += 16) {
-    for (int r = 0; r < 4; ++r) {
-      float32x4_t v = vld1q_f32(row + i + 4 * r);
-      v = vbslq_f32(vcgtq_f32(v, thr), v, fv);
-      vst1q_f32(row + i + 4 * r, v);
-    }
-  }
+  topk_topp_neon::mask_write_below(row, V, threshold, fill, i);
 #elif defined(__powerpc__) || defined(__s390x__)
   const vf32 thr = vec_splats(threshold);
   const vf32 fv = vec_splats(fill);
@@ -245,26 +212,8 @@ FORCE_INLINE static void vec_max_min_with_pad_blend(
   float max_l = -1e38f, min_l = 1e38f;
   int n_finite = 0;
 #if defined(__aarch64__)
-  {
-    const float pos_inf_val = std::numeric_limits<float>::infinity();
-    vec_op::FP32Vec16 maxv(row[0]);
-    vec_op::FP32Vec16 minv(pos_inf_val);
-    for (; i + 16 <= V; i += 16) {
-      vec_op::FP32Vec16 v16(row + i);
-      maxv = maxv.max(v16);
-      float32x4x4_t safe_raw;
-      for (int r = 0; r < 4; ++r) {
-        const float32x4_t x = v16.reg.val[r];
-        const uint32x4_t fin = vcgtq_f32(x, vdupq_n_f32(pad_sentinel));
-        n_finite += (int)vaddvq_u32(vshrq_n_u32(fin, 31));
-        safe_raw.val[r] = vbslq_f32(fin, x, vdupq_n_f32(pos_inf_val));
-      }
-      vec_op::FP32Vec16 safe(safe_raw);
-      minv = minv.min(safe);
-    }
-    max_l = maxv.reduce_max();
-    min_l = minv.reduce_min();
-  }
+  topk_topp_neon::vec_max_min_with_pad_blend(row, V, pad_sentinel, max_l, min_l,
+                                             n_finite, i);
 #elif defined(__powerpc__) || defined(__s390x__)
   {
     const float pos_inf_val = std::numeric_limits<float>::infinity();
@@ -428,21 +377,7 @@ static void scan_pivot_stats(const float* buf, int n, float pivot, float tol,
   int na = 0;
   int i = 0;
 #if defined(__aarch64__)
-  {
-    const float32x4_t vpivot = vdupq_n_f32(pivot);
-    const float32x4_t pos_inf =
-        vdupq_n_f32(std::numeric_limits<float>::infinity());
-    float32x4_t vmin = pos_inf;
-    for (; i + 16 <= n; i += 16) {
-      for (int r = 0; r < 4; ++r) {
-        const float32x4_t values = vld1q_f32(buf + i + 4 * r);
-        const uint32x4_t above = vcgtq_f32(values, vpivot);
-        na += (int)vaddvq_u32(vshrq_n_u32(above, 31));
-        vmin = vminq_f32(vmin, vbslq_f32(above, values, pos_inf));
-      }
-    }
-    ma = vminvq_f32(vmin);
-  }
+  topk_topp_neon::scan_pivot_stats(buf, n, pivot, ma, na, i);
 #elif defined(__powerpc__) || defined(__s390x__)
   {
     const vf32 vpivot = vec_splats(pivot);
@@ -611,7 +546,7 @@ static void _top_p_row_core(float* __restrict__ row, int V, float p_val,
   {
     int i = 0;
 #if defined(__aarch64__) || defined(__powerpc__) || defined(__s390x__)
-    Fp64Acc16 acc;
+    ExpAccumulator acc;
     for (; i + 16 <= V; i += 16) {
       vec_op::FP32Vec16 v16(row + i);
       vec_op::FP32Vec16 e16 = fast_exp(v16 - base16);

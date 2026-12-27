@@ -88,18 +88,8 @@ struct DsmlMarkers {
 impl DsmlMarkers {
     /// Resolve `tokens` against the `｜DSML｜` token of `tokenizer`.
     fn new(tokens: DsmlTokens, tokenizer: &dyn Tokenizer) -> Self {
-        let dsml = tokenizer.token_to_id(DSML).map(|id| MarkerToken {
-            text: DSML.to_string(),
-            id,
-        });
-        let marker = |spelling: &str| {
-            let Some(dsml) = &dsml else {
-                return Marker::text(spelling);
-            };
-            let (before, after) =
-                spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
-            Marker::text(before).then_token(dsml).then_text(after)
-        };
+        let dsml = dsml_token(tokenizer);
+        let marker = |spelling: &str| dsml_marker(dsml.as_ref(), spelling);
         Self {
             tool_calls_start: marker(tokens.tool_calls_start),
             framed_tool_calls_start: marker(tokens.framed_tool_calls_start),
@@ -110,6 +100,24 @@ impl DsmlMarkers {
             parameter_end: marker(tokens.parameter_end),
         }
     }
+}
+
+/// The `｜DSML｜` token of `tokenizer`, if it has one.
+fn dsml_token(tokenizer: &dyn Tokenizer) -> Option<MarkerToken> {
+    tokenizer.token_to_id(DSML).map(|id| MarkerToken {
+        text: DSML.to_string(),
+        id,
+    })
+}
+
+/// Guard the `｜DSML｜` inside `spelling` by `dsml`, or match by spelling
+/// without the token.
+fn dsml_marker(dsml: Option<&MarkerToken>, spelling: &str) -> Marker {
+    let Some(dsml) = dsml else {
+        return Marker::text(spelling);
+    };
+    let (before, after) = spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
+    Marker::text(before).then_token(dsml).then_text(after)
 }
 
 #[derive(Debug)]
@@ -229,7 +237,7 @@ impl DeepSeekDsmlToolParser {
     fn apply_event(&mut self, event: DsmlEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             DsmlEvent::Text { len: consumed_len } => {
-                output.push_text(&self.buffer.text[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             DsmlEvent::ToolCallsStart => self.mode = DsmlMode::ToolBlock,
             DsmlEvent::InvokeStart { name } => {
@@ -311,10 +319,10 @@ impl DeepSeekDsmlToolParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = DsmlMode::Text;
         self.emitted_invoke_count = 0;
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -327,7 +335,7 @@ impl DeepSeekDsmlToolParser {
             })?
         {
             self.apply_event(event, output)?;
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -336,7 +344,7 @@ impl DeepSeekDsmlToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            DsmlMode::Text => output.push_text(&self.buffer.text),
+            DsmlMode::Text => output.push_text(self.buffer.take()),
             DsmlMode::Done => {}
             DsmlMode::ToolBlock | DsmlMode::Invoke { .. } => {
                 return Err(ToolParserError::IncompleteToolCall {

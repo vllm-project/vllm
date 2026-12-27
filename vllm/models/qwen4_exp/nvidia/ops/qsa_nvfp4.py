@@ -11,6 +11,11 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+    qsa_selected_tokens,
+    qsa_selection_count,
+    qsa_selection_width,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -20,17 +25,32 @@ logger = init_logger(__name__)
 
 
 @triton.jit
-def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
+def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr, NATIVE_E4M3: tl.constexpr):
     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
     abs_x = tl.abs(groups)
     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
-    scale_bytes = tl.where(
-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
-    ).to(tl.uint8)
+    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0)
+    if NATIVE_E4M3:
+        fp8 = scale.to(tl.float8e4nv)
+        bits = fp8.to(tl.uint8, bitcast=True)
+        s = fp8.to(tl.float32)
+    else:
+        # No fp8e4nv cvt below SM89: round to E4M3 (RNE) with integer ops.
+        a = scale.to(tl.uint32, bitcast=True)
+        q = (a + 0x7FFFF + ((a >> 20) & 1)) >> 20  # normal: exponent, 3 mantissa bits
+        # Subnormal: adding 2^14 rounds to the 2^-9 step.
+        sub = (scale + 16384.0).to(tl.uint32, bitcast=True) - 0x46800000
+        is_sub = scale < 2.0**-6
+        bits = tl.where(is_sub, sub, q - (120 << 3))
+        s = tl.where(
+            is_sub,
+            sub.to(tl.float32) * (1.0 / 512.0),
+            (q << 20).to(tl.float32, bitcast=True),
+        )
+    scale_bytes = tl.where(amax < float("inf"), bits, 0x7F).to(tl.uint8)
     # Scaled midpoints and alternating comparisons give round-to-nearest-even
     # without division rounding a value to the wrong side of a tie.
-    s = scale.to(tl.float32)[:, None]
+    s = s[:, None]
     code = (
         (abs_x > 0.25 * s).to(tl.int32)
         + (abs_x >= 0.75 * s).to(tl.int32)
@@ -60,6 +80,7 @@ def _store_nvfp4_kernel(
     num_blocks,
     PAGE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -81,7 +102,7 @@ def _store_nvfp4_kernel(
         + (slot % PAGE_SIZE) * stride_token
         + head * stride_head
     )
-    _store_qat_row(dst, x, HEAD_DIM)
+    _store_qat_row(dst, x, HEAD_DIM, NATIVE_E4M3)
 
 
 def qsa_store_nvfp4_cache(
@@ -99,6 +120,7 @@ def qsa_store_nvfp4_cache(
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[2],
+        NATIVE_E4M3=current_platform.supports_fp8(),
         num_warps=4,
     )
 
@@ -187,8 +209,8 @@ def qsa_nvfp4_max_workspace_size(
     device: torch.device,
 ) -> int:
     """Upper-bound PrimTS workspace size across decode and prefill shapes."""
-    from flashinfer.attention.prims_ts import (
-        q_token_kv_block_sparse_metadata as primts_metadata,
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (  # noqa: E501
+        metadata as primts_metadata,
     )
 
     def _ws(rows: int, routes: int, group: int, split_kv: bool) -> int:
@@ -219,7 +241,7 @@ def qsa_nvfp4_max_workspace_size(
         return (
             compress_ratio <= 16
             and 0
-            <= primts_metadata._wide_metadata_smem_bytes(g, max_seq_len, compress_ratio)
+            <= primts_metadata.wide_metadata_smem_bytes(g, max_seq_len, compress_ratio)
             <= max_smem
         )
 
@@ -271,8 +293,8 @@ def build_qsa_nvfp4_primts_metadata(
     from flashinfer.attention.prims_ts import (
         decode as primts_decode,
     )
-    from flashinfer.attention.prims_ts import (
-        q_token_kv_block_sparse_metadata as primts_metadata,
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (  # noqa: E501
+        metadata as primts_metadata,
     )
 
     rows = query_offsets[-1] if num_tokens is None else num_tokens
@@ -296,7 +318,7 @@ def build_qsa_nvfp4_primts_metadata(
         packed_query=True,
     )
     if group > 8:
-        needed = primts_metadata._wide_metadata_smem_bytes(
+        needed = primts_metadata.wide_metadata_smem_bytes(
             group, max_seq_len, compress_ratio
         )
         max_smem = torch.cuda.get_device_properties(
@@ -356,6 +378,81 @@ _primts_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 _primts_prefill_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 
 
+@triton.jit
+def _expand_qsa_indices_kernel(
+    block_indices_ptr,
+    query_positions_ptr,
+    output_ptr,
+    valid_counts_ptr,
+    stride_blocks_row,
+    stride_output_row,
+    stride_counts_row,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    COLUMN_BLOCK: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
+) -> None:
+    OUTPUT_WIDTH: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
+    row = tl.program_id(0)
+    columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+    query_position = tl.load(query_positions_ptr + row)
+    token = qsa_selected_tokens(
+        block_indices_ptr + row * stride_blocks_row,
+        query_position,
+        columns,
+        BLOCK_TOPK,
+        COMPRESS_RATIO,
+    )
+    tl.store(
+        output_ptr + row * stride_output_row + columns,
+        token,
+        mask=columns < OUTPUT_WIDTH,
+    )
+    if valid_counts_ptr is not None and tl.program_id(1) == 0:
+        tl.store(
+            valid_counts_ptr + row * stride_counts_row,
+            qsa_selection_count(query_position, BLOCK_TOPK, COMPRESS_RATIO),
+        )
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def expand_qsa_block_indices(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    compress_ratio: int,
+    out: torch.Tensor,
+    *,
+    valid_counts_out: torch.Tensor | None = None,
+) -> None:
+    """Expand compressed blocks and the open group's causal tail into tokens."""
+    block_topk = block_indices.shape[1]
+    output_width = qsa_selection_width(block_topk, compress_ratio)
+    assert block_indices.shape == (query_positions.numel(), block_topk)
+    assert block_indices.stride(1) == 1 and out.stride(1) == 1
+    assert out.shape == (block_indices.shape[0], output_width)
+    if valid_counts_out is not None:
+        assert valid_counts_out.shape == (block_indices.shape[0],)
+    column_block = 256
+    grid = (block_indices.shape[0], triton.cdiv(output_width, column_block))
+    _expand_qsa_indices_kernel[grid](
+        block_indices,
+        query_positions,
+        out,
+        valid_counts_out,
+        block_indices.stride(0),
+        out.stride(0),
+        valid_counts_out.stride(0) if valid_counts_out is not None else 0,
+        BLOCK_TOPK=block_topk,
+        COMPRESS_RATIO=compress_ratio,
+        COLUMN_BLOCK=column_block,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=4,
+    )
+
+
 def qsa_nvfp4_paged_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -369,11 +466,8 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """NVFP4 QSA paged attention via FlashInfer's default backend (SM80-90)."""
     from flashinfer.sparse import qsa_sparse_paged_attention
-
-    from ..qsa_hisparse import expand_qsa_block_indices
-    from .qsa_indexer import qsa_selection_width
 
     output_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
     logical_indices = torch.empty(

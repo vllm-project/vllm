@@ -3,6 +3,8 @@
 
 use super::types::ChatCompletionRequest;
 use crate::error::{ApiError, bail_invalid_request};
+use crate::routes::openai::utils::structured_outputs::ResponseFormat;
+use crate::routes::openai::utils::validate_beam_search;
 
 /// Validate OpenAI chat-completions protocol invariants and reject
 /// unimplemented request fields.
@@ -48,17 +50,18 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiError> {
-    if request.use_beam_search {
-        bail_invalid_request!(
-            param = "use_beam_search",
-            "use_beam_search is not supported."
-        );
-    }
-
-    // Python's default is 1.0, which SDKs may send explicitly.
-    if request.length_penalty.is_some_and(|penalty| penalty != 1.0) {
-        bail_invalid_request!(param = "length_penalty", "length_penalty is not supported.");
-    }
+    validate_beam_search(
+        request.use_beam_search,
+        request.length_penalty,
+        &[
+            ("kv_transfer_params", request.kv_transfer_params.is_some()),
+            ("ec_transfer_params", request.ec_transfer_params.is_some()),
+            (
+                "response_format",
+                !matches!(request.response_format, None | Some(ResponseFormat::Text)),
+            ),
+        ],
+    )?;
     if request.media_io_kwargs.is_some() {
         bail_invalid_request!(
             param = "media_io_kwargs",

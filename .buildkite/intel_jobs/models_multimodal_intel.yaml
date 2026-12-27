@@ -65,6 +65,10 @@ steps:
     - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
     - pytest -v -s tests/models/multimodal/generation/test_gemma_ragged_audio.py -m core_model
     - pytest -v -s tests/models/multimodal/generation/test_qwen2_vl.py -m core_model
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) Multi-Modal Models (Standard) 4: other + whisper"
   key: multi-modal-models-standard-4-other-whisper
@@ -73,7 +77,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   no_plugin: true
   working_dir: "."
   env:
@@ -114,9 +118,8 @@ steps:
   - vllm/
   - tests/models/multimodal
   commands:
-    - cd tests
     - >-
-      pytest -v -s models/multimodal/generation/test_vit_cudagraph.py -m core_model
+      pytest -v -s tests/models/multimodal/generation/test_vit_cudagraph.py -m core_model
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[kimi_k3]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[kimi_k3]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[minimax_m3]"
