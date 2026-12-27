@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     clip_ssm_state_blocks,
     get_current_attn_backends,
+    reject_mixed_dcp_sizes,
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -97,6 +98,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
     get_nvfp4_page_split,
     get_token_run_table,
     is_mla_cache_layer,
+    is_tp_replicated_layer,
     iter_layer_registration_regions,
     kda_conv_ssm,
     validate_transfer_block_ids,
@@ -161,6 +163,7 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # A WRITE failure is broadcast to every decode DP rank, so ranks that never
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
+_MAX_FINISHED_TRANSFER_IDS = 4096
 
 
 try:
@@ -361,6 +364,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert vllm_config.kv_transfer_config is not None, (
             "kv_transfer_config must be set for MoRIIOConnector"
         )
+        reject_mixed_dcp_sizes(vllm_config)
 
         self.kv_transfer_config = vllm_config.kv_transfer_config
         self._set_port_defaults(vllm_config)
@@ -431,7 +435,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -447,32 +451,79 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_load_range(self) -> bool:
-        # WRITE on D with one full-attention group: P skips the range's prefix.
+        # WRITE on D: P skips each full-attention group's blocks before the
+        # range and still pushes every sliding window, ring buffer and Mamba
+        # state.
         sched = self.connector_scheduler
         groups = self._kv_cache_config.kv_cache_groups
         return (
             sched is not None
             and sched.mode == MoRIIOMode.WRITE
             and not sched.is_producer
-            and len(groups) == 1
-            and issubclass(groups[0].manager_cls, FullAttentionManager)
+            # Only the hybrid notify sends every group's blocks.
+            and (len(groups) == 1 or sched._is_hma_required)
+            and self._kv_cache_config.transfer_group_ids == tuple(range(len(groups)))
+            and all(
+                issubclass(
+                    g.manager_cls,
+                    (
+                        FullAttentionManager,
+                        SlidingWindowManager,
+                        MambaManager,
+                        CircularBufferManager,
+                    ),
+                )
+                for g in groups
+            )
         )
+
+    @functools.cached_property
+    def _range_block_sizes(self) -> list[int | None]:
+        """Each group's block size, None for groups P pushes whole."""
+        dcp_size = self._vllm_config.parallel_config.decode_context_parallel_size
+        return [
+            resolve_dcp_kv_block_size(g, dcp_size)
+            if issubclass(g.manager_cls, FullAttentionManager)
+            else None
+            for g in self._kv_cache_config.kv_cache_groups
+        ]
+
+    @functools.cached_property
+    def load_range_alignment(self) -> int | None:
+        # A range start must end a block in every full-attention group.
+        return math.lcm(*(b for b in self._range_block_sizes if b is not None))
+
+    def get_loadable_window_group_ids(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        if not self.supports_load_range:
+            return ()
+        # Only the endpoint of this request's WRITE load has complete states.
+        end, _ = self.get_num_new_matched_tokens(request, 0)
+        if not end or end_token != end:
+            return ()
+        return tuple(i for i, b in enumerate(self._range_block_sizes) if b is None)
 
     def update_state_after_alloc_for_range(
         self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
     ) -> None:
         assert self.connector_scheduler is not None
-        block_size = resolve_dcp_kv_block_size(
-            self._kv_cache_config.kv_cache_groups[0],
-            self._vllm_config.parallel_config.decode_context_parallel_size,
-        )
+        sizes = self._range_block_sizes
+        # Nonempty ranges start on block boundaries. A window-only load
+        # also skips the partial final block owned by the preceding source.
+        skips = [0 if b is None else cdiv(load_range.start_token, b) for b in sizes]
+        max_blocks = None
+        if len(sizes) == 1 and sizes[0] is not None:
+            # One full-attention group: P stops at the range end.
+            max_blocks = cdiv(load_range.end_token, sizes[0])
         self.connector_scheduler.update_state_after_alloc(
             request,
             blocks,
             load_range.num_tokens,
             self.connector_worker,
-            min_skip_blocks=load_range.start_token // block_size,
-            max_blocks=cdiv(load_range.end_token, block_size),
+            min_skip_blocks=skips[0] if len(skips) == 1 else skips,
+            max_blocks=max_blocks,
+            window_load=bool(load_range.window_group_ids),
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -704,12 +755,36 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
     return reference
 
 
+_PREFILL_ADMISSION_MODES = ("immediate", "after_decode_alloc")
+
+
+def _prefill_waits_for_decode_alloc(
+    kv_transfer_config: KVTransferConfig, mode: MoRIIOMode
+) -> bool:
+    """Read `kv_connector_extra_config["prefill_admission"]`.
+
+    "immediate" (default): the prefill computes a request as soon as it is
+    scheduled. "after_decode_alloc": in WRITE mode the prefill computes a
+    request only after the decode has allocated its blocks. READ mode ignores
+    the option, since the decode allocates before it reads.
+    """
+    extra = kv_transfer_config.kv_connector_extra_config
+    policy = extra.get("prefill_admission", "immediate")
+    if policy not in _PREFILL_ADMISSION_MODES:
+        raise ValueError(
+            f"Unknown prefill_admission {policy!r}; expected one of "
+            f"{_PREFILL_ADMISSION_MODES}"
+        )
+    return mode == MoRIIOMode.WRITE and policy == "after_decode_alloc"
+
+
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
     # Prompt tokens the decode computes itself instead of loading in non-Mamba
     # WRITE mode (0 or 1); set in __init__, see the comment there.
     _write_load_backoff: int = 0
+    _wait_for_decode_alloc = False
 
     def __init__(
         self,
@@ -936,6 +1011,18 @@ class MoRIIOConnectorScheduler:
                 "defer_timeout", MoRIIOConstants.DEFAULT_DEFER_TIMEOUT
             )
         )
+        # WRITE: P prefills a request only once D has allocated its blocks, so
+        # computed KV never waits on P for D blocks (and times out).
+        self._wait_for_decode_alloc = _prefill_waits_for_decode_alloc(
+            self.kv_transfer_config, self.mode
+        )
+        self._allocated_transfer_ids: set[TransferId] = set()
+        # Transfers whose request finished. The decode allocation or release
+        # can still arrive, and nothing would clear it once recorded.
+        self._finished_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
+        # Held transfers: the time after which the prefill stops waiting for
+        # the decode allocation (first hold + defer_timeout).
+        self._admission_deadlines: dict[TransferId, float] = {}
         # Buffer for early ACKs that arrive before request_finished.
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
@@ -1024,7 +1111,7 @@ class MoRIIOConnectorScheduler:
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
@@ -1043,6 +1130,32 @@ class MoRIIOConnectorScheduler:
             # The P-side prompt truncation for hybrid models happens in
             # on_new_request, before the scheduler looks the request up in the
             # prefix cache.
+            params = request.kv_transfer_params or {}
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            if (
+                self._wait_for_decode_alloc
+                and params.get("do_remote_decode")
+                and transfer_id not in self._allocated_transfer_ids
+            ):
+                now = time.monotonic()
+                deadline = self._admission_deadlines.setdefault(
+                    transfer_id, now + self._defer_timeout
+                )
+                if now < deadline:
+                    return None, False
+                # The decode never allocated (it rejected the request before
+                # scheduling it, or it is gone). Prefill anyway so the request
+                # is not held forever; the write then fails after
+                # defer_timeout unless the allocation arrives meanwhile.
+                logger.warning(
+                    "Decode did not allocate blocks for transfer %s within "
+                    "%.0f s; prefilling request %s without waiting further.",
+                    transfer_id,
+                    self._defer_timeout,
+                    request.request_id,
+                )
+                # Stay admitted if this step cannot schedule the request.
+                self._allocated_transfer_ids.add(transfer_id)
             return 0, False
 
         num_prompt_tokens = request.num_prompt_tokens
@@ -1225,8 +1338,9 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
         connector_worker: "MoRIIOConnectorWorker | None" = None,
-        min_skip_blocks: int = 0,
+        min_skip_blocks: int | list[int] = 0,
         max_blocks: int | None = None,
+        window_load: bool = False,
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
@@ -1272,11 +1386,14 @@ class MoRIIOConnectorScheduler:
         )
         request_id = request.request_id
         self.map_request_id(request_id, transfer_id)
+        # A range load can leave no token here but still the windows and
+        # states P writes where it stops.
+        expects_write = num_external_tokens > 0 or window_load
         if (
             not self.is_producer
             and self.mode == MoRIIOMode.WRITE
             and params.get("do_remote_prefill")
-            and num_external_tokens > 0
+            and expects_write
         ):
             self._write_recvs_in_flight.setdefault(request_id, False)
         if params.get("do_remote_decode") and self.mode == MoRIIOMode.WRITE:
@@ -1474,7 +1591,7 @@ class MoRIIOConnectorScheduler:
                     _should_notify = self._global_dp_rank == remote_dp_rank
                 else:
                     _should_notify = self._is_kv_master
-                if _should_notify and num_external_tokens == 0:
+                if _should_notify and not expects_write:
                     # Nothing left to fetch (full local prefix hit), so release
                     # the producer's blocks instead of sending an empty
                     # allocation, which it rejects.
@@ -1520,6 +1637,12 @@ class MoRIIOConnectorScheduler:
                         skips = self._local_hit_skip_blocks(
                             request, blocks, block_notify_list
                         )
+                        # A range load gives P one skip count per group.
+                        if isinstance(min_skip_blocks, list):
+                            skips = [
+                                max(a, b)
+                                for a, b in zip(skips, min_skip_blocks, strict=True)
+                            ]
                         if any(skips):
                             num_skip_blocks = skips
                     else:
@@ -2048,6 +2171,13 @@ class MoRIIOConnectorScheduler:
         """
         request_id = request.request_id
         params = request.kv_transfer_params
+        if self._wait_for_decode_alloc and params:
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            self._allocated_transfer_ids.discard(transfer_id)
+            self._admission_deadlines.pop(transfer_id, None)
+            self._finished_transfer_ids[transfer_id] = None
+            if len(self._finished_transfer_ids) > _MAX_FINISHED_TRANSFER_IDS:
+                self._finished_transfer_ids.popitem(last=False)
         if (
             self.is_producer
             and request.status == RequestStatus.FINISHED_ABORTED
@@ -2281,6 +2411,13 @@ class MoRIIOConnectorScheduler:
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
             return
 
+        if self._wait_for_decode_alloc:
+            worker_meta = connector_output.kv_connector_worker_meta
+            if isinstance(worker_meta, MoRIIOConnectorWorkerMetadata):
+                self._allocated_transfer_ids |= (
+                    worker_meta.allocated_transfer_ids
+                    - self._finished_transfer_ids.keys()
+                )
         incoming = set(connector_output.finished_sending or ())
         now = time.monotonic()
 
@@ -2336,6 +2473,11 @@ class MoRIIOConnectorScheduler:
 
 class MoRIIOConnectorWorker:
     """Implementation of Worker side methods."""
+
+    # A pipeline stage under a block-outermost layout: its block stride is
+    # shorter than the peer's.
+    _block_stride_differs_from_peer = False
+    _wait_for_decode_alloc = False
 
     def __init__(
         self,
@@ -2403,18 +2545,12 @@ class MoRIIOConnectorWorker:
         self.dp_rank = self.moriio_config.dp_rank
         self.pp_rank = self.moriio_config.pp_rank
         self.pp_size = self.moriio_config.pp_size
+        # Peers address each other's blocks by the advertised per-layer stride.
         cache_config = vllm_config.cache_config
-        if (
+        self._block_stride_differs_from_peer = (
             self.pp_size > 1
             and cache_config.get_resolved_kv_cache_layout().is_block_outermost
-        ):
-            # A block-outermost block packs every layer this worker holds, so
-            # its stride differs from the decode's when a stage holds a subset.
-            raise NotImplementedError(
-                "MoRIIOConnector with pipeline_parallel_size > 1 requires a "
-                "layer-outermost KV cache layout, got "
-                f"{cache_config.kv_cache_layout}"
-            )
+        )
 
         self.local_ip = self.moriio_config.local_ip
         self.local_kv_port = self.moriio_config.local_kv_port
@@ -2497,6 +2633,11 @@ class MoRIIOConnectorWorker:
             num_workers=self.moriio_config.num_workers,
         )
         self.moriio_wrapper.notify_port = self.moriio_config.notify_port
+        self._wait_for_decode_alloc = _prefill_waits_for_decode_alloc(
+            self.kv_transfer_config, self.mode
+        )
+        if self._wait_for_decode_alloc:
+            self.moriio_wrapper.new_allocated_transfer_ids = []
         # The decode notifies the first stage only, as it would a pipeline-free
         # producer, and the first stage hands each message to the later ones.
         self.moriio_wrapper.stage_notify_ports = (
@@ -2887,9 +3028,9 @@ class MoRIIOConnectorWorker:
                     metadata.cp_kv_cache_interleave_size,
                     writes_into_peer=self.is_producer and self.mode == MoRIIOMode.WRITE,
                     block_size=self.block_size,
-                    non_mla_layer=self._non_mla_dcp_layer(),
+                    non_mla_layer=self._non_mla_dcp_layer(metadata),
                     whole_block_layer=self._whole_block_dcp_layer(
-                        metadata.cp_kv_cache_interleave_size
+                        metadata.cp_kv_cache_interleave_size, metadata
                     ),
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
@@ -2898,6 +3039,11 @@ class MoRIIOConnectorWorker:
                     validate_peer_window_reaches(
                         self.sliding_window_reaches, metadata.sliding_window_reaches
                     )
+                self._validate_peer_strides(metadata)
+                # The request's TP size, which the write mapping uses.
+                self._validate_write_fan_in(
+                    remote_tp_size or metadata.tp_size or self.world_size
+                )
             except ValueError as e:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
@@ -3050,6 +3196,9 @@ class MoRIIOConnectorWorker:
 
     def _is_mla_cache_layer(self, layer_name: str) -> bool:
         return is_mla_cache_layer(self.layer_to_spec, layer_name)
+
+    def _is_tp_replicated_layer(self, layer_name: str) -> bool:
+        return is_tp_replicated_layer(self.layer_to_spec, layer_name)
 
     def _is_mamba_layer(self, layer_name: str) -> bool:
         """True for a hybrid/KDA layer backed by a packed state page."""
@@ -3469,6 +3618,13 @@ class MoRIIOConnectorWorker:
                 for name, layout in self.mamba_state_layouts.items()
             },
             attention_block_sizes=self.attention_block_sizes,
+            attention_block_strides=self.attention_block_strides,
+            dcp_replicated_layers=[
+                name
+                for name in self.kv_caches
+                if isinstance(spec := self.layer_to_spec.get(name), AttentionSpec)
+                and not spec.dcp_sharded
+            ],
             layer_base_addr_index=self.layer_base_addr_index,
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
@@ -3503,10 +3659,13 @@ class MoRIIOConnectorWorker:
         self.kv_head_layouts: dict[str, HeadLayout] = {}
         self.mamba_state_layouts: dict[str, MambaStateLayout] = {}
         self.attention_block_sizes: dict[str, int] = {}
+        self.attention_block_strides: dict[str, int] = {}
         for layer_name, kv_cache in kv_caches.items():
             if not self._is_mamba_layer(layer_name):
-                self.attention_block_sizes[layer_name] = (
-                    self._get_layer_transfer_geometry(layer_name).block_size
+                geometry = self._get_layer_transfer_geometry(layer_name)
+                self.attention_block_sizes[layer_name] = geometry.block_size
+                self.attention_block_strides[layer_name] = (
+                    geometry.block_stride * kv_cache.element_size()
                 )
             if self._is_mamba_layer(layer_name):
                 assert self._conv_decomp is not None
@@ -3810,11 +3969,17 @@ class MoRIIOConnectorWorker:
         return invalid
 
     def build_connector_worker_meta(self) -> MoRIIOConnectorWorkerMetadata | None:
-        if not self._failed_read_block_ids_to_zero:
+        allocated: set[TransferId] = set()
+        if self._wait_for_decode_alloc:
+            wrapper = self.moriio_wrapper
+            with wrapper.lock:
+                allocated = set(wrapper.new_allocated_transfer_ids or ())
+                wrapper.new_allocated_transfer_ids = []
+        if not self._failed_read_block_ids_to_zero and not allocated:
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, allocated)
 
     def save_kv_layer(
         self,
@@ -4329,15 +4494,36 @@ class MoRIIOConnectorWorker:
         ]
         return min(indices, default=None)
 
+    @functools.cached_property
+    def _widest_gqa_layer_in_mla(self) -> tuple[str, int] | None:
+        """The GQA KV cache layer with the most KV heads in an MLA model (e.g.
+        a DSpark drafter's), and that count."""
+        if not self.use_mla:
+            return None
+        return max(
+            (
+                (name, self._layer_total_num_kv_heads(name))
+                for name in self._transfer_layer_names
+                if not self._is_mamba_layer(name)
+                and not self._is_tp_replicated_layer(name)
+            ),
+            key=lambda layer: layer[1],
+            default=None,
+        )
+
     def _write_tp_mapping(
         self, remote_tp_size: int | None, layer_name: str | None = None
     ) -> MoRIIOWriteTPMapping:
         """Decode ranks this prefill rank writes, and what each receives."""
-        # An MLA-style cache in a non-MLA model (e.g. MiniMax-M3's indexer
-        # keys) has no KV heads: it is identical on every TP rank, so it is
-        # copied whole like an MLA latent rather than sliced by head.
-        is_mla = self.use_mla or (
-            layer_name is not None and self._is_mla_cache_layer(layer_name)
+        # A cache identical on every TP rank (an MLA latent, or a cache with
+        # one TP shard such as MiniMax-M3's indexer keys or a sparse indexer's
+        # tail ring) is copied whole rather than sliced by head.
+        # Per layer when known: an MLA model's drafter can have GQA layers
+        # (Kimi-K3.1's DSpark), whose heads split over TP like any GQA cache.
+        is_mla = (
+            self.use_mla
+            if layer_name is None
+            else self._is_tp_replicated_layer(layer_name)
         )
         return compute_write_tp_mapping(
             self.tp_rank,
@@ -4347,6 +4533,23 @@ class MoRIIOConnectorWorker:
             is_mla,
             self._has_mamba,
         )
+
+    def _validate_write_fan_in(self, peer_tp_size: int) -> None:
+        """The MLA mapping has one producer per decode rank write. A GQA
+        layer with more heads than decode ranks holds different heads on
+        those producers, and the others' would be dropped."""
+        if (
+            not (self.is_producer and self.mode == MoRIIOMode.WRITE)
+            or peer_tp_size >= self.world_size
+        ):
+            return
+        name, num_heads = self._widest_gqa_layer_in_mla or ("", 0)
+        if num_heads > peer_tp_size:
+            raise ValueError(
+                f"MoRIIO WRITE cannot fan in TP {self.world_size} -> "
+                f"{peer_tp_size}: GQA layer {name} of an MLA model has "
+                f"{num_heads} KV heads, more than the decode ranks"
+            )
 
     def _write_blocks_for_req(self, req_id: ReqId, meta: ReqMeta, layer_name, kv_layer):
         if meta.transfer_state is not None and meta.transfer_state.cancelled:
@@ -4486,7 +4689,7 @@ class MoRIIOConnectorWorker:
                 else self.world_size
             ),
             total_num_kv_heads=self._layer_total_num_kv_heads(layer_name),
-            is_mla=self._is_mla_cache_layer(layer_name),
+            is_mla=self._is_tp_replicated_layer(layer_name),
         )
         local, remote, sizes = compute_block_transfer_offsets(
             layer_name=layer_name,
@@ -4498,10 +4701,45 @@ class MoRIIOConnectorWorker:
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
+            remote_block_stride_bytes=self._peer_block_stride(
+                layer_name, remote_moriio_meta
+            ),
         )
         return self._apply_layer_mr_offsets(
             layer_name, (local, remote, sizes), remote_moriio_meta, remote_engine_id
         )
+
+    def _validate_peer_strides(self, metadata: MoRIIOAgentMetadata) -> None:
+        """A pipeline stage under a block-outermost layout addresses the
+        peer's blocks and state slots by the strides the peer advertises."""
+        if not self._block_stride_differs_from_peer:
+            return
+        missing = sorted(
+            (self._transfer_layer_names & self.attention_block_strides.keys())
+            - metadata.attention_block_strides.keys()
+            | (self._transfer_layer_names & self.mamba_state_layouts.keys())
+            - metadata.mamba_state_layouts.keys()
+        )
+        if missing:
+            raise ValueError(
+                "MoRIIOConnector with pipeline_parallel_size > 1 and a "
+                "block-outermost KV cache layout needs the peer's strides of "
+                f"layers {missing}; the peer runs an older vLLM"
+            )
+
+    def _peer_block_stride(
+        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata
+    ) -> int | None:
+        """The peer's block stride of `layer_name` in bytes, None if it is
+        not advertised (an older peer, whose stride must then equal ours)."""
+        stride = remote_moriio_meta.attention_block_strides.get(layer_name)
+        if stride is None and self._block_stride_differs_from_peer:
+            raise MoRIIOError(
+                "MoRIIOConnector with pipeline_parallel_size > 1 and a "
+                "block-outermost KV cache layout needs the peer's block stride "
+                f"of layer {layer_name}; the peer runs an older vLLM"
+            )
+        return stride
 
     def _compute_dcp_run_offsets(
         self,
@@ -4524,12 +4762,30 @@ class MoRIIOConnectorWorker:
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
+            remote_block_stride_bytes=self._peer_block_stride(
+                layer_name, remote_moriio_meta
+            ),
         )
         return self._apply_layer_mr_offsets(
             layer_name, offsets, remote_moriio_meta, remote_engine_id
         )
 
-    def _whole_block_dcp_layer(self, interleave_size: int | None) -> str | None:
+    def _peer_shards_layer(
+        self, layer_name: str, remote_moriio_meta: MoRIIOAgentMetadata
+    ) -> bool:
+        """Whether the peer shards `layer_name` over DCP. A DCP=1 worker
+        cannot tell from its own spec: a decode draft that runs without DCP
+        under a DCP target keeps its cache replicated."""
+        return (
+            self.layer_to_spec[layer_name].dcp_sharded
+            and layer_name not in remote_moriio_meta.dcp_replicated_layers
+        )
+
+    def _whole_block_dcp_layer(
+        self,
+        interleave_size: int | None,
+        remote_moriio_meta: MoRIIOAgentMetadata,
+    ) -> str | None:
         """A DCP-sharded layer that cannot be written in runs of
         `interleave_size` tokens, only in whole blocks."""
         if (
@@ -4542,7 +4798,7 @@ class MoRIIOConnectorWorker:
             (
                 layer_name
                 for layer_name, kv_cache in self.kv_caches.items()
-                if self.layer_to_spec[layer_name].dcp_sharded
+                if self._peer_shards_layer(layer_name, remote_moriio_meta)
                 and get_token_run_table(
                     layer_name,
                     kv_cache,
@@ -4555,14 +4811,14 @@ class MoRIIOConnectorWorker:
             None,
         )
 
-    def _non_mla_dcp_layer(self) -> str | None:
-        """A DCP-sharded layer that is not MLA, e.g. of a draft model that the
-        decode instance may run without DCP and so keep unsharded."""
+    def _non_mla_dcp_layer(self, remote_moriio_meta: MoRIIOAgentMetadata) -> str | None:
+        """A DCP-sharded layer that is not MLA. A draft model that the decode
+        instance runs without DCP is unsharded there, so it is not one."""
         return next(
             (
                 layer_name
                 for layer_name in self.kv_caches
-                if self.layer_to_spec[layer_name].dcp_sharded
+                if self._peer_shards_layer(layer_name, remote_moriio_meta)
                 and not self._is_mla_cache_layer(layer_name)
             ),
             None,
@@ -4696,6 +4952,12 @@ class MoRIIOConnectorWorker:
                 "layout on both sides; the cache layout of this layer cannot "
                 "be sliced by head, or the peer runs an older vLLM"
             )
+        # The mapping counts a replicated cache as one head: move all its slots.
+        num_heads = (
+            local_layout.num_heads
+            if self._is_tp_replicated_layer(layer_name)
+            else target.num_heads
+        )
         offsets = compute_head_slice_offsets(
             local_layout,
             HeadLayout.from_wire(remote_wire),
@@ -4703,7 +4965,7 @@ class MoRIIOConnectorWorker:
             remote_block_ids,
             target.local_head,
             target.remote_head,
-            target.num_heads,
+            num_heads,
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
@@ -4785,18 +5047,40 @@ class MoRIIOConnectorWorker:
         local_slots: list[int],
         remote_slots: list[int],
         remote_tp_size: int | None = None,
+        remote_moriio_meta: MoRIIOAgentMetadata | None = None,
     ) -> tuple[list[int], list[int], list[int], int]:
         """Compute (local, remote, sizes, n_conv) for a KDA layer.
 
         Entries [:n_conv] address the conv region/session; entries [n_conv:]
         address the ssm region/session.
         """
+        tp_ratio = self._mamba_tp_ratio(remote_tp_size)
+        remote_wire = (
+            None
+            if remote_moriio_meta is None
+            else remote_moriio_meta.mamba_state_layouts.get(layer_name)
+        )
+        if remote_wire is not None:
+            local_layout = self.mamba_state_layouts[layer_name]
+            remote_layout = MambaStateLayout.from_wire(remote_wire)
+            if remote_layout != local_layout:
+                # The peer's slots are strided differently: under a
+                # block-outermost layout a slot is a whole block row, whose
+                # size depends on the layers each side holds.
+                return compute_mamba_slice_offsets(
+                    local_layout, remote_layout, local_slots, remote_slots, 0, 1, 0, 1
+                )
+        elif self._block_stride_differs_from_peer:
+            raise MoRIIOError(
+                "MoRIIOConnector with pipeline_parallel_size > 1 and a "
+                "block-outermost KV cache layout needs the peer's state layout "
+                f"of layer {layer_name}"
+            )
         assert self._conv_decomp is not None, "KDA decomposition not derived"
         conv, ssm = kda_conv_ssm(
             self.kv_caches[layer_name],
             cast(MambaSpec, self.layer_to_spec[layer_name]),
         )
-        tp_ratio = self._mamba_tp_ratio(remote_tp_size)
         # Cache the slot-independent geometry per layer; only the per-request
         # slot bases vary, and heterogeneous TP is rejected above.
         template = self._mamba_offset_templates.get(layer_name)
@@ -4838,6 +5122,7 @@ class MoRIIOConnectorWorker:
             local_slots,
             remote_slots,
             remote_tp_size=remote_tp_size,
+            remote_moriio_meta=remote_moriio_meta,
         )
         statuses: list = []
         for region, (sess_idx, sl) in enumerate(

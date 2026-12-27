@@ -183,7 +183,8 @@ pub(super) struct GenerationConfig {
 }
 
 /// Sampling keys of a merged generation config.
-#[derive(Debug, Default, Deserialize)]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct SamplingDefaults {
     pub temperature: Option<f32>,
