@@ -453,10 +453,12 @@ def test_async_recompute_blocks_not_cached_when_invalid(
     assert request in recompute_scheduler.running
 
 
-def _swa_async_scheduler(policy: str, block_size: int, **config) -> Scheduler:
+def _swa_async_scheduler(
+    policy: str, block_size: int, matched_tokens: dict[str, int], **config
+) -> Scheduler:
     """One sliding-window KV cache group (window = block size), prefix caching,
-    async scheduling with two batches in flight and a mock sync-loading
-    connector."""
+    async scheduling with two batches in flight and a mock connector that
+    synchronously loads `matched_tokens` per request."""
     vllm_config = create_vllm_config(
         block_size=block_size, kv_load_failure_policy=policy, **config
     )
@@ -487,6 +489,9 @@ def _swa_async_scheduler(policy: str, block_size: int, **config) -> Scheduler:
             vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
         )
     scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(matched_tokens, False)
+    )
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
     return scheduler
@@ -517,12 +522,9 @@ def test_sync_invalid_block_affects_swa_request_holding_derived_block(policy: st
     outside its window and is not in its block table: it must be failed or
     preempted like the loader, and its blocks from there on evicted."""
     block_size = 8
-    scheduler = _swa_async_scheduler(policy, block_size)
     loader = create_request(num_tokens=24, common_prefix_len=24, block_size=block_size)
     sharer = create_request(num_tokens=32, common_prefix_len=24, block_size=block_size)
-    scheduler.connector.get_num_new_matched_tokens.side_effect = (
-        _make_get_num_new_matched_tokens({loader.request_id: 16}, False)
-    )
+    scheduler = _swa_async_scheduler(policy, block_size, {loader.request_id: 16})
 
     # Step 1: the loader loads tokens 0..15 and computes 16..23 over them.
     scheduler.add_request(loader)
@@ -552,13 +554,12 @@ def test_failed_sync_load_affects_swa_request_holding_later_chunk(policy: str):
     in a later prefill chunk: it descends from the failed load without being
     one of the blocks recorded for that load step."""
     block_size = 8
-    scheduler = _swa_async_scheduler(policy, block_size, max_num_batched_tokens=16)
-    scheduler.scheduler_config.long_prefill_token_threshold = block_size
     loader = create_request(num_tokens=40, common_prefix_len=40, block_size=block_size)
     sharer = create_request(num_tokens=48, common_prefix_len=40, block_size=block_size)
-    scheduler.connector.get_num_new_matched_tokens.side_effect = (
-        _make_get_num_new_matched_tokens({loader.request_id: 16}, False)
+    scheduler = _swa_async_scheduler(
+        policy, block_size, {loader.request_id: 16}, max_num_batched_tokens=16
     )
+    scheduler.scheduler_config.long_prefill_token_threshold = block_size
 
     # Step 1: the loader loads tokens 0..15 and computes 16..31 over them.
     scheduler.add_request(loader)
