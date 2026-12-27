@@ -871,7 +871,9 @@ FINAL_SWA_TAIL_WINDOW = 16
 
 
 def _make_final_swa_tail_scheduler(
-    blocks_per_chunk: int = 1, **parallel_kwargs: int
+    blocks_per_chunk: int = 1,
+    retention_interval: int | None = None,
+    **parallel_kwargs: int,
 ) -> OffloadingConnectorScheduler:
     """Full attention with 36-token blocks next to a 4-token SWA group with a
     16-token window: the final SWA tail is aligned to 9-block segments."""
@@ -882,6 +884,7 @@ def _make_final_swa_tail_scheduler(
         },
         **parallel_kwargs,
     )
+    vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
     vllm_config.speculative_config = None
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True, publisher="null"
@@ -950,6 +953,7 @@ def _final_swa_tail_store_block_ids(
     num_computed_tokens: int,
     reuse_while_running: bool,
     reuse: bool,
+    retention_interval: int | None = None,
 ) -> tuple[list[int], list[int]]:
     """Run a 1200-token request until it computed num_computed_tokens, and
     finish it.
@@ -965,7 +969,9 @@ def _final_swa_tail_store_block_ids(
 
     """
     prompt_tokens = 1200
-    scheduler = _make_final_swa_tail_scheduler(blocks_per_chunk, **parallel_kwargs)
+    scheduler = _make_final_swa_tail_scheduler(
+        blocks_per_chunk, retention_interval, **parallel_kwargs
+    )
     full_config, swa_config = scheduler.config.kv_group_configs
     request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
     num_tokens = max(prompt_tokens, num_computed_tokens + 1)
@@ -9883,6 +9889,47 @@ def test_swa_lookup_matches_stored_replay_tail(
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected_blocks)
     swa_config = runner.connector_scheduler.config.kv_group_configs[1]
     assert swa_config.sliding_window_size_in_chunks == expected_window_chunks
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reuse_while_running", [False, True])
+def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool):
+    # Decode stops at 1240. A hit at 1224 needs the four preceding blocks.
+    args = (1, {}, RequestStatus.FINISHED_STOPPED, 1240, reuse_while_running)
+    _, stored = _final_swa_tail_store_block_ids(
+        *args, reuse=False, retention_interval=0
+    )
+    end = FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 1224 // FINAL_SWA_TAIL_SWA_BLOCK
+    assert stored == list(range(end - 4, end))
+    _, stored = _final_swa_tail_store_block_ids(*args, reuse=True, retention_interval=0)
+    assert not stored
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_offload_swa_decode_window_on_stop(request_runner, async_scheduling: bool):
+    """A short prompt crosses the first reusable boundary during decode."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_full_and_swa_groups(16, 4, sliding_window=8),
+        retention_interval=0,
+    )
+    runner.manager.prepare_store.side_effect = store_missing()
+    prompt = list(range(10))
+    output = list(range(100, 108))
+    runner.new_request(token_ids=prompt)
+    # At 18 computed tokens the reader can resume at 16. It needs [8, 16).
+    blocks = ((0, 0), (1, 2), (1, 3))
+    runner.run(decoded_tokens=output + [EOS_TOKEN_ID], expected_stored=blocks)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.manager.lookup.side_effect = lambda keys, ctx: [
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+        for key in keys
+    ]
+    runner.new_request(token_ids=prompt + output + [EOS_TOKEN_ID, 123])
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
 
 
 def _full_and_swa_groups(
