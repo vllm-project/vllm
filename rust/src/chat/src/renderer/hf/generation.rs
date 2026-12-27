@@ -27,8 +27,7 @@ enum CallBlockKind {
 
 /// Rewrite Hugging Face's assistant-mask blocks as scoped MiniJinja call blocks.
 pub(super) fn rewrite_generation_blocks(source: String) -> Result<String, Error> {
-    let tokens = tokenize(&source, false, Default::default(), Default::default())
-        .collect::<Result<Vec<_>, _>>()?;
+    let tokens = tokenize(&source, false, Default::default()).collect::<Result<Vec<_>, _>>()?;
     // Track native calls too: rewriting makes both block kinds use `endcall`,
     // so validate the original pairing before that distinction is lost.
     let mut blocks = Vec::new();
@@ -85,7 +84,7 @@ pub(super) fn rewrite_generation_blocks(source: String) -> Result<String, Error>
 }
 
 /// Render the caller with the same local scope as Transformers' AssistantTracker.
-pub(super) fn render_generation(state: &State, kwargs: Kwargs) -> Result<Value, Error> {
+pub(super) fn render_generation(state: &mut State, kwargs: Kwargs) -> Result<Value, Error> {
     let caller: Value = kwargs.get("caller")?;
     kwargs.assert_all_used()?;
     caller.call(state, &[])
@@ -97,6 +96,7 @@ mod tests {
     use minijinja::Environment;
 
     use super::*;
+    use crate::renderer::hf::template::template_syntax;
 
     #[test]
     fn generation_blocks_reject_invalid_syntax_and_mismatched_end_tags() {
@@ -143,8 +143,7 @@ mod tests {
         let results = cases.map(|(name, source)| {
             let template = rewrite_generation_blocks(source.to_string()).unwrap();
             let mut env = Environment::new();
-            env.set_trim_blocks(true);
-            env.set_lstrip_blocks(true);
+            env.set_syntax(template_syntax().unwrap());
             env.add_function("__hf_generation", render_generation);
             let rendered =
                 env.template_from_str(&template).unwrap().render(Value::UNDEFINED).unwrap();

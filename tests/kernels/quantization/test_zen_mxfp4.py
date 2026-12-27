@@ -17,7 +17,6 @@ import torch
 from tests.kernels.moe.test_cpu_fused_moe import _make_moe_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_MXFP4_KERNELS,
-    _check_activation_fallback,
     zentorch_utils,
 )
 from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
@@ -314,8 +313,16 @@ def test_cpu_mxfp4_linear_keeps_both_kernels():
     ]
 
 
-def test_mxfp4_activations_are_a_fallback(monkeypatch):
-    assert _check_activation_fallback(ZentorchMxFp4LinearKernel, None) is None
+def test_mxfp4_activations_are_a_fallback(monkeypatch, mock_zentorch_ops):
+    def check(activation_key):
+        return ZentorchMxFp4LinearKernel.is_supported_config(
+            MxFp4LinearLayerConfig(activation_quant_key=activation_key),
+            kMxfp4Static,
+            activation_key,
+        )
+
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
-    reason = _check_activation_fallback(ZentorchMxFp4LinearKernel, kMxfp4Dynamic)
+    assert check(None) == (True, None)
+    supported, reason = check(kMxfp4Dynamic)
+    assert not supported
     assert reason is not None and "VLLM_STRICT_QUANT_SCHEME" in reason

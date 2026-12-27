@@ -89,23 +89,19 @@ def _kpool_compress_insert(
     buys nothing numerically. Assumes pool-aligned chunk starts.
     """
     n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool; also keeps the
-    # clamped gather indices below in bounds.
+    # No pool can complete in a batch smaller than one pool.
     if n < kpool:
         return
-    pos = torch.arange(n, device=k.device)
-    valid = slot_mapping >= 0
-    # Drop pools whose start falls before the batch (leading padding); their
-    # gate/k data is undefined anyway.
-    write_mask = valid & (pos >= kpool - 1)
-    offs = torch.arange(kpool, device=k.device)
-    idx = (pos - (kpool - 1)).clamp_min(0)[:, None] + offs[None, :]
+    # The first kpool - 1 rows never write. Use overlapping read-only
+    # windows for the remaining rows; slot_mapping masks non-completions.
+    loc = slot_mapping[kpool - 1 :]
+    write_mask = loc >= 0
     kpool_ops.kpool_compress_and_write_cache(
         kv_cache,
-        k[idx],  # [n, kpool, head_dim]
-        gate_score[idx],
+        k[:n].unfold(0, kpool, 1).transpose(1, 2),
+        gate_score[:n].unfold(0, kpool, 1).transpose(1, 2),
         ape,
-        slot_mapping.to(torch.int64),
+        loc.to(torch.int64),
         pool_size=kpool,
         head_dim=head_dim,
         write_mask=write_mask,
