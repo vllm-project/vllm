@@ -3023,6 +3023,7 @@ def _make_hybrid_kv_cache_config(
             - "full": full attention
             - "sliding_window": sliding window with window=2*block_size
             - "sliding_window_large": sliding window with window=4*block_size
+            - "dflash": sliding-window drafter with window=2*block_size
             - "mamba": MambaSpec in prefix-caching ("align") mode
 
     """
@@ -3046,6 +3047,14 @@ def _make_hybrid_kv_cache_config(
             head_size=1,
             dtype=torch.float32,
             sliding_window=4 * block_size,
+        ),
+        "dflash": lambda: _dflash_layer(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=2 * block_size,
+            num_speculative_tokens=2,
         ),
         "mamba": lambda: _mamba_layer(
             block_size=block_size,
@@ -5597,6 +5606,26 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
             assert cached is None, (
                 f"SWA hash {i} cannot serve any lcm-aligned hit; should not be cached"
             )
+
+
+def test_connector_preserves_full_attention_hit_below_dflash_window():
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(4, 64, ["full", "mamba", "dflash"]),
+        max_model_len=64,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+    warm = make_request("warm", list(range(16)), 4, sha256)
+    assert manager.allocate_slots(warm, 16) is not None
+    manager.free(warm)
+
+    # Only FA cached the shared 8 tokens. The drafter needs no KV before
+    # token 13, so its third null block must not veto the FA hit.
+    req = make_request("new", list(range(8)) + [99] * 12, 4, sha256)
+    blocks, hit, _, diverged = manager.get_computed_blocks_for_connector(req)
+    assert hit == 8
+    assert diverged
+    assert blocks.get_block_ids()[2] == [0, 0]
 
 
 @pytest.mark.parametrize(("num_shared_tokens", "num_held_blocks"), [(32, 3), (40, 2)])
