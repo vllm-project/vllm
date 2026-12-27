@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm correctness tests for the strided DSA candidate mask.
 
-`_apply_candidate_mask_strided` is a decode-path variant of the shared
+`apply_candidate_mask_strided` is a decode-path variant of the shared
 `apply_candidate_mask`. It differs in two ways that need pinning down:
 
 * it launches a fixed number of programs that stride the column axis, rather
@@ -73,14 +73,12 @@ def _run_both(logits, row_ks, row_ke, candidates, block_size, row_repeat):
     from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
         apply_candidate_mask,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _apply_candidate_mask_strided,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_indexer import apply_candidate_mask_strided
 
     ref = logits.clone()
     got = logits.clone()
     apply_candidate_mask(ref, row_ks, row_ke, candidates, block_size, row_repeat)
-    _apply_candidate_mask_strided(
+    apply_candidate_mask_strided(
         got, row_ks, row_ke, candidates, block_size, row_repeat
     )
     return ref, got
@@ -220,11 +218,11 @@ def test_leaves_columns_past_end_untouched():
     `end` itself; elsewhere work stops at the tile boundary containing
     `end`, so that is the bound asserted.
     """
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         _MASK_TILE,
         _ON_GFX942,
         _ON_GFX950,
-        _apply_candidate_mask_strided,
+        apply_candidate_mask_strided,
     )
 
     ends = [0, 1, 1025, WIDE // 2]
@@ -239,7 +237,7 @@ def test_leaves_columns_past_end_untouched():
     )
     sentinel = 1.5
     logits.fill_(sentinel)
-    _apply_candidate_mask_strided(logits, row_ks, row_ke, candidates, BLOCK_SIZE, 1)
+    apply_candidate_mask_strided(logits, row_ks, row_ke, candidates, BLOCK_SIZE, 1)
     fused = _ON_GFX950 or _ON_GFX942
     for row, end in enumerate(ends):
         touched = end if fused else min(-(-end // _MASK_TILE) * _MASK_TILE, WIDE)
@@ -262,9 +260,7 @@ def test_cudagraph_replay_tracks_changing_ends():
     from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
         apply_candidate_mask,
     )
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _apply_candidate_mask_strided,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_indexer import apply_candidate_mask_strided
 
     rows = 4
     captured_ends = [1024, 4096, 8192, 2048]
@@ -281,14 +277,14 @@ def test_cudagraph_replay_tracks_changing_ends():
 
     # Warm up outside the capture: Triton compiles on first call, and autotune
     # launches would otherwise happen inside the graph.
-    _apply_candidate_mask_strided(
+    apply_candidate_mask_strided(
         logits.clone(), row_ks, row_ke, candidates, BLOCK_SIZE, 1
     )
     torch.accelerator.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _apply_candidate_mask_strided(logits, row_ks, row_ke, candidates, BLOCK_SIZE, 1)
+        apply_candidate_mask_strided(logits, row_ks, row_ke, candidates, BLOCK_SIZE, 1)
 
     for replay_ends in ([1, 131072, WIDE, 0], [WIDE, 1025, 3, 65536]):
         row_ke.copy_(torch.tensor(replay_ends, device="cuda", dtype=row_ke.dtype))

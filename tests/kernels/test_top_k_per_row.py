@@ -752,8 +752,8 @@ def test_top_k_per_row_decode_gfx950_k512_few_rows_one_block() -> None:
 @torch.inference_mode()
 def test_aiter_c4a_prefill_topk_returns_sequence_local_indices() -> None:
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _launch_aiter_top_k_per_row_prefill,
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
+        launch_aiter_top_k_per_row_prefill,
     )
 
     row_starts = torch.tensor([1, 6, 20], dtype=torch.int32, device="cuda")
@@ -770,7 +770,7 @@ def test_aiter_c4a_prefill_topk_returns_sequence_local_indices() -> None:
         pytest.skip("AITER top-k is unavailable")
     # The launcher fills `indices` in place; the test pins that it returns nothing.
     assert (
-        _launch_aiter_top_k_per_row_prefill(  # type: ignore[func-returns-value]
+        launch_aiter_top_k_per_row_prefill(  # type: ignore[func-returns-value]
             logits,
             row_starts,
             row_ends,
@@ -985,8 +985,8 @@ def test_aiter_dsa_prefill_topk_matches_per_row() -> None:
     """DeepSeek-V3.2 / GLM-5 prefill (k=2048): two sequences packed in one
     chunk; AITER's localized indices must match the in-tree kernel's."""
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _launch_aiter_top_k_per_row_prefill,
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
+        launch_aiter_top_k_per_row_prefill,
     )
 
     top_k = 2048
@@ -1017,7 +1017,7 @@ def test_aiter_dsa_prefill_topk_matches_per_row() -> None:
         top_k,
     )
     aiter = torch.full_like(native, -777)
-    _launch_aiter_top_k_per_row_prefill(logits, row_starts, row_ends, aiter, top_k)
+    launch_aiter_top_k_per_row_prefill(logits, row_starts, row_ends, aiter, top_k)
 
     for indices in (native, aiter):
         _assert_leading_topk(indices, row_ends - row_starts)
@@ -1135,8 +1135,8 @@ def test_gfx942_flydsl_decode_topk_warmup_keys(
 ) -> None:
     """The FlyDSL decode top-k warmup takes one row and the most decode rows
     the gate admits, only where the gate can pick FlyDSL."""
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL as kernel,
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
+        GFX942_FLYDSL_DECODE_TOP_K_KERNEL as kernel,
     )
 
     if gate == "aiter-topk":
@@ -1152,8 +1152,8 @@ def test_gfx942_flydsl_decode_topk_warmup_keys(
 def _run_gfx942_flydsl_decode_topk_warmup() -> None:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.utils import jit_monitor
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
+        GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
     )
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -1168,7 +1168,7 @@ def _run_gfx942_flydsl_decode_topk_warmup() -> None:
     init_workspace_manager(torch.device("cuda"))
 
     top_k, width, max_rows = 2048, 262_144, 256
-    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.warmup(
+    GFX942_FLYDSL_DECODE_TOP_K_KERNEL.warmup(
         topk_tokens=top_k, compress_ratio=1, width=width, max_rows=max_rows
     )
     assert flydsl_builds, "the JIT monitor saw no FlyDSL build during warmup"
@@ -3030,9 +3030,7 @@ def test_persistent_topk_on_rocm_paged_mqa_logits(workspace_init) -> None:
     """rocm_fp8_paged_mqa_logits returns its logits in the shared workspace,
     where persistent_topk's multi-CTA launch also clears its row states."""
     from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        rocm_fp8_paged_mqa_logits,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_indexer import rocm_fp8_paged_mqa_logits
 
     set_random_seed(0)
     torch.set_default_device("cuda:0")

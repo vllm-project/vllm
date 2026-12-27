@@ -35,10 +35,10 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.metadata import _token_request
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-    _apply_candidate_mask_strided,
-    _max_decode_logits_rows,
+from vllm.v1.attention.ops.rocm_aiter_indexer import (
+    apply_candidate_mask_strided,
     exchange_shardq_topk,
+    max_decode_logits_rows,
     reserve_shardq_exchange,
 )
 from vllm.v1.attention.ops.rocm_mxfp4_indexer_q import (
@@ -585,7 +585,7 @@ def reserve_rocm_mxfp4_indexer_workspace(
     """Profiling run: claim the decode logits workspace and the peak prefill
     logits, block scores included when the layer writes them, candidate lists
     when it gathers."""
-    rows = _max_decode_logits_rows(hidden_states.shape[0])
+    rows = max_decode_logits_rows(hidden_states.shape[0])
     specs = [((rows, logits_width), torch.float32)]
     budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     if candidate_block_size:
@@ -907,7 +907,7 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
         assert candidates is not None and metadata.decode_block_ends is not None
         _topk(scores[0], metadata.decode_block_ends, candidates, candidates.shape[1])
     elif candidates is not None:
-        _apply_candidate_mask_strided(logits, None, lengths, candidates, layer.block)
+        apply_candidate_mask_strided(logits, None, lengths, candidates, layer.block)
     _topk(
         logits,
         lengths,

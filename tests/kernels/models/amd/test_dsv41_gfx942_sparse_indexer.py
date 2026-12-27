@@ -55,7 +55,7 @@ def gfx942_step(monkeypatch):
     sets the recorded flag itself."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.models.deepseek_v41.amd import ops
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import paged_mqa_logits_module
+    from vllm.v1.attention.ops.rocm_aiter_indexer import paged_mqa_logits_module
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         is_workspace_manager_initialized,
@@ -103,7 +103,7 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
         DeepSeekV32IndexerDecodeMetadata,
         DeepseekV32IndexerMetadata,
     )
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+    from vllm.v1.attention.ops import rocm_aiter_indexer
 
     decode = DeepSeekV32IndexerDecodeMetadata(
         block_table=tables,
@@ -125,7 +125,7 @@ def _use_metadata(monkeypatch, lens: torch.Tensor, tables: torch.Tensor) -> None
     context = SimpleNamespace(
         attn_metadata={PREFIX: meta}, cudagraph_runtime_mode=CUDAGraphMode.NONE
     )
-    for module in (sparse_indexer, rocm_aiter_mla_sparse):
+    for module in (sparse_indexer, rocm_aiter_indexer):
         monkeypatch.setattr(module, "get_forward_context", lambda: context)
 
 
@@ -215,7 +215,7 @@ def test_decode_step_matches_vllm_op(gfx942_step, monkeypatch, ctx):
     candidates. At 131072 tokens a row has 16384 blocks, and 2048 of them
     are candidates."""
     from vllm.models.deepseek_v41.amd.ops import sparse_indexer, topk
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    from vllm.v1.attention.ops.rocm_aiter_indexer import (
         rocm_aiter_sparse_attn_indexer,
         rocm_fp8_paged_mqa_logits,
     )

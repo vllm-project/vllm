@@ -358,7 +358,7 @@ def test_scoped_max_split_ignores_async_allocator(monkeypatch):
 def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_bytes):
     """ROCm decode workspace uses max_num_seqs during startup profiling."""
     from vllm.config import get_current_vllm_config_or_none
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _max_decode_logits_rows
+    from vllm.v1.attention.ops.rocm_aiter_indexer import max_decode_logits_rows
 
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=16),
@@ -372,7 +372,7 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         assert randomize_inputs is True
         # Without the config context, the helper falls back to all 32768
         # batched tokens, which would reserve 128 GiB at 1M context.
-        assert _max_decode_logits_rows(32768) == 16 * (1 + 5)
+        assert max_decode_logits_rows(32768) == 16 * (1 + 5)
         raise Profiled
 
     worker = SimpleNamespace(

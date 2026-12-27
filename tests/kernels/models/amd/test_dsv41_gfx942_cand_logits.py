@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """cand_logits.candidate_logits against AITER's dense
 deepgemm_fp8_paged_mqa_logits, called the way vLLM's decode indexer calls it
-on gfx942 (rocm_aiter_mla_sparse.rocm_fp8_paged_mqa_logits).
+on gfx942 (rocm_aiter_indexer.rocm_fp8_paged_mqa_logits).
 
 For one decode request of 6 rows, every compact logit and id must be
 bit-identical to the dense logit gathered at the same candidate position,
@@ -93,7 +93,7 @@ def _gather_reference(dense, context_lens, cand):
 @pytest.mark.parametrize("ctx", [8192, 131072])
 def test_candidate_logits_bit_identical_to_dense(ctx, heads, seq_lens_2d):
     from vllm.models.deepseek_v41.amd.ops import cand_logits, topk
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import paged_mqa_logits_module
+    from vllm.v1.attention.ops.rocm_aiter_indexer import paged_mqa_logits_module
 
     aiter_logits = paged_mqa_logits_module()
     if aiter_logits is None:

@@ -30,7 +30,7 @@ from vllm.models.mistral.amd.ops.ssmax import _round_bf16, _ssmax_scale
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import indexer_k_cache_is_shuffled
+from vllm.v1.attention.ops.rocm_aiter_indexer import indexer_k_cache_is_shuffled
 
 
 @triton.jit

@@ -47,7 +47,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+from vllm.v1.attention.ops.rocm_aiter_indexer import (
     indexer_k_quant_and_cache_triton,
     rocm_aiter_sparse_attn_indexer,
     rocm_fp8_paged_mqa_logits,

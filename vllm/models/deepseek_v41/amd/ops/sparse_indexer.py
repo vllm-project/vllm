@@ -23,9 +23,9 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
 from vllm.models.deepseek_v41.amd.ops import enabled, topk
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
-from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-    _apply_candidate_mask_strided,
-    _indexer_k_is_c4a_block_flat,
+from vllm.v1.attention.ops.rocm_aiter_indexer import (
+    apply_candidate_mask_strided,
+    indexer_k_is_c4a_block_flat,
     rocm_aiter_sparse_attn_indexer,
     rocm_fp8_paged_mqa_logits,
 )
@@ -217,7 +217,7 @@ def _decode_step(
             topk_indices,
             topk_tokens,
             kv_cache.shape[1] > 1
-            and not _indexer_k_is_c4a_block_flat(compress_ratio)
+            and not indexer_k_is_c4a_block_flat(compress_ratio)
             and rocm_aiter_ops.is_enabled(),
             decode.requires_padding,
         )
@@ -276,7 +276,7 @@ def _decode_step(
             candidates_done = True
         else:
             row_starts, row_ends = _row_bounds(decode.seq_lens, num_rows, next_n)
-            _apply_candidate_mask_strided(
+            apply_candidate_mask_strided(
                 logits,
                 row_starts,
                 row_ends,
