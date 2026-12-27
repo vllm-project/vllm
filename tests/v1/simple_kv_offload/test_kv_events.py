@@ -840,7 +840,7 @@ def test_scratch_group_store_emits_events_for_cacheable_groups_only() -> None:
 def test_reset_emits_scoped_all_blocks_cleared(
     disk_capacity_bytes: int, expected_medium: str
 ) -> None:
-    """reset() labels AllBlocksCleared with the offload tier's medium."""
+    """reset() matches the medium and locality of offloaded blocks."""
     fix = make_events_scheduler(
         num_cpu_blocks=5,
         num_gpu_blocks=16,
@@ -848,4 +848,6 @@ def test_reset_emits_scoped_all_blocks_cleared(
     )
     sched = fix.scheduler
     assert sched.reset()
-    assert list(sched.take_events()) == [AllBlocksCleared(medium=expected_medium)]
+    assert list(sched.take_events()) == [
+        AllBlocksCleared(medium=expected_medium, locality="LOCAL")
+    ]

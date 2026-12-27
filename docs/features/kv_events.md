@@ -108,9 +108,11 @@ by hash, without tokens, then removes only the temporary copies. Consumers
 that track a set of resident blocks and consumers that count references
 both recover the live blocks in each scope.
 
-`AllBlocksCleared` from the GPU block pool clears GPU residency. Offloaded
-blocks and their metadata stay. Consumers must treat the live stream the
-same way.
+`AllBlocksCleared` clears all KV cache groups matching the exact
+`(medium, locality, ownership)` tuple. Medium names are case-sensitive.
+For example, clearing primary `CPU` blocks preserves `CPU` copies with
+`ownership="kvcr"` and their metadata. A legacy clear without a `medium`
+clears all tiers for that publisher. Apply the same rules to the live stream.
 
 KV cache groups with the same block size share one record per hash. Groups
 that skip null or masked blocks, such as sliding-window or Mamba groups, list

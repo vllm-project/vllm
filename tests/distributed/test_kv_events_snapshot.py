@@ -79,7 +79,7 @@ def counts(events, live: Counter | None = None):
                     live.pop(key, None)
         else:
             for key in list(live):
-                if key[0] in ("GPU", None):
+                if e.medium is None or key[0] == e.medium:
                     del live[key]
     return live
 
@@ -107,7 +107,7 @@ def random_batches(seed, n=400):
                     BlockRemoved(block_hashes=[key[2]], medium=key[0], group_idx=key[1])
                 )
         if rng.random() < 0.02:
-            events.append(AllBlocksCleared())
+            events.append(AllBlocksCleared(medium="GPU"))
         counts(events, live)
         yield events
 
@@ -212,11 +212,56 @@ def test_store_after_ring_window_returns_when_restated(monkeypatch):
     consumer.apply(wire(snap.export()))
     assert consumer.refs == Counter(
         {
-            (("cpu", None, None, None), 1): 1,
-            (("gpu", None, None, None), 1): 1,
-            (("gpu", None, None, None), 9): 1,
+            (("CPU", None, None, None), 1): 1,
+            (("GPU", None, None, None), 1): 1,
+            (("GPU", None, None, None), 9): 1,
         }
     )
+
+
+def test_scoped_clear_preserves_other_copies_across_snapshot():
+    snap = KVCacheSnapshot()
+    snap.apply(
+        [
+            stored([1]),
+            stored([1], medium="CPU", group=0),
+            stored([1], medium="CPU", group=0),
+            stored([1], medium="CPU", group=1),
+            stored([1], medium="CPU", ownership="kvcr"),
+            stored([1], medium="CPU", locality="LOCAL"),
+            stored([1], medium="cpu"),
+        ]
+    )
+    snap.apply([AllBlocksCleared(medium="CPU")])
+    consumer = RouterModel()
+    consumer.apply(wire(snap.export()))
+    assert consumer.refs == Counter(
+        {
+            (("GPU", None, None, None), 1): 1,
+            (("CPU", None, None, "kvcr"), 1): 1,
+            (("CPU", None, "LOCAL", None), 1): 1,
+            (("cpu", None, None, None), 1): 1,
+        }
+    )
+
+    snap.apply(
+        [
+            AllBlocksCleared(medium="GPU"),
+            AllBlocksCleared(medium="CPU", locality="LOCAL"),
+            AllBlocksCleared(medium="cpu"),
+        ]
+    )
+    consumer = RouterModel()
+    consumer.apply(wire(snap.export()))
+    assert consumer.refs == Counter({(("CPU", None, None, "kvcr"), 1): 1})
+
+
+def test_unscoped_clear_drops_all_tiers():
+    snap = KVCacheSnapshot()
+    snap.apply([stored([1]), stored([1], medium="CPU", ownership="kvcr")])
+    snap.apply([AllBlocksCleared()])
+    assert len(snap) == 0
+    assert not counts(wire(snap.export()))
 
 
 def test_conflicting_metadata_is_left_out(monkeypatch):
@@ -370,6 +415,15 @@ class ConsumerFailure(Exception):
     pass
 
 
+def cleared_by(event, scope):
+    medium, _, locality, ownership = scope
+    return event.medium is None or (
+        medium == event.medium
+        and locality == event.locality
+        and ownership == event.ownership
+    )
+
+
 class RouterModel:
     """The llm-d router's event consumer, reduced to its key semantics.
 
@@ -402,7 +456,7 @@ class RouterModel:
 
     @staticmethod
     def scope(e):
-        return ((e.medium or "GPU").lower(), e.group_idx, e.locality, e.ownership)
+        return (e.medium, e.group_idx, e.locality, e.ownership)
 
     def apply(self, events):
         for e in events:
@@ -446,7 +500,7 @@ class RouterModel:
                     if self.forget and all(k != key for _, k in self.entries):
                         del self.keys[h]
             else:
-                for scope, h in [k for k in self.refs if k[0][0] == "gpu"]:
+                for scope, h in [k for k in self.refs if cleared_by(e, k[0])]:
                     self.entries.discard((scope, self.resolve(h)))
                     del self.refs[(scope, h)]
 
@@ -466,7 +520,7 @@ def apply_to_set(events, blocks):
         elif isinstance(e, BlockRemoved):
             blocks.difference_update((RouterModel.scope(e), h) for h in e.block_hashes)
         else:
-            blocks.difference_update({key for key in blocks if key[0][0] == "gpu"})
+            blocks.difference_update({key for key in blocks if cleared_by(e, key[0])})
 
 
 def test_dead_alias_does_not_remove_live_block():
@@ -748,7 +802,7 @@ def cache_history(
                 )
             )
         if rng.random() < 0.01:
-            pool_events.append(AllBlocksCleared())
+            pool_events.append(AllBlocksCleared(medium="GPU"))
             gpu.clear()
             window.clear()
         yield pool_events + connector_events
