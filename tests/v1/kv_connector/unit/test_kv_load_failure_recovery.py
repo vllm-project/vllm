@@ -14,6 +14,7 @@ import torch
 
 from vllm import TokensPrompt
 from vllm.config import KVTransferConfig
+from vllm.config.scheduler import SchedulerPolicy
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ExampleConnector,
@@ -42,12 +43,12 @@ from .utils import (
 
 
 def _make_get_num_new_matched_tokens(
-    req_num_new_matched_tokens: dict[str, int],
+    req_num_new_matched_tokens: dict[str, int | None],
     async_load,
-) -> Callable[[Request, int], tuple[int, bool]]:
-    def get_num_new_matched_tokens(request: Request, _: int) -> tuple[int, bool]:
+) -> Callable[[Request, int], tuple[int | None, bool]]:
+    def get_num_new_matched_tokens(request: Request, _: int) -> tuple[int | None, bool]:
         value = req_num_new_matched_tokens.get(request.request_id, 0)
-        return value, async_load and value > 0
+        return value, async_load and bool(value)
 
     return get_num_new_matched_tokens
 
@@ -93,16 +94,21 @@ def test_failed_receive_completion_honors_failure_policy(policy):
 
 
 def _create_async_load_scheduler(
-    req_num_new_matched_tokens: dict[str, int],
+    req_num_new_matched_tokens: dict[str, int | None],
+    policy: SchedulerPolicy = "fcfs",
+    max_num_inflight_kv_loads: int | None = None,
 ) -> Scheduler:
     # 13 usable blocks (plus the null block), recompute on load failure.
     vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    vllm_config.scheduler_config.policy = policy
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = max_num_inflight_kv_loads
     scheduler = create_scheduler(vllm_config, num_blocks=14)
     scheduler.connector = create_mock_connector()
     scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0,)
     scheduler.connector.get_num_new_matched_tokens.side_effect = (
         _make_get_num_new_matched_tokens(req_num_new_matched_tokens, async_load=True)
     )
+    scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
     return scheduler
 
@@ -141,6 +147,45 @@ def test_failed_async_load_does_not_block_completed_loads():
     scheduler_output = scheduler.schedule()
     for request in loaded:
         assert request.request_id in scheduler_output.num_scheduled_tokens
+
+
+@pytest.mark.parametrize(
+    ("policy", "max_num_inflight_kv_loads"), [("priority", None), ("fcfs", 4)]
+)
+def test_failed_async_load_does_not_stall_load_ahead_of_it(
+    policy: SchedulerPolicy, max_num_inflight_kv_loads: int | None
+):
+    """A failed load that freed its blocks keeps its reservation until it is
+    scheduled. An async load ahead of it (higher priority, or older in the async
+    load queue) that does not fit beside that reservation must let it run first:
+    stopping the scan there would never schedule anything again."""
+    ahead = create_request(num_tokens=10 * 16)
+    ahead.priority = -1
+    failed = create_request(num_tokens=4 * 16)
+    # The connector can't tell `ahead`'s hit yet, so `failed` starts loading first.
+    matched: dict[str, int | None] = {ahead.request_id: None, failed.request_id: 48}
+    scheduler = _create_async_load_scheduler(matched, policy, max_num_inflight_kv_loads)
+    scheduler.add_request(ahead)
+    scheduler.add_request(failed)
+    scheduler_output = scheduler.schedule()
+    assert failed.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    matched[ahead.request_id] = 9 * 16
+    ids = {failed.request_id}
+    output = create_model_runner_output([], finished_recving=ids, failed_recving=ids)
+    scheduler.update_from_output(scheduler_output, output)
+
+    # 10 + 4 blocks exceed the 13 usable: `ahead` waits for room, `failed` runs.
+    scheduler_output = scheduler.schedule()
+    assert failed.request_id in scheduler_output.num_scheduled_tokens
+    assert ahead.status == RequestStatus.WAITING
+    # `ahead` starts its load once `failed` has finished and freed its blocks.
+    for _ in range(failed.max_tokens):
+        output = create_model_runner_output(scheduler.running)
+        scheduler.update_from_output(scheduler_output, output)
+        scheduler_output = scheduler.schedule()
+    assert failed.is_finished()
+    assert ahead.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
 @pytest.mark.parametrize("policy", ["fail", "recompute"])

@@ -61,6 +61,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
@@ -537,6 +538,9 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills: set[Request] = set()
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
+        # Failed async KV loads whose blocks were freed, waiting in self.waiting
+        # with their reservation until they are scheduled.
+        self._freed_failed_loads: set[Request] = set()
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -1190,6 +1194,8 @@ class Scheduler(SchedulerInterface):
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
+            # Failed loads to schedule before stopping (see allocation below).
+            freed_loads_first: FCFSRequestQueue | None = None
 
             def skip_request(from_queue: RequestQueue) -> None:
                 request_to_skip = from_queue.pop_request()
@@ -1217,7 +1223,11 @@ class Scheduler(SchedulerInterface):
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
-                if not loads_only:
+                if freed_loads_first is not None:
+                    if loads_only:
+                        break
+                    request_queue = freed_loads_first
+                elif not loads_only:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                     request_queue = self.kv_holding_waiting
@@ -1253,6 +1263,7 @@ class Scheduler(SchedulerInterface):
                     # Its async KV load failed with no valid prefix, so
                     # _update_waiting_for_remote_kv freed its blocks.
                     self.waiting.prepend_request(request_queue.pop_request())
+                    self._freed_failed_loads.add(request)
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -1696,6 +1707,20 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
+                    if (
+                        reserved_blocks
+                        and not loads_only
+                        and freed_loads_first is None
+                        and self._freed_failed_loads
+                    ):
+                        # It must fit beside the failed loads' reservations, held
+                        # until they are scheduled, but the scan may never reach
+                        # them behind it. Schedule them first, then stop.
+                        freed_loads_first = FCFSRequestQueue(
+                            r for r in self.waiting if r in self._freed_failed_loads
+                        )
+                        self.waiting.remove_requests(freed_loads_first)
+                        continue
                     break
 
                 if num_recyclable_hit_blocks:
@@ -1788,6 +1813,7 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                self._freed_failed_loads.discard(request)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
@@ -1864,6 +1890,8 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
+            if freed_loads_first:
+                self.waiting.prepend_requests(reversed(freed_loads_first))
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
@@ -3661,6 +3689,7 @@ class Scheduler(SchedulerInterface):
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
+        self._freed_failed_loads.discard(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
