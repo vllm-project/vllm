@@ -208,13 +208,17 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 
 ### KV event chunk size
 
-A `BlockStored` event advertises one retrievable unit. Native GPU events set
-`chunk_size` to `block_size` (or the valid span of a partial block).
-Self-describing offload events set it to the token span of the whole chunk,
-which may contain several `block_size` blocks. The constituent hashes are not
-independently retrievable from offload; the last hash in `block_hashes` identifies
-the chunk. Partial tails report their valid token span. Placeholder events leave
-`chunk_size` unset. This does not change `BlockRemoved` events.
+`chunk_size` is the token span of one retrievable unit. Native GPU events set
+it to `block_size` (or the valid span of a partial block). A self-describing
+offload `BlockStored` describes one chunk, which may span several blocks.
+The last hash in `block_hashes` is the chunk key, and offload retrieves
+the chunk as a whole.
+
+For sliding-window chunks, `block_hashes` lists only the blocks after the
+last null page, and `token_ids` is empty. `chunk_size` still covers the whole
+chunk, so `chunk_size / block_size` can exceed the number of listed hashes.
+Partial tails report their valid token span. Placeholder events leave
+`chunk_size` unset.
 
 ## Canonical Layout
 

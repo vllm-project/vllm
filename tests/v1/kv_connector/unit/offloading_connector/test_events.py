@@ -1646,6 +1646,20 @@ def _windowed_chunk():
     return tracker, record_store, stored, key, [_wire_hash(h) for h in block_hashes]
 
 
+def test_windowed_store_reports_chunk_span_with_null_pages():
+    tracker, record_store, stored, _, hashes = _windowed_chunk()
+    record_store(live_suffix_start=2)
+
+    [event] = tracker.take_events([stored])
+
+    assert isinstance(event, BlockStored)
+    assert event.block_hashes == hashes[2:]
+    assert event.parent_block_hash == hashes[1]
+    assert event.token_ids == []
+    assert event.block_size == 4
+    assert event.chunk_size == 16
+
+
 def test_windowed_restore_keeps_hashes_another_tier_announces():
     """A key has one payload. While a secondary tier still announces the first
     store, a second CPU store that holds fewer blocks announces the same hashes,
