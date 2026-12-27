@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashList,
     BlockHashListWithBlockSize,
+    BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
     resolve_block_hashes,
@@ -3100,10 +3101,10 @@ class MambaManager(SingleTypeKVCacheManager):
         self,
         request: Request,
         num_tokens: int,
-    ) -> None:
+    ) -> BlockHashWithGroupId | None:
         hash_block_size = self.block_pool.hash_block_size
         if num_tokens <= 0 or num_tokens % hash_block_size != 0:
-            return
+            return None
         latest_prompt_hash_boundary = get_reusable_prefix_length(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
@@ -3119,22 +3120,22 @@ class MambaManager(SingleTypeKVCacheManager):
             and num_tokens == request.shared_prefix_boundary
             and request.num_computed_tokens < num_tokens <= request.num_prompt_tokens
         ):
-            return
+            return None
         # A later scheduled chunk overwrites the state in place.
         if request.num_computed_tokens > num_tokens:
-            return
+            return None
 
         block_idx = cdiv(num_tokens, self.block_size) - 1
         blocks = self.req_to_blocks[request.request_id]
         if block_idx >= len(blocks):
-            return
+            return None
         source_block = blocks[block_idx]
         if source_block.is_null:
-            return
+            return None
         # Already keyed here by a hit or an earlier step; re-caching would
         # mark it cached this step and defer every sibling that hits it.
         if source_block.block_hash_num_tokens == num_tokens:
-            return
+            return None
 
         if num_tokens % self.block_size:
             self.num_cached_block[request.request_id] = block_idx
@@ -3143,12 +3144,18 @@ class MambaManager(SingleTypeKVCacheManager):
                 source_block,
                 num_tokens,
             )
-            return
+            return None
 
-        self.block_pool.cache_partial_block(
-            request, source_block, num_tokens, self.kv_cache_group_id, self.block_size
+        partial_hash = self.block_pool.cache_partial_block(
+            request=request,
+            block=source_block,
+            num_tokens=num_tokens,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
         )
-        self._record_tip(request.request_id, source_block)
+        if partial_hash is not None:
+            self._record_tip(request.request_id, source_block)
+        return partial_hash
 
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
