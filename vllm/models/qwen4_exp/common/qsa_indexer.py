@@ -962,6 +962,7 @@ class QSARawKeyCache(_QSAIndexerCache):
         spec = AttentionSpec(
             block_size=capacity,
             num_kv_heads=1,
+            max_tp_shards=1,
             head_size=self.head_size,
             head_size_v=0,
             dtype=self.dtype,
