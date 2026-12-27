@@ -1246,6 +1246,77 @@ def test_rdna_nvfp4_moe_reference(
     assert (actual - expected).norm() <= 1e-3 * expected.norm()
 
 
+@pytest.mark.skipif(not rdna3_nvfp4_support()[0], reason="Requires RDNA 3 and FlyDSL")
+@pytest.mark.parametrize("tokens_pair", [(4, 8), (2048, 4096)])
+@torch.inference_mode()
+def test_rdna_nvfp4_moe_reuses_compiled_kernels(tokens_pair, monkeypatch):
+    """Varying token, route and workspace counts reuse one compiled callable."""
+    import flydsl.compiler as flyc
+
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4 import (
+        common,
+        cooperative,
+        dot,
+        grouped,
+        launch,
+        schedule,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.launch import (
+        moe_nvfp4,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_nvfp4.workspace import (
+        workspace_plan,
+    )
+
+    for module in (common, cooperative, dot, grouped, launch, schedule):
+        for name, value in vars(module).items():
+            if name.startswith("_COMPILED_") and isinstance(value, dict):
+                value.clear()
+
+    calls = []
+    original_compile = flyc.compile
+
+    def counting_compile(launcher, *args, **kwargs):
+        calls.append(launcher)
+        return original_compile(launcher, *args, **kwargs)
+
+    monkeypatch.setattr(flyc, "compile", counting_compile)
+
+    experts, top_k, hidden, width = 9, 3, 80, 48
+    rng = torch.Generator(device="cpu").manual_seed(51)
+
+    def packed_projection(n, k):
+        packed = torch.randint(
+            256, (experts, n, k // 2), dtype=torch.uint8, generator=rng
+        ).cuda()
+        scales = torch.randint(
+            32, 57, (experts, n, k // 16), dtype=torch.uint8, generator=rng
+        ).cuda()
+        factors = (torch.randint(1, 5, (experts,), generator=rng).float() / 32).cuda()
+        return packed, scales, factors
+
+    w1, s1, g1 = packed_projection(2 * width, hidden)
+    w2, s2, g2 = packed_projection(hidden, width)
+
+    def run(tokens):
+        x = torch.randn(tokens, hidden, generator=rng).bfloat16().cuda()
+        ids = torch.randint(
+            experts, (tokens, top_k), dtype=torch.int32, generator=rng
+        ).cuda()
+        weights = torch.rand(tokens, top_k, generator=rng).softmax(1).cuda()
+        plan = workspace_plan(tokens, top_k, experts, hidden, width)
+        out = torch.empty_like(x)
+        buffers = [out.new_empty(shape) for shape in plan.shapes]
+        moe_nvfp4(x, w1, w2, s1, s2, g1, g2, weights, ids, out, *buffers)
+        torch.accelerator.synchronize()
+
+    run(tokens_pair[0])
+    first = len(calls)
+    assert first > 0
+    run(tokens_pair[1])
+    assert len(calls) == first
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 emulation")
 @pytest.mark.parametrize("moe_backend", ["auto", "emulation", "cutlass"])
 def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:

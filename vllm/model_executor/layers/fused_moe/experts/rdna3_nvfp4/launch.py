@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import math
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from .common import _launch_palette_impl, _output_coordinates
-from .config import BLOCK, BLOCK_M, DOWN, TAIL_ROWS, THREADS, WAVE, situ_config_error
+from .common import _cached_launch, _launch_palette_impl, _output_coordinates
+from .config import BLOCK, BLOCK_M, DOWN, TAIL_ROWS, THREADS, situ_config_error
 from .cooperative import _launch_cooperative_impl
 from .dot import (
     _launch_direct_impl,
@@ -63,7 +61,7 @@ def moe_nvfp4(
         if schedule is Schedule.STRIPS:
             banks = min(E, R)
             strips = not plan.direct_order
-            _launch_palette_impl(g1, g2, table, ids, E, banks, False, stream)
+            _launch_palette_impl(g1, g2, table, ids, E, False, stream)
             _launch_direct_impl(
                 x,
                 w1,
@@ -71,9 +69,8 @@ def moe_nvfp4(
                 table[:banks],
                 weights,
                 ids,
-                R,
-                E,
                 act,
+                E,
                 intermediate,
                 H,
                 TOP_K,
@@ -90,9 +87,8 @@ def moe_nvfp4(
                 table[banks:],
                 weights,
                 ids,
-                R,
-                E,
                 parts,
+                E,
                 H,
                 intermediate,
                 TOP_K,
@@ -102,9 +98,9 @@ def moe_nvfp4(
                 strips,
                 stream,
             )
-            _launch_direct_reduce_impl(parts, ids, out, T, H, E, TOP_K, stream)
+            _launch_direct_reduce_impl(parts, ids, out, H, E, TOP_K, stream)
         else:
-            _schedule(ids, storage, R, E, plan, stream)
+            _schedule(ids, storage, E, plan, stream)
             # A sparse global worklist already has per-expert counts.
             sparse = R < E and "counts" in storage
             _launch_palette_impl(
@@ -112,7 +108,6 @@ def moe_nvfp4(
                 g2,
                 table,
                 storage["counts"] if sparse else ids,
-                E,
                 E,
                 sparse,
                 stream,
@@ -122,7 +117,7 @@ def moe_nvfp4(
             wide = schedule is Schedule.LONG and H == 2048 and TOP_K == 8
             workers = 768 if wide else THREADS
             _launch_moe_nvfp4(
-                parts, ids, out, storage["total"], T, H, E, TOP_K, workers, stream
+                parts, ids, out, storage["total"], H, E, TOP_K, workers, stream
             )
 
 
@@ -134,7 +129,7 @@ def _aligned(a, w, scales, width):
     )
 
 
-def _schedule(ids, storage, routes, experts, plan, stream):
+def _schedule(ids, storage, experts, plan, stream):
     rows, schedule = plan.rows, plan.schedule
     mixed = schedule is Schedule.MIXED
     sorted_ids, tiles, total = storage["sorted_ids"], storage["tiles"], storage["total"]
@@ -142,19 +137,16 @@ def _schedule(ids, storage, routes, experts, plan, stream):
     # tensor for each absent argument, without allocating extra descriptors.
     gate_tiles = storage.get("light", storage.get("gate_tiles", tiles))
     if "counts" not in storage:
-        threads = WAVE * math.ceil(max(routes, experts) / WAVE)
         _launch_schedule_impl(
             ids,
             sorted_ids,
             tiles,
             gate_tiles,
             total,
-            routes,
             experts,
             rows,
             plan.gate_rows,
             mixed,
-            threads,
             stream,
         )
     else:
@@ -168,7 +160,6 @@ def _schedule(ids, storage, routes, experts, plan, stream):
             gate_tiles,
             storage.get("short_down", tiles),
             total,
-            routes,
             experts,
             rows,
             plan.gate_rows,
@@ -201,7 +192,6 @@ def _gate(x, w1, s1, weights, storage, shape, plan, activation, stream):
             activation,
             rows,
             _aligned(x, w1, s1, 2),
-            tiles.shape[0],
             stream,
         )
     elif schedule is not Schedule.BATCHED:
@@ -224,7 +214,6 @@ def _gate(x, w1, s1, weights, storage, shape, plan, activation, stream):
             rows,
             False,
             w1.numel() >= 2**31,
-            tiles.shape[0],
             stream,
         )
     if schedule in (Schedule.BATCHED, Schedule.MIXED):
@@ -245,7 +234,6 @@ def _gate(x, w1, s1, weights, storage, shape, plan, activation, stream):
             activation,
             plan.gate_dot,
             _aligned(x, w1, s1, 4),
-            dots.shape[0],
             stride,
             stream,
         )
@@ -275,7 +263,6 @@ def _down(w2, s2, weights, storage, shape, plan, stream):
             plan.rows,
             plan.schedule is Schedule.MIXED,
             w2.numel() >= 2**31,
-            tiles.shape[0],
             stream,
         )
         return
@@ -299,7 +286,6 @@ def _down(w2, s2, weights, storage, shape, plan, stream):
             DOWN,
             height,
             _aligned(act, w2, s2, 2),
-            work.shape[0],
             stream,
         )
 
@@ -310,12 +296,12 @@ def _moe_nvfp4(
     ids: fx.Tensor,
     out: fx.Tensor,
     tile_count: fx.Tensor,
-    T: fx.Constexpr,
     H: fx.Constexpr,
     E: fx.Constexpr,
     TOP_K: fx.Constexpr,
     WORKERS: fx.Constexpr,
 ):
+    T = fx.get_scalar(out.shape[0])
     token, channel = _output_coordinates(T, H, WORKERS)
     if channel < H:
         total = fx.Float32(0)
@@ -340,20 +326,44 @@ def _moe_nvfp4(
 
 
 @flyc.jit
-def _launch_moe_nvfp4(
+def _moe_launcher(
     contributions: fx.Tensor,
     ids: fx.Tensor,
     out: fx.Tensor,
     tile_count: fx.Tensor,
-    T: fx.Constexpr,
     H: fx.Constexpr,
     E: fx.Constexpr,
     TOP_K: fx.Constexpr,
     WORKERS: fx.Constexpr,
     stream: fx.Stream,
 ):
-    _moe_nvfp4(contributions, ids, out, tile_count, T, H, E, TOP_K, WORKERS).launch(
+    T = fx.get_scalar(out.shape[0])
+    _moe_nvfp4(contributions, ids, out, tile_count, H, E, TOP_K, WORKERS).launch(
         grid=(fx.ceildiv(H, WORKERS), T, 1),
         block=(WORKERS, 1, 1),
         stream=stream,
+    )
+
+
+_COMPILED_MOE = {}
+
+
+def _launch_moe_nvfp4(
+    contributions,
+    ids,
+    out,
+    tile_count,
+    H,
+    E,
+    TOP_K,
+    WORKERS,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_MOE,
+        _moe_launcher,
+        (contributions, ids, out, tile_count),
+        ((0,), (0,), (0,), ()),
+        (H, E, TOP_K, WORKERS),
+        stream,
     )

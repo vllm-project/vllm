@@ -8,6 +8,7 @@ from flydsl._mlir.dialects import llvm
 
 from .common import (
     _activate_and_mul,
+    _cached_launch,
     _decode_word,
     _expert_rows,
     _lookup_palette,
@@ -94,13 +95,13 @@ def _dot_impl(
     STRIPS: fx.Constexpr,
     GROUPED: fx.Constexpr,
     TILE_STRIDE: fx.Constexpr,
-    R: fx.Constexpr,
     E: fx.Constexpr,
 ):
     # Direct waves receive (ids, weights), grouped waves (sorted_ids, tiles, total).
     BM = DOT_ROWS if GROUPED else 1
     PAIR = ACT != DOWN
     STEPS, SUB = LAYOUT
+    routes = fx.get_scalar(routing[0].shape[0])
     a_groups, load_a, load_w, load_s = _dot_loads(a, STEPS, ALIGNED)
     lane = fx.thread_idx.x
     COLS = WAVE // SUB
@@ -110,8 +111,8 @@ def _dot_impl(
         COLUMNS = (N + COLS - 1) // COLS
         SPAN = min(WIDTH, COLUMNS & -COLUMNS)
         band = fx.block_idx.x // SPAN
-        tile = band % R
-        panel = (band // R) * SPAN + fx.block_idx.x % SPAN
+        tile = band % routes
+        panel = (band // routes) * SPAN + fx.block_idx.x % SPAN
         requested = panel * COLS + lane // SUB
     else:
         tile = fx.block_idx.x // fx.ceildiv(N, COLS)
@@ -209,20 +210,20 @@ def _dot_impl(
         ids, _ = routing
         expert = ids[tile]
         if (expert >= 0) & (expert < E):
-            project(expert, tile if R < E else expert, tile, fx.Int32(1), output)
+            bank = (routes < E).select(tile, expert)
+            project(expert, bank, tile, fx.Int32(1), output)
 
 
 @flyc.jit
-def _launch_direct_impl(
+def _direct_launcher(
     a: fx.Tensor,
     packed: fx.Tensor,
     scales: fx.Tensor,
     palette: fx.Tensor,
     weights: fx.Tensor,
     ids: fx.Tensor,
-    R: fx.Constexpr,
-    E: fx.Constexpr,
     output: fx.Tensor,
+    E: fx.Constexpr,
     N: fx.Constexpr,
     K: fx.Constexpr,
     TOP_K: fx.Constexpr,
@@ -233,6 +234,7 @@ def _launch_direct_impl(
     stream: fx.Stream,
 ):
     _, SUB = LAYOUT
+    routes = fx.get_scalar(ids.shape[0])
     _dot_impl(
         a,
         packed,
@@ -249,17 +251,47 @@ def _launch_direct_impl(
         STRIPS,
         False,
         0,
-        R,
         E,
     ).launch(
-        grid=(R * fx.ceildiv(N, WAVE // SUB), 1, 1),
+        grid=(routes * fx.ceildiv(N, WAVE // SUB), 1, 1),
         block=(WAVE, 1, 1),
         stream=stream,
     )
 
 
+_COMPILED_DIRECT = {}
+
+
+def _launch_direct_impl(
+    a,
+    packed,
+    scales,
+    palette,
+    weights,
+    ids,
+    output,
+    E,
+    N,
+    K,
+    TOP_K,
+    ACT,
+    LAYOUT,
+    ALIGNED,
+    STRIPS,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_DIRECT,
+        _direct_launcher,
+        (a, packed, scales, palette, weights, ids, output),
+        ((0,), (), (), (0,), (0,), (0,), (0,)),
+        (E, N, K, TOP_K, ACT, LAYOUT, ALIGNED, STRIPS),
+        stream,
+    )
+
+
 @flyc.jit
-def _launch_dot_gate_impl(
+def _dot_gate_launcher(
     a: fx.Tensor,
     packed: fx.Tensor,
     scales: fx.Tensor,
@@ -274,12 +306,11 @@ def _launch_dot_gate_impl(
     ACT: fx.Constexpr,
     LAYOUT: fx.Constexpr,
     ALIGNED: fx.Constexpr,
-    CAPACITY: fx.Constexpr,
     TILE_STRIDE: fx.Constexpr,
     stream: fx.Stream,
 ):
     _, SUB = LAYOUT
-    grid_tiles = CAPACITY if TILE_STRIDE == 0 else TILE_STRIDE
+    grid_tiles = fx.get_scalar(tiles.shape[0]) if TILE_STRIDE == 0 else TILE_STRIDE
     _dot_impl(
         a,
         packed,
@@ -297,11 +328,41 @@ def _launch_dot_gate_impl(
         True,
         TILE_STRIDE,
         0,
-        0,
     ).launch(
         grid=(grid_tiles * fx.ceildiv(N, WAVE // SUB), 1, 1),
         block=(WAVE, 1, 1),
         stream=stream,
+    )
+
+
+_COMPILED_DOT_GATE = {}
+
+
+def _launch_dot_gate_impl(
+    a,
+    packed,
+    scales,
+    palette,
+    sorted_ids,
+    tiles,
+    total,
+    output,
+    N,
+    K,
+    TOP_K,
+    ACT,
+    LAYOUT,
+    ALIGNED,
+    TILE_STRIDE,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_DOT_GATE,
+        _dot_gate_launcher,
+        (a, packed, scales, palette, sorted_ids, tiles, total, output),
+        ((0,), (), (), (), (0,), (0,), (), (0,)),
+        (N, K, TOP_K, ACT, LAYOUT, ALIGNED, TILE_STRIDE),
+        stream,
     )
 
 
@@ -310,11 +371,11 @@ def _direct_reduce_impl(
     contributions: fx.Tensor,
     ids: fx.Tensor,
     out: fx.Tensor,
-    T: fx.Constexpr,
     H: fx.Constexpr,
     E: fx.Constexpr,
     TOP_K: fx.Constexpr,
 ):
+    T = fx.get_scalar(out.shape[0])
     token, channel = _output_coordinates(T, H, THREADS)
     if channel < H:
         total = fx.Float32(0)
@@ -327,18 +388,40 @@ def _direct_reduce_impl(
 
 
 @flyc.jit
-def _launch_direct_reduce_impl(
+def _direct_reduce_launcher(
     contributions: fx.Tensor,
     ids: fx.Tensor,
     out: fx.Tensor,
-    T: fx.Constexpr,
     H: fx.Constexpr,
     E: fx.Constexpr,
     TOP_K: fx.Constexpr,
     stream: fx.Stream,
 ):
-    _direct_reduce_impl(contributions, ids, out, T, H, E, TOP_K).launch(
+    T = fx.get_scalar(out.shape[0])
+    _direct_reduce_impl(contributions, ids, out, H, E, TOP_K).launch(
         grid=(fx.ceildiv(H, THREADS), T, 1),
         block=(THREADS, 1, 1),
         stream=stream,
+    )
+
+
+_COMPILED_DIRECT_REDUCE = {}
+
+
+def _launch_direct_reduce_impl(
+    contributions,
+    ids,
+    out,
+    H,
+    E,
+    TOP_K,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_DIRECT_REDUCE,
+        _direct_reduce_launcher,
+        (contributions, ids, out),
+        ((0,), (0,), (0,)),
+        (H, E, TOP_K),
+        stream,
     )

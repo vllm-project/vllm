@@ -6,7 +6,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu
 
-from .common import _activate_and_mul, _decode_word, _expert_rows
+from .common import _activate_and_mul, _cached_launch, _decode_word, _expert_rows
 from .config import BLOCK, DOWN, MMA, WAVE
 
 
@@ -289,7 +289,7 @@ def _cooperative_impl(
 
 
 @flyc.jit
-def _launch_cooperative_impl(
+def _cooperative_launcher(
     a: fx.Tensor,
     packed: fx.Tensor,
     scales: fx.Tensor,
@@ -305,11 +305,11 @@ def _launch_cooperative_impl(
     ACT: fx.Constexpr,
     BM: fx.Constexpr,
     ALIGNED: fx.Constexpr,
-    CAPACITY: fx.Constexpr,
     stream: fx.Stream,
 ):
     BN = BLOCK
     WORKERS = WAVE * _row_waves(BM) * (BN // 32)
+    capacity = fx.get_scalar(tiles.shape[0])
     _cooperative_impl(
         a,
         packed,
@@ -327,5 +327,38 @@ def _launch_cooperative_impl(
         BM,
         ALIGNED,
     ).launch(
-        grid=(CAPACITY * fx.ceildiv(N, BN), 1, 1), block=(WORKERS, 1, 1), stream=stream
+        grid=(capacity * fx.ceildiv(N, BN), 1, 1),
+        block=(WORKERS, 1, 1),
+        stream=stream,
+    )
+
+
+_COMPILED_COOPERATIVE = {}
+
+
+def _launch_cooperative_impl(
+    a,
+    packed,
+    scales,
+    palette,
+    weights,
+    sorted_ids,
+    tiles,
+    total,
+    output,
+    N,
+    K,
+    TOP_K,
+    ACT,
+    BM,
+    ALIGNED,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_COOPERATIVE,
+        _cooperative_launcher,
+        (a, packed, scales, palette, weights, sorted_ids, tiles, total, output),
+        ((0,), (), (), (), (0,), (0,), (0,), (), (0,)),
+        (N, K, TOP_K, ACT, BM, ALIGNED),
+        stream,
     )

@@ -4,7 +4,13 @@
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
-from .common import _activate_and_mul, _decode_word, _expert_rows, _lookup_palette
+from .common import (
+    _activate_and_mul,
+    _cached_launch,
+    _decode_word,
+    _expert_rows,
+    _lookup_palette,
+)
 from .config import BLOCK_M, DOWN, MMA, WAVE, wave_layout
 
 
@@ -262,7 +268,7 @@ def _wave_impl(
 
 
 @flyc.jit
-def _launch_wave_impl(
+def _wave_launcher(
     a: fx.Tensor,
     packed: fx.Tensor,
     scales: fx.Tensor,
@@ -281,9 +287,9 @@ def _launch_wave_impl(
     ROWS: fx.Constexpr,
     JOIN: fx.Constexpr,
     REBASE: fx.Constexpr,
-    CAPACITY: fx.Constexpr,
     stream: fx.Stream,
 ):
+    capacity = fx.get_scalar(tiles.shape[0])
     _wave_impl(
         a,
         packed,
@@ -303,4 +309,60 @@ def _launch_wave_impl(
         ROWS,
         JOIN,
         REBASE,
-    ).launch(grid=(CAPACITY * (N // MMA), 1, 1), block=(WAVE, 1, 1), stream=stream)
+    ).launch(grid=(capacity * (N // MMA), 1, 1), block=(WAVE, 1, 1), stream=stream)
+
+
+_COMPILED_WAVE = {}
+
+
+def _launch_wave_impl(
+    a,
+    packed,
+    scales,
+    palette,
+    weights,
+    sorted_ids,
+    tiles,
+    light,
+    total,
+    output,
+    N,
+    K,
+    TOP_K,
+    ACT,
+    ALIGNED,
+    ROWS,
+    JOIN,
+    REBASE,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_WAVE,
+        _wave_launcher,
+        (
+            a,
+            packed,
+            scales,
+            palette,
+            weights,
+            sorted_ids,
+            tiles,
+            light,
+            total,
+            output,
+        ),
+        (
+            (0,),
+            (),
+            (),
+            (),
+            (0,),
+            (0,),
+            (0,),
+            (0,),
+            (),
+            (0,),
+        ),
+        (N, K, TOP_K, ACT, ALIGNED, ROWS, JOIN, REBASE),
+        stream,
+    )

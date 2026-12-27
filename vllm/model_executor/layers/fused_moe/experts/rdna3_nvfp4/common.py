@@ -113,6 +113,54 @@ def _write_palette(table, row, key, scale, factor):
     fx.copy(fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32), registers, dest)
 
 
+def _tensor_cache_metadata(tensors, dynamic_dims):
+    metadata = []
+    for tensor, dims in zip(tensors, dynamic_dims, strict=True):
+        dynamic = set(dims)
+        shape = tuple(
+            0 if index in dynamic else int(size)
+            for index, size in enumerate(tensor.shape)
+        )
+        metadata.append((tensor.device, tensor.dtype, shape, tensor.stride()))
+    return tuple(metadata)
+
+
+def _cached_launch(
+    cache,
+    launcher,
+    tensors,
+    dynamic_dims,
+    constexpr_args,
+    stream,
+):
+    """Dispatch a FlyDSL launcher with a shape-independent compiled callable.
+
+    Runtime dimensions are read from tensor shapes inside the kernels. The
+    Python callable is keyed only by static compile-time configuration, tensor
+    device/dtype/strides and static tensor shape dims, so varying token, route
+    and workspace counts reuse one compiled artifact and skip Python tracing.
+    """
+    key = (
+        tuple(constexpr_args),
+        _tensor_cache_metadata(tensors, dynamic_dims),
+    )
+    compiled = cache.get(key)
+    if compiled is not None:
+        compiled(*tensors, *constexpr_args, stream)
+        return
+    args = []
+    for tensor, dims in zip(tensors, dynamic_dims, strict=True):
+        arg = flyc.from_torch_tensor(tensor, use_32bit_stride=True)
+        if dims:
+            arg.mark_shape_dynamic(list(dims))
+        args.append(arg)
+    args.extend(constexpr_args)
+    args.append(stream)
+    compiled = flyc.compile(launcher, *args)
+    if compiled is not None:
+        cache[key] = compiled
+
+
 @flyc.kernel
 def _palette_impl(
     g1: fx.Tensor,
@@ -120,34 +168,56 @@ def _palette_impl(
     table: fx.Tensor,
     routing: fx.Tensor,
     E: fx.Constexpr,
-    BANKS: fx.Constexpr,
     USE_COUNTS: fx.Constexpr,
 ):
     # Short direct batches own one bank per route, including duplicate IDs.
-    bank = fx.block_idx.x % BANKS
-    expert = routing[bank] if BANKS < E else bank
+    banks = fx.get_scalar(table.shape[0]) // 2
+    bank = fx.block_idx.x % banks
+    expert = (banks < E).select(routing[bank], bank)
     valid = (expert >= 0) & (expert < E)
     if fx.const_expr(USE_COUNTS):
         valid = routing[bank] > 0
     if valid:
         key = fx.thread_idx.x
-        factor = (fx.block_idx.x < BANKS).select(g1[expert], g2[expert])
+        factor = (fx.block_idx.x < banks).select(g1[expert], g2[expert])
         _write_palette(table, fx.block_idx.x, key, _decode_e4m3_scale(key), factor)
 
 
 @flyc.jit
-def _launch_palette_impl(
+def _palette_launcher(
     g1: fx.Tensor,
     g2: fx.Tensor,
     table: fx.Tensor,
     routing: fx.Tensor,
     E: fx.Constexpr,
-    BANKS: fx.Constexpr,
     USE_COUNTS: fx.Constexpr,
     stream: fx.Stream,
 ):
-    _palette_impl(g1, g2, table, routing, E, BANKS, USE_COUNTS).launch(
-        grid=(2 * BANKS, 1, 1), block=(SCALE_CODES, 1, 1), stream=stream
+    banks = fx.get_scalar(table.shape[0]) // 2
+    _palette_impl(g1, g2, table, routing, E, USE_COUNTS).launch(
+        grid=(2 * banks, 1, 1), block=(SCALE_CODES, 1, 1), stream=stream
+    )
+
+
+_COMPILED_PALETTE = {}
+
+
+def _launch_palette_impl(
+    g1,
+    g2,
+    table,
+    routing,
+    E,
+    USE_COUNTS,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_PALETTE,
+        _palette_launcher,
+        (g1, g2, table, routing),
+        ((), (), (0,), (0,)),
+        (E, USE_COUNTS),
+        stream,
     )
 
 

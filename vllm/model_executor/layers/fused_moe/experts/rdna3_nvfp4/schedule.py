@@ -4,6 +4,7 @@
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 
+from .common import _cached_launch
 from .config import (
     BLOCK,
     DOT_LIMIT,
@@ -43,7 +44,6 @@ def _schedule_impl(
     tiles: fx.Tensor,
     gate_tiles: fx.Tensor,
     total: fx.Tensor,
-    R: fx.Constexpr,
     E: fx.Constexpr,
     BM: fx.Constexpr,
     GATE_ROWS: fx.Constexpr,
@@ -51,6 +51,7 @@ def _schedule_impl(
 ):
     # A workgroup-local histogram gives each route a unique row.
     tid = fx.thread_idx.x
+    routes = fx.get_scalar(ids.shape[0])
     wave = tid // WAVE
     lane = tid % WAVE
     alloc = fx.SharedAllocator()
@@ -71,7 +72,7 @@ def _schedule_impl(
     fx.barrier()
     index = fx.Int32(-1)
     rank = fx.Int32(0)
-    if tid < R:
+    if tid < routes:
         index = ids[tid]
         if (index >= 0) & (index < E):
             rank = fx.atomic_add(
@@ -128,23 +129,46 @@ def _schedule_impl(
 
 
 @flyc.jit
-def _launch_schedule_impl(
+def _schedule_launcher(
     ids: fx.Tensor,
     sorted_ids: fx.Tensor,
     tiles: fx.Tensor,
     gate_tiles: fx.Tensor,
     total: fx.Tensor,
-    R: fx.Constexpr,
     E: fx.Constexpr,
     BM: fx.Constexpr,
     GATE_ROWS: fx.Constexpr,
     MIXED: fx.Constexpr,
-    THREAD_COUNT: fx.Constexpr,
     stream: fx.Stream,
 ):
     _schedule_impl(
-        ids, sorted_ids, tiles, gate_tiles, total, R, E, BM, GATE_ROWS, MIXED
-    ).launch(grid=(1, 1, 1), block=(THREAD_COUNT, 1, 1), stream=stream)
+        ids, sorted_ids, tiles, gate_tiles, total, E, BM, GATE_ROWS, MIXED
+    ).launch(grid=(1, 1, 1), block=(MAX_LOCAL_ROUTES, 1, 1), stream=stream)
+
+
+_COMPILED_SCHEDULE = {}
+
+
+def _launch_schedule_impl(
+    ids,
+    sorted_ids,
+    tiles,
+    gate_tiles,
+    total,
+    E,
+    BM,
+    GATE_ROWS,
+    MIXED,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_SCHEDULE,
+        _schedule_launcher,
+        (ids, sorted_ids, tiles, gate_tiles, total),
+        ((0,), (0,), (0,), (0,), ()),
+        (E, BM, GATE_ROWS, MIXED),
+        stream,
+    )
 
 
 @flyc.kernel
@@ -155,9 +179,10 @@ def _clear_impl(counts: fx.Tensor, E: fx.Constexpr):
 
 
 @flyc.kernel
-def _count_impl(ids: fx.Tensor, counts: fx.Tensor, R: fx.Constexpr, E: fx.Constexpr):
+def _count_impl(ids: fx.Tensor, counts: fx.Tensor, E: fx.Constexpr):
     route = fx.block_idx.x * THREADS + fx.thread_idx.x
-    if route < R:
+    routes = fx.get_scalar(ids.shape[0])
+    if route < routes:
         expert = ids[route]
         if (expert >= 0) & (expert < E):
             fx.atomic_add(
@@ -266,11 +291,11 @@ def _scatter_impl(
     offsets: fx.Tensor,
     cursors: fx.Tensor,
     sorted_ids: fx.Tensor,
-    R: fx.Constexpr,
     E: fx.Constexpr,
 ):
     route = fx.block_idx.x * THREADS + fx.thread_idx.x
-    if route < R:
+    routes = fx.get_scalar(ids.shape[0])
+    if route < routes:
         expert = ids[route]
         if (expert >= 0) & (expert < E):
             ordinal = fx.atomic_add(
@@ -281,7 +306,7 @@ def _scatter_impl(
 
 
 @flyc.jit
-def _launch_worklist_impl(
+def _worklist_launcher(
     ids: fx.Tensor,
     counts: fx.Tensor,
     offsets: fx.Tensor,
@@ -291,18 +316,18 @@ def _launch_worklist_impl(
     gate_tiles: fx.Tensor,
     short_down: fx.Tensor,
     tile_count: fx.Tensor,
-    R: fx.Constexpr,
     E: fx.Constexpr,
     BM: fx.Constexpr,
     GATE_ROWS: fx.Constexpr,
     MIXED: fx.Constexpr,
     stream: fx.Stream,
 ):
+    routes = fx.get_scalar(ids.shape[0])
     expert_grid = (fx.ceildiv(E, THREADS), 1, 1)
-    route_grid = (fx.ceildiv(R, THREADS), 1, 1)
+    route_grid = (fx.ceildiv(routes, THREADS), 1, 1)
     block = (THREADS, 1, 1)
     _clear_impl(counts, E).launch(grid=expert_grid, block=block, stream=stream)
-    _count_impl(ids, counts, R, E).launch(grid=route_grid, block=block, stream=stream)
+    _count_impl(ids, counts, E).launch(grid=route_grid, block=block, stream=stream)
     _index_impl(
         counts,
         offsets,
@@ -316,6 +341,45 @@ def _launch_worklist_impl(
         GATE_ROWS,
         MIXED,
     ).launch(grid=(1, 1, 1), block=(SCAN_THREADS, 1, 1), stream=stream)
-    _scatter_impl(ids, offsets, cursors, sorted_ids, R, E).launch(
+    _scatter_impl(ids, offsets, cursors, sorted_ids, E).launch(
         grid=route_grid, block=block, stream=stream
+    )
+
+
+_COMPILED_WORKLIST = {}
+
+
+def _launch_worklist_impl(
+    ids,
+    counts,
+    offsets,
+    cursors,
+    sorted_ids,
+    tiles,
+    gate_tiles,
+    short_down,
+    tile_count,
+    E,
+    BM,
+    GATE_ROWS,
+    MIXED,
+    stream,
+):
+    _cached_launch(
+        _COMPILED_WORKLIST,
+        _worklist_launcher,
+        (
+            ids,
+            counts,
+            offsets,
+            cursors,
+            sorted_ids,
+            tiles,
+            gate_tiles,
+            short_down,
+            tile_count,
+        ),
+        ((0,), (), (), (), (0,), (0,), (0,), (0,), ()),
+        (E, BM, GATE_ROWS, MIXED),
+        stream,
     )
