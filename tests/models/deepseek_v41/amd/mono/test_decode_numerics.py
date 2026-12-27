@@ -421,12 +421,10 @@ def _normed(inputs: FFNInputs, lin: torch.Tensor) -> B.Bounded:
     """`seam.stage_norm` replayed on the collapsed row `lin` `[M, HIDDEN]`:
     `bf16((x rsq(fma(sum, 1/H, eps))) w)`. -> the router's input, declared.
 
-    The sum of squares is not a reduction whose order has to be guessed. 256
-    threads each take 24 columns, `8 tt + 2048 ch`, square and accumulate them
-    in series; a 6-step lane butterfly reduces the wave, four wave totals go
-    through a 2-step butterfly, and `common/ops.butterfly` applies its offsets
-    in the order it is given. All of it is replayed, so the sum is the kernel's
-    sum and not a bound on it.
+    The sum of squares is not a reduction whose order has to be guessed: the
+    per-thread series, the lane butterfly and the wave butterfly are the
+    constants above, and `common/ops.butterfly` applies its offsets in the
+    order it is given. All of it is replayed, so the sum is the kernel's.
 
     What is left is `hw_rsq`, one ulp, and the two fp32 multiplies that apply
     it. Those two are *charged* rather than replayed: an error already the size
@@ -493,25 +491,18 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     returns as `res_out` and the next layer reads as its residual, and `normed`
     `[M, HIDDEN]`, which the router scores.
 
-    Every operand here is a bf16 or f32 input the kernel receives bit for bit,
-    and no step between them is a reduction whose order the source leaves open,
-    so the whole stretch is *reproduced* rather than bounded: the TP reduce, the
-    fold, the collapse and the RMSNorm's sum of squares are each replayed
-    operation for operation in `reference.f32_rne`, and `res_out` is declared
-    exactly. The one thing that cannot be replayed is `hw_rsq`, a hardware
-    reciprocal square root the ISA documents to 1 ulp, so that is the only
-    error the router's input carries, and it is one common factor a token
-    rather than a per-column noise.
+    The module docstring says why replaying this stretch is legal. The
+    mechanism it leaves out: every `*` and `+` on an `fx.Float32` lowers to
+    `arith.mulf` / `arith.addf` carrying the ambient fast-math flags
+    (`flydsl.expr.utils.arith`), this package never opens a `fastmath(...)`
+    context, and `stages/seam.fma` is the only fusion, written out wherever it
+    is meant. So each step below is an exact float64 product or sum put back on
+    the fp32 grid by `reference.f32_rne`: the kernel's own result, not a bound.
 
-    What makes replaying legal rather than wishful: every `*` and `+` on an
-    `fx.Float32` lowers to `arith.mulf` / `arith.addf` carrying the ambient
-    fast-math flags (`flydsl.expr.utils.arith`), and this package never opens a
-    `fastmath(...)` context, so no multiply is contracted into a following add
-    and each operation rounds exactly once. `stages/seam.fma` is the seam's
-    only fusion and is written out wherever it is meant. Each replayed step
-    below is therefore an exact float64 product or sum put back on the fp32
-    grid with `reference.f32_rne`, which is the kernel's own result and not a
-    bound on it.
+    The one thing that cannot be replayed is `hw_rsq`, a hardware reciprocal
+    square root the ISA documents to 1 ulp, so that is the only error the
+    router's input carries, and it is one common factor a token rather than a
+    per-column noise.
 
     Replaying is the difference between a usable bound and an unusable one:
     charged a roundoff per operation, this stretch declares a routing score to
@@ -519,14 +510,12 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     inside the bound. Replayed, it declares to about 6e-5."""
     parts = [p.double() for p in inputs.part]
     # `common/ops.sum_partials`: fp32, rank order 0 .. tp - 1, then bf16. Every
-    # partial sum is emulated rather than charged (`bounds.emulated_rounding`,
-    # which reproduces the rounding into the reference instead of charging it),
-    # because every operand is a bf16 the kernel receives bit for bit: the
-    # reduce is reproduced exactly, down to the tie-break of the bf16 store,
-    # and `pend` carries no error at all. Charging the fp32 roundings instead
-    # would cost a sixth of the elements a whole bf16 step, since a sum of four
-    # bf16s lands on a bf16 tie that often, and the RMSNorm below would spread
-    # that over every element.
+    # operand is a bf16 the kernel receives bit for bit, so each partial sum is
+    # emulated (`bounds.emulated_rounding`) rather than charged and `pend` ends
+    # up carrying no error at all, tie-break of the bf16 store included.
+    # Charging instead would cost a sixth of the elements a whole bf16 step,
+    # since a sum of four bf16s lands on a bf16 tie that often, and the RMSNorm
+    # below would spread that over every element.
     pend = B.Bounded.exact(parts[0])
     for rank in range(1, inputs.tp):
         pend = B.emulated_rounding(
@@ -718,11 +707,8 @@ class DSV41MonoFFN:
 
     def run(self, inputs: FFNInputs) -> torch.Tensor:
         """The launch's `res_out`, the folded mHC streams the next layer reads.
-
-        `out` is the one thing this file does not *bound*, for the reason the
-        module docstring gives. It is still held to being finite and written,
-        by `test_the_moe_output_is_live`, which reads it through
-        `moe_output`."""
+        `out` is the one result this file does not bound; `moe_output` hands it
+        to `test_the_moe_output_is_live` instead."""
         return self._launch(inputs)[1]
 
     def moe_output(self, inputs: FFNInputs) -> torch.Tensor:
@@ -801,12 +787,10 @@ class DSV41MonoFFNNumerics(N.DecodeNumerics):
     max_width = _max_width()
 
     def test_the_moe_output_is_live(self, spec: "DSV41MonoFFN", width: int):
-        """`out` cannot be bounded, for the reason the module docstring gives,
-        but it is still two FP8 GEMVs, a requantization, the top-6 combine and
-        an all-reduce that no other check here reaches. Left unexamined, that
-        whole expert path could return NaN or never be written with this suite
-        green. Being unable to say how close `out` is to right is not a reason
-        to decline to notice it is missing."""
+        """Being unable to say how close `out` is to right is not a reason to
+        decline to notice it is missing. No other check here reaches the expert
+        path, so left unexamined it could return NaN, or never be written at
+        all, with this suite green."""
         out = spec.moe_output(spec.build(width, seed=width))
         assert out.shape == (width, HIDDEN), (
             f"width {width}: the MoE output is {tuple(out.shape)}, not "
