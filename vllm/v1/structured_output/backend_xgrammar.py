@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -468,6 +470,16 @@ def has_xgrammar_unsupported_json_features(schema: dict[str, Any]) -> bool:
     return check_object(schema)
 
 
+# Limit retained tag strings to 64 MiB per process.
+_MAX_CACHED_STRUCTURAL_TAG_BYTES = 256 * 1024
+
+
+@lru_cache(maxsize=256)
+def _validate_cached_structural_tag(tag: str) -> None:
+    # Cache successful validation only. The engine compiles its own grammar.
+    xgr.Grammar.from_structural_tag(tag)
+
+
 def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
     """Validate that the request is supported by structured output.
 
@@ -566,6 +578,11 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
                     for s in s_tag["structures"]
                 ]
                 xgr.Grammar.from_structural_tag(tags, s_tag["triggers"])
+            elif (
+                sys.getsizeof(so_params.structural_tag)
+                <= _MAX_CACHED_STRUCTURAL_TAG_BYTES
+            ):
+                _validate_cached_structural_tag(so_params.structural_tag)
             else:
                 xgr.Grammar.from_structural_tag(so_params.structural_tag)
         except Exception as e:

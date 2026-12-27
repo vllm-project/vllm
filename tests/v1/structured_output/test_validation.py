@@ -20,7 +20,11 @@ from vllm.v1.structured_output import backend_guidance
 from vllm.v1.structured_output.backend_outlines import (
     validate_structured_output_request_outlines,
 )
-from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
+from vllm.v1.structured_output.backend_xgrammar import (
+    _MAX_CACHED_STRUCTURAL_TAG_BYTES,
+    _validate_cached_structural_tag,
+    validate_xgrammar_grammar,
+)
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -226,6 +230,33 @@ INVALID_JSON_SCHEMA = {"type": "object", "properties": {"name": {"type": "str"}}
 STRUCTURAL_TAG = (
     '{"type": "structural_tag", "format": {"type": "const_string", "value": "hi"}}'
 )
+
+
+def test_structural_tag_validation_cache():
+    def validate(tag: str):
+        outputs = StructuredOutputsParams(structural_tag=tag)
+        validate_xgrammar_grammar(SamplingParams(structured_outputs=outputs))
+
+    cache = _validate_cached_structural_tag
+    cache.cache_clear()
+    try:
+        validate(STRUCTURAL_TAG)
+        validate(STRUCTURAL_TAG)
+        assert cache.cache_info().hits == 1
+
+        for _ in range(2):
+            with pytest.raises(VLLMValidationError, match="Invalid structural tag"):
+                validate('{"type":"structural_tag","format":{"type":"invalid"}}')
+        assert cache.cache_info().misses == 3
+
+        padding = " " * _MAX_CACHED_STRUCTURAL_TAG_BYTES
+        validate(padding + STRUCTURAL_TAG)
+        with pytest.raises(VLLMValidationError, match="Invalid structural tag"):
+            validate(padding + "{}")
+        assert cache.cache_info().currsize == 1
+        assert cache.cache_info().misses == 3
+    finally:
+        cache.cache_clear()
 
 
 @pytest.mark.parametrize(
