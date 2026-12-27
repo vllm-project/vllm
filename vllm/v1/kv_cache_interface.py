@@ -979,6 +979,8 @@ class KVCacheConfig:
     """Resolved retention policy for local prefix-cache checkpoints."""
     kv_cache_layout: str | None = None
     """The KV cache layout resolved by the engine core, adopted by all workers."""
+    prefix_match_unit: int | None = None
+    """Resolved prefix-match unit (`int` or `None`), adopted by all workers."""
     hash_block_size: int | None = None
     """Tokens per prefix-cache block hash, resolved by the engine core."""
     cache_hit_alignment_tokens: int | None = None
