@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import torch
 
+from vllm.platforms import current_platform
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes
 
 # GLM-5.3's latent; the other widths check nothing is pinned to it.
@@ -197,6 +198,10 @@ def test_hybrid_mla_block_size_honors_backend_customize_spec(
     assert cache.mamba_page_size_padded == layer_page
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="_use_rocm_sparse_triton imports vllm.platforms.rocm (queries the GPU)",
+)
 @pytest.mark.parametrize("latent", LATENT_WIDTHS)
 def test_decode_and_prefill_take_the_triton_route(latent: int):
     """Only the Triton kernels read a packed cache; AITER's would misread it."""

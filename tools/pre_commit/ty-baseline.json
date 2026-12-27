@@ -6218,8 +6218,8 @@
       },
       {
         "rule": "missing-attribute",
-        "startColumn": 19,
-        "endColumn": 52,
+        "startColumn": 21,
+        "endColumn": 54,
         "lineCount": 1
       },
       {
@@ -7040,62 +7040,6 @@
         "rule": "incompatible-mutable-override",
         "startColumn": 8,
         "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/models/bailing_moe_v3.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 18,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 18,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 18,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 40,
-        "endColumn": 54,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 22,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 23,
-        "endColumn": 38,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 51,
-        "endColumn": 82,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 51,
-        "endColumn": 77,
         "lineCount": 1
       }
     ],
@@ -11949,6 +11893,12 @@
         "startColumn": 8,
         "endColumn": 42,
         "lineCount": 4
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 31,
+        "lineCount": 1
       },
       {
         "rule": "invalid-argument-type",

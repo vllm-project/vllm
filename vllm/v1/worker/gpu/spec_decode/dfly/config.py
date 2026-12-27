@@ -42,13 +42,23 @@ class DFlySpeculatorConfig(DraftModelSpeculatorConfig):
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
         n = spec.num_speculative_tokens
         if n is None:
-            block_size = getattr(
-                spec.target_model_config.hf_config, "dfly_block_size", None
+            hf_config = spec.target_model_config.hf_config
+            block_size = getattr(hf_config, "dfly_block_size", None)
+            sample_from_anchor = bool(
+                getattr(hf_config, "dfly_sample_from_anchor", False)
             )
-            if type(block_size) is not int or not 2 <= block_size <= 17:
-                raise ValueError("DFly requires dfly_block_size in [2, 17]")
-            # The checkpoint block includes the separate anchor query.
-            n = block_size - 1
+            if sample_from_anchor:
+                if type(block_size) is not int or not 1 <= block_size <= 16:
+                    raise ValueError(
+                        "DFly with sample_from_anchor requires dfly_block_size "
+                        "in [1, 16]"
+                    )
+                n = block_size
+            else:
+                if type(block_size) is not int or not 2 <= block_size <= 17:
+                    raise ValueError("DFly requires dfly_block_size in [2, 17]")
+                # The checkpoint block includes the separate anchor query.
+                n = block_size - 1
         if type(n) is not int or not 1 <= n <= 16:
             raise ValueError("DFly requires num_speculative_tokens in [1, 16]")
         spec.num_speculative_tokens = n

@@ -158,9 +158,9 @@ hardware_notes:
     body: "When serving long contexts (>=64k), add `--sparse-indexer-topk-backend aiter` for improved decode performance."
   mi355x: *cdna4_indexer_topk_notes
   gb300:
-    title: "Low-latency decode (TP4)"
+    title: "Low-latency decode (TP4 or TP8)"
     body: >-
-      4×GB300 at TP4 can opt into the CuTe DSL specialized decode with
+      TP4 and TP8 use CuTe DSL specialized decode by default when supported. Enforce it with
       `--additional-config '{"decode_backend":"latency_specialized"}'`. See the guide's
       GB300 section for the requirements.
 
@@ -256,13 +256,13 @@ guide: |
     --served-model-name zai-org/GLM-5.3-Flash
   ```
 
-  ### Low-latency decode on one GB300 tray (TP4)
+  ### Low-latency decode on GB300 (TP4 or TP8)
 
-  On 4×GB300, `--additional-config '{"decode_backend":"latency_specialized"}'`
+  On GB300, `--additional-config '{"decode_backend":"latency_specialized"}'`
   ([vLLM #63102](https://github.com/vllm-project/vllm/pull/63102)) runs decode and uniform MTP
   verify steps of up to 64 tokens on fused CuTe DSL kernels; prefill, mixed and larger steps keep
-  the stock path. It is opt-in and refuses at startup with the list of unmet requirements: a GB300
-  (SM100 family) GPU, TP4 without pipeline, data, expert or context parallelism, FULL decode
+  the stock path. Automatic selection falls back to stock. Explicit selection requires a Blackwell
+  GPU, TP4 or TP8 without pipeline, data, expert or context parallelism, FULL decode
   CUDA graphs (the default `FULL_AND_PIECEWISE`), FP8 KV cache, no LoRA or sleep mode, and
   either no speculation or MTP with at most 7 draft tokens.
 
@@ -282,7 +282,7 @@ guide: |
   `--numa-bind` keeps each worker on its GPU's Grace socket; unbound, a worker on the other
   socket adds about 2.4 ms per step at concurrency 1. Median ITL from `vllm bench serve` (random
   8K-token prompts, 512 output tokens, no prefix caching, `--numa-bind` on both), stock vs
-  specialized decode:
+  specialized decode on 4×GB300 (TP4):
 
   | concurrency | 1 | 8 | 32 | 64 | MTP3, 1 | MTP3, 8 | MTP3, 16 |
   |---|---|---|---|---|---|---|---|

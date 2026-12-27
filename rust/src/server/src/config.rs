@@ -58,6 +58,19 @@ pub enum HttpListenerMode {
     InheritedFd { fd: i32 },
 }
 
+impl fmt::Display for HttpListenerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BindTcp { host, port } if host.contains(':') && !host.starts_with('[') => {
+                write!(f, "[{host}]:{port}")
+            }
+            Self::BindTcp { host, port } => write!(f, "{host}:{port}"),
+            Self::BindUnix { path } => write!(f, "unix:{path}"),
+            Self::InheritedFd { fd } => write!(f, "fd {fd}"),
+        }
+    }
+}
+
 /// Which coordinator implementation should be active when one is present for a
 /// frontend client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

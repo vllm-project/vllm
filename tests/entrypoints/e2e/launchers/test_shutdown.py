@@ -3,6 +3,7 @@
 """Integration tests for shutdown behavior, timeout, and signal handling."""
 
 import asyncio
+import os
 import signal
 import subprocess
 import sys
@@ -14,9 +15,12 @@ import httpx
 import openai
 import psutil
 import pytest
+from fastapi import Request
 from prometheus_client.parser import text_string_to_metric_families
 
-from tests.utils import RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer, find_server_process
+from vllm import envs
+from vllm.entrypoints.serve.instrumentator.health import health
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -80,6 +84,7 @@ def _wait_for_server_exit(proc: subprocess.Popen, timeout: float) -> None:
 class ShutdownState:
     got_503: bool = False
     got_500: bool = False
+    # Requests completed (not aborted) after SIGTERM.
     requests_after_sigterm: int = 0
     aborted_requests: int = 0
     connection_errors: int = 0
@@ -105,11 +110,10 @@ async def _concurrent_request_loop(
                     prompt="Write a story: ",
                     max_tokens=200,
                 )
-                if sigterm_sent is not None and sigterm_sent.is_set():
-                    state.requests_after_sigterm += 1
-                # Check if any choice has finish_reason='abort'
                 if any(choice.finish_reason == "abort" for choice in response.choices):
                     state.aborted_requests += 1
+                elif sigterm_sent is not None and sigterm_sent.is_set():
+                    state.requests_after_sigterm += 1
             except openai.APIStatusError as e:
                 if e.status_code == 503:
                     state.got_503 = True
@@ -256,6 +260,64 @@ async def test_shutdown_on_engine_failure(tmp_path: Path):
 
     return_code = proc.wait(timeout=_PROCESS_EXIT_TIMEOUT)
     assert return_code is not None
+
+
+class HealthThenTerminate:
+    """Keep the probe in flight until it has written the 503 and sent SIGTERM."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/health-and-terminate":
+            await self.app(scope, receive, send)
+            return
+        title = f"{envs.VLLM_PROCESS_NAME_PREFIX}::EngineCore"
+        (engine,) = [
+            p for p in psutil.Process().children() if p.cmdline()[:1] == [title]
+        ]
+        engine.kill()
+        request = Request(scope, receive)
+        async with asyncio.timeout(_SHUTDOWN_DETECTION_TIMEOUT):
+            while (response := await health(request)).status_code != 503:
+                await asyncio.sleep(0.01)
+        await response(scope, receive, send)
+        print("Health returned 503; sending SIGTERM", flush=True)
+        signal.raise_signal(signal.SIGTERM)
+
+
+@pytest.mark.skip_rust_frontend("requires Python ASGI middleware")
+def test_shutdown_on_engine_failure_after_health_check():
+    """SIGTERM after a failed health check preserves the EngineCore failure."""
+    args = [
+        "--dtype=float16",
+        "--max-model-len=128",
+        "--enforce-eager",
+        "--gpu-memory-utilization=0.1",
+        "--max-num-seqs=2",
+        "--middleware",
+        f"{__name__}.HealthThenTerminate",
+    ]
+    repo_root = str(Path(__file__).resolve().parents[4])
+    pythonpath = os.pathsep.join(filter(None, (repo_root, os.getenv("PYTHONPATH"))))
+    with (
+        RemoteOpenAIServer(
+            MODEL_NAME,
+            args,
+            env_dict={
+                "PYTHONPATH": pythonpath,
+                "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": "0",
+            },
+        ) as server,
+        httpx.Client(
+            timeout=_SHUTDOWN_DETECTION_TIMEOUT + 2, trust_env=False
+        ) as client,
+    ):
+        process = server.proc
+        assert client.get(server.url_for("health-and-terminate")).status_code == 503
+        status = process.wait(timeout=_PROCESS_EXIT_TIMEOUT)
+        print(f"EngineCore SIGKILL -> /health 503 -> API SIGTERM -> exit {status}")
+        assert status == 1
 
 
 @pytest.mark.asyncio
@@ -632,6 +694,54 @@ async def test_request_rejection_during_shutdown():
 
 
 @pytest.mark.asyncio
+async def test_request_reaching_draining_engine_is_retryable():
+    """A request that the frontend accepts but that reaches an already draining
+    engine fails with a 503, not a successful response that was aborted."""
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        "60",
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        client = remote_server.get_async_client(timeout=60)
+        engine_core = find_server_process(remote_server, "EngineCore")
+
+        # Keeps the drain open while the new request arrives.
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=8000,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        try:
+            await _wait_for_running_request(remote_server.url_for("metrics"))
+
+            # Signal only the engine, so that the frontend still accepts requests.
+            engine_core.send_signal(signal.SIGTERM)
+            with pytest.raises(openai.InternalServerError) as exc_info:
+                await client.completions.create(
+                    model=MODEL_NAME, prompt="Hello", max_tokens=1
+                )
+            assert exc_info.value.status_code == 503
+            assert not inflight_request.done()
+        finally:
+            # Disconnect, so that the server does not drain this request on exit.
+            inflight_request.cancel()
+            await asyncio.gather(inflight_request, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_multi_api_server_shutdown():
     """Verify shutdown works with multiple API servers."""
     server_args = [
@@ -667,13 +777,17 @@ async def test_multi_api_server_shutdown():
             _concurrent_request_loop(client, state, sigterm_sent, concurrency=8)
         )
 
-        await asyncio.sleep(0.5)
-
-        # Send SIGTERM to parent - should propagate to all children
-        proc.send_signal(signal.SIGTERM)
-        sigterm_sent.set()
-
         try:
+            # Drain can only complete requests the engine already admitted, so
+            # wait for the server to report one instead of guessing with a sleep.
+            admission_delay = await _wait_for_running_request(
+                remote_server.url_for("metrics")
+            )
+
+            # Send SIGTERM to parent - should propagate to all children
+            proc.send_signal(signal.SIGTERM)
+            sigterm_sent.set()
+
             await asyncio.wait_for(request_task, timeout=_SHUTDOWN_DETECTION_TIMEOUT)
         except TimeoutError:
             pass
@@ -682,6 +796,20 @@ async def test_multi_api_server_shutdown():
             if not request_task.done():
                 request_task.cancel()
             await asyncio.gather(request_task, return_exceptions=True)
+
+        # The wait timeout must complete in-flight requests through the API
+        # servers, exactly as in the single API server case above.
+        assert state.requests_after_sigterm > 0, (
+            f"Wait timeout should complete in-flight requests. "
+            f"admission_delay: {admission_delay:.3f}s, "
+            f"503: {state.got_503}, 500: {state.got_500}, "
+            f"conn_errors: {state.connection_errors}, errors: {state.errors}"
+        )
+        # server must stop accepting new requests (503, 500, or connection close)
+        assert state.got_503 or state.got_500 or state.connection_errors > 0, (
+            f"Server should stop accepting requests. "
+            f"completed: {state.requests_after_sigterm}, errors: {state.errors}"
+        )
 
         for _ in range(300):  # up to 30 seconds
             if proc.poll() is not None:

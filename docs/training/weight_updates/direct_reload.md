@@ -3,7 +3,15 @@
 Direct reload updates a running model's weights in place. It is the default
 (`VLLM_RELOAD_MODE=auto`), with or without `--weight-transfer-config`:
 weight-transfer updates and disk `reload_weights` calls both reload directly.
-Each update must cover the model's own checkpoint weights. A configuration
+Each update must cover the model's own checkpoint weights. With
+`--weight-transfer-config '{"allow_partial_updates": true}'`, an update may
+leave out whole linear and MoE layers (e.g. the frozen base weights of merged
+LoRA training): they keep their runtime weights and skip post-load processing.
+A layer must be sent whole or not at all, together with any layer it shares a
+parameter with, and padded weights must still be resent; otherwise the update
+raises. Level-2 sleep discards all weights, so it cannot be used between
+partial updates.
+A configuration
 direct reload refuses (see [Known Limitations](#known-limitations)) reloads
 layerwise instead (see [Layerwise (Re)loading](layerwise.md)) with a log
 saying why.
@@ -90,8 +98,7 @@ NVFP4A16 and MXFP4 checkpoints; see the case list for the rest.
 Family support assumes the quantization methods, kernels and parallel
 layouts that family was validated with. Other combinations are expected to
 work, except those below. Direct reload refuses configurations it knows it
-cannot handle, with the reason: `direct_reload_refusal`,
-`direct_reload_enabled` (LoRA), `_module_refusal` and
+cannot handle, with the reason: `direct_reload_refusal`, `_module_refusal` and
 `record_checkpoint_layout` (pre-processed weights) in
 [reload/direct.py](../../../vllm/model_executor/model_loader/reload/direct.py),
 and for load plans `check_plannable` in
@@ -104,7 +111,6 @@ Under `auto`, a refused configuration falls back to layerwise reload and logs
 | Feature | Weight offloading: `--cpu-offload-gb`, prefetch offloading, or any `offload_backend` other than `auto` | **Falls back** under `auto`; **refused at startup** under `direct` | |
 | Quantization | `--quantization torchao` | **Falls back** under `auto`; **refused at startup** under `direct` | |
 | Feature | Speculative `draft_lm_head_quantization` | **Falls back** under `auto`; **refused at startup** under `direct` | |
-| Feature | LoRA | **Falls back** under `auto` (**refused at startup** with `sharded_rdt`); not refused under `direct`, where a model with tied embeddings **raises at finish** | [#69036](https://github.com/vllm-project/vllm/pull/69036) |
 | Quantization | [Online quantization](#online-quantization) of a high-precision checkpoint | **Falls back** under `auto`; under `direct`, quantizes on load for the schemes listed there, **refused at model load** for the rest (gpt-oss included) | [#71471](https://github.com/vllm-project/vllm/pull/71471), [#70901](https://github.com/vllm-project/vllm/pull/70901) |
 | Quantization | `--quantization humming`, and INC checkpoints' 2, 3, 5, 6 and 7-bit layers on CUDA | **Falls back** under `auto`; **refused at model load** under `direct` | [#72626](https://github.com/vllm-project/vllm/pull/72626) |
 | Feature | `--load-format ipc_cache` (weights already in runtime layout) | **Falls back** in both modes | |
