@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
     MoRIIOAgentMetadata,
     MoRIIOError,
+    MoRIIOMode,
     RemoteAllocInfo,
     WriteTask,
 )
@@ -700,6 +701,39 @@ def _check_write(monkeypatch, model, producer_tp, consumer_tp, hma, layouts):
                 f"{mismatched} of {received.numel()} bytes of {layer.name} wrong "
                 f"on decode rank {consumer.tp_rank}"
             )
+
+
+@pytest.mark.parametrize(("producer_tp", "consumer_tp"), [(4, 2), (2, 1), (4, 1)])
+@pytest.mark.parametrize(
+    ("model", "refused"), [("mla_gqa_draft", True), ("mla_hybrid_gqa_draft", False)]
+)
+def test_fan_in_refusal_depends_on_dropped_drafter_heads(
+    monkeypatch, model, refused, producer_tp, consumer_tp
+):
+    """Fan-in of an MLA model writes each decode rank from one producer rank,
+    which would drop the other ranks' heads of a GQA drafter: refused. With
+    recurrent state every producer rank writes, on every pipeline stage, even
+    one holding none of it: accepted, and the data lands byte-exact."""
+    monkeypatch.setattr(
+        ssm_conv_transfer_utils, "is_conv_state_dim_first", lambda: True
+    )
+    heads, layers = MODELS[model]
+    state = _global_state(layers, heads)
+    for stage in (layers, [layer for layer in layers if layer.kind != "mamba"]):
+        for p in range(producer_tp):
+            worker = _build_rank(
+                model, p, producer_tp, KVCacheLayout.LBNHC, True, state, True, stage
+            ).worker
+            worker.is_producer, worker.mode = True, MoRIIOMode.WRITE
+            worker._transfer_layer_names = {layer.name for layer in stage}
+            if refused:
+                with pytest.raises(ValueError, match="cannot fan in"):
+                    worker._validate_write_fan_in(consumer_tp)
+            else:
+                worker._validate_write_fan_in(consumer_tp)
+    if not refused:
+        layouts = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        _check_write(monkeypatch, model, producer_tp, consumer_tp, True, layouts)
 
 
 # Pipeline stages of "mla_hybrid_gqa_draft", by layer index. The drafter
