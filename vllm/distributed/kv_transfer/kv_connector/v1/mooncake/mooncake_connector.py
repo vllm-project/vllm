@@ -143,7 +143,7 @@ from vllm.v1.request import RequestStatus
 
 from ..compression import BufferSpan, CompressedChunk
 from .compression.adapter import compression_enabled, create_chunk_io
-from .compression.tokens import suffix_token_counts
+from .compression.tokens import session_chunk_counts, suffix_token_counts
 from .session_ipc import (
     CompressChunkJob,
     ConsumerMetadata,
@@ -162,14 +162,6 @@ from .session_process import SessionProcess
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-
-
-def _compression_total_chunks(
-    logical_block_count: int, logical_blocks_per_chunk: int
-) -> int:
-    return (
-        (logical_block_count + logical_blocks_per_chunk - 1) // logical_blocks_per_chunk
-    ) * 2
 
 
 def _producer_session_metadata(
@@ -3100,15 +3092,15 @@ class MooncakeConnectorWorker:
 
     def _match_compression_blocks(
         self,
-        send_meta: SendBlockMeta,
+        local_block_ids: list[list[int]],
         remote_block_ids: list[list[int]],
     ) -> tuple[list[list[int]], list[list[int]]]:
         if not remote_block_ids:
-            remote_block_ids = [[] for _ in send_meta.local_block_ids]
+            remote_block_ids = [[] for _ in local_block_ids]
         local_result: list[list[int]] = []
         remote_result: list[list[int]] = []
         for group_index, (local_group, remote_group) in enumerate(
-            zip(send_meta.local_block_ids, remote_block_ids, strict=True)
+            zip(local_block_ids, remote_block_ids, strict=True)
         ):
             is_mamba = issubclass(
                 self.kv_cache_config.transfer_groups[group_index].manager_cls,
@@ -3174,60 +3166,49 @@ class MooncakeConnectorWorker:
             raise ValueError(
                 "Compressed Mooncake transport requires matching TP/PP topology"
             )
-        raw = not self.compression.config.pipeline
-        send_meta = SendBlockMeta(
-            p_req_id="",
-            transfer_id=job.transfer_id,
-            local_block_ids=job.local_block_ids,
-            ready=asyncio.Event(),
-            expire_time=float("inf"),
-            need_send=0,
-            sent=0,
-            sending=0,
-            num_tokens=job.num_tokens,
-        )
         local_ids, remote_ids = self._match_compression_blocks(
-            send_meta, metadata.req_blocks[job.d_req_id][1]
+            job.local_block_ids, metadata.req_blocks[job.d_req_id][1]
         )
-        if raw:
-            valid_tokens_by_group: dict[int, int] = {}
-        else:
-            assert send_meta.num_tokens is not None
-            valid_tokens_by_group = suffix_token_counts(
-                send_meta.num_tokens, remote_ids, self._compression_block_sizes()
-            )
+        block_sizes = self._compression_block_sizes()
+        logical_count, total_chunks = session_chunk_counts(
+            remote_ids, block_sizes, self.compression.config.logical_blocks_per_chunk
+        )
+        if total_chunks and job.num_tokens is None:
+            raise ValueError("Missing producer token count for compressed transfer")
+        valid_tokens_by_group = suffix_token_counts(
+            job.num_tokens or 0, remote_ids, block_sizes
+        )
         # Pair by layer before coalescing. A unified group may interleave
         # compressed full attention and uncompressed sliding-window layers.
         consumer = _TransferLayout.from_peer(metadata)
         producer = self._layout
-        if not raw:
-            encoded = {part.layer_name for part in self.compression.layout.layer_parts}
-            if (
-                not encoded <= producer.layers.keys()
-                or producer.layers.keys() != consumer.layers.keys()
-            ):
-                raise ValueError("Compressed KV layer sets differ between peers")
-            for src, dst in self._pair_layers(producer, consumer):
-                if src.group_index != dst.group_index:
-                    raise ValueError("Compressed KV group indices differ between peers")
-            # Exclude encoded layers from both layouts before constructing
-            # byte copies, including when multiple cache types share a group.
-            producer = replace(
-                producer,
-                layers={
-                    name: layer
-                    for name, layer in producer.layers.items()
-                    if name not in encoded
-                },
-            )
-            consumer = replace(
-                consumer,
-                layers={
-                    name: layer
-                    for name, layer in consumer.layers.items()
-                    if name not in encoded
-                },
-            )
+        encoded = {part.layer_name for part in self.compression.layout.layer_parts}
+        if (
+            not encoded <= producer.layers.keys()
+            or producer.layers.keys() != consumer.layers.keys()
+        ):
+            raise ValueError("Compressed KV layer sets differ between peers")
+        for src, dst in self._pair_layers(producer, consumer):
+            if src.group_index != dst.group_index:
+                raise ValueError("Compressed KV group indices differ between peers")
+        # Exclude encoded layers from both layouts before constructing
+        # byte copies, including when multiple cache types share a group.
+        producer = replace(
+            producer,
+            layers={
+                name: layer
+                for name, layer in producer.layers.items()
+                if name not in encoded
+            },
+        )
+        consumer = replace(
+            consumer,
+            layers={
+                name: layer
+                for name, layer in consumer.layers.items()
+                if name not in encoded
+            },
+        )
         plan = self._plan_layer_copies(producer, consumer)
         src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = plan_transfer_descriptors(
             [TransferRequest(job.d_req_id, local_ids, remote_ids)], plan
@@ -3239,19 +3220,6 @@ class MooncakeConnectorWorker:
             error = self._send_blocks(remote_session, src_ptrs, dst_ptrs, lengths)
             if error is not None:
                 raise RuntimeError(f"Mooncake raw transfer failed: {error}")
-        if raw:
-            logical_count = 0
-        else:
-            logical_count = len(
-                remote_ids[next(iter(self.compression.fa_group_indices))]
-            )
-        total_chunks = (
-            _compression_total_chunks(
-                logical_count, self.compression.config.logical_blocks_per_chunk
-            )
-            if not raw
-            else 0
-        )
         return JobDone(
             job_id=job.job_id,
             logical_block_count=logical_count,

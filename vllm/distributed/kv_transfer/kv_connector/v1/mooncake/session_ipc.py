@@ -35,16 +35,6 @@ def validate_session_process_mode() -> None:
         )
 
 
-def handshake_target_ranks(
-    tp_rank: int, tp_size: int, remote_tp_size: int
-) -> list[int]:
-    """Remote TP ranks this local rank pairs with (DCP size 1)."""
-    if tp_size >= remote_tp_size:
-        return [tp_rank // (tp_size // remote_tp_size)]
-    ratio = remote_tp_size // tp_size
-    return [tp_rank * ratio + index for index in range(ratio)]
-
-
 class InitMessage(msgspec.Struct, tag=True):  # type: ignore[call-arg]
     """One-time engine to helper configuration."""
 

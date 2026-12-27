@@ -112,7 +112,7 @@ def producer_session(make_service):
         service._loop = asyncio.get_running_loop()
         service._abort_timeout = 0.1
         state = _SendState("t", p_req_id="p", ready=True)
-        state.sending = state.need_send = 1
+        state.sending = True
         service._send_meta["t"] = state
         session = _ProducerSession(
             identity=b"peer",
@@ -345,7 +345,40 @@ async def test_incompatible_peer_is_rejected_before_engine_job(
     )
     assert error in response.error
     assert not service._producer_sessions and not service._pending_jobs
-    assert state.sending == state.sent == 0
+    assert not state.sending
+
+
+@pytest.mark.asyncio
+async def test_nonempty_pull_rejects_zero_chunk_reply(receiver_peer):
+    service, router, address = receiver_peer
+
+    async def producer():
+        identity, _ = await router.recv_multipart()
+        await router.send_multipart(
+            [identity, _ENC.encode(CompressionSessionOpened(0, 0))]
+        )
+        identity, data = await router.recv_multipart()
+        abort = _REQ_DEC.decode(data)
+        assert isinstance(abort, CompressionAbort)
+        await router.send_multipart(
+            [
+                identity,
+                _ENC.encode(
+                    CompressionAbortAck(abort.transfer_id, abort.d_req_id, abort.nonce)
+                ),
+            ]
+        )
+
+    task = asyncio.create_task(producer())
+    try:
+        request = ipc.ConsumerRequest("d", "t", [[3]], 16, "p", "unused")
+        assert await asyncio.wait_for(
+            service._run_consumer_session(address, request), 2
+        ) == {3}
+        await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -498,7 +531,7 @@ async def test_helper_empty_pull_only_releases_producer(
 
     service = make_service(sender=False)
     monkeypatch.setattr(service, "_ensure_remote_agent", AsyncMock())
-    monkeypatch.setattr(service, "_handshake_worker_addrs", lambda engine: ["peer"])
+    monkeypatch.setattr(service, "_handshake_worker_addr", lambda engine: "peer")
     transfer = AsyncMock(return_value=set())
     monkeypatch.setattr(service, "_run_consumer_session", transfer)
     completions: list[ipc.RecvDone] = []
@@ -685,7 +718,7 @@ async def test_consumer_cancellation_aborts_before_reusing_slot(
         identity, _ = await router.recv_multipart()
         if not during_open:
             await router.send_multipart(
-                [identity, _ENC.encode(CompressionSessionOpened(1, 1))]
+                [identity, _ENC.encode(CompressionSessionOpened(1, 2))]
             )
             _, data = await router.recv_multipart()
             assert isinstance(_REQ_DEC.decode(data), CompressionChunkPull)
@@ -696,7 +729,7 @@ async def test_consumer_cancellation_aborts_before_reusing_slot(
         abort_seen.set()
         await allow_ack.wait()
         queued = (
-            CompressionSessionOpened(1, 1) if during_open else CompressionChunkReady(0)
+            CompressionSessionOpened(1, 2) if during_open else CompressionChunkReady(0)
         )
         await router.send_multipart([identity, _ENC.encode(queued)])
         if not acknowledged:
@@ -768,12 +801,12 @@ async def test_cancelled_open_retains_source_until_engine_write_finishes(make_se
     task.cancel()
     await asyncio.sleep(0)
     assert not task.done()
-    assert state.sending == 1
+    assert state.sending
     assert not completions
     service._on_engine_message(ipc.JobDone(job_id=jobs[0].job_id))
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
-    assert state.sending == 0
+    assert not state.sending
     assert len(completions) == 1
     assert service._fatal_error is None
 
@@ -800,6 +833,61 @@ async def test_duplicate_open_cannot_overwrite_pending_session(make_service):
         await asyncio.gather(first, return_exceptions=True)
     assert not service._opening_sessions
     assert not service._send_meta
+
+
+@pytest.mark.asyncio
+async def test_duplicate_open_with_new_identity_cannot_claim_source(make_service):
+    service = make_service()
+    service._loop = asyncio.get_running_loop()
+    state = _SendState("t", p_req_id="p", ready=True)
+    service._send_meta["t"] = state
+    jobs = []
+
+    async def submit(job):
+        jobs.append(job)
+        return ipc.JobDone(job_id=job.job_id, total_chunks=2)
+
+    service._submit = submit
+    request = _open_message()
+    opened = await service._open_producer_session(b"first", request)
+    assert opened.error is None
+    duplicate = await service._open_producer_session(b"second", request)
+    assert duplicate.error is not None
+    assert state.sending
+    assert len(jobs) == 1
+
+
+@pytest.mark.asyncio
+async def test_dropped_source_is_not_read_after_waiting_for_ready(make_service):
+    service = make_service()
+    service._loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    original_wait = service._wait_ready
+
+    async def wait_ready(state, operation_key):
+        started.set()
+        await original_wait(state, operation_key)
+
+    service._wait_ready = wait_ready
+    jobs = []
+
+    async def submit(job):
+        jobs.append(job)
+        return ipc.JobDone(job_id=job.job_id)
+
+    service._submit = submit
+    request = _open_message()
+    task = asyncio.create_task(service._open_producer_session(b"peer", request))
+    await started.wait()
+    service._apply_producer_metadata(
+        ipc.ProducerMetadata(
+            announced=[ipc.ProducerAnnouncement("p", "t", [[7]], 16)],
+            dropped=["t"],
+        )
+    )
+    opened = await asyncio.wait_for(task, 1)
+    assert opened.error is not None
+    assert not jobs
 
 
 @pytest.mark.parametrize("chunk_id", range(6))

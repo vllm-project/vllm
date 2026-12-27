@@ -45,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.compression.protocol 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.compression.tokens import (
     chunk_token_counts,
     chunk_window,
+    session_chunk_counts,
     suffix_token_counts,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.session_ipc import (
@@ -67,7 +68,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.session_ipc import (
     ProducerMetadata,
     RecvDone,
     Stopped,
-    handshake_target_ranks,
 )
 from vllm.logger import init_logger
 
@@ -94,9 +94,7 @@ class _SendState:
     ready: bool = False
     event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     expire_time: float = float("inf")
-    need_send: int = 0
-    sent: int = 0
-    sending: int = 0
+    sending: bool = False
 
     def __post_init__(self):
         if self.ready:
@@ -158,6 +156,7 @@ class _SessionService:
 
         # Producer state
         self._send_meta: dict[str, _SendState] = {}
+        self._retired_sends: dict[str, float] = {}
         self._sender_slots: asyncio.Queue[int] | None = None
         self._closed: dict[tuple[str, str, str], float] = {}
         self._operations: dict[tuple[str, str, str], set[asyncio.Task]] = {}
@@ -167,7 +166,6 @@ class _SessionService:
         # Consumer state
         self._receiver_slots: asyncio.Queue[int] | None = None
         self._agents: dict[str, dict[int, dict[int, str]]] = {}
-        self._remote_tp_sizes: dict[str, int] = {}
         self._bootstrap_pending: dict[str, asyncio.Event] = {}
 
     # ------------------------------------------------------------------
@@ -305,6 +303,9 @@ class _SessionService:
 
     def _apply_producer_metadata(self, message: ProducerMetadata) -> None:
         for announcement in message.announced:
+            if announcement.transfer_id in self._retired_sends:
+                self._fail_worker("Producer announced a retired transfer")
+                return
             state = self._send_meta.get(announcement.transfer_id)
             if state is None:
                 state = _SendState(announcement.transfer_id)
@@ -316,6 +317,8 @@ class _SessionService:
             state.ready = True
             state.event.set()
         for published in message.published:
+            if published.transfer_id in self._retired_sends:
+                continue
             state = self._send_meta.get(published.transfer_id)
             if state is None:
                 self._send_meta[published.transfer_id] = _SendState(
@@ -324,7 +327,19 @@ class _SessionService:
             elif not state.p_req_id:
                 state.p_req_id = published.p_req_id
         for transfer_id in message.dropped:
-            self._send_meta.pop(transfer_id, None)
+            state = self._send_meta.get(transfer_id)
+            if state is not None and state.sending:
+                self._fail_worker("Producer dropped an active compression transfer")
+                return
+            self._retire_send(transfer_id)
+
+    def _retire_send(self, transfer_id: str) -> None:
+        self._retired_sends[transfer_id] = time.monotonic() + max(
+            self._abort_timeout, _PENDING_REQ_EXPIRY_S
+        )
+        state = self._send_meta.pop(transfer_id, None)
+        if state is not None:
+            state.event.set()
 
     async def _start_producer(self) -> None:
         assert self._zmq is not None
@@ -402,10 +417,6 @@ class _SessionService:
         else:
             req_id, transfer_id = request.d_req_id, request.transfer_id
         operation_key = (transfer_id, req_id, request.nonce)
-        now = time.monotonic()
-        self._closed = {
-            key: expiry for key, expiry in self._closed.items() if expiry > now
-        }
         task = asyncio.create_task(self._handle_producer_request(identity, request))
         if not isinstance(request, CompressionAbort):
             self._operations.setdefault(operation_key, set()).add(task)
@@ -439,7 +450,10 @@ class _SessionService:
     ) -> None:
         deadline = time.monotonic() + self._abort_timeout
         while not state.ready:
-            if operation_key in self._closed:
+            if (
+                operation_key in self._closed
+                or self._send_meta.get(state.transfer_id) is not state
+            ):
                 raise ValueError("Session aborted before producer became ready.")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -478,6 +492,8 @@ class _SessionService:
             iter(metadata.req_blocks.items())
         )
         operation_key = (transfer_id, d_req_id, request.nonce)
+        if transfer_id in self._retired_sends:
+            return CompressionSessionOpened(0, 0, error="Producer transfer retired")
         state = self._send_meta.get(transfer_id)
         created = False
         if state is None:
@@ -493,18 +509,23 @@ class _SessionService:
                 raise ValueError(
                     "Compressed transport requires matching TP/PP topology."
                 )
-            remote_tp_ranks = handshake_target_ranks(
-                self._init.tp_rank, self._init.tp_size, metadata.remote_tp_size
-            )
-            if metadata.remote_tp_rank not in remote_tp_ranks:
-                raise ValueError("Consumer TP rank is not paired with this producer.")
+            if (
+                metadata.remote_tp_rank != self._init.tp_rank
+                or metadata.remote_pp_rank != self._init.pp_rank
+            ):
+                raise ValueError("Consumer rank is not paired with this producer.")
             await self._wait_ready(state, operation_key)
-            state.sending += 1
+            # Only one decode rank pairs with this worker. Recheck the source
+            # after awaiting readiness; abort or expiry can retire it meanwhile.
+            if (
+                operation_key in self._closed
+                or self._send_meta.get(transfer_id) is not state
+                or state.expire_time <= time.monotonic()
+                or state.sending
+            ):
+                raise ValueError("Producer transfer is retired or already claimed")
+            state.sending = True
             send_target_claimed = True
-            if not state.need_send:
-                state.need_send = len(remote_tp_ranks)
-            if operation_key in self._closed:
-                raise ValueError("Session was aborted before KV transfer.")
             job = OpenProducerJob(
                 job_id=self._alloc_job(),
                 transfer_id=transfer_id,
@@ -551,7 +572,7 @@ class _SessionService:
                 and self._send_meta.get(transfer_id) is state
                 and not state.ready
                 and not state.p_req_id
-                and state.sending == 0
+                and not state.sending
             ):
                 self._send_meta.pop(transfer_id, None)
             if isinstance(exc, asyncio.CancelledError):
@@ -694,13 +715,12 @@ class _SessionService:
         self._finish_send_meta(session.send_state)
 
     def _finish_send_meta(self, state: _SendState) -> None:
-        state.sending -= 1
-        state.sent += 1
-        if (
-            state.sent == state.need_send
-            and self._send_meta.pop(state.transfer_id, None) is not None
-        ):
-            self._to_engine(FinalEvent(kind="sending", req_id=state.p_req_id))
+        if self._send_meta.get(state.transfer_id) is not state:
+            self._fail_worker("Producer source ownership changed during transfer")
+            return
+        state.sending = False
+        self._retire_send(state.transfer_id)
+        self._to_engine(FinalEvent(kind="sending", req_id=state.p_req_id))
 
     def _discard_producer_session(
         self, key: tuple[bytes, str, str], session: _ProducerSession
@@ -709,10 +729,7 @@ class _SessionService:
             return
         if self._producer_sessions.pop(key, None) is not session:
             return
-        if session.state in ("CANCELLED", "FAILED"):
-            self._finish_send_meta(session.send_state)
-        else:
-            session.send_state.sending -= 1
+        self._finish_send_meta(session.send_state)
 
     async def _abort_producer(
         self, identity: bytes, request: CompressionAbort
@@ -781,6 +798,14 @@ class _SessionService:
         while not self._stopping:
             await asyncio.sleep(_SWEEP_INTERVAL_S)
             now = time.monotonic()
+            self._closed = {
+                key: expiry for key, expiry in self._closed.items() if expiry > now
+            }
+            self._retired_sends = {
+                key: expiry
+                for key, expiry in self._retired_sends.items()
+                if expiry > now
+            }
             for key, session in tuple(self._producer_sessions.items()):
                 if (
                     session.inflight_chunks == 0
@@ -792,7 +817,7 @@ class _SessionService:
                     session.state = "CANCELLED"
                     self._discard_producer_session(key, session)
             for transfer_id, state in list(self._send_meta.items()):
-                if state.p_req_id and state.expire_time < now and state.sending == 0:
+                if state.p_req_id and state.expire_time < now and not state.sending:
                     logger.warning(
                         "Session helper: request %s timed out without being sent; "
                         "freeing producer blocks.",
@@ -801,7 +826,7 @@ class _SessionService:
                     self._to_engine(
                         FinalEvent(kind="sending_expired", req_id=state.p_req_id)
                     )
-                    self._send_meta.pop(transfer_id, None)
+                    self._retire_send(transfer_id)
 
     # ------------------------------------------------------------------
     # Consumer
@@ -813,24 +838,8 @@ class _SessionService:
             await self._ensure_remote_agent(
                 request.remote_engine_id, request.remote_bootstrap_addr
             )
-            worker_addrs = self._handshake_worker_addrs(request.remote_engine_id)
-            if not worker_addrs:
-                raise RuntimeError(
-                    f"No Mooncake worker addresses for engine "
-                    f"{request.remote_engine_id}"
-                )
-            results = await asyncio.gather(
-                *(
-                    self._run_consumer_session(worker_addr, request)
-                    for worker_addr in worker_addrs
-                ),
-                return_exceptions=True,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    failed.update(self._all_blocks(request.local_block_ids))
-                else:
-                    failed.update(result)
+            worker_addr = self._handshake_worker_addr(request.remote_engine_id)
+            failed = await self._run_consumer_session(worker_addr, request)
         except (Exception, asyncio.CancelledError):
             logger.exception(
                 "Session helper receive failed: d_req_id=%s transfer_id=%s",
@@ -887,7 +896,6 @@ class _SessionService:
                     }
                     for tp_rank, tp_entry in dp_entry["worker_addr"].items()
                 }
-                self._remote_tp_sizes[engine_id] = len(dp_entry["worker_addr"])
         except Exception:
             logger.exception(
                 "Session helper failed to query bootstrap server %s",
@@ -897,24 +905,17 @@ class _SessionService:
             event.set()
             self._bootstrap_pending.pop(bootstrap_addr, None)
 
-    def _handshake_worker_addrs(self, engine_id: str) -> list[str]:
-        remote_tp_ranks = handshake_target_ranks(
-            self._init.tp_rank,
-            self._init.tp_size,
-            self._remote_tp_sizes[engine_id],
-        )
-        worker_addrs: list[str] = []
-        for remote_tp_rank in remote_tp_ranks:
-            pp_to_addr = self._agents[engine_id][remote_tp_rank]
-            if (
-                self._init.pp_size == len(pp_to_addr)
-                and self._init.pp_rank in pp_to_addr
-            ):
-                pp_ranks = [self._init.pp_rank]
-            else:
-                pp_ranks = sorted(pp_to_addr)
-            worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
-        return worker_addrs
+    def _handshake_worker_addr(self, engine_id: str) -> str:
+        tp_to_pp = self._agents[engine_id]
+        if len(tp_to_pp) != self._init.tp_size:
+            raise ValueError("Compressed transport requires matching TP size")
+        pp_to_addr = tp_to_pp.get(self._init.tp_rank, {})
+        if (
+            len(pp_to_addr) != self._init.pp_size
+            or self._init.pp_rank not in pp_to_addr
+        ):
+            raise ValueError("Compressed transport requires matching PP stages")
+        return pp_to_addr[self._init.pp_rank]
 
     async def _run_consumer_session(
         self, worker_addr: str, request: ConsumerRequest
@@ -937,6 +938,7 @@ class _SessionService:
             physical_blocks_per_group=self._init.physical_blocks_per_group,
             requires_draft_context_kv=self._init.requires_draft_context_kv,
             remote_pp_size=self._init.pp_size,
+            remote_pp_rank=self._init.pp_rank,
         )
         open_request = CompressionSessionOpen(
             metadata=metadata, nonce=nonce, profile=self._init.compression_profile
@@ -970,6 +972,15 @@ class _SessionService:
                 raise RuntimeError("Mooncake compression profile mismatch")
             logical_block_count = opened.logical_block_count
             total_chunks = opened.total_chunks
+            expected = session_chunk_counts(
+                request.local_block_ids,
+                self._init.fa_group_block_sizes,
+                self._init.logical_blocks_per_chunk,
+            )
+            if (logical_block_count, total_chunks) != expected:
+                raise ValueError(
+                    "Peer compression session does not cover requested pages"
+                )
 
             if total_chunks:
                 assert request.num_tokens is not None
