@@ -307,6 +307,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
+from vllm.v1.attention.ops.octave_mla import row_bytes as octave3_row_bytes
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
@@ -1711,6 +1712,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.qk_nope_head_dim,
             self.v_head_dim,
         )
+        if self.kv_cache_dtype == "octave3_mla":
+            # The cache holds the latent rotated by R; absorbing R here
+            # (W' = R^T W over the latent dim) makes q and the attention
+            # output live in that space with no per-step rotation.
+            from vllm.v1.attention.ops.octave_mla import fold_rotation
+
+            W_UK, W_UV = fold_rotation(W_UK), fold_rotation(W_UV)
 
         # If kv_b_proj_weight is unquantized, quantize it to mxfp4 if supported
         if self.is_aiter_triton_fp4_bmm_enabled:
@@ -1830,6 +1838,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             state_content_bytes=(
                 mxfp4_row_bytes(self.head_size)
                 if self.kv_cache_dtype == "mxfp4_mla"
+                else octave3_row_bytes(self.head_size)
+                if self.kv_cache_dtype == "octave3_mla"
                 else cast(MLAAttentionImpl, self.impl).get_fp8_ds_mla_row_bytes()
                 if self.kv_cache_dtype == "fp8_ds_mla"
                 else DS_MLA_STATE_CONTENT_BYTES.get(self.kv_cache_dtype)
