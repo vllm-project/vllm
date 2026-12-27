@@ -8484,6 +8484,44 @@ async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer
     assert_eq!(json["error"]["param"], "features");
 }
 
+/// Normalized pixels from a producer without `--mm-device-do-normalize` are refused
+/// where the engine would normalize them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_normalized_pixels_with_mm_device_do_normalize() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-normalized-pixels",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                Default::default(),
+                true,
+                &Default::default(),
+            ),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
+    let message = json["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("the engine runs with mm_device_do_normalize=true"),
+        "{message}"
+    );
+}
+
 /// A client `uuid` spelled like another item's content hash gets a different
 /// cache key, so it cannot hit that item's engine cache entries.
 #[tokio::test]

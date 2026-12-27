@@ -1289,7 +1289,8 @@ impl MultimodalModelInfo {
     }
 
     /// Validate inline storage, batching, and placeholder ranges, then check
-    /// this model's supported modalities and item-count limits.
+    /// this model's supported modalities, their pixel form, and item-count
+    /// limits.
     ///
     /// `prompt_len` must include all expanded multimodal placeholders.
     pub(crate) fn prepare_preprocessed(
@@ -1299,14 +1300,13 @@ impl MultimodalModelInfo {
     ) -> Result<MmFeatures> {
         preprocessed::validate_features(&mut features, prompt_len)?;
         for feature in &features {
-            let supported = match feature.modality {
-                MmModality::Image => self.image.is_some(),
-                MmModality::Video => self.video.is_some(),
-                MmModality::Audio => self.audio.is_some(),
+            let spec = match feature.modality {
+                MmModality::Image => self.image.as_ref().map(|support| &support.spec),
+                MmModality::Video => self.video.as_ref().map(|support| &support.spec),
+                MmModality::Audio => self.audio.as_ref().map(|support| &support.spec),
             };
-            if !supported {
-                return Err(self.unsupported_modality(feature.modality));
-            }
+            let spec = spec.ok_or_else(|| self.unsupported_modality(feature.modality))?;
+            preprocessed::validate_pixels(feature, spec.primary_key(), spec.raw_pixels)?;
         }
         self.validate_modality_limits(features.iter().map(|feature| feature.modality))?;
         Ok(features)

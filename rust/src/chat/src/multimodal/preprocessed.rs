@@ -57,6 +57,26 @@ fn validate_placeholder_range(
     Ok(())
 }
 
+/// Validate that the encoder input under `primary_key` is in the form the engine
+/// takes: raw `uint8` pixels, or floats that are already normalized.
+pub(super) fn validate_pixels(
+    feature: &MmFeatureSpec,
+    primary_key: &str,
+    raw_pixels: bool,
+) -> Result<()> {
+    let elem = feature.data.as_ref().and_then(|data| data.get(primary_key));
+    if let Some(MmKwargValue::Tensor(tensor)) = elem.and_then(|elem| elem.data.as_ref())
+        && (tensor.dtype == TensorDtype::U8) != raw_pixels
+    {
+        bail_invalid_preprocessed_multimodal!(
+            "`{primary_key}` is {}, but the engine runs with mm_device_do_normalize={raw_pixels}; \
+             preprocess with the same setting",
+            tensor.dtype
+        );
+    }
+    Ok(())
+}
+
 /// Validate inline storage, placeholder ranges, and batching compatibility,
 /// then stably sort features by their prompt offsets.
 /// Encoder cache identifiers are supplied by the producer, which must bind

@@ -38,7 +38,6 @@ use vllm_engine_core_client::mock_engine::{
     MockEngineConfig, connect_to_bootstrapped_frontend, default_ready_response,
 };
 use vllm_engine_core_client::protocol::decode_value;
-use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{
     EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
 };
@@ -1852,11 +1851,9 @@ async fn generate_forwards_preprocessed_multimodal_features() {
         let kwargs = BTreeMap::from([(
             "pixel_values".to_string(),
             MmFieldElem {
-                data: Some(MmKwargValue::Tensor(WireTensor::from_raw(
-                    TensorDtype::U8,
-                    vec![3],
-                    vec![1, 2, 3],
-                ))),
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_f32(vec![3], vec![1.0, 2.0, 3.0]).unwrap(),
+                )),
                 field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
             },
         )]);
@@ -1942,11 +1939,9 @@ fn preprocessed_grpc_media(
     let kwargs = BTreeMap::from([(
         "pixel_values".to_string(),
         MmFieldElem {
-            data: Some(MmKwargValue::Tensor(WireTensor::from_raw(
-                TensorDtype::U8,
-                vec![1],
-                vec![1],
-            ))),
+            data: Some(MmKwargValue::Tensor(
+                WireTensor::from_f32(vec![1], vec![1.0]).unwrap(),
+            )),
             field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
         },
     )]);
