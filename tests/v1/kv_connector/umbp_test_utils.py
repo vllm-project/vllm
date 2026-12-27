@@ -1,20 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU byte-copy runtime for UMBP connector contract tests."""
+"""Shared fixtures for UMBP connector tests.
 
+Configs, request and scheduler-output builders, fake runtime handles, a CPU
+byte-copy runtime, and a `umbp_standalone_server` launcher.
+"""
+
+import contextlib
 import ctypes
+import math
+import multiprocessing as mp
+import os
+import signal
+import subprocess
 import threading
-from collections.abc import Sequence
+import traceback
+from collections.abc import Callable, Generator, Iterable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockTransferPlan,
     KVLayoutDescriptor,
     RankTopology,
+    StoreEventResult,
     TransferJobState,
     TransferJobStatus,
+    UMBPConnectorWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
     IUMBPRuntime,
@@ -24,13 +40,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
     UMBPRuntimeFactory,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
     MambaSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput
 
 
 class _EmbeddedStore:
@@ -225,6 +243,86 @@ class MemoryRuntime(IUMBPRuntime):
         del namespace
         return _MemoryWorkerHandle(self._store, topology, layout)
 
+    def evict_all(self) -> None:
+        self._store.clear()
+
+
+def mori_has_umbp() -> bool:
+    try:
+        from mori.cpp import UMBPClient  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@dataclass(slots=True)
+class StandaloneServer:
+    address: str
+    process: subprocess.Popen
+
+    def kill(self) -> None:
+        self.process.kill()
+        self.process.wait(10)
+
+
+@contextlib.contextmanager
+def standalone_server(
+    log_dir: Path, socket_dir: str, capacity_bytes: int
+) -> Generator[StandaloneServer]:
+    """Run a `umbp_standalone_server` with a DRAM pool of `capacity_bytes`."""
+    import mori
+
+    binary = Path(mori.__file__).with_name("umbp_standalone_server")
+    assert binary.is_file(), f"MORI was built without UMBP: no {binary}"
+    address = f"unix://{socket_dir}/umbp.grpc.sock"
+    env = dict(
+        os.environ,
+        UMBP_STANDALONE_ADDRESS=address,
+        UMBP_DRAM_CAPACITY=str(capacity_bytes),
+    )
+    with open(log_dir / "server.log", "w") as log:
+        process = subprocess.Popen(
+            [binary], env=env, stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            yield StandaloneServer(address, process)
+        finally:
+            process.send_signal(signal.SIGCONT)
+            process.terminate()
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(10)
+
+
+def _report(errors, target: Callable, *args) -> None:
+    try:
+        target(*args)
+    except BaseException:
+        errors.put(traceback.format_exc())
+        raise
+    errors.put(None)
+
+
+def run_in_new_process(target: Callable, *args, timeout: float = 120) -> None:
+    """Run target in a fresh interpreter that must finish and exit cleanly."""
+    context = mp.get_context("spawn")
+    errors = context.Queue()
+    process = context.Process(target=_report, args=(errors, target, *args))
+    process.start()
+    try:
+        error = errors.get(timeout=timeout)
+        assert error is None, error
+        process.join(30)
+        assert process.exitcode == 0, "process did not exit after its work"
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(10)
+        errors.close()
+        errors.join_thread()
+
 
 def install_memory_runtime(monkeypatch):
     """Share one isolated store across the connectors created by a test."""
@@ -247,7 +345,7 @@ def handshake(scheduler_connector, worker_connector) -> None:
 
 
 def _kv_cache_config() -> KVCacheConfig:
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
     return KVCacheConfig(
@@ -260,27 +358,48 @@ def _kv_cache_config() -> KVCacheConfig:
                 block_stride=1024,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(["layer1", "layer2"], spec)],
+        kv_cache_groups=[new_kv_cache_group(["layer1", "layer2"], spec)],
     )
 
 
 def _hybrid_kv_cache_config() -> KVCacheConfig:
-    full = FullAttentionSpec(
+    full = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
-    mamba = MambaSpec(
-        block_size=16,
-        shapes=((4,),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    mamba = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
     )
     return KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["attention"], full),
-            KVCacheGroupSpec(["mamba"], mamba),
+            new_kv_cache_group(["attention"], full),
+            new_kv_cache_group(["mamba"], mamba),
         ],
+    )
+
+
+def make_kv_cache_manager(
+    kv_cache_config: KVCacheConfig | None = None,
+    *,
+    num_gpu_blocks: int | None = None,
+    hash_block_size: int = 16,
+    scheduler_block_size: int | None = None,
+    enable_kv_cache_events: bool = False,
+) -> KVCacheManager:
+    cfg = kv_cache_config or _kv_cache_config()
+    if num_gpu_blocks is not None and cfg.num_blocks != num_gpu_blocks:
+        cfg = replace(cfg, num_blocks=num_gpu_blocks)
+    if scheduler_block_size is None:
+        scheduler_block_size = math.lcm(*(g.block_size for g in cfg.kv_cache_groups))
+    return KVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=max(1024, scheduler_block_size * cfg.num_blocks),
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        enable_caching=True,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
 
 
@@ -296,6 +415,8 @@ def _vllm_config(
     parallel.update(parallel_overrides)
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
+            kv_connector="UMBPStoreConnector",
+            kv_connector_module_path=None,
             kv_connector_extra_config=extra,
         ),
         cache_config=SimpleNamespace(
@@ -313,6 +434,7 @@ def _vllm_config(
         kv_events_config=None,
         max_in_flight_tokens=64,
         num_prefill_lookahead_tokens=0,
+        num_hash_lookahead_tokens=0,
         parallel_config=SimpleNamespace(**parallel),
     )
 
@@ -332,6 +454,7 @@ def make_request(request_id: str = "req", **overrides) -> SimpleNamespace:
         "block_ids": ([1, 2],),
         "prompt_token_ids": list(range(num_prompt_tokens)),
         "all_token_ids": list(range(num_tokens)),
+        "kv_transfer_params": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -356,6 +479,31 @@ def make_scheduler_output(
         ),
         num_scheduled_tokens=dict(scheduled_tokens or {}),
         kv_connector_block_state=block_state,
+        new_block_ids_to_zero=None,
+    )
+
+
+def complete_store(
+    scheduler,
+    event_id: int,
+    workers: int = 1,
+    failed: Iterable[tuple[int, bytes]] = (),
+) -> None:
+    """Report store event `event_id` done by `workers` workers.
+
+    Args:
+        scheduler: The `UMBPStoreConnectorScheduler` that planned the store.
+        event_id: The `store_event` of the step's connector metadata.
+        workers: How many workers report the event in this output.
+        failed: `(group_id, block_hash)` objects that failed to store.
+
+    """
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=UMBPConnectorWorkerMetadata(
+                store_events={event_id: StoreEventResult(workers, set(failed))}
+            )
+        )
     )
 
 

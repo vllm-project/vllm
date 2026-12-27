@@ -37,6 +37,8 @@ class KimiK3Parser(DelegatingParser):
             return super().parse(
                 model_output, request, enable_auto_tools, model_output_token_ids
             )
+        # Channel markers are structural only as special tokens; pass the ids
+        # so reasoning that quotes one as text is not split there.
         self._initialize_history_tool_call_cnt(request)
         reasoning, content = reasoning_parser.extract_reasoning(
             model_output, request, model_output_token_ids
@@ -113,13 +115,6 @@ class KimiK3Parser(DelegatingParser):
         if delta_message is not None:
             delta_message.tool_calls = []
         return delta_message, False
-
-    def _is_reasoning_end_streaming(
-        self, input_ids: list[int], delta_ids: list[int]
-    ) -> bool:
-        if isinstance(self._reasoning_parser, KimiK3ReasoningParser):
-            return self._reasoning_parser.is_streaming_transition_ready(input_ids)
-        return super()._is_reasoning_end_streaming(input_ids, delta_ids)
 
     def parse_delta(
         self,

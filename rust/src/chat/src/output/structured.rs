@@ -10,17 +10,14 @@
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
-use vllm_llm::RequestTimestamps;
-use vllm_text::DecodedLogprobs;
+use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs};
 
 use super::{AssistantEvent, AssistantEventStream};
+use crate::Result;
 use crate::error::Error;
 use crate::event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantToolCall, ChatEvent,
-    ChatTokenUsage,
 };
-use crate::{FinishReason, Result};
 
 /// One currently open assistant text-like block being assembled from streamed
 /// deltas.
@@ -84,11 +81,12 @@ impl StructuredEventState {
         &mut self,
         kind: AssistantBlockKind,
         delta: String,
-        token_count: Option<usize>,
+        token_count: usize,
+        logprobs: Vec<DecodedPositionLogprobs>,
     ) -> Result<Vec<ChatEvent>> {
         let mut events = Vec::new();
         self.close_open_tool_call(&mut events);
-        self.push_text_delta(kind, delta, token_count, &mut events);
+        self.push_text_delta(kind, delta, token_count, logprobs, &mut events);
         Ok(events)
     }
 
@@ -148,29 +146,12 @@ impl StructuredEventState {
         Ok(events)
     }
 
-    /// Close any open block and emit the terminal `Done` event.
-    fn finish(
-        &mut self,
-        usage: ChatTokenUsage,
-        timestamps: RequestTimestamps,
-        spec_decode_metrics: Option<RequestSpecDecodeMetrics>,
-        finish_reason: FinishReason,
-        kv_transfer_params: Option<Box<serde_json::Value>>,
-        ec_transfer_params: Option<Box<serde_json::Value>>,
-    ) -> Result<Vec<ChatEvent>> {
+    /// Close any open block before the terminal `Done` event.
+    fn close_open_blocks(&mut self) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         self.close_open_text_block(&mut events);
         self.close_open_tool_call(&mut events);
-        events.push(ChatEvent::Done {
-            message: self.message.clone(),
-            usage,
-            timestamps,
-            spec_decode_metrics,
-            finish_reason,
-            kv_transfer_params,
-            ec_transfer_params,
-        });
-        Ok(events)
+        events
     }
 
     /// Append one semantic text delta to the current block, or open a new block
@@ -179,7 +160,8 @@ impl StructuredEventState {
         &mut self,
         kind: AssistantBlockKind,
         delta: String,
-        token_count: Option<usize>,
+        token_count: usize,
+        logprobs: Vec<DecodedPositionLogprobs>,
         events: &mut Vec<ChatEvent>,
     ) {
         if delta.is_empty() {
@@ -195,6 +177,7 @@ impl StructuredEventState {
                     kind,
                     delta,
                     token_count,
+                    logprobs,
                 });
             }
             // Otherwise, close the currently open block (if any) and start a
@@ -213,6 +196,7 @@ impl StructuredEventState {
                     kind,
                     delta,
                     token_count,
+                    logprobs,
                 });
             }
         }
@@ -225,8 +209,9 @@ impl StructuredEventState {
         };
 
         let block = match open_block.kind {
-            AssistantBlockKind::Text => AssistantContentBlock::Text {
+            AssistantBlockKind::Text { phase } => AssistantContentBlock::Text {
                 text: open_block.text,
+                phase,
             },
             AssistantBlockKind::Reasoning => AssistantContentBlock::Reasoning {
                 text: open_block.text,
@@ -282,10 +267,12 @@ pub(crate) async fn structured_chat_event_stream(
         match event {
             AssistantEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
             } => {
                 y.yield_ok(ChatEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -294,8 +281,9 @@ pub(crate) async fn structured_chat_event_stream(
                 kind,
                 delta,
                 token_count,
+                logprobs,
             } => {
-                for next in state.process_text_delta(kind, delta, token_count)? {
+                for next in state.process_text_delta(kind, delta, token_count, logprobs)? {
                     y.yield_ok(next).await;
                 }
             }
@@ -320,21 +308,30 @@ pub(crate) async fn structured_chat_event_stream(
             AssistantEvent::Done {
                 usage,
                 timestamps,
+                first_content_token_ts,
                 spec_decode_metrics,
                 finish_reason,
                 kv_transfer_params,
                 ec_transfer_params,
+                weight_versions,
+                routed_experts,
             } => {
-                for next in state.finish(
+                for next in state.close_open_blocks() {
+                    y.yield_ok(next).await;
+                }
+                y.yield_ok(ChatEvent::Done {
+                    message: std::mem::take(&mut state.message),
                     usage,
                     timestamps,
+                    first_content_token_ts,
                     spec_decode_metrics,
                     finish_reason,
                     kv_transfer_params,
                     ec_transfer_params,
-                )? {
-                    y.yield_ok(next).await;
-                }
+                    weight_versions,
+                    routed_experts,
+                })
+                .await;
             }
         }
     }
@@ -368,10 +365,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -425,10 +425,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -462,9 +465,10 @@ mod tests {
     async fn structured_stream_numbers_tool_calls_independent_of_text_blocks() {
         let events = stream::iter(vec![
             Ok(AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "before".to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::ToolCallStart {
                 id: "call_1".to_string(),
@@ -480,10 +484,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -498,7 +505,7 @@ mod tests {
             events[0],
             ChatEvent::BlockStart {
                 index: 0,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { .. },
             }
         ));
         assert!(matches!(events[2], ChatEvent::BlockEnd { index: 0, .. }));
@@ -524,9 +531,10 @@ mod tests {
                 delta: r#"{"city":"Paris"}"#.to_string(),
             }),
             Ok(AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "done".to_string(),
-                token_count: None,
+                token_count: 0,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage::from(vllm_llm::TokenUsage {
@@ -535,10 +543,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -553,7 +564,7 @@ mod tests {
         assert!(matches!(
             events[3],
             ChatEvent::BlockStart {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { .. },
                 ..
             }
         ));
@@ -605,10 +616,13 @@ mod tests {
                     prompt_cache_usage: Default::default(),
                 }),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -641,12 +655,14 @@ mod tests {
         let events = stream::iter(vec![
             Ok(AssistantEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(AssistantEvent::TextDelta {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: Some(3),
+                token_count: 3,
+                logprobs: Vec::new(),
             }),
             Ok(AssistantEvent::Done {
                 usage: ChatTokenUsage {
@@ -658,10 +674,13 @@ mod tests {
                     reasoning_tokens: 3,
                 },
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
@@ -677,7 +696,7 @@ mod tests {
             events[2],
             ChatEvent::BlockDelta {
                 kind: AssistantBlockKind::Reasoning,
-                token_count: Some(3),
+                token_count: 3,
                 ..
             }
         ));
