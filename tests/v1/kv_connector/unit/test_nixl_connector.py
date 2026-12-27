@@ -16,6 +16,7 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import Future
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call, patch
@@ -73,6 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     RemoteMeta,
     ReqMeta,
     compute_nixl_compatibility_hash,
+    get_nixl_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_transfer_state import (
     ensure_kv_transfer_shutdown,
@@ -5050,6 +5052,38 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
 
     assert off_hash == default_hash
     assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+def test_docs_name_every_compatibility_factor():
+    """A new factor of the hash also belongs in the docs' list of what must match."""
+    documented = {
+        "vllm_version": "vLLM version",
+        "nixl_connector_version": "NIXL connector version",
+        "model": "Model (architecture",
+        "revision": "`--revision`",
+        "dtype": "dtype",
+        "num_kv_heads": "number of KV heads",
+        "head_size": "head size",
+        "num_hidden_layers": "number of hidden layers",
+        "attn_backend_name": "Attention backend",
+        "cache_dtype": "`cache_dtype`",
+        "sliding_window_cache_dtype": "`sliding_window_cache_dtype`",
+        "is_hma_enabled": "`--disable-hybrid-kv-cache-manager`",
+        "speculative_config": "speculative method",
+        "transfer_mode": "NIXL transfer mode",
+        "mamba_checkpoint_backoff": "`mamba_checkpoint_backoff`",
+    }
+    config = create_vllm_config(
+        kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+    )
+    factors = get_nixl_compatibility_factors(config, "FLASH_ATTN", transfer_mode="push")
+    assert factors.keys() == documented.keys()
+
+    page = Path(__file__).parents[4] / "docs/features/nixl_connector_compatibility.md"
+    _, _, section = page.read_text().partition("### What must match between P and D")
+    must_match, _, _ = section.partition("!!! warning")
+    assert [name for name, words in documented.items() if words not in must_match] == []
 
 
 @pytest.mark.skip_global_cleanup
