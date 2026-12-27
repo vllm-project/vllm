@@ -1304,8 +1304,6 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
 
     from aiter.ops.triton.unified_attention import unified_attention
 
-    from vllm.v1.attention.ops.flydsl_kernels import fp8_extend
-
     output = torch.empty_like(query)
     with (
         patch(
@@ -1313,7 +1311,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
             wraps=unified_attention,
         ) as spy,
         patch.object(
-            fp8_extend, "fp8_extend_attention", wraps=fp8_extend.fp8_extend_attention
+            rocm_fp8_extend, "extend", wraps=rocm_fp8_extend.extend
         ) as fly_spy,
     ):
         impl.forward(
@@ -1413,7 +1411,9 @@ def test_rocm_fp8_extend_matches_reference(case, head_size, gqa, q_scale, exp_fr
     their distribution); they must not be clipped. V's scale is 0.5 there.
     Each request matches float32 attention on the query the kernel sees
     (FP8-quantized by `q_scale`, or the exp-free in-kernel cast) by relative
-    L2, for each supported head size and number of query heads per KV head."""
+    L2, for each supported head size and number of query heads per KV head. Full
+    attention runs whole and with its key range split (requests shorter than the parts
+    included), and never writes outside its rows."""
     num_kv_heads, page, reqs, window = case
     num_q_heads = gqa * num_kv_heads
     fp8 = torch.float8_e4m3fn
@@ -1452,23 +1452,32 @@ def test_rocm_fp8_extend_matches_reference(case, head_size, gqa, q_scale, exp_fr
     one = torch.ones(1)
     k_scale = 1.0 / q_scale
     v_scale = 1.0 if q_scale == 1.0 else 0.5
-    output = torch.full_like(query, float("nan"))
-    rocm_fp8_extend.extend(
-        query,
-        key_cache,
-        value_cache,
-        output,
-        cu_seqlens_q.to(torch.int32),
-        torch.tensor(lens, dtype=torch.int32),
-        block_table,
-        one * q_scale,
-        one * k_scale,
-        one * v_scale,
-        scale,
-        window,
-        exp_free,
-    )
-    assert torch.isfinite(output).all()
+    guard = 16
+    outputs = {}
+    for splits in (1,) if window else (1, 3, 8):
+        padded = torch.full(
+            (sum(new) + 2 * guard, *query.shape[1:]), float("nan"), dtype=query.dtype
+        )
+        rocm_fp8_extend.extend(
+            query,
+            key_cache,
+            value_cache,
+            padded[guard:-guard],
+            cu_seqlens_q.to(torch.int32),
+            torch.tensor(lens, dtype=torch.int32),
+            block_table,
+            one * q_scale,
+            one * k_scale,
+            one * v_scale,
+            scale,
+            window,
+            max(lens),
+            exp_free,
+            splits,
+        )
+        assert padded[:guard].isnan().all() and padded[-guard:].isnan().all()
+        outputs[splits] = padded[guard:-guard]
+        assert torch.isfinite(outputs[splits]).all()
     query_ref = _exp_free_query(query, scale, q_scale, k_scale, exp_free)
     for b, (cached, n) in enumerate(reqs):
         rows = slice(int(cu_seqlens_q[b]), int(cu_seqlens_q[b + 1]))
@@ -1482,11 +1491,13 @@ def test_rocm_fp8_extend_matches_reference(case, head_size, gqa, q_scale, exp_fr
             scale,
             sliding_window=window or None,
         )
-        diff = output[rows].float() - expected
-        assert diff.norm() < FP8_EXTEND_REL_L2[exp_free] * expected.norm(), (
-            b,
-            diff.norm() / expected.norm(),
-        )
+        for splits, output in outputs.items():
+            diff = output[rows].float() - expected
+            assert diff.norm() < FP8_EXTEND_REL_L2[exp_free] * expected.norm(), (
+                b,
+                splits,
+                diff.norm() / expected.norm(),
+            )
 
 
 def _fp8_extend_single_query(
@@ -1496,6 +1507,7 @@ def _fp8_extend_single_query(
     exp_free: bool,
     gqa: int = 8,
     scale: float = 1.0,
+    splits: int | None = 1,
 ) -> torch.Tensor:
     """One new token (the last key) over `key_rows` / `value_rows` ([L, D] float,
     rounded to FP8 in a 16-token-page cache, 1 KV head, `gqa` query heads, query =
@@ -1524,7 +1536,9 @@ def _fp8_extend_single_query(
         one,
         scale,
         window,
+        seq_len,
         exp_free,
+        splits,
     )
     return output[0, 0].float()
 
@@ -1565,14 +1579,41 @@ def test_rocm_fp8_extend_flush_depth(exp_free, window, head_size, octaves):
     scores = keys.to(torch.float8_e4m3fn).float()[:, 0]
     p = torch.exp2(scores - scores.max())
     expected = (p * values[:, 0]).sum() / p.sum()
-    got = _fp8_extend_single_query(keys, values, window, exp_free, scale=math.log(2))
-    got, expected = got[0].cpu(), expected.cpu()
-    if octaves < depth:
-        torch.testing.assert_close(got, expected, atol=0, rtol=2e-2)
-    else:
-        # Beyond the depth the keys may be flushed (the output tends to zero) or
-        # still counted; the output is never further from float32 than their share.
-        assert abs(got - expected) <= expected
+    expected = expected.cpu()
+    for splits in (1,) if window else (1, 2):
+        got = _fp8_extend_single_query(
+            keys, values, window, exp_free, scale=math.log(2), splits=splits
+        )[0].cpu()
+        if octaves < depth:
+            torch.testing.assert_close(got, expected, atol=0, rtol=2e-2)
+        else:
+            # Beyond the depth the keys may be flushed (the output tends to zero) or
+            # still counted; the output is never further from float32 than their share.
+            assert abs(got - expected) <= expected
+
+
+@pytest.mark.skipif(get_cdna_version() != 4, reason="gfx950 FlyDSL kernel only")
+@pytest.mark.parametrize("exp_free", [False, True], ids=["exp2", "exp_free"])
+@pytest.mark.parametrize("head_size", rocm_fp8_extend.HEAD_SIZES)
+@pytest.mark.parametrize("order", [(0, 1, 2, 3), (3, 2, 1, 0), (1, 3, 0, 2)])
+def test_rocm_fp8_extend_split_maxima(exp_free, head_size, order):
+    """Parts of a split key range whose maxima lie octaves apart get their share of the
+    softmax: 1024 keys at each of four score levels 3 octaves apart, one level a part,
+    each level with its own V dimension. The scores are exact in FP8."""
+    part = 1024
+    levels = torch.tensor(order).repeat_interleave(part)
+    keys = torch.zeros((4 * part, head_size))
+    values = torch.zeros((4 * part, head_size))
+    keys[:, 0] = 3.0 * levels
+    values[torch.arange(4 * part), levels] = 1.0
+    share = torch.exp2(3.0 * torch.arange(4.0))
+    expected = (share / share.sum()).cpu()
+    for splits in (1, 2, None, 7):  # None: the kernel's own choice
+        got = _fp8_extend_single_query(
+            keys, values, 0, exp_free, scale=math.log(2), splits=splits
+        )
+        torch.testing.assert_close(got[:4].cpu(), expected, atol=0, rtol=2e-2)
+        assert not got[4:].any()
 
 
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")

@@ -1448,6 +1448,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 v_scale,
                 self.scale,
                 self.sliding_window[0] + 1,
+                max_seqlen_k,
                 self._prefill_exp_free,
             )
             return

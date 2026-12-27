@@ -7,7 +7,11 @@ GQA a power of two up to 32.
 Query `[tokens, gqa * kv_heads, head_size]` over the paged FP8 e4m3 KV cache in the
 `ROCM_AITER_FA` layout, causal, optionally with a sliding window; BF16 or FP16 output. A
 request's cached prefix and new tokens form one key range (the new tokens' K/V are
-already in the cache), so there is no prefix/new split and no merge.
+already in the cache), so there is no prefix/new split.
+
+With few new tokens that would leave compute units idle, so full-attention calls then
+split the key range (`pick_splits`): each part keeps its own running maximum and row
+sum, and `_merge_parts` merges the parts in the log2 domain.
 
 The head is handled in 64-dim planes: K and V tiles are stored per plane, QK chains
 one MFMA per plane and PV runs one 32-dim output tile per 32 dims.
@@ -43,6 +47,7 @@ from flydsl._mlir.dialects import rocdl as _rocdl
 from flydsl.expr import arith, range_constexpr
 from flydsl.expr.typing import T
 
+from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 PLANE = 64  # head dims per K / V plane (one 32x32x64 QK MFMA)
@@ -55,7 +60,46 @@ LOG2_448 = math.log2(448.0)  # P = 448 at the running maximum: the largest e4m3
 CODE_PER_OCTAVE = 8.0
 CODE_ONE = 56.0  # e4m3 code of 1.0
 MAX_CODE_BIAS = (126.0 - CODE_ONE) / CODE_PER_OCTAVE  # code 126 = 448
+REF_MARGIN = 0.75  # octaves a part's scores may exceed its reference by
 NO_REF = -1.0e30  # reference of a column that has only seen masked keys
+
+MAX_SPLITS = 16
+MIN_PART_TILES = 8  # shorter parts cost more in the merge than they save
+# Relative time per tile of a workgroup that shares its compute unit with 0 .. 3 others.
+TILE_COST = (1.0, 1.4, 1.9, 2.4)
+
+
+def _waves_per_eu(exp_free: bool, head_size: int) -> int:
+    """Waves a SIMD holds, so also workgroups a compute unit holds. exp_free spends
+    fewer VALU cycles per key than exp2 and needs fewer registers."""
+    return (4 if exp_free else 3) if head_size == PLANE else 2
+
+
+def pick_splits(
+    num_tokens: int,
+    num_seqs: int,
+    kv_heads: int,
+    gqa: int,
+    head_size: int,
+    max_seq_len: int,
+    exp_free: bool,
+    num_cus: int,
+) -> int:
+    """Parts of the key range for a full-attention call (1: no split). All workgroups
+    fit on the compute units at once, and the fullest one, which ends last, is done
+    soonest. A part of the longest request (`max_seq_len` keys) has at least
+    MIN_PART_TILES tiles, not counting 1.5 keys per new token and KV head: the merge
+    costs time per output row."""
+    groups = (num_tokens * gqa // (NW * 32) + num_seqs) * kv_heads
+    slots = num_cus * _waves_per_eu(exp_free, head_size)
+    keys = max_seq_len - num_tokens * kv_heads * 3 // 2
+    limit = min(slots // groups, keys // (TILE * MIN_PART_TILES), MAX_SPLITS)
+    if limit < 2:
+        return 1
+    return min(
+        range(1, limit + 1),
+        key=lambda splits: TILE_COST[(groups * splits - 1) // num_cus] / splits,
+    )
 
 
 def _f32(v):
@@ -142,13 +186,31 @@ def _sclamp16(x):
     ).result
 
 
+def _lane_id():
+    lo = fx.rocdl.mbcnt_lo(T.i32, _i32c(-1), _i32c(0))
+    return fx.Int32(fx.rocdl.mbcnt_hi(T.i32, _i32c(-1), lo))
+
+
 def _uniform(x):
     return fx.Int32(_rocdl.readfirstlane(T.i32, _to_raw(fx.Int32(x))))
 
 
 @functools.lru_cache(maxsize=64)
 def _launcher(
-    hk, kv_s0, kv_s1, kv_sh, scale, logb, bias, ppb, window, exp_free, gqa, hd, half
+    hk,
+    kv_s0,
+    kv_s1,
+    kv_sh,
+    scale,
+    logb,
+    bias,
+    ppb,
+    window,
+    exp_free,
+    gqa,
+    hd,
+    half,
+    split,
 ):
     # hk: KV heads; kv_s0 / kv_s1 / kv_sh: page, row and head strides of the cache
     # (bytes); logb: binary-search depth over the requests; ppb: 16-row blocks per page;
@@ -156,18 +218,18 @@ def _launcher(
     # exp_free: Mitchell codes (16-bit query) instead of exp2 + RNE e4m3 (FP8 query);
     # gqa: query heads per KV head (a power of two <= 32, so a wave's 32 columns hold
     # 32 // gqa tokens x gqa heads); hd: head size (64 or 128); half: FP16 query and
-    # output (else BF16).
+    # output (else BF16); split: a workgroup takes one of `splits` parts of the keys and
+    # writes partial results.
     BQ = NW * 32 // gqa  # query tokens per workgroup
     NPL = hd // PLANE  # K / V planes
     NDT = hd // 32  # 32-dim output tiles
     STAGE = 2 * TILE * hd  # K + V bytes of one LDS stage
-    # exp_free spends fewer VALU cycles per key, so it runs 64-key softmax steps at 4
-    # waves / SIMD; the exact softmax runs 128-key steps at 3. With two planes, both
-    # run 64-key steps at 2 (registers and LDS).
+    # exp_free runs 64-key softmax steps at 4 waves / SIMD, the exact softmax 128-key
+    # steps at 3. With two planes, both run 64-key steps at 2 (registers and LDS).
     sub = 64 if (exp_free or NPL > 1) else TILE  # keys per softmax step
     mts = sub // 32  # 32-key MFMA row tiles per step
     nsub = TILE // sub
-    waves_per_eu = (4 if exp_free else 3) if NPL == 1 else 2
+    waves_per_eu = _waves_per_eu(exp_free, hd)
     s1w = kv_s1 // 4
     nid = 2 if ppb == 1 else 1  # page-id loads per wave and tile
     # Both modes run S in "code" units out of the QK MFMA (query pre-scaled, column
@@ -175,6 +237,9 @@ def _launcher(
     # mode's are log2(P) itself, the exponent argument.
     cpo = CODE_PER_OCTAVE if exp_free else 1.0
     code_ref = cpo * bias + (CODE_ONE if exp_free else 0.0)  # running maximum
+    # A part starts without a reference and meets new maxima often: its reference moves
+    # only when a score passes it by REF_MARGIN octaves (P stays finite).
+    code_max = code_ref + (cpo * REF_MARGIN if split else 0.0)
     code_scale = cpo * float(scale) * LOG2E
     attrs = {"rocdl.waves_per_eu": waves_per_eu}
     four_waves = waves_per_eu == 4  # exp_free, one plane
@@ -193,6 +258,8 @@ def _launcher(
         k: fx.Tensor,
         v: fx.Tensor,
         out: fx.Tensor,
+        maxi: fx.Tensor,
+        den: fx.Tensor,
         cuq: fx.Tensor,
         seqlens: fx.Tensor,
         table: fx.Tensor,
@@ -204,6 +271,8 @@ def _launcher(
         bt_s0: fx.Int32,
         q_s0: fx.Int32,
         o_s0: fx.Int32,
+        num_tokens: fx.Int32,
+        splits: fx.Int32,
     ):
         pid = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -212,8 +281,12 @@ def _launcher(
         col = lane % 32
         hl = lane // 32
         h = pid % hk
+        blk = pid // hk
+        if fx.const_expr(split):
+            part = blk % splits
+            blk = blk // splits
         # longest blocks (last of a request) first
-        qb = nqb - 1 - pid // hk
+        qb = nqb - 1 - blk
 
         cu_r = buffer_ops.create_buffer_resource(cuq, max_size=True)
         sl_r = buffer_ops.create_buffer_resource(seqlens, max_size=True)
@@ -270,6 +343,15 @@ def _launcher(
         else:
             t0 = fx.Int32(0)
             lo_full = fx.Int32(0)
+        if fx.const_expr(split):
+            block_tiles = n_tiles
+            t0 = _uniform(block_tiles * part // splits)
+            n_tiles = _uniform(block_tiles * (part + 1) // splits)
+        # rows from here on are not loaded: past the request, or past this part
+        key_end = seq_len
+        if fx.const_expr(split):
+            part_end = n_tiles * TILE
+            key_end = (part_end < seq_len).select(part_end, seq_len)
         bt_row = seq * bt_s0
         s127 = _i32c(127)  # E8M0 2^0
 
@@ -428,7 +510,7 @@ def _launcher(
                 )
                 sub_off = [o0, o0 + fx.Int64(PAGE * kv_s1)]
             for n in range_constexpr(2):
-                nv = seq_len - (tile * 8 + wave * 2 + n) * PAGE
+                nv = key_end - (tile * 8 + wave * 2 + n) * PAGE
                 if fx.const_expr(window):
                     # blocks wholly before the window are never read: they may be
                     # unmapped or reused
@@ -596,7 +678,7 @@ def _launcher(
                     fx.rocdl.exp2(T.f32, arith.mulf(d8, _f32(-1.0 / cpo))),
                     _f32(1.0),
                 )
-                thr = arith.select(arith.ori(ini, fin), _f32(code_ref), _f32(NO_REF))
+                thr = arith.select(arith.ori(ini, fin), _f32(code_max), _f32(NO_REF))
                 mref = _to_raw(_vec(mref, 16) - fx.Float32(d8))
                 flat = [arith.subf(_to_raw(x), d8) for x in flat]
                 l_run = _scale_np(l_run, 2, alpha)
@@ -763,6 +845,38 @@ def _launcher(
             fin2 = yield step(j, st, None, True)
         o_acc = list(fin2[0:NDT])
         lsum = _vec(fin2[NDT + 2], 2)
+        if fx.const_expr(split):
+            # O / L, the log2 maximum (up to a constant) and L of this part, for
+            # `_merge_parts`: [part, token, head]. A column that saw no key has L = 0
+            # and a zero partial.
+            l_part = arith.addf(_to_raw(lsum[0]), _to_raw(lsum[1]))
+            seen = arith.cmpf(arith.CmpFPredicate.OGT, l_part, _f32(0.0))
+            inv = arith.select(seen, arith.divf(_f32(1.0), l_part), _f32(0.0))
+            log2_max = arith.mulf(_to_raw(_vec(fin2[NDT], 16)[0]), _f32(-1.0 / cpo))
+            # The lane id comes from the hardware here: per-lane indices would hold
+            # registers through the loop.
+            lane_o = _lane_id()
+            col_o = lane_o % 32
+            hl_o = lane_o // 32
+            tok_o = wave * (32 // gqa) + col_o // gqa
+            row = part * num_tokens + q_start + local * BQ + tok_o
+            idx = (row * hk + h) * gqa + col_o % gqa
+            if tok_o < blk_rows:
+                m_rs = buffer_ops.create_buffer_resource(maxi, max_size=True)
+                l_rs = buffer_ops.create_buffer_resource(den, max_size=True)
+                p_rs = buffer_ops.create_buffer_resource(out, max_size=True)
+                buffer_ops.buffer_store(log2_max, m_rs, idx)
+                buffer_ops.buffer_store(l_part, l_rs, idx)
+                for dt in range_constexpr(NDT):
+                    ov = _vec(o_acc[dt], 16) * fx.Float32(inv)
+                    for i in range_constexpr(4):
+                        seg = ov.shuffle(ov, [4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3])
+                        buffer_ops.buffer_store(
+                            _to_raw(seg.to(fx.Float16)),
+                            p_rs,
+                            idx * hd + hl_o * 4 + 32 * dt + 8 * i,
+                        )
+            return
         inv = arith.divf(v_descale, arith.addf(_to_raw(lsum[0]), _to_raw(lsum[1])))
 
         o_base = buf_base_i64(out)
@@ -785,6 +899,8 @@ def _launcher(
         k: fx.Tensor,
         v: fx.Tensor,
         out: fx.Tensor,
+        maxi: fx.Tensor,
+        den: fx.Tensor,
         cuq: fx.Tensor,
         seqlens: fx.Tensor,
         table: fx.Tensor,
@@ -796,6 +912,8 @@ def _launcher(
         bt_s0: fx.Int32,
         q_s0: fx.Int32,
         o_s0: fx.Int32,
+        num_tokens: fx.Int32,
+        splits: fx.Int32,
         grid: fx.Int32,
         stream: fx.Stream,
     ):
@@ -804,6 +922,8 @@ def _launcher(
             k,
             v,
             out,
+            maxi,
+            den,
             cuq,
             seqlens,
             table,
@@ -815,10 +935,45 @@ def _launcher(
             bt_s0,
             q_s0,
             o_s0,
+            num_tokens,
+            splits,
             value_attrs=attrs,
         ).launch(grid=(fx.Int64(grid), 1, 1), block=(NW * 64, 1, 1), stream=stream)
 
     return launch
+
+
+@triton.jit(do_not_specialize=["num_tokens", "splits"])
+def _merge_parts(
+    PARTIAL,
+    MAXIMUM,
+    DENOM,
+    OUT,
+    V_SCALE,
+    num_tokens,
+    splits,
+    o_stride_0,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    MAX_PARTS: tl.constexpr,
+):
+    # A row is sum_p w_p O_p / sum_p w_p L_p with w_p = 2^(maximum_p - global maximum);
+    # PARTIAL holds O_p / L_p.
+    token, head = tl.program_id(0), tl.program_id(1)
+    parts = tl.arange(0, MAX_PARTS)
+    d = tl.arange(0, DIM)
+    present = parts < splits
+    index = (parts * num_tokens + token) * HEADS + head
+    denom = tl.load(DENOM + index, mask=present, other=0.0)
+    maximum = tl.load(MAXIMUM + index, mask=present, other=float("-inf"))
+    maximum = tl.where(denom > 0, maximum, float("-inf"))
+    weight = denom * tl.exp2(maximum - tl.max(maximum, axis=0))
+    partial = tl.load(
+        PARTIAL + index[:, None] * DIM + d[None, :], mask=present[:, None], other=0.0
+    ).to(tl.float32)
+    row = tl.sum(partial * weight[:, None], axis=0) / tl.sum(weight, axis=0)
+    out = OUT + token * o_stride_0 + head * DIM + d
+    tl.store(out, (row * tl.load(V_SCALE)).to(OUT.dtype.element_ty))
 
 
 def fp8_extend_attention(
@@ -836,6 +991,7 @@ def fp8_extend_attention(
     window: int = 0,
     bias: float = 0.0,
     exp_free: bool = False,
+    splits: int = 1,
 ) -> None:
     """Causal extend attention: `out [tokens, gqa * kv_heads, head_size]` (the dtype
     of `q`) over the paged FP8 cache (`k_cache` / `v_cache`
@@ -845,16 +1001,27 @@ def fp8_extend_attention(
     `seq_lens` counts each request's cached plus new tokens; `q_scale`, `k_scale`,
     `v_scale` are one-element float32 tensors; `window` > 0 limits each query to its
     last `window` keys. P at the running maximum is 2^bias (bias <= log2(448), or
-    <= 8.75 for exp_free codes). int32 metadata."""
+    <= 8.75 for exp_free codes). int32 metadata. `splits` > 1 (`window` 0) splits the
+    key range over that many workgroups and merges their partial results."""
     import torch
 
-    assert 0.0 <= bias <= (MAX_CODE_BIAS if exp_free else LOG2_448)
+    split = splits > 1
+    assert not (split and window)
+    max_bias = MAX_CODE_BIAS if exp_free else LOG2_448
+    assert 0.0 <= bias <= max_bias - (REF_MARGIN if split else 0.0)
     assert q.shape[2] in (64, 128)
     n = q.shape[0]
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
     gqa = q.shape[1] // hk
     nqb = n // (NW * 32 // gqa) + bs
+    grid = nqb * hk * splits
+    part, maxi, den = out, seq_lens, seq_lens  # unused without a split
+    if split:
+        shape = (splits, n, q.shape[1])
+        part = torch.empty((*shape, q.shape[2]), dtype=torch.float16, device=q.device)
+        maxi = torch.empty(shape, dtype=torch.float32, device=q.device)
+        den = torch.empty(shape, dtype=torch.float32, device=q.device)
     _run_compiled(
         _launcher(
             hk,
@@ -870,11 +1037,14 @@ def fp8_extend_attention(
             gqa,
             q.shape[2],
             q.dtype == torch.float16,
+            split,
         ),
         q,
         k_cache.view(torch.uint8),
         v_cache.view(torch.uint8),
-        out,
+        part,
+        maxi,
+        den,
         cu_seqlens_q,
         seq_lens,
         block_table,
@@ -886,6 +1056,23 @@ def fp8_extend_attention(
         int(block_table.stride(0)),
         int(q.stride(0)) * q.element_size(),
         int(out.stride(0)),
-        int(nqb * hk),
+        int(n),
+        int(splits),
+        int(grid),
         fx.Stream(torch.cuda.current_stream(q.device).cuda_stream),
     )
+    if split:
+        _merge_parts[(n, q.shape[1])](
+            part,
+            maxi,
+            den,
+            out,
+            v_scale,
+            n,
+            splits,
+            out.stride(0),
+            q.shape[1],
+            q.shape[2],
+            triton.next_power_of_2(splits),
+            num_warps=2,
+        )

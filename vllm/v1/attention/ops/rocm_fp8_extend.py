@@ -16,6 +16,7 @@ import functools
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.platform_utils import num_compute_units
 
 logger = init_logger(__name__)
 
@@ -23,6 +24,8 @@ HEAD_SIZES = (64, 128)
 # Query heads per KV head the kernel handles: a wave holds 32 query columns, so the
 # ratio must divide 32.
 GQA_RATIOS = (1, 2, 4, 8, 16, 32)
+# Full-attention layer shapes whose kernels are compiled.
+_compiled: set[tuple] = set()
 # log2 of P at the running maximum, on every layer and in both softmax modes (P is
 # scaled to 256 there, as in FlashAttention-3's FP8 path). exp2 P underflows
 # P_MAX_LOG2 + 10 = 18 octaves below the maximum, the exp-free codes
@@ -82,8 +85,9 @@ def _validate(
     windowed: bool, exp_free: bool, gqa: int, head_size: int, dtype: torch.dtype
 ) -> None:
     """Compile and run the kernel variant once on a tiny batch (one request, one KV
-    head) and check its output against float32 attention, so a FlyDSL or compiler
-    problem shows up when the model is built instead of on the first prefill."""
+    head), whole and split, and check its output against float32 attention, so a FlyDSL
+    or compiler problem shows up when the model is built instead of on the first
+    prefill."""
     device = torch.device("cuda", torch.accelerator.current_device_index())
     gen = torch.Generator(device=device).manual_seed(0)
     num_new, num_cached, page = 16, 32, 16
@@ -96,24 +100,8 @@ def _validate(
     query = torch.randn((num_new, gqa, head_size), generator=gen, device=device).to(
         dtype
     )
-    output = torch.empty_like(query)
     one = torch.ones(1, device=device)
     window = 24 if windowed else 0
-    extend(
-        query,
-        key_cache,
-        value_cache,
-        output,
-        torch.tensor([0, num_new], dtype=torch.int32, device=device),
-        torch.tensor([seq_len], dtype=torch.int32, device=device),
-        torch.arange(seq_len // page, dtype=torch.int32, device=device)[None],
-        one,
-        one,
-        one,
-        head_size**-0.5,
-        window,
-        exp_free,
-    )
     k = key_cache.reshape(seq_len, head_size).float()
     v = value_cache.reshape(seq_len, head_size).float()
     scores = torch.einsum("thd,kd->thk", query.float(), k) * head_size**-0.5
@@ -124,9 +112,28 @@ def _validate(
         visible &= pos > qpos - window
     scores = scores.masked_fill(~visible[:, None, :], float("-inf"))
     expected = torch.einsum("thk,kd->thd", scores.softmax(-1), v)
-    error = (output.float() - expected).norm() / expected.norm()
-    if not error < 0.1:
-        raise RuntimeError(f"relative L2 error {error.item():.3g} on a test batch")
+    for splits in (1,) if windowed else (1, 2):
+        output = torch.empty_like(query)
+        extend(
+            query,
+            key_cache,
+            value_cache,
+            output,
+            torch.tensor([0, num_new], dtype=torch.int32, device=device),
+            torch.tensor([seq_len], dtype=torch.int32, device=device),
+            torch.arange(seq_len // page, dtype=torch.int32, device=device)[None],
+            one,
+            one,
+            one,
+            head_size**-0.5,
+            window,
+            seq_len,
+            exp_free,
+            splits,
+        )
+        error = (output.float() - expected).norm() / expected.norm()
+        if not error < 0.1:
+            raise RuntimeError(f"relative L2 error {error.item():.3g} on a test batch")
 
 
 def extend(
@@ -142,7 +149,9 @@ def extend(
     v_scale: torch.Tensor,
     softmax_scale: float,
     sliding_window: int,
+    max_seq_len: int,
     exp_free: bool = False,
+    splits: int | None = None,
 ) -> None:
     """Causal attention of each request's new tokens (`query`, BF16 or FP16
     `[tokens, heads, head_size]`, rows `cu_seqlens_q`) over its `seq_lens` cached
@@ -150,8 +159,10 @@ def extend(
     `key_cache` / `value_cache` are `[pages, page, kv_heads, head_size]` FP8 e4m3
     views, pages of a multiple of 16 tokens; the scales are one-element tensors
     (`q_scale` is the static scale the query is quantized with). `sliding_window`
-    > 0 limits each query to its last `sliding_window` keys. `exp_free`: FP8 codes
-    from the log2 domain instead of exp2."""
+    > 0 limits each query to its last `sliding_window` keys. `max_seq_len`: the longest
+    of `seq_lens`. `exp_free`: FP8 codes from the log2 domain instead of exp2. `splits`:
+    parts of the key range on full-attention layers (default: `pick_splits`); every
+    query row must then belong to a request."""
     num_tokens = query.shape[0]
     head_size = key_cache.shape[3]
     q = query.view(num_tokens, -1, head_size)
@@ -176,21 +187,51 @@ def extend(
         and cu_seqlens_q.is_contiguous()
         and seq_lens.numel() == block_table.shape[0] == cu_seqlens_q.numel() - 1
     )
-    q_scale = q_scale.reshape(1).to(torch.float32)
     window = max(sliding_window, 0)
-    _fly().fp8_extend_attention(
-        q,
-        key_cache,
-        value_cache,
-        out,
-        cu_seqlens_q.to(torch.int32),
-        seq_lens.to(torch.int32),
-        block_table.to(torch.int32),
-        q_scale,
-        k_scale.reshape(1).to(torch.float32),
-        v_scale.reshape(1).to(torch.float32),
-        softmax_scale,
-        window=window,
-        bias=P_MAX_LOG2,
-        exp_free=exp_free,
-    )
+    kv_heads = key_cache.shape[2]
+    cu_seqlens_q = cu_seqlens_q.to(torch.int32)
+    fly = _fly()
+
+    def run(q, out, cu_seqlens_q, splits):
+        fly.fp8_extend_attention(
+            q,
+            key_cache,
+            value_cache,
+            out,
+            cu_seqlens_q,
+            seq_lens.to(torch.int32),
+            block_table.to(torch.int32),
+            q_scale.reshape(1).to(torch.float32),
+            k_scale.reshape(1).to(torch.float32),
+            v_scale.reshape(1).to(torch.float32),
+            softmax_scale,
+            window=window,
+            bias=P_MAX_LOG2,
+            exp_free=exp_free,
+            splits=splits,
+        )
+
+    if window:
+        run(q, out, cu_seqlens_q, 1)
+        return
+    # The first call of a layer shape runs every form on a few rows (their output is
+    # overwritten below), so that none is compiled later, when the first long prompt
+    # with few new tokens arrives.
+    shape = (q.shape[1:], q.dtype, key_cache.shape[1:], key_cache.stride(), exp_free)
+    if shape not in _compiled:
+        _compiled.add(shape)
+        rows = min(num_tokens, 16)
+        for forms in (1, 2, 4, 8, 16):
+            run(q[:rows], out[:rows], cu_seqlens_q.clamp(max=rows), forms)
+    if splits is None:
+        splits = fly.pick_splits(
+            num_tokens,
+            seq_lens.numel(),
+            kv_heads,
+            q.shape[1] // kv_heads,
+            head_size,
+            max_seq_len,
+            exp_free,
+            num_compute_units(q.device.index),
+        )
+    run(q, out, cu_seqlens_q, splits)
