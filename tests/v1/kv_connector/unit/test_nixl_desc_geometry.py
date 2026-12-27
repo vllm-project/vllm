@@ -94,6 +94,16 @@ from .utils import (
 )
 
 
+@pytest.fixture(autouse=True)
+def guard_event(monkeypatch):
+    """The event `torch.cuda.Event()` returns, complete unless a test says
+    otherwise: the KV caches here are CPU tensors, so the post-processing of a
+    receive has run once it is queued."""
+    event = MagicMock(**{"query.return_value": True})
+    monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: event)
+    return event
+
+
 class _RecordingNixl:
     """Minimal NIXL wrapper stand-in that records descriptor lists and
     prepared transfers so tests can resolve desc ids to byte ranges."""
@@ -3444,7 +3454,7 @@ def test_pull_from_hma_pp_stages_only_notifies_a_stage_without_blocks_to_read(
 
 
 @pytest.mark.cpu_test
-def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(monkeypatch):
+def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(guard_event):
     """PP stages pair the uncached token suffix and leave no stale padding.
 
     D's 8-token manager blocks split into two 4-token kernel pages; P's
@@ -3454,8 +3464,7 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(monkeypat
     The completion is reported once the zeroing has run on the GPU, since the
     report can free an aborted request's blocks for another request's pull.
     """
-    zeroed = MagicMock(**{"query.return_value": False})
-    monkeypatch.setattr(torch.cuda, "Event", lambda: zeroed)
+    guard_event.query.return_value = False
     decode = _make_pp_attn_worker(
         "decode", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], block_size=8
     )
@@ -3483,7 +3492,7 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(monkeypat
         block = 10 if group_of[name] == 0 else 6
         cache[block].fill_(0.75)  # Simulate the recorded NIXL write.
     assert decode.get_finished() == (set(), set())
-    zeroed.query.return_value = True
+    guard_event.query.return_value = True
     assert decode.get_finished() == (set(), {"req"})
     for name, cache in decode.device_kv_caches.items():
         block = 10 if group_of[name] == 0 else 6
