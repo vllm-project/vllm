@@ -623,12 +623,12 @@ class BaseRenderer(ABC, Generic[_T]):
         raising an error if it is not available.
 
         Resolution order:
-        1. ``model_config.override_generation_config["decoder_start_token_id"]``
-        2. ``model_config.hf_config.decoder_start_token_id``
-        3. ``model_config.hf_text_config.decoder_start_token_id``
-        4. ``decoder_start_token_id`` from Hugging Face ``generation_config.json``
-           (via ``model_config.try_get_generation_config()``)
-        5. ``self.get_bos_token_id()`` (with a warning)
+        1. `model_config.override_generation_config["decoder_start_token_id"]`
+        2. `model_config.hf_config.decoder_start_token_id`
+        3. `model_config.hf_text_config.decoder_start_token_id`
+        4. `decoder_start_token_id` from Hugging Face `generation_config.json`
+           (via `model_config.try_get_generation_config()`)
+        5. `self.get_bos_token_id()` (with a warning)
         """
         dec_start_token_id = self._dec_start_token_id
 
