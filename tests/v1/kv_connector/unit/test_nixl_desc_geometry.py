@@ -3451,11 +3451,11 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(monkeypat
     manager blocks are 4 tokens. With 9 tokens and an 8-token D prefix hit,
     only the last P page belongs in the first half of D's uncached block.
     Its second half is allocation padding and must be zeroed on completion.
+    The completion is reported once the zeroing has run on the GPU, since the
+    report can free an aborted request's blocks for another request's pull.
     """
-    # The zeroing runs eagerly on CPU, so the event guarding its report is done.
-    monkeypatch.setattr(
-        torch.cuda, "Event", lambda: MagicMock(**{"query.return_value": True})
-    )
+    zeroed = MagicMock(**{"query.return_value": False})
+    monkeypatch.setattr(torch.cuda, "Event", lambda: zeroed)
     decode = _make_pp_attn_worker(
         "decode", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], block_size=8
     )
@@ -3482,8 +3482,9 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(monkeypat
     for name, cache in decode.device_kv_caches.items():
         block = 10 if group_of[name] == 0 else 6
         cache[block].fill_(0.75)  # Simulate the recorded NIXL write.
-    _, recved = decode.get_finished()
-    assert recved == {"req"}
+    assert decode.get_finished() == (set(), set())
+    zeroed.query.return_value = True
+    assert decode.get_finished() == (set(), {"req"})
     for name, cache in decode.device_kv_caches.items():
         block = 10 if group_of[name] == 0 else 6
         expected = torch.full_like(cache, 0.125)
