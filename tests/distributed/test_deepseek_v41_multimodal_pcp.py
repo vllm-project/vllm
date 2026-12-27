@@ -17,10 +17,9 @@ from ..v1.e2e.spec_decode.utils import compute_acceptance_rate
 
 @pytest.mark.distributed(num_gpus=4)
 def test_deepseek_v41_image_pcp(
-    vllm_runner: type[VllmRunner], image_assets: ImageTestAssets, monkeypatch
+    vllm_runner: type[VllmRunner], image_assets: ImageTestAssets
 ):
     """Draft from image context across PCP chunks and cached mixed batches."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model = HF_EXAMPLE_MODELS.get_hf_info("DeepseekV41ForCausalLM").default
     image_chat: list[ChatCompletionMessageParam] = [
         {

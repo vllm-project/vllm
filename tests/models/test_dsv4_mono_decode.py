@@ -262,7 +262,7 @@ def _decoder_layer(layer_id=5, **attn):
         )
         | attn
     )
-    quant_method = SimpleNamespace(mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_BF16)
+    quant_method = SimpleNamespace(mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP8)
     ffn = SimpleNamespace(
         experts=SimpleNamespace(
             routed_experts=SimpleNamespace(quant_method=quant_method)

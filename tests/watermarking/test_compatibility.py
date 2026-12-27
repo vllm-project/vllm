@@ -11,6 +11,7 @@ import pytest
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
 from vllm.config import VllmConfig, WatermarkConfig
+from vllm.lora.dp_manager import DPLoRAManager
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import BeamSearchParams
 from vllm.v1.engine import EngineCoreRequest
@@ -250,6 +251,7 @@ def test_direct_async_engine_trace_replay_warns_and_disables(
         shutdown=lambda **kwargs: None,
         add_request_async=AsyncMock(),
     )
+    engine._dp_lora_manager = DPLoRAManager(engine.engine_core)
     engine.output_handler = None
     engine.input_processor = _input_processor()
     engine.vllm_config = engine.input_processor.vllm_config
@@ -283,6 +285,7 @@ def test_direct_async_engine_greedy_request_warns_and_disables_watermarking(
         shutdown=lambda **kwargs: None,
         add_request_async=AsyncMock(),
     )
+    engine._dp_lora_manager = DPLoRAManager(engine.engine_core)
     engine.output_handler = None
     engine.input_processor = _input_processor()
     engine.vllm_config = engine.input_processor.vllm_config

@@ -6,7 +6,6 @@ Start Qwen3 with one managed `vllm-rs serve` command from the repo root:
 HF_HUB_OFFLINE=1 \
 VLLM_CPU_KVCACHE_SPACE=2 \
 VLLM_HOST_IP=127.0.0.1 \
-VLLM_LOOPBACK_IP=127.0.0.1 \
 cargo run --bin vllm-rs -- serve \
   Qwen/Qwen3-0.6B \
   --python ../vllm/.venv/bin/python \

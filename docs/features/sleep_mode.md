@@ -165,7 +165,7 @@ llm.sleep(level=1, reset_connector=False)
 llm.wake_up()
 ```
 
-Block hashes do not cover the weights. If the weights may change before the wake-up, keep the default, or give requests a `cache_salt` per weight version so that blocks computed with older weights are never matched.
+Block hashes do not cover the weights. If the weights may change before wake-up, keep the default reset. For [direct storage](kv_offloading_usage.md#direct-storage-setup), that reset still leaves files on disk. Use a separate `root_dir` or request `cache_salt` per weight version. Requests retained with `mode="keep"` keep their original salt. Finish or abort them before changing weights if you rely on per-version salts.
 
 #### Free a KV connector's host memory
 
@@ -379,7 +379,9 @@ a scheduler pause and does not perform a CUDA checkpoint.
 
 For tensor parallel sizes greater than 1, use NCCL 2.29.7 or later with memory
 suspension support, set `enable_nccl_comm_suspend=True`, and pass
-`disable_custom_all_reduce=True`. The following explicit configuration retains
+`disable_custom_all_reduce=True`. That setting also turns off the MiniMax-M3
+fused MoE finalize, which holds an NVLink multicast mailbox. The following
+explicit configuration retains
 NCCL GPU peer-to-peer or legacy shared-memory communication, selected by NCCL.
 `NCCL_P2P_DISABLE` and `NCCL_SHM_DISABLE` need not be set when communicator
 suspension is enabled. NCCL CUDA host-memory allocation remains disabled; it
