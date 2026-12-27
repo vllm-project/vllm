@@ -4,7 +4,7 @@ meta:
   provider: "PaddlePaddle"
   description: "PaddleOCR-VL-1.5 (0.9B) — next-gen compact VLM for document parsing; adds text spotting, seal recognition, and Tibetan/Bengali"
   date_added: 2026-05-11
-  date_updated: 2026-05-11
+  date_updated: 2026-12-27
   tasks:
     - multimodal
   related_recipes:
@@ -12,7 +12,7 @@ meta:
 
 model:
   model_id: "PaddlePaddle/PaddleOCR-VL-1.5"
-  min_vllm_version: "0.11.1"
+  min_vllm_version: "0.20.0"
   architecture: dense
   parameter_count: "0.9B"
   active_parameters: "0.9B"
@@ -26,6 +26,8 @@ model:
   base_env: {}
 
 dependencies:
+  - note: "The vLLM server uses the native PaddleOCR-VL processor in Transformers 5."
+    command: 'uv pip install "transformers>=5.5.1"'
   - note: "PaddlePaddle runtime (install in a separate venv from vllm to avoid conflicts)"
     command: "uv pip install paddlepaddle-gpu==3.2.1 --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/"
   - note: "PaddleOCR document-parsing helpers (1.5 ships under the same paddleocr[doc-parser] extra)"
@@ -89,7 +91,7 @@ guide: |
   ## Prerequisites
 
   - Hardware: 1x GPU (small VRAM footprint)
-  - vLLM >= 0.11.1 (nightly if not released yet)
+  - vLLM >= 0.20.0 with Transformers >= 5.5.1 in the server environment
   - AMD ROCm wheels require Python 3.12, ROCm 7.2.3, and glibc >= 2.35.
 
   ### Install vLLM (NVIDIA)
@@ -97,10 +99,7 @@ guide: |
   ```bash
   uv venv
   source .venv/bin/activate
-  uv pip install -U vllm --pre \
-    --extra-index-url https://wheels.vllm.ai/nightly \
-    --extra-index-url https://download.pytorch.org/whl/cu129 \
-    --index-strategy unsafe-best-match
+  uv pip install -U vllm "transformers>=5.5.1" --torch-backend auto
   ```
 
   ### Install vLLM (AMD ROCm)
@@ -108,7 +107,7 @@ guide: |
   ```bash
   uv venv --python 3.12
   source .venv/bin/activate
-  uv pip install vllm --extra-index-url https://wheels.vllm.ai/rocm
+  uv pip install vllm "transformers>=5.5.1" --extra-index-url https://wheels.vllm.ai/rocm
   ```
 
   ## Launch command
