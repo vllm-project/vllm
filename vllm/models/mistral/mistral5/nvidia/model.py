@@ -946,6 +946,12 @@ class Mistral5ForConditionalGeneration(
     supports_encoder_tp_data = True
     language_model: Mistral5ForCausalLM
 
+    # `qkv_proj` stays Pixtral's; the text attention sets its own shard names.
+    packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
+        **Mistral5ForCausalLM.packed_modules_mapping,
+        **PixtralForConditionalGeneration.packed_modules_mapping,
+    }
+
     _trainer_vision_mapper = WeightsMapper(
         orig_to_new_regex={
             re.compile(r"(^|\.)image_tokens_fake_quantizer(\.|$)"): None
