@@ -2957,7 +2957,9 @@ class Scheduler(SchedulerInterface):
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
                 finish_reason = request.get_finished_reason()
-                finished = self._handle_stopped_request(request)
+                finished = self._handle_stopped_request(
+                    request, verified_drafts=bool(scheduled_spec_token_ids)
+                )
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     aux_objects = request.aux_objects
@@ -3325,10 +3327,24 @@ class Scheduler(SchedulerInterface):
             < limit
         )
 
-    def _handle_stopped_request(self, request: Request) -> bool:
-        """Return True if finished (can be False for resumable requests)."""
+    def _handle_stopped_request(
+        self, request: Request, verified_drafts: bool = False
+    ) -> bool:
+        """Return True if finished (can be False for resumable requests).
+
+        `verified_drafts` tells whether the stopping step verified draft tokens.
+        """
         if not request.resumable:
             return True
+
+        # Mamba state is updated in place: the next turn can resume from it
+        # only if it is the state after exactly the frontier below, where a
+        # newly added request reads it. Not so with a step in flight, or after
+        # a verify step, which leaves the state after each verified position
+        # (trimmed ones included) in its speculative state slots.
+        reset_mamba_state = self.has_mamba_layers and (
+            request.num_in_flight_tokens > 0 or verified_drafts
+        )
 
         # Drop the finished turn's in-flight work and resume from the
         # materialized frontier.
@@ -3347,11 +3363,24 @@ class Scheduler(SchedulerInterface):
                 # Streaming request finished.
                 return True
             if self._update_request_as_session(request, update):
+                if reset_mamba_state:
+                    self._reset_stopped_session(request)
+                    self._refresh_queued_workload(request)
                 return False
 
+        if reset_mamba_state:
+            self._reset_stopped_session(request)
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
         return False
+
+    def _reset_stopped_session(self, request: Request) -> None:
+        """Drop a stopped session's blocks and worker state, as a preemption
+        does, so that its next turn recomputes from its prefix cache hit."""
+        # Zero first, so that freeing caches no state past the frontier.
+        request.num_computed_tokens = 0
+        self._free_request_blocks(request)
+        self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
