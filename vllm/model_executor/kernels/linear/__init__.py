@@ -205,6 +205,7 @@ from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearLayerConfig,
 )
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
+    AiterAsmMxfp8LinearKernel,
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
 )
@@ -519,6 +520,7 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         # Native CDNA4 (gfx950) MX linear; is_supported() gates to gfx95x and
         # falls through to BF16 emulation (hipBLASLt) elsewhere / on regression.
         RocmDotScaledMxfp8LinearKernel,
+        AiterAsmMxfp8LinearKernel,
         EmulationMxfp8LinearKernel,
     ],
     PlatformEnum.XPU: [

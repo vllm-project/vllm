@@ -34,6 +34,9 @@ from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
+        FusedMoERouter,
+    )
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 
@@ -1472,6 +1475,21 @@ class RoutedExperts(PluggableLayer):
             topk_ids=topk_ids,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+        )
+
+    def forward_from_logits(
+        self,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        router: "FusedMoERouter",
+    ) -> torch.Tensor | None:
+        """Leave the routing to the modular experts as well. None if they, or the
+        expert parallel dispatch, need it done first."""
+        kernel = self.quant_method.moe_kernel
+        if kernel is None or self.use_ep:
+            return None
+        return kernel.fused_experts.apply_from_logits(
+            x, self.w13_weight, self.w2_weight, router_logits, router
         )
 
     def forward_monolithic(

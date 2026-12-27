@@ -16,6 +16,12 @@ from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
+    FusedMoERouter,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -884,10 +890,7 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
 
 
 class AiterAsmW4A16Experts(AiterW4A16Experts):
-    """SiLU MXFP4 W4A16 experts on aiter's precompiled `moe_w4a16`, for the
-    shapes it has. Weights it cannot hold keep the checkpoint layout and run on
-    the base class.
-    """
+    """SiLU MXFP4 experts on aiter's `moe_w4a16`, or on the base class if it cannot."""
 
     @staticmethod
     def prepare_mxfp4_weights(
@@ -920,6 +923,54 @@ class AiterAsmW4A16Experts(AiterW4A16Experts):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.moe_w4a16_ready = layer.moe_w4a16_ready
+
+    @property
+    def shared_experts_stream_tokens(self) -> int:
+        config = self.moe_config
+        flash = config.intermediate_size_per_partition == 2304
+        unsharded = config.num_local_experts == config.num_experts
+        return 4096 if flash and unsharded and self.moe_w4a16_ready else 0
+
+    def apply_from_logits(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        router_logits: torch.Tensor,
+        router: FusedMoERouter,
+    ) -> torch.Tensor | None:
+        if not self.moe_w4a16_ready:
+            return None
+        try:
+            from aiter.ops.asm.moe_w4a16 import (
+                moe_w4a16_from_logits,
+                moe_w4a16_takes_logits,
+            )
+        except ImportError:
+            return None
+        rows, hidden = hidden_states.shape
+        config = self.moe_config
+        if not moe_w4a16_takes_logits(
+            hidden, config.intermediate_size_per_partition, rows
+        ):
+            return None
+        bias = router.plain_topk_bias()
+        if (
+            bias is None
+            or router_logits.dtype != torch.float32
+            or get_moe_padding_mask(rows) is not None
+        ):
+            return None
+        return moe_w4a16_from_logits(
+            hidden_states.contiguous(),
+            w1,
+            self.w1_scale,
+            w2,
+            self.w2_scale,
+            router_logits.contiguous(),
+            bias.data.float(),
+            router.routed_scaling_factor,
+        )
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

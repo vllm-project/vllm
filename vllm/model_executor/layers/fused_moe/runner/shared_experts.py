@@ -44,6 +44,7 @@ class SharedExperts(torch.nn.Module):
         moe_config: FusedMoEConfig,
         enable_dbo: bool,
         mk_can_overlap_shared_experts: Callable[[], bool],
+        stream_tokens: Callable[[], int] = lambda: 0,
     ):
         super().__init__()
 
@@ -57,6 +58,7 @@ class SharedExperts(torch.nn.Module):
         self._moe_config = moe_config
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
+        self._stream_tokens = stream_tokens
 
         # With fully-sharded LoRA the shared experts' LoRA layers issue TP
         # collectives themselves, so they must not run on the aux stream
@@ -127,11 +129,14 @@ class SharedExperts(torch.nn.Module):
         if self._mk_can_overlap_shared_experts():
             return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
 
+        threshold = envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+        if not envs.is_set("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD"):
+            threshold = max(threshold, self._stream_tokens())
+
         should_run_shared_in_aux_stream = (
             current_platform.is_cuda_alike()
             and self._stream is not None
-            and hidden_states.shape[0]
-            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and hidden_states.shape[0] <= threshold
         )
 
         if should_run_shared_in_aux_stream:

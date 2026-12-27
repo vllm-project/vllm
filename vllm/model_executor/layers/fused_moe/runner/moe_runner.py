@@ -299,6 +299,7 @@ class MoERunner(MoERunnerInterface):
                 moe_config=moe_config,
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
+                stream_tokens=lambda: self._quant_method.shared_experts_stream_tokens,
             )
 
         # Needed for string -> MoERunner layer lookup in custom ops.
@@ -677,21 +678,25 @@ class MoERunner(MoERunnerInterface):
             )
         else:
             assert hidden_states_scale is None
-            # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
+            fused_out = self.routed_experts.forward_from_logits(
+                hidden_states, router_logits, self.router
             )
+            if fused_out is None:
+                # Modular kernels: select experts first, then call routed_experts
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None

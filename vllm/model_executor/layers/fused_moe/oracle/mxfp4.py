@@ -1052,11 +1052,10 @@ def select_deepseek_v4_mxfp4_moe_backend(
         if (
             envs.VLLM_ROCM_USE_AITER_MOE_W4A16_ASM
             and config.num_local_experts == config.num_experts
-            and config.intermediate_size_per_partition == 3072
+            and config.intermediate_size_per_partition in (2304, 3072)
             and _is_mi300x()
         ):
-            # Measured on DeepSeek-V4-Pro's unsharded experts on MI300X only;
-            # sharded experts and MI325X stay opt-in.
+            # Measured on unsharded experts on MI300X only; the rest stays opt-in.
             priority_backends.insert(2, Mxfp4MoeBackend.AITER_ASM_MXFP4_BF16)
     else:
         priority_backends = _get_priority_backends()

@@ -1464,9 +1464,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_AITER_RMSNORM": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_RMSNORM", "True").lower() in ("true", "1")
     ),
-    # Whether moe_backend="auto" may pick aiter's precompiled MXFP4 experts if aiter
-    # ops are enabled (DeepSeek-V4-Pro, unsharded experts, MI300X). Set to 0 to keep
-    # the Triton kernel; moe_backend="aiter" is not affected. By default is enabled.
+    # Whether moe_backend="auto" may pick aiter's precompiled MXFP4 experts if aiter ops
+    # are enabled (DeepSeek-V4-Pro, V4.1-Flash, unsharded, MI300X). Set to 0 to keep the
+    # Triton kernel; moe_backend="aiter" is not affected. By default is enabled.
     "VLLM_ROCM_USE_AITER_MOE_W4A16_ASM": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE_W4A16_ASM", "True").lower() in ("true", "1")
     ),
