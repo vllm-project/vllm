@@ -143,3 +143,19 @@ def test_multi_thread_pt_bounds_in_flight_shards(monkeypatch):
 
     assert len(yielded) == num_shards
     assert peak_unconsumed <= max_workers
+
+
+def test_multi_thread_safetensors_accepts_none_max_workers(monkeypatch):
+    files = [f"shard-{i}.safetensors" for i in range(4)]
+    monkeypatch.setattr(
+        weight_utils,
+        "load_file",
+        lambda st_file, **kwargs: {f"{st_file}.w": torch.tensor([1.0])},
+    )
+    yielded = [
+        name
+        for name, _ in multi_thread_safetensors_weights_iterator(
+            files, use_tqdm_on_load=False, max_workers=None  # type: ignore[arg-type]
+        )
+    ]
+    assert sorted(yielded) == sorted(f"{f}.w" for f in files)

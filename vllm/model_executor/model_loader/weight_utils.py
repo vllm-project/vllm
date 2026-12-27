@@ -1252,9 +1252,13 @@ def _iter_bounded_futures(
     executor: concurrent.futures.ThreadPoolExecutor,
     load_fn: Callable[[str], dict[str, torch.Tensor]],
     files: Iterable[str],
-    max_in_flight: int,
+    max_in_flight: int | None,
 ) -> Generator[concurrent.futures.Future[dict[str, torch.Tensor]], None, None]:
     """Submit files lazily so at most `max_in_flight` shards stay in flight."""
+    window = max(
+        1,
+        max_in_flight if max_in_flight is not None else executor._max_workers,
+    )
     file_iter = iter(files)
     pending: set[concurrent.futures.Future[dict[str, torch.Tensor]]] = set()
 
@@ -1265,7 +1269,7 @@ def _iter_bounded_futures(
             return
         pending.add(executor.submit(load_fn, next_file))
 
-    for _ in range(max_in_flight):
+    for _ in range(window):
         _submit_one()
     try:
         while pending:
