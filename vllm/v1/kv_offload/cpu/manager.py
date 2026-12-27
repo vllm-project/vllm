@@ -637,9 +637,8 @@ class CPUOffloadingManager(OffloadingManager):
 
         keys_to_retry: list[OffloadKey] = []
         # A request-free offer gets the same group-aligned cut: the chunks
-        # that fit are stored, the rest are reported in keys_to_retry and
-        # dropped by the caller (their blocks were reallocated this step,
-        # so they cannot be re-offered).
+        # that fit are stored, the rest are reported in keys_to_retry for
+        # the caller to handle.
         if allow_partial:
             # Protected chunks are not evicted, so they are not room for the offer.
             num_storable_slots = (
