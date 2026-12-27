@@ -3566,8 +3566,8 @@ def test_engine_ttl_disabled(default_vllm_config, dist_init):
     CpuPlatform(),
 )
 def test_cpu_worker_reserves_a_core_of_its_cpuset(dist_init, monkeypatch, tmp_path):
-    """The container may use the first thread of two of the three cores and OpenMP has
-    bound the worker to core 0: it has to move to core 1."""
+    """The container may use the first thread of two of the three cores of node 0 and
+    none of node 1. OpenMP has bound the worker to core 0: it has to move to core 1."""
     config = create_vllm_config()
     _kv_transfer_config(config).kv_buffer_device = "cpu"
     kv_cache_config = as_single_stage(make_kv_cache_config(block_size=16))
@@ -3577,6 +3577,7 @@ def test_cpu_worker_reserves_a_core_of_its_cpuset(dist_init, monkeypatch, tmp_pa
         topology = tmp_path / f"cpu/cpu{cpu}/topology"
         topology.mkdir(parents=True)
         (topology / "thread_siblings_list").write_text(f"{cpu % 3},{cpu % 3 + 3}")
+    (tmp_path / "node/node1/cpu6").mkdir(parents=True)
 
     def on_host(func):
         def call(path, *args, **kwargs):
@@ -3586,22 +3587,22 @@ def test_cpu_worker_reserves_a_core_of_its_cpuset(dist_init, monkeypatch, tmp_pa
 
         return call
 
-    cpuset, affinity = {0, 1}, {0}
+    cpuset, masks = {0, 1}, [{0}]
 
     def sched_setaffinity(pid, cpus):
-        nonlocal affinity
         if cpuset.isdisjoint(cpus):
             raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
-        affinity = cpuset.intersection(cpus)
+        masks.append(cpuset.intersection(cpus))
 
     monkeypatch.setattr(os, "listdir", on_host(os.listdir))
     monkeypatch.setattr(os.path, "exists", on_host(os.path.exists))
     monkeypatch.setattr("builtins.open", on_host(open))
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: affinity, raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: masks[-1], raising=False)
     monkeypatch.setattr(os, "sched_setaffinity", sched_setaffinity, raising=False)
 
     NixlConnectorWorker(config, "engine", kv_cache_config).shutdown()
-    assert affinity == {1}
+    # Back on core 0 after the discovery, then on core 1.
+    assert masks[-2:] == [{0}, {1}]
 
 
 @pytest.mark.cpu_test
