@@ -23,6 +23,9 @@ inline bool cmp_weight_desc(const WeightIdx& a, const WeightIdx& b) {
   if (na != nb) {
     return !na;
   }
+  if (na) {
+    return a.idx < b.idx;
+  }
   if (a.w != b.w) {
     return a.w > b.w;
   }
@@ -56,10 +59,15 @@ void balanced_packing_1d(const double* weight, int num_groups, int num_packs,
     const int g = items[i].idx;
     int best = 0;
     double best_w = pack_w[0];
-    for (int p = 1; p < num_packs; ++p) {
-      if (pack_w[p] < best_w) {
-        best_w = pack_w[p];
-        best = p;
+    if (!std::isnan(best_w)) {
+      for (int p = 1; p < num_packs; ++p) {
+        if (std::isnan(pack_w[p]) || pack_w[p] < best_w) {
+          best_w = pack_w[p];
+          best = p;
+          if (std::isnan(best_w)) {
+            break;
+          }
+        }
       }
     }
     pack_index[g] = best;
@@ -83,11 +91,16 @@ void replicate_experts_1d(const double* weight, int num_log, int num_phy,
   for (int i = num_log; i < num_phy; ++i) {
     int best = 0;
     double best_val = weight[0] / static_cast<double>(logcnt[0]);
-    for (int j = 1; j < num_log; ++j) {
-      const double v = weight[j] / static_cast<double>(logcnt[j]);
-      if (v > best_val) {
-        best_val = v;
-        best = j;
+    if (!std::isnan(best_val)) {
+      for (int j = 1; j < num_log; ++j) {
+        const double v = weight[j] / static_cast<double>(logcnt[j]);
+        if (std::isnan(v) || v > best_val) {
+          best_val = v;
+          best = j;
+          if (std::isnan(best_val)) {
+            break;
+          }
+        }
       }
     }
     phy2log[i] = best;
@@ -169,11 +182,11 @@ void rebalance_layer_range(const float* weight, const int64_t* old_map,
     int64_t* out = out_map + static_cast<size_t>(l) * num_phy;
 
     for (int g = 0; g < num_groups; ++g) {
-      float sum = 0.0f;
+      double sum = 0.0;
       for (int k = 0; k < group_size; ++k) {
-        sum += wl[g * group_size + k];
+        sum += static_cast<double>(wl[g * group_size + k]);
       }
-      tpg[g] = static_cast<double>(sum);
+      tpg[g] = static_cast<double>(static_cast<float>(sum));
     }
     balanced_packing_1d(tpg.data(), num_groups, num_nodes, g_pack.data(),
                         g_rank.data(), items, pack_w, pack_c);

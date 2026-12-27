@@ -1026,10 +1026,13 @@ def test_eplb_c_matches_python_reference(
     gen = torch.Generator().manual_seed(42)
     policy = DefaultEplbPolicy()
     old_map = None
+    nan_load = torch.rand(layers, experts, generator=gen) * 1000.0
+    nan_load[0, experts // 2] = float("nan")
     for load in (
         torch.zeros(layers, experts),
         torch.ones(layers, experts),
         torch.rand(layers, experts, generator=gen) * 1000.0,
+        nan_load,
     ):
         stats = EplbStats(load, replicas, groups, nodes, ranks)
         actual = policy.rebalance_experts(stats, old_map)
