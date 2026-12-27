@@ -7,6 +7,7 @@ import threading
 import time
 from collections import defaultdict
 
+import vllm.envs as envs
 from vllm.config import ParallelConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -391,19 +392,37 @@ def initialize_ray_cluster(
     else:
         logger.info("No current placement group found. Creating a new placement group.")
         num_devices_in_cluster = ray.cluster_resources().get(device_str, 0)
+        per_worker_devices = (
+            envs.VLLM_RAY_PER_WORKER_GPUS if device_str == "GPU" else 1.0
+        )
+        if not 0 < per_worker_devices <= 1.0:
+            raise ValueError(
+                f"VLLM_RAY_PER_WORKER_GPUS must be in (0, 1], got {per_worker_devices}."
+            )
         # Log a warning message and delay resource allocation failure response.
         # Avoid immediate rejection to allow user-initiated placement group
         # created and wait cluster to be ready
-        if parallel_config.world_size > num_devices_in_cluster:
+        if parallel_config.world_size * per_worker_devices > num_devices_in_cluster:
             logger.warning(
                 "The number of required %ss exceeds the total "
                 "number of available %ss in the placement group.",
                 device_str,
                 device_str,
             )
+        if (
+            device_str == "GPU"
+            and parallel_config.world_size > 1
+            and per_worker_devices <= 0.5
+        ):
+            logger.warning(
+                "VLLM_RAY_PER_WORKER_GPUS=%s allows Ray PACK placement to "
+                "co-locate multiple workers on the same physical GPU. Supply "
+                "an explicit placement group if each rank needs its own GPU.",
+                per_worker_devices,
+            )
         # Create a new placement group
         placement_group_specs: list[dict[str, float]] = [
-            {device_str: 1.0} for _ in range(parallel_config.world_size)
+            {device_str: per_worker_devices} for _ in range(parallel_config.world_size)
         ]
 
         # By default, Ray packs resources as much as possible.
