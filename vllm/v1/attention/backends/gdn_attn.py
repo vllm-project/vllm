@@ -14,6 +14,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.abstract import (
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
+    get_mamba_prefill_checkpoint_grid,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
@@ -26,6 +27,7 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -45,6 +47,51 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
 FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
+
+
+def _has_gdn_prefill_conv() -> bool:
+    return hasattr(torch.ops._C, "gdn_prefill_conv")
+
+
+def _supports_mixed_full_cuda_graph(vllm_config: VllmConfig) -> bool:
+    """Whether this GDN configuration can run a token-keyed FULL graph.
+
+    The graph keeps the non-spec prefill and spec verify routines side by side
+    over disjoint compact token partitions. This requires FlashInfer's
+    device-indexed prefill kernel and the fused prefill convolution.
+    """
+    if (
+        not current_platform.is_cuda()
+        or vllm_config.cache_config.use_replayssm
+        or envs.VLLM_BATCH_INVARIANT
+        or not _has_gdn_prefill_conv()
+    ):
+        return False
+
+    text_config = vllm_config.model_config.hf_text_config
+    if (
+        vllm_config.model_config.dtype != torch.bfloat16
+        or getattr(text_config, "hidden_act", None) not in ("silu", "swish")
+        or getattr(text_config, "linear_key_head_dim", None) != 128
+        or getattr(text_config, "linear_value_head_dim", None) != 128
+        or getattr(text_config, "linear_conv_kernel_dim", None) != 4
+    ):
+        return False
+
+    if getattr(vllm_config.cache_config, "enable_prefix_caching", False):
+        alignment = get_kv_cache_checkpoint_alignment(vllm_config)
+        if (
+            alignment is not None
+            and alignment % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT != 0
+        ):
+            return False
+
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _resolve_gdn_prefill_backend,
+    )
+
+    _, backend = _resolve_gdn_prefill_backend(vllm_config)
+    return backend == "flashinfer"
 
 
 def plan_flashinfer_checkpoints(
@@ -158,6 +205,22 @@ class GDNAttentionMetadata:
     num_spec_decode_tokens: int
     num_actual_tokens: int
 
+    # Token-keyed FULL graph metadata. Both routines are always captured and
+    # consume disjoint slices of a compact token permutation.
+    is_mixed_full_cudagraph: bool = False
+    mixed_query_start_loc: torch.Tensor | None = None
+    mixed_non_spec_query_start_loc: torch.Tensor | None = None
+    mixed_spec_query_start_loc: torch.Tensor | None = None
+    mixed_non_spec_state_indices: torch.Tensor | None = None
+    mixed_spec_conv_state_indices: torch.Tensor | None = None
+    mixed_spec_state_indices: torch.Tensor | None = None
+    mixed_spec_sequence_masks: torch.Tensor | None = None
+    mixed_spec_query_len: int = 0
+    mixed_token_perm: torch.Tensor | None = None
+    mixed_token_inv_perm: torch.Tensor | None = None
+    mixed_token_spec_masks: torch.Tensor | None = None
+    mixed_token_valid_masks: torch.Tensor | None = None
+
     checkpoint: MambaPrefillCheckpointMetadata | None = None
     flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
     # Per checkpoint row, the 64-token chunk its checkpoint starts (-1: none),
@@ -219,6 +282,19 @@ class GDNAttentionMetadata:
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        del kv_cache_spec
+        if cls is GDNAttentionMetadataBuilder and _supports_mixed_full_cuda_graph(
+            vllm_config
+        ):
+            return AttentionCGSupport.ALWAYS
+        return cls._cudagraph_support
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(
@@ -346,6 +422,85 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             device=device,
         )
 
+        self.supports_mixed_full_graph = _supports_mixed_full_cuda_graph(vllm_config)
+        if self.supports_mixed_full_graph:
+            max_reqs = self.decode_cudagraph_max_bs
+            max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+            self.full_graph_max_tokens = max_tokens
+            self.full_graph_query_start_loc: torch.Tensor = torch.empty(
+                (max_reqs + 1,), dtype=torch.int32, device=device
+            )
+            self.full_graph_non_spec_query_start_loc: torch.Tensor = torch.empty(
+                (max_reqs + 1,), dtype=torch.int32, device=device
+            )
+            self.full_graph_spec_query_start_loc: torch.Tensor = torch.empty(
+                (max_reqs + 1,), dtype=torch.int32, device=device
+            )
+            self.full_graph_non_spec_state_indices: torch.Tensor = torch.empty(
+                (max_reqs,), dtype=torch.int32, device=device
+            )
+            self.full_graph_spec_conv_state_indices: torch.Tensor = torch.empty(
+                (max_reqs,), dtype=torch.int32, device=device
+            )
+            self.full_graph_spec_state_indices: torch.Tensor = torch.empty(
+                (max_reqs, self.num_spec + 1),
+                dtype=torch.int32,
+                device=device,
+            )
+            self.full_graph_num_accepted_tokens: torch.Tensor = torch.empty(
+                (max_reqs,), dtype=torch.int32, device=device
+            )
+            self.full_graph_spec_sequence_masks: torch.Tensor = torch.empty(
+                (max_reqs,), dtype=torch.bool, device=device
+            )
+            self.full_graph_has_initial_state: torch.Tensor = torch.empty(
+                (max_reqs,), dtype=torch.bool, device=device
+            )
+            self.full_graph_token_perm: torch.Tensor = torch.empty(
+                (max_tokens,), dtype=torch.int64, device=device
+            )
+            self.full_graph_token_inv_perm: torch.Tensor = torch.empty(
+                (max_tokens,), dtype=torch.int64, device=device
+            )
+            self.full_graph_token_spec_masks: torch.Tensor = torch.empty(
+                (max_tokens,), dtype=torch.bool, device=device
+            )
+            self.full_graph_token_valid_masks: torch.Tensor = torch.empty(
+                (max_tokens,), dtype=torch.bool, device=device
+            )
+            self.full_graph_checkpoint_offsets: torch.Tensor | None = None
+            self.full_graph_checkpoint_state_indices: torch.Tensor | None = None
+            self.full_graph_checkpoint_cu_starts: torch.Tensor | None = None
+            self.full_graph_checkpoint_rows: torch.Tensor | None = None
+            self.full_graph_checkpoint_slots: torch.Tensor | None = None
+            self.full_graph_checkpoint_emitted_capacity = 0
+            self.full_graph_checkpoint_capacity = 0
+            if self.plan_flashinfer_checkpoints:
+                checkpoint_grid = get_mamba_prefill_checkpoint_grid(vllm_config)
+                self.full_graph_checkpoint_capacity = cdiv(max_tokens, checkpoint_grid)
+                emitted_capacity = max_tokens // self.checkpoint_alignment
+                self.full_graph_checkpoint_emitted_capacity = emitted_capacity
+                self.full_graph_checkpoint_offsets = torch.empty(
+                    (max_reqs,), dtype=torch.int32, device=device
+                )
+                self.full_graph_checkpoint_state_indices = torch.empty(
+                    (max_reqs,), dtype=torch.int32, device=device
+                )
+                self.full_graph_checkpoint_cu_starts = torch.empty(
+                    (max_reqs + 1,), dtype=torch.int64, device=device
+                )
+                self.full_graph_checkpoint_rows = torch.empty(
+                    (max_reqs,), dtype=torch.int32, device=device
+                )
+                # The trailing per-row sentinel slots let padding/no-checkpoint
+                # rows scatter without boolean indexing or a shared write.
+                self.full_graph_checkpoint_slots = torch.empty(
+                    (emitted_capacity + max_reqs,),
+                    dtype=torch.int32,
+                    device=device,
+                )
+                self.full_graph_checkpoint_slots.fill_(-1)
+
         self.use_replayssm: bool = (
             vllm_config.cache_config.use_replayssm
             and not vllm_config.cache_config.use_kda_recoverssm
@@ -437,6 +592,266 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             ),
         )
 
+    def _stage_mixed_full_graph_inputs(
+        self,
+        m: CommonAttentionMetadata,
+        block_table_tensor: torch.Tensor,
+        num_decode_draft_tokens_cpu: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+    ) -> None:
+        """Refresh the buffers embedded in token-keyed FULL graphs."""
+        assert self.supports_mixed_full_graph
+        num_reqs = m.num_reqs
+        assert num_reqs <= self.decode_cudagraph_max_bs
+        num_tokens = m.num_actual_tokens
+        assert num_tokens <= self.full_graph_max_tokens
+
+        query_start_loc = self.full_graph_query_start_loc[: num_reqs + 1]
+        query_start_loc.copy_(m.query_start_loc[: num_reqs + 1], non_blocking=True)
+        query_lens = query_start_loc[1:] - query_start_loc[:-1]
+        row_valid = m.seq_lens[:num_reqs] > 0
+
+        spec_mask = self.full_graph_spec_sequence_masks[:num_reqs]
+        if (
+            self.use_spec_decode
+            and num_decode_draft_tokens_cpu is not None
+            and num_decode_draft_tokens_cpu.numel() >= num_reqs
+        ):
+            spec_mask.copy_(
+                num_decode_draft_tokens_cpu[:num_reqs] >= 0,
+                non_blocking=True,
+            )
+            spec_mask.logical_and_(row_valid)
+        else:
+            spec_mask.zero_()
+
+        non_spec_mask = row_valid & ~spec_mask
+        spec_lens = torch.where(spec_mask, query_lens, 0)
+        non_spec_lens = torch.where(non_spec_mask, query_lens, 0)
+
+        non_spec_qsl = self.full_graph_non_spec_query_start_loc[: num_reqs + 1]
+        non_spec_qsl[0].zero_()
+        torch.cumsum(non_spec_lens, dim=0, out=non_spec_qsl[1:])
+        non_spec_tokens = non_spec_qsl[-1]
+
+        spec_qsl = self.full_graph_spec_query_start_loc[: num_reqs + 1]
+        spec_qsl[0].copy_(non_spec_tokens)
+        torch.cumsum(spec_lens, dim=0, out=spec_qsl[1:])
+        spec_qsl[1:].add_(non_spec_tokens)
+
+        non_spec_state_indices = self.full_graph_non_spec_state_indices[:num_reqs]
+        non_spec_state_indices.copy_(
+            torch.where(
+                non_spec_mask,
+                block_table_tensor[:num_reqs, 0],
+                NULL_BLOCK_ID,
+            ),
+            non_blocking=True,
+        )
+        spec_conv_state_indices = self.full_graph_spec_conv_state_indices[:num_reqs]
+        spec_conv_state_indices.copy_(
+            torch.where(
+                spec_mask,
+                block_table_tensor[:num_reqs, 0],
+                NULL_BLOCK_ID,
+            ),
+            non_blocking=True,
+        )
+
+        spec_state_indices = self.full_graph_spec_state_indices[:num_reqs]
+        assert block_table_tensor.shape[1] >= self.num_spec + 1
+        spec_state_indices.copy_(
+            torch.where(
+                spec_mask[:, None],
+                block_table_tensor[:num_reqs, : self.num_spec + 1],
+                NULL_BLOCK_ID,
+            ),
+            non_blocking=True,
+        )
+
+        accepted = self.full_graph_num_accepted_tokens[:num_reqs]
+        if num_accepted_tokens is not None:
+            accepted.copy_(num_accepted_tokens[:num_reqs], non_blocking=True)
+        else:
+            accepted.fill_(1)
+        accepted.copy_(
+            torch.where(spec_mask, accepted, 1),
+            non_blocking=True,
+        )
+
+        has_initial_state = self.full_graph_has_initial_state[:num_reqs]
+        has_initial_state.copy_(
+            m.compute_num_computed_tokens()[:num_reqs] > 0, non_blocking=True
+        )
+        has_initial_state.logical_and_(row_valid)
+
+        token_pos = torch.arange(
+            num_tokens, dtype=torch.int64, device=query_lens.device
+        )
+        true_tokens = query_start_loc[-1]
+        req_ids = torch.searchsorted(query_start_loc[1:], token_pos, right=True)
+        req_ids.clamp_(max=num_reqs - 1)
+        token_in_queries = token_pos < true_tokens
+        token_valid = token_in_queries & row_valid[req_ids]
+        token_spec = token_valid & spec_mask[req_ids]
+        token_group = torch.where(
+            token_spec,
+            1,
+            torch.where(token_valid, 0, 2),
+        )
+        perm = torch.argsort(token_group, stable=True)
+        inv_perm = torch.argsort(perm)
+        self.full_graph_token_perm[:num_tokens].copy_(perm)
+        self.full_graph_token_inv_perm[:num_tokens].copy_(inv_perm)
+        self.full_graph_token_spec_masks[:num_tokens].copy_(token_spec[perm])
+        self.full_graph_token_valid_masks[:num_tokens].copy_(token_valid[perm])
+
+        if not self.plan_flashinfer_checkpoints:
+            return
+        assert self.full_graph_checkpoint_offsets is not None
+        assert self.full_graph_checkpoint_state_indices is not None
+        assert self.full_graph_checkpoint_cu_starts is not None
+        assert self.full_graph_checkpoint_slots is not None
+
+        offsets = [0] * num_reqs
+        checkpoint_states = [NULL_BLOCK_ID] * num_reqs
+        spec_mask_cpu = (
+            num_decode_draft_tokens_cpu[:num_reqs] >= 0
+            if self.use_spec_decode and num_decode_draft_tokens_cpu is not None
+            else torch.zeros(num_reqs, dtype=torch.bool)
+        )
+        row_valid_cpu = (
+            m.seq_lens_cpu_upper_bound[:num_reqs] > 0
+            if m.seq_lens_cpu_upper_bound is not None
+            else torch.ones(num_reqs, dtype=torch.bool)
+        )
+        for row, (offset, state_index) in (m.mamba_prefill_checkpoints or {}).items():
+            if (
+                row < num_reqs
+                and offset > 0
+                and bool(row_valid_cpu[row])
+                and not bool(spec_mask_cpu[row])
+            ):
+                offsets[row] = offset
+                checkpoint_states[row] = state_index
+        offset_buf = self.full_graph_checkpoint_offsets[:num_reqs]
+        state_buf = self.full_graph_checkpoint_state_indices[:num_reqs]
+        offset_buf.copy_(
+            torch.tensor(offsets, dtype=torch.int32, device=offset_buf.device),
+            non_blocking=True,
+        )
+        state_buf.copy_(
+            torch.tensor(checkpoint_states, dtype=torch.int32, device=state_buf.device),
+            non_blocking=True,
+        )
+
+        alignment = self.checkpoint_alignment
+        cu_starts = self.full_graph_checkpoint_cu_starts[: num_reqs + 1]
+        cu_starts[0].zero_()
+        torch.cumsum(
+            (non_spec_lens // alignment).to(torch.int64),
+            dim=0,
+            out=cu_starts[1:],
+        )
+
+        slots = self.full_graph_checkpoint_slots
+        slots.fill_(-1)
+        has_checkpoint = offset_buf > 0
+        used_idx = torch.cumsum(has_checkpoint.to(torch.int32), dim=0) - 1
+        rows = self.full_graph_checkpoint_rows[:num_reqs]
+        rows.copy_(torch.where(has_checkpoint, used_idx, 0))
+        valid_slots = cu_starts[:-1] + offset_buf.to(torch.int64) // alignment - 1
+        sentinel_slots = self.full_graph_checkpoint_emitted_capacity + torch.arange(
+            num_reqs, dtype=torch.int64, device=slots.device
+        )
+        scatter_slots = torch.where(has_checkpoint, valid_slots, sentinel_slots)
+        slots.scatter_(
+            0,
+            scatter_slots,
+            torch.where(has_checkpoint, used_idx, -1).to(torch.int32),
+        )
+
+    def _build_mixed_full_graph_metadata(
+        self,
+        m: CommonAttentionMetadata,
+        block_table_tensor: torch.Tensor,
+        num_decode_draft_tokens_cpu: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor | None,
+    ) -> GDNAttentionMetadata:
+        """Capture both routines over a dynamically partitioned compact batch."""
+        self._stage_mixed_full_graph_inputs(
+            m,
+            block_table_tensor,
+            num_decode_draft_tokens_cpu,
+            num_accepted_tokens,
+        )
+        num_reqs = m.num_reqs
+        query_start_loc = self.full_graph_query_start_loc[: num_reqs + 1]
+        non_spec_qsl = self.full_graph_non_spec_query_start_loc[: num_reqs + 1]
+        spec_qsl = self.full_graph_spec_query_start_loc[: num_reqs + 1]
+        non_spec_state_indices = self.full_graph_non_spec_state_indices[:num_reqs]
+        spec_conv_state_indices = self.full_graph_spec_conv_state_indices[:num_reqs]
+        spec_state_indices = self.full_graph_spec_state_indices[:num_reqs]
+        has_initial_state = self.full_graph_has_initial_state[:num_reqs]
+        num_accepted = self.full_graph_num_accepted_tokens[:num_reqs]
+        spec_mask = self.full_graph_spec_sequence_masks[:num_reqs]
+        num_tokens = m.num_actual_tokens
+
+        checkpoint: MambaPrefillCheckpointMetadata | None = None
+        plan: GDNFlashInferCheckpointPlan | None = None
+        if self.plan_flashinfer_checkpoints:
+            assert self.full_graph_checkpoint_offsets is not None
+            assert self.full_graph_checkpoint_state_indices is not None
+            assert self.full_graph_checkpoint_cu_starts is not None
+            assert self.full_graph_checkpoint_rows is not None
+            assert self.full_graph_checkpoint_slots is not None
+            checkpoint = MambaPrefillCheckpointMetadata(
+                self.full_graph_checkpoint_offsets[:num_reqs],
+                self.full_graph_checkpoint_state_indices[:num_reqs],
+            )
+            plan = GDNFlashInferCheckpointPlan(
+                every_n_tokens=self.checkpoint_alignment,
+                num_checkpoints=self.full_graph_checkpoint_capacity,
+                cu_starts=self.full_graph_checkpoint_cu_starts[: num_reqs + 1],
+                rows=self.full_graph_checkpoint_rows[:num_reqs],
+                slots=self.full_graph_checkpoint_slots,
+            )
+
+        return GDNAttentionMetadata(
+            num_prefills=num_reqs,
+            num_prefill_tokens=m.num_actual_tokens,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=num_tokens,
+            is_mixed_full_cudagraph=True,
+            mixed_query_start_loc=query_start_loc,
+            mixed_non_spec_query_start_loc=non_spec_qsl,
+            mixed_spec_query_start_loc=spec_qsl,
+            mixed_non_spec_state_indices=non_spec_state_indices,
+            mixed_spec_conv_state_indices=spec_conv_state_indices,
+            mixed_spec_state_indices=spec_state_indices,
+            mixed_spec_sequence_masks=spec_mask,
+            mixed_spec_query_len=self.num_spec + 1,
+            mixed_token_perm=self.full_graph_token_perm[:num_tokens],
+            mixed_token_inv_perm=self.full_graph_token_inv_perm[:num_tokens],
+            mixed_token_spec_masks=self.full_graph_token_spec_masks[:num_tokens],
+            mixed_token_valid_masks=self.full_graph_token_valid_masks[:num_tokens],
+            checkpoint=checkpoint,
+            flashinfer_checkpoint_plan=plan,
+            has_initial_state=has_initial_state,
+            non_spec_query_start_loc=non_spec_qsl,
+            non_spec_state_indices_tensor=non_spec_state_indices,
+            spec_query_start_loc=spec_qsl,
+            spec_state_indices_tensor=spec_state_indices,
+            num_accepted_tokens=num_accepted,
+            spec_sequence_masks=spec_mask,
+            prefill_query_start_loc=non_spec_qsl,
+            prefill_state_indices=non_spec_state_indices,
+            prefill_has_initial_state=has_initial_state,
+        )
+
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
@@ -461,6 +876,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.kv_cache_spec,
                 self.vllm_config.cache_config.enable_prefix_caching,
                 self.num_speculative_blocks,
+            )
+
+        if self.supports_mixed_full_graph and m.is_mixed_full_cudagraph:
+            return self._build_mixed_full_graph_metadata(
+                m,
+                block_table_tensor,
+                num_decode_draft_tokens_cpu,
+                num_accepted_tokens,
             )
 
         uniform_spec_sequence_length = None
@@ -1014,10 +1437,28 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ):
-        """This method builds the metadata for full cudagraph capture.
-        Currently, only decode is supported for full cudagraphs with Mamba.
-        """
+        """This method builds the metadata for full cudagraph capture."""
         m = common_attn_metadata
+
+        if self.supports_mixed_full_graph and m.is_mixed_full_cudagraph:
+            aligned_state_indices = getattr(self, "mamba_aligned_state_indices", None)
+            block_table_tensor = (
+                aligned_state_indices[: m.num_reqs]
+                if aligned_state_indices is not None
+                else mamba_get_block_table_tensor(
+                    m.block_table_tensor,
+                    m.seq_lens,
+                    self.kv_cache_spec,
+                    self.vllm_config.cache_config.enable_prefix_caching,
+                    self.num_speculative_blocks,
+                )
+            )
+            return self._build_mixed_full_graph_metadata(
+                m,
+                block_table_tensor,
+                None,
+                None,
+            )
 
         assert (
             m.num_reqs <= self.decode_cudagraph_max_bs

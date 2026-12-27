@@ -20,7 +20,7 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import CUDAGraphMode, SpeculativeConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn import (
     OlmoHybridGatedDeltaNetAttention,
@@ -261,6 +261,267 @@ def test_forward_core_split_matches_unified(
     torch.testing.assert_close(
         split_layer.kv_cache[1], unified_layer.kv_cache[1], atol=atol, rtol=rtol
     )
+
+
+@requires_flashinfer_gdn
+@torch.inference_mode()
+def test_mixed_full_graph_matches_eager_with_mtp(dist_init):
+    """The mixed-FULL routine matches the eager spec+prefill path under MTP3.
+
+    Capture and replay metadata share persistent buffers. The replay batch has
+    a speculative row, a prefill row, and tail token padding; padding must not
+    touch either row's state or appear in the output.
+    """
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    cfg = _make_vllm_config("qwen", "flashinfer")
+    cfg.speculative_config = SpeculativeConfig(method="ngram", num_speculative_tokens=3)
+    cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    cfg.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    config = cfg.model_config.hf_text_config
+    h, hv = config.linear_num_key_heads, config.linear_num_value_heads
+    k, v = config.linear_key_head_dim, config.linear_value_head_dim
+    conv_dim = 2 * h * k + hv * v
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1,
+        h,
+        hv,
+        k,
+        v,
+        4,
+        cfg.num_spec_tokens_for_verification,
+    )
+    builder = GDNAttentionMetadataBuilder(
+        MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=(conv_shape, ssm_shape),
+            dtypes=(torch.bfloat16, torch.bfloat16),
+        ),
+        [PREFIX],
+        cfg,
+        device,
+    )
+    assert builder.supports_mixed_full_graph
+
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[64, 42], query_lens=[4, 5]),
+        BLOCK_SIZE,
+        device,
+        arange_block_indices=True,
+    )
+    # Block zero is the null slot, not a live request's state.
+    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
+    drafts = torch.tensor([3, -1], dtype=torch.int32)
+    accepted = torch.tensor([2, 1], dtype=torch.int32, device=device)
+    mixed_common = common.replace(
+        num_actual_tokens=12,
+        max_query_len=12,
+        is_mixed_full_cudagraph=True,
+    )
+    with set_current_vllm_config(cfg):
+        captured = builder.build_for_cudagraph_capture(mixed_common)
+        mixed_meta = builder.build(
+            0,
+            mixed_common,
+            num_accepted_tokens=accepted,
+            num_decode_draft_tokens_cpu=drafts,
+        )
+        eager_meta = builder.build(
+            0,
+            common,
+            num_accepted_tokens=accepted,
+            num_decode_draft_tokens_cpu=drafts,
+        )
+    assert captured.is_mixed_full_cudagraph
+    assert mixed_meta.is_mixed_full_cudagraph
+    assert not eager_meta.is_mixed_full_cudagraph
+
+    pool_size = int(common.block_table_tensor.max().item()) + 1
+    conv_state = (
+        torch.randn(pool_size, *conv_shape, dtype=torch.bfloat16, device=device) * 0.05
+    )
+    ssm_state = (
+        torch.randn(pool_size, *ssm_shape, dtype=torch.bfloat16, device=device) * 0.05
+    )
+    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.1
+    dt_bias = torch.randn_like(a_log) * 0.1
+    conv_weight = torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device) * 0.1
+    mixed_qkv = torch.randn(12, conv_dim, dtype=torch.bfloat16, device=device) * 0.1
+    a = torch.randn(12, hv, dtype=torch.bfloat16, device=device) * 0.1
+    b = torch.randn_like(a) * 0.1
+
+    mixed_layer = _build_layer(
+        cfg,
+        "qwen",
+        conv_state.clone(),
+        ssm_state.clone(),
+        a_log,
+        dt_bias,
+        conv_weight,
+    )
+    eager_layer = _build_layer(
+        cfg,
+        "qwen",
+        conv_state.clone(),
+        ssm_state.clone(),
+        a_log,
+        dt_bias,
+        conv_weight,
+    )
+    mixed_out = _run_forward_core(mixed_layer, cfg, mixed_meta, mixed_qkv, b, a)
+    eager_out = _run_forward_core(eager_layer, cfg, eager_meta, mixed_qkv, b, a)
+
+    atol = rtol = 6e-2
+    torch.testing.assert_close(mixed_out, eager_out, atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        mixed_layer.kv_cache[0], eager_layer.kv_cache[0], atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        mixed_layer.kv_cache[1], eager_layer.kv_cache[1], atol=atol, rtol=rtol
+    )
+    assert torch.count_nonzero(mixed_out[9:]) == 0
+    torch.testing.assert_close(
+        mixed_layer.kv_cache[0][NULL_BLOCK_ID],
+        conv_state[NULL_BLOCK_ID],
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        mixed_layer.kv_cache[1][NULL_BLOCK_ID],
+        ssm_state[NULL_BLOCK_ID],
+        atol=0,
+        rtol=0,
+    )
+
+    # Capture the mixed routine itself. Rebuild the persistent metadata buffers
+    # between replays, including a composition where the two requests swap
+    # between prefill and speculative verify. Eager and graph layers start from
+    # the same state and evolve together, so state writes are checked after
+    # every replay rather than only on the first capture.
+    graph_layer = _build_layer(
+        cfg,
+        "qwen",
+        conv_state.clone(),
+        ssm_state.clone(),
+        a_log,
+        dt_bias,
+        conv_weight,
+    )
+    eager_builder = GDNAttentionMetadataBuilder(
+        MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=(conv_shape, ssm_shape),
+            dtypes=(torch.bfloat16, torch.bfloat16),
+        ),
+        [PREFIX],
+        cfg,
+        device,
+    )
+    capture_common = common.replace(
+        num_actual_tokens=12,
+        max_query_len=12,
+        is_mixed_full_cudagraph=True,
+    )
+    with set_current_vllm_config(cfg):
+        captured_meta = builder.build_for_cudagraph_capture(capture_common)
+    assert captured_meta.is_mixed_full_cudagraph
+
+    warmup_layer = _build_layer(
+        cfg,
+        "qwen",
+        conv_state.clone(),
+        ssm_state.clone(),
+        a_log,
+        dt_bias,
+        conv_weight,
+    )
+    _run_forward_core(warmup_layer, cfg, captured_meta, mixed_qkv, b, a)
+    torch.accelerator.synchronize()
+
+    graph_out = torch.zeros_like(mixed_out)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        set_current_vllm_config(cfg),
+        set_forward_context({graph_layer.prefix: captured_meta}, cfg),
+        torch.cuda.graph(graph),
+    ):
+        graph_layer._forward_core(mixed_qkv, b, a, graph_out)
+
+    graph_layer.kv_cache[0].copy_(conv_state)
+    graph_layer.kv_cache[1].copy_(ssm_state)
+    eager_layer.kv_cache[0].copy_(conv_state)
+    eager_layer.kv_cache[1].copy_(ssm_state)
+
+    for query_lens, seq_lens, drafts_values, accepted_values in (
+        ([4, 5], [64, 42], [3, -1], [2, 1]),
+        ([6, 4], [48, 58], [-1, 3], [1, 2]),
+        ([4, 5], [60, 40], [3, -1], [3, 2]),
+    ):
+        batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+        replay_common = create_common_attn_metadata(
+            batch, BLOCK_SIZE, device, arange_block_indices=True
+        )
+        replay_common = replay_common.replace(
+            block_table_tensor=replay_common.block_table_tensor + 1
+        )
+        drafts = torch.tensor(drafts_values, dtype=torch.int32)
+        accepted = torch.tensor(accepted_values, dtype=torch.int32, device=device)
+        mixed_replay = replay_common.replace(
+            num_actual_tokens=12,
+            max_query_len=12,
+            is_mixed_full_cudagraph=True,
+        )
+        with set_current_vllm_config(cfg):
+            builder.build(
+                0,
+                mixed_replay,
+                num_accepted_tokens=accepted,
+                num_decode_draft_tokens_cpu=drafts,
+            )
+            eager_meta = eager_builder.build(
+                0,
+                replay_common,
+                num_accepted_tokens=accepted,
+                num_decode_draft_tokens_cpu=drafts,
+            )
+
+        mixed_qkv.copy_(
+            torch.randn(12, conv_dim, dtype=torch.bfloat16, device=device) * 0.1
+        )
+        a.copy_(torch.randn(12, hv, dtype=torch.bfloat16, device=device) * 0.1)
+        b.copy_(torch.randn(12, hv, dtype=torch.bfloat16, device=device) * 0.1)
+        graph_out.fill_(0.375)
+        eager_out = _run_forward_core(eager_layer, cfg, eager_meta, mixed_qkv, b, a)
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        torch.testing.assert_close(graph_out, eager_out, atol=atol, rtol=rtol)
+        torch.testing.assert_close(
+            graph_layer.kv_cache[0],
+            eager_layer.kv_cache[0],
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            graph_layer.kv_cache[1],
+            eager_layer.kv_cache[1],
+            atol=atol,
+            rtol=rtol,
+        )
+        true_tokens = sum(query_lens)
+        assert torch.count_nonzero(graph_out[true_tokens:]) == 0
+        torch.testing.assert_close(
+            graph_layer.kv_cache[0][NULL_BLOCK_ID],
+            conv_state[NULL_BLOCK_ID],
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            graph_layer.kv_cache[1][NULL_BLOCK_ID],
+            ssm_state[NULL_BLOCK_ID],
+            atol=atol,
+            rtol=rtol,
+        )
 
 
 @requires_flashinfer_gdn
