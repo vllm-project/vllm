@@ -116,9 +116,11 @@ def test_flash_attn_registers_warmup_only_for_fa4(
         patch(f"{_FA_MODULE}.flash_attn_varlen_func"),
         patch(f"{_FA_MODULE}.get_flash_attn_version", return_value=version),
         patch(f"{_FA_MODULE}._FA4_MLA_PREFILL_KERNEL.register_warmup") as register,
-        patch(f"{_FA_MODULE}.current_platform") as platform,
+        patch(
+            f"{_FA_MODULE}.current_platform.get_device_capability",
+            return_value=DeviceCapability(10, 0),
+        ),
     ):
-        platform.get_device_capability.return_value = DeviceCapability(10, 0)
         FlashAttnPrefillBackend(
             num_heads=16,
             scale=1.0,

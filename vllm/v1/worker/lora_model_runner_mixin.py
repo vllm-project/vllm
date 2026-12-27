@@ -11,13 +11,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
-from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.models import supports_lora
-
-logger = init_logger(__name__)
 
 
 # Defined as a mixin for GPUModelRunner

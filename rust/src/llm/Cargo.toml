@@ -22,6 +22,7 @@ tracing.workspace = true
 uuid.workspace = true
 vllm-engine-core-client.workspace = true
 vllm-metrics.workspace = true
+vllm-mm-cache.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -29,7 +30,7 @@ bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
 rmp-serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 uuid.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }

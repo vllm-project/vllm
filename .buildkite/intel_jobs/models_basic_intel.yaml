@@ -1,0 +1,144 @@
+group: Models - Basic Intel
+depends_on:
+  - image-build-xpu
+steps:
+- label: ":intel: (BMG) Basic Models Tests (Initialization)"
+  key: basic-models-tests-initialization
+  timeout_in_minutes: 60
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/models/test_initialization.py
+    - tests/models/registry.py
+    - tests/models/test_beam_construction.py
+    - tests/models/test_beam_weight_mapping.py
+    - tests/models/test_beam_numerics.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_XPU_FUSED_MOE_USE_REF=1 &&
+      pytest -v -s tests/models/test_initialization.py::test_can_initialize_large_subset[Eagle3MiniMaxM2ForCausalLM] &&
+      pytest -v -s tests/models/test_initialization.py::test_can_initialize_small_subset &&
+      pytest -v -s
+      tests/models/test_beam_construction.py
+      tests/models/test_beam_weight_mapping.py
+      tests/models/test_beam_numerics.py'
+
+- label: ":intel: (BMG) Model Registry"
+  key: model-registry-intel
+  optional: true
+  soft_fail: true
+  timeout_in_minutes: 30
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/models/registry.py
+    - tests/models/test_registry.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/models/test_registry.py'
+
+- label: ":intel: (BMG) Basic Models (OLMoE)"
+  key: basic-models-olmoe-intel
+  optional: true
+  timeout_in_minutes: 60
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/models/transformers/test_backend.py
+  commands:
+    - >-
+      pytest -v -s tests/models/transformers/test_backend.py::test_models -k OLMoE
+
+- label: ":intel: (BMG) Basic Models (Kimi K3)"
+  key: basic-models-kimi-k3-intel
+  optional: true
+  timeout_in_minutes: 120
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - csrc/kimi_k3/
+    - tests/models/kimi_k3/
+    - tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/models/kimi_k3
+      tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py
+      --ignore=tests/models/kimi_k3/test_kv_balanced_mla.py
+      --ignore=tests/models/kimi_k3/test_prefix_cache.py
+      --ignore=tests/models/kimi_k3/amd_specialized_decode
+      --deselect="tests/models/kimi_k3/test_kda.py::test_kda_recoverssm_verify_and_group_commit"
+      --deselect="tests/models/kimi_k3/test_kda.py::test_triton_kda_checkpoint_correctness[state_dtype0-kimi_amd]"
+      --deselect="tests/models/kimi_k3/test_kda.py::test_triton_kda_checkpoint_correctness[state_dtype1-kimi_amd]"'
+
+- label: ":intel: (BMG) Basic Models Other"
+  key: basic-models-other-intel
+  optional: true
+  timeout_in_minutes: 120
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/models/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/models/qwen4_exp/test_ple.py
+      tests/models/glm5next
+      tests/models/step5
+      tests/models/test_nemotron_decision.py
+      tests/models/test_terratorch.py
+      tests/models/transformers/test_backend.py
+      tests/models/transformers/test_layer_registry_e2e.py
+      tests/models/test_muse_spark_logits_local.py
+      tests/models/test_muse_spark_fp32_rope.py
+      -k "not OLMoE"
+      --deselect="tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness"'

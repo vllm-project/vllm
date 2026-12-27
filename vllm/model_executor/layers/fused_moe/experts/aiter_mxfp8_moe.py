@@ -17,7 +17,6 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -45,8 +44,6 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-logger = init_logger(__name__)
 
 _AITER_SWIGLU_ALPHA = 1.702
 _AITER_SWIGLU_BETA = 1.0
@@ -86,6 +83,14 @@ class AiterMxfp8Experts(Mxfp8TritonExpertsBase):
     def expects_unquantized_inputs(self) -> bool:
         # aiter.fused_moe MXFP8-quantizes the activations internally.
         return True
+
+    @staticmethod
+    def supports_lora() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return False
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -363,10 +368,8 @@ class AiterTritonMxfp8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        # moe_gemm_a8w8 is called without expert biases, and AITER's top-k
-        # cannot add the fused shared-expert slots the modular routers append.
-        if moe_config.has_bias:
-            return False, "kernel does not support bias"
+        # AITER's top-k cannot add the fused shared-expert slots the modular
+        # routers append.
         if moe_config.is_fused_shared_expert_requested:
             return False, "kernel does not support fused shared experts"
         return mk.FusedMoEExperts.is_supported_config(

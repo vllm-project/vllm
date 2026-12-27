@@ -10,7 +10,6 @@ import torch
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CompilationConfig, CompilationMode
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-from vllm.platforms import current_platform
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.worker.gpu import eplb_utils as eplb
 from vllm.v1.worker.gpu import model_runner as mrv2
@@ -86,6 +85,7 @@ def _make_runner(**overrides: Any) -> Any:
         compilation_config=runner.compilation_config,
         load_config=runner.load_config,
         model_config=runner.model_config,
+        num_spec_tokens_for_verification=0,
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
@@ -104,6 +104,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.kv_connector = SimpleNamespace(
         set_disabled=lambda *_: None,
         post_forward=lambda *_, **__: None,
+        add_kv_checksums=lambda output: output,
     )
     runner.eplb = eplb.EPLBController(runner.parallel_config, runner.device)
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
@@ -253,15 +254,11 @@ def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
 
     eplb_state = runner.eplb_state
     assert eplb_state is not None
-    expected_calls = [(target_model, runner.model_config, None)]
-    if not current_platform.is_rocm():
-        expected_calls.insert(
-            0, (draft_model, draft_model_config, "dspark-draft (draft)")
-        )
-        assert speculator.eplb_state is eplb_state
-    else:
-        assert speculator.eplb_state is None
-    assert eplb_state.add_model_calls == expected_calls
+    assert speculator.eplb_state is eplb_state
+    assert eplb_state.add_model_calls == [
+        (draft_model, draft_model_config, "dspark-draft (draft)"),
+        (target_model, runner.model_config, None),
+    ]
 
 
 def test_v2_sample_tokens_runs_eplb_on_non_last_pp_rank(monkeypatch):
