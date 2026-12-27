@@ -514,7 +514,6 @@ def test_hermes_streaming_stray_tool_call_with_stream_interval(
 
 def test_hermes_delegating_parser_flushes_stray_tool_call_at_eos(
     qwen_tokenizer: TokenizerLike,
-    any_chat_request: ChatCompletionRequest,
 ) -> None:
     """The serving parser flushes a trailing stray tag when the stream ends."""
     from vllm.parser.abstract_parser import DelegatingParser
@@ -522,6 +521,20 @@ def test_hermes_delegating_parser_flushes_stray_tool_call_at_eos(
     class _HermesOnlyParser(DelegatingParser):
         tool_parser_cls = Hermes2ProToolParser
 
+    request = ChatCompletionRequest(
+        seed=42,
+        model="Qwen/Qwen3-32B",
+        messages=[],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+    )
     text = "Ends with <tool_call>"
     parser = _HermesOnlyParser(qwen_tokenizer)
     token_ids = qwen_tokenizer.encode(text, add_special_tokens=False)
@@ -533,7 +546,7 @@ def test_hermes_delegating_parser_flushes_stray_tool_call_at_eos(
         message = parser.parse_delta(
             current[len(previous) :],
             [token_ids[index]],
-            any_chat_request,
+            request,
             prompt_token_ids=[],
             finished=index == len(token_ids) - 1,
         )
