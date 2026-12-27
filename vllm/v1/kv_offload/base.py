@@ -833,6 +833,8 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
+    # Tokens per kernel block, in the same group order as group_data_refs.
+    kernel_block_sizes: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)

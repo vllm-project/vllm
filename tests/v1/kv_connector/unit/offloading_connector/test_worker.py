@@ -769,9 +769,11 @@ def test_register_packed_kv_caches_skips_scratch_group():
     assert len(canonical.tensors) == 1
     assert canonical.tensors[0].tensor.shape == (NUM_BLOCKS, 2 * page)
     assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]
+    assert canonical.kernel_block_sizes == (BLOCK_SIZE,)
 
 
-def test_register_split_padded_pages_raises():
+@pytest.mark.parametrize("padded", [False, True])
+def test_register_split_pages(padded: bool):
     """Offloading reads each page's payload from its start, which a padded page
     split into kernel blocks does not keep: its padding sits after every
     kernel block."""
@@ -788,7 +790,7 @@ def test_register_split_padded_pages_raises():
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
         dtype=DTYPE,
-        page_size_padded=unpadded + 4 * 64,
+        page_size_padded=unpadded + 4 * 64 if padded else None,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=NUM_BLOCKS,
@@ -808,9 +810,14 @@ def test_register_split_padded_pages_raises():
         KVCacheLayout.LBNHC,
         [BLOCK_SIZE],
     )
-    worker, _ = _make_worker(kv_cache_config)
-    with pytest.raises(NotImplementedError, match="split into kernel blocks"):
-        worker.register_kv_caches(kv_caches)
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    if padded:
+        with pytest.raises(NotImplementedError, match="split into kernel blocks"):
+            worker.register_kv_caches(kv_caches)
+        return
+    worker.register_kv_caches(kv_caches)
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    assert canonical.kernel_block_sizes == (BLOCK_SIZE,)
 
 
 def _assert_registers_whole_blocks(

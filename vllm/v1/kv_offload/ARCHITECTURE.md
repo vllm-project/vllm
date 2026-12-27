@@ -39,6 +39,7 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
+| `DPRegion` | One launch's CPU region for local data-parallel replicas. Checks membership, key space and byte layout before each worker maps the same rows. | Slot allocation, publication and eviction. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
@@ -70,6 +71,11 @@ Native offload core
    connector adapter. Existing violations are debt, not precedent: fix the one
    you touch and add no new ones. Deployment: an engine resets only its own
    cache; instances share KV only when model, dtype, and parallel layout match.
+   For a shared DP region the launcher keeps the path until all workers attach
+   or startup fails. The adapter reports the actual kernel block sizes in
+   offloaded group order so workers can check the layout within each page.
+   Each worker owns its mapping after unlink. One manager
+   assigns slots and decides when another replica may read them.
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
