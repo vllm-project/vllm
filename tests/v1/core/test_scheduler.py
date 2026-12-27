@@ -40,7 +40,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
-from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnector,
     ECExampleConnectorMetadata,
 )
