@@ -453,15 +453,12 @@ def test_async_recompute_blocks_not_cached_when_invalid(
     assert request in recompute_scheduler.running
 
 
-@pytest.mark.parametrize("policy", ["fail", "recompute"])
-def test_sync_invalid_block_affects_swa_request_holding_derived_block(policy: str):
-    """A sliding-window request that prefix-hits a block computed over a failed
-    synchronous load consumed the bad KV, even though the failed block lies
-    outside its window and is not in its block table: it must be failed or
-    preempted like the loader, and its blocks from there on evicted."""
-    block_size = 8
+def _swa_async_scheduler(policy: str, block_size: int, **config) -> Scheduler:
+    """One sliding-window KV cache group (window = block size), prefix caching,
+    async scheduling with two batches in flight and a mock sync-loading
+    connector."""
     vllm_config = create_vllm_config(
-        block_size=block_size, kv_load_failure_policy=policy
+        block_size=block_size, kv_load_failure_policy=policy, **config
     )
     vllm_config.scheduler_config.async_scheduling = True
     kv_cache_config = KVCacheConfig(
@@ -481,22 +478,51 @@ def test_sync_invalid_block_affects_swa_request_holding_derived_block(policy: st
             )
         ],
     )
-    # Async scheduling is disabled on CPU; two batches in flight let the
-    # sharer be scheduled before the loader's output arrives.
+    # Async scheduling is disabled on CPU; two batches in flight let a request
+    # be scheduled before the loader's output arrives.
     with patch.object(
         VllmConfig, "max_concurrent_batches", new_callable=PropertyMock, return_value=2
     ):
         scheduler = create_scheduler(
             vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
         )
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+    return scheduler
+
+
+def _assert_failed_with_derived_blocks_evicted(
+    scheduler: Scheduler,
+    policy: str,
+    loader: Request,
+    sharer: Request,
+    sharer_blocks: list[int],
+    derived: int,
+):
+    expected = (
+        RequestStatus.FINISHED_ERROR if policy == "fail" else RequestStatus.PREEMPTED
+    )
+    assert loader.status == expected
+    assert sharer.status == expected
+    block_pool = scheduler.kv_cache_manager.block_pool
+    for block_id in sharer_blocks[sharer_blocks.index(derived) :]:
+        assert block_pool.blocks[block_id].block_hash is None
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_sync_invalid_block_affects_swa_request_holding_derived_block(policy: str):
+    """A sliding-window request that prefix-hits a block computed over a failed
+    synchronous load consumed the bad KV, even though the failed block lies
+    outside its window and is not in its block table: it must be failed or
+    preempted like the loader, and its blocks from there on evicted."""
+    block_size = 8
+    scheduler = _swa_async_scheduler(policy, block_size)
     loader = create_request(num_tokens=24, common_prefix_len=24, block_size=block_size)
     sharer = create_request(num_tokens=32, common_prefix_len=24, block_size=block_size)
-    scheduler.connector = create_mock_connector()
     scheduler.connector.get_num_new_matched_tokens.side_effect = (
         _make_get_num_new_matched_tokens({loader.request_id: 16}, False)
     )
-    scheduler.connector.request_finished.return_value = (False, None)
-    scheduler.connector.take_events.return_value = ()
 
     # Step 1: the loader loads tokens 0..15 and computes 16..23 over them.
     scheduler.add_request(loader)
@@ -515,12 +541,43 @@ def test_sync_invalid_block_affects_swa_request_holding_derived_block(policy: st
         loader_output,
         create_model_runner_output([loader], invalid_block_ids={failed_block}),
     )
-
-    expected = (
-        RequestStatus.FINISHED_ERROR if policy == "fail" else RequestStatus.PREEMPTED
+    _assert_failed_with_derived_blocks_evicted(
+        scheduler, policy, loader, sharer, sharer_blocks, derived_block
     )
-    assert loader.status == expected
-    assert sharer.status == expected
-    block_pool = scheduler.kv_cache_manager.block_pool
-    for block_id in sharer_blocks[sharer_blocks.index(derived_block) :]:
-        assert block_pool.blocks[block_id].block_hash is None
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_failed_sync_load_affects_swa_request_holding_later_chunk(policy: str):
+    """The same through `failed_sync_recving`, for a block the loader computed
+    in a later prefill chunk: it descends from the failed load without being
+    one of the blocks recorded for that load step."""
+    block_size = 8
+    scheduler = _swa_async_scheduler(policy, block_size, max_num_batched_tokens=16)
+    scheduler.scheduler_config.long_prefill_token_threshold = block_size
+    loader = create_request(num_tokens=40, common_prefix_len=40, block_size=block_size)
+    sharer = create_request(num_tokens=48, common_prefix_len=40, block_size=block_size)
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens({loader.request_id: 16}, False)
+    )
+
+    # Step 1: the loader loads tokens 0..15 and computes 16..31 over them.
+    scheduler.add_request(loader)
+    loader_output = scheduler.schedule()
+
+    # Step 2, before step 1's output: the loader computes 32..39; the sharer
+    # hits 40 tokens and holds only that later block of the loader's prefix.
+    scheduler.add_request(sharer)
+    scheduler.schedule()
+    (loader_blocks,) = scheduler.kv_cache_manager.get_block_ids(loader.request_id)
+    (sharer_blocks,) = scheduler.kv_cache_manager.get_block_ids(sharer.request_id)
+    load_step_blocks, later_block = loader_blocks[1:4], loader_blocks[4]
+    assert later_block in sharer_blocks
+    assert not set(load_step_blocks) & set(sharer_blocks)
+
+    scheduler.update_from_output(
+        loader_output,
+        create_model_runner_output([loader], failed_sync_recving={loader.request_id}),
+    )
+    _assert_failed_with_derived_blocks_evicted(
+        scheduler, policy, loader, sharer, sharer_blocks, later_block
+    )
