@@ -12,7 +12,16 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
 
 _DRAINING_AVAILABLE_PATHS = frozenset(
-    {"/health", "/ping", "/metrics", "/load", "/version"}
+    {
+        "/health",
+        "/ping",
+        "/metrics",
+        "/load",
+        "/version",
+        # Aborts end in-flight requests, so the drain finishes sooner.
+        "/abort_requests",
+        "/inference/v1/abort_requests",
+    }
 )
 # Retrieving or cancelling a stored background response starts no engine work,
 # and the drain is the client's last chance: the store lives in this process.
@@ -22,8 +31,8 @@ _DRAINING_AVAILABLE_PATTERN = re.compile(r"/v1/responses/[^/]+(?:/cancel)?")
 class DrainingMiddleware:
     """Reject new HTTP requests with 503 once the server starts shutting down.
 
-    Requests already being handled are not affected, and liveness, metrics and
-    stored-response routes stay available. `Connection: close` makes pooled
+    Requests already being handled are not affected, and liveness, metrics, abort
+    and stored-response routes stay available. `Connection: close` makes pooled
     clients drop the connection, so their retry reaches another replica.
     """
 

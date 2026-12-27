@@ -412,7 +412,7 @@ Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); th
 
 ## Requests during shutdown
 
-After `SIGTERM`, `vllm serve` lets in-flight requests finish for up to `--shutdown-timeout` seconds (default `0`, which aborts them). A request that arrives during this time gets HTTP 503 with a `Connection: close` header, so a gateway or client can retry it on another replica. `/health`, `/ping`, `/metrics`, `/load` and `/version` keep responding until the process exits. The Rust frontend closes its listener when shutdown starts instead, so new connections are refused.
+After `SIGTERM`, `vllm serve` lets in-flight requests finish for up to `--shutdown-timeout` seconds (default `0`, which aborts them). A request that arrives during this time gets HTTP 503 with a `Connection: close` header, so a gateway or client can retry it on another replica. `/health`, `/ping`, `/metrics`, `/load` and `/version` keep responding until the process exits, and in-flight requests can still be aborted. The Rust frontend closes its listener when shutdown starts instead, so new connections are refused.
 
 ## Serving with gRPC
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""While the server drains, new work gets 503 but routes that only read or
-cancel stored background responses stay available."""
+"""While the server drains, new work gets 503 but routes that abort requests, or
+only read or cancel stored background responses, stay available."""
 
 from argparse import Namespace
 
@@ -30,6 +30,8 @@ def client() -> TestClient:
     app.add_api_route("/v1/responses", ok, methods=["POST"])
     app.add_api_route("/v1/responses/{response_id}", ok, methods=["GET"])
     app.add_api_route("/v1/responses/{response_id}/cancel", ok, methods=["POST"])
+    app.add_api_route("/abort_requests", ok, methods=["POST"])
+    app.add_api_route("/inference/v1/abort_requests", ok, methods=["POST"])
     app.state.draining = True
     return TestClient(app)
 
@@ -48,6 +50,12 @@ def test_stored_responses_stay_available(client, method, path):
     """The store lives in this process, so the drain is the last chance to read
     or cancel a background response."""
     assert client.request(method, path).status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/abort_requests", "/inference/v1/abort_requests"])
+def test_aborts_stay_available(client, path):
+    """Aborting in-flight requests lets the drain finish sooner."""
+    assert client.post(path, json={"request_ids": ["r"]}).status_code == 200
 
 
 def test_cohere_rejection_uses_cohere_error_body(monkeypatch):
