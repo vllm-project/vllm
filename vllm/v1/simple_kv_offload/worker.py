@@ -362,15 +362,18 @@ class SimpleCPUOffloadWorker:
 
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""
-        for event_idx, event in self._load_events:
+        if self._backend is not None:
+            self._backend.flush()
+
+        while self._load_events:
+            event_idx, event = self._load_events.pop(0)
             event.synchronize()
             self._load_hwm = event_idx
-        self._load_events.clear()
 
-        for event_idx, event in self._store_events:
+        while self._store_events:
+            event_idx, event = self._store_events.pop(0)
             event.synchronize()
             self._store_hwm = event_idx
-        self._store_events.clear()
 
     def _poll_stream_events(self, is_store: bool) -> int:
         """Non-blocking poll for completed events and return the high-water mark."""
