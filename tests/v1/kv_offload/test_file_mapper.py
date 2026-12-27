@@ -225,11 +225,11 @@ def test_canonical_layout_changes_storage_namespace():
     direct = make_mapper_from_offloading_spec()
     canonical = make_mapper_from_offloading_spec(canonical_layout=True)
     assert "canonical_format" not in direct.fields
-    assert canonical.fields["canonical_format"] == "v2-nhd"
+    assert canonical.fields["canonical_format"] == "v3-nhd"
     hnd = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBHNC"
     )
-    assert hnd.fields["canonical_format"] == "v2-hnd"
+    assert hnd.fields["canonical_format"] == "v3-hnd"
     assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
 
 
@@ -252,7 +252,7 @@ def test_canonical_namespace_does_not_repeat_the_layout():
     fm = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBNHC"
     )
-    assert fm.fields["canonical_format"] == "v2-nhd"
+    assert fm.fields["canonical_format"] == "v3-nhd"
     assert "kv_cache_layout" not in fm.fields
 
 
