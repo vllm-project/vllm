@@ -4514,6 +4514,19 @@ class Scheduler(SchedulerInterface):
                 self.running, invalid_block_ids, evict_blocks=True
             )
         )
+        # A sliding-window request can hold blocks computed over an invalid
+        # block without holding the invalid block itself.
+        bad_block_ids = sync_blocks_to_evict - invalid_block_ids
+        while bad_block_ids:
+            req_ids, num_tokens, blocks = self._update_requests_with_invalid_blocks(
+                [r for r in self.running if r.request_id not in sync_failed_req_ids],
+                bad_block_ids,
+                evict_blocks=True,
+            )
+            sync_failed_req_ids |= req_ids
+            num_failed_tokens += num_tokens
+            bad_block_ids = blocks - sync_blocks_to_evict
+            sync_blocks_to_evict |= blocks
 
         total_failed_requests += len(sync_failed_req_ids)
         total_failed_tokens += num_failed_tokens

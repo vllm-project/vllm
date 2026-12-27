@@ -11,10 +11,15 @@ These tests verify correct behavior in three scenarios:
 """
 
 from collections.abc import Callable
+from unittest.mock import PropertyMock, patch
 
 import pytest
+import torch
 
+from vllm.config import VllmConfig
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.request import FinishReason, Request, RequestStatus
 
 from .utils import (
@@ -23,6 +28,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    make_kv_cache_group,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -445,3 +451,76 @@ def test_async_recompute_blocks_not_cached_when_invalid(
 
     # request should be in the running queue
     assert request in recompute_scheduler.running
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_sync_invalid_block_affects_swa_request_holding_derived_block(policy: str):
+    """A sliding-window request that prefix-hits a block computed over a failed
+    synchronous load consumed the bad KV, even though the failed block lies
+    outside its window and is not in its block table: it must be failed or
+    preempted like the loader, and its blocks from there on evicted."""
+    block_size = 8
+    vllm_config = create_vllm_config(
+        block_size=block_size, kv_load_failure_policy=policy
+    )
+    vllm_config.scheduler_config.async_scheduling = True
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                SlidingWindowManager,
+                SlidingWindowManager.config(sliding_window=block_size),
+            )
+        ],
+    )
+    # Async scheduling is disabled on CPU; two batches in flight let the
+    # sharer be scheduled before the loader's output arrives.
+    with patch.object(
+        VllmConfig, "max_concurrent_batches", new_callable=PropertyMock, return_value=2
+    ):
+        scheduler = create_scheduler(
+            vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
+        )
+    loader = create_request(num_tokens=24, common_prefix_len=24, block_size=block_size)
+    sharer = create_request(num_tokens=32, common_prefix_len=24, block_size=block_size)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens({loader.request_id: 16}, False)
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    # Step 1: the loader loads tokens 0..15 and computes 16..23 over them.
+    scheduler.add_request(loader)
+    loader_output = scheduler.schedule()
+    (loader_blocks,) = scheduler.kv_cache_manager.get_block_ids(loader.request_id)
+    failed_block, derived_block = loader_blocks[1], loader_blocks[2]
+
+    # Step 2, before step 1's output: the sharer hits all 24 tokens. Its window
+    # holds the derived block, and the null block in place of the failed one.
+    scheduler.add_request(sharer)
+    scheduler.schedule()
+    (sharer_blocks,) = scheduler.kv_cache_manager.get_block_ids(sharer.request_id)
+    assert derived_block in sharer_blocks and failed_block not in sharer_blocks
+
+    scheduler.update_from_output(
+        loader_output,
+        create_model_runner_output([loader], invalid_block_ids={failed_block}),
+    )
+
+    expected = (
+        RequestStatus.FINISHED_ERROR if policy == "fail" else RequestStatus.PREEMPTED
+    )
+    assert loader.status == expected
+    assert sharer.status == expected
+    block_pool = scheduler.kv_cache_manager.block_pool
+    for block_id in sharer_blocks[sharer_blocks.index(derived_block) :]:
+        assert block_pool.blocks[block_id].block_hash is None
