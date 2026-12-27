@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+from collections.abc import Sequence
 
 import torch
 
@@ -27,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.router.muse_spark_routing import (
     can_use_muse_spark_routing,
     muse_spark_routing,
 )
+from vllm.model_executor.utils import refill_derived
 
 # AITER instantiates biased_grouped_topk only for these NUM_GRP values, with at
 # most this many experts per group.
@@ -466,6 +468,35 @@ class FusedTopKBiasRouter(BaseRouter):
         # ``shared_expert_weight``, AFTER the routed top-k is renormalized.
         self.num_fused_shared_experts = num_fused_shared_experts
         self.shared_expert_weight = shared_expert_weight
+        # Set by reserve_experts.
+        self._reserved_token_id: int | None = None
+        self._masked_biases: tuple[torch.Tensor | None, torch.Tensor | None] | None = (
+            None
+        )
+
+    def reserve_experts(self, experts: Sequence[int], token_id: int) -> None:
+        """Let only tokens with id `token_id` select `experts`.
+
+        Works on copies of the biases, so call it again when they are reloaded.
+        """
+
+        def mask(bias: torch.Tensor | None) -> torch.Tensor | None:
+            if bias is None:
+                return None
+            index = torch.tensor(experts, device=bias.device)
+            return bias.data.index_fill(0, index, -1e4)
+
+        self._reserved_token_id = token_id
+        refill_derived(
+            self,
+            "_masked_biases",
+            (mask(self.e_score_correction_bias), mask(self.bias_vl)),
+        )
+
+    @property
+    def default_biases(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Text and image bias for every token but the reserved one."""
+        return self._masked_biases or (self.e_score_correction_bias, self.bias_vl)
 
     @property
     def masks_padding(self) -> bool:
@@ -490,22 +521,32 @@ class FusedTopKBiasRouter(BaseRouter):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute routing using fused top-k with bias."""
-        topk_weights, topk_ids = fused_topk_bias(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            scoring_func=self.scoring_func,
-            e_score_correction_bias=self.e_score_correction_bias.data
-            if self.e_score_correction_bias is not None
-            else None,
-            topk=self.top_k,
-            renormalize=self.renormalize,
-            indices_type=indices_type,
-            input_tokens=input_ids,
-            hash_indices_table=self._hash_indices_table,
-            routed_scaling_factor=self.routed_scaling_factor,
-            bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
-            image_sentinel_lo=self.image_sentinel_lo,
-        )
+
+        def route(
+            bias: torch.Tensor | None, bias_vl: torch.Tensor | None
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return fused_topk_bias(
+                hidden_states=hidden_states,
+                gating_output=router_logits,
+                scoring_func=self.scoring_func,
+                e_score_correction_bias=bias.data if bias is not None else None,
+                topk=self.top_k,
+                renormalize=self.renormalize,
+                indices_type=indices_type,
+                input_tokens=input_ids,
+                hash_indices_table=self._hash_indices_table,
+                routed_scaling_factor=self.routed_scaling_factor,
+                bias_vl=bias_vl.data if bias_vl is not None else None,
+                image_sentinel_lo=self.image_sentinel_lo,
+            )
+
+        topk_weights, topk_ids = route(*self.default_biases)
+        if self._masked_biases is not None:
+            assert input_ids is not None, "reserved experts require input_ids"
+            is_reserved = (input_ids == self._reserved_token_id).unsqueeze(-1)
+            weights, ids = route(self.e_score_correction_bias, self.bias_vl)
+            topk_weights = torch.where(is_reserved, weights, topk_weights)
+            topk_ids = torch.where(is_reserved, ids, topk_ids)
 
         if self.num_fused_shared_experts > 0:
             m = topk_ids.shape[0]

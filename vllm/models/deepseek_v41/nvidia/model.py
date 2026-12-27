@@ -1756,6 +1756,49 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 layer.hc_attn_fn_broadcast.copy_(broadcast)
 
 
+# Experts that DeepSeek-V4.1-Flash-1214 uses for the start token (BOS). In short
+# prompts other tokens reach them too, and the reply ignores the prompt (#74618).
+_START_TOKEN_EXPERTS_1214 = {
+    15: [355],
+    16: [3],
+    18: [147],
+    20: [180],
+    21: [320],
+    22: [121],
+    23: [268],
+    24: [339],
+    25: [244],
+    26: [170],
+    27: [223],
+    28: [7],
+    29: [18, 243],
+    30: [50],
+    31: [370],
+    33: [332],
+    34: [344],
+    35: [282, 316, 364],
+    37: [290],
+}
+
+
+def _reserve_start_token_experts(model: DeepseekV4Model) -> None:
+    config = model.config
+    if (
+        config.num_hidden_layers != 40
+        or config.n_routed_experts != 384
+        or model.use_native_mega_moe
+    ):
+        raise ValueError(
+            "VLLM_DSV41_NON_BOS_EXPERT_GUARD is only for DeepSeek-V4.1-Flash-1214, "
+            "without --moe-backend deep_gemm_mega_moe."
+        )
+    for layer, experts in _START_TOKEN_EXPERTS_1214.items():
+        if model.start_layer <= layer < model.end_layer:
+            router = model.layers[layer].ffn.experts.router
+            router.reserve_experts(experts, token_id=0)
+    logger.info_once("DSV4.1: reserved the 1214 start-token experts.")
+
+
 def _linear_scale_param_name(vllm_config: VllmConfig, expert_dtype: str) -> str:
     """Parameter name the linear quant method registers for weight scales.
 
@@ -1997,6 +2040,8 @@ class DeepseekV41LLMForCausalLM(
 
     def process_weights_after_loading(self) -> None:
         self.model.finalize_mhc_broadcast_weights()
+        if envs.VLLM_DSV41_NON_BOS_EXPERT_GUARD:
+            _reserve_start_token_experts(self.model)
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             engrams = [
