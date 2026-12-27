@@ -235,8 +235,9 @@ class HarmonyParser(DelegatingParser):
                         arguments = text
                     else:
                         try:
-                            arguments = json.dumps(json.loads(text))
-                        except json.JSONDecodeError:
+                            arguments = json.dumps(json.loads(text), ensure_ascii=False)
+                            arguments.encode()  # raises on a lone surrogate
+                        except (json.JSONDecodeError, UnicodeEncodeError):
                             arguments = text
                     tool_calls.append(
                         FunctionCall(

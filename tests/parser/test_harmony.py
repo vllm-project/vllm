@@ -286,6 +286,27 @@ class TestParse:
             ("get_current_weather", json.dumps({"location": "Tokyo"}))
         ]
 
+    @pytest.mark.parametrize(
+        "tool_args",
+        [
+            '{"location": "กรุงเทพ"}',
+            # A lone surrogate cannot be sent as UTF-8, so it stays escaped.
+            '{"location": "\\ud83d"}',
+        ],
+    )
+    def test_tool_call_keeps_non_ascii_args(
+        self, harmony_parser, chat_request, tool_args
+    ):
+        response = [tool_call("functions.get_current_weather", tool_args)]
+
+        _, _, tool_calls = harmony_parser.parse(
+            "",
+            chat_request,
+            model_output_token_ids=get_model_output_tokens(response),
+        )
+
+        assert tool_call_tuples(tool_calls) == [("get_current_weather", tool_args)]
+
     def test_multiple_tool_calls_varied_formats(self, harmony_parser, chat_request):
         response = [
             tool_call("functions.get_current_weather", '{"location": "Tokyo"}'),

@@ -246,6 +246,42 @@ class TestVllmXargs:
 
 
 # ======================================================================
+# tool_use input conversion
+# ======================================================================
+
+
+class TestToolUseInput:
+    @pytest.mark.parametrize(
+        ("city", "arguments"),
+        [
+            ("กรุงเทพ", '{"city": "กรุงเทพ"}'),
+            # A lone surrogate cannot be encoded as UTF-8, so it stays escaped.
+            ("\ud83d", '{"city": "\\ud83d"}'),
+        ],
+    )
+    def test_non_ascii_input_is_not_escaped(self, city, arguments):
+        request = _make_request(
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call_001",
+                            "name": "get_weather",
+                            "input": {"city": city},
+                        }
+                    ],
+                }
+            ]
+        )
+        result = _convert(request)
+
+        function = result.messages[0]["tool_calls"][0]["function"]
+        assert function["arguments"] == arguments
+
+
+# ======================================================================
 # tool_result content handling
 # ======================================================================
 
