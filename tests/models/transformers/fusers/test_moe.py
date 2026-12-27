@@ -702,3 +702,72 @@ def test_moe_fuser_keeps_the_rest_of_the_forward(block_cls, expected):
     fuser.rewrite_forward(block)
     x = torch.randn(1, 3, 16)
     torch.testing.assert_close(block(x), expected(block, x))
+
+
+@pytest.mark.parametrize(
+    ("arch", "hidden_activation", "hidden_act", "expected_activation"),
+    [
+        ("Gemma4ForConditionalGeneration", "gelu_pytorch_tanh", None, "gelu_tanh"),
+        ("MixtralForCausalLM", None, "silu", "silu"),
+        ("MixtralForCausalLM", None, "gelu", "gelu"),
+        ("MixtralForCausalLM", None, None, "silu"),
+        ("GptOssForCausalLM", "silu", None, "swigluoai"),
+    ],
+)
+def test_transformers_moe_activation_from_config(
+    monkeypatch, arch, hidden_activation, hidden_act, expected_activation
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import vllm.model_executor.models.transformers.moe as moe_mod
+    from vllm.model_executor.models.transformers.moe import MoEMixin
+
+    captured_kwargs = {}
+
+    def fake_factory(**kwargs):
+        captured_kwargs.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(moe_mod, "FusedMoEFactory", fake_factory)
+    monkeypatch.setattr(
+        moe_mod,
+        "get_ep_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
+
+    class DummyExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.zeros(4, 16, 8))
+
+    class DummyBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = DummyExperts()
+
+    class DummyModel(MoEMixin):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self._decoder_layers = nn.ModuleList()
+            self.text_config = SimpleNamespace(
+                num_local_experts=4,
+                num_experts_per_tok=2,
+                hidden_size=8,
+                moe_intermediate_size=8,
+                hidden_activation=hidden_activation,
+                hidden_act=hidden_act,
+            )
+            self.config = SimpleNamespace(architectures=[arch])
+            self.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            self.parallel_config = SimpleNamespace(
+                enable_eplb=False,
+                eplb_config=SimpleNamespace(num_redundant_experts=0),
+                use_sequence_parallel_moe=False,
+            )
+            self.quant_config = None
+            self.block = DummyBlock()
+
+    model = DummyModel()
+    model.replace_modules()
+    assert captured_kwargs["activation"] == expected_activation

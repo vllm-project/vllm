@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -366,6 +367,15 @@ class MoEMixin(MixtureOfExperts, Base):
         wrapped_arch = self.config.architectures[0].lower()
         if "gptoss" in wrapped_arch:
             activation = "swigluoai"
+        else:
+            hidden_act = getattr(text_config, "hidden_activation", None) or getattr(
+                text_config, "hidden_act", None
+            )
+            if isinstance(hidden_act, str):
+                try:
+                    activation = MoEActivation.from_str(hidden_act).value
+                except ValueError:
+                    activation = "silu"
 
         # Expert parallel load balancing kwargs
         enable_eplb = self.parallel_config.enable_eplb
