@@ -1825,8 +1825,8 @@ def test_producer_store_load_skips_blocks_of_in_flight_steps():
     config.scheduler_config.async_scheduling = True
     hits: dict[str, int] = {}
     with patch.object(scheduler, "LookupKeyClient") as lookup:
-        lookup.return_value.lookup.side_effect = (
-            lambda req_id, *args, **kwargs: MooncakeLookupResult(hits.get(req_id, 0))
+        lookup.return_value.lookup.side_effect = lambda req_id, *args, **kwargs: (
+            MooncakeLookupResult(hits.get(req_id, 0))
         )
         engine_scheduler = create_scheduler(config, num_blocks=64)
 
