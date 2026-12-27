@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from vllm.logger import init_logger
+from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
@@ -45,6 +46,17 @@ class _Lease:
     expires_at: float
 
 
+@dataclass(slots=True)
+class _PendingRetains:
+    # Only a release or invalidate can recur in a sibling's copy of the message
+    # and cancel a pending grant.
+    envelope: KvHintsEnvelope | None
+    # Implicit lease IDs depend on the session.
+    session_id: str | None
+    # Remaining grants, by lease ID.
+    ttl_by_lease: dict[str, float]
+
+
 class RetentionLeases:
     """Applies `cpu.*` KV hints: retains and releases as best-effort leases,
     invalidates as keys the manager drops from the cache.
@@ -62,9 +74,8 @@ class RetentionLeases:
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
         # (expires_at, lease_id); entries older than the lease are skipped.
         self._expiry_heap: list[tuple[float, str]] = []
-        # req_id -> (envelope message_id, lease_id -> ttl_s) for active
-        # requests, granted on finish.
-        self._pending_retains: dict[str, tuple[str, dict[str, float]]] = {}
+        # Active requests' retains, granted on finish.
+        self._pending_retains: dict[str, _PendingRetains] = {}
         # Keys whose resident chunk carries a lease. A set rather than a count:
         # every edge is then idempotent, so a repeated insert or a chunk that
         # leaves twice cannot skew it, and a gauge read never walks the leases.
@@ -99,16 +110,19 @@ class RetentionLeases:
                     self._policy.on_retention_changed(key, False)
         return keys
 
-    def _release(self, lease_id: str, message_id: str) -> set[OffloadKey]:
+    def _release(self, lease_id: str, req_context: ReqContext) -> set[OffloadKey]:
         """Release a lease and return the keys it held."""
-        # A release also cancels retains pending on active requests, except
-        # those from its own envelope: n>1 children share one and each applies it.
-        for req_id, (pending_message_id, retains) in list(
-            self._pending_retains.items()
-        ):
-            if pending_message_id == message_id:
+        for req_id, pending in list(self._pending_retains.items()):
+            if lease_id not in pending.ttl_by_lease:
                 continue
-            if retains.pop(lease_id, None) is not None and not retains:
+            # n>1 children can receive distinct copies of the same envelope.
+            if (
+                pending.session_id == req_context.session_id
+                and pending.envelope == req_context.kv_hints
+            ):
+                continue
+            del pending.ttl_by_lease[lease_id]
+            if not pending.ttl_by_lease:
                 del self._pending_retains[req_id]
         if lease_id not in self._leases:
             return set()
@@ -181,13 +195,14 @@ class RetentionLeases:
             self.sweep_expired()
         invalidated: list[OffloadKey] = []
         for lease_id in actions.invalidations:
-            invalidated.extend(self._release(lease_id, hints.message_id))
+            invalidated.extend(self._release(lease_id, req_context))
         for lease_id in actions.releases:
-            self._release(lease_id, hints.message_id)
+            self._release(lease_id, req_context)
         if actions.retains:
-            self._pending_retains[req_context.req_id] = (
-                hints.message_id,
-                actions.retains,
+            self._pending_retains[req_context.req_id] = _PendingRetains(
+                envelope=hints if actions.releases or actions.invalidations else None,
+                session_id=req_context.session_id,
+                ttl_by_lease=actions.retains,
             )
         return HintInvalidations(invalidated, actions.invalidate_request)
 
@@ -203,7 +218,7 @@ class RetentionLeases:
         pending = self._pending_retains.pop(req_context.req_id, None)
         if pending is None:
             return HintKeyOutcomes()
-        _, retains = pending
+        retains = pending.ttl_by_lease
         now = time.monotonic()
         self.sweep_expired(now)
         resident = [

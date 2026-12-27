@@ -83,9 +83,11 @@ Native offload core
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`. When several in-process
    clients share a CPU manager, each maps its scheduler's request ID to a fresh
-   pool ID in `on_new_request`. Each client ends its own schedule. Transfer
-   references belong to the chunks and survive request finish. Each
-   `on_step_end` drains pool stats since the last call by any client.
+   pool ID in `on_new_request`. Each client ends its own schedule and closes
+   its remaining requests on shutdown. Submitted transfers hold their chunk
+   references until completion, even after shutdown. Each `on_step_end`
+   reports current pool gauges and drains observations since the last call
+   by any client.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires

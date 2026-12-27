@@ -809,9 +809,9 @@ class CPUOffloadingManager(OffloadingManager):
         )
         return False
 
-    def finish_schedule(self, dropped_plan_ids: Iterable[str]) -> None:
+    def finish_schedule(self, dropped_req_ids: Iterable[str]) -> None:
         """Release the caller's abandoned plans and expire pool-wide leases."""
-        for req_id in dropped_plan_ids:
+        for req_id in dropped_req_ids:
             self._release_commit_pins(req_id)
         self._retention.sweep_expired()
 

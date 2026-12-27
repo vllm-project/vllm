@@ -631,11 +631,11 @@ def _end_schedule(manager: OffloadingManager, *live_req_ids: str) -> None:
 
 @contextmanager
 def _clients(
-    *, policy: str = "lru", store_threshold: int = 1
+    *, num_chunks: int = 1, policy: str = "lru", store_threshold: int = 1
 ) -> Generator[tuple[OffloadingManager, OffloadingManager], None, None]:
     a, b = create_cpu_offloading_clients(
         num_clients=2,
-        num_chunks=1,
+        num_chunks=num_chunks,
         cache_policy=policy,
         store_threshold=store_threshold,
     )
@@ -658,6 +658,12 @@ def _stored(manager: OffloadingManager, key: OffloadKey, ctx: ReqContext) -> Non
     manager.on_step_end(StepEndContext([transfer]))
 
 
+def _commit(manager: OffloadingManager, key: OffloadKey, ctx: ReqContext) -> None:
+    assert manager.lookup([key], ctx) == [LookupResult.HIT]
+    hit = manager.commit_hits([key], [16], ctx)
+    assert hit is not None and hit.readable
+
+
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_clients_keep_peer_commits_across_an_empty_step(policy: str) -> None:
     with _clients(policy=policy) as (a, b):
@@ -666,9 +672,7 @@ def test_clients_keep_peer_commits_across_an_empty_step(policy: str) -> None:
         a.on_new_request(reader)
         b.on_new_request(writer)
         _stored(b, x, writer)
-        assert a.lookup([x], reader) == [LookupResult.HIT]
-        hit = a.commit_hits([x], [16], reader)
-        assert hit is not None and hit.readable
+        _commit(a, x, reader)
         _end_schedule(a, reader.req_id)
         _end_schedule(b)
         assert _offer(b, y, writer).keys_to_retry == [y]
@@ -682,6 +686,29 @@ def test_clients_keep_peer_commits_across_an_empty_step(policy: str) -> None:
         assert output.evicted_keys == [x]
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_clients_drop_local_plans_across_steps(policy: str) -> None:
+    with _clients(num_chunks=2, policy=policy) as (a, b):
+        x, y, z = to_keys([1, 2, 3])
+        keep, drop = ReqContext("keep"), ReqContext("drop")
+        a.on_new_request(keep)
+        a.on_new_request(drop)
+        b.on_new_request(keep)
+        _stored(b, x, keep)
+        _stored(b, y, keep)
+        _commit(a, x, keep)
+        _commit(a, y, drop)
+        _end_schedule(a, keep.req_id)
+        _end_schedule(b)
+        output = _offer(b, z, keep)
+        assert output.keys_to_store == [z] and output.evicted_keys == [y]
+        # Z is still being written. Only X can make room for Y.
+        assert _offer(b, y, keep).keys_to_retry == [y]
+        _end_schedule(a)
+        output = _offer(b, y, keep)
+        assert output.keys_to_store == [y] and output.evicted_keys == [x]
+
+
 def test_clients_finish_same_id_requests_independently() -> None:
     with _clients() as (a, b):
         x, y = to_keys([1, 2])
@@ -689,9 +716,10 @@ def test_clients_finish_same_id_requests_independently() -> None:
         a.on_new_request(ctx)
         b.on_new_request(ctx)
         _stored(b, x, ctx)
-        assert a.commit_hits([x], [16], ctx) is not None
-        assert b.commit_hits([x], [16], ctx) is not None
+        _commit(a, x, ctx)
+        _commit(b, x, ctx)
         b.on_request_finished(ctx)
+        _end_schedule(b)
         b.on_new_request(ctx)
         assert _offer(b, y, ctx).keys_to_retry == [y]
         _end_schedule(a)
@@ -705,11 +733,11 @@ def test_clients_keep_new_commits_after_late_load_completion() -> None:
         a.on_new_request(ctx)
         b.on_new_request(ctx)
         _stored(b, x, ctx)
-        assert a.commit_hits([x], [16], ctx) is not None
+        _commit(a, x, ctx)
         verify_load_output(a.prepare_load([x], [16], ctx), [0])
         a.on_request_finished(ctx)
         a.on_new_request(ctx)
-        assert a.commit_hits([x], [16], ctx) is not None
+        _commit(a, x, ctx)
         a.on_step_end(StepEndContext([CompletedTransfer([x], [16], ctx, None)]))
         assert _offer(b, y, ctx).keys_to_retry == [y]
         a.on_request_finished(ctx)
@@ -756,6 +784,40 @@ def test_clients_count_equal_request_ids_separately_for_store_admission() -> Non
         assert _offer(b, x, ctx).keys_to_store == [x]
 
 
+@pytest.mark.parametrize(("policy", "victim"), [("lru", 1), ("arc", 2)])
+def test_clients_share_the_eviction_policy(policy: str, victim: int) -> None:
+    with _clients(num_chunks=2, policy=policy) as (a, b):
+        x, y, z = to_keys([1, 2, 3])
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        _stored(a, x, ctx)
+        a.on_request_finished(ctx)
+        b.on_new_request(ctx)
+        assert _offer(b, x, ctx).keys_to_store == []
+        b.on_request_finished(ctx)
+        a.on_new_request(ctx)
+        _stored(a, y, ctx)
+        a.on_request_finished(ctx)
+        b.on_new_request(ctx)
+        # X is older than Y, but only X has been reused.
+        assert _offer(b, z, ctx).evicted_keys == [to_key(victim)]
+
+
+def test_clients_drain_preserves_only_the_callers_prefix() -> None:
+    with _clients() as (a, b):
+        x, y = to_keys([1, 2])
+        ctx = ReqContext("same")
+        a.on_new_request(ctx)
+        b.on_new_request(ctx)
+        _stored(a, x, ctx)
+        trigger = StoreTrigger.ON_COMPUTE
+        tail = a.prepare_store([y], [32], ctx, trigger=trigger, drain=True)
+        assert tail is not None and tail.keys_to_retry == [y]
+        peer = b.prepare_store([y], [32], ctx, trigger=trigger, drain=True)
+        assert peer is not None and peer.keys_to_store == [y]
+        assert peer.evicted_keys == [x]
+
+
 def test_clients_defer_invalidation_until_the_last_load_completes() -> None:
     with _clients() as (a, b):
         action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
@@ -765,7 +827,7 @@ def test_clients_defer_invalidation_until_the_last_load_completes() -> None:
         a.on_new_request(writer)
         b.on_new_request(reader)
         _stored(a, x, writer)
-        assert b.commit_hits([x], [16], reader) is not None
+        _commit(b, x, reader)
         verify_load_output(b.prepare_load([x], [16], reader), [0])
         a.on_request_finished(writer)
         assert b.lookup([x], reader) == [LookupResult.MISS]
@@ -782,7 +844,7 @@ def test_clients_release_a_chunk_only_after_both_loads_complete() -> None:
         b.on_new_request(ctx)
         _stored(a, x, ctx)
         for client in (a, b):
-            assert client.commit_hits([x], [16], ctx) is not None
+            _commit(client, x, ctx)
             verify_load_output(client.prepare_load([x], [16], ctx), [0])
             client.on_request_finished(ctx)
             _end_schedule(client)
@@ -793,6 +855,75 @@ def test_clients_release_a_chunk_only_after_both_loads_complete() -> None:
         assert _offer(b, y, writer).keys_to_retry == [y]
         a.on_step_end(done)
         assert _offer(b, y, writer).keys_to_store == [y]
+
+
+def test_clients_shutdown_drops_plans_but_keeps_submitted_loads() -> None:
+    a, b = create_cpu_offloading_clients(num_clients=2, num_chunks=2)
+    x, y, z = to_keys([1, 2, 3])
+    plan, load = ReqContext("plan"), ReqContext("load")
+    with a.lock:
+        a.on_new_request(plan)
+        a.on_new_request(load)
+        b.on_new_request(plan)
+        _stored(b, x, plan)
+        _stored(b, y, plan)
+        _commit(a, x, plan)
+        _commit(a, y, load)
+        verify_load_output(a.prepare_load([y], [16], load), [1])
+        _end_schedule(a, plan.req_id)
+    a.shutdown()
+    a.shutdown()
+    with b.lock:
+        with pytest.raises(RuntimeError, match="closed"):
+            a.on_new_request(ReqContext("new"))
+        assert _offer(b, z, plan).evicted_keys == [x]
+        assert _offer(b, x, plan).keys_to_retry == [x]
+        a.on_step_end(StepEndContext([CompletedTransfer([y], [16], load, None)]))
+        assert _offer(b, x, plan).evicted_keys == [y]
+
+
+@pytest.mark.parametrize("action", ["cpu.release", "cpu.invalidate"])
+def test_clients_cancel_pending_retain_with_reused_message_id(action: str) -> None:
+    with _clients() as (a, b):
+        retain = KvHintAction("a", "cpu.retain", "1.0", {"lease_id": "s"})
+        cancel = KvHintAction("b", action, "1.0", {"lease_id": "s"})
+        writer = ReqContext(
+            "same", kv_hints=KvHintsEnvelope("0.1", "m", [cancel, retain])
+        )
+        peer = ReqContext("same", kv_hints=KvHintsEnvelope("0.1", "m", [cancel]))
+        a.on_new_request(writer)
+        _stored(a, to_key(1), writer)
+        b.on_new_request(peer)
+        a.on_request_finished(writer)
+        stats = a.on_step_end(StepEndContext()).stats
+        assert stats is not None
+        assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0
+
+
+@pytest.mark.parametrize(("session", "retained"), [("first", 1.0), ("other", 0.5)])
+def test_clients_preserve_sibling_retains_in_the_same_session(
+    session: str, retained: float
+) -> None:
+    with _clients(num_chunks=2) as (a, b):
+        actions = [
+            KvHintAction("a", "cpu.release", "1.0", {"lease_id": "s"}),
+            KvHintAction("b", "cpu.retain", "1.0", {"lease_id": "s"}),
+        ]
+        first = ReqContext(
+            "child", kv_hints=KvHintsEnvelope("0.1", "m", actions), session_id="first"
+        )
+        second = ReqContext(
+            "child", kv_hints=KvHintsEnvelope("0.1", "m", actions), session_id=session
+        )
+        a.on_new_request(first)
+        _stored(a, to_key(1), first)
+        b.on_new_request(second)
+        _stored(b, to_key(2), second)
+        a.on_request_finished(first)
+        b.on_request_finished(second)
+        stats = b.on_step_end(StepEndContext()).stats
+        assert stats is not None
+        assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == retained
 
 
 def test_clients_share_a_session_lease_across_request_ids() -> None:

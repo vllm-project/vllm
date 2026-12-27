@@ -37,7 +37,7 @@ def create_cpu_offloading_clients(
 
     Each trusted scheduler uses one client and reports its own transfers
     exactly once. All clients must use the same key space and chunk layout.
-    Step results report pool stats since the previous drain by any client.
+    Step results carry pool gauges and observations since the last drain.
     """
     if num_clients < 1:
         raise ValueError(f"num_clients must be positive, got {num_clients}")
@@ -54,14 +54,19 @@ def create_cpu_offloading_clients(
 class _Pool:
     manager: CPUOffloadingManager
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # One sequence across all clients, including requests that reuse a local ID.
     request_ids: Iterator[int] = field(default_factory=count)
 
 
 class _CPUOffloadingClient(OffloadingManager):
     def __init__(self, pool: _Pool) -> None:
         self._pool = pool
+        # Each active local request ID maps to one pool ID.
         self._request_ids: dict[str, str] = {}
+        # Local IDs with an unconsumed plan, including pending hits.
         self._committed_req_ids: set[str] = set()
+        # A closed client can still report transfers submitted before shutdown.
+        self._closed = False
 
     @property
     @override
@@ -73,6 +78,8 @@ class _CPUOffloadingClient(OffloadingManager):
 
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+        if self._closed:
+            raise RuntimeError("Cannot submit a request to a closed CPU pool client")
         req_id = req_context.req_id
         assert req_id not in self._request_ids
         pool_id = str(next(self._pool.request_ids))
@@ -142,6 +149,9 @@ class _CPUOffloadingClient(OffloadingManager):
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        if not self._committed_req_ids:
+            self._pool.manager.finish_schedule(())
+            return False
         dropped = self._committed_req_ids.difference(context.live_plan_req_ids)
         self._pool.manager.finish_schedule(
             self._request_ids[req_id] for req_id in dropped
@@ -158,3 +168,13 @@ class _CPUOffloadingClient(OffloadingManager):
     @override
     def reset_cache(self) -> None:
         raise RuntimeError("A single client cannot reset a shared CPU cache")
+
+    @override
+    def shutdown(self) -> None:
+        """Finish this client's requests without completing their transfers."""
+        with self.lock:
+            self._closed = True
+            for pool_id in self._request_ids.values():
+                self._pool.manager.on_request_finished(ReqContext(pool_id))
+            self._request_ids.clear()
+            self._committed_req_ids.clear()

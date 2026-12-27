@@ -80,7 +80,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 - `ReqContext` is a frozen value built per call; keep per-request state with
   its owner, keyed by `req_id`. A scheduler's IDs are local to its client.
   Scope request state and plan cleanup to that client while keeping CPU
-  cache keys and explicit leases shared.
+  cache keys and explicit leases shared. Match sibling requests by their
+  hint envelope and session. Independent messages can reuse a message ID.
 - `NamedTuple`/dataclasses for multi-field records; no positional or nested
   tuples the reader must decode.
 - The type carries the role: consumer/producer dataclasses, not booleans or
