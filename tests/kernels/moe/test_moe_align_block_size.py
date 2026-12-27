@@ -22,6 +22,24 @@ BLOCK_SIZES = [32, 128]
 set_random_seed(0)
 
 
+def test_forced_grouping_packs_shared_routes_once():
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        _prepare_expert_assignment,
+    )
+
+    ids = torch.tensor([[5, 7], [7, 5]], dtype=torch.int32, device="cuda")
+    sorted_ids, experts, padded = _prepare_expert_assignment(
+        ids, {"BLOCK_SIZE_M": 16}, 2, 2, 32, None, force_grouped=True
+    )
+    assert sorted_ids is not None
+    assert padded.item() == 32
+    routes = _group_tokens_by_expert(sorted_ids, experts, 16, 32, 4)
+    assert {e: set(rows) for e, rows in routes.items()} == {
+        5: {0, 3},
+        7: {1, 2},
+    }
+
+
 @pytest.mark.parametrize("num_experts,num_tokens", [(32, 8), (256, 8), (256, 1024)])
 @pytest.mark.parametrize("use_expert_map", [False, True])
 def test_moe_align_scatter_masks_invalid_routes(

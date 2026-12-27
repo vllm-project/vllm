@@ -14,6 +14,7 @@ import torch
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.triton_moe_warmup import AssignmentTuner
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
@@ -777,19 +778,25 @@ def _warmup_kernels(
         pooling_params = None
 
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
+    tuner = AssignmentTuner.for_runner(model_runner, num_reqs)
+    prompts = (
+        [tuner.prompt(i, prompt_len) for i in range(num_reqs)]
+        if tuner
+        else [prompt_token_ids] * num_reqs
+    )
     new_reqs = [
         NewRequestData.from_request(
             Request(
                 req_ids[i],
-                prompt_token_ids,
+                tokens,
                 sampling_params,
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
             packed_block_ids=blocks.alloc(prefill_block_counts),
-            prefill_token_ids=prompt_token_ids,
+            prefill_token_ids=tokens,
         )
-        for i in range(num_reqs)
+        for i, tokens in enumerate(prompts)
     ]
 
     prefill_output = SchedulerOutput.make_empty()
@@ -892,8 +899,9 @@ def _warmup_kernels(
         elif use_spec_decode:
             decode_steps.append(([0], [False]))
 
-        for step_indices, step_spec_flags in decode_steps:
-            _run_decode_step(step_indices, step_spec_flags)
+        for step, (step_indices, step_spec_flags) in enumerate(decode_steps):
+            with tuner.collect() if tuner and step == 0 else nullcontext():
+                _run_decode_step(step_indices, step_spec_flags)
 
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()
@@ -906,3 +914,5 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
+    if tuner:
+        tuner.tune()
