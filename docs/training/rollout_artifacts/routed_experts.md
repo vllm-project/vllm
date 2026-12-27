@@ -86,7 +86,7 @@ When requests of a session cannot be pinned to one engine, or replicas share KV 
 
 ## Weight updates and cache resets
 
-Any reset of the prefix cache drops every row of the engine. That includes `sleep` at level 1 or 2, `pause_generation(clear_cache=True)` and `reset_prefix_cache`. A turn sent after the reset has rows only for what it computes again.
+Any reset of the prefix cache drops every row of the engine. That includes `sleep` at level 1 or 2, `pause_generation(clear_cache=True)` and `reset_prefix_cache`, except with `keep_running_requests=True`. A turn sent after the reset has rows only for what it computes again.
 
 What happens to the KV is your choice, through `reset_connector`:
 

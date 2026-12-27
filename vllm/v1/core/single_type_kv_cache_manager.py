@@ -251,6 +251,9 @@ class SingleTypeKVCacheManager(ABC):
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Whether each request's registered partial tail may be registered again.
+        # A prefix-cache reset clears it. Populated only by full attention.
+        self._partial_tail_reqs: dict[str, bool] = {}
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         # Boundary-state offload hand-off for external KV connectors. A mamba
         # block table is not append-only (interior states are
@@ -756,6 +759,7 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        self._partial_tail_reqs.pop(request_id, None)
         return req_blocks
 
     def cache_retained_blocks(self, request: Request) -> None:
@@ -1037,6 +1041,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         block_idx = boundary_tokens // self.block_size
         if block_idx >= len(blocks):
             return
+        if not self._partial_tail_reqs.setdefault(request.request_id, True):
+            return
         self.block_pool.cache_partial_block(
             request=request,
             block=blocks[block_idx],
@@ -1044,6 +1050,9 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+
+    def reset_prefix_cache(self) -> None:
+        self._partial_tail_reqs = dict.fromkeys(self._partial_tail_reqs, False)
 
 
 class RSWAManager(FullAttentionManager):
