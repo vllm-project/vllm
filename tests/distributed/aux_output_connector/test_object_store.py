@@ -1612,7 +1612,7 @@ def test_audit_regressions_two_tuple_drop_memoryview_mr_abort_and_out_validation
             )
         )
     # Consumer break on chunk 0 unwinds fetcher waiting on a missing key fast.
-    mr_store.plan_read_chunks = lambda ks: [([k], None) for k in ks]  # type: ignore[method-assign]
+    mr_store.plan_read_chunks = lambda ks: [[k] for k in ks]  # type: ignore[method-assign]
     t0 = time.monotonic()
     gen = _iter_mr_chunks(
         mr_store, ["job/g/ok-0", "job/g/never-written"], time.monotonic() + 30.0, 30.0
@@ -2246,165 +2246,102 @@ def test_packed_read_mr_handles_mixed_and_small_then_large_without_cliff(monkeyp
         read_aux_spans_batch,
     )
 
-    class _FakeRep:
-        def __init__(
-            self,
-            size: int,
-            *,
-            kind: str = "mem",
-            status: str = "COMPLETE",
-        ):
-            self._size = size
-            self._kind = kind
-            self.status = SimpleNamespace(name=status)
+    def _rep(sz: int, kind: str, status: str = "COMPLETE"):
+        def _bad(want: str):
+            raise RuntimeError(f"Expected {want}")
 
-        def is_memory_replica(self) -> bool:
-            return self._kind == "mem"
-
-        def is_disk_replica(self) -> bool:
-            return self._kind == "disk"
-
-        def is_local_disk_replica(self) -> bool:
-            return self._kind == "local_disk"
-
-        def get_memory_descriptor(self):
-            if self._kind != "mem":
-                raise RuntimeError("Expected MemoryDescriptor")
-            return SimpleNamespace(buffer_descriptor=SimpleNamespace(size=self._size))
-
-        def get_disk_descriptor(self):
-            if self._kind != "disk":
-                raise RuntimeError("Expected DiskDescriptor")
-            return SimpleNamespace(object_size=self._size)
-
-        def get_local_disk_descriptor(self):
-            if self._kind != "local_disk":
-                raise RuntimeError("Expected LocalDiskDescriptor")
-            return SimpleNamespace(object_size=self._size)
+        return SimpleNamespace(
+            status=SimpleNamespace(name=status),
+            is_memory_replica=lambda: kind == "mem",
+            is_disk_replica=lambda: kind == "disk",
+            is_local_disk_replica=lambda: kind == "local_disk",
+            get_memory_descriptor=lambda: (
+                SimpleNamespace(buffer_descriptor=SimpleNamespace(size=sz))
+                if kind == "mem"
+                else _bad("MemoryDescriptor")
+            ),
+            get_disk_descriptor=lambda: (
+                SimpleNamespace(object_size=sz)
+                if kind == "disk"
+                else _bad("DiskDescriptor")
+            ),
+            get_local_disk_descriptor=lambda: (
+                SimpleNamespace(object_size=sz)
+                if kind == "local_disk"
+                else _bad("LocalDiskDescriptor")
+            ),
+        )
 
     native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
-    desc_calls: list[list[str]] = []
-    seen_get_sizes: list[list[int]] = []
-    pending_once = {"mix/big-0"}
+    desc_calls, seen_sizes, pending_once = [], [], {"mix/0"}
     kinds = ("mem", "disk", "local_disk")
 
     def _batch_desc(keys: list[str]):
         desc_calls.append(list(keys))
         out = {}
         for i, k in enumerate(keys):
-            val = native.objects.get(k)
-            if val is None:
+            if (val := native.objects.get(k)) is None:
                 continue
-            if k in pending_once:
-                pending_once.remove(k)
-                out[k] = [_FakeRep(len(val), kind=kinds[i % 3], status="PROCESSING")]
-            else:
-                out[k] = [_FakeRep(len(val), kind=kinds[i % 3])]
+            status = "PROCESSING" if k in pending_once else "COMPLETE"
+            pending_once.discard(k)
+            out[k] = [_rep(len(val), kinds[i % 3], status)]
         return out
 
     orig_get_into = native.batch_get_into
-
-    def _rec_get_into(keys: list[str], ptrs: list[int], sizes: list[int]):
-        seen_get_sizes.append(list(sizes))
-        return orig_get_into(keys, ptrs, sizes)
-
     native.batch_get_replica_desc = _batch_desc  # type: ignore[attr-defined]
-    native.batch_get_into = _rec_get_into  # type: ignore[method-assign]
-    # Tight 256 KiB target chunk forces multiple byte-budgeted chunks.
+    native.batch_get_into = lambda ks, ptrs, szs: (  # type: ignore[method-assign]
+        seen_sizes.append(list(szs)),
+        orig_get_into(ks, ptrs, szs),
+    )[1]
     monkeypatch.setattr(_mooncake, "_READ_MR_TARGET_SLAB_BYTES", 256 * 1024)
 
     writer = AuxObjectWriter(store, timeout_s=5.0)
     rng = np.random.default_rng(9)
-    # 1) Small batch first (4 KiB each): previously latched a tiny _read_slot_cap.
-    small_arr = rng.integers(0, 100, (4, 16, 16), dtype=np.int16)
-    small_spans = []
-    small_objs = []
-    for i in range(4):
-        k = f"small/b{i}"
-        small_objs.append(
-            (
-                k,
-                {
-                    "hidden_states": small_arr[i],
-                    "token_ids": np.arange(i * 16, (i + 1) * 16, dtype=np.int32),
-                },
-                {"start": str(i * 16)},
+
+    def _write_seq(prefix: str, parts: list[np.ndarray]):
+        objs, spans, cur = [], [], 0
+        for i, arr in enumerate(parts):
+            k = f"{prefix}/{i}"
+            tids = np.arange(cur, cur + len(arr), dtype=np.int32)
+            objs.append(
+                (k, {"hidden_states": arr, "token_ids": tids}, {"start": str(cur)})
             )
-        )
-        small_spans.append((k, i * 16, (i + 1) * 16))
-    writer.put(small_objs)
-    wait_for_writer(writer)
-    got_small, _, _, _ = read_aux_spans_batch(
-        store, [small_spans], field="hidden_states"
-    )[0]
-    np.testing.assert_array_equal(got_small, small_arr.reshape(-1, 16))
+            spans.append((k, cur, cur + len(arr)))
+            cur += len(arr)
+        writer.put(objs)
+        wait_for_writer(writer)
+        return spans, cur
+
+    # 1) Small batch first (previously latched a tiny _read_slot_cap).
+    small = [rng.integers(0, 100, (16, 16), dtype=np.int16) for _ in range(4)]
+    s_spans, _ = _write_seq("small", small)
+    got_s, _, _, _ = read_aux_spans_batch(store, [s_spans], field="hidden_states")[0]
+    np.testing.assert_array_equal(got_s, np.concatenate(small))
     assert native.buf_get_calls == 0
 
-    # 2) Mixed large (192 KiB each) + small tails (4 KiB each) in one batch.
-    # Total ~800 KiB > 256 KiB target -> packs into multiple byte-budgeted chunks,
-    # zero -600 BUFFER_TOO_SMALL, zero fallback to get_batch_views!
-    big_rows = [rng.integers(-1000, 1000, (16, 6144), dtype=np.int16) for _ in range(4)]
-    tail_rows = [rng.integers(-1000, 1000, (2, 6144), dtype=np.int16) for _ in range(2)]
-    mix_objs = []
-    mix_spans = []
-    cursor = 0
-    for i, arr in enumerate(big_rows):
-        k = f"mix/big-{i}"
-        mix_objs.append(
-            (
-                k,
-                {
-                    "hidden_states": arr,
-                    "token_ids": np.arange(cursor, cursor + len(arr), dtype=np.int32),
-                },
-                {"start": str(cursor)},
-            )
-        )
-        mix_spans.append((k, cursor, cursor + len(arr)))
-        cursor += len(arr)
-    for i, arr in enumerate(tail_rows):
-        k = f"mix/tail-{i}"
-        mix_objs.append(
-            (
-                k,
-                {
-                    "hidden_states": arr,
-                    "token_ids": np.arange(cursor, cursor + len(arr), dtype=np.int32),
-                },
-                {"start": str(cursor)},
-            )
-        )
-        mix_spans.append((k, cursor, cursor + len(arr)))
-        cursor += len(arr)
-    writer.put(mix_objs)
-    wait_for_writer(writer)
-
-    seen_get_sizes.clear()
-    got_mix, got_tids, got_pos, _ = read_aux_spans_batch(
-        store, [mix_spans], field="hidden_states", timeout_s=5.0
+    # 2) Mixed large (192 KiB) + small tails (24 KiB): byte-budgeted packing.
+    mix = [rng.integers(-1000, 1000, (16, 6144), dtype=np.int16) for _ in range(4)] + [
+        rng.integers(-1000, 1000, (2, 6144), dtype=np.int16) for _ in range(2)
+    ]
+    m_spans, total = _write_seq("mix", mix)
+    seen_sizes.clear()
+    got_m, tids, pos, _ = read_aux_spans_batch(
+        store, [m_spans], field="hidden_states", timeout_s=5.0
     )[0]
-    assert native.buf_get_calls == 0
-    assert len(seen_get_sizes) >= 3
-    # Non-uniform exact per-key sizes (not uniform slot_cap) packed cleanly.
-    all_passed_sizes = [sz for call in seen_get_sizes for sz in call]
-    assert min(all_passed_sizes) < max(all_passed_sizes) // 4
-    expected_mix = np.concatenate([*big_rows, *tail_rows], axis=0)
-    np.testing.assert_array_equal(got_mix, expected_mix)
+    assert native.buf_get_calls == 0 and len(seen_sizes) >= 3 and len(desc_calls) >= 2
+    flat_sz = [sz for call in seen_sizes for sz in call]
+    assert min(flat_sz) < max(flat_sz) // 4
+    np.testing.assert_array_equal(got_m, np.concatenate(mix))
     verify_aux_rows(
-        np.arange(cursor, dtype=np.int32),
-        np.arange(cursor, dtype=np.int64),
-        got_tids,
-        got_pos,
+        np.arange(total, dtype=np.int32), np.arange(total, dtype=np.int64), tids, pos
     )
-    assert len(desc_calls) >= 2
     assert store._read_mr_slots.qsize() == 2
 
     # 3) Single object above _READ_MR_MAX_SLAB_BYTES falls back without poisoning MR.
     monkeypatch.setattr(_mooncake, "_READ_MR_MAX_SLAB_BYTES", 64 * 1024)
-    get_before, buf_before = native.get_into_calls, native.buf_get_calls
-    views = store.get_batch_into_mr([mix_spans[0][0]], 0)
+    g0, b0 = native.get_into_calls, native.buf_get_calls
+    views = store.get_batch_into_mr([m_spans[0][0]], 0)
     assert len(views) == 1 and views[0] is not None
-    assert native.get_into_calls == get_before
-    assert native.buf_get_calls == buf_before + 1
+    assert (native.get_into_calls, native.buf_get_calls) == (g0, b0 + 1)
     assert store._supports_mr_get is True
     writer.close()

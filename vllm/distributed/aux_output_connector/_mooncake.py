@@ -129,6 +129,7 @@ class MooncakeAuxObjectStore:
         self._read_mr_slots: queue.Queue[int] = queue.Queue()
         for slot in _READ_MR_SLOTS:
             self._read_mr_slots.put(slot)
+        self._planned_sizes: dict[str, int] = {}
 
     @classmethod
     def create(
@@ -257,8 +258,7 @@ class MooncakeAuxObjectStore:
             )
 
     def _query_key_sizes(self, keys: Sequence[str]) -> list[int] | None:
-        """Query exact object sizes in bytes (0 if missing/incomplete), or None
-        if the underlying client exposes neither replica descriptors nor get_size."""
+        """Query exact object sizes in bytes (0 if missing/incomplete), or None."""
         batch_desc = getattr(self._store, "batch_get_replica_desc", None)
         if callable(batch_desc):
             sizes: list[int] = []
@@ -267,9 +267,10 @@ class MooncakeAuxObjectStore:
                 descs = batch_desc(batch)
                 if not isinstance(descs, dict):
                     return None
-                for k in batch:
-                    reps = descs.get(k) or ()
-                    sizes.append(max((_replica_size(r) for r in reps), default=0))
+                sizes.extend(
+                    max((_replica_size(r) for r in descs.get(k) or ()), default=0)
+                    for k in batch
+                )
             return sizes
         get_size = getattr(self._store, "get_size", None)
         if callable(get_size):
@@ -283,37 +284,36 @@ class MooncakeAuxObjectStore:
             return sizes
         return None
 
-    def plan_read_chunks(
-        self, keys: Sequence[str]
-    ) -> list[tuple[list[str], list[int] | None]]:
-        """Pack `keys` into byte-budgeted chunks (`<= _READ_MR_TARGET_SLAB_BYTES`
-        and `<= _READ_MR_PIPE_CHUNK` keys) using exact per-key sizes."""
+    def plan_read_chunks(self, keys: Sequence[str]) -> list[list[str]]:
+        """Pack `keys` into byte-budgeted chunks using exact per-key sizes."""
         key_list = list(keys)
         if not key_list:
             return []
         sizes = self._query_key_sizes(key_list) if self._supports_mr_get else None
         if sizes is None:
             return [
-                (key_list[i : i + _READ_MR_PIPE_CHUNK], None)
+                key_list[i : i + _READ_MR_PIPE_CHUNK]
                 for i in range(0, len(key_list), _READ_MR_PIPE_CHUNK)
             ]
-        chunks: list[tuple[list[str], list[int] | None]] = []
-        cur_keys: list[str] = []
-        cur_sizes: list[int] = []
+        with self._mr_lock:
+            for k, sz in zip(key_list, sizes, strict=True):
+                if sz > 0:
+                    self._planned_sizes[k] = sz
+        chunks: list[list[str]] = []
+        cur: list[str] = []
         cur_bytes = 0
         for k, sz in zip(key_list, sizes, strict=True):
             aligned = _align_up(sz) if sz > 0 else _MR_ALIGN
-            if cur_keys and (
-                len(cur_keys) >= _READ_MR_PIPE_CHUNK
+            if cur and (
+                len(cur) >= _READ_MR_PIPE_CHUNK
                 or cur_bytes + aligned > _READ_MR_TARGET_SLAB_BYTES
             ):
-                chunks.append((cur_keys, cur_sizes))
-                cur_keys, cur_sizes, cur_bytes = [], [], 0
-            cur_keys.append(k)
-            cur_sizes.append(sz)
+                chunks.append(cur)
+                cur, cur_bytes = [], 0
+            cur.append(k)
             cur_bytes += aligned
-        if cur_keys:
-            chunks.append((cur_keys, cur_sizes))
+        if cur:
+            chunks.append(cur)
         return chunks
 
     def rent_read_mr_slot(self) -> int:
@@ -323,45 +323,29 @@ class MooncakeAuxObjectStore:
         self._read_mr_slots.put(slot)
 
     def get_batch_into_mr(
-        self,
-        keys: Sequence[str],
-        slot: int,
-        *,
-        key_sizes: Sequence[int] | None = None,
+        self, keys: Sequence[str], slot: int
     ) -> Sequence[memoryview | bytes | None]:
-        """Zero-copy RDMA read packed at exact per-key offsets into pre-registered
-        Read MR `slot` via `batch_get_into`. Caller MUST finish consuming the
-        returned views before calling `return_read_mr_slot(slot)`."""
+        """Zero-copy RDMA read packed at exact per-key offsets into Read MR `slot`."""
         key_list = list(keys)
         if not key_list:
             return []
         if not self._supports_mr_get:
             return self.get_batch_views(key_list)
-        if (
-            key_sizes is not None
-            and len(key_sizes) == len(key_list)
-            and all(sz > 0 for sz in key_sizes)
-        ):
-            sizes: list[int] | None = list(key_sizes)
-        else:
-            sizes = self._query_key_sizes(key_list)
+        with self._mr_lock:
+            cached = [self._planned_sizes.pop(k, 0) for k in key_list]
+        sizes: list[int] | None = (
+            cached if all(cached) else self._query_key_sizes(key_list)
+        )
         if sizes is None:
             return self.get_batch_views(key_list)
         views: list[memoryview | bytes | None] = [None] * len(key_list)
-        present_idx: list[int] = []
-        present_keys: list[str] = []
-        present_sizes: list[int] = []
-        offsets: list[int] = []
+        packed: list[tuple[int, str, int, int]] = []
         cursor = 0
         for i, (k, sz) in enumerate(zip(key_list, sizes, strict=True)):
-            if sz <= 0:
-                continue
-            present_idx.append(i)
-            present_keys.append(k)
-            present_sizes.append(sz)
-            offsets.append(cursor)
-            cursor += _align_up(sz)
-        if not present_keys:
+            if sz > 0:
+                packed.append((i, k, cursor, sz))
+                cursor += _align_up(sz)
+        if not packed:
             return views
         if cursor > _READ_MR_MAX_SLAB_BYTES:
             return self.get_batch_views(key_list)
@@ -369,15 +353,16 @@ class MooncakeAuxObjectStore:
         if slab_pair is None:
             return self.get_batch_views(key_list)
         slab_arr, slab_ptr = slab_pair
-        ptrs = [slab_ptr + off for off in offsets]
-        rcs = self._store.batch_get_into(present_keys, ptrs, present_sizes)
-        if not isinstance(rcs, list) or len(rcs) != len(present_keys):
+        rcs = self._store.batch_get_into(
+            [k for _, k, _, _ in packed],
+            [slab_ptr + off for _, _, off, _ in packed],
+            [sz for _, _, _, sz in packed],
+        )
+        if not isinstance(rcs, list) or len(rcs) != len(packed):
             return self.get_batch_views(key_list)
         oversized_idx: list[int] = []
         unexpected_err: tuple[str, int] | None = None
-        for idx, k, off, cap, rc in zip(
-            present_idx, present_keys, offsets, present_sizes, rcs, strict=True
-        ):
+        for (idx, k, off, cap), rc in zip(packed, rcs, strict=True):
             if 0 < rc <= cap:
                 views[idx] = memoryview(slab_arr[off : off + rc])
             elif rc == _MC_BUFFER_TOO_SMALL or rc > cap:
@@ -393,8 +378,11 @@ class MooncakeAuxObjectStore:
                 f"{unexpected_err[1]}"
             )
         if oversized_idx:
-            over_vals = self.get_batch_views([key_list[i] for i in oversized_idx])
-            for i, val in zip(oversized_idx, over_vals, strict=True):
+            for i, val in zip(
+                oversized_idx,
+                self.get_batch_views([key_list[i] for i in oversized_idx]),
+                strict=True,
+            ):
                 views[i] = val
         return views
 
@@ -472,6 +460,7 @@ class MooncakeAuxObjectStore:
 
     def close(self) -> None:
         with self._mr_lock:
+            self._planned_sizes.clear()
             unreg = getattr(self._store, "unregister_buffer", None)
             for slabs in (self._write_mr_slabs, self._read_mr_slabs):
                 for slab in slabs.values():
