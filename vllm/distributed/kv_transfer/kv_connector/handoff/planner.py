@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     ssm_state_block_index,
 )
 from vllm.logger import init_logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import RequestStatus
@@ -74,6 +75,11 @@ class HandoffBlocks:
             if n := self._window_blocks[i]:
                 first += max(0, len(ids) - n)
                 ids = ids[-n:]
+                # Drop skipped placeholders (NULL_BLOCK_ID) freed by
+                # remove_skipped_blocks so P and D exchange matching lists.
+                non_null = [b for b in ids if b != NULL_BLOCK_ID]
+                first += len(ids) - len(non_null)
+                ids = non_null
             elif clip_state and ids and (n_spec := self._spec_blocks[i]) is not None:
                 state = ssm_state_block_index(len(ids), n_spec)
                 first += state

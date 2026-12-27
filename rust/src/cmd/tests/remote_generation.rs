@@ -21,8 +21,11 @@ use vllm_engine_core_client::test_utils::{
     decode_add_request, decode_prompt_token_ids, setup_mock_engine_with_init,
     spawn_mock_engine_task,
 };
-use vllm_managed_engine::allocate_handshake_port;
 use zeromq::{SocketRecv as _, SocketSend as _, ZmqMessage};
+
+use crate::common::ReservedPort;
+
+mod common;
 
 fn serve(model: &Path, socket: &Path, alias: &str, args: &[&str]) -> Result<Child> {
     Ok(Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
@@ -107,8 +110,8 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         json!([
             null,
             {
-                "43": {"logprob": -1.5, "rank": 3, "decoded_token": ""},
-                "99": {"logprob": -0.25, "rank": 1, "decoded_token": ""},
+                "43": {"logprob": -1.5, "rank": 3, "decoded_token": null},
+                "99": {"logprob": -0.25, "rank": 1, "decoded_token": null},
             },
         ])
     );
@@ -153,10 +156,8 @@ async fn remote_completion(
     let worker_socket = model.join("worker.sock");
     let frontend_socket = model.join("frontend.sock");
 
-    let grpc = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    let grpc_port = grpc.local_addr()?.port();
-    let handshake_port = allocate_handshake_port("127.0.0.1")?;
-    drop(grpc);
+    let grpc = ReservedPort::new()?;
+    let handshake = ReservedPort::new()?;
     let mut worker = serve(
         model,
         &worker_socket,
@@ -165,14 +166,14 @@ async fn remote_completion(
             "--data-parallel-size-local",
             "0",
             "--handshake-port",
-            &handshake_port.to_string(),
+            &handshake.port.to_string(),
             "--grpc-port",
-            &grpc_port.to_string(),
+            &grpc.port.to_string(),
         ],
     )?;
     let expected_detection = repetition_detection.clone();
     let (stop_engine, engine) = spawn_mock_engine_task(
-        format!("tcp://127.0.0.1:{handshake_port}"),
+        format!("tcp://127.0.0.1:{}", handshake.port),
         EngineId::from_engine_index(0),
         move |dealer, push| {
             Box::pin(async move {
@@ -242,7 +243,7 @@ async fn remote_completion(
         "chat",
         &[
             "--remote-generation-url",
-            &format!("http://127.0.0.1:{grpc_port}"),
+            &format!("http://127.0.0.1:{}", grpc.port),
             "--max-model-len",
             "5",
         ],
@@ -300,17 +301,17 @@ async fn remote_engine_gets_kv_event_address_only_with_grpc() -> Result<()> {
     let socket = model.join("frontend.sock");
 
     for grpc_enabled in [false, true] {
-        let handshake_port = allocate_handshake_port("127.0.0.1")?.to_string();
+        let handshake = ReservedPort::new()?;
+        let handshake_port = handshake.port.to_string();
+        let grpc = ReservedPort::new()?;
+        let grpc_port = grpc.port.to_string();
         let mut args = vec![
             "--data-parallel-size-local",
             "0",
             "--handshake-port",
             &handshake_port,
         ];
-        let grpc_port;
         if grpc_enabled {
-            let grpc = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-            grpc_port = grpc.local_addr()?.port().to_string();
             args.extend(["--grpc-port", &grpc_port]);
         }
         let mut frontend = serve(model, &socket, "test-model", &args)?;

@@ -117,6 +117,34 @@ def test_transfer_blocks_without_the_hybrid_manager_keep_every_block():
     )
 
 
+def test_transfer_blocks_strips_leading_nulls_in_sliding_window():
+    """Sliding-window groups strip null-block placeholders freed by
+    remove_skipped_blocks and advance `first_block` past them."""
+    # sw_size=32, block_size=16 -> window reaches 3 blocks.
+    planner = _planner(swa_enabled=True, sw_size=32)
+
+    # 3 blocks total, 1 skipped (0) + 2 active -> strip leading 0.
+    assert planner.transfer_blocks(([1, 2, 3], [0, 5, 6])).groups == (
+        GroupBlocks(0, 0, [1, 2, 3]),
+        GroupBlocks(1, 1, [5, 6]),
+    )
+    # 5 blocks total, 3 skipped + 2 active -> [-3:] has a leading 0 to strip.
+    assert planner.transfer_blocks(([1, 2], [0, 0, 0, 10, 11])).groups == (
+        GroupBlocks(0, 0, [1, 2]),
+        GroupBlocks(1, 3, [10, 11]),
+    )
+    # 6 blocks total, 3 skipped + 3 active -> [-3:] has no leading 0.
+    assert planner.transfer_blocks(([1, 2], [0, 0, 0, 10, 11, 12])).groups == (
+        GroupBlocks(0, 0, [1, 2]),
+        GroupBlocks(1, 3, [10, 11, 12]),
+    )
+    # All-null window yields an empty list instead of sending block 0.
+    assert planner.transfer_blocks(([1], [0, 0])).groups == (
+        GroupBlocks(0, 0, [1]),
+        GroupBlocks(1, 2, []),
+    )
+
+
 def test_a_prefilled_request_loads_past_its_local_hit_once():
     """A request a peer prefilled loads the peer's tokens past its local
     prefix hit into its new blocks, once: after a preemption it recomputes."""
