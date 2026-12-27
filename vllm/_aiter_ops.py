@@ -5,6 +5,7 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import importlib.metadata
 import itertools
 import logging
 import os
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 import torch
 import torch.distributed as dist
+from packaging.version import Version
 from torch._ops import OpOverload
 
 import vllm.envs as envs
@@ -3019,21 +3021,16 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
-    def _kda_flashkda_prefill_params() -> frozenset[str]:
-        import inspect
-
+    def _aiter_has_kda_flashkda_long_prefill_fix() -> bool:
+        # Before ROCm/aiter#9838, first in AITER v0.1.34, the recurrent state
+        # drifts over the chunks of a long prefill on gfx950. The fix changes no
+        # signature, so only the version tells. gfx942's Triton kernels still
+        # drift (ROCm/aiter#10083).
         try:
-            from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
-        except ImportError:
-            return frozenset()
-        return frozenset(inspect.signature(chunk_kimi_delta_attn).parameters)
-
-    @classmethod
-    def _kda_flashkda_paged_prefill_importable(cls) -> bool:
-        # AITER v0.1.31 is the first release whose FlashKDA prefill takes
-        # host sequence bounds (cu_seqlens_cpu) and, on gfx950, exports
-        # prefill checkpoints (checkpoint_offsets).
-        return "cu_seqlens_cpu" in cls._kda_flashkda_prefill_params()
+            version = importlib.metadata.version("amd-aiter")
+        except importlib.metadata.PackageNotFoundError:
+            return False
+        return Version(version) >= Version("0.1.34")
 
     @classmethod
     @if_aiter_supported
@@ -3045,7 +3042,7 @@ class rocm_aiter_ops:
         return (
             cls._AITER_ENABLED
             and (on_gfx950() or on_gfx942())
-            and cls._kda_flashkda_paged_prefill_importable()
+            and cls._aiter_has_kda_flashkda_long_prefill_fix()
         )
 
     @classmethod

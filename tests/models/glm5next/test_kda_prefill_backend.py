@@ -3,6 +3,8 @@
 """GLM-5.3-Flash KDA prefill through AITER FlashKDA on ROCm. Nothing here
 needs a GPU: the platform and the AITER probe are faked."""
 
+import importlib.metadata
+
 import pytest
 import torch
 
@@ -28,26 +30,33 @@ def test_rocm_flashkda_resolves_to_aiter(monkeypatch):
     assert backend == "aiter_flashkda"
 
 
-_AITER_0_1_31 = {"state_cache", "out", "checkpoint_offsets", "cu_seqlens_cpu"}
-
-
 @pytest.mark.parametrize(
-    ("arch", "params", "available"),
+    ("arch", "aiter_version", "available"),
     [
-        ("gfx950", _AITER_0_1_31, True),
-        ("gfx942", _AITER_0_1_31, True),
-        ("gfx90a", _AITER_0_1_31, False),
-        ("gfx950", {"state_cache", "out"}, False),
-        ("gfx950", set(), False),
+        ("gfx950", "0.1.34", True),
+        ("gfx942", "0.1.34", True),
+        ("gfx90a", "0.1.34", False),
+        ("gfx950", "0.1.35.dev3+g1234567", True),
+        ("gfx950", "0.1.100", True),
+        ("gfx950", "0.1.33", False),
+        ("gfx950", None, False),
     ],
-    ids=["gfx950", "gfx942", "gfx90a", "aiter-0.1.30", "no-paged-entry"],
+    ids=[
+        "gfx950",
+        "gfx942",
+        "gfx90a",
+        "newer-build",
+        "three-digit-patch",
+        "aiter-0.1.33",
+        "no-aiter",
+    ],
 )
-def test_rocm_flashkda_requires_gfx942_or_gfx950_and_aiter_0_1_31(
-    monkeypatch, arch, params, available
+def test_rocm_flashkda_requires_gfx942_or_gfx950_and_aiter_0_1_34(
+    request, monkeypatch, arch, aiter_version, available
 ):
     """`flashkda` on ROCm resolves to AITER on gfx942 and gfx950 with AITER
-    v0.1.31 or later (host sequence bounds), and otherwise raises naming the
-    requirement."""
+    v0.1.34 or later (ROCm/aiter#9838, gfx950's long-prefill fix), and
+    otherwise raises naming the requirement."""
     import vllm._aiter_ops as aiter_ops
     import vllm.platforms.rocm as rocm_platform
 
@@ -56,11 +65,17 @@ def test_rocm_flashkda_requires_gfx942_or_gfx950_and_aiter_0_1_31(
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
     monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: arch == "gfx950")
     monkeypatch.setattr(rocm_platform, "on_gfx942", lambda: arch == "gfx942")
-    monkeypatch.setattr(
-        rocm_aiter_ops,
-        "_kda_flashkda_prefill_params",
-        staticmethod(lambda: frozenset(params)),
-    )
+
+    def version(name):
+        assert name == "amd-aiter"
+        if aiter_version is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return aiter_version
+
+    monkeypatch.setattr(aiter_ops.importlib.metadata, "version", version)
+    has_fix = rocm_aiter_ops._aiter_has_kda_flashkda_long_prefill_fix
+    has_fix.cache_clear()
+    request.addfinalizer(has_fix.cache_clear)
 
     def resolve():
         return kda._resolve_kda_prefill_backend(
@@ -74,7 +89,7 @@ def test_rocm_flashkda_requires_gfx942_or_gfx950_and_aiter_0_1_31(
     if available:
         assert resolve() == "aiter_flashkda"
     else:
-        with pytest.raises(RuntimeError, match="AITER >= v0.1.31"):
+        with pytest.raises(RuntimeError, match="AITER >= v0.1.34"):
             resolve()
 
 
