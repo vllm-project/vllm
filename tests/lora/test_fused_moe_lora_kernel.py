@@ -2289,7 +2289,6 @@ def test_fused_moe_lora_two_kernel_config(
     rank,
     smem,
     expected,
-    monkeypatch,
 ):
     from vllm.lora.ops.triton_ops import utils
 
@@ -2309,8 +2308,6 @@ def test_fused_moe_lora_two_kernel_config(
     assert config["BLOCK_SIZE_M"] == 16
     assert {key: config[key] for key in expected} == expected
 
-    monkeypatch.setattr(utils, "is_batch_invariant", True)
-    utils._fused_moe_lora_two_kernel_config.cache_clear()
     invariant = utils._fused_moe_lora_two_kernel_config(
         op_type,
         num_tokens,
@@ -2323,8 +2320,8 @@ def test_fused_moe_lora_two_kernel_config(
         rank,
         132,
         smem,
+        batch_invariant=True,
     )
-    utils._fused_moe_lora_two_kernel_config.cache_clear()
     assert invariant["SPLIT_K"] == 1
 
 
@@ -2351,3 +2348,66 @@ def test_moe_lora_default_config_block_size_m_matches(num_tokens):
     # Above the two-kernel threshold, BLOCK_SIZE_M follows the tokens per
     # (lora, expert) bucket: 2 * 8192 * 4 // (128 * 4) = 128, capped at 64.
     assert block_size_m == {64 if num_tokens == 8192 else 16}
+
+
+def test_moe_lora_config_batch_invariant_across_batch_sizes(monkeypatch):
+    """MoE-LoRA config selection under BI must be independent of batch size M."""
+    from vllm import envs
+    from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
+    from vllm.lora.ops.triton_ops import utils
+
+    def _cfg(op_type, num_experts, hidden_size, moe_inter, top_k, max_loras, m, ns):
+        return try_get_optimal_moe_lora_config(
+            op_type,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            moe_intermediate_size=moe_inter,
+            rank=32,
+            top_k=top_k,
+            dtype=None,
+            M=m,
+            num_slices=ns,
+            max_loras=max_loras,
+        )
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    utils._fused_moe_lora_two_kernel_config.cache_clear()
+    non_bi_cfg = _cfg("fused_moe_lora_w2_shrink", 128, 2048, 768, 8, 1, 1, 1)
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    batch_sizes = (1, 2, 4, 16, 64, 256, 257, 512, 1024, 8192)
+    for num_experts, hidden_size, moe_inter, top_k, max_loras in (
+        (128, 2048, 768, 8, 1),
+        (128, 6144, 768, 4, 4),
+    ):
+        block_size_m = set()
+        for kind, num_slices in (
+            ("w13_shrink", 2),
+            ("w13_expand", 2),
+            ("w2_shrink", 1),
+            ("w2_expand", 1),
+        ):
+            configs = [
+                _cfg(
+                    f"fused_moe_lora_{kind}",
+                    num_experts,
+                    hidden_size,
+                    moe_inter,
+                    top_k,
+                    max_loras,
+                    m,
+                    num_slices,
+                )
+                for m in batch_sizes
+            ]
+            assert all(cfg == configs[0] for cfg in configs)
+            assert configs[0]["SPLIT_K"] == 1
+            block_size_m.add(configs[0]["BLOCK_SIZE_M"])
+        assert len(block_size_m) == 1
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    assert _cfg("fused_moe_lora_w2_shrink", 128, 2048, 768, 8, 1, 1, 1) == non_bi_cfg
+    assert (
+        _cfg("fused_moe_lora_w13_shrink", 128, 6144, 768, 4, 4, 8192, 2)["BLOCK_SIZE_M"]
+        == 64
+    )
