@@ -95,7 +95,7 @@ def test_tensor_indexing_stays_in_its_subgraph():
     gm = fx.symbolic_trace(model_fn)
     split_gm, _ = split_graph(gm, ["silly::attention"])
 
-    args = torch.randn(4, 3), torch.tensor([2, 0])
+    args = torch.randn(4, 3, device=DEVICE_TYPE), torch.tensor([2, 0])
     torch.testing.assert_close(split_gm(*args), gm(*args))
 
 
