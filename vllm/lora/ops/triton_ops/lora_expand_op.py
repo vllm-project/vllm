@@ -52,6 +52,13 @@ def _lora_expand_kernel(
     SAME_STRIDE: tl.constexpr,
     USE_GDC: tl.constexpr,
     launch_pdl: tl.constexpr,
+    lora_ptr_1=None,
+    ls1_d0=0,
+    ls1_d1=0,
+    ls1_d2=0,
+    slice1_start=0,
+    slice0_n=0,
+    slice1_n=0,
 ):
     cta_n_num = tl.cdiv(N, BLOCK_N)
     cta_m_num = tl.cdiv(M, BLOCK_M)
@@ -78,7 +85,12 @@ def _lora_expand_kernel(
     # When the output dimensions of each slice are the same,cur_n=N, otherwise
     # cur_n=tl.load(output_hs_ptr + slice_id), this situation exists in GQA's
     # qkv linear.
-    curr_N = N if SAME_STRIDE else tl.load(output_hs_ptr + slice_id)
+    if SAME_STRIDE:
+        curr_N = N
+    elif SLICE_NUM == 2:
+        curr_N = tl.where(slice_id == 0, slice0_n, slice1_n)
+    else:
+        curr_N = tl.load(output_hs_ptr + slice_id)
     if pid_n * BLOCK_N >= curr_N:
         # Early exit CTA.
         return
@@ -129,6 +141,11 @@ def _lora_expand_kernel(
         CAST_TYPE,
         ADD_INPUTS,
         USE_GDC,
+        lora_ptr_1,
+        ls1_d0,
+        ls1_d1,
+        ls1_d2,
+        slice1_start,
     )
 
 
@@ -191,22 +208,49 @@ def _lora_expand(
     assert lora_ids.size(0) == num_tokens_per_lora.size(0)
     assert lora_token_start_loc.size(0) == lora_ids.size(0) + 1
 
-    (
-        slice_start_tensor,
-        lora_ptr_tensor,
-        lora_strides_d0_tensor,
-        lora_strides_d1_tensor,
-        lora_strides_d2_tensor,
-        hidden_sizes_tensor,
-        same_stride,
-        MAX_N,
-    ) = _get_lora_b_ptr(lora_b_weights, offset_start, inputs.device)
+    NUM_SLICES = len(lora_b_weights)
+    if NUM_SLICES == 2:
+        # Pass both slice pointers directly to avoid H2D pointer tables during capture.
+        w0 = (
+            lora_b_weights[0].squeeze(1)
+            if lora_b_weights[0].ndim == 4
+            else lora_b_weights[0]
+        )
+        w1 = (
+            lora_b_weights[1].squeeze(1)
+            if lora_b_weights[1].ndim == 4
+            else lora_b_weights[1]
+        )
+        assert w0.is_contiguous() and w1.is_contiguous()
+        slice0_n, slice1_n = w0.size(1), w1.size(1)
+        slice_start_tensor = offset_start
+        slice1_start = offset_start + slice0_n
+        lora_ptr_tensor, lora_ptr_1 = w0, w1
+        lora_strides_d0_tensor, lora_strides_d1_tensor, lora_strides_d2_tensor = (
+            w0.stride()
+        )
+        ls1_d0, ls1_d1, ls1_d2 = w1.stride()
+        hidden_sizes_tensor = slice0_n
+        same_stride = w0.stride() == w1.stride() and slice0_n == slice1_n
+        MAX_N = max(slice0_n, slice1_n)
+    else:
+        (
+            slice_start_tensor,
+            lora_ptr_tensor,
+            lora_strides_d0_tensor,
+            lora_strides_d1_tensor,
+            lora_strides_d2_tensor,
+            hidden_sizes_tensor,
+            same_stride,
+            MAX_N,
+        ) = _get_lora_b_ptr(lora_b_weights, offset_start, inputs.device)
+        lora_ptr_1 = lora_b_weights[0]
+        ls1_d0 = ls1_d1 = ls1_d2 = slice1_start = slice0_n = slice1_n = 0
 
     K = lora_b_weights[0].shape[-1]  # K= rank
     ADD_INPUTS = add_inputs
     MAX_LORAS = lora_ids.size(0)
     CAST_TYPE = False
-    NUM_SLICES = len(lora_b_weights)
 
     # Triton kernel configs.
     kernel_config = get_lora_op_configs(
@@ -248,6 +292,7 @@ def _lora_expand(
 
     # PDL pays off only when shrink and expand run back-to-back on the aux stream.
     use_gdc = supports_pdl(inputs.device) and M <= LORA_DUAL_STREAM_MAX_TOKENS
+    rocm_kwargs = {"matrix_instr_nonkdim": 16} if current_platform.is_rocm() else {}
     _lora_expand_kernel[grid](
         inputs,
         lora_ptr_tensor,
@@ -282,6 +327,14 @@ def _lora_expand(
         num_ctas=NUM_CTAS,
         num_stages=NUM_STAGES,
         launch_pdl=use_gdc,
+        lora_ptr_1=lora_ptr_1,
+        ls1_d0=ls1_d0,
+        ls1_d1=ls1_d1,
+        ls1_d2=ls1_d2,
+        slice1_start=slice1_start,
+        slice0_n=slice0_n,
+        slice1_n=slice1_n,
+        **rocm_kwargs,
     )
 
     return

@@ -138,6 +138,11 @@ def do_expand_kernel(
     CAST_TYPE: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
     USE_GDC: tl.constexpr,
+    lora_ptr_1=None,
+    ls1_d0=0,
+    ls1_d1=0,
+    ls1_d2=0,
+    slice1_start=0,
 ):
     """Given an array of integers that identifies the rows of A, ram,
     a lora index that identifies which LoRA to use from lora_ptr, lora_index,
@@ -152,6 +157,10 @@ def do_expand_kernel(
         cur_lora_d0_stride = ls_d0_ptr
         cur_lora_d1_stride = ls_d1_ptr
         cur_lora_d2_stride = ls_d2_ptr
+    elif SLICE_NUM == 2:
+        cur_lora_d0_stride = tl.where(slice_id == 0, ls_d0_ptr, ls1_d0)
+        cur_lora_d1_stride = tl.where(slice_id == 0, ls_d1_ptr, ls1_d1)
+        cur_lora_d2_stride = tl.where(slice_id == 0, ls_d2_ptr, ls1_d2)
     else:
         # pointer
         cur_lora_d0_stride = tl.load(ls_d0_ptr + slice_id)
@@ -162,6 +171,13 @@ def do_expand_kernel(
     if SLICE_NUM == 1:
         cur_input_ptr = input_ptr
         cur_lora_ptr = lora_ptr
+    elif SLICE_NUM == 2:
+        cur_input_ptr = input_ptr + slice_id * input_d0_stride
+        cur_lora_ptr = tl.where(
+            slice_id == 0,
+            lora_ptr.to(tl.int64),
+            lora_ptr_1.to(tl.int64),
+        ).to(tl.pointer_type(out_ptr.dtype.element_ty))
     else:
         cur_input_ptr = input_ptr + slice_id * input_d0_stride
         cur_lora_ptr = tl.load(lora_ptr + slice_id).to(
@@ -210,6 +226,8 @@ def do_expand_kernel(
     tiled_c = accumulator.to(cur_lora_ptr.dtype.element_ty)
     if SLICE_NUM == 1:
         cur_slice_start = slice_start_loc
+    elif SLICE_NUM == 2:
+        cur_slice_start = tl.where(slice_id == 0, slice_start_loc, slice1_start)
     else:
         cur_slice_start = tl.load(slice_start_loc + slice_id)
 
@@ -264,6 +282,7 @@ def do_shrink_kernel(
     SLICE_NUM: tl.constexpr,
     USE_GDC: tl.constexpr,
     STORE_PARTIALS: tl.constexpr,
+    lora_ptr_1=None,
 ):
     """Given an array of integers that identifies the rows of A, ram,
     a lora index that identifies which LoRA to use from lora_ptr, lora_index,
@@ -274,6 +293,12 @@ def do_shrink_kernel(
     if SLICE_NUM == 1:
         # current lora ptr
         cur_lora_ptr = lora_ptr
+    elif SLICE_NUM == 2:
+        cur_lora_ptr = tl.where(
+            slice_id == 0,
+            lora_ptr.to(tl.int64),
+            lora_ptr_1.to(tl.int64),
+        ).to(tl.pointer_type(input_ptr.dtype.element_ty))
     else:
         # current lora ptr
         cur_lora_ptr = tl.load(lora_ptr + slice_id).to(

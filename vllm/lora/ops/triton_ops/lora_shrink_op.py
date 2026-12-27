@@ -17,6 +17,7 @@ from vllm.lora.ops.triton_ops.utils import (
     supports_pdl,
     use_lora_kernel_reduction,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -130,6 +131,7 @@ def _lora_shrink_kernel(
     output_split_stride=0,
     PARTIAL_N: tl.constexpr = 0,
     PARTIAL_K: tl.constexpr = 0,
+    lora_ptr_1=None,
 ):
     if STORE_PARTIALS:
         # The split-K partial stage specializes on N and K.
@@ -211,6 +213,7 @@ def _lora_shrink_kernel(
         SLICE_NUM,
         USE_GDC,
         STORE_PARTIALS,
+        lora_ptr_1,
     )
 
 
@@ -295,11 +298,30 @@ def _lora_shrink(
 
     output_tensor.zero_()
 
-    (lora_ptr_tensor, lora_strides_d0, lora_strides_d1, lora_strides_d2) = (
-        _get_lora_a_ptr(lora_a_weights, inputs.device)
-    )
-    N, K = lora_a_weights[0].shape[-2:]  # K=hidden_size,N=rank
     NUM_SLICES = len(lora_a_weights)
+    if NUM_SLICES == 2:
+        # Pass both slice pointers directly to avoid H2D pointer tables during capture.
+        w0 = (
+            lora_a_weights[0].squeeze(1)
+            if lora_a_weights[0].ndim == 4
+            else lora_a_weights[0]
+        )
+        w1 = (
+            lora_a_weights[1].squeeze(1)
+            if lora_a_weights[1].ndim == 4
+            else lora_a_weights[1]
+        )
+        assert w0.is_contiguous() and w1.is_contiguous()
+        if w0.stride() != w1.stride():
+            raise ValueError("All LoRA weights must have the same stride.")
+        lora_ptr_tensor, lora_ptr_1 = w0, w1
+        lora_strides_d0, lora_strides_d1, lora_strides_d2 = w0.stride()
+    else:
+        (lora_ptr_tensor, lora_strides_d0, lora_strides_d1, lora_strides_d2) = (
+            _get_lora_a_ptr(lora_a_weights, inputs.device)
+        )
+        lora_ptr_1 = lora_a_weights[0]
+    N, K = lora_a_weights[0].shape[-2:]  # K=hidden_size,N=rank
     MAX_LORAS = lora_ids.size(0)
 
     # Triton kernel configs
@@ -350,6 +372,7 @@ def _lora_shrink(
             PARTIAL_N=N,
             PARTIAL_K=K,
         )
+    rocm_kwargs = {"matrix_instr_nonkdim": 16} if current_platform.is_rocm() else {}
     _lora_shrink_kernel[grid](
         inputs,
         lora_ptr_tensor,
@@ -382,6 +405,8 @@ def _lora_shrink(
         num_ctas=NUM_CTAS,
         num_stages=NUM_STAGES,
         launch_pdl=use_gdc,
+        lora_ptr_1=lora_ptr_1,
+        **rocm_kwargs,
         **partial_args,
     )
     if partials is not None:
