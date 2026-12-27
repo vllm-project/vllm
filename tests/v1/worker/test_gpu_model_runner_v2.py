@@ -14,6 +14,7 @@ import torch
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.distributed.aux_output_connector.utils import DictObjectStore
+from tests.utils import create_new_process_for_each_test
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
@@ -1077,6 +1078,7 @@ def test_profile_run_enables_aux_hidden_outputs_via_connector(monkeypatch):
     assert model.layers == (1, 2)
 
 
+@create_new_process_for_each_test("spawn")
 def test_aux_hidden_export_preserves_generation_and_cached_rows(
     vllm_runner, monkeypatch
 ):
