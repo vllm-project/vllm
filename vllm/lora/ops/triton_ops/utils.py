@@ -207,8 +207,6 @@ def _choose_rocm_split_k(hidden_size: int, batch: int, bi_mode: bool) -> int:
     """Pick Split-K dividing hidden_size cleanly; M-independent under BI=1."""
     if bi_mode:
         target = 16 if hidden_size >= 4096 else (8 if hidden_size >= 1024 else 4)
-    elif batch <= 64:
-        target = 16 if hidden_size >= 4096 else 8
     elif batch <= 2048:
         target = 8
     else:
@@ -247,7 +245,7 @@ def get_lora_op_configs(
     # default config
     default = {}
     if op_type == "shrink":
-        if current_platform.is_rocm():
+        if current_platform.is_rocm() and (is_batch_invariant or batch >= 128):
             split_k = _choose_rocm_split_k(hidden_size, batch, is_batch_invariant)
             block_k = 128 if (hidden_size // split_k) % 128 == 0 else 64
             default = {
@@ -303,7 +301,7 @@ def get_lora_op_configs(
             "group_size_m": 8,
             "split_k": 1,
         }
-    elif current_platform.is_rocm():
+    elif current_platform.is_rocm() and (is_batch_invariant or batch >= 128):
         block_n = (
             256
             if (not is_batch_invariant and hidden_size >= 2304 and batch >= 768)
