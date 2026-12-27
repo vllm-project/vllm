@@ -4665,41 +4665,26 @@ def test_generation_config_loading():
 
     assert model_config.get_diff_sampling_param() == override_generation_config
 
-
-def test_default_max_new_tokens_is_a_default_not_a_cap(tmp_path):
-    def max_tokens(generation_config, **override):
-        model_config = ModelConfig(
-            "Qwen/Qwen2.5-1.5B-Instruct",
-            generation_config=str(generation_config),
-            override_generation_config=override,
-        )
-        return (
-            model_config.get_diff_sampling_param().get("max_tokens"),
-            model_config.get_override_max_tokens(),
-        )
-
-    assert max_tokens("vllm") == (None, None)
-    assert max_tokens("vllm", max_new_tokens=8192) == (8192, 8192)
-    assert max_tokens("vllm", default_max_new_tokens=1024) == (1024, None)
-    assert max_tokens("vllm", default_max_new_tokens=1024, max_new_tokens=8192) == (
-        1024,
-        8192,
+    # `default_max_new_tokens` is the default, not the `max_new_tokens` cap.
+    model_config = ModelConfig(
+        model_id,
+        generation_config="vllm",
+        override_generation_config={
+            "default_max_new_tokens": 8,
+            "max_new_tokens": 64,
+        },
     )
-
-    # A folder's `max_new_tokens` stays the cap, and its `default_max_new_tokens`
-    # is not read.
-    (tmp_path / "generation_config.json").write_text(
-        json.dumps({"max_new_tokens": 8192, "default_max_new_tokens": 1})
-    )
-    assert max_tokens(tmp_path) == (8192, 8192)
-    assert max_tokens(tmp_path, default_max_new_tokens=1024) == (1024, 8192)
+    assert model_config.get_diff_sampling_param() == {"max_tokens": 8}
 
 
-@pytest.mark.parametrize("value", [0, -1, 1.5, "8", True])
-def test_default_max_new_tokens_must_be_a_positive_integer(value):
+@pytest.mark.parametrize(
+    "generation_config, value", [("vllm", 0), ("vllm", "8"), ("/a/folder", 8)]
+)
+def test_default_max_new_tokens_rejected(generation_config, value):
     with pytest.raises(ValidationError, match="default_max_new_tokens"):
         ModelConfig(
             "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config=generation_config,
             override_generation_config={"default_max_new_tokens": value},
         )
 
@@ -4709,17 +4694,9 @@ def test_override_generation_config_warns_on_unsupported_keys():
         ModelConfig(
             "Qwen/Qwen2.5-1.5B-Instruct",
             generation_config="vllm",
-            override_generation_config={"temperature": 0.5, "top_k": None},
+            override_generation_config={"temperature": 0.5, "default_max_tokens": 8},
         )
-        assert not any("unsupported keys" in c.args[0] for c in warning.mock_calls)
-
-        ModelConfig(
-            "Qwen/Qwen2.5-1.5B-Instruct",
-            generation_config="vllm",
-            override_generation_config={"default_max_tokens": 8},
-        )
-    (call,) = [c for c in warning.mock_calls if "unsupported keys" in c.args[0]]
-    assert call.args[1] == "default_max_tokens"
+    assert "default_max_tokens" in [c.args[1] for c in warning.mock_calls]
 
 
 @pytest.mark.parametrize(

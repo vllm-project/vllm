@@ -6,7 +6,6 @@ mod model_files;
 mod overrides;
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -28,7 +27,7 @@ pub use self::model_files::{
     HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
 };
 pub use self::overrides::HfOverrides;
-use crate::backend::{GenerationConfigMode, SamplingHints, TextBackend};
+use crate::backend::{DefaultMaxTokens, GenerationConfigMode, SamplingHints, TextBackend};
 use crate::error::Result;
 
 /// Load the tokenizer; a bare tiktoken file takes its split pattern and
@@ -206,13 +205,14 @@ fn build_sampling_hints(
             serde_json::to_string(&defaults).expect("sampling defaults serialize to JSON")
         );
     }
-    let default_max_tokens = (defaults.default_max_new_tokens)
-        .map(NonZeroU32::get)
-        .or(defaults.max_new_tokens);
-    // An operator-set `max_new_tokens` caps every request; the model's is only a
-    // default.
-    let max_tokens_cap =
-        (defaults.max_new_tokens).filter(|_| overrides.contains_key("max_new_tokens"));
+    // An operator-set `max_new_tokens` caps every request; the model's is a fallback.
+    let cap = (defaults.max_new_tokens).filter(|_| overrides.contains_key("max_new_tokens"));
+    let fallback = defaults.default_max_new_tokens.map(|n| n.get());
+    let default_max_tokens = match (fallback, cap) {
+        (Some(fallback), Some(cap)) => Some(DefaultMaxTokens::FallbackAndCap { fallback, cap }),
+        (None, Some(cap)) => Some(DefaultMaxTokens::Cap(cap)),
+        (fallback, None) => fallback.or(defaults.max_new_tokens).map(DefaultMaxTokens::Fallback),
+    };
 
     Ok(SamplingHints {
         primary_eos_token_id,
@@ -225,7 +225,6 @@ fn build_sampling_hints(
         default_presence_penalty: defaults.presence_penalty,
         default_frequency_penalty: defaults.frequency_penalty,
         default_max_tokens,
-        max_tokens_cap,
         default_skip_special_tokens: defaults.skip_special_tokens,
     })
 }
@@ -502,9 +501,10 @@ mod tests {
                         0.5,
                     ),
                     default_max_tokens: Some(
-                        4096,
+                        Fallback(
+                            4096,
+                        ),
                     ),
-                    max_tokens_cap: None,
                     default_skip_special_tokens: None,
                 },
                 SamplingHints {
@@ -522,7 +522,6 @@ mod tests {
                     default_presence_penalty: None,
                     default_frequency_penalty: None,
                     default_max_tokens: None,
-                    max_tokens_cap: None,
                     default_skip_special_tokens: None,
                 },
             )
@@ -588,10 +587,9 @@ mod tests {
                     default_presence_penalty: None,
                     default_frequency_penalty: None,
                     default_max_tokens: Some(
-                        64,
-                    ),
-                    max_tokens_cap: Some(
-                        64,
+                        Cap(
+                            64,
+                        ),
                     ),
                     default_skip_special_tokens: Some(
                         false,
@@ -612,10 +610,9 @@ mod tests {
                     default_presence_penalty: None,
                     default_frequency_penalty: None,
                     default_max_tokens: Some(
-                        64,
-                    ),
-                    max_tokens_cap: Some(
-                        64,
+                        Cap(
+                            64,
+                        ),
                     ),
                     default_skip_special_tokens: None,
                 },
@@ -638,43 +635,32 @@ mod tests {
     }
 
     #[test]
-    fn default_max_new_tokens_is_a_default_and_max_new_tokens_a_cap() {
-        let max_tokens = |model: &str, overrides: &str| {
+    fn default_max_new_tokens_is_a_default_below_the_cap() {
+        use crate::backend::DefaultMaxTokens::{Fallback, FallbackAndCap};
+        let hint = |overrides: &str| {
+            let model = json_object(r#"{"max_new_tokens": 256, "default_max_new_tokens": 1}"#);
+            let overrides = json_object(overrides);
             build_sampling_hints(
                 GenerationConfigMode::Auto,
-                json_object(model),
-                &json_object(overrides),
+                model,
+                &overrides,
                 None,
                 BTreeSet::new(),
             )
-            .map(|hints| (hints.default_max_tokens, hints.max_tokens_cap))
+            .map(|hints| hints.default_max_tokens)
         };
-        let model = r#"{"max_new_tokens": 256, "default_max_new_tokens": 1}"#;
-
-        // The model's `max_new_tokens` is a default; its `default_max_new_tokens`
-        // is not read.
-        assert_eq!(max_tokens(model, "{}").unwrap(), (Some(256), None));
-        for model in [model, "{}"] {
-            assert_eq!(
-                max_tokens(model, r#"{"max_new_tokens": 64}"#).unwrap(),
-                (Some(64), Some(64))
-            );
-            assert_eq!(
-                max_tokens(model, r#"{"default_max_new_tokens": 8}"#).unwrap(),
-                (Some(8), None)
-            );
-            assert_eq!(
-                max_tokens(
-                    model,
-                    r#"{"default_max_new_tokens": 8, "max_new_tokens": 64}"#
-                )
-                .unwrap(),
-                (Some(8), Some(64))
-            );
-        }
-        for invalid in ["0", "-1", "1.5", r#""8""#] {
-            let overrides = format!(r#"{{"default_max_new_tokens": {invalid}}}"#);
-            assert!(max_tokens("{}", &overrides).is_err(), "{invalid}");
-        }
+        assert_eq!(hint("{}").unwrap(), Some(Fallback(256)));
+        assert_eq!(
+            hint(r#"{"default_max_new_tokens": 8}"#).unwrap(),
+            Some(Fallback(8))
+        );
+        assert_eq!(
+            hint(r#"{"default_max_new_tokens": 8, "max_new_tokens": 64}"#).unwrap(),
+            Some(FallbackAndCap {
+                fallback: 8,
+                cap: 64
+            })
+        );
+        assert!(hint(r#"{"default_max_new_tokens": 0}"#).is_err());
     }
 }

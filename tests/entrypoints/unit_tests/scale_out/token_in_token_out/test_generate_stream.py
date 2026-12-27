@@ -97,9 +97,6 @@ class MockModelConfig:
     def try_get_generation_config(self):
         return {}
 
-    def get_override_max_tokens(self):
-        return None
-
 
 @dataclass(slots=True)
 class MockParallelConfig:

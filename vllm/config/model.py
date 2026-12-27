@@ -7,7 +7,13 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import torch
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 import vllm.envs as envs
 from vllm.config.model_arch import (
@@ -426,11 +432,8 @@ class ModelConfig:
     used with `--generation-config auto`, the override parameters will be
     merged with the default config from the model. If used with
     `--generation-config vllm`, only the override parameters are used.
-    `max_new_tokens` here is a server-wide limit on the output tokens of all
-    requests. The vLLM-specific `default_max_new_tokens` is only a default:
-    it applies to requests that do not set a limit, and requests may still ask
-    for more, up to `max_new_tokens` if that is set. It has no effect on
-    `/v1/completions`, whose `max_tokens` defaults to 16."""
+    `max_new_tokens` here also caps every request's `max_tokens`, while
+    `default_max_new_tokens` only applies to requests that do not set it."""
     masked_token_ids: list[int] | None = None
     """Token ids that are never sampled (their logits are set to -inf before
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
@@ -1185,16 +1188,21 @@ class ModelConfig:
     @field_validator("override_generation_config", mode="after")
     @classmethod
     def _validate_override_generation_config(
-        cls, value: dict[str, Any]
+        cls, value: dict[str, Any], info: ValidationInfo
     ) -> dict[str, Any]:
         default_max_tokens = value.get("default_max_new_tokens")
-        if default_max_tokens is not None and (
-            type(default_max_tokens) is not int or default_max_tokens < 1
-        ):
-            raise ValueError(
-                "`default_max_new_tokens` in `override_generation_config` must be "
-                f"a positive integer, got {default_max_tokens!r}."
-            )
+        if default_max_tokens is not None:
+            if type(default_max_tokens) is not int or default_max_tokens < 1:
+                raise ValueError(
+                    "`default_max_new_tokens` must be a positive integer, got "
+                    f"{default_max_tokens!r}."
+                )
+            # There, the default `max_tokens` is also the server-wide cap.
+            if info.data.get("generation_config") not in ("auto", "vllm"):
+                raise ValueError(
+                    "`default_max_new_tokens` is not supported when "
+                    "`generation_config` is a folder path."
+                )
 
         if unknown := sorted(value.keys() - _OVERRIDE_GENERATION_CONFIG_KEYS):
             logger.warning_once(
@@ -2213,39 +2221,6 @@ class ModelConfig:
         """This method returns a dictionary containing the non-default sampling
         parameters with `override_generation_config` applied.
 
-        `max_tokens` in the returned dictionary is a default for requests that
-        do not set one. Use `get_override_max_tokens` for the server-wide cap.
-
-        Returns:
-            A dictionary containing the non-default sampling parameters.
-
-        """
-        diff_sampling_param = self._get_generation_config_sampling_param()
-        default_max_tokens = self.override_generation_config.get(
-            "default_max_new_tokens"
-        )
-        if default_max_tokens is not None:
-            diff_sampling_param["max_tokens"] = default_max_tokens
-        return diff_sampling_param
-
-    def get_override_max_tokens(self) -> int | None:
-        """Return the server-wide cap on output tokens, or `None` if there is
-        none.
-
-        The cap is `max_new_tokens` from `--override-generation-config`, or
-        from the generation config when `--generation-config` is a folder path.
-        A `max_new_tokens` in the model's own `generation_config.json` and
-        `default_max_new_tokens` in `--override-generation-config` are
-        defaults, not caps.
-        """
-        if self.generation_config in ("auto", "vllm"):
-            return self.override_generation_config.get("max_new_tokens")
-        return self._get_generation_config_sampling_param().get("max_tokens")
-
-    def _get_generation_config_sampling_param(self) -> dict[str, Any]:
-        """Return the non-default sampling parameters from the generation
-        config, with `override_generation_config` applied.
-
         The default sampling parameters are:
 
         - vLLM's neutral defaults if `self.generation_config="vllm"`
@@ -2278,6 +2253,12 @@ class ModelConfig:
                 )
         else:
             diff_sampling_param = {}
+
+        default_max_tokens = self.override_generation_config.get(
+            "default_max_new_tokens"
+        )
+        if default_max_tokens is not None:
+            diff_sampling_param["max_tokens"] = default_max_tokens
 
         if diff_sampling_param and src != "vllm":
             logger.warning_once(

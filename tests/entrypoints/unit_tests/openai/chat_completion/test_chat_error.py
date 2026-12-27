@@ -72,9 +72,6 @@ class MockModelConfig:
     def get_diff_sampling_param(self):
         return self.diff_sampling_param or {}
 
-    def get_override_max_tokens(self):
-        return None
-
 
 @dataclass(slots=True)
 class MockParallelConfig:

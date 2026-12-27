@@ -67,14 +67,22 @@ pub struct SamplingHints {
     pub default_repetition_penalty: Option<f32>,
     pub default_presence_penalty: Option<f32>,
     pub default_frequency_penalty: Option<f32>,
-    /// Applies only when a request omits `max_tokens`.
-    pub default_max_tokens: Option<u32>,
-    /// Server-wide cap, which also bounds a client-provided `max_tokens`
-    /// (`max_new_tokens` in `--override-generation-config`).
-    pub max_tokens_cap: Option<u32>,
+    pub default_max_tokens: Option<DefaultMaxTokens>,
     /// Applies when a request leaves `skip_special_tokens` unset; see
     /// [`TextDecodeOptions::skip_special_tokens`](crate::output::TextDecodeOptions::skip_special_tokens).
     pub default_skip_special_tokens: Option<bool>,
+}
+
+/// Server-side `max_tokens` from the generation config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultMaxTokens {
+    /// Applies only when a request omits `max_tokens` (the model's config).
+    Fallback(u32),
+    /// Also bounds a client-provided `max_tokens` (`--override-generation-config`).
+    Cap(u32),
+    /// `fallback` applies when a request omits `max_tokens`, `cap` bounds it
+    /// otherwise.
+    FallbackAndCap { fallback: u32, cap: u32 },
 }
 
 /// Effective bounds used to validate and lower sampling requests.
