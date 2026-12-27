@@ -2629,6 +2629,10 @@ class MooncakeStoreWorker:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
 
+    def _check_compression_health(self) -> None:
+        if self._compression is not None:
+            self._compression.check_health()
+
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
@@ -2638,6 +2642,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return
+        self._check_compression_health()
 
         for request in metadata.requests:
             load_spec = request.load_spec
@@ -2656,6 +2661,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        self._check_compression_health()
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -2701,12 +2707,14 @@ class MooncakeStoreWorker:
             logger.debug(
                 "Completed recv: %d, tp_rank: %d", len(done_recving), self.tp_rank
             )
+        self._check_compression_health()
         return done_sending, done_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         block_ids: set[int] = set()
         for recv_thread in self.kv_recv_threads:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
+        self._check_compression_health()
         return block_ids
 
     def get_transfer_results(
@@ -2725,6 +2733,7 @@ class MooncakeStoreWorker:
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
                 failed_recving |= recv_thread.get_and_clear_failed_requests()
+        self._check_compression_health()
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
@@ -2790,6 +2799,7 @@ class MooncakeStoreWorker:
         if self.kv_send_thread is None:
             return None
         completed_saves = self.kv_send_thread.take_completed_saves()
+        self._check_compression_health()
         if not completed_saves:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)

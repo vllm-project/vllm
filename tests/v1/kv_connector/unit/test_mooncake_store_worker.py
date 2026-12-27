@@ -3785,6 +3785,38 @@ def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
 
 
 @pytest.mark.cpu_test
+def test_compressed_store_retains_slot_and_buffers_after_failed_gpu_drain(monkeypatch):
+    """An unsuccessful CUDA drain must not permit page or staging reuse."""
+    from contextlib import nullcontext
+
+    raw_store = MagicMock()
+    raw_store.batch_get_into_multi_buffers.return_value = [-1]
+    raw_store.unregister_buffer.return_value = 0
+    store = worker.CompressedStore(raw_store, 16)
+    store._device = torch.device("cpu")
+    store._registered = [4096]
+    store.codec = MagicMock()
+    store.codec.acquire_slot.return_value = 0
+    store.codec.header_read_target.return_value = SimpleNamespace(
+        address=4096, nbytes=64
+    )
+    store.codec.runtime.streams = [
+        SimpleNamespace(
+            synchronize=MagicMock(side_effect=RuntimeError("cuda drain failed"))
+        )
+    ]
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
+
+    with pytest.raises(RuntimeError, match="cuda drain failed"):
+        store.get(["key"], [1])
+    store.codec.release_slot.assert_not_called()
+    with pytest.raises(RuntimeError, match="unsettled"):
+        store.close()
+    raw_store.unregister_buffer.assert_not_called()
+    store.codec.close.assert_not_called()
+
+
+@pytest.mark.cpu_test
 def test_store_compression_requires_one_object_per_local_block(pp_stage_layouts):
     config = {"compression": {"enable-compression-pipeline": True}}
     layout = pp_stage_layouts(1, 0, config)[0]

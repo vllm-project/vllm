@@ -20,6 +20,7 @@ class CompressedStore:
         self.codec: Any = None
         self._registered: list[int] = []
         self._lock = threading.Lock()
+        self._poisoned = threading.Event()
 
     def __getattr__(self, name: str):
         return getattr(self.store, name)
@@ -51,7 +52,14 @@ class CompressedStore:
             self.close()
             raise
 
+    def check_health(self) -> None:
+        if self._poisoned.is_set():
+            raise RuntimeError(
+                "Compressed Store has unsettled GPU work; worker must stop"
+            )
+
     def batch_is_exist(self, keys: list[str]) -> list[int]:
+        self.check_health()
         assert self.codec is not None
         objects: list[str] = []
         for base_key in keys:
@@ -73,34 +81,39 @@ class CompressedStore:
     def put(
         self, keys: list[str], blocks: list[int], replicate: Any
     ) -> tuple[list[int], int]:
-        return self._run_batch(keys, blocks, replicate)
+        return self._run_batch(keys, blocks, save=True, replicate=replicate)
 
     def get(self, keys: list[str], blocks: list[int]) -> tuple[list[int], int]:
-        return self._run_batch(keys, blocks, None)
+        return self._run_batch(keys, blocks, save=False)
 
     def _run_batch(
-        self, keys: list[str], blocks: list[int], replicate: Any
+        self, keys: list[str], blocks: list[int], *, save: bool, replicate: Any = None
     ) -> tuple[list[int], int]:
         if len(keys) != len(blocks):
             raise ValueError("Mooncake Store requires one block per compressed key")
         results = []
         transferred_bytes = 0
         with self._lock, torch.accelerator.device_index(self._device.index):
+            self.check_health()
             assert self.codec is not None
             for key, block in zip(keys, blocks, strict=True):
                 slot = self.codec.acquire_slot()
                 status = 0
                 try:
                     for part in (0, 1):
-                        if replicate is None:
-                            transferred_bytes += self._load(slot, key, block, part)
-                        else:
+                        if save:
                             status, size = self._save(slot, key, block, part, replicate)
                             transferred_bytes += size
                             if status < 0:
                                 break
+                        else:
+                            transferred_bytes += self._load(slot, key, block, part)
                 except Exception:
-                    self.codec.runtime.streams[slot].synchronize()
+                    try:
+                        self.codec.runtime.streams[slot].synchronize()
+                    except Exception:
+                        self._poisoned.set()
+                        raise
                     logger.exception("KVServe Store failed for %s", key)
                     status = -1
                 self.codec.release_slot(slot)
@@ -165,10 +178,12 @@ class CompressedStore:
 
     def close(self) -> None:
         with self._lock:
-            for ptr in self._registered:
+            self.check_health()
+            while self._registered:
+                ptr = self._registered[-1]
                 if self.store.unregister_buffer(ptr) != 0:
                     raise RuntimeError("Mooncake could not unregister a codec buffer")
-            self._registered.clear()
+                self._registered.pop()
             if self.codec is not None:
                 self.codec.close()
                 self.codec = None
