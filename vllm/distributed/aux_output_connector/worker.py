@@ -872,37 +872,19 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
         ] = deque()
 
-    def _submit_to_writer(
-        self,
-        writer: AuxObjectWriter | None,
-        objects: AuxObjects,
-        recyclable: list[np.ndarray],
-    ) -> None:
-        if not objects or writer is None:
-            return
-        pool = self._array_pool
-        if recyclable and pool is not None:
-            writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
-        else:
-            writer.put(objects)
-
-    def _enqueue_submit_locked(
-        self, objects: AuxObjects, recyclable: list[np.ndarray]
-    ) -> bool:
-        if not objects or self._writer is None:
-            return False
-        self._submit_queue.append((self._writer, objects, recyclable))
-        return True
-
     def _drain_submit_queue(self) -> None:
         # Drain under _submit_lock so writer.put() preserves take_ready() FIFO order.
+        pool = self._array_pool
         with self._submit_lock:
             while True:
                 with self._lock:
                     if not self._submit_queue:
                         return
                     writer, objects, recyclable = self._submit_queue.popleft()
-                self._submit_to_writer(writer, objects, recyclable)
+                if recyclable and pool is not None:
+                    writer.put(objects, on_done=lambda a=recyclable: pool.release(a))
+                else:
+                    writer.put(objects)
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
@@ -1007,7 +989,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                         num_rows=kept.stop - kept.start,
                     )
                     objects.extend(run.take_ready(recyclable=recyclable))
-                has_submit = self._enqueue_submit_locked(objects, recyclable)
+                if objects and self._writer is not None:
+                    self._submit_queue.append((self._writer, objects, recyclable))
+                    has_submit = True
             finally:
                 if pending in self._pending_outputs:
                     self._pending_outputs.remove(pending)
@@ -1063,7 +1047,10 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 window_start=start,
                 window_end=end,
             )
-        return self._enqueue_submit_locked(objects, recyclable) or None
+        if objects and self._writer is not None:
+            self._submit_queue.append((self._writer, objects, recyclable))
+            return True
+        return None
 
     def _close_output_storage(self) -> Callable[[], None]:
         writer, self._writer = self._writer, None
