@@ -377,6 +377,29 @@ def flash_attn_varlen_func(
             raise NotImplementedError("FA2 does not support mask_mod")
         if aux_tensors is not None:
             raise NotImplementedError("FA2 does not support aux_tensors")
+        window_size_left, window_size_right = real_window_size
+        # Work around an FA2 varlen_fwd bug (flash_api.cpp): when
+        # seqlenq_ngroups_swapped is active (max_seqlen_q == 1, GQA/MQA,
+        # no window/alibi/dropout) on non-paged KV with num_splits <= 1,
+        # the non-paged kernel already writes LSE in [H, B] order, so the
+        # post-kernel transpose scrambles heads and sequences when B > 1
+        # (breaking DCP decode state merge). Passing
+        # window_size_right = max(max_seqlen_k, 0) disables
+        # seqlenq_ngroups_swapped before flash_api.cpp immediately normalizes
+        # window_size_right >= max_seqlen_k back to -1, preserving identical
+        # full-attention semantics and staying safe once FA2 itself is fixed.
+        if (
+            return_softmax_lse
+            and block_table is None
+            and max_seqlen_q == 1
+            and cu_seqlens_q.shape[0] > 2
+            and q.shape[1] > k.shape[1]
+            and window_size_left < 0
+            and window_size_right < 0
+            and dropout_p == 0.0
+            and alibi_slopes is None
+        ):
+            window_size_right = max(max_seqlen_k, 0)
         out, softmax_lse = torch.ops._vllm_fa2_C.varlen_fwd(
             q,
             k,
@@ -396,8 +419,8 @@ def flash_attn_varlen_func(
             softmax_scale,
             False,
             causal,
-            real_window_size[0],
-            real_window_size[1],
+            window_size_left,
+            window_size_right,
             softcap,
             return_softmax_lse and dropout_p > 0,
             num_splits,
