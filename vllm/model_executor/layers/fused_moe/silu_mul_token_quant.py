@@ -36,6 +36,7 @@ def _silu_mul_token_quant_kernel(
     min_scale,
     HAS_MASK: tl.constexpr,
     MATCH_CUDA: tl.constexpr,
+    SPLIT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -47,6 +48,37 @@ def _silu_mul_token_quant_kernel(
             return
         if tl.load(expert_map_ptr + expert) < 0:
             return
+    if SPLIT:
+        # A whole row in one block spills registers at large H with the exact
+        # CUDA math below, so cap BLOCK and take two passes over the row:
+        # amax first, then recompute and store. The max is exact and every
+        # element takes the same expressions, so the output is unchanged.
+        # SPLIT is only set together with MATCH_CUDA (see the wrapper).
+        x_row = x_ptr + row * stride_x
+        dt = x_ptr.dtype.element_ty
+        amax = 0.0
+        for start in range(0, H, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < H
+            gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
+            up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
+            silu = tl.div_rn(gate, 1.0 + tldevice.exp(-gate)).to(dt).to(tl.float32)
+            act = (silu * (up + 0.0)).to(dt).to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.where(m, tl.abs(act), 0.0), axis=0))
+        scale = tl.maximum(tl.div_rn(amax, fp8_max), min_scale)
+        for start in range(0, H, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < H
+            gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
+            up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
+            silu = tl.div_rn(gate, 1.0 + tldevice.exp(-gate)).to(dt).to(tl.float32)
+            act = (silu * (up + 0.0)).to(dt).to(tl.float32)
+            q = tl.clamp(tl.div_rn(act, scale), -fp8_max, fp8_max)
+            tl.store(
+                q_ptr + row * stride_q + offs, q.to(q_ptr.dtype.element_ty), mask=m
+            )
+        tl.store(scale_ptr + row, scale)
+        return
     offs = tl.arange(0, BLOCK)
     m = offs < H
     x_row = x_ptr + row * stride_x
@@ -116,6 +148,10 @@ def silu_mul_token_quant(
         if num_experts is None:
             num_experts = expert_map.numel()
         assert num_experts <= expert_map.numel()
+    match_cuda = current_platform.is_cuda()
+    # Above this width a single block spills registers on CUDA (see SPLIT in
+    # the kernel). MoE widths and ROCm keep the single-block launch.
+    split = match_cuda and H > 4096
     _silu_mul_token_quant_kernel[(rows,)](
         x,
         q,
@@ -129,8 +165,9 @@ def silu_mul_token_quant(
         fp8_max,
         _FP8_MIN_SCALING_FACTOR,
         HAS_MASK=has_mask,
-        MATCH_CUDA=current_platform.is_cuda(),
-        BLOCK=triton.next_power_of_2(H),
+        MATCH_CUDA=match_cuda,
+        SPLIT=split,
+        BLOCK=4096 if split else triton.next_power_of_2(H),
         num_warps=4 if H <= 1024 else 8,
     )
     return q, scale
