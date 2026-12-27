@@ -26,9 +26,10 @@ _MC_BUFFER_TOO_SMALL = -600
 _MR_MIN_SLAB_BYTES = 64 * 1024 * 1024
 _MR_ALIGN = 4096
 _READ_MR_SLOTS = (0, 1)
-_READ_MR_MIN_SLOT_CAP = 256 * 1024
 _READ_MR_PIPE_CHUNK = 64
 _READ_MR_TARGET_SLAB_BYTES = 96 * 1024 * 1024
+_READ_MR_MAX_SLAB_BYTES = 512 * 1024 * 1024
+_REPLICA_DESC_BATCH = 256
 
 _REGEX_SYNTAX = re.compile(r"[\\^$.*+?()[\]{}|]")
 _ON_MR_BYTES_DELTA: Callable[[int], None] | None = None
@@ -38,8 +39,20 @@ def _align_up(nbytes: int, align: int = _MR_ALIGN) -> int:
     return (nbytes + align - 1) & ~(align - 1)
 
 
-def _round_slot_cap(nbytes: int) -> int:
-    return max(_READ_MR_MIN_SLOT_CAP, _align_up(int(nbytes * 1.25), 65536))
+def _replica_size(rep: Any) -> int:
+    """Return byte size of a COMPLETE Mooncake ReplicaDescriptor, or 0."""
+    status = getattr(rep, "status", None)
+    if status is not None and getattr(status, "name", status) != "COMPLETE":
+        return 0
+    if callable(is_mem := getattr(rep, "is_memory_replica", None)) and is_mem():
+        return int(rep.get_memory_descriptor().buffer_descriptor.size)
+    if callable(is_disk := getattr(rep, "is_disk_replica", None)) and is_disk():
+        return int(rep.get_disk_descriptor().object_size)
+    if callable(is_local := getattr(rep, "is_local_disk_replica", None)) and is_local():
+        get_local = getattr(rep, "get_local_disk_descriptor", None)
+        if callable(get_local):
+            return int(get_local().object_size)
+    return 0
 
 
 def _escape(text: str) -> str:
@@ -116,7 +129,6 @@ class MooncakeAuxObjectStore:
         self._read_mr_slots: queue.Queue[int] = queue.Queue()
         for slot in _READ_MR_SLOTS:
             self._read_mr_slots.put(slot)
-        self._read_slot_cap: int = 0
 
     @classmethod
     def create(
@@ -244,34 +256,65 @@ class MooncakeAuxObjectStore:
                 else None
             )
 
-    def _probe_read_slot_cap(self, sample_keys: Sequence[str]) -> int:
-        with self._mr_lock:
-            if self._read_slot_cap > 0:
-                return self._read_slot_cap
+    def _query_key_sizes(self, keys: Sequence[str]) -> list[int] | None:
+        """Query exact object sizes in bytes (0 if missing/incomplete), or None
+        if the underlying client exposes neither replica descriptors nor get_size."""
+        batch_desc = getattr(self._store, "batch_get_replica_desc", None)
+        if callable(batch_desc):
+            sizes: list[int] = []
+            for start in range(0, len(keys), _REPLICA_DESC_BATCH):
+                batch = list(keys[start : start + _REPLICA_DESC_BATCH])
+                descs = batch_desc(batch)
+                if not isinstance(descs, dict):
+                    return None
+                for k in batch:
+                    reps = descs.get(k) or ()
+                    sizes.append(max((_replica_size(r) for r in reps), default=0))
+            return sizes
         get_size = getattr(self._store, "get_size", None)
-        max_sz = 0
         if callable(get_size):
-            # Sample up to 4 keys and take the max so a single small tail-*
-            # key does not latch the slot cap below full-block size.
-            for k in sample_keys[:4]:
+            sizes = []
+            for k in keys:
                 try:
                     sz = int(get_size(k))
                 except Exception:
                     sz = 0
-                if sz > max_sz:
-                    max_sz = sz
-        with self._mr_lock:
-            if max_sz > 0:
-                self._read_slot_cap = max(self._read_slot_cap, _round_slot_cap(max_sz))
-            return self._read_slot_cap
+                sizes.append(sz if sz > 0 else 0)
+            return sizes
+        return None
 
-    def read_pipe_chunk_size(self, sample_keys: Sequence[str]) -> int:
-        """Choose a pipeline chunk count bounded by `_READ_MR_TARGET_SLAB_BYTES`
-        so large objects do not allocate multi-GiB Read MR slabs."""
-        cap = self._probe_read_slot_cap(sample_keys)
-        if cap <= 0:
-            return _READ_MR_PIPE_CHUNK
-        return max(4, min(_READ_MR_PIPE_CHUNK, _READ_MR_TARGET_SLAB_BYTES // cap))
+    def plan_read_chunks(
+        self, keys: Sequence[str]
+    ) -> list[tuple[list[str], list[int] | None]]:
+        """Pack `keys` into byte-budgeted chunks (`<= _READ_MR_TARGET_SLAB_BYTES`
+        and `<= _READ_MR_PIPE_CHUNK` keys) using exact per-key sizes."""
+        key_list = list(keys)
+        if not key_list:
+            return []
+        sizes = self._query_key_sizes(key_list) if self._supports_mr_get else None
+        if sizes is None:
+            return [
+                (key_list[i : i + _READ_MR_PIPE_CHUNK], None)
+                for i in range(0, len(key_list), _READ_MR_PIPE_CHUNK)
+            ]
+        chunks: list[tuple[list[str], list[int] | None]] = []
+        cur_keys: list[str] = []
+        cur_sizes: list[int] = []
+        cur_bytes = 0
+        for k, sz in zip(key_list, sizes, strict=True):
+            aligned = _align_up(sz) if sz > 0 else _MR_ALIGN
+            if cur_keys and (
+                len(cur_keys) >= _READ_MR_PIPE_CHUNK
+                or cur_bytes + aligned > _READ_MR_TARGET_SLAB_BYTES
+            ):
+                chunks.append((cur_keys, cur_sizes))
+                cur_keys, cur_sizes, cur_bytes = [], [], 0
+            cur_keys.append(k)
+            cur_sizes.append(sz)
+            cur_bytes += aligned
+        if cur_keys:
+            chunks.append((cur_keys, cur_sizes))
+        return chunks
 
     def rent_read_mr_slot(self) -> int:
         return self._read_mr_slots.get()
@@ -280,41 +323,70 @@ class MooncakeAuxObjectStore:
         self._read_mr_slots.put(slot)
 
     def get_batch_into_mr(
-        self, keys: Sequence[str], slot: int
+        self,
+        keys: Sequence[str],
+        slot: int,
+        *,
+        key_sizes: Sequence[int] | None = None,
     ) -> Sequence[memoryview | bytes | None]:
-        """Zero-copy RDMA read directly into pre-registered Read MR `slot` via
-        `batch_get_into`. Caller MUST finish consuming the returned views before
-        calling `return_read_mr_slot(slot)`."""
+        """Zero-copy RDMA read packed at exact per-key offsets into pre-registered
+        Read MR `slot` via `batch_get_into`. Caller MUST finish consuming the
+        returned views before calling `return_read_mr_slot(slot)`."""
         key_list = list(keys)
         if not key_list:
             return []
-        slot_cap = self._probe_read_slot_cap(key_list) if self._supports_mr_get else 0
-        if slot_cap <= 0:
+        if not self._supports_mr_get:
             return self.get_batch_views(key_list)
-        # Bound per-call MR slab size so a mid-batch cap growth cannot blow up RAM.
-        if len(key_list) * slot_cap > _READ_MR_TARGET_SLAB_BYTES * 2:
+        if (
+            key_sizes is not None
+            and len(key_sizes) == len(key_list)
+            and all(sz > 0 for sz in key_sizes)
+        ):
+            sizes: list[int] | None = list(key_sizes)
+        else:
+            sizes = self._query_key_sizes(key_list)
+        if sizes is None:
             return self.get_batch_views(key_list)
-        slab_pair = self.acquire_mr_slab(slot, len(key_list) * slot_cap, is_read=True)
+        views: list[memoryview | bytes | None] = [None] * len(key_list)
+        present_idx: list[int] = []
+        present_keys: list[str] = []
+        present_sizes: list[int] = []
+        offsets: list[int] = []
+        cursor = 0
+        for i, (k, sz) in enumerate(zip(key_list, sizes, strict=True)):
+            if sz <= 0:
+                continue
+            present_idx.append(i)
+            present_keys.append(k)
+            present_sizes.append(sz)
+            offsets.append(cursor)
+            cursor += _align_up(sz)
+        if not present_keys:
+            return views
+        if cursor > _READ_MR_MAX_SLAB_BYTES:
+            return self.get_batch_views(key_list)
+        slab_pair = self.acquire_mr_slab(slot, cursor, is_read=True)
         if slab_pair is None:
             return self.get_batch_views(key_list)
         slab_arr, slab_ptr = slab_pair
-        ptrs = [slab_ptr + i * slot_cap for i in range(len(key_list))]
-        rcs = self._store.batch_get_into(key_list, ptrs, [slot_cap] * len(key_list))
-        if not isinstance(rcs, list) or len(rcs) != len(key_list):
+        ptrs = [slab_ptr + off for off in offsets]
+        rcs = self._store.batch_get_into(present_keys, ptrs, present_sizes)
+        if not isinstance(rcs, list) or len(rcs) != len(present_keys):
             return self.get_batch_views(key_list)
-        views: list[memoryview | bytes | None] = [None] * len(key_list)
         oversized_idx: list[int] = []
         unexpected_err: tuple[str, int] | None = None
-        for i, rc in enumerate(rcs):
-            if 0 < rc <= slot_cap:
-                views[i] = memoryview(slab_arr[i * slot_cap : i * slot_cap + rc])
-            elif rc == _MC_BUFFER_TOO_SMALL or rc > slot_cap:
-                oversized_idx.append(i)
+        for idx, k, off, cap, rc in zip(
+            present_idx, present_keys, offsets, present_sizes, rcs, strict=True
+        ):
+            if 0 < rc <= cap:
+                views[idx] = memoryview(slab_arr[off : off + rc])
+            elif rc == _MC_BUFFER_TOO_SMALL or rc > cap:
+                oversized_idx.append(idx)
             elif (
                 rc not in (0, _MC_KEY_NOT_FOUND, _MC_REPLICA_NOT_READY)
                 and unexpected_err is None
             ):
-                unexpected_err = (key_list[i], rc)
+                unexpected_err = (k, rc)
         if unexpected_err is not None:
             raise RuntimeError(
                 f"Mooncake batch_get_into failed on {unexpected_err[0]!r}: "
@@ -322,14 +394,8 @@ class MooncakeAuxObjectStore:
             )
         if oversized_idx:
             over_vals = self.get_batch_views([key_list[i] for i in oversized_idx])
-            max_seen = slot_cap
             for i, val in zip(oversized_idx, over_vals, strict=True):
                 views[i] = val
-                if val is not None and len(val) > max_seen:
-                    max_seen = len(val)
-            with self._mr_lock:
-                if max_seen > self._read_slot_cap:
-                    self._read_slot_cap = _round_slot_cap(max_seen)
         return views
 
     def put_batch_from_mr(
