@@ -298,9 +298,8 @@ class Scheduler(SchedulerInterface):
         # the output of the step that loaded them is processed.
         self._sync_kv_load_blocks: dict[str, tuple[list[int], ...]] = {}
 
-        # Grammar compilation failures to finish as per-request errors in
-        # update_from_output.
-        self.grammar_compile_error_reqs: dict[str, RequestError] = {}
+        # Structured per-request failures to finish in update_from_output.
+        self.request_errors: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
@@ -2326,10 +2325,8 @@ class Scheduler(SchedulerInterface):
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
         """Fail a request whose item would be encoded here with no input.
 
-        A metadata-only item (the consumer side of EPD) can only be served from
-        the EC connector or from transferred KV. When neither covers it, such as
-        an EC miss or a KV consumer recomputing a failed load, scheduling a
-        local encode would hand the model no pixels and kill the engine core.
+        A metadata-only item needs a reusable embedding or KV. On a miss,
+        scheduling a local encode would hand the model no pixels.
         """
         mm_config = self.vllm_config.model_config.multimodal_config
         if (
@@ -2353,7 +2350,17 @@ class Scheduler(SchedulerInterface):
             input_id,
             feature.identifier,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        if mm_config.use_metadata_only_cache and feature.is_metadata_only:
+            self.request_errors[request.request_id] = RequestError(
+                code="encoder_cache_miss",
+                message=(
+                    f"Cached embedding for image slot {input_id} is unavailable. "
+                    "Resend the request with the image data."
+                ),
+                retryable=True,
+            )
+        else:
+            self.encoder_cache_mismatch_reqs.add(request.request_id)
         return True
 
     def _allocate_encoder_inputs(
@@ -3053,8 +3060,8 @@ class Scheduler(SchedulerInterface):
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
 
-        request_errors = self.grammar_compile_error_reqs
-        self.grammar_compile_error_reqs = {}
+        request_errors = self.request_errors
+        self.request_errors = {}
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -4237,7 +4244,7 @@ class Scheduler(SchedulerInterface):
             if not struct_output_req or struct_output_req.grammar is None:
                 return False
             if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                self.request_errors[request.request_id] = RequestError(
                     code="validation_error",
                     message=f"Invalid structured outputs: {struct_output_req.grammar}",
                 )

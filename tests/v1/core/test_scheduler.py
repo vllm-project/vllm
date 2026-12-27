@@ -5899,7 +5899,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.finished_req_ids = set()
     scheduler.finished_req_ids_dict = None
     scheduler.aux_output_connector = None
-    scheduler.grammar_compile_error_reqs = {}
+    scheduler.request_errors = {}
     scheduler.encoder_cache_mismatch_reqs = set()
     scheduler.dropped_streaming_updates = []
     scheduler.vllm_config = Mock()
@@ -10193,6 +10193,67 @@ def test_ec_cpu_pending_save_defers_encoder_input(
         else:
             assert not output.scheduled_encoder_inputs
             assert meta.loads["image"][1] == save.saves["image"]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("invalidate_save", [False, True])
+def test_metadata_only_image_waits_for_local_eccpu_save(invalidate_save: bool) -> None:
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 2048}
+    scheduler = create_scheduler(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        use_ec_connector=ec_config,
+        mm_processor_cache_type="metadata_only",
+    )
+    connector = scheduler.ec_connector
+    assert isinstance(connector, ECCPUConnector)
+    source, reuse = create_requests(
+        num_requests=2,
+        num_tokens=64,
+        mm_hashes_list=[["image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=16, length=8)]] * 2,
+    )
+    reuse.mm_features[0].is_metadata_only = True
+    try:
+        connector.commit_local_encode(source, 0)
+        sent = connector.build_connector_meta(SchedulerOutput.make_empty())
+        assert set(sent.saves) == {"image"}
+
+        scheduler.add_request(reuse)
+        prefix = scheduler.schedule()
+        assert prefix.num_scheduled_tokens == {reuse.request_id: 16}
+        assert not prefix.scheduled_encoder_inputs
+        assert not scheduler.schedule().num_scheduled_tokens
+
+        if invalidate_save:
+            connector.reset()
+        _complete_ec_saves(connector, "image")
+        output = scheduler.schedule()
+        assert output.scheduled_encoder_inputs == {}
+        if invalidate_save:
+            assert output.total_num_scheduled_tokens == 0
+            results = scheduler.update_from_output(
+                output, make_empty_encoder_model_runner_output(output)
+            )
+            (result,) = results[0].outputs
+            assert result.new_token_ids == []
+            assert result.error is not None
+            assert result.error.code == "encoder_cache_miss"
+            assert result.error.retryable
+            assert "Resend the request with the image data" in result.error.message
+            scheduler.add_request(source)
+            resend_output = scheduler.schedule()
+            assert resend_output.scheduled_encoder_inputs == {source.request_id: [0]}
+        else:
+            assert output.num_scheduled_tokens == {reuse.request_id: 48}
+            loaded = output.ec_connector_metadata
+            assert isinstance(loaded, ECCPUConnectorMetadata)
+            assert set(loaded.loads) == {"image"}
     finally:
         scheduler.shutdown()
 
