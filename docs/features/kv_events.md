@@ -139,7 +139,8 @@ recorder compares them once a store states them.
   store that skips blocks no other store taught. A hash restated with other
   inputs cannot be rebuilt either; KV cache groups with different block sizes
   do this. A snapshot leaves such blocks and their descendants out, and
-  consumers learn them when they are stored again.
+  consumers learn them when they are stored again. The engine logs how many
+  resident blocks each snapshot left out, by cache spec kind and reason.
 - A queue that stays full for one second, an unsupported event, or an exceeded
   limit stops the recorder. It logs, frees its state and answers `-2` until the
   engine restarts. Live publishing continues. A consumer that falls behind a

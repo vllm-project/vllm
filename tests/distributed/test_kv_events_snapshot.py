@@ -254,6 +254,44 @@ def test_conflicting_metadata_is_left_out(monkeypatch):
     assert counts(wire(snap.export())) == Counter({("GPU", 0, 1): 1})
 
 
+def test_left_out_blocks_are_counted():
+    """By cache spec kind and reason. Blocks that are not resident do not
+    count, nor does a block that a later store makes buildable again."""
+
+    def kind(event, name):
+        event.kv_cache_spec_kind = name
+        return event
+
+    full, mamba = "full_attention", "mamba"
+    snap = KVCacheSnapshot()
+    snap.apply([kind(stored([1, 2]), full), stored([10, 11])])
+    list(snap.export())
+    assert not snap.left_out
+    # Block 20 was never stored. 21 and 22 have tokens but hang below it.
+    snap.apply([stored([21, 22], parent=20)])
+    # A state at a position that no other group taught.
+    snap.apply([kind(stored([30], group=1, tokens=False), mamba)])
+    # Block 2 restated with other tokens. Its child 3 has good inputs.
+    snap.apply([stored([3], parent=2), stored([2], parent=1, tokens=False)])
+    restated = stored([2], parent=1)
+    restated.token_ids = [90, 91, 92, 93]
+    snap.apply([restated])
+    exported = {h for _, _, h in counts(wire(snap.export()))}
+    assert exported == {1, 10, 11}
+    assert snap.left_out == {
+        (full, "ancestor left out"): 3,
+        (full, "conflicting inputs"): 1,
+        (mamba, "no tokens"): 1,
+    }
+    snap.apply([stored([30], group=0), stored([20])])
+    exported = {h for _, _, h in counts(wire(snap.export()))}
+    assert exported == {1, 10, 11, 20, 21, 22, 30}
+    assert snap.left_out == {
+        (full, "ancestor left out"): 1,
+        (full, "conflicting inputs"): 1,
+    }
+
+
 def test_groups_share_block_records():
     """KV cache groups store the same hash with the same inputs. A store that
     skips null or masked blocks lists fewer hashes than its token span and
@@ -987,6 +1025,7 @@ def test_served_snapshot_leaves_out_unbuildable_block(publisher):
             for event in msgspec.msgpack.decode(chunk, type=KVEventBatch).events
         )
         assert counts(events) == Counter({("GPU", None, 2): 1})
+        assert pub._snapshot_recorder._snapshot.left_out == {(None, "no tokens"): 1}
         target = pub._buffer[-1][0] + 1
         while c.next_seq < target:
             c.poll()
