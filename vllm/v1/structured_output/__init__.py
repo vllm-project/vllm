@@ -237,30 +237,42 @@ class StructuredOutputManager:
     ) -> Future:
         return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
 
-    def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
-        """Implicit reasoning-end tokens the grammar rejects as first content.
+    def _rejected_reasoning_ends(
+        self, request: "Request"
+    ) -> tuple[tuple[int, ...], ...]:
+        """Implicit reasoning ends the grammar rejects as first content.
 
-        Such a token (e.g. a tool-call start) ends reasoning and is also the
-        first content token, so sampling one where the grammar cannot start
-        with it would make the output invalid. These stay masked while the
-        request reasons. The grammar does not advance before reasoning ends,
-        so the set is fixed per request.
+        Such a marker (e.g. a tool-call start) ends reasoning and is also the
+        first content, so sampling one where the grammar cannot start with it
+        would make the output invalid. The grammar does not advance before
+        reasoning ends, so the set is fixed per request.
         """
         structured_req = request.structured_output_request
         assert structured_req is not None
-        if structured_req.masked_reasoning_end_ids is None:
-            masked: tuple[int, ...] = ()
+        if structured_req.rejected_reasoning_ends is None:
+            rejected: tuple[tuple[int, ...], ...] = ()
             reasoner = self._get_reasoner(request)
-            if reasoner is not None and reasoner.implicit_reasoning_end_token_ids:
+            if reasoner is not None and reasoner.implicit_reasoning_end_sequences:
                 grammar = structured_req.grammar
                 assert isinstance(grammar, StructuredOutputGrammar)
-                masked = tuple(
-                    token_id
-                    for token_id in sorted(reasoner.implicit_reasoning_end_token_ids)
-                    if not grammar.validate_tokens([token_id])
+                rejected = tuple(
+                    end
+                    for end in reasoner.implicit_reasoning_end_sequences
+                    if len(grammar.validate_tokens(list(end))) < len(end)
                 )
-            structured_req.masked_reasoning_end_ids = masked
-        return structured_req.masked_reasoning_end_ids
+            structured_req.rejected_reasoning_ends = rejected
+        return structured_req.rejected_reasoning_ends
+
+    def _masked_reasoning_ends(
+        self, request: "Request", spec_tokens: Sequence[int] = ()
+    ) -> tuple[int, ...]:
+        """Tokens that would complete a rejected reasoning end after `spec_tokens`."""
+        ids = TokenIdsView(request._all_token_ids, spec_tokens)
+        return tuple(
+            end[-1]
+            for end in self._rejected_reasoning_ends(request)
+            if ids[len(ids) - len(end) + 1 :] == list(end[:-1])
+        )
 
     def _get_constraint_bounds(
         self,
@@ -273,8 +285,9 @@ class StructuredOutputManager:
         Assumes `spec_tokens` are stripped of -1 padding tokens.
         Returns `len(spec_tokens) + 1` if no token should be constrained after
         accepting all `spec_tokens`.
-        This is `constraint_start`; `grammar_start` is one less if reasoning ends
-        implicitly on a content token (e.g. a tool-call start).
+        This is `constraint_start`; `grammar_start` is earlier if reasoning ends
+        implicitly on content (e.g. a tool-call start), and negative if that
+        content began before `spec_tokens`.
 
         `spec_tokens_committed` is True if spec_tokens is already in
         `request.all_token_ids`.
@@ -318,12 +331,22 @@ class StructuredOutputManager:
         input_ids = TokenIdsView(
             request._all_token_ids, () if spec_tokens_committed else spec_tokens
         )
-        constraint_start = num_spec_tokens + 1
+        unconstrained = ConstraintBounds(num_spec_tokens + 1, num_spec_tokens + 1)
+        bounds = unconstrained
+        implicit_ends = reasoner.implicit_reasoning_end_sequences
         for i in range(num_spec_tokens, 0, -1):
             if reasoner.is_reasoning_end_streaming(input_ids, (spec_tokens[i - 1],)):
-                constraint_start = i
+                end = next(
+                    (e for e in implicit_ends if input_ids[-len(e) :] == list(e)), ()
+                )
+                # A rejected end is masked, so it is never accepted.
+                bounds = (
+                    unconstrained
+                    if end and end in self._rejected_reasoning_ends(request)
+                    else ConstraintBounds(i - len(end), i)
+                )
             input_ids.pop()
-        return ConstraintBounds(constraint_start, constraint_start)
+        return bounds
 
     def trim_spec_tokens(self, request: "Request", spec_tokens: list[int]) -> list[int]:
         """Trim structured-output padding and grammar-invalid suffixes."""
@@ -346,9 +369,13 @@ class StructuredOutputManager:
             assert isinstance(grammar, StructuredOutputGrammar)
         if grammar.is_terminated():
             return spec_tokens[:grammar_start]
-        prefix = spec_tokens[:grammar_start]
-        len_validated = len(grammar.validate_tokens(spec_tokens[grammar_start:]))
-        return prefix + spec_tokens[grammar_start : grammar_start + len_validated + 1]
+        content = (
+            request._all_token_ids[grammar_start:] + spec_tokens
+            if grammar_start < 0
+            else spec_tokens[grammar_start:]
+        )
+        len_validated = len(grammar.validate_tokens(content))
+        return spec_tokens[: grammar_start + len_validated + 1]
 
     def grammar_bitmask(
         self,
@@ -436,10 +463,6 @@ class StructuredOutputManager:
                 grammar_start, constraint_start = self._get_constraint_bounds(
                     request, unpadded_tokens
                 )
-                # Rows before constraint_start are still reasoning.
-                masked_ids = (
-                    self._masked_reasoning_ends(request) if constraint_start else ()
-                )
                 # Diffusion LLMs don't sample a bonus token after the
                 # scheduled positions, so skip its bitmask in that case.
                 tokens_to_mask = (
@@ -449,6 +472,10 @@ class StructuredOutputManager:
                 )
 
                 state_advancements = 0
+                if grammar_start < 0:
+                    content = request._all_token_ids[grammar_start:]
+                    grammar.accept_tokens(req_id, content)
+                    state_advancements = len(content)
                 padding_or_grammar_invalid = False
                 for i, token in enumerate(tokens_to_mask):
                     if padding_or_grammar_invalid:
@@ -456,7 +483,12 @@ class StructuredOutputManager:
                         continue
 
                     apply_bitmask = i >= constraint_start
-                    row_masked = masked_ids if i < constraint_start else ()
+                    # Rows before constraint_start are still reasoning.
+                    row_masked = (
+                        ()
+                        if apply_bitmask
+                        else self._masked_reasoning_ends(request, req_tokens[:i])
+                    )
                     self._fill_bitmasks(
                         ((grammar, base_index + i, apply_bitmask, row_masked),)
                     )
@@ -503,6 +535,9 @@ class StructuredOutputManager:
         if grammar_start > len(new_token_ids):
             return True
         structured_req.reasoning_ended = True
+        if grammar_start < 0:
+            new_token_ids = request._all_token_ids[grammar_start - len(new_token_ids) :]
+            grammar_start = 0
         return grammar.accept_tokens(request.request_id, new_token_ids[grammar_start:])
 
     def clear_backend(self) -> None:

@@ -154,7 +154,7 @@ _REASONING_PARSERS_TO_REGISTER = {
     ),
     "plamo3": (
         "plamo3_engine_reasoning_parser",
-        "Plamo3ParserReasoningAdapter",
+        "Plamo3EngineReasoningParser",
     ),
     "muse": (
         "muse_engine_reasoning_parser",
