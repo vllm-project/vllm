@@ -7723,7 +7723,12 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
 
 
 def _run_mamba_finished_request(
-    manager: KVCacheManager, request: Request, chunk_ends: list[int]
+    manager: KVCacheManager,
+    request: Request,
+    chunk_ends: list[int],
+    num_output_tokens: int = 0,
+    status: RequestStatus = RequestStatus.FINISHED_STOPPED,
+    deferred_free: bool = False,
 ) -> int:
     blocks, hit, junction = manager.get_computed_blocks(request)
     request.shared_prefix_boundary = junction
@@ -7734,8 +7739,16 @@ def _run_mamba_finished_request(
         assert manager.allocate_slots(request, end - num_computed, *prefix_hit)
         prefix_hit = ()
         request.num_computed_tokens = num_computed = end
-    request.status = RequestStatus.FINISHED_STOPPED
-    manager.free(request)
+    for token in range(num_output_tokens):
+        manager.new_step_starts()
+        request.append_output_token_ids(1000 + token)
+        assert manager.allocate_slots(request, 1)
+        request.num_computed_tokens += 1
+    request.status = status
+    if deferred_free:
+        manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free(request)))
+    else:
+        manager.free(request)
     return hit
 
 
@@ -7788,6 +7801,267 @@ def test_mamba_deprioritize_superseded_state():
     assert pool.get_cached_block(turn1.block_hashes[1], [2]) is None
     assert pool.get_cached_block(turn2.block_hashes[4], [1, 2]) is not None
     assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2]) is not None
+
+
+@pytest.mark.parametrize("deferred_free", [False, True])
+def test_mamba_finished_request_refreshes_prompt_state(deferred_free):
+    """A finished request's prompt state, freed early in decode, is refreshed
+    to the age of its output state in every Mamba group, so a concurrent
+    conversation's prompt state (the hit when its output is not replayed) is
+    not evicted before an output state finished meanwhile."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    reqs = [make_request(str(i), [i + 1] * 40, block_size, sha256) for i in (0, 1)]
+    for end in (32, 40):
+        manager.new_step_starts()
+        for req in reqs:
+            assert manager.allocate_slots(req, end - req.num_computed_tokens)
+            req.num_computed_tokens = end
+    # Decoding past 48 and 64 frees the prompt states at 32.
+    for token in range(32):
+        manager.new_step_starts()
+        for req in reqs:
+            req.append_output_token_ids(100 + token)
+            assert manager.allocate_slots(req, 1)
+            req.num_computed_tokens += 1
+
+    pool = manager.block_pool
+    for req in reqs:
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        if deferred_free:
+            pool.free_blocks(reversed(manager.pop_blocks_for_free(req)))
+        else:
+            manager.free(req)
+
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+
+    def position(req: Request, num_tokens: int, group: int) -> int:
+        block_hash = req.block_hashes[num_tokens // block_size - 1]
+        cached = pool.get_cached_block(block_hash, [group])
+        assert cached is not None
+        return free_blocks.index(cached[0])
+
+    for group in (1, 2):
+        assert position(reqs[1], 32, group) > position(reqs[0], 64, group)
+
+
+def test_mamba_refresh_keeps_replayed_hits_and_deprioritization():
+    """When each turn replays the previous output and adds no new prompt
+    boundary, the hit output state is refreshed as the prompt state; the hits
+    are kept and the state two turns behind is still deprioritized."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    older = make_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40], 32) == 0
+    turns: list[Request] = []
+    tokens = [1] * 40
+    for hit in (0, 64, 96):
+        turns.append(make_request(str(hit), tokens, block_size, sha256))
+        end = len(tokens)
+        assert (
+            _run_mamba_finished_request(manager, turns[-1], [end - 8, end], 32) == hit
+        )
+        tokens = list(turns[-1].all_token_ids) + [2] * 4
+
+    # The first turn's output state (64) is evicted first among cached blocks.
+    pool = manager.block_pool
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    superseded = pool.get_cached_block(turns[0].block_hashes[3], [1])
+    assert superseded is not None
+    assert next(b for b in free_blocks if b.block_hash is not None) is superseded[0]
+
+
+def _free_position(manager: KVCacheManager, req: Request, num_tokens: int) -> int:
+    """Position in the free queue (higher = evicted later) of the Mamba state
+    cached by `req` at `num_tokens` (block size 16, Mamba group 1)."""
+    pool = manager.block_pool
+    block_hash = req.block_hashes[num_tokens // 16 - 1]
+    cached = pool.get_cached_block(block_hash, [1])
+    assert cached is not None
+    return pool.free_block_queue.get_all_free_blocks().index(cached[0])
+
+
+@pytest.mark.parametrize("deferred_free", [False, True])
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        # First prompt state, hit, own prompt state, own output state.
+        ("stopped", ("aged", "aged", "fresh", "fresh")),
+        ("length", ("aged", "aged", "fresh", "fresh")),
+        # Aborted: the prompt state is not refreshed.
+        ("aborted", ("aged", "aged", "aged", "fresh")),
+    ],
+)
+def test_mamba_finish_refreshes_own_prompt_state(status, expected, deferred_free):
+    """At a normal finish, only the request's own prompt state is refreshed,
+    so it outlives the output state of a concurrent request that finished
+    first. The second request continues the first; its hit (the first
+    request's output state) is freed early in decode and keeps that age."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 120, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    older = make_request("old", [8] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40], 32) == 0
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    second = make_request("r2", list(first.all_token_ids) + [2] * 16, 16, sha256)
+    other = make_request("o", [9] * 40, 16, sha256)
+    blocks, hit, junction = manager.get_computed_blocks(second)
+    assert hit == 64
+    second.shared_prefix_boundary = junction
+    prefix_hit: tuple = (hit, blocks)
+    done = hit
+    for second_end, other_end in ((80, 32), (88, 40)):
+        manager.new_step_starts()
+        assert manager.allocate_slots(second, second_end - done, *prefix_hit)
+        prefix_hit = ()
+        second.num_computed_tokens = done = second_end
+        assert manager.allocate_slots(other, other_end - other.num_computed_tokens)
+        other.num_computed_tokens = other_end
+    # Both decode concurrently; the prompt states are freed early in decode.
+    for token in range(32):
+        manager.new_step_starts()
+        for req in (second, other):
+            req.append_output_token_ids(100 + token)
+            assert manager.allocate_slots(req, 1)
+            req.num_computed_tokens += 1
+    other.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    manager.free(other)
+    second.status = {
+        "stopped": RequestStatus.FINISHED_STOPPED,
+        "length": RequestStatus.FINISHED_LENGTH_CAPPED,
+        "aborted": RequestStatus.FINISHED_ABORTED,
+    }[status]
+    pool = manager.block_pool
+    if deferred_free:
+        pool.free_blocks(reversed(manager.pop_blocks_for_free(second)))
+    else:
+        manager.free(second)
+    manager.new_step_starts()
+
+    def age(req: Request, num_tokens: int) -> str:
+        pos = _free_position(manager, req, num_tokens)
+        if pos < _free_position(manager, older, 32):
+            return "demoted"
+        return "fresh" if pos > _free_position(manager, other, 64) else "aged"
+
+    states = ((first, 32), (first, 64), (second, 80), (second, 112))
+    assert tuple(age(req, n) for req, n in states) == expected
+
+
+@pytest.mark.parametrize("deferred_free", [False, True])
+@pytest.mark.parametrize(
+    "reasoning_reuse,status,expected",
+    [
+        # First prompt state, hit, own prompt state, own output state.
+        (None, "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("always", "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("within_tool_loop", "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("never", "stopped", ("aged", "fresh", "fresh", "demoted")),
+        ("never", "length", ("aged", "fresh", "fresh", "demoted")),
+        # Aborted requests are unchanged.
+        ("never", "aborted", ("aged", "fresh", "fresh", "fresh")),
+    ],
+)
+def test_mamba_finish_applies_reasoning_reuse(
+    reasoning_reuse, status, expected, deferred_free
+):
+    """At a normal finish, the request's prompt state is refreshed and, with
+    `reasoning_reuse="never"`, its output state is deprioritized once freed.
+    The second request continues the first: its hit is the first request's
+    output state (freed by the second request, so fresh)."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 120, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    older = make_request("old", [8] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40], 32) == 0
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    second = make_request(
+        "r2",
+        list(first.all_token_ids) + [2] * 16,
+        16,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=33, reasoning_reuse=reasoning_reuse),
+    )
+    finish_status = {
+        "stopped": RequestStatus.FINISHED_STOPPED,
+        "length": RequestStatus.FINISHED_LENGTH_CAPPED,
+        "aborted": RequestStatus.FINISHED_ABORTED,
+    }[status]
+    assert (
+        _run_mamba_finished_request(
+            manager,
+            second,
+            [80, 88],
+            32,
+            status=finish_status,
+            deferred_free=deferred_free,
+        )
+        == 64
+    )
+    manager.new_step_starts()
+
+    def age(req: Request, num_tokens: int) -> str:
+        pos = _free_position(manager, req, num_tokens)
+        if pos < _free_position(manager, older, 32):
+            return "demoted"
+        return "fresh" if pos > _free_position(manager, other, 64) else "aged"
+
+    states = ((first, 32), (first, 64), (second, 80), (second, 112))
+    assert tuple(age(req, n) for req, n in states) == expected
+
+
+def test_mamba_finish_drops_demotion_of_reused_block():
+    """A pending output-state demotion is dropped if the block was evicted and
+    reused before it was applied."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 120, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    req = make_request(
+        "r",
+        [1] * 40,
+        16,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=33, reasoning_reuse="never"),
+    )
+    _run_mamba_finished_request(manager, req, [32, 40], 32)
+    mamba = manager.coordinator.single_type_managers[1]
+    assert len(mamba._pending_demotions) == 1
+    block = mamba._pending_demotions[0][0]
+    # Evict and reuse every free block, the output state's included.
+    pool = manager.block_pool
+    reused = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert block.block_hash is None
+    manager.new_step_starts()
+    assert mamba._pending_demotions == []
+    pool.free_blocks(reused)
 
 
 def test_mamba_deprioritize_keeps_shared_prefix_junction():
