@@ -69,6 +69,16 @@ _SM90_OVERRIDES = {
     "logits_head": "1-2:cute",
 }
 
+# SM90 cluster stages were swept on H100/GB300. H20 has 78 SMs.
+_SM90_CLUSTER_STAGES = ("boundary", "dsa_indexer")
+_SM90_MIN_CLUSTER_SMS = 114  # H100 PCIe
+
+
+def _sm90_cluster_overrides(num_sms: int) -> dict[str, str]:
+    if num_sms < _SM90_MIN_CLUSTER_SMS:
+        return {stage: "" for stage in _SM90_CLUSTER_STAGES}
+    return {}
+
 
 def _kda_restrictions(vllm_config) -> list[str]:
     import torch
@@ -163,7 +173,11 @@ def platform_policy(
         if vllm_config.parallel_config.tensor_parallel_size == 8:
             return {"moe": "1-10:per_route,11-64:grouped"} | overrides
         return overrides
-    policy = _SM90_OVERRIDES | overrides
+    policy = (
+        _SM90_OVERRIDES
+        | _sm90_cluster_overrides(current_platform.num_compute_units())
+        | overrides
+    )
     if not _supports_sm90_dsa(vllm_config):
         if strict and policy.get("dsa_attn", True):
             raise ValueError(
