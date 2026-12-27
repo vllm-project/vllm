@@ -39,6 +39,11 @@ pub struct SslArgs {
     #[arg(long)]
     #[serde(default)]
     pub ssl_ciphers: Option<String>,
+
+    /// Reload the TLS certificate/key/CA from disk when the files change.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    #[serde(default)]
+    pub enable_ssl_refresh: bool,
 }
 
 impl SslArgs {
@@ -56,6 +61,7 @@ impl SslArgs {
             ca_certs: self.ssl_ca_certs.clone(),
             cert_reqs: self.ssl_cert_reqs,
             ciphers: self.ssl_ciphers.clone(),
+            enable_ssl_refresh: self.enable_ssl_refresh,
         })
     }
 }

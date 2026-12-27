@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +18,9 @@ import torch
 import zmq
 
 from vllm.distributed.ec_transfer.ec_connector.mooncake import control
+from vllm.distributed.ec_transfer.ec_connector.mooncake.connector import (
+    ECMooncakeConnector,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
     ConsumerMemoryPool,
     MemoryAllocation,
@@ -38,9 +41,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferTable,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import ECMooncakeWorker
-from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
-    ECMooncakeConnector,
-)
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.worker.gpu.ec_connector import ActiveECConnector, ECConnector
@@ -94,6 +94,11 @@ def _consumer_scheduler() -> ECMooncakeScheduler:
     conn._is_consumer = True
     conn._local_cache = set()
     conn._failed_saves = set()
+    conn._needed_by = {}
+    conn._needs = {}
+    conn._dropped = []
+    conn._released = {}
+    conn._request_users = {}
     conn._store_candidates = []
     conn._cross_encoder_cache = False
     conn._pushes_to_prepare = {}
@@ -148,7 +153,7 @@ def _run_server_thread(
     ready: queue.Queue[Any],
     stop: threading.Event,
     timeout: float,
-) -> Iterator[Any]:
+) -> Generator[Any]:
     server = threading.Thread(target=target, daemon=True)
     server.start()
     try:
@@ -285,6 +290,87 @@ def test_control_client_configures_heartbeats_before_socket_creation(
         (zmq.HEARTBEAT_TIMEOUT, control._HEARTBEAT_TIMEOUT_MS),
         (zmq.HEARTBEAT_TTL, control._HEARTBEAT_TTL_MS),
     ]
+
+
+def test_control_client_without_connections_does_not_spin() -> None:
+    """An idle client's I/O thread must wait, not busy-poll an empty poller."""
+    client = control.ControlClient(timeout_ms=5000)
+    try:
+        thread_id = client._thread.ident
+        assert thread_id is not None
+        cpu_clock = time.pthread_getcpuclockid(thread_id)
+        start = time.clock_gettime(cpu_clock)
+        # Measurement window: a spinning thread uses most of it in CPU time.
+        time.sleep(0.5)
+        assert time.clock_gettime(cpu_clock) - start < 0.1
+    finally:
+        client.close()
+
+
+def test_control_client_wakes_warm_connection_and_closes_promptly(
+    mooncake_control_server: tuple[list[str], list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm-peer requests and close() must wake the poller immediately."""
+    monkeypatch.setattr(control, "_CONTROL_POLL_INTERVAL_MS", 5000)
+    addresses, requests = mooncake_control_server
+    idle_poll_cond = threading.Condition()
+    idle_poll_requests = 0
+    poller_class = control.zmq.Poller
+
+    class TrackingPoller:
+        def __init__(self) -> None:
+            self._poller = poller_class()
+
+        def poll(self, timeout: int | None = None) -> list[tuple[Any, int]]:
+            if timeout is None and len(self._poller.sockets) > 1:
+                with idle_poll_cond:
+                    nonlocal idle_poll_requests
+                    idle_poll_requests = max(idle_poll_requests, requests[0])
+                    idle_poll_cond.notify_all()
+            return self._poller.poll(timeout=timeout)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._poller, name)
+
+    def wait_for_idle_poll(expected_requests: int) -> None:
+        with idle_poll_cond:
+            assert idle_poll_cond.wait_for(
+                lambda: idle_poll_requests >= expected_requests,
+                timeout=2.0,
+            )
+
+    monkeypatch.setattr(control.zmq, "Poller", TrackingPoller)
+    client = control.ControlClient(timeout_ms=5000)
+
+    def close_bounded(timeout: float = 1.0) -> bool:
+        closer = threading.Thread(target=client.close, daemon=True)
+        closer.start()
+        closer.join(timeout=timeout)
+        if not closer.is_alive():
+            return True
+        with contextlib.suppress(OSError):
+            client._wake_w.send(b"\x01")
+        closer.join(timeout=timeout)
+        return False
+
+    close_checked = False
+    try:
+        assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
+        wait_for_idle_poll(1)
+
+        t0 = time.monotonic()
+        assert client.request(addresses[0], {"op": "ping"}) == {"ports": [19020, 19021]}
+        assert time.monotonic() - t0 < 1.0
+        wait_for_idle_poll(2)
+
+        close_checked = True
+        assert close_bounded()
+    finally:
+        if not close_checked:
+            close_bounded()
+    assert client._wake_r.fileno() == -1
+    assert client._wake_w.fileno() == -1
 
 
 def test_control_client_reuses_one_monitored_connection_per_peer(
@@ -761,7 +847,7 @@ def test_reset_expires_consumed_ready_and_does_not_plan_load():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
     assert conn._transfers.has_state(_MM_HASH, (SchedulerTransferState.READY,))
 
     ecm = EncoderCacheManager(cache_size=16)
@@ -806,7 +892,7 @@ def test_reset_expires_resident_and_does_not_plan_load():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
     conn._transfers.release_ready(_MM_HASH, now=0.0)
     assert conn._transfers.has_state(_MM_HASH, (SchedulerTransferState.RESIDENT,))
 
@@ -891,7 +977,7 @@ def test_reset_does_not_reschedule_consumed_reservation():
     record = conn._transfers.begin_load(_MM_HASH, _TRANSFER_ID, "r1", deadline=1e18)
     assert record is not None
     conn._transfers.take_loads_to_dispatch()
-    assert conn._transfers.complete_load(_MM_HASH)
+    assert conn._transfers.complete_load(_TRANSFER_ID)
 
     conn.reset()
 
