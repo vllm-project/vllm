@@ -14,7 +14,6 @@ from vllm.v1.core.prefix_cache_lookup import find_cached_suffix
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if TYPE_CHECKING:
-    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
     from vllm.v1.request import Request
@@ -44,7 +43,7 @@ class SnapshotCache:
         hash_block_size: int,
         hit_granularity: int,
         groups: Sequence[PrefixLookupGroup],
-        block_pools: list[BlockPool],
+        block_pools: list[SnapshotBlockPool],
     ) -> None:
         self.hash_block_size = hash_block_size
         # Snapshots end at multiples of this many tokens.

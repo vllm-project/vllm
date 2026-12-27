@@ -1847,7 +1847,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
 
     if sliding_window is None:
         request.num_computed_tokens = 65
-        manager.cache_blocks(request)
+        manager.cache_blocks(request, request.num_computed_tokens)
         manager.free(request)
         # The target block alone cannot resume without all four draft blocks.
         manager.block_pool.evict_blocks({cached_blocks.blocks[1][2].block_id})

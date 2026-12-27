@@ -142,7 +142,7 @@ def lookup_limited_context(
 
     while hit > start:
         context = config.manager_cls.get_num_required_context_tokens(
-            config.params, hit, num_request_tokens
+            config, hit, num_request_tokens
         )
         # If the window fits in the last block, just probe the boundary hash.
         if 0 < context <= last_block_tokens:

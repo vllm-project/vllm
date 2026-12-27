@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from collections.abc import Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,22 @@ class SnapshotBlockPool(BlockPool):
 
     use_block_based_apc = False
     snapshot_cache: SnapshotCache | None = None
+
+    def retain_cache_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Keep snapshot blocks off the free queue without pinning capacity."""
+        for block in blocks:
+            if block.prev_free_block is not None:
+                self.free_block_queue.remove(block)
+            block.cache_ref_cnt += 1
+
+    def release_cache_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Return idle blocks to the free queue after the last snapshot."""
+        for block in blocks:
+            assert block.cache_ref_cnt > 0
+            block.cache_ref_cnt -= 1
+            # Copied or invalidated blocks already lost their hashes.
+            if block.total_ref_cnt == 0 and block.block_hash is not None:
+                self.free_block_queue.append(block)
 
     def _insert_block_hash(
         self,

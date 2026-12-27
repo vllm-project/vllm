@@ -45,7 +45,10 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
+    UnitaryKVCacheCoordinator,
+)
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -3589,7 +3592,7 @@ def test_sliding_window_same_step_duplicate_keeps_warm_hit(enable_snapshot_cache
 
     # Step 3: once the duplicate has been computed, it is safe to hit.
     skip_read.num_computed_tokens = len(prompt)
-    manager.cache_blocks(skip_read)
+    manager.cache_blocks(skip_read, skip_read.num_computed_tokens)
     manager.new_step_starts()
     blocks, num_computed, _ = manager.get_computed_blocks(deferred)
     assert num_computed == 3 * block_size
@@ -5549,7 +5552,9 @@ def test_mamba_output_does_not_label_a_newer_state():
     assert state.block_hash is None
 
     request.num_in_flight_tokens -= 32
-    manager.cache_blocks(request)
+    manager.cache_blocks(
+        request, request.num_computed_tokens - request.num_in_flight_tokens
+    )
     assert state.block_hash is None
 
 
@@ -7071,7 +7076,7 @@ def test_pure_swa_retention_interval_caches_sparse_tails():
         retention_interval=64,
         enable_kv_cache_events=True,
     )
-    assert type(manager.coordinator).__name__ == "UnitaryKVCacheCoordinator"
+    assert isinstance(manager.coordinator, UnitaryKVCacheCoordinator)
 
     token_ids = [i for i in range(16) for _ in range(block_size)]
     req = make_request("0", token_ids, block_size, sha256)
@@ -7381,7 +7386,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(
         blocks = manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
         assert blocks is not None
         req0.num_computed_tokens += 1
-        manager.cache_blocks(req0)
+        manager.cache_blocks(req0, req0.num_computed_tokens)
 
     pool = manager.block_pool
 
@@ -7463,7 +7468,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         req0.append_output_token_ids(token)
         assert manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
         req0.num_computed_tokens += 1
-        manager.cache_blocks(req0)
+        manager.cache_blocks(req0, req0.num_computed_tokens)
         held = manager.get_blocks(req0.request_id).blocks[1]
         peak = max(peak, sum(not block.is_null for block in held))
         assert peak <= 3 + lookahead
@@ -8023,7 +8028,7 @@ def _run_finished_request(
         assert manager.allocate_slots(request, end - num_computed, *prefix_hit)
         prefix_hit = ()
         request.num_computed_tokens = num_computed = end
-        manager.cache_blocks(request)
+        manager.cache_blocks(request, request.num_computed_tokens)
     request.status = status
     manager.free(request)
     return hit
@@ -8670,7 +8675,9 @@ def test_live_common_prefix_requires_entire_window():
     assert manager.get_computed_blocks(probe)[1] == 64
     for _ in range(2):
         request.num_in_flight_tokens -= 32
-        manager.cache_blocks(request)
+        manager.cache_blocks(
+            request, request.num_computed_tokens - request.num_in_flight_tokens
+        )
 
     blocks, hit, shared = manager.get_computed_blocks(probe)
     assert (hit, shared) == (64, 0)
@@ -8823,7 +8830,7 @@ def test_sparse_decode_tail_eviction(reuse):
         manager.new_step_starts()
         assert manager.allocate_slots(rollout_a, 1)
         rollout_a.num_computed_tokens += 1
-        manager.cache_blocks(rollout_a)
+        manager.cache_blocks(rollout_a, rollout_a.num_computed_tokens)
     rollout_a.status = RequestStatus.FINISHED_STOPPED
     manager.free(rollout_a)
 
@@ -9066,7 +9073,7 @@ def test_deferred_free_caches_decode_window(
     assert manager.allocate_slots(request, 17)
     request.num_computed_tokens = 17
     for token in range(17, computed):
-        manager.cache_blocks(request)
+        manager.cache_blocks(request, request.num_computed_tokens)
         request.append_output_token_ids(token)
         assert manager.allocate_slots(request, 1)
         request.num_computed_tokens += 1

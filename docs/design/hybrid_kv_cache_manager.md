@@ -235,6 +235,7 @@ The `KVCacheManager` is organized into 3 layers:
     - **[KVCacheCoordinatorNoPrefixCache][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinatorNoPrefixCache]**: Used when prefix caching is disabled.
     - **[UnitaryKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.UnitaryKVCacheCoordinator]**: If only one KV cache group. The prefix caching logic is simplified as no intersection is needed.
     - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Finds the longest prefix that all cacheable groups can reuse.
+    - **[SnapshotKVCacheCoordinator][vllm.v1.core.snapshot_coordinator.SnapshotKVCacheCoordinator]**: Extends the unitary and hybrid coordinators with [prefix snapshots](#prefix-snapshots). Used by default when prefix caching is enabled.
 - **[SingleTypeKVCacheManager][vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager]**: Each instance manages allocation and prefix caching for one KV cache group, implementing the attention‑type–specific logic (e.g., full attention, sliding window, Mamba).
 
 The blue box in the above figure shows the case with 10 full attention layers and 20 sliding window attention layers, thus:

@@ -625,7 +625,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
 
     manager.block_pool.free_blocks(retained)
     request.num_computed_tokens = request.num_tokens
-    manager.cache_blocks(request)
+    manager.cache_blocks(request, request.num_computed_tokens)
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
@@ -970,7 +970,6 @@ def test_hash_aligned_query_end_uses_regular_partial_tail():
     assert cached is not None
     assert cached[0] is mamba_blocks[14 // mamba_block_size]
     assert cached[0].block_hash_num_tokens == 14
-    assert not manager.block_pool.is_block_unmaterialized(cached[0])
     assert manager.take_kv_cache_block_copies() == ([], [])
 
 
@@ -1261,7 +1260,6 @@ def test_finished_partial_tail_uses_table_source_once():
     offloads = manager.finalize_partial_tail_offloads(req0)
     cached = manager.block_pool.get_cached_block(key, [1])
     assert cached is not None and cached[0].block_id == source_block_id
-    assert not manager.block_pool.is_block_unmaterialized(cached[0])
     assert manager.take_kv_cache_block_copies() == ([], [])
 
     assert offloads == [(1, source_block_id, 6)]
@@ -1608,7 +1606,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit(full_block
     partial_mamba_block_id = manager.get_blocks("0").get_block_ids()[1][1]
     manager.new_step_starts()
     req0.num_computed_tokens = 6
-    manager.cache_blocks(req0)
+    manager.cache_blocks(req0, req0.num_computed_tokens)
     req0.append_output_token_ids([3])
     assert manager.allocate_slots(req0, 1) is not None
     # Only the checkpoint copy should be visible to a later request.
@@ -3250,7 +3248,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         request2.append_output_token_ids([tokens[pos]])
         assert manager.allocate_slots(request2, 1) is not None
         request2.num_computed_tokens = pos + 1
-        manager.cache_blocks(request2)
+        manager.cache_blocks(request2, request2.num_computed_tokens)
         manager.new_step_starts()
 
     manager.free(request2)

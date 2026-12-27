@@ -935,7 +935,7 @@ class PrefixLookupGroup(NamedTuple):
     ) -> tuple[int, int]:
         """Return the half-open block range needed to resume at this prefix."""
         context_tokens = self.manager_cls.get_num_required_context_tokens(
-            self.manager_config.params, hit_length, num_request_tokens
+            self.manager_config, hit_length, num_request_tokens
         )
         end = cdiv(hit_length, self.block_size)
         start = (
@@ -991,7 +991,7 @@ class KVCacheConfig:
     see `_get_kv_cache_groups_uniform_page_size` for more details.
     """
     prefix_cache_retention_interval: int | None = None
-    """Resolved retention policy for local prefix-cache snapshots."""
+    """Resolved retention policy for local prefix-cache checkpoints."""
     kv_cache_layout: str | None = None
     """The KV cache layout resolved by the engine core, adopted by all workers."""
     hash_block_size: int | None = None

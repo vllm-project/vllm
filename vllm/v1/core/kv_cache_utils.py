@@ -161,7 +161,7 @@ class KVCacheBlock:
 
     # Block ID, ranging from 0 to num_gpu_blocks - 1.
     block_id: int
-    # References from requests and transfers pin the block.
+    # Reference count.
     ref_cnt: int = 0
     # Snapshots may retain a block after its last reader releases it.
     cache_ref_cnt: int = field(default=0, kw_only=True, compare=False)
@@ -260,16 +260,14 @@ class FreeKVCacheBlockQueue:
     manipulating the linked list. Instead, this class manipulates the
     prev_free_block and next_free_block attributes of the given blocks.
 
-    The queue is ordered by block ID in the beginning. Cached blocks are
-    normally appended in eviction order:
-    1. The least recently used block is at the front (LRU).
+    The queue is ordered by block ID in the beginning. When a block is allocated
+    and then freed, it will be appended back with the eviction order:
+    1. The least recent used block is at the front (LRU).
     2. If two blocks have the same last accessed time (allocated by the
        same sequence), the one with more hash tokens (the tail of a block
        chain) is at the front.
-    The caller supplies blocks in eviction order across all groups when
-    freeing a request. Empty blocks come first. The pool can place offloaded
-    copies ahead of other cached blocks. Blocks retained by snapshots stay
-    out of the free list.
+    Note that we maintain this order by reversing the block order when free
+    blocks of a request. This operation is outside of this class.
 
     Args:
         blocks: A list of KVCacheBlock objects.
@@ -544,10 +542,19 @@ class FreeKVCacheBlockQueue:
             A list of free blocks.
 
         """
-        return list(self)
-
-    def __iter__(self) -> Iterator[KVCacheBlock]:
-        return self.iter_blocks_after(None)
+        ret = []
+        if self.fake_free_list_head.next_free_block is None:
+            raise RuntimeError(
+                "next_free_block of fake_free_list_head should always exist"
+            )
+        # Start from the first block
+        curr_block: KVCacheBlock = self.fake_free_list_head.next_free_block
+        # As long as next_free_block is available, we haven't reached to
+        # the fake tail yet.
+        while curr_block.next_free_block is not None:
+            ret.append(curr_block)
+            curr_block = curr_block.next_free_block
+        return ret
 
     def iter_blocks_after(
         self,
