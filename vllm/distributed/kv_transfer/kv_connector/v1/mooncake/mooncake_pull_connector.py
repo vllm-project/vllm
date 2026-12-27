@@ -994,6 +994,8 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         layout: _PeerLayout | None,
     ) -> tuple[_PeerLayout | None, str | None]:
         """Use this batch's validated layout, or validate the peer's new one."""
+        if err := self.compat_hash_mismatch(meta):
+            return None, err
         layout = layout or self._peer_layouts.get(worker_addr)
         if layout is None:
             if not meta.regions:

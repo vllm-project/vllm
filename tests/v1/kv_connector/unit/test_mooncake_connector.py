@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 import torch
 import zmq.asyncio
+from huggingface_hub import ResolvedRevision
 from huggingface_hub.utils import httpx
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -67,6 +68,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     _coalesce_copies,
     _contiguous_runs,
     _normalize_paired_block_order,
+    compute_mooncake_compat_hash,
     get_mooncake_bootstrap_addr,
     should_launch_bootstrap_server,
 )
@@ -1559,6 +1561,64 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
         finally:
             worker.shutdown()
             worker.is_kv_consumer = True
+
+
+@pytest.mark.parametrize(
+    "local, remote, interchangeable",
+    [
+        # Unpinned: the default branch's commit moves with every Hub push.
+        (
+            {"revision": ResolvedRevision("a" * 40)},
+            {"revision": ResolvedRevision("b" * 40)},
+            True,
+        ),
+        (
+            {"revision": ResolvedRevision("a" * 40, initial="main")},
+            {"revision": ResolvedRevision("b" * 40, initial="main")},
+            False,
+        ),
+        ({"dtype": "float16"}, {"dtype": "bfloat16"}, False),
+        ({"cache_dtype": "auto"}, {"cache_dtype": "fp8"}, False),
+    ],
+)
+def test_compat_hash_covers_model_identity(local, remote, interchangeable):
+    def compat_hash(dtype="float16", cache_dtype="auto", revision=None):
+        config = create_vllm_config(
+            kv_connector="MooncakeConnector", dtype=dtype, cache_dtype=cache_dtype
+        )
+        config.model_config.revision = revision
+        return compute_mooncake_compat_hash(config)
+
+    assert (compat_hash(**local) == compat_hash(**remote)) is interchangeable
+
+
+@pytest.mark.asyncio
+async def test_send_kv_to_decode_rejects_another_model():
+    """Layout-compatible KV from another model must not be sent."""
+    config = _make_worker_vllm_config("kv_producer")
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+    ):
+        worker = MooncakeConnector(
+            config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker is not None
+        try:
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            metadata = msgspec.structs.replace(
+                _xfer_meta([], {"d-req": ("transfer", [[2]])}), compat_hash="x"
+            )
+            with patch.object(worker, "_send_blocks") as send:
+                await worker.send_kv_to_decode(b"consumer", sock, metadata)
+            response = worker._xfer_resp_decoder.decode(
+                sock.send_multipart.call_args.args[0][1]
+            )
+            assert response.status == MooncakeXferResponseStatus.ERROR
+            assert "compatibility hash mismatch" in response.err_msg
+            send.assert_not_called()
+        finally:
+            worker.shutdown()
 
 
 @pytest.mark.cpu_test

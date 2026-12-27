@@ -5,13 +5,12 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from huggingface_hub import ResolvedRevision
-
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     SerializedLayerMetaTensors,
+    revision_compat_factor,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -161,7 +160,7 @@ def _get_speculative_compatibility_factors(
     return {
         "method": speculative_config.method,
         "model": draft_model_config.model,
-        "revision": _revision_compat_factor(draft_model_config.revision),
+        "revision": revision_compat_factor(draft_model_config.revision),
         "code_revision": draft_model_config.code_revision,
         "parallel_drafting": speculative_config.parallel_drafting,
         "kv_cache_dtype": str(kv_cache_dtype),
@@ -169,13 +168,6 @@ def _get_speculative_compatibility_factors(
             tuple(auxiliary_layer_ids) if auxiliary_layer_ids is not None else None
         ),
     }
-
-
-def _revision_compat_factor(revision: str | None) -> str | None:
-    """Hash the resolved commit only when `--revision` was explicitly passed."""
-    if isinstance(revision, ResolvedRevision):
-        return revision.resolved if revision.initial is not None else None
-    return revision
 
 
 def get_nixl_compatibility_factors(
@@ -225,7 +217,7 @@ def get_nixl_compatibility_factors(
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
         # Model architecture - affects KV cache shape
         "model": model_config.model,
-        "revision": _revision_compat_factor(model_config.revision),
+        "revision": revision_compat_factor(model_config.revision),
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),
