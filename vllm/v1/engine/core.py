@@ -256,16 +256,25 @@ class EngineCore:
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
+        self._prompt_hash_cache: kv_cache_utils.PromptHashCache | None = None
         if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
             caching_hash_fn = get_hash_fn_by_name(
                 vllm_config.cache_config.prefix_caching_hash_algo
             )
             init_none_hash(caching_hash_fn)
 
+            if (
+                vllm_config.cache_config.enable_prefix_caching
+                and vllm_config.cache_config.prefix_caching_hash_algo == "sha256"
+            ):
+                self._prompt_hash_cache = kv_cache_utils.PromptHashCache(
+                    hash_block_size, vllm_config.num_hash_lookahead_tokens
+                )
             self.request_block_hasher = get_request_block_hasher(
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+                memo=self._prompt_hash_cache,
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -952,6 +961,8 @@ class EngineCore:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
+        if self._prompt_hash_cache is not None:
+            self._prompt_hash_cache.clear()
         return self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )

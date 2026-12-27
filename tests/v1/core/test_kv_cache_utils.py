@@ -1461,6 +1461,72 @@ def test_hash_block_tokens(hash_fn):
     assert block_hash == expected
 
 
+@pytest.mark.parametrize("lookahead", [0, 1, 5])
+def test_long_prompt_reuse_preserves_block_hashes(lookahead: int):
+    cache = kv_cache_utils.PromptHashCache(64, lookahead)
+    shared = get_request_block_hasher(64, sha256, lookahead, memo=cache)
+
+    def check(ids: list[int], salt: str):
+        request = Request(
+            request_id="cached",
+            prompt_token_ids=ids,
+            sampling_params=SamplingParams(max_tokens=128),
+            pooling_params=None,
+            cache_salt=salt,
+            block_hasher=shared,
+        )
+        for extra in ([], [15] * 64):
+            if extra:
+                request.append_output_token_ids(extra)
+            fresh = make_request(
+                "fresh",
+                ids + extra,
+                64,
+                sha256,
+                cache_salt=salt,
+                num_hash_lookahead_tokens=lookahead,
+            )
+            assert request.block_hashes == fresh.block_hashes
+
+    prompt = [23] * (65536 + lookahead)
+    for _ in range(3):
+        check(prompt, "one")
+    check(prompt, "another")
+    check(prompt[:49152], "one")
+    # The first token after a span can affect the preceding block.
+    prompt[32768] = 29
+    check(prompt, "one")
+    check(prompt + [31] * 63, "one")
+
+
+def test_prompt_hash_cache_clear_drops_reusable_blocks():
+    cache = kv_cache_utils.PromptHashCache(64, 0)
+    ids = [31] * 49152
+    expected = make_request("fresh", ids, 64, sha256).block_hashes
+    request = make_request("plain", ids, 64, sha256)
+
+    def remaining(req, prefix):
+        assert req is request
+        assert list(prefix) == expected[: len(prefix)]
+        return expected.copy()
+
+    for _ in range(2):
+        cache.compute(request, remaining)
+
+    def reused(req, prefix):
+        assert list(prefix) == expected
+        return list(prefix)
+
+    assert cache.compute(request, reused) == expected
+    cache.clear()
+
+    def cold(req, prefix):
+        assert not prefix
+        return remaining(req, prefix)
+
+    assert cache.compute(request, cold) == expected
+
+
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_request_block_hasher(hash_fn):
     request = make_request(

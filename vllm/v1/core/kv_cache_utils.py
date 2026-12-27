@@ -23,13 +23,13 @@ from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
-from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.hashing import sha256, xxhash, xxhash_cbor
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
 )
 from vllm.v1.request import Request
-from vllm.v1.token_buffer import token_slice
+from vllm.v1.token_buffer import TokenBuffer, token_slice
 from vllm.v1.utils import tensor_data
 
 if TYPE_CHECKING:
@@ -1012,10 +1012,86 @@ def resolve_cache_hit_alignment_tokens(
     return scheduler_block_size
 
 
+@dataclass
+class _PromptHashState:
+    heads: tuple[bytes, ...] = ()
+    entries: tuple[tuple[bytes, tuple[bytes, ...], tuple[BlockHash, ...]], ...] = ()
+
+
+class PromptHashCache:
+    """Reuse complete spans of a long text prompt without retaining token IDs."""
+
+    _CAPACITY = 4
+    _SPAN_TOKENS = 16384
+    _MAX_BLOCKS = 32768
+
+    def __init__(self, block_size: int, lookahead: int):
+        self._blocks = max(1, self._SPAN_TOKENS // block_size)
+        self._span = self._blocks * block_size
+        self._limit = min(64, self._MAX_BLOCKS // self._blocks)
+        self._lookahead = lookahead
+        self._state = _PromptHashState()
+
+    def clear(self) -> None:
+        # An in-flight request may still publish into the detached state.
+        self._state = _PromptHashState()
+
+    def compute(
+        self,
+        request: Request,
+        remaining: Callable[[Request, tuple[BlockHash, ...]], list[BlockHash]],
+    ) -> list[BlockHash]:
+        span = self._span
+        count = min((request.num_tokens - self._lookahead) // span, self._limit)
+        if (
+            count < 2
+            or request.mm_features
+            or request.lora_request is not None
+            or request.prompt_embeds is not None
+            or request.prompt_is_token_ids is not None
+            or not isinstance(request._all_token_ids, TokenBuffer)
+        ):
+            return remaining(request, ())
+
+        state = self._state
+        width = span + self._lookahead
+        with memoryview(cast(Any, request._all_token_ids)) as tokens:
+            head = hashlib.sha256(tokens[:width]).digest()
+            key = sha256((NONE_HASH, request.cache_salt, head))
+            if key not in state.heads:
+                state.heads = (key, *state.heads[: self._CAPACITY - 1])
+                return remaining(request, ())
+            tail = tuple(
+                hashlib.sha256(tokens[i : i + width]).digest()
+                for i in range(span, count * span, span)
+            )
+
+        prefix: tuple[BlockHash, ...] = ()
+        for scope, previous, blocks in state.entries:
+            if scope != key:
+                continue
+            matched = 1
+            for cur, last in zip(tail, previous):
+                if cur != last:
+                    break
+                matched += 1
+            prefix = blocks[: matched * self._blocks]
+            if matched == count:
+                return remaining(request, prefix)
+            break
+        hashes = remaining(request, prefix)
+        entry = key, tail, tuple(hashes[: count * self._blocks])
+        others = (x for x in state.entries if x[0] != key)
+        state.entries = (entry, *tuple(others)[: self._CAPACITY - 1])
+        return hashes
+
+
 def get_request_block_hasher(
     hash_block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
     num_hash_lookahead_tokens: int = 0,
+    *,
+    memo: PromptHashCache | None = None,
 ) -> Callable[[Request], list[BlockHash]]:
     """Returns a function which computes the list of un-computed block hashes
     of a request.
@@ -1031,14 +1107,30 @@ def get_request_block_hasher(
     stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
     covers the block and those tokens.
     """
+    if memo is not None and (
+        caching_hash_fn is not sha256
+        or memo._span != hash_block_size * memo._blocks
+        or memo._lookahead != num_hash_lookahead_tokens
+    ):
+        raise ValueError("Incompatible prompt hash cache")
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
-        start_token_idx = len(request.block_hashes) * hash_block_size
+        if (
+            memo is not None
+            and not request.block_hashes
+            and request.num_tokens >= 2 * memo._span
+        ):
+            return memo.compute(request, remaining)
+        return remaining(request, ())
+
+    def remaining(request: Request, prefix: tuple[BlockHash, ...]) -> list[BlockHash]:
+        existing = prefix or request.block_hashes
+        start_token_idx = len(existing) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
 
         if start_token_idx + hash_block_size > num_tokens:
             # Early stop when there no new full blocks created.
-            return []
+            return list(prefix) if prefix else []
 
         curr_mm_idx = 0
         mm_features = request.mm_features
@@ -1051,10 +1143,8 @@ def get_request_block_hasher(
                     start_token_idx + hash_block_size,
                 )
 
-        prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
-        )
-        new_block_hashes: list[BlockHash] = []
+        prev_block_hash_value = existing[-1] if existing else None
+        new_block_hashes: list[BlockHash] = list(prefix) if prefix else []
         while True:
             end_token_idx = start_token_idx + hash_block_size
             if end_token_idx > num_tokens:
