@@ -99,6 +99,8 @@ vllm serve Qwen/Qwen4-35B-A3B \
 Use Model Runner V2, text inputs, BF16 target KV on CUDA and matching target
 and draft tensor parallel sizes. Keep pipeline, context and data parallel
 sizes at one. Set the request temperature to zero for greedy comparisons.
+Pass `--async-scheduling` instead of `--no-async-scheduling` to opt into
+MRV2 asynchronous scheduling. The default for DSpine2 is synchronous.
 The target can replay decode graphs while the drafter runs eagerly.
 Use `--enforce-eager` to disable target graphs as well.
 The drafter reconstructs the target embedding and output

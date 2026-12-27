@@ -207,6 +207,9 @@ class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
             raise NotImplementedError("DSpine2 does not support LoRA.")
         # Request-local boundary state cannot be restored from a prefix hit.
         cache.enable_prefix_caching = False
-        vllm_config.scheduler_config.async_scheduling = False
+        # Keep the synchronous default. MRV2 supplies committed counts and
+        # sampled anchors on device even when the next step is queued early.
+        if vllm_config.scheduler_config.async_scheduling is None:
+            vllm_config.scheduler_config.async_scheduling = False
         # Only the drafter reads request-local state outside the target graph.
         spec.enforce_eager = True

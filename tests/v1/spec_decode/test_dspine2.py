@@ -273,7 +273,8 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
 
 
 @pytest.mark.parametrize("target_eager", [False, True])
-def test_dspine2_preserves_target_execution_mode(target_eager):
+@pytest.mark.parametrize("async_scheduling", [None, False, True])
+def test_dspine2_preserves_target_execution_mode(target_eager, async_scheduling):
     from vllm.config.compilation import CUDAGraphMode
 
     spec = SimpleNamespace(
@@ -294,12 +295,13 @@ def test_dspine2_preserves_target_execution_mode(target_eager):
         ),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
-        scheduler_config=SimpleNamespace(),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         model_config=SimpleNamespace(enforce_eager=target_eager),
         lora_config=None,
     )
     DSpine2SpeculatorConfig(spec).verify_and_update_config(config)
     assert config.model_config.enforce_eager is target_eager
+    assert config.scheduler_config.async_scheduling is bool(async_scheduling)
     assert spec.enforce_eager
     mode = CUDAGraphMode.NONE if target_eager else CUDAGraphMode.FULL_DECODE_ONLY
     worker = object.__new__(DSpine2Speculator)
@@ -773,6 +775,26 @@ def test_gdn_history_keeps_only_committed_rows_across_chunks():
     spec.reset_state()
     assert not spec._bnd_valid.any()
     assert not spec._bnd[34].any()
+
+
+def test_dspine2_reused_slot_drops_previous_request_history():
+    worker = object.__new__(DSpine2Speculator)
+    worker.device = torch.device("cpu")
+    worker._bnd = {lid: torch.full((3, 3, 1), -1.0) for lid in (34, 38)}
+    worker._bnd_valid = torch.ones(3, 3, dtype=torch.bool)
+    worker.add_request(1, None)
+    # A replacement request commits one row while the surviving request
+    # commits two. Unverified rows are still present in the target batch.
+    rows = torch.arange(16).float()[:, None]
+    worker._update_gdn_history(
+        torch.tensor([1, 0]),
+        torch.tensor([0, 9]),
+        torch.tensor([1, 2]),
+        [rows + i * 100 for i in range(7)],
+    )
+    assert worker._bnd_valid[1].tolist() == [False, False, True]
+    assert worker._bnd[34][1, :, 0].tolist() == [0, 0, 400]
+    assert worker._bnd[38][0, :, 0].tolist() == [-1, 608, 609]
 
 
 def test_original_dspine_uses_the_transition_head():
