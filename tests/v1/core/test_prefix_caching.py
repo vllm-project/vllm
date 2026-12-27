@@ -547,7 +547,8 @@ def test_hisparse_readmitted_request_resends_its_full_residency():
     )
 
 
-def test_hisparse_host_prefix_can_be_completed_by_indexer_offload():
+@pytest.mark.parametrize("load_async", [False, True])
+def test_hisparse_host_prefix_can_be_completed_by_indexer_offload(load_async):
     """Restore the final host page when completing an indexer-only import."""
     manager = make_hisparse_kv_cache_manager(
         32,
@@ -576,22 +577,28 @@ def test_hisparse_host_prefix_can_be_completed_by_indexer_offload():
     allocated = _allocate_scheduled(
         manager,
         resumed,
-        num_new_tokens=1,
+        num_new_tokens=0 if load_async else 1,
         num_new_computed_tokens=num_local,
         new_computed_blocks=blocks,
         num_external_computed_tokens=max_completion,
+        delay_cache_blocks=load_async,
     )
 
     assert allocated is not None
+    if load_async:
+        assert not _build_transfer_command(manager).page_transfers
+        coordinator = get_hisparse_coordinator(manager)
+        coordinator.finish_host_import(resumed.request_id, failed=False)
+        resumed.num_computed_tokens = num_local + max_completion
+        assert _allocate_scheduled(manager, resumed, num_new_tokens=1) is not None
+
     host, indexer, device_blocks, hot = manager.get_blocks(resumed.request_id).blocks
     assert len(host) == len(indexer) == len(device_blocks) == 4
     assert len(hot) == 2
     assert 0 not in _device_block_ids(manager, resumed.request_id)
-    coordinator = get_hisparse_coordinator(manager)
-    assert not _build_transfer_command(manager).page_transfers
-    coordinator.finish_host_import(resumed.request_id, failed=False)
     transfers = _build_transfer_command(manager).page_transfers
     assert len(transfers) == 1 and transfers[0].is_restore
+    assert transfers[0].host_block_id == host[2].block_id
     assert transfers[0].device_block_ids == (device_blocks[2].block_id,)
 
 
