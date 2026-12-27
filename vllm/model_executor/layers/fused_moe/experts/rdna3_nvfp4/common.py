@@ -173,7 +173,11 @@ def _palette_impl(
     # Short direct batches own one bank per route, including duplicate IDs.
     banks = fx.get_scalar(table.shape[0]) // 2
     bank = fx.block_idx.x % banks
-    expert = (banks < E).select(routing[bank], bank)
+    expert = bank
+    # A local schedule can have fewer routes than experts while using the
+    # expert-banked table; do not read routing past its end when banks == E.
+    if banks < E:
+        expert = routing[bank]
     valid = (expert >= 0) & (expert < E)
     if fx.const_expr(USE_COUNTS):
         valid = routing[bank] > 0
