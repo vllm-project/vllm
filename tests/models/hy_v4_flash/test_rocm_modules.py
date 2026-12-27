@@ -371,21 +371,6 @@ def test_compressed_indexer_without_tokens_returns_dead_rows(
 # --------------------------------------------------------------------------
 
 
-_AITER_FP8_SWIGLU_REASON = (
-    "AITER < 0.1.30 FP8 block-scale fused MoE (AiterFp8BlockExperts) ignores "
-    "swiglu_limit, so HY4 FP8 routed experts run unclamped SwiGLU under "
-    "VLLM_ROCM_USE_AITER=1; fixed by ROCm/aiter#7019"
-)
-
-
-def _aiter_drops_fp8_swiglu_limit() -> bool:
-    from importlib.metadata import version
-
-    from packaging.version import Version
-
-    return Version(version("amd-aiter")).release < (0, 1, 30)
-
-
 @pytest.fixture(params=[False, True], ids=["triton", "aiter"])
 def aiter_env(request, monkeypatch):
     from vllm._aiter_ops import is_aiter_found, rocm_aiter_ops
@@ -496,16 +481,11 @@ def test_latent_moe_matches_reference(
     dist_init,
     moe_vllm_config,
     workspace_init,
-    request,
 ):
     """`HYV4FlashMoE` routes in the full width, runs clamped-SwiGLU experts in
     the latent width between the down/up projections, adds the shared expert
     and applies the sandwich norm, matching an eager reference for BF16 and
-    block-FP8 weights on the Triton and AITER expert backends."""
-    if aiter_env and fp8 and _aiter_drops_fp8_swiglu_limit():
-        request.applymarker(
-            pytest.mark.xfail(strict=True, reason=_AITER_FP8_SWIGLU_REASON)
-        )
+    block-FP8 weights with `VLLM_ROCM_USE_AITER` off and on."""
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.layers.quantization.base_config import (
         QuantizeMethodBase,

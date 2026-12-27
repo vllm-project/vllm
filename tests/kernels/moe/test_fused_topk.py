@@ -9,10 +9,14 @@ import pytest
 import torch
 
 import vllm._custom_ops as ops
+from vllm.model_executor.layers.fused_moe.router import fused_topk_bias_router
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.model_executor.layers.fused_moe.router.muse_spark_routing import (
+    muse_spark_routing,
+)
 from vllm.platforms import current_platform
 
 
@@ -375,6 +379,120 @@ def test_fused_topk_bias_nan_inf_clamp(
             f"Row {row} has non-finite weights {topk_weights[row].tolist()} "
             f"(bad_value={bad_value}, scoring_func={scoring_func})"
         )
+
+
+def _topk_sigmoid_256x8(logits, bias, indices_type, is_padding=None):
+    """`topk_sigmoid` on contiguous copies of the inputs."""
+    shape = (logits.shape[0], 8)
+    weights = torch.empty(shape, device="cuda")
+    ids = torch.empty(shape, dtype=indices_type, device="cuda")
+    token_expert_indices = torch.empty(shape, dtype=torch.int32, device="cuda")
+    ops.topk_sigmoid(
+        weights,
+        ids,
+        token_expert_indices,
+        logits.clone(memory_format=torch.contiguous_format),
+        True,
+        bias.clone(),
+        2.5,
+        is_padding,
+    )
+    return weights, ids
+
+
+@pytest.fixture
+def muse_spark_routing_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return muse_spark_routing(*args, **kwargs)
+
+    monkeypatch.setattr(fused_topk_bias_router, "muse_spark_routing", spy)
+    return calls
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("indices_type", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "num_tokens,use_padding", [(1, False), (2048, True), (2049, True)]
+)
+def test_fused_topk_bias_256_experts_top8(
+    monkeypatch: pytest.MonkeyPatch,
+    muse_spark_routing_calls: list[int],
+    num_tokens: int,
+    use_padding: bool,
+    indices_type: torch.dtype,
+):
+    """FP32 sigmoid routing of 256 experts, top-8, matches `topk_sigmoid`."""
+    torch.manual_seed(0)
+    logits = torch.randn((num_tokens, 256), device="cuda")
+    bias = torch.randn(256, device="cuda")
+    is_padding = torch.arange(num_tokens, device="cuda") % 5 == 4
+    mask = is_padding if use_padding else None
+    monkeypatch.setattr(fused_topk_bias_router, "get_moe_padding_mask", lambda _: mask)
+
+    weights, ids = fused_topk_bias(
+        logits, logits, "sigmoid", bias, 8, True, indices_type, None, None, 2.5
+    )
+
+    ref_weights, ref_ids = _topk_sigmoid_256x8(logits, bias, indices_type, mask)
+    if use_padding:
+        ref_weights[is_padding] = 0
+    assert muse_spark_routing_calls
+    torch.testing.assert_close(ids, ref_ids, atol=0, rtol=0)
+    torch.testing.assert_close(weights, ref_weights, atol=0, rtol=2e-6)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("num_bad", [1, 200, 256])
+def test_fused_topk_bias_256_experts_top8_bad_logits(
+    muse_spark_routing_calls: list[int], bad_value: float, num_bad: int
+):
+    """NaN/Inf logits must still select distinct, in-range experts."""
+    torch.manual_seed(0)
+    logits = torch.randn((64, 256), device="cuda")
+    logits[:, torch.randperm(256, device="cuda")[:num_bad]] = bad_value
+
+    _, ids = fused_topk_bias(
+        logits, logits, "sigmoid", torch.randn(256, device="cuda"), 8, True
+    )
+
+    assert muse_spark_routing_calls
+    assert ((ids >= 0) & (ids < 256)).all()
+    assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("misaligned", ["logits", "bias"])
+def test_fused_topk_bias_256_experts_top8_misaligned(
+    muse_spark_routing_calls: list[int], misaligned: str
+):
+    """`muse_spark_routing` rejects misaligned inputs, so they must not reach it."""
+    torch.manual_seed(0)
+    logits = torch.randn((16, 260), device="cuda")
+    logits = logits[:, 1:257] if misaligned == "logits" else logits[:, :256].clone()
+    bias = torch.randn(257, device="cuda")
+    bias = bias[1:] if misaligned == "bias" else bias[:256]
+
+    weights, ids = fused_topk_bias(
+        logits, logits, "sigmoid", bias, 8, True, routed_scaling_factor=2.5
+    )
+
+    ref_weights, ref_ids = _topk_sigmoid_256x8(logits, bias, torch.int32)
+    assert not muse_spark_routing_calls
+    torch.testing.assert_close(ids, ref_ids, atol=0, rtol=0)
+    torch.testing.assert_close(weights, ref_weights, atol=0, rtol=2e-6)
 
 
 def _tie_heavy_logits(

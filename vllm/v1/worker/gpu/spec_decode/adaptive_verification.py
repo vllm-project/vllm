@@ -26,10 +26,16 @@ from vllm.v1.worker.gpu.attn_utils import (
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
+# Profile each size at the configured context and at this fraction of it, so
+# the fit can separate the KV-read cost from the rest of the forward.
+_PROFILE_SHORT_CONTEXT_FRACTION = 8
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
 
@@ -160,6 +166,41 @@ def assign_draft_token_budget(
     )
 
 
+def fit_verify_cost_model(
+    samples: Iterable[StepTimingSample],
+) -> tuple[list[tuple[int, float]], float]:
+    """Fit `forward_ms ~ dense_ms[num_target_tokens] + kv_ms * num_kv_tokens`.
+
+    Attention reads every request's KV, so a step's cost depends on the batch's
+    total KV as well as its token count. Fitting both keeps the per-token slope
+    from absorbing the KV that more profiled requests bring along, which a
+    larger draft budget does not.
+
+    Returns:
+        The `(num_target_tokens, dense_ms)` curve and `kv_ms` per KV token.
+
+    """
+    by_size: defaultdict[int, defaultdict[int, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for s in samples:
+        by_size[s.num_target_tokens][s.num_kv_tokens].append(s.forward_ms)
+    slopes = []
+    for by_kv in by_size.values():
+        if len(by_kv) < 2:
+            continue
+        lo, hi = min(by_kv), max(by_kv)
+        slopes.append(
+            (float(np.median(by_kv[hi])) - float(np.median(by_kv[lo]))) / (hi - lo)
+        )
+    kv_ms = max(float(np.median(slopes)), 0.0) if slopes else 0.0
+    dense_curve = []
+    for size, by_kv in sorted(by_size.items()):
+        dense_ms = [ms - kv_ms * kv for kv, mss in by_kv.items() for ms in mss]
+        dense_curve.append((size, float(np.median(dense_ms))))
+    return dense_curve, kv_ms
+
+
 def build_cost_tables_from_curves(
     draft_curve: list[tuple[int, float]],
     verify_curve: list[tuple[int, float]],
@@ -211,6 +252,72 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+class UndraftedConfidence:
+    """Per-slot, per-position confidence estimates for positions an early drafting
+    stop skipped: the running mean of the slot's confidences at that position over
+    the proposals that drafted it, shrunk towards the same mean over all slots."""
+
+    # Pseudo-observations of the population mean each slot starts with.
+    PRIOR_COUNT = 20.0
+    # Most observations kept per slot and position, and per position over all slots;
+    # older ones are scaled down so the means follow recent confidences.
+    MAX_COUNT = 500.0
+    MAX_POPULATION_COUNT = 10_000.0
+
+    def __init__(self, max_num_reqs: int, num_steps: int):
+        self.sums = np.zeros((max_num_reqs, num_steps))
+        self.counts = np.zeros((max_num_reqs, num_steps))
+        self.population_sums = np.zeros(num_steps)
+        self.population_counts = np.zeros(num_steps)
+
+    def update(
+        self, confidences: np.ndarray, num_drafted: np.ndarray, slots: np.ndarray
+    ) -> None:
+        """Folds in one proposal: for each of its slots, the confidences at the
+        positions it drafted. `confidences` and `num_drafted` are indexed by slot."""
+        if len(slots) == 0:
+            return
+        drafted = np.arange(self.sums.shape[1]) < num_drafted[slots][:, None]
+        observed = np.where(drafted, confidences[slots], 0.0)
+        self.sums[slots] += observed
+        self.counts[slots] += drafted
+        self.population_sums += observed.sum(axis=0)
+        self.population_counts += drafted.sum(axis=0)
+        _rescale_counts(self.sums, self.counts, self.MAX_COUNT)
+        _rescale_counts(
+            self.population_sums, self.population_counts, self.MAX_POPULATION_COUNT
+        )
+
+    def reset(self, slot: int) -> None:
+        self.sums[slot] = 0.0
+        self.counts[slot] = 0.0
+
+    def mean(self, slots: np.ndarray) -> np.ndarray:
+        # A position no slot has drafted yet starts at 0.5.
+        population = (self.population_sums + 0.5) / (self.population_counts + 1.0)
+        return (self.sums[slots] + self.PRIOR_COUNT * population) / (
+            self.counts[slots] + self.PRIOR_COUNT
+        )
+
+
+def _rescale_counts(sums: np.ndarray, counts: np.ndarray, limit: float) -> None:
+    """Scales entries with more than `limit` observations down to `limit`, keeping
+    their means."""
+    over = counts > limit
+    scale = limit / counts[over]
+    sums[over] *= scale
+    counts[over] *= scale
+
+
+def fill_undrafted(
+    confidences: np.ndarray, num_drafted: np.ndarray, estimates: np.ndarray
+) -> np.ndarray:
+    """`confidences` with each row's positions at or past its draft count replaced
+    by `estimates`."""
+    undrafted = np.arange(confidences.shape[1]) >= num_drafted[:, None]
+    return np.where(undrafted, estimates, confidences)
+
+
 class AdmittedDraftCounts:
     """Per-request admitted draft counts, in flight to the host."""
 
@@ -246,9 +353,11 @@ class AdaptiveVerificationManager:
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        # Verify cost per KV token read, on top of the verify cost table.
+        self.kv_cost_ms_per_token = 0.0
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
+        self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -264,6 +373,16 @@ class AdaptiveVerificationManager:
         )
         self._num_non_draft_tokens = torch.empty_like(query_start_loc[:-1])
         self._cu_num_logits = torch.empty_like(query_start_loc)
+
+        # With draft early exit (see enable_draft_early_exit): the drafter's
+        # state, which takes the stopping threshold and the draft budget each step
+        # and holds each slot's draft count; and per D2H slot, the draft counts and
+        # the slots of the proposal it holds.
+        self._early_exit: DraftEarlyExit | None = None
+        self._draft_stop_threshold = 0.0
+        self._stale_num_drafted: list[CpuGpuBuffer] = []
+        self._stale_slots: list[np.ndarray] = []
+        self._undrafted: UndraftedConfidence | None = None
 
         # Batch-sharded sampling sizes its all-to-all from host counts, so it
         # needs the admitted split on the host.
@@ -303,8 +422,32 @@ class AdaptiveVerificationManager:
             self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
         )
 
+    def enable_draft_early_exit(self, early_exit: "DraftEarlyExit") -> None:
+        """Serve a drafter that stops early: each step, hand it its stopping
+        threshold and the draft budget. Positions a slot did not draft, at or past
+        its count in `early_exit.num_drafted_per_req`, hold confidence 0, which
+        would hold budgets to the stale proposal's depth, so budgets estimate them
+        instead."""
+        self._early_exit = early_exit
+        max_num_reqs = self.req_states.max_num_reqs
+        self._stale_num_drafted = [
+            CpuGpuBuffer(max_num_reqs, dtype=torch.int32, device=self.req_states.device)
+            for _ in self._stale_confidences
+        ]
+        for slot in self._stale_num_drafted:
+            slot.np.fill(self.num_speculative_steps)
+        self._stale_slots = [
+            np.zeros(0, dtype=np.intp) for _ in self._stale_confidences
+        ]
+        self._undrafted = UndraftedConfidence(max_num_reqs, self.num_speculative_steps)
+
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
+        if self._undrafted is not None:
+            self._stale_num_drafted[self._stale_idx].np[req_idx] = (
+                self.num_speculative_steps
+            )
+            self._undrafted.reset(req_idx)
         for i, resets in enumerate(self._pending_resets):
             if i != self._stale_idx:
                 resets.append(req_idx)
@@ -327,12 +470,21 @@ class AdaptiveVerificationManager:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
+        # The fewest requests that carry num_tokens, as when a decode batch
+        # verifies every draft: more requests would fold their KV reads into
+        # the per-token cost. Two context lengths separate the two costs.
+        long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+        contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
+        query_len = 1 + self.num_speculative_steps
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            for _ in range(_PROFILE_REPLAYS):
-                yield {
-                    "num_tokens": num_tokens,
-                    "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
-                }
+            num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
+            for context_len in contexts:
+                for _ in range(_PROFILE_REPLAYS):
+                    yield {
+                        "num_tokens": num_tokens,
+                        "num_reqs": num_reqs,
+                        "context_len": context_len,
+                    }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
         def median_curve(
@@ -350,18 +502,19 @@ class AdaptiveVerificationManager:
         draft_curve = median_curve(
             (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
         )
-        verify_curve = median_curve(
-            (s.num_target_tokens, s.forward_ms) for s in samples
-        )
-        self.set_cost_curves(draft_curve, verify_curve)
+        verify_curve, kv_cost_ms_per_token = fit_verify_cost_model(samples)
+        self.set_cost_curves(draft_curve, verify_curve, kv_cost_ms_per_token)
 
     def set_cost_curves(
         self,
         draft_curve: list[tuple[int, float]],
         verify_curve: list[tuple[int, float]],
+        kv_cost_ms_per_token: float = 0.0,
     ) -> None:
-        draft_curve, verify_curve = get_tp_group().broadcast_object(
-            (draft_curve, verify_curve), src=0
+        draft_curve, verify_curve, kv_cost_ms_per_token = (
+            get_tp_group().broadcast_object(
+                (draft_curve, verify_curve, kv_cost_ms_per_token), src=0
+            )
         )
         if not draft_curve or not verify_curve:
             raise RuntimeError(
@@ -376,7 +529,12 @@ class AdaptiveVerificationManager:
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
-        logger.debug("DSpark cost tables: %s", self.cost_tables)
+        self.kv_cost_ms_per_token = kv_cost_ms_per_token
+        logger.debug(
+            "DSpark cost tables: %s, verify cost per KV token: %.3g ms",
+            self.cost_tables,
+            kv_cost_ms_per_token,
+        )
 
     def record_confidences(
         self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
@@ -387,8 +545,22 @@ class AdaptiveVerificationManager:
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
-        if resets := self._pending_resets[ready_idx]:
+        resets = self._pending_resets[ready_idx]
+        if self._undrafted is not None:
+            # A slot reset since that proposal now belongs to a new request.
+            slots = self._stale_slots[ready_idx]
+            slots = slots[~np.isin(slots, resets)]
+            self._undrafted.update(
+                self._stale_confidences[ready_idx].np,
+                self._stale_num_drafted[ready_idx].np,
+                slots,
+            )
+        if resets:
             self._stale_confidences[ready_idx].np[resets] = 1.0
+            if self._undrafted is not None:
+                self._stale_num_drafted[ready_idx].np[resets] = (
+                    self.num_speculative_steps
+                )
             resets.clear()
         # The oldest step's copy has landed: budgets read it, this step
         # overwrites the slot they were reading before.
@@ -397,41 +569,41 @@ class AdaptiveVerificationManager:
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
+        if self._early_exit is not None:
+            self._stale_num_drafted[write_idx].gpu.copy_(
+                self._early_exit.num_drafted_per_req
+            )
+            self._stale_slots[write_idx] = input_batch.idx_mapping_np.copy()
 
         current_stream = torch.accelerator.current_stream(self.req_states.device)
         self._copy_stream.wait_stream(current_stream)
         with stream(self._copy_stream, current_stream):
             write_slot.copy_to_cpu()
+            if self._early_exit is not None:
+                self._stale_num_drafted[write_idx].copy_to_cpu()
             self._copy_events[write_idx].record()
 
     def get_num_tokens(
         self,
-        num_tokens_per_req: dict[str, int],
-        draft_tokens: dict[str, list[int]],
+        scheduled_tokens: np.ndarray,
+        scheduled_drafts: np.ndarray,
+        slots: np.ndarray,
     ) -> int:
         """Token count once the draft budget is trimmed to fit.
 
         Stashes the chosen budget in `_batch_budget` for the compaction and
-        reallocation that follow in the same step.
+        reallocation that follow in the same batch order.
         """
         assert self.cost_tables is not None
-        req_ids = list(num_tokens_per_req)
-        num_reqs = len(req_ids)
-        scheduled_tokens = np.fromiter(
-            num_tokens_per_req.values(), dtype=np.int32, count=num_reqs
-        )
-        scheduled_drafts = np.fromiter(
-            (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
+        num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
-        slots = np.fromiter(
-            map(self.req_states.req_id_to_index.__getitem__, req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
+        if self._undrafted is not None:
+            stale_confidences = fill_undrafted(
+                stale_confidences,
+                self._stale_num_drafted[self._stale_idx].np[slots],
+                self._undrafted.mean(slots),
+            )
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
         valid = steps[None, :] < scheduled_drafts[:, None]
@@ -443,38 +615,72 @@ class AdaptiveVerificationManager:
         )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_sampling_requests = np.count_nonzero(
+        num_kv_tokens = (
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
-            >= self.req_states.prefill_len.np[slots]
+        )
+        num_sampling_requests = np.count_nonzero(
+            num_kv_tokens >= self.req_states.prefill_len.np[slots]
         )
         num_tokens_to_estimated_accepted_tokens = np.concatenate(
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
         costs = (
-            draft_cost_ms[len(req_ids)]
+            draft_cost_ms[num_reqs]
+            + self.kv_cost_ms_per_token * float(num_kv_tokens.sum())
             + verify_cost_ms[
                 num_non_draft_tokens_total : num_non_draft_tokens_total
                 + max_draft_budget
                 + 1
             ]
         )
-        num_drafts_per_req = {
-            req_id: int(num_drafts)
-            for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
-        }
-        num_non_draft_tokens_per_req = {
-            req_id: int(num_tokens)
-            for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
-        }
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
-        # Rank-local confidences must not select different TP execution sizes.
-        draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
-        self._batch_budget = (
-            num_drafts_per_req,
-            num_non_draft_tokens_per_req,
-            draft_budget,
+        tokens_per_ms = num_tokens_to_estimated_accepted_tokens / costs
+        draft_budget = int(np.argmax(tokens_per_ms))
+        # For draft early exit: drafting one more position costs draft_cost_ms / k
+        # (drafting time taken as linear in positions); it pays off if it adds at
+        # least that much time's worth of tokens at this step's expected rate.
+        draft_stop_threshold = float(
+            draft_cost_ms[num_reqs]
+            / self.num_speculative_steps
+            * tokens_per_ms[draft_budget]
         )
-        return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+        # Rank-local confidences must not select different TP execution sizes
+        # (nor, with draft early exit, different draft lengths).
+        draft_budget, self._draft_stop_threshold = get_tp_group().broadcast_object(
+            (draft_budget, draft_stop_threshold), src=0
+        )
+        self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
+        return num_non_draft_tokens_total + draft_budget
+
+    def refill_draft_budget(
+        self,
+        batch_desc: "BatchExecutionDescriptor",
+        dp_sync_state: "DPSyncState | None",
+        num_tokens: int,
+        *,
+        decode_graph_eligible: bool,
+    ) -> int:
+        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
+        batch_budget = self._batch_budget
+        if (
+            batch_budget is None
+            or dp_sync_state is None
+            or not decode_graph_eligible
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.max_query_len is None
+            or num_tokens >= batch_desc.num_tokens
+        ):
+            return num_tokens
+        drafts, non_drafts, budget = batch_budget
+        num_non_draft_tokens = int(non_drafts.sum())
+        budget_limit = min(
+            int(drafts.sum()),
+            self._max_total_logits - len(drafts) * self.num_bonus_tokens,
+            batch_desc.num_tokens - num_non_draft_tokens,
+        )
+        if budget_limit > budget:
+            self._batch_budget = (drafts, non_drafts, budget_limit)
+            budget = budget_limit
+        return num_non_draft_tokens + budget
 
     def compact_batch(
         self,
@@ -517,26 +723,19 @@ class AdaptiveVerificationManager:
         return num_non_draft_tokens + draft_lens_cpu, cu_num_logits_np
 
     def reallocate_drafts(
-        self, req_ids: list[str], idx_mapping: torch.Tensor
+        self, idx_mapping: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, int, AdmittedDraftCounts | None]:
         """The admitted draft counts are None unless copy_admitted_drafts_to_host
         is set and the budget binds; otherwise the host counts are already exact.
         """
         batch_budget, self._batch_budget = self._batch_budget, None
         assert batch_budget is not None
-        num_drafts_per_req, num_non_draft_tokens_per_req, draft_budget = batch_budget
+        scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
         num_reqs = idx_mapping.shape[0]
-        scheduled_drafts = np.fromiter(
-            (num_drafts_per_req[req_id] for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
-        num_non_draft_tokens = np.fromiter(
-            (num_non_draft_tokens_per_req[req_id] for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
+        if self._early_exit is not None:
+            # This step's propose reads them.
+            self._early_exit.set_stop_params(self._draft_stop_threshold, draft_budget)
 
         # Rank draft slots by survival probability and admit the best prefix.
         # capacities enters holding each request's valid draft count (the kernel
