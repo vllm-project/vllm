@@ -7,12 +7,14 @@ import time
 from typing import TYPE_CHECKING
 
 import torch
+from torch.distributed import ProcessGroup
 
 from vllm.distributed.parallel_state import get_eplb_group
 from vllm.logger import init_logger
 
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
+from .policy import PhasedEplbStats
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
 from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
 
@@ -44,7 +46,7 @@ def start_async_worker(
                 is_profile=is_profile,
             )
         except Exception as exc:
-            state.async_worker_error = exc
+            state.async_worker_fatal_error = exc
             logger.exception("async loop error (Rank %d): %s", rank, str(exc))
         finally:
             if policy_process is not None:
@@ -75,6 +77,10 @@ def run_rebalance_experts(
         eplb_stats.global_expert_load_window = (
             eplb_stats.global_expert_load_window.cpu()
         )
+        if isinstance(eplb_stats, PhasedEplbStats):
+            eplb_stats.prefill_expert_load_window = (
+                eplb_stats.prefill_expert_load_window.cpu()
+            )
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
@@ -93,12 +99,19 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
+        if not state.rearrange_event.wait_for_record(timeout=0.1):
+            continue
+        # Preserve the signal's epoch even if waiting on the device fails.
+        reset_epoch = state.rearrange_epoch
+        eplb_cpu_group = state.rearrange_cpu_group
         try:
-            if not state.rearrange_event.wait(stream=stream, timeout=0.1):
-                continue
+            state.rearrange_event.wait_on_device(stream)
             if state.async_worker_stop.is_set():
                 return
-            _transfer_cycle(state, stream, is_profile)
+            # rearrange() records the group only under fault tolerance.
+            if eplb_cpu_group is None:
+                eplb_cpu_group = get_eplb_group().cpu_group
+            _transfer_cycle(state, stream, is_profile, reset_epoch, eplb_cpu_group)
         except Exception as exc:
             if state.async_worker_stop.is_set():
                 return
@@ -106,6 +119,11 @@ def transfer_run_periodically(
                 state.parallel_config.enable_fault_tolerance
             ):
                 raise
+            # Check the epoch after the store: an FT recovery at any point
+            # since the cycle started then leaves no stale error in place.
+            state.async_worker_recoverable_error = (exc, reset_epoch)
+            if state.ft_reset_epoch != reset_epoch:
+                state.async_worker_recoverable_error = None
             # FT keeps the thread alive so EPLB can resume after a retry.
             logger.exception(
                 "async loop error (Rank %d); continuing under fault tolerance",
@@ -117,21 +135,20 @@ def _transfer_cycle(
     state: "EplbState",
     stream: torch.Stream,
     is_profile: bool,
+    reset_epoch: int,
+    eplb_cpu_group: ProcessGroup,
 ) -> None:
     """Run one rebalance pass over all model states and layers."""
-    # Snapshot the FT reset epoch. A change in this value means a fault
-    # recovery happened, and the in-flight rebalance must be abandoned.
-    reset_epoch = state.ft_reset_epoch
-
     eplb_group = get_eplb_group().device_group
-    eplb_cpu_group = get_eplb_group().cpu_group
     ep_rank = eplb_group.rank()
 
     assert state.is_async
     for model_state in state.model_states.values():
         layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
-        model_state.communicator.set_stream(stream)
+        communicator = model_state.communicator
+        assert communicator is not None
+        communicator.set_stream(stream)
         num_layers = model_state.model.num_moe_layers
 
         t_start = time.perf_counter()
@@ -179,6 +196,8 @@ def _transfer_cycle(
         # We sync the rebalanced flag across ranks before each iteration so
         # all ranks make a coordinated decision to continue or stop.
         while layer_idx < num_layers:
+            # Preserve the rearrangement epoch and group so stale work joins
+            # cancellation on its old group only while that group is current.
             if (
                 state.ft_reset_epoch != reset_epoch
                 and eplb_cpu_group is not get_eplb_group().cpu_group
@@ -229,7 +248,7 @@ def _transfer_cycle(
                 new_layer_indices=new_physical_to_logical_map[layer_idx],
                 expert_weights=model_state.model.expert_weights[layer_idx],
                 expert_weights_buffer=model_state.expert_buffer,
-                communicator=model_state.communicator,
+                communicator=communicator,
                 ep_group=eplb_group,
                 is_profile=is_profile,
                 stream=stream,

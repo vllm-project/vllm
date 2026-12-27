@@ -20,8 +20,9 @@ jobs:
           # Increasing this value ensures that changes to this workflow
           # propagate to all issues and PRs in days rather than months
           operations-per-run: 1000
+          # Process oldest first so the 10k pagination limit only skips new items
+          ascending: true
 
-          exempt-draft-pr: true
           exempt-issue-labels: 'keep-open'
           exempt-pr-labels: 'keep-open'
 

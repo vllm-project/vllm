@@ -37,6 +37,7 @@ class MLAModules:
     indexer_rotary_emb: torch.nn.Module | None = None
     g_proj: torch.nn.Module | None = None
     index_group_builder: "SparseMLAIndexGroupBuilder | None" = None
+    mla_attention_cls: type[MLAAttention] = MLAAttention
 
 
 # --8<-- [start:multi_head_latent_attention]
@@ -120,7 +121,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             self.topk_tokens = self.indexer.topk_tokens
             self.topk_indices_buffer = mla_modules.topk_indices_buffer
 
-        self.mla_attn = MLAAttention(
+        self.mla_attn = mla_modules.mla_attention_cls(
             num_heads=self.num_heads,
             scale=scale,
             qk_nope_head_dim=self.qk_nope_head_dim,

@@ -2,19 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared CPU stand-ins for the sharded-RDT tests."""
 
-import gc
-
 import torch
 
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import _RDTProducerServer
+from vllm.distributed.weight_transfer.sharded_trainer import _TrainerServer
 
 
 def patch_for_cpu(monkeypatch) -> None:
-    """Let a producer server start without a GPU or a frozen GC."""
+    """Let a producer server start without a GPU."""
     monkeypatch.setattr(
         torch.accelerator, "current_device_index", lambda *a, **kw: 0, raising=False
     )
-    monkeypatch.setattr(gc, "freeze", lambda: None)
 
 
 def make_server(cls=None, **kw) -> _RDTProducerServer:
@@ -32,12 +30,14 @@ class Server(_RDTProducerServer):
         super().__init__(**kw)
         self.outstanding: list[tuple[int, ...]] = []
 
-    def _track_free(self, flat, *key):
-        self.outstanding.append(key)
+    def bucket(self, consumer_id, seq, sync_idx):
+        (flat,) = _TrainerServer.bucket(self, consumer_id, seq, sync_idx)
+        self.outstanding.append((flat.storage_offset(), sync_idx))
+        return [flat]
 
     def free(self, n: int | None = None) -> None:
         """Ray freed the oldest `n` served buckets (all by default)."""
         n = len(self.outstanding) if n is None else n
         for key in self.outstanding[:n]:
-            self._freed_bucket(*key)
+            self.release(*key)
         del self.outstanding[:n]

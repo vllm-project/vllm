@@ -512,6 +512,32 @@ class TestEmbeddingDecodeSizeLimit:
         with pytest.raises(VLLMValidationError):
             io_cls().load_file(path)
 
+    @pytest.mark.parametrize(
+        "io_cls,parameter",
+        [
+            (ImageEmbeddingMediaIO, "image_embeds"),
+            (VideoEmbeddingMediaIO, "video_embeds"),
+        ],
+    )
+    @pytest.mark.parametrize("route", ["base64", "file"])
+    def test_media_io_rejects_oversized_numpy_header(
+        self, io_cls, parameter, route, tmp_path, small_decode_limit
+    ):
+        # A header-only payload: np.load would allocate the declared shape.
+        buffer = io.BytesIO()
+        np.lib.format.write_array_header_1_0(
+            buffer, {"descr": "<f4", "fortran_order": False, "shape": OVERSIZED_SHAPE}
+        )
+        payload = buffer.getvalue()
+
+        with pytest.raises(VLLMValidationError, match=parameter):
+            if route == "base64":
+                io_cls().load_base64("", base64.b64encode(payload).decode("utf-8"))
+            else:
+                path = tmp_path / "embeds.npy"
+                path.write_bytes(payload)
+                io_cls().load_file(path)
+
     @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
     def test_media_io_rejects_non_tensor_payload(self, io_cls, parameter):
         """These three had no `isinstance` check, so a non-tensor payload
@@ -579,13 +605,19 @@ class TestCompressedStorageLimit:
             safe_load_prompt_embeds(model_config, payload)
 
     @pytest.mark.parametrize("io_cls,parameter", EMBEDDING_MEDIA_IO)
+    @pytest.mark.parametrize("route", ["base64", "file"])
     def test_media_io_rejects_view_of_large_storage(
-        self, io_cls, parameter, compressed_decode_limit
+        self, io_cls, parameter, route, tmp_path, compressed_decode_limit
     ):
-        encoded = _view_of_large_storage().decode("utf-8")
+        encoded = _view_of_large_storage()
 
         with pytest.raises(VLLMValidationError, match=parameter):
-            io_cls().load_base64("", encoded)
+            if route == "base64":
+                io_cls().load_base64("", encoded.decode("utf-8"))
+            else:
+                path = tmp_path / "embeds.pt"
+                path.write_bytes(base64.b64decode(encoded))
+                io_cls().load_file(path)
 
     def test_deflated_tensor_within_limit_accepted(
         self, model_config, compressed_decode_limit

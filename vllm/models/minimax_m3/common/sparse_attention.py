@@ -81,6 +81,10 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
+# Transformers v5.26 renamed `minimax_m3_sparse` to `indexed_attention`
+# TODO: Delete minimax_m3_sparse once Transformers 5.26.0 is the minimum version.
+SPARSE_LAYER_TYPES = ("minimax_m3_sparse", "indexed_attention")
+
 
 def _minimax_m3_aiter_sparse_pa_requested() -> bool:
     return rocm_aiter_ops.is_enabled() and rocm_aiter_ops.is_shuffle_kv_cache_enabled()
@@ -169,7 +173,6 @@ class MiniMaxM3SparseBackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["MiniMaxM3SparseImpl"]:
-        # Concrete impl chosen by select_main_impl_cls; base for introspection.
         return MiniMaxM3SparseImpl
 
     @staticmethod
@@ -701,21 +704,3 @@ def select_main_backend_and_impl_cls(
 
         return MiniMaxM3SparseFlashInferBackend, MiniMaxM3SparseFlashInferImpl
     return MiniMaxM3SparseBackend, MiniMaxM3SparseTritonImpl
-
-
-def select_main_impl_cls(
-    *,
-    topk_blocks: int,
-    kv_cache_dtype: str,
-    num_kv_heads: int,
-    emits_sparse_block_table: bool = False,
-    use_flashinfer_msa: bool = False,
-) -> type[MiniMaxM3SparseImpl]:
-    """Backward-compatible implementation-only selector."""
-    return select_main_backend_and_impl_cls(
-        topk_blocks=topk_blocks,
-        kv_cache_dtype=kv_cache_dtype,
-        num_kv_heads=num_kv_heads,
-        emits_sparse_block_table=emits_sparse_block_table,
-        use_flashinfer_msa=use_flashinfer_msa,
-    )[1]

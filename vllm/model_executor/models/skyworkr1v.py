@@ -40,6 +40,7 @@ from .internvl import (
     BaseInternVLDummyInputsBuilder,
     BaseInternVLMultiModalProcessor,
     BaseInternVLProcessingInfo,
+    build_internvl_input_norm,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -131,6 +132,8 @@ class SkyworkR1VProcessingInfo(BaseInternVLProcessingInfo):
 class SkyworkR1VChatModel(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix=dict.fromkeys(
             [
@@ -178,6 +181,9 @@ class SkyworkR1VChatModel(
         self.ps_version = config.ps_version
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_internvl_input_norm(
+                multimodal_config.mm_device_do_normalize
+            )
             self.vision_model = self._init_vision_model(
                 config,
                 quant_config=quant_config,
@@ -284,6 +290,8 @@ class SkyworkR1VChatModel(
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        pixel_values = self.input_norm(pixel_values, dtype)
         vit_embeds = self.vision_model(pixel_values=pixel_values)
         vit_embeds = vit_embeds[:, 1:, :]
 
@@ -392,8 +400,13 @@ class SkyworkR1VChatModel(
             self.config.force_image_size or self.config.vision_config.image_size
         )
 
-        dummy_pixel_values = torch.randn(
-            total_tiles, 3, image_size, image_size, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
         )
         return EncoderCudaGraphCaptureInputs(
             values={"pixel_values_flat": dummy_pixel_values},

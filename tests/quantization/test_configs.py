@@ -19,7 +19,9 @@ MODEL_ARG_EXPTYPES = [
     (
         "vllm/Llama-2-7B-Chat-GPTQ",
         "marlin",
-        "auto_gptq" if current_platform.is_cuda_alike() else "ERROR",
+        "auto_gptq"
+        if (current_platform.is_cuda_alike() or current_platform.is_xpu())
+        else "ERROR",
     ),
     ("vllm/Llama-2-7B-Chat-GPTQ", "gptq", "auto_gptq"),
     ("vllm/Llama-2-7B-Chat-GPTQ", "awq", "ERROR"),
@@ -29,7 +31,9 @@ MODEL_ARG_EXPTYPES = [
     (
         "LnL-AI/TinyLlama-1.1B-Chat-v1.0-GPTQ-4bit",
         "marlin",
-        "auto_gptq" if current_platform.is_cuda_alike() else "ERROR",
+        "auto_gptq"
+        if (current_platform.is_cuda_alike() or current_platform.is_xpu())
+        else "ERROR",
     ),
     ("LnL-AI/TinyLlama-1.1B-Chat-v1.0-GPTQ-4bit", "gptq", "auto_gptq"),
     ("LnL-AI/TinyLlama-1.1B-Chat-v1.0-GPTQ-4bit", "awq", "ERROR"),
@@ -45,7 +49,9 @@ MODEL_ARG_EXPTYPES = [
     (
         "vllm/OpenHermes-2.5-Mistral-7B-AWQ",
         "marlin",
-        "auto_awq" if current_platform.is_cuda_alike() else "ERROR",
+        "auto_awq"
+        if (current_platform.is_cuda_alike() or current_platform.is_xpu())
+        else "ERROR",
     ),
     ("vllm/OpenHermes-2.5-Mistral-7B-AWQ", "gptq", "ERROR"),
 ]
