@@ -276,6 +276,8 @@ class CacheConfig:
     scales per 16 values by minimizing squared reconstruction error.
     "nvfp4_swa_fp8" and "nvfp4_4over6_swa_fp8" store full-attention layers in
     "nvfp4" / "nvfp4_4over6" and sliding-window layers in "fp8".
+    On dense MLA models, "nvfp4" stores the latent as NVFP4 and the RoPE dims as
+    fp8 (FLASHINFER_MLA on SM100/SM103).
     """
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
@@ -429,6 +431,18 @@ class CacheConfig:
     exports it to another process, each segment is backed by a single physical
     allocation; connectors declare this by overriding
     `KVConnectorBase_V1.kv_cache_access`."""
+
+    kv_cache_host_pinned: bool = False
+    """Back the KV cache with host-pinned memory instead of device memory.
+    Integrated (unified-memory) GPUs only, such as GB10 / DGX Spark or Thor, and
+    refused elsewhere: on those parts device allocations cannot be registered
+    for RDMA (no GPUDirect RDMA, no dma-buf) while host-pinned memory can. With
+    the NIXL connector the KV cache is then registered as DRAM and transferred
+    zero-copy, without the staging copy through a host bounce buffer.
+    The memory is THP-backed and registered with cudaHostRegister, which the
+    GPU caches in L2 on parts with sysmem full coherency, so prefill attention
+    and decode over shared prefixes run at device speed. Not supported with
+    sleep mode."""
 
     kv_offloading_size: float | None = None
     """Size of the KV cache offloading buffer in GiB. When TP > 1, this is

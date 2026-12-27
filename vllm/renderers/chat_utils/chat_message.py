@@ -603,6 +603,22 @@ def _strip_claude_code_billing_header(
     return out
 
 
+def _copy_tool_calls(tool_calls: Iterable[Any]) -> list[Any]:
+    """Copy assistant `tool_calls` entries and their `function` dicts.
+
+    `_postprocess_messages` decodes each `function["arguments"]` JSON string
+    into a dict (or `{}` on malformed/non-object JSON) for Jinja chat
+    templates. Copying the outer entries and `function` dicts prevents that
+    postprocessing from mutating the caller's input `messages` in place.
+    """
+    return [
+        {**item, "function": dict(item["function"])}
+        if isinstance(item, dict) and isinstance(item.get("function"), dict)
+        else item
+        for item in tool_calls
+    ]
+
+
 def parse_chat_message_content(
     message: ChatCompletionMessageParam,
     mm_tracker: BaseMultiModalItemTracker,
@@ -660,7 +676,7 @@ def parse_chat_message_content(
             # It's needed only if downstream code doesn't strictly
             # follow the OpenAI spec.
             if "tool_calls" in parsed_msg and parsed_msg["tool_calls"] is not None:
-                result_msg["tool_calls"] = list(parsed_msg["tool_calls"])
+                result_msg["tool_calls"] = _copy_tool_calls(parsed_msg["tool_calls"])
             # Include reasoning if present for interleaved thinking.
             if reasoning is not None:
                 result_msg["reasoning"] = cast(str, reasoning)

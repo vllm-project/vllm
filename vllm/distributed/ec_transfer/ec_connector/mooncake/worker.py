@@ -45,12 +45,12 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
     ConsumerReservationManager,
     ConsumerReservationState,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import (
+    build_embedding_namespace,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     MooncakeTransfer,
     ensure_mooncake_available,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    build_embedding_namespace,
 )
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip
@@ -62,9 +62,7 @@ _T = TypeVar("_T")
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from ..mooncake_store_embedding.backend import (
-        MooncakeEmbeddingStoreBackend,
-    )
+    from .store.backend import MooncakeEmbeddingStoreBackend
 
 _RESERVATION_REFRESH_SECONDS = _RESERVATION_TTL_SECONDS / 2
 _MAX_CANCELLED_TRANSFER_IDS = 1 << 16
@@ -200,12 +198,8 @@ class ECMooncakeWorker:
 
     def start_services(self) -> None:
         if self._store_config is not None and self._output_store is None:
-            from ..mooncake_store_embedding.backend import (
-                MooncakeEmbeddingStoreBackend,
-            )
-            from ..mooncake_store_embedding.store_client import (
-                create_mooncake_embedding_store_client,
-            )
+            from .store.backend import MooncakeEmbeddingStoreBackend
+            from .store.store_client import create_mooncake_embedding_store_client
 
             namespace, max_items, max_bytes, read_bytes = self._store_config
             self._output_store = MooncakeEmbeddingStoreBackend(
@@ -634,7 +628,7 @@ class ECMooncakeWorker:
                 if not spec.local:
                     # The spec's id is one shard's; cancel by transfer.
                     self._reservations.cancel(spec.transfer_id, "")
-                self._completed_loads.add(spec.mm_hash)
+                self._completed_loads.add(spec.transfer_id)
                 continue
             if spec.local:
                 tensor = self._consumer_memory.take_resident(
@@ -648,10 +642,21 @@ class ECMooncakeWorker:
                     logger.warning("EC Mooncake pushed load failed: %s", e)
                     tensor = None
             if tensor is None:
-                self._failed_loads.add(spec.mm_hash)
+                self._failed_loads.add(spec.transfer_id)
             else:
                 encoder_cache[spec.mm_hash] = tensor
-                self._completed_loads.add(spec.mm_hash)
+                self._completed_loads.add(spec.transfer_id)
+
+        # After the loads, so one dispatched before the finish is dropped too.
+        dropped = []
+        for mm_hash in metadata.dropped:
+            tensor = encoder_cache.get(mm_hash)
+            resident = self._consumer_memory.resident_tensor(mm_hash)
+            if tensor is not None and tensor is resident:
+                del encoder_cache[mm_hash]
+                dropped.append(mm_hash)
+        if dropped:
+            self._reservations.retire_stale(encoder_cache, dropped)
 
     def _push_batch(self, pushes: list[ProducerPushRecord]) -> None:
         started_at = time.monotonic()
