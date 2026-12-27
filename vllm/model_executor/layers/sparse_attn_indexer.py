@@ -860,6 +860,11 @@ def sparse_attn_indexer(
         prefill_chunks = prefill_metadata.chunks
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
+        prefill_heads = getattr(
+            forward_context.no_compile_layers.get(k_cache_prefix),
+            "prefill_mqa_heads",
+            None,
+        )
         indices = prefill_metadata.shardq_gather_indices
         if dcp_world_size > 1 and (
             dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
@@ -1083,8 +1088,16 @@ def sparse_attn_indexer(
                             logits_dtype,
                         )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        q_rows = q_slice_cast[rows]
+                        # Only long KV spans amortize copying the unpadded
+                        # columns into contiguous DeepGEMM inputs.
+                        if prefill_heads is not None and chunk.max_seqlen_k >= 32768:
+                            q_rows = q_rows[:, :prefill_heads].contiguous()
+                            chunk_weights = chunk_weights[
+                                :, :prefill_heads
+                            ].contiguous()
                         logits = fp8_fp4_mqa_logits(
-                            (q_slice_cast[rows], q_scale_rows),
+                            (q_rows, q_scale_rows),
                             (k_quant_cast, k_scale_cast),
                             chunk_weights,
                             cu_seqlen_ks[rows],
