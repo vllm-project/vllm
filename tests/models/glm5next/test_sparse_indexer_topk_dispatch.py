@@ -109,6 +109,8 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
     subsequent decode step of SparseAttnIndexerKpool does not grow a locked
     workspace when decode_rows * max_pool_len * 4 exceeds the prefill gather
     workspace."""
+    pytest.importorskip("aiter")
+
     from types import SimpleNamespace
 
     from transformers import Glm5NextTextConfig
