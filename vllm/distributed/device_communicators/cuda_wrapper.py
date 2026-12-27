@@ -167,6 +167,7 @@ class CudaRTLibrary:
     def CUDART_CHECK(self, result: cudaError_t) -> None:
         if result != 0:
             error_str = self.cudaGetErrorString(result)
+            self.cudaGetLastError()  # Reported here, not by the next torch op.
             raise RuntimeError(f"CUDART error: {error_str}")
 
     def cudaGetErrorString(self, error: cudaError_t) -> str:
