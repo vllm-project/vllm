@@ -192,6 +192,7 @@ class MyConfig(PreTrainedConfig):
 
 - `base_model_tp_plan` is a `dict` that maps fully qualified layer name patterns to tensor parallel styles (currently only `"colwise"` and `"rowwise"` are supported).
     - vLLM infers the tensor parallel style of standard attention (`q`/`k`/`v`/`o_proj`) and gated-MLP/experts (`gate`/`up`/`down_proj`) projections if it can fuse them, so these may not need to be listed. `base_model_tp_plan` is only _required_ for layers that do not follow these patterns; any linear that is neither fused nor named in the plan is replicated.
+    - If vLLM fuses projections but cannot find the output projection that consumes them, or q/k/v are viewed with a fixed head count instead of `-1`, it only shards them if the plan makes all of them `"colwise"`, and replicates them otherwise.
 - `base_model_pp_plan` is a `dict` that maps direct child layer names to `tuple`s of `list`s of `str`s:
     - You only need to do this for layers which are not present on all pipeline stages
     - vLLM assumes that there will be only one `nn.ModuleList`, which is distributed across the pipeline stages
@@ -385,7 +386,6 @@ th {
 | `AfmoeForCausalLM` | Afmoe | TBA | ✅︎ | ✅︎ |
 | `AliceAIForCausalLM` | AliceAI | `yandex/AliceAI-Foundation-80B-A3B-Base` | ✅︎ | |
 | `ApertusForCausalLM` | Apertus | `swiss-ai/Apertus-8B-2509`, `swiss-ai/Apertus-70B-Instruct-2509`, etc. | ✅︎ | ✅︎ |
-| `BailingMoeForCausalLM` | Ling | `inclusionAI/Ling-lite-1.5`, `inclusionAI/Ling-plus`, etc. | ✅︎ | ✅︎ |
 | `BailingMoeV2ForCausalLM` | Ling | `inclusionAI/Ling-mini-2.0`, etc. | ✅︎ | ✅︎ |
 | `BailingMoeV2_5ForCausalLM` | Ling | `inclusionAI/Ling-2.5-1T`, `inclusionAI/Ring-2.5-1T` | | ✅︎ |
 | `BailingMoeV3ForCausalLM` | Ling | `inclusionAI/Ling-3.0-flash` | | ✅︎ |
@@ -403,6 +403,8 @@ th {
 | `DomynEdgeForCausalLM` | Domyn Edge | `domyn/Domyn-Edge-Base`, `domyn/Domyn-Edge-SFT`, etc. | | |
 | `DoryForCausalLM` | Dory | `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | | |
 | `DotsOCRForCausalLM` | [dots_ocr](../usage/troubleshooting.md#gpu-cpu-synchronization-errors) | `rednote-hilab/dots.ocr` | ✅︎ | ✅︎ |
+| `EkaV1ForCausalLM` | EKA-1 | `soketlabs/EKA-1`, etc. | | ✅︎ |
+| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo`, `Amazon-FMR/Ergo-mxfp8`, `Amazon-FMR/Ergo-bf16`, `nvidia/Amazon-FMR-Ergo-NVFP4` | | |
 | `Ernie4_5_MoeForCausalLM` | Ernie4.5MoE | `baidu/ERNIE-4.5-21B-A3B-PT`, `baidu/ERNIE-4.5-300B-A47B-PT`, etc. | ✅︎ | ✅︎ |
 | `ExaoneMoeForCausalLM` | K-EXAONE, K-EXAONE-2 | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`, etc. | | |
 | `Exaone4ForCausalLM` | EXAONE-4 | `LGAI-EXAONE/EXAONE-4.0-32B`, etc. | ✅︎ | ✅︎ |
@@ -433,11 +435,12 @@ th {
 | `IQuestLoopCoderForCausalLM` | IQuestLoopCoderV1 | `IQuestLab/IQuest-Coder-V1-40B-Loop-Instruct`, etc. | | |
 | `K2HorizonForCausalLM` | K2-Horizon | `IFM/K2-Horizon-7B`, `IFM/K2-Horizon-375B` | | ✅︎ |
 | `KimiLinearForCausalLM` | Kimi-Linear-48B-A3B-Base, Kimi-Linear-48B-A3B-Instruct | `moonshotai/Kimi-Linear-48B-A3B-Base`, `moonshotai/Kimi-Linear-48B-A3B-Instruct` | | ✅︎ |
+| `LaraMiniForCausalLM` | Lara Mini | `translated/Lara-4-Mini-Base` | ✅︎ | ✅︎ |
 | `Lfm2ForCausalLM` | LFM2 | `LiquidAI/LFM2-1.2B`, `LiquidAI/LFM2-700M`, `LiquidAI/LFM2-350M`, etc. | ✅︎ | ✅︎ |
 | `Lfm2MoeForCausalLM` | LFM2MoE | `LiquidAI/LFM2-8B-A1B-preview`, etc. | ✅︎ | ✅︎ |
 | `Lfm3ForCausalLM` | LFM3 | `LiquidAI/LFM3-1.7B`, `LiquidAI/LFM3-1.7B-Base`, etc. | ✅︎ | ✅︎ |
 | `LongcatFlashForCausalLM` | LongCat-Flash | `meituan-longcat/LongCat-Flash-Chat`, `meituan-longcat/LongCat-Flash-Chat-FP8` | ✅︎ | ✅︎ |
-| `Mamba2ForCausalLM` | Mamba2 | `mistralai/Mamba-Codestral-7B-v0.1`, etc. | | ✅︎ |
+| `Mamba2ForCausalLM` | Mamba2 | `mistralai/Mamba-Codestral-7B-v0.1`, etc. | | |
 | `MiMoForCausalLM` | MiMo | `XiaomiMiMo/MiMo-7B-RL`, etc. | ✅︎ | ✅︎ |
 | `MiMoV2FlashForCausalLM` | MiMoV2Flash | `XiaomiMiMo/MiMo-V2-Flash`, etc. | | ✅︎ |
 | `MiMoV2ForCausalLM` | MiMoV2Pro | `XiaomiMiMo/MiMo-V2.5-Pro`, etc. | | ✅︎ |
@@ -450,6 +453,7 @@ th {
 | `MistralLarge3ForCausalLM` | Mistral-Large-3-675B-Base-2512, Mistral-Large-3-675B-Instruct-2512 | `mistralai/Mistral-Large-3-675B-Base-2512`, `mistralai/Mistral-Large-3-675B-Instruct-2512`, etc. | ✅︎ | ✅︎ |
 | `MixtralForCausalLM` | Mixtral-8x7B, Mixtral-8x7B-Instruct | `mistralai/Mixtral-8x7B-v0.1`, `mistralai/Mixtral-8x7B-Instruct-v0.1`, `mistral-community/Mixtral-8x22B-v0.1`, etc. | ✅︎ | ✅︎ |
 | `NemotronForCausalLM` | Nemotron-3, Nemotron-4, Minitron | `nvidia/Minitron-8B-Base`, `mgoin/Nemotron-4-340B-Base-hf-FP8`, etc. | ✅︎ | ✅︎ |
+| `NemotronForDecision` | [Ministral 3 decision model](structured_decisions_models.md#nemotronfordecision) | | | |
 | `NemotronHForCausalLM` | Nemotron-H | `nvidia/Nemotron-H-8B-Base-8K`, `nvidia/Nemotron-H-47B-Base-8K`, `nvidia/Nemotron-H-56B-Base-8K`, etc. | ✅︎ | ✅︎ |
 | `NemotronLabsDiffusionModel`, `NemotronLabsDiffusionForCausalLM` | Nemotron Labs Diffusion | `nvidia/Nemotron-Labs-Diffusion-3B`, `nvidia/Nemotron-Labs-Diffusion-8B` | | |
 | `OlmoHybridForCausalLM` | OLMo Hybrid | `allenai/Olmo-Hybrid-7B` | ✅︎ | ✅︎ |
@@ -458,7 +462,6 @@ th {
 | `PanguEmbeddedForCausalLM` | openPangu-Embedded-7B | `FreedomIntelligence/openPangu-Embedded-7B-V1.1` | ✅︎ | ✅︎ |
 | `PanguProMoEV2ForCausalLM` | openpangu-pro-moe-v2 | | ✅︎ | ✅︎ |
 | `PanguUltraMoEForCausalLM` | openpangu-ultra-moe-718b-model | `FreedomIntelligence/openPangu-Ultra-MoE-718B-V1.1` | ✅︎ | ✅︎ |
-| `Param2MoEForCausalLM` | param2moe | `bharatgenai/Param2-17B-A2.4B-Thinking`, etc. | ✅︎ | ✅︎ |
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | `microsoft/Phi-3.5-MoE-instruct`, etc. | ✅︎ | ✅︎ |
 | `Plamo3ForCausalLM` | PLaMo3 | `pfnet/plamo-3-nict-2b-base`, `pfnet/plamo-3-nict-8b-base`, etc. | ✅ | ✅︎ |
 | `Qwen3ForCausalLM` | Qwen3 | `Qwen/Qwen3-8B`, etc. | ✅︎ | ✅︎ |
@@ -470,7 +473,7 @@ th {
 | `Step1ForCausalLM` | Step-Audio | `stepfun-ai/Step-Audio-EditX`, etc. | ✅︎ | ✅︎ |
 | `Step3p5ForCausalLM` | Step-3.5-flash | `stepfun-ai/Step-3.5-Flash`, etc. | | ✅︎ |
 | `Zamba2ForCausalLM` | Zamba2 | `Zyphra/Zamba2-7B-instruct`, `Zyphra/Zamba2-2.7B-instruct`, `Zyphra/Zamba2-1.2B-instruct`, etc. | | |
-| `ZayaForCausalLM` | ZAYA1 | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, etc. | | |
+| `ZayaForCausalLM` | ZAYA1, ZAYA1.5 Diffusion ([single- and double-forward drafting](../features/speculative_decoding/single_forward.md)) | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, `Zyphra/ZAYA1.5-8B-Diffusion`, etc. | | |
 
 Some models are supported only via the [Transformers modeling backend](#transformers). The purpose of the table below is to acknowledge models which we officially support in this way. The logs will say that the Transformers modeling backend is being used, and you will see no warning that this is fallback behaviour. This means that, if you have issues with any of the models listed below, please [make an issue](https://github.com/vllm-project/vllm/issues/new/choose) and we'll do our best to fix it!
 
@@ -501,6 +504,7 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 | `Olmo2ForCausalLM` | OLMo2 | `allenai/OLMo-2-0425-1B`, etc. | ✅︎ | ✅︎ |
 | `Olmo3ForCausalLM` | OLMo3 | `allenai/Olmo-3-7B-Instruct`, `allenai/Olmo-3-32B-Think`, etc. | ✅︎ | ✅︎ |
 | `OlmoeForCausalLM` | OLMoE | `allenai/OLMoE-1B-7B-0924`, `allenai/OLMoE-1B-7B-0924-Instruct`, etc. | ✅︎ | ✅︎ |
+| `Param2MoEForCausalLM` | Param2 | `bharatgenai/Param2-17B-A2.4B-Thinking`, etc. | ✅︎ | ✅︎ |
 | `PhiForCausalLM` | Phi | `microsoft/phi-1_5`, `microsoft/phi-2`, etc. | ✅︎ | ✅︎ |
 | `Phi3ForCausalLM` | Phi-4, Phi-3 | `microsoft/Phi-4-mini-instruct`, `microsoft/Phi-4`, `microsoft/Phi-3-mini-4k-instruct`, `microsoft/Phi-3-mini-128k-instruct`, `microsoft/Phi-3-medium-128k-instruct`, etc. | ✅︎ | ✅︎ |
 | `Qwen2ForCausalLM` | QwQ, Qwen2 | `Qwen/QwQ-32B-Preview`, `Qwen/Qwen2-7B-Instruct`, `Qwen/Qwen2-7B`, etc. | ✅︎ | ✅︎ |
@@ -522,6 +526,21 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
+
+!!! note
+    On ROCm with tensor and expert parallelism, `ErgoForCausalLM` steps of at least
+    `VLLM_RESIDUAL_SP_MIN_TOKENS` tokens shard the residual stream by token. On those
+    steps, `--kernel-config '{"amd_kernels": {"ergo_fused_ep_prefill": true}}'` runs the
+    MoE as `amd_kernels` fused expert parallelism (BF16 combine) with the shared expert
+    replicated on every rank, so the MoE block needs no TP collective. Per-GPU memory
+    at TP8: about 0.5 GiB for the fused-EP pool, plus about 15.8 GiB for the BF16
+    shared-expert copy, or about 8.1 GiB with `"ergo_fused_ep_shared_mxfp8": true`
+    (preshuffled MXFP8 weights and activations, CDNA4+ only, off by default).
+    A step replayed from a CUDA graph takes the path chosen for the graph's captured
+    size: a step below `VLLM_RESIDUAL_SP_MIN_TOKENS` that is padded up to a captured
+    size at or above it runs sharded.
+    `kernel_config.amd_kernels.ergo_prefill_fp8kv_max_query_len` sets the largest
+    `max_seqlen_q` served by `attn_prefill_fp8kv` (default `4096`).
 
 ## List of Multimodal Language Models
 
@@ -558,6 +577,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 
 | Architecture | Models | Inputs | Example HF Models | [LoRA](../features/lora.md) | [PP](../serving/parallelism_scaling.md) |
 | ------------ | ------ | ------ | ----------------- | -------------------- | ------------------------- |
+| `Alpamayo2Edge` | Alpamayo 2 Edge (reasoning model) | T + I<sup>E+</sup> | `nvidia/Alpamayo2-Edge` | | ✅︎ |
 | `Alpamayo2Super` | Alpamayo 2 Super (reasoning model) | T + I<sup>E+</sup> | `nvidia/Alpamayo2-Super` | | ✅︎ |
 | `AudioFlamingo3ForConditionalGeneration` | AudioFlamingo3 | T + A | `nvidia/audio-flamingo-3-hf`, `nvidia/music-flamingo-hf` | ✅︎ | ✅︎ |
 | `BagelForConditionalGeneration` | BAGEL | T + I<sup>+</sup> | `ByteDance-Seed/BAGEL-7B-MoT` | ✅︎ | ✅︎ |
@@ -582,7 +602,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `GLM4VForCausalLM`<sup>^</sup> | GLM-4V | T + I | `zai-org/glm-4v-9b`, `zai-org/cogagent-9b-20241220`, etc. | ✅︎ | ✅︎ |
 | `Glm4vForConditionalGeneration` | GLM-4.1V-Thinking | T + I<sup>E+</sup> + V<sup>E+</sup> | `zai-org/GLM-4.1V-9B-Thinking`, etc. | ✅︎ | ✅︎ |
 | `Glm4vMoeForConditionalGeneration` | GLM-4.5V | T + I<sup>E+</sup> + V<sup>E+</sup> | `zai-org/GLM-4.5V`, etc. | ✅︎ | ✅︎ |
-| `Glm5NextForConditionalGeneration` | [GLM-5.3-Flash](../features/multimodal_inputs.md#glm-53-flash) (Rust frontend) | T + I + V | `zai-org/GLM-5.3-Flash` | ✅︎ | ✅︎ |
+| `Glm5NextForConditionalGeneration` | [GLM-5.3-Flash](../features/multimodal_inputs.md#glm-53-flash) (Rust frontend) | T + I + V | `zai-org/GLM-5.3-Flash` | ✅︎ | |
 | `GlmOcrForConditionalGeneration` | GLM-OCR | T + I<sup>E+</sup> | `zai-org/GLM-OCR`, etc. | ✅︎ | ✅︎ |
 | `Granite4VisionForConditionalGeneration` | Granite 4 Vision | T + I<sup>E+</sup> | `ibm-granite/granite-4.1-3b-vision`, etc. | ✅︎ | ✅︎ |
 | `GraniteSpeechForConditionalGeneration` | Granite Speech | T + A | `ibm-granite/granite-speech-3.3-8b` | ✅︎ | ✅︎ |
@@ -603,7 +623,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `InternVLForConditionalGeneration` | InternVL 3.0 (HF format) | T + I<sup>E+</sup> + V<sup>E+</sup> | `OpenGVLab/InternVL3-1B-hf`, etc. | ✅︎ | ✅︎ |
 | `KananaVForConditionalGeneration` | Kanana-V | T + I<sup>+</sup> | `kakaocorp/kanana-1.5-v-3b-instruct`, etc. | | ✅︎ |
 | `KimiAudioForConditionalGeneration` | Kimi-Audio | T + A<sup>+</sup> | `moonshotai/Kimi-Audio-7B-Instruct` | | ✅︎ |
-| `KimiK25ForConditionalGeneration` | Kimi-K2.5 | T + I<sup>+</sup> | `moonshotai/Kimi-K2.5` | | ✅︎ |
+| `KimiK25ForConditionalGeneration` | Kimi-K2.5, Kimi-K2.6 | T + I<sup>+</sup> | `moonshotai/Kimi-K2.5`, `moonshotai/Kimi-K2.6` | ✅︎ | ✅︎ |
 | `KimiK3ForConditionalGeneration` | Kimi-K3 | T + I<sup>+</sup> | `moonshotai/Kimi-K3` | | ✅︎ |
 | `KimiK31ForConditionalGeneration` | Kimi-K3.1 | T + I<sup>+</sup> | `moonshotai/Kimi-K3.1` | | ✅︎ |
 | `KimiVLForConditionalGeneration` | Kimi-VL-A3B-Instruct, Kimi-VL-A3B-Thinking | T + I<sup>+</sup> | `moonshotai/Kimi-VL-A3B-Instruct`, `moonshotai/Kimi-VL-A3B-Thinking` | | ✅︎ |
@@ -611,7 +631,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `Lfm2VlForConditionalGeneration` | LFM2-VL | T + I<sup>+</sup> | `LiquidAI/LFM2-VL-450M`, `LiquidAI/LFM2-VL-3B`, `LiquidAI/LFM2-VL-8B-A1B`, etc. | ✅︎ | ✅︎ |
 | `Lfm3AudioForConditionalGeneration` | LFM3-Audio | T + A<sup>E+</sup> | `LiquidAI/LFM3-Audio-2B`, etc. | | ✅︎ |
 | `Lfm3OmniForConditionalGeneration` | LFM3-Omni | T + I<sup>E+</sup> + V<sup>E+</sup> + A<sup>E+</sup> | `LiquidAI/LFM3-Omni-2B` | | ✅︎ |
-| `Lfm3VlForConditionalGeneration` | LFM3-VL | T + I<sup>E+</sup> + V<sup>E+</sup> | `LiquidAI/LFM3-VL-2B` | | ✅︎ |
+| `Lfm3VlForConditionalGeneration` | LFM3-VL | T + I<sup>E+</sup> + V<sup>E+</sup> | `LiquidAI/LFM3-VL-2B` | ✅︎ | ✅︎ |
 | `Llama4ForConditionalGeneration` | Llama 4 | T + I<sup>+</sup> | `meta-llama/Llama-4-Scout-17B-16E-Instruct`, `meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8`, `meta-llama/Llama-4-Maverick-17B-128E-Instruct`, etc. | ✅︎ | ✅︎ |
 | `Llama_Nemotron_Nano_VL` | Llama Nemotron Nano VL | T + I<sup>E+</sup> | `nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1` | ✅︎ | ✅︎ |
 | `LlavaForConditionalGeneration` | LLaVA-1.5, Pixtral (HF Transformers) | T + I<sup>E+</sup> | `llava-hf/llava-1.5-7b-hf`, `mistral-community/pixtral-12b`, etc. | ✅︎ | ✅︎ |
@@ -626,7 +646,9 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | T + I<sup>+</sup> + V<sup>+</sup> | `MiniMaxAI/MiniMax-M3`, `MiniMaxAI/MiniMax-M3-MXFP8`, etc. | | ✅︎ |
 | `Mistral3ForConditionalGeneration` | Mistral3 (HF Transformers) | T + I<sup>+</sup> | `mistralai/Mistral-Small-3.1-24B-Instruct-2503`, etc. | ✅︎ | ✅︎ |
 | `MolmoForCausalLM` | Molmo | T + I<sup>+</sup> | `allenai/Molmo-7B-D-0924`, `allenai/Molmo-7B-O-0924`, etc. | ✅︎ | ✅︎ |
+| `Mistral5ForConditionalGeneration` | Mistral 5 NemoChonk (Nano, Flash) | T + I<sup>+</sup> | `mistralai/NemoChonk-Nano-95B-A7B-Preview`, `mistralai/NemoChonk-Flash-422B-A24B-Preview` | | ✅︎ |
 | `Molmo2ForConditionalGeneration` | Molmo2 | T + I<sup>+</sup> / V | `allenai/Molmo2-4B`, `allenai/Molmo2-8B`, `allenai/Molmo2-O-7B`, `allenai/MolmoWeb-4B`<sup>^</sup>, `allenai/MolmoWeb-8B`<sup>^</sup> | ✅︎ | ✅︎ |
+| `Molmo3ForConditionalGeneration` | Molmo3 | T + I<sup>+</sup> / V | `allenai/Molmo3-4B` | ✅︎ | ✅︎ |
 | `MossAudioModel` | MOSS-Audio | T + A<sup>+</sup> | `OpenMOSS-Team/MOSS-Audio-4B-Instruct`, `OpenMOSS-Team/MOSS-Audio-4B-Thinking`, `OpenMOSS-Team/MOSS-Audio-8B-Instruct`, `OpenMOSS-Team/MOSS-Audio-8B-Thinking` | ✅︎ | ✅︎ |
 | `MossTranscribeDiarizeForConditionalGeneration` | MOSS-Transcribe-Diarize | T + A | `OpenMOSS-Team/MOSS-Transcribe-Diarize` | | ✅︎ |
 | `Moondream3ForCausalLM` | Moondream3 | T + I | `moondream/moondream3-preview` | | ✅︎ |
@@ -639,14 +661,14 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `NVLM_D_Model` | NVLM-D 1.0 | T + I<sup>+</sup> | `nvidia/NVLM-D-72B`, etc. | | ✅︎ |
 | `OpenCUAForConditionalGeneration` | OpenCUA-7B | T + I<sup>E+</sup> | `xlangai/OpenCUA-7B` | ✅︎ | ✅︎ |
 | `OpenVLAForActionPrediction` | OpenVLA | T + I | `openvla/openvla-7b` | | ✅︎ |
-| `Ovis` | Ovis2, Ovis1.6 | T + I<sup>+</sup> | `AIDC-AI/Ovis2-1B`, `AIDC-AI/Ovis1.6-Llama3.2-3B`, etc. | | ✅︎ |
-| `Ovis2_5` | Ovis2.5 | T + I<sup>+</sup> + V | `AIDC-AI/Ovis2.5-9B`, etc. | | |
-| `Ovis2_6ForCausalLM` | Ovis2.6 | T + I<sup>+</sup> + V | `AIDC-AI/Ovis2.6-2B`, etc. | | |
-| `Ovis2_6_MoeForCausalLM` | Ovis2.6 | T + I<sup>+</sup> + V | `AIDC-AI/Ovis2.6-30B-A3B`, etc. | | |
+| `Ovis` | Ovis2, Ovis1.6 | T + I<sup>+</sup> | `ATH-MaaS/Ovis2-1B`, `ATH-MaaS/Ovis1.6-Llama3.2-3B`, etc. | | ✅︎ |
+| `Ovis2_5` | Ovis2.5 | T + I<sup>+</sup> + V | `ATH-MaaS/Ovis2.5-9B`, etc. | | |
+| `Ovis2_6ForCausalLM` | Ovis2.6 | T + I<sup>+</sup> + V | `ATH-MaaS/OvisOCR` | | |
+| `Ovis2_6_MoeForCausalLM` | Ovis2.6 | T + I<sup>+</sup> + V | `ATH-MaaS/Ovis2.6-30B-A3B`, etc. | | |
 | `PaddleOCRVLForConditionalGeneration` | [Paddle-OCR](https://recipes.vllm.ai/PaddlePaddle/PaddleOCR-VL) | T + I<sup>+</sup> | `PaddlePaddle/PaddleOCR-VL`, etc. | ✅︎ | |
 | `PaliGemmaForConditionalGeneration` | PaliGemma, PaliGemma 2 | T + I<sup>E</sup> | `google/paligemma-3b-pt-224`, `google/paligemma-3b-mix-224`, `google/paligemma2-3b-ft-docci-448`, etc. | ✅︎ | ✅︎ |
 | `Phi3VForCausalLM` | Phi-3-Vision, Phi-3.5-Vision | T + I<sup>E+</sup> | `microsoft/Phi-3-vision-128k-instruct`, `microsoft/Phi-3.5-vision-instruct`, etc. | | ✅︎ |
-| `Phi4MMForCausalLM` | Phi-4-multimodal | T + I<sup>+</sup> / T + A<sup>+</sup> / I<sup>+</sup> + A<sup>+</sup> | `microsoft/Phi-4-multimodal-instruct`, etc. | ✅︎ | ✅︎ |
+| `Phi4MMForCausalLM` | Phi-4-multimodal | T + I<sup>+</sup> / T + A<sup>+</sup> / I<sup>+</sup> + A<sup>+</sup> | `microsoft/Phi-4-multimodal-instruct`, etc. | ✅︎ | |
 | `Phi4ForCausalLMV` | Phi-4-reasoning-vision | T + I<sup>+</sup> | `microsoft/Phi-4-reasoning-vision-15B`, etc. | | ✅︎ |
 | `PixtralForConditionalGeneration` | Ministral 3 (Mistral format), Mistral 3 (Mistral format), Mistral Large 3 (Mistral format), Pixtral (Mistral format) | T + I<sup>+</sup> | `mistralai/Ministral-3-3B-Instruct-2512`, `mistralai/Mistral-Small-3.1-24B-Instruct-2503`, `mistralai/Mistral-Large-3-675B-Instruct-2512` `mistralai/Pixtral-12B-2409` etc. | ✅︎ | ✅︎ |
 | `QianfanOCRForConditionalGeneration` | QianfanOCR | T + I<sup>E+</sup> | `baidu/Qianfan-OCR`, etc. | ✅︎ | ✅︎ |
@@ -660,6 +682,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `Qwen3VLMoeForConditionalGeneration` <sup>Q</sup> | Qwen3-VL-MOE | T + I<sup>E+</sup> + V<sup>E+</sup> | `Qwen/Qwen3-VL-30B-A3B-Instruct`, etc. | ✅︎ | ✅︎ |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | Qwen3-Omni | T + I<sup>E+</sup> + V<sup>E+</sup> + A<sup>+</sup> | `Qwen/Qwen3-Omni-30B-A3B-Instruct`, `Qwen/Qwen3-Omni-30B-A3B-Thinking` | ✅︎ | ✅︎ |
 | `Qwen3ASRForConditionalGeneration` | Qwen3-ASR | T + A<sup>+</sup> | `Qwen/Qwen3-ASR-1.7B` | ✅︎ | ✅︎ |
+| `Qwen4MoeForConditionalGeneration` | [Qwen4](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) | T + I<sup>+</sup> + V<sup>+</sup> | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8` | | |
 | `RForConditionalGeneration` | R-VL-4B | T + I<sup>E+</sup> | `YannQi/R-4B` | | ✅︎ |
 | `SkyworkR1VChatModel` | Skywork-R1V-38B | T + I | `Skywork/Skywork-R1V-38B` | | ✅︎ |
 | `SmolVLMForConditionalGeneration` | SmolVLM2 | T + I | `SmolVLM2-2.2B-Instruct` | ✅︎ | |
@@ -694,6 +717,10 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
     `HYV4FlashForConditionalGeneration`, which vLLM maps to
     `HYV4FlashVLForConditionalGeneration`.
 
+    On compute capability 12 (RTX 50, RTX PRO Blackwell, DGX Spark), attention
+    runs through FlashInfer's SM120 sparse MLA kernels with the `fp8_ds_mla` KV
+    cache. Expert weights may be blockwise FP8, MXFP4 or ModelOpt NVFP4.
+
 On ROCm, Unlimited-OCR-2 DASH defaults to `ROCM_AITER_FA` and uses AITER CK
 varlen attention; the vision encoder also defaults to `ROCM_AITER_FA`.
 Select the DASH path explicitly with
@@ -709,7 +736,7 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 | ------------ | ------ | ------ | ----------------- | --------------------------- | --------------------------------------- |
 | `AriaForConditionalGeneration` | Aria | T + I<sup>+</sup> | `rhymes-ai/Aria` | ✅︎ | ✅︎ |
 | `Emu3ForConditionalGeneration` | Emu3 | T + I<sup>+</sup> | `BAAI/Emu3-Chat-hf` | ✅︎ | ✅︎ |
-| `GraniteDoclingForConditionalGeneration` | Granite Docling | T + I<sup>+</sup> | `ibm-granite/granite-for-docling-2b`, etc. | ✅︎ | ✅︎ |
+| `GraniteDoclingForConditionalGeneration` | Granite Docling V2 | T + I<sup>+</sup> | `ibm-granite/granite-docling-v2-500m`, `ibm-granite/granite-docling-v2-2b` | ✅︎ | ✅︎ |
 | `HunYuanVLForConditionalGeneration` | HunyuanOCR | T + I<sup>E+</sup> | `tencent/HunyuanOCR`, etc. | ✅︎ | ✅︎ |
 | `VibeVoiceAsrForConditionalGeneration` | VibeVoice-ASR | T + A<sup>+</sup> | `microsoft/VibeVoice-ASR-HF` | ✅︎ | ✅︎ |
 
@@ -728,6 +755,21 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     tokens (`<i0>`, `<|traj_history_start|>`, ...) can be written in the prompt text, since
     vLLM selects the `alpamayo2_super` tokenizer mode, which adds them. To stop after the
     meta-actions, pass the id of `<|traj_future_start|>` in `stop_token_ids`.
+
+!!! note
+    `Alpamayo2Edge` serves the Cosmos3-Edge reasoning model of `nvidia/Alpamayo2-Edge`:
+    visual question answering and chain-of-causation reasoning with meta-actions. As with
+    `Alpamayo2Super`, the trajectory expert is not loaded, so trajectories are not
+    produced. Prompts follow the reference implementation
+    ([NVlabs/alpamayo2-edge](https://github.com/NVlabs/alpamayo2-edge)), whose tokenizer
+    already contains the trajectory and special tokens. The driving prompt resizes some
+    cameras below the default pixel budget; pass those frames pre-resized and disable
+    resizing, with `--mm-processor-kwargs '{"do_resize": false}'` for `vllm serve` (the
+    server rejects per-request `mm_processor_kwargs` unless started with
+    `--trust-request-mm-kwargs`) or `mm_processor_kwargs` in the prompt for offline `LLM`.
+    To stop after the meta-actions, pass the id of `<|traj_future_start|>` in
+    `stop_token_ids`. For routine scenes the model may answer `<NOMINAL>` instead of
+    reasoning.
 
 !!! note
     For `Dots3NoteForCausalLM`, the vision and audio towers are only loaded when the
@@ -753,6 +795,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     - Gemma 4 assistant checkpoints for speculative decoding use vLLM’s Gemma
       4 MTP path, not generic draft-model speculative decoding. See the
       [Gemma 4 assistant model MTP example](../features/speculative_decoding/mtp.md#gemma-4-assistant-models).
+    - Checkpoints without a vision tower (`vision_config: null`, e.g. text-only
+      fine-tunes) cannot be loaded with this architecture. Load their text model with
+      `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`.
 
 !!! note
     For `Gemma4UnifiedForConditionalGeneration`:
@@ -761,10 +806,27 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     - Gemma 4 Unified assistant checkpoints (`model_type: gemma4_unified_assistant`) use the same MTP path as the tower-based variant. See the [Gemma 4 assistant model MTP example](../features/speculative_decoding/mtp.md#gemma-4-assistant-models).
 
 !!! note
-    `GraniteDoclingForConditionalGeneration` checkpoints with a fine connector path (`vision_config.use_fine_route`)
-    accept `fine_route=True` in `--mm-processor-kwargs` or per request, for four times as many image tokens per tile.
+    `GraniteDoclingForConditionalGeneration` checkpoints with a fine connector path (`vision_config.use_fine_route`),
+    such as `ibm-granite/granite-docling-v2-500m`, accept `fine_route=True` in `--mm-processor-kwargs` or per request,
+    for four times as many image tokens per tile.
     To choose the route of each page with the checkpoint's density router, see
     [examples/generate/multimodal/granite_docling_density_router_online.py](../../examples/generate/multimodal/granite_docling_density_router_online.py).
+
+!!! note
+    On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
+    (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
+    (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with
+    NVFP4 or MXFP8 routed experts. Inkling 2 Small is validated at
+    `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
+    DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
+    LoRA and `--enable-return-routed-experts` are not supported on ROCm.
+    MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8); NVFP4 experts,
+    and every expert on RDNA4, use bf16 activations (W4A16/W8A16). Override this with
+    `--quantization-config.moe.activation` (`null` for bf16, `mxfp8` for MXFP8 experts,
+    `nvfp4_per_token` for NVFP4 experts), or per layer with `quantization_config.targets`
+    on mixed NVFP4/MXFP8 checkpoints (for example,
+    `--quantization-config '{"targets": {"re:.*layers\\.([0-9]|1[0-9])\\.mlp\\.experts": {"activation": "nvfp4_per_token"}}}'`
+    for NVFP4 layers 0–19).
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
@@ -781,11 +843,40 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     See [Moondream3 prompt recipes](../features/multimodal_inputs.md#moondream3-prompt-recipes).
 
 !!! note
-    Both Muse Glimmer architecture names map to the same vLLM implementation:
-    checkpoints with a vision config accept image and video inputs, while
-    vision-less checkpoints run as a text-only model. Speculative decoding uses the
-    `meta-models/Muse-Glimmer-30B-assistant` checkpoint, which vLLM serves through
-    its [DFlash](../features/speculative_decoding/README.md) path.
+    Both Muse Glimmer architecture names use the same implementation. Checkpoints
+    with a vision config accept images and video. On CUDA and ROCm, Glimmer uses
+    breakable graphs by default, so the decoder can replay GPU graphs without
+    `torch.compile`.
+
+    For [DFlash](../features/speculative_decoding/README.md), pair each checkpoint
+    with its matching assistant. This example runs Muse Glimmer 1.5 NVFP4
+    with DFlash2 on a single NVIDIA Blackwell GPU or AMD Instinct MI355X.
+
+    ```bash
+    vllm serve meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+        --max-model-len 65536 \
+        --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15}'
+    ```
+
+    On MI355X, leave the linear backend on `auto` to select the native Glimmer
+    NVFP4 kernels. The original Glimmer 30B uses `meta-models/Muse-Glimmer-30B-assistant`.
+
+    For higher throughput at large batch sizes on MI355X, you can requantize
+    the target model's MLP weights to MXFP4 at load time. Set
+    `VLLM_ROCM_USE_AITER=1` and append these options to the NVFP4 command above.
+    The assistant stays in NVFP4. Requantization can reduce accuracy.
+
+    ```bash
+    --quantization-config '{"targets":{"model.layers.*.mlp.*":"mxfp4"}}' \
+    --kernel-config '{"linear_backend_per_quant":{"mxfp4":"aiter"}}'
+    ```
+
+    To convert only the fused gate and up projections, use
+    `model.layers.*.mlp.gate_up_proj` as the target pattern.
+
+!!! note
+    For Muse Spark text attention on NVIDIA GPUs, use `--lora-target-modules qkv_proj o_proj`.
+    The packed `qkv_proj` includes the attention output gate. Routed expert LoRA is unsupported.
 
 !!! note
     On ROCm gfx950 (MI355X) with AITER and tensor parallelism,
@@ -804,13 +895,28 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     only the attention output takes the Ulysses all-to-all.
 
 !!! note
+    On ROCm gfx950 (MI355X), `MuseSparkForConditionalGeneration` runs the
+    [online](../features/quantization/online.md) `fp8_per_channel` quantization of
+    the target decoder's fused QKV-gate projection and MoE pooler and unpooler as
+    FP8 W8A8, with the per-token activations quantized by the preceding norm where
+    the selected FP8 kernel takes pre-quantized input. Enable it with
+    `--quantization-config '{"linear": "fp8_per_channel", "ignore": ["*o_proj"]}'`.
+    Other online targets are rejected on these layers. Keep `o_proj` in BF16
+    (FP8 `o_proj` is not validated, and the Ulysses prefill requires BF16). The DSpark
+    draft (it does not take `--quantization-config`), the router and `lm_head`
+    stay BF16. It lowers decode step time and frees BF16 weight memory for the KV
+    cache. With `--monokernel`, the launches for 1-4 requests read the FP8
+    weights and their row scales in place (W8A16); 5+ requests run the FP8
+    layers. It cannot be combined with LoRA or
+    `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
+
+!!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
     the same vLLM implementation.
     Audio inputs are only supported by the Omni variants; `NemotronH_Nano_VL_V2`
     checkpoints such as `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16` accept text,
     image and video only, as do the Nemotron 3.5 Super VL checkpoints.
-    `NemotronH_Omni_Reasoning_V3` checkpoints load without `--trust-remote-code`
-    on `transformers>=5.18.0`; older versions still require the flag.
+    `NemotronH_Omni_Reasoning_V3` checkpoints load without `--trust-remote-code`.
     The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) serves image and video inputs
     for these checkpoints. Audio inputs need the Python frontend.
 
@@ -834,12 +940,14 @@ Speech2Text models trained specifically for Automatic Speech Recognition.
 | ------------ | ------ | ----------------- | -------------------- | ------------------------- |
 | `CanaryForConditionalGeneration` | Canary | `nvidia/canary-1b-v2` | | |
 | `CohereAsrForConditionalGeneration` | Cohere-Transcribe | `CohereLabs/cohere-transcribe-03-2026` | | |
+| `CohereAsrV2ForConditionalGeneration` | Cohere Transcribe 2 | `CohereLabs/cohere-transcribe-2.0-vllm`, `CohereLabs/cohere-transcribe-2.0-nano-vllm` | | |
 | `FireRedASR2ForConditionalGeneration` | FireRedASR2 | `allendou/FireRedASR2-LLM-vllm`, etc. | | |
 | `FunASRForConditionalGeneration` | FunASR | `FunAudioLLM/Fun-ASR-Nano-2512-vllm`, etc. | | |
 | `Gemma3nForConditionalGeneration` | Gemma3n | `google/gemma-3n-E2B-it`, `google/gemma-3n-E4B-it`, etc. | | |
 | `GlmAsrForConditionalGeneration` | GLM-ASR | `zai-org/GLM-ASR-Nano-2512` | ✅︎ | ✅︎ |
 | `GraniteSpeechForConditionalGeneration` | Granite Speech | `ibm-granite/granite-4.0-1b-speech`, `ibm-granite/granite-speech-3.3-2b`, etc. | ✅︎ | ✅︎ |
 | `GraniteSpeechPlusForConditionalGeneration` | Granite Speech Plus | `ibm-granite/granite-speech-4.1-2b-plus` | ✅︎ | ✅︎ |
+| `HybridAsrForConditionalGeneration` | Sirocco ASR | `AI71ai/Sirocco-ASR-v1` | | |
 | `MingV3ASRForConditionalGeneration` | Ming-3.0-ASR | `inclusionAI/Ming-3.0-asr-tiny` | | |
 | `MossTranscribeDiarizeForConditionalGeneration` | MOSS-Transcribe-Diarize | `OpenMOSS-Team/MOSS-Transcribe-Diarize` | | ✅︎ |
 | `Nemotron3_5TranscribeForConditionalGeneration` | Nemotron-3.5-Transcribe | `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8`, `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4` | | ✅︎ |
@@ -852,7 +960,8 @@ Speech2Text models trained specifically for Automatic Speech Recognition.
     `Nemotron3_5TranscribeForConditionalGeneration` transcribes with speaker tags. Its chat template turns
     thinking on by default, so transcription servers should set
     `--default-chat-template-kwargs '{"enable_thinking": false}'`. It supports MTP and DFlash2 speculative
-    decoding.
+    decoding, and ReplaySSM (`--use-replayssm`); with speculative decoding, ReplaySSM needs
+    `--mamba-backend flashinfer` and `--no-enable-prefix-caching`.
 
     Long audio: by default vLLM refuses audio longer than 600 s and transcription uploads larger than 25 MB
     (`VLLM_MAX_AUDIO_DECODE_DURATION_S`, `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`). A chat request takes one clip of

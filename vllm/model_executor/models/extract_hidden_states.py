@@ -188,8 +188,6 @@ class CacheOnlyAttentionImpl(AttentionImpl):
         if is_quantized_kv_cache(kv_cache_dtype):
             raise NotImplementedError("Quantized KV cache not supported")
 
-        self.num_queries_per_kv = 1
-
     def do_kv_cache_update(
         self,
         layer,

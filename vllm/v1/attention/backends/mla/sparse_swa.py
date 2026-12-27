@@ -226,6 +226,8 @@ class DeepseekSparseSWAMetadata:
     # PCP cache writes use the gathered slots; queries use rank-local slots.
     cache_slot_mapping: torch.Tensor | None = None
     cache_positions: torch.Tensor | None = None
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
     # Number of decode/prefill requests/tokens (batch is reordered: decodes first)
     num_decodes: int = 0
@@ -401,10 +403,18 @@ class ComputePrefillMetadataKernel(
 
     def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
         scheduler_config = vllm_config.scheduler_config
+        # PCP partitions each prefill request into two rank-local segments
+        # (DualChunkSwap), so one local batch can hold up to twice as many
+        # prefill rows as there are scheduled requests.
+        pcp_multiplier = (
+            2
+            if int(vllm_config.parallel_config.prefill_context_parallel_size or 1) > 1
+            else 1
+        )
         max_prefills = max(
             1,
             min(
-                scheduler_config.max_num_seqs,
+                scheduler_config.max_num_seqs * pcp_multiplier,
                 scheduler_config.max_num_batched_tokens,
             ),
         )
@@ -618,7 +628,11 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # Split into decode and prefill portions using configurable threshold
         (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
             split_decodes_and_prefills(
-                common_attn_metadata, decode_threshold=self.decode_threshold
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=(
+                    not common_attn_metadata.pcp_partitioned
+                ),
             )
         )
 
@@ -761,6 +775,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc_cpu=query_start_loc_cpu,
             block_table=block_table,
             slot_mapping=slot_mapping,
+            pcp_partitioned=common_attn_metadata.pcp_partitioned,
             is_valid_token=is_valid_token,
             token_to_req_indices=token_to_req_indices,
             decode_swa_indices=decode_swa_indices[:num_decode_tokens],

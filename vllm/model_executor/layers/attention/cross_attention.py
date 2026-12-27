@@ -7,7 +7,6 @@ import numpy as np
 import torch
 
 from vllm.config import CacheConfig, VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
@@ -24,8 +23,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     get_kv_quant_mode,
 )
-
-logger = init_logger(__name__)
 
 
 def _get_cross_slot_mapping(
@@ -78,7 +75,7 @@ def create_cross_attention_backend(
     underlying_builder = underlying_attn_backend.get_builder_cls()
     underlying_impl = underlying_attn_backend.get_impl_cls()
 
-    class CrossAttentionBuilder(underlying_builder):  # type: ignore
+    class CrossAttentionBuilder(underlying_builder):
         def build(
             self,
             common_prefix_len: int,

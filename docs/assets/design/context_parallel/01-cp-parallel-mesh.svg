@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1204 548" width="1204" height="548">
+<rect x="0" y="0" width="1204" height="548" fill="#ffffff" />
+<g transform="translate(32.0, 32.0)">
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="22" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="570.0" y="18.0">PCP × TP Plane &amp; DCP Group Overlays</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="570.0" y="42.7">5D Logical Mesh: ExternalDP × DP × PP × PCP × TP</tspan></text>
+<rect x="20.0" y="74.0" width="520.0" height="410.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="start"><tspan x="36.0" y="98.3">Single DP / PP Slice  (PCP = 2, TP = 2)</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="600" fill="#1971c2" opacity="1" text-anchor="middle"><tspan x="300.0" y="124.7">TP Axis  (Heads &amp; Weights)  →</tspan></text>
+<rect x="112.0" y="144.0" width="184.0" height="294.0" rx="12.0" ry="12.0" fill="none" stroke="#2f9e44" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<rect x="322.0" y="144.0" width="184.0" height="294.0" rx="12.0" ry="12.0" fill="none" stroke="#2f9e44" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<rect x="96.0" y="166.0" width="424.0" height="96.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="700" fill="#2f9e44" opacity="1" text-anchor="end"><tspan x="88.0" y="208.7">PCP 0</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="700" fill="#1971c2" opacity="1" text-anchor="middle"><tspan x="308.0" y="181.8">TP Group 0: [0, 1]</tspan></text>
+<rect x="96.0" y="306.0" width="424.0" height="96.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="700" fill="#2f9e44" opacity="1" text-anchor="end"><tspan x="88.0" y="348.7">PCP 1</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="700" fill="#1971c2" opacity="1" text-anchor="middle"><tspan x="308.0" y="321.8">TP Group 1: [2, 3]</tspan></text>
+<rect x="126.0" y="196.0" width="156.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="204.0" y="214.3">Rank 0</tspan><tspan x="204.0" y="231.8">pcp 0, tp 0</tspan></text>
+<rect x="336.0" y="196.0" width="156.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="414.0" y="214.3">Rank 1</tspan><tspan x="414.0" y="231.8">pcp 0, tp 1</tspan></text>
+<rect x="126.0" y="336.0" width="156.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="204.0" y="354.3">Rank 2</tspan><tspan x="204.0" y="371.8">pcp 1, tp 0</tspan></text>
+<rect x="336.0" y="336.0" width="156.0" height="54.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="414.0" y="354.3">Rank 3</tspan><tspan x="414.0" y="371.8">pcp 1, tp 1</tspan></text>
+<path d="M 204.0 260.5 L 204.0 325.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="204.0,332.0 198.5,323.0 209.5,323.0" fill="#2f9e44" opacity="1" />
+<polygon points="204.0,254.0 209.5,263.0 198.5,263.0" fill="#2f9e44" opacity="1" />
+<path d="M 414.0 260.5 L 414.0 325.5" fill="none" stroke="#2f9e44" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="414.0,332.0 408.5,323.0 419.5,323.0" fill="#2f9e44" opacity="1" />
+<polygon points="414.0,254.0 419.5,263.0 408.5,263.0" fill="#2f9e44" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="700" fill="#2f9e44" opacity="1" text-anchor="middle"><tspan x="204.0" y="456.7">PCP Group 0: [0, 2]</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="700" fill="#2f9e44" opacity="1" text-anchor="middle"><tspan x="414.0" y="456.7">PCP Group 1: [1, 3]</tspan></text>
+<rect x="572.0" y="74.0" width="548.0" height="410.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="start"><tspan x="588.0" y="98.3">DCP Group Overlays  (Zero Extra GPUs)</tspan></text>
+<rect x="592.0" y="118.0" width="244.0" height="286.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#6741d9" opacity="1" text-anchor="middle"><tspan x="714.0" y="140.3">DCP = PCP = 2</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="714.0" y="159.8">Column Groups</tspan></text>
+<rect x="612.0" y="178.0" width="94.0" height="160.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<rect x="624.0" y="192.0" width="70.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="659.0" y="214.0">Rank 0</tspan></text>
+<rect x="624.0" y="256.0" width="70.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="659.0" y="278.0">Rank 2</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="700" fill="#6741d9" opacity="1" text-anchor="middle"><tspan x="659.0" y="321.8">DCP 0</tspan></text>
+<rect x="722.0" y="178.0" width="94.0" height="160.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<rect x="734.0" y="192.0" width="70.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="769.0" y="214.0">Rank 1</tspan></text>
+<rect x="734.0" y="256.0" width="70.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="769.0" y="278.0">Rank 3</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="700" fill="#e8590c" opacity="1" text-anchor="middle"><tspan x="769.0" y="321.8">DCP 1</tspan></text>
+<rect x="614.0" y="354.0" width="200.0" height="34.0" rx="8.5" ry="8.5" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="714.0" y="371.0">Same TP Head Slice</tspan></text>
+<rect x="856.0" y="118.0" width="244.0" height="286.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#e03131" opacity="1" text-anchor="middle"><tspan x="978.0" y="140.3">DCP = PCP × TP = 4</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="978.0" y="159.8">Full-Plane Group</tspan></text>
+<rect x="876.0" y="178.0" width="204.0" height="160.0" rx="12.0" ry="12.0" fill="#fff5f5" stroke="#e03131" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<rect x="890.0" y="192.0" width="76.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="928.0" y="214.0">Rank 0</tspan></text>
+<rect x="990.0" y="192.0" width="76.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="1028.0" y="214.0">Rank 1</tspan></text>
+<rect x="890.0" y="256.0" width="76.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="928.0" y="278.0">Rank 2</tspan></text>
+<rect x="990.0" y="256.0" width="76.0" height="44.0" rx="11.0" ry="11.0" fill="#ffffff" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="1028.0" y="278.0">Rank 3</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="700" fill="#e03131" opacity="1" text-anchor="middle"><tspan x="978.0" y="321.8">DCP Group: [0, 1, 2, 3]</tspan></text>
+<rect x="878.0" y="354.0" width="200.0" height="34.0" rx="8.5" ry="8.5" fill="#fff5f5" stroke="#e03131" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e03131" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="978.0" y="371.0">Distinct TP Head Slices</tspan></text>
+<rect x="592.0" y="422.0" width="508.0" height="42.0" rx="10.5" ry="10.5" fill="#f1f3f5" stroke="#868e96" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="846.0" y="443.0">DCP = 1: No Sequence Sharding  (Full KV Replica per Rank)</tspan></text>
+</g>
+</svg>
