@@ -990,6 +990,15 @@ def _supports_native_decode(next_n: int) -> bool:
 def _use_flattening(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
     next_n = 1 + vllm_config.num_speculative_tokens
+    if (
+        current_platform.is_rocm()
+        and next_n > 1
+        and vllm_config.parallel_config.decode_context_parallel_size > 1
+    ):
+        # ROCm's paged MQA logits bound row j of next_n by the request's
+        # context length minus (next_n - 1 - j), which is not row j's
+        # DCP-local length.
+        return True
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification

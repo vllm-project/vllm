@@ -904,6 +904,18 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
                 dtype=torch.int32,
                 device=q.device,
             )
+        elif q.dtype == FP8_DTYPE and q.shape[1] == 64:
+            # gfx950's 64-head FP8 kernel rejects total_q * kv_split > 32768.
+            capped = max(2, min(num_kv_splits, 32768 // max(q.shape[0], 1)))
+            if capped != num_kv_splits:
+                num_kv_splits = capped
+                num_kv_splits_indptr = torch.arange(
+                    0,
+                    (qo_indptr.shape[0]) * num_kv_splits,
+                    num_kv_splits,
+                    dtype=torch.int32,
+                    device=q.device,
+                )
         kwargs["num_kv_splits"] = num_kv_splits
         kwargs["num_kv_splits_indptr"] = num_kv_splits_indptr
 
