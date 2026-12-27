@@ -110,6 +110,7 @@ from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
     EngineZmqAddresses,
     SignalCallback,
+    WeightVersionState,
     get_physical_gpu_ids_for_local_dp_rank,
 )
 from vllm.v1.executor import Executor
@@ -171,8 +172,7 @@ class EngineCore:
 
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
-        self._weight_version = "default"
-        self._finished_weight_version: str | None = None
+        self._weight_version = WeightVersionState()
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -690,7 +690,7 @@ class EngineCore:
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
         for eco in outputs.values():
-            eco.weight_version = self._weight_version
+            eco.weight_version = self._weight_version.current
 
     def _should_throttle_prefills(self) -> bool:
         """Whether to defer prefills this step, to run them every Nth step.
@@ -1285,24 +1285,14 @@ class EngineCore:
     def set_weight_version(
         self, weight_version: str, from_finish: bool = False
     ) -> None:
-        self._weight_version = weight_version
-        if not from_finish:
-            self._finished_weight_version = None
+        self._weight_version.set(weight_version, from_finish=from_finish)
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
-        if (
-            weight_version is not None
-            and weight_version == self._finished_weight_version
-            and not any(self.collective_rpc("has_incomplete_weight_update"))
-        ):
-            return
-        self._finished_weight_version = None
-        self.collective_rpc("finish_weight_update")
-        self._finished_weight_version = weight_version
+        self._weight_version.finish(weight_version, self.collective_rpc)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
-        return self._weight_version
+        return self._weight_version.current
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.

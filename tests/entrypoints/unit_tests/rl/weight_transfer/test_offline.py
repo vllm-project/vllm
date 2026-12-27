@@ -368,10 +368,10 @@ def test_weight_transfer_config_backend(vllm_runner):
 
 def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
     from vllm.v1.engine.core import EngineCore
+    from vllm.v1.engine.utils import WeightVersionState
 
     engine = object.__new__(EngineCore)
-    engine._weight_version = "default"
-    engine._finished_weight_version = None
+    engine._weight_version = WeightVersionState()
     worker_calls: list[str] = []
 
     def collective_rpc(method: str) -> list[bool]:

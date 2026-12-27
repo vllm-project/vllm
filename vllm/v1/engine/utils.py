@@ -11,7 +11,7 @@ from enum import Enum, auto
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 import zmq
@@ -1641,3 +1641,27 @@ def wait_for_engine_startup(
             "local" if local else "remote",
             eng_index,
         )
+
+
+@dataclass
+class WeightVersionState:
+    current: str = "default"
+    finished: str | None = None
+
+    def set(self, version: str, *, from_finish: bool = False) -> None:
+        self.current = version
+        if not from_finish:
+            self.finished = None
+
+    def finish(
+        self, version: str | None, collective_rpc: Callable[[str], list[Any]]
+    ) -> None:
+        if (
+            version is not None
+            and version == self.finished
+            and not any(collective_rpc("has_incomplete_weight_update"))
+        ):
+            return
+        self.finished = None
+        collective_rpc("finish_weight_update")
+        self.finished = version
