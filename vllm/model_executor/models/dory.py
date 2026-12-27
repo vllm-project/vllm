@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -38,7 +39,14 @@ EPS = 1e-6
 def justnorm(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """NGPT normalization: x * rsqrt(sum(x^2) + eps), fp32 accumulation."""
     xf = x.float()
-    y = xf * torch.rsqrt(xf.pow(2).sum(dim=dim, keepdim=True) + EPS)
+    if envs.VLLM_BATCH_INVARIANT:
+        # aten.sum.dim_IntList changes reduction order with row count in eager
+        # mode; aten.mean.dim is overridden under VLLM_BATCH_INVARIANT=1, and
+        # Inductor fuses this expression when batch_invariant=True.
+        sum_sq = xf.pow(2).mean(dim=dim, keepdim=True) * xf.shape[dim]
+    else:
+        sum_sq = xf.pow(2).sum(dim=dim, keepdim=True)
+    y = xf * torch.rsqrt(sum_sq + EPS)
     return y.to(x.dtype)
 
 

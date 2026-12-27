@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Test batch-invariant RMS normalization against a PyTorch reference."""
+"""Test batch-invariant normalization against PyTorch references."""
 
 import pytest
 import torch
 from utils import skip_if_not_cuda_alike, skip_unsupported
 
 from vllm.model_executor.determinism.batch_invariant import (
+    mean_batch_invariant,
     rms_norm_batch_invariant,
 )
+from vllm.model_executor.models.dory import justnorm, slerp_norm
 from vllm.platforms import current_platform
 
 DEVICE_TYPE = current_platform.device_type
@@ -528,6 +530,45 @@ def test_rms_norm_batch_invariance(dtype):
     assert torch.equal(out_single[0], out_batch[4]), (
         "rms_norm output for a row differs when batch context changes"
     )
+
+
+@skip_unsupported
+def test_dory_norm_batch_invariance():
+    """Exercise both residuals and strided Q/K views of Dory's packed projection."""
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        lib.impl("aten::mean.dim", mean_batch_invariant, current_platform.dispatch_key)
+        _check_dory_norm()
+
+
+def _check_dory_norm():
+    torch.manual_seed(42)
+    n = 2050
+    sizes = (1, 8, 15, 16, 64, 256)
+    mismatches = []
+    qkv = torch.randn(n, 24, 256, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    q, k, _ = qkv.split([16, 4, 4], dim=1)
+    a = torch.randn(n, 2560, device=DEVICE_TYPE)
+    b = torch.randn_like(a)
+    lr = torch.rand(2560, device=DEVICE_TYPE)
+    expected = slerp_norm(a, b, lr)
+    for size in sizes:
+        actual = slerp_norm(a[:size], b[:size], lr)
+        if not torch.equal(actual, expected[:size]):
+            mismatches.append(f"slerp_norm {size=}")
+
+    attn = torch.randn(n, 4096, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    mlp = torch.randn(n, 7168, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    wide = torch.randn(n, 8193, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    for x in (a, attn, mlp, q, k, wide):
+        x[0].mul_(1e-6)  # Exercise epsilon inside the square root.
+        expected = justnorm(x)
+        xf = x[:16].float()
+        ref = xf * torch.rsqrt(xf.square().sum(-1, keepdim=True) + 1e-6)
+        torch.testing.assert_close(expected[:16], ref.to(x.dtype))
+        for size in sizes:
+            if not torch.equal(justnorm(x[:size]), expected[:size]):
+                mismatches.append(f"justnorm {x.shape=} {size=}")
+    assert not mismatches, mismatches
 
 
 if __name__ == "__main__":
