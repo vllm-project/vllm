@@ -115,6 +115,10 @@ class InputBatch:
     # stays valid for every replay the graph serves.
     max_query_len: int | None = None
 
+    # Token-keyed FULL graphs replay any prefill/decode composition through
+    # one captured routine, unlike uniform or varlen decode graphs.
+    is_mixed_full_cudagraph: bool = False
+
     # Arms the KV-sharing fast prefill path for this step. Absent for dummy
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
@@ -147,6 +151,7 @@ class InputBatch:
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
         num_reqs_after_padding: int | None = None,
+        is_mixed_full_cudagraph: bool = False,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
@@ -262,6 +267,7 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            is_mixed_full_cudagraph=is_mixed_full_cudagraph,
         )
 
 

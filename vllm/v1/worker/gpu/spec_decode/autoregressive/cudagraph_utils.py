@@ -104,7 +104,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 attn_groups,
                 kv_cache_config,
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
-                max_query_len=desc.max_query_len or desc.uniform_token_count,
+                max_query_len=desc.query_len_bound(),
+                is_mixed_full_cudagraph=desc.is_mixed_full_cudagraph(),
                 slot_mappings_buffer=slot_mappings_buffer,
             )
 

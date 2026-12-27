@@ -374,6 +374,7 @@ def test_capture_query_length_covers_replay_batches(
     full_cudagraph, max_query_len, expected_max_query_len
 ):
     """Mixed FULL graphs must capture prefill kernels as well as decode kernels."""
+    is_mixed_full_cudagraph = full_cudagraph and max_query_len is None
     num_tokens = num_reqs = 8
     buffers = InputBuffers(num_reqs, num_tokens, torch.device("cpu"))
     block_tables = MagicMock()
@@ -397,11 +398,45 @@ def test_capture_query_length_covers_replay_batches(
         kv_cache_config,
         full_cudagraph=full_cudagraph,
         max_query_len=max_query_len,
+        is_mixed_full_cudagraph=is_mixed_full_cudagraph,
     )
 
     batch = model_state.prepare_attn.call_args.args[0]
     assert batch.num_scheduled_tokens.max() == 1
     assert batch.max_query_len == expected_max_query_len
+    assert batch.is_mixed_full_cudagraph is is_mixed_full_cudagraph
+
+
+@pytest.mark.parametrize(
+    (
+        "cg_mode,max_query_len,uniform_token_count,expected_max_query_len,"
+        "expected_mixed_full"
+    ),
+    [
+        (CUDAGraphMode.PIECEWISE, None, None, None, False),
+        (CUDAGraphMode.FULL, None, None, 8, True),
+        (CUDAGraphMode.FULL, 3, None, 3, False),
+        (CUDAGraphMode.FULL, None, 2, 2, False),
+        (CUDAGraphMode.PIECEWISE, None, 2, 2, False),
+    ],
+)
+def test_descriptor_preserves_full_graph_query_bound(
+    cg_mode,
+    max_query_len,
+    uniform_token_count,
+    expected_max_query_len,
+    expected_mixed_full,
+):
+    """Runtime metadata uses the same query bound as graph capture."""
+    desc = BatchExecutionDescriptor(
+        cg_mode=cg_mode,
+        num_tokens=8,
+        num_reqs=8,
+        uniform_token_count=uniform_token_count,
+        max_query_len=max_query_len,
+    )
+    assert desc.query_len_bound() == expected_max_query_len
+    assert desc.is_mixed_full_cudagraph() is expected_mixed_full
 
 
 @pytest.mark.parametrize(
