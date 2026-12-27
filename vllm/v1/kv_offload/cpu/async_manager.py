@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import weakref
 from collections import defaultdict, deque
-from collections.abc import Collection, Sequence, Set
+from collections.abc import Callable, Collection, Sequence, Set
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
+from typing import Concatenate, ParamSpec, TypeVar
 
 from typing_extensions import override
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     CompletedTransfer,
+    ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
     OffloadingEvent,
@@ -30,9 +34,17 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
-from vllm.v1.kv_offload.cpu.manager_process import ManagerProcessClient
+from vllm.v1.kv_offload.cpu.manager_process import (
+    ManagerProcessClient,
+    ManagerProcessLostError,
+)
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+logger = init_logger(__name__)
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 # RETRY takes no slot, so the scheduler could otherwise look up its whole queue in
 # one step. Those answers would also be old by the time the requests start. The
@@ -110,10 +122,26 @@ class AsyncCPUOffloadingManager(OffloadingManager):
 
     Only StoreTrigger.ON_COMPUTE stores are accepted: the other triggers offer a
     chunk once, so they cannot wait for an answer.
+
+    When the child is lost, the engine keeps serving without a CPU cache. Transfers
+    that were already given their slots finish as usual: the workers own the memory,
+    and nothing is left that could reuse a slot. An error that the manager raises
+    ends the engine, as it does in process.
     """
 
     def __init__(self, client: ManagerProcessClient):
         self._client = client
+        try:
+            self._config_info = client.wait(
+                client.submit(OffloadingManager.config_info)
+            )
+        except BaseException:
+            # The spec cannot shut down a manager it never received.
+            client.shutdown()
+            raise
+        # An engine that fails to start may never shut its scheduler down.
+        self._finalizer = weakref.finalize(self, client.shutdown)
+        self._is_lost = False
         self._lookups: defaultdict[str, _RequestLookups] = defaultdict(_RequestLookups)
         # A request's first lookup can span several calls in one step.
         self._new_lookup_req_ids: set[str] = set()
@@ -132,12 +160,47 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         self._num_changes = 0
         # Answers to on_step_end() that were not returned yet, oldest first.
         self._step_results: deque[Future[StepResult]] = deque()
+        # How many of them were asked for before the last cache reset.
+        self._num_results_before_reset = 0
         # Whether the child was sent a call that may change what the hook does or
         # reports. An idle engine sends nothing, so it can stop stepping. A CPU
         # manager reads only the live plans at a schedule end, so a skipped one
         # loses nothing.
         self._needs_schedule_end = False
         self._needs_step_end = False
+
+    @property
+    @override
+    def is_available(self) -> bool:
+        return not self._is_lost
+
+    def _submit(
+        self,
+        method: Callable[Concatenate[CPUOffloadingManager, _P], _R],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> Future[_R] | None:
+        if self._is_lost:
+            return None
+        try:
+            return self._client.submit(method, *args, **kwargs)
+        except ManagerProcessLostError:
+            self._mark_lost()
+            return None
+
+    def _try_submit(
+        self,
+        method: Callable[Concatenate[CPUOffloadingManager, _P], _R],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> Future[_R] | None:
+        if self._is_lost:
+            return None
+        try:
+            return self._client.try_submit(method, *args, **kwargs)
+        except ManagerProcessLostError:
+            self._mark_lost()
+            return None
 
     def _mark_changed(self) -> None:
         self._needs_schedule_end = self._needs_step_end = True
@@ -164,7 +227,7 @@ class AsyncCPUOffloadingManager(OffloadingManager):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         # A request ID can be reused before the previous finish reaches us.
         self._pop_load_plan(req_context.req_id)
-        self._client.submit(OffloadingManager.on_new_request, req_context)
+        self._submit(OffloadingManager.on_new_request, req_context)
         self._check_invalidation(req_context, finished=False)
         self._mark_changed()
         # A CPU manager uses the default policy for every request.
@@ -180,6 +243,8 @@ class AsyncCPUOffloadingManager(OffloadingManager):
     ) -> Sequence[LookupResult]:
         if not keys:
             return []
+        if self._is_lost:
+            return [LookupResult.MISS] * len(keys)
         req_id = req_context.req_id
         hit, retry = LookupResult.HIT, LookupResult.RETRY
         # Only a request that is not running looks up, so its blocks are gone. It would
@@ -207,12 +272,12 @@ class AsyncCPUOffloadingManager(OffloadingManager):
             return results
 
         lookup.pending.update(query)
-        call = self._client.try_submit(
+        call = self._try_submit(
             OffloadingManager.lookup, query, req_context, record_sync=False
         )
         if call is None:
             if first_lookup:
-                del self._lookups[req_id]
+                self._lookups.pop(req_id, None)
             else:
                 lookup.pending.difference_update(query)
             return results
@@ -237,6 +302,8 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> CommittedHits | None:
+        if self._is_lost:
+            return None
         req_id = req_context.req_id
         self._committing_req_ids.add(req_id)
         commit = self._commits.get(req_id)
@@ -273,10 +340,14 @@ class AsyncCPUOffloadingManager(OffloadingManager):
             # One that only shrinks adds keys, so it stops by itself.
             lookup.attempts_left -= 1
         lookup.num_committed_keys = len(keys)
+        answer = self._submit_commit(keys, positions, req_context)
+        load_spec = self._submit(CPUOffloadingManager.get_load_spec, keys)
+        if answer is None or load_spec is None:
+            return None
         self._commits[req_id] = _Commit(
             keys,
-            self._submit_commit(keys, positions, req_context),
-            self._client.submit(CPUOffloadingManager.get_load_spec, keys),
+            answer,
+            load_spec,
             rechecking=commit is not None and commit.needs_recheck,
         )
         return hits
@@ -286,11 +357,9 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> Future[CommittedHits | None]:
+    ) -> Future[CommittedHits | None] | None:
         self._mark_changed()
-        return self._client.submit(
-            OffloadingManager.commit_hits, keys, positions, req_context
-        )
+        return self._submit(OffloadingManager.commit_hits, keys, positions, req_context)
 
     @override
     def prepare_load(
@@ -301,9 +370,7 @@ class AsyncCPUOffloadingManager(OffloadingManager):
     ) -> LoadStoreSpec:
         # The child runs this before the on_schedule_end() that drops the commit,
         # so the chunks stay pinned.
-        self._client.submit(
-            OffloadingManager.prepare_load, keys, positions, req_context
-        )
+        self._submit(OffloadingManager.prepare_load, keys, positions, req_context)
         self._mark_changed()
         commit = self._pop_load_plan(req_context.req_id)
         assert commit is not None
@@ -322,6 +389,10 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        if self._is_lost:
+            # The child can be lost partway through a batch of store offers.
+            # Skip the rest without reporting a refusal or asking for retries.
+            return PrepareStoreOutput([], CPULoadStoreSpec([]), [])
         if trigger is not StoreTrigger.ON_COMPUTE:
             return None
         req_id = req_context.req_id
@@ -398,7 +469,7 @@ class AsyncCPUOffloadingManager(OffloadingManager):
     ) -> None:
         self._store_requests.pop(req_context.req_id, None)
         # A full queue skips the offer; the connector repeats it on the next step.
-        answer = self._client.try_submit(
+        answer = self._try_submit(
             OffloadingManager.prepare_store,
             list(positions),
             list(positions.values()),
@@ -433,31 +504,56 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         self._needs_step_end = False
         if context.transfers:
             self._num_changes += 1
-        self._step_results.append(
-            self._client.submit(OffloadingManager.on_step_end, context)
+        answer = self._submit(OffloadingManager.on_step_end, context)
+        if answer is not None:
+            self._step_results.append(answer)
+
+    def _mark_lost(self) -> None:
+        # A submission can fail earlier calls before the next poll. Stop
+        # consuming their results immediately, even within this schedule.
+        logger.exception(
+            "CPU KV offloading is off until the engine restarts, because its "
+            "manager process was lost"
         )
+        self._is_lost = True
+        # The commits stay for the loads that were accepted but not sent yet.
+        self._new_lookup_req_ids.clear()
+        self._lookups.clear()
+        self._store_requests.clear()
+        self._abandoned_store_requests.clear()
+        self._step_results.clear()
 
     def _poll(self) -> None:
-        """Take in the answers that arrived."""
-        self._client.poll()
+        """Take in the answers that arrived, or that the child is lost."""
+        if self._is_lost:
+            return
+        try:
+            self._client.poll()
+        except ManagerProcessLostError:
+            self._mark_lost()
+            return
         waiting: list[_StoreRequest] = []
         for request in self._abandoned_store_requests:
             if not request.answer.done():
                 waiting.append(request)
             elif (output := request.answer.result()) is not None:
                 self._release_slots(request, set(output.keys_to_store))
+                if self._is_lost:
+                    return
         self._abandoned_store_requests = waiting
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._pop_load_plan(req_context.req_id)
         self._abandon_store(req_context.req_id)
-        self._client.submit(OffloadingManager.on_request_finished, req_context)
+        self._submit(OffloadingManager.on_request_finished, req_context)
         self._check_invalidation(req_context, finished=True)
         self._mark_changed()
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        if self._is_lost:
+            return False
         live = context.live_plan_req_ids
         for req_id in chain(context.preempted_req_ids, context.paused_req_ids):
             if req_id not in live:
@@ -482,7 +578,7 @@ class AsyncCPUOffloadingManager(OffloadingManager):
             self._needs_schedule_end = False
             self._needs_step_end = True
             self._num_changes += 1
-            self._client.submit(
+            self._submit(
                 OffloadingManager.on_schedule_end,
                 context._replace(live_plan_req_ids=set(self._commits)),
             )
@@ -491,6 +587,8 @@ class AsyncCPUOffloadingManager(OffloadingManager):
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
+        if self._is_lost:
+            return StepResult()
         if context.transfers or self._needs_step_end:
             self._submit_step_end(context)
         self._poll()
@@ -498,7 +596,11 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         stats: OffloadingStats | None = None
         while self._step_results and self._step_results[0].done():
             result = self._step_results.popleft().result()
-            events.extend(result.events)
+            if self._num_results_before_reset:
+                # The engine has already published that the cache is empty.
+                self._num_results_before_reset -= 1
+            else:
+                events.extend(result.events)
             if stats is None:
                 stats = result.stats
             elif result.stats is not None:
@@ -508,7 +610,7 @@ class AsyncCPUOffloadingManager(OffloadingManager):
     def _is_pending(self) -> bool:
         # Every call that changes the manager is followed by an on_step_end(), and
         # a CPU manager has no pending work of its own.
-        return self._needs_step_end or bool(self._step_results)
+        return not self._is_lost and (self._needs_step_end or bool(self._step_results))
 
     @override
     def reset_cache(self) -> None:
@@ -519,9 +621,14 @@ class AsyncCPUOffloadingManager(OffloadingManager):
         # The child drops the reserved slots with the rest of its cache.
         self._store_requests.clear()
         self._abandoned_store_requests.clear()
-        self._client.submit(OffloadingManager.reset_cache)
+        self._num_results_before_reset = len(self._step_results)
+        self._submit(OffloadingManager.reset_cache)
         self._mark_changed()
 
     @override
+    def config_info(self) -> Sequence[ConfigInfoMapping]:
+        return self._config_info
+
+    @override
     def shutdown(self) -> None:
-        self._client.shutdown()
+        self._finalizer()

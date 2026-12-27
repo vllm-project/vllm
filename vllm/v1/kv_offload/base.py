@@ -419,6 +419,15 @@ class ConfigInfo:
 
 class OffloadingManager(ABC):
     @property
+    def is_available(self) -> bool:
+        """Whether the connector can start new lookups and stores.
+
+        A manager that shuts off must still honor loads already accepted.
+        This scheduler-side flag is also read outside the lock for metrics.
+        """
+        return True
+
+    @property
     def lock(self) -> AbstractContextManager[Any]:
         """Context manager granting exclusive access to this manager's state.
 

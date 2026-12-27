@@ -81,6 +81,10 @@ class ManagerProcessError(RuntimeError):
     """The manager process failed, so the state of its cache is unknown."""
 
 
+class ManagerProcessLostError(ManagerProcessError):
+    """The manager process exited or stopped answering."""
+
+
 class _Encoder(MsgpackEncoder):
     @override
     def enc_hook(self, obj: Any) -> Any:
@@ -113,7 +117,7 @@ def _make_codecs() -> dict[str, _MethodCodec]:
 class ManagerProcessClient:
     """Starts a manager in a child process and calls it without waiting.
 
-    Every method must be called from one thread. Only the constructor and
+    Every method must be called from one thread. Only startup, wait() and
     shutdown() block.
     """
 
@@ -133,7 +137,7 @@ class ManagerProcessClient:
         # When the oldest of them became the next one to be answered.
         self._waiting_since = 0.0
         # Why no more calls can be made.
-        self._error: str | None = None
+        self._error: ManagerProcessError | None = None
         self._shutdown_started = False
 
         address = get_open_zmq_ipc_path()
@@ -172,9 +176,9 @@ class ManagerProcessClient:
         if self._socket in ready:
             self._receive()
         elif ready:
-            self._fail(f"exited with code {self._process.exitcode} during startup")
+            self._lose(f"exited with code {self._process.exitcode} during startup")
         else:
-            self._fail(f"did not start within {_STARTUP_TIMEOUT_S:.0f} seconds")
+            self._lose(f"did not start within {_STARTUP_TIMEOUT_S:.0f} seconds")
 
     def submit(
         self,
@@ -201,7 +205,7 @@ class ManagerProcessClient:
             self._receive_available(1)
             self._raise_if_ended()
             if len(self._calls) >= _MAX_CALLS:
-                self._fail(f"reached the limit of {_MAX_CALLS} pending calls")
+                self._lose(f"reached the limit of {_MAX_CALLS} pending calls")
         assert inspect.isfunction(method)
         name = method.__name__
         codec = self._codecs[name]
@@ -213,7 +217,7 @@ class ManagerProcessClient:
             self._socket.send_multipart(message, zmq.NOBLOCK)
         except zmq.Again:
             # A DEALER socket has no send limit here, so the child is gone.
-            self._fail(f"closed its connection, exit code {self._process.exitcode}")
+            self._lose(f"closed its connection, exit code {self._process.exitcode}")
         future: Future[_R] = Future()
         future.set_running_or_notify_cancel()
         if not self._calls:
@@ -245,9 +249,17 @@ class ManagerProcessClient:
         if self._shutdown_started:
             return
         if not self._process.is_alive():
-            self._fail(f"exited with code {self._process.exitcode}")
+            self._lose(f"exited with code {self._process.exitcode}")
         if self._calls and time.monotonic() - self._waiting_since > _REPLY_TIMEOUT_S:
-            self._fail(f"did not answer a call within {_REPLY_TIMEOUT_S:.0f} seconds")
+            self._lose(f"did not answer a call within {_REPLY_TIMEOUT_S:.0f} seconds")
+
+    def wait(self, answer: Future[_R]) -> _R:
+        """Wait for an answer during startup, before the scheduler steps."""
+        self.poll()
+        while not answer.done():
+            self._socket.poll(100)
+            self.poll()
+        return answer.result()
 
     def _receive_available(self, limit: int) -> None:
         # A done callback can submit work, but must not recursively run callbacks.
@@ -281,18 +293,27 @@ class ManagerProcessClient:
 
     def _raise_if_ended(self) -> None:
         if self._error is not None:
-            raise ManagerProcessError(self._error)
+            raise type(self._error)(*self._error.args)
 
-    def _end(self, reason: str) -> None:
-        self._error = f"The offloading manager process {reason}"
+    def _end(self, error: ManagerProcessError) -> None:
+        self._error = error
         # A callback calling try_submit() must see the error even at capacity.
         calls, self._calls = self._calls, deque()
         for _, future in calls:
-            future.set_exception(ManagerProcessError(self._error))
+            future.set_exception(type(error)(*error.args))
 
     def _fail(self, reason: str) -> NoReturn:
-        self._end(reason)
-        raise ManagerProcessError(self._error)
+        message = f"The offloading manager process {reason}"
+        self._end(ManagerProcessError(message))
+        raise ManagerProcessError(message)
+
+    def _lose(self, reason: str) -> NoReturn:
+        # A stuck child must not keep accessing the cache after fallback.
+        if self._process.is_alive():
+            self._process.kill()
+        message = f"The offloading manager process {reason}"
+        self._end(ManagerProcessLostError(message))
+        raise ManagerProcessLostError(message)
 
     def shutdown(self) -> None:
         """Fail pending futures and give the child time to finish calls and exit."""
@@ -306,7 +327,9 @@ class ManagerProcessClient:
             with suppress(zmq.Again):
                 self._socket.send(_STOP, zmq.NOBLOCK)
             if not failed:
-                self._end("was shut down")
+                self._end(
+                    ManagerProcessError("The offloading manager process was shut down")
+                )
         finally:
             exitcode = self._stop_process(_SHUTDOWN_TIMEOUT_S)
         if exitcode and not failed:

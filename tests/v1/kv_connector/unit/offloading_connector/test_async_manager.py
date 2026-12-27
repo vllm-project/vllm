@@ -8,12 +8,16 @@ the test holds their gate closed, so the test decides how many steps an answer
 takes. The test plays the workers.
 """
 
+import gc
 import multiprocessing
+import os
+import signal
 import time
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
+from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import pytest
 import torch
@@ -36,6 +40,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     on_compute,
 )
+from vllm.v1.engine.core import EngineCore
+from vllm.v1.executor import Executor
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
@@ -47,15 +53,21 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    ScheduleEndContext,
     StepEndContext,
     StepResult,
     StoreTrigger,
     make_offload_key,
 )
+from vllm.v1.kv_offload.cpu import manager_process as manager_process_module
 from vllm.v1.kv_offload.cpu.async_manager import AsyncCPUOffloadingManager
+from vllm.v1.kv_offload.cpu.async_spec import AsyncCPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
-from vllm.v1.kv_offload.cpu.manager_process import ManagerProcessClient
+from vllm.v1.kv_offload.cpu.manager_process import (
+    ManagerProcessClient,
+    ManagerProcessError,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.stats import OffloadingStats
@@ -144,7 +156,7 @@ class GatedProcessSpec(CPUOffloadingSpec):
                 cls.commit_gate,
                 cls.store_gate,
                 cls.step_end_gate,
-            )
+            ),
         )
         cls.manager = _RecordingManager(cls.client)
         return cls.manager
@@ -163,6 +175,8 @@ class _Engine:
         max_num_seqs: int = 16,
         max_num_batched_tokens: int = 4096,
         enable_prefix_caching: bool = True,
+        spec_cls: type[CPUOffloadingSpec] = GatedProcessSpec,
+        load_failure_policy: Literal["fail", "recompute"] = "fail",
     ):
         config = create_vllm_config(
             block_size=BS,
@@ -174,9 +188,10 @@ class _Engine:
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="OffloadingConnector",
             kv_role="kv_both",
+            kv_load_failure_policy=load_failure_policy,
             kv_connector_extra_config={
-                "spec_name": GatedProcessSpec.__name__,
-                "spec_module_path": __name__,
+                "spec_name": spec_cls.__name__,
+                "spec_module_path": spec_cls.__module__,
                 "access_mode": access_mode,
                 "cpu_bytes_to_use": (num_chunks + num_free_chunks)
                 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
@@ -215,10 +230,13 @@ class _Engine:
         self.request.kv_hints = kv_hints
         self.scheduler.add_request(self.request)
 
-    def add_request(self, num_chunks: int) -> Request:
+    def add_request(self, num_chunks: int, common_prefix_len: int = 0) -> Request:
         """Add a request that runs for one token after a prompt of `num_chunks`."""
         request = create_request(
-            num_tokens=num_chunks * BS + 1, block_size=BS, max_tokens=1
+            num_tokens=num_chunks * BS + 1,
+            common_prefix_len=common_prefix_len,
+            block_size=BS,
+            max_tokens=1,
         )
         self.scheduler.add_request(request)
         return request
@@ -377,6 +395,25 @@ class _Engine:
             sent.extend(in_flight.values())
         return sent
 
+    def serve_request(self) -> tuple[int, list[list[int]]]:
+        """Serve the only request. Return its hit and the slots of its transfers."""
+        hits: list[int] = []
+        slots: list[list[int]] = []
+        jobs: dict[int, TransferJob] = {}
+        deadline = time.monotonic() + _TIMEOUT_S
+        while self.scheduler.has_requests():
+            assert time.monotonic() < deadline, "Timed out"
+            loads, started = self.step(complete=jobs)
+            hits.extend(started.values())
+            jobs = loads | self.stores
+            specs = [job.src_spec for job in loads.values()]
+            specs += [job.dst_spec for job in self.stores.values()]
+            for spec in specs:
+                assert isinstance(spec, CPULoadStoreSpec)
+                slots.append(spec.chunk_ids.tolist())
+        (hit,) = hits
+        return hit, slots
+
     @property
     def holds_request(self) -> bool:
         return self.request.request_id in self.scheduler.requests
@@ -392,6 +429,36 @@ def sent_slots(jobs: Iterable[TransferJob]) -> list[int]:
 
 def chunk_keys(request: Request) -> list[OffloadKey]:
     return [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
+
+
+def _manager_processes() -> list[BaseProcess]:
+    return [
+        child
+        for child in multiprocessing.active_children()
+        if child.name == "OffloadingManager"
+    ]
+
+
+def manager_process() -> BaseProcess:
+    (child,) = _manager_processes()
+    return child
+
+
+def pause_manager_process() -> None:
+    # Stop outside the fixture's gates. Killing a waiter can leave Event.set()
+    # blocked in teardown.
+    client = GatedProcessSpec.client
+    client.wait(client.submit(OffloadingManager.config_info))
+    pid = manager_process().pid
+    assert pid is not None
+    os.kill(pid, signal.SIGSTOP)
+    assert os.WIFSTOPPED(os.waitpid(pid, os.WUNTRACED)[1])
+
+
+def kill_manager_process() -> None:
+    child = manager_process()
+    child.kill()
+    child.join(_TIMEOUT_S)
 
 
 def wait_until(condition: Callable[[], bool]) -> None:
@@ -837,3 +904,281 @@ def test_last_store_reports_events_and_stats_once_before_the_engine_stops(
     (event,) = GatedProcessSpec.manager.events
     assert (list(event.keys), event.removed) == (chunk_keys(request), False)
     assert engine.cache_usage == 0
+
+
+def test_reset_waits_until_a_deferred_load_can_be_flushed(start_engine):
+    engine = start_engine(1)
+    scheduler = engine.scheduler
+    scheduler.defer_block_free = scheduler.defer_async_loads = True
+    # Keep an earlier batch in flight so Core defers the load.
+    earlier = create_request(num_tokens=BS - 1, block_size=BS, max_tokens=1)
+    scheduler.add_request(earlier)
+    output = scheduler.schedule()
+    assert earlier.request_id in output.num_scheduled_tokens
+
+    def is_deferred() -> bool:
+        scheduler.schedule()
+        return engine.request.request_id in scheduler.deferred_loads
+
+    wait_until(is_deferred)
+    assert not scheduler.reset_connector_cache()
+    scheduler.update_from_output(output, create_model_runner_output([earlier]))
+    # The load now has a job, but the next schedule has not sent it yet.
+    assert not scheduler.reset_connector_cache()
+    (job,) = engine.step_until_load().values()
+    assert isinstance(job.src_spec, CPULoadStoreSpec)
+    assert job.src_spec.chunk_ids.tolist() == engine.slots
+    assert scheduler.reset_connector_cache()
+
+
+def test_cache_reset_drops_the_events_of_earlier_steps(start_store_engine):
+    """The engine publishes the reset first, so a late event would announce a chunk
+    that is gone."""
+    engine = start_store_engine(1)
+    engine.add_request(1)
+    stores = engine.step_until_store()
+    GatedProcessSpec.step_end_gate.clear()
+    engine.step(complete=stores)
+    assert engine.scheduler.reset_prefix_cache(reset_connector=True)
+    GatedProcessSpec.step_end_gate.set()
+    engine.step_until_idle()
+    assert GatedProcessSpec.manager.events == []
+    assert engine.completed_stores == 1
+
+    request = engine.add_request(1)
+    engine.step_until_idle()
+    (event,) = GatedProcessSpec.manager.events
+    assert event.keys == chunk_keys(request)
+
+
+@pytest.mark.parametrize("is_stuck", [False, True])
+@pytest.mark.parametrize("during_reset", [False, True])
+def test_engine_serves_without_offloading_once_the_manager_is_lost(
+    start_engine, caplog, monkeypatch, is_stuck, during_reset
+):
+    engine = start_engine(1, access_mode="readwrite")
+    engine.step()
+    stats = engine.scheduler.connector.get_kv_connector_stats()
+    assert stats is not None and flatten_stats(stats)["vllm:kv_offload_ready"] == 1
+    pause_manager_process()
+    # The lookup is answered, so this sends the commit.
+    assert engine.step() == ({}, {})
+    if during_reset:
+        assert engine.scheduler.reset_connector_cache()
+    if is_stuck:
+        monkeypatch.setattr(manager_process_module, "_REPLY_TIMEOUT_S", 0.5)
+    else:
+        kill_manager_process()
+
+    assert engine.step_until_started() == 0
+    assert engine.step_until_idle() == []
+    engine.add_request(1)
+    assert engine.step_until_started() == 0
+    assert engine.step_until_idle() == []
+    stats = engine.scheduler.connector.get_kv_connector_stats()
+    assert stats is not None and flatten_stats(stats)["vllm:kv_offload_ready"] == 0
+    assert engine.num_store_failures == 0
+    assert "cannot store chunks" not in caplog.text
+    assert "abandoning its drain" not in caplog.text
+    assert engine.scheduler.reset_prefix_cache(reset_connector=True)
+    assert not engine.scheduler.has_requests()
+    assert caplog.text.count("CPU KV offloading is off") == 1
+
+
+def test_loss_during_submit_stops_reads_of_earlier_replies(start_engine, monkeypatch):
+    start_engine(0, num_free_chunks=1)
+    manager = GatedProcessSpec.manager
+    pause_manager_process()
+    monkeypatch.setattr(manager_process_module, "_MAX_CALLS", 1)
+    ctx = ReqContext("lookup")
+    assert manager.lookup([_OTHER_KEY], ctx) == [LookupResult.RETRY]
+    manager.on_new_request(ReqContext("other"))
+    assert not manager.is_available
+    assert manager.lookup([_OTHER_KEY], ctx) == [LookupResult.MISS]
+    offer = manager.prepare_store(
+        [_OTHER_KEY], [BS], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert offer is not None and not offer.keys_to_store and not offer.keys_to_retry
+    assert not manager.on_schedule_end(ScheduleEndContext((), (), ()))
+
+
+def test_loss_while_requesting_slots_declines_the_commit(start_engine, monkeypatch):
+    engine = start_engine(1)
+    manager = GatedProcessSpec.manager
+    pause_manager_process()
+    # The commit fits, but asking for its slots loses the connection.
+    monkeypatch.setattr(manager_process_module, "_MAX_CALLS", 1)
+    keys = chunk_keys(engine.request)[:1]
+    hits = manager.commit_hits(keys, [BS], ReqContext("waiting"))
+    assert not manager.is_available
+    assert hits is None
+
+
+def test_load_that_was_sent_completes_after_the_manager_is_lost(start_engine):
+    engine = start_engine(1)
+    loads = engine.step_until_load()
+    kill_manager_process()
+    assert engine.step() == ({}, {})
+    engine.step(complete=loads)
+    _, started = engine.step()
+    assert started == {engine.request.request_id: engine.num_hit_tokens}
+    engine.step_until_idle()
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_failed_load_keeps_its_policy_when_the_manager_is_lost(start_engine, policy):
+    engine = start_engine(1, load_failure_policy=policy)
+    (job_id,) = engine.step_until_load()
+    kill_manager_process()
+    output = engine.scheduler.schedule()
+    worker = OffloadingWorkerMetadata()
+    worker.mark_completed(job_id, success=False)
+    ids = {engine.request.request_id}
+    result = create_model_runner_output(
+        [], finished_recving=ids, failed_recving=ids, kv_connector_worker_meta=worker
+    )
+    engine.scheduler.update_from_output(output, result)
+    if policy == "fail":
+        assert engine.request.status is RequestStatus.FINISHED_ERROR
+    else:
+        assert engine.step_until_started() == 0
+    engine.step_until_idle()
+
+
+def test_load_that_was_accepted_can_be_sent_after_the_manager_is_lost(start_engine):
+    """The scheduler can put off a load that it accepted."""
+    engine = start_engine(1)
+    manager = GatedProcessSpec.manager
+    keys, ctx = chunk_keys(engine.request)[:1], ReqContext("deferred")
+
+    def is_readable() -> bool:
+        hits = manager.commit_hits(keys, [BS], ctx)
+        manager.on_schedule_end(ScheduleEndContext((), (), {ctx.req_id}))
+        return hits is not None and hits.readable
+
+    wait_until(is_readable)
+    kill_manager_process()
+    assert not manager.on_schedule_end(ScheduleEndContext((), (), {ctx.req_id}))
+    load_spec = manager.prepare_load(keys, [BS], ctx)
+    assert isinstance(load_spec, CPULoadStoreSpec)
+    assert load_spec.chunk_ids.tolist() == engine.slots
+
+
+def test_store_that_was_sent_completes_after_the_manager_is_lost(start_store_engine):
+    engine = start_store_engine(1)
+    engine.add_request(1)
+    stores = engine.step_until_store()
+    kill_manager_process()
+    engine.step()
+    assert engine.scheduler.has_requests()
+    engine.step(complete=stores)
+    assert engine.step_until_idle() == []
+
+
+def test_finished_request_gives_its_store_up_when_the_manager_is_lost(
+    start_store_engine,
+):
+    engine = start_store_engine(2)
+    GatedProcessSpec.store_gate.clear()
+    request = engine.add_request(2)
+    wait_until(lambda: engine.step() and request.is_finished())
+    kill_manager_process()
+    # Setting an event waits for its waiters, and this one is dead.
+    GatedProcessSpec.store_gate = multiprocessing.get_context("spawn").Event()
+    assert engine.step_until_idle() == []
+    assert request.request_id not in engine.scheduler.requests
+    assert engine.num_store_failures == 0
+
+
+def test_error_raised_by_the_manager_ends_the_engine(start_engine):
+    engine = start_engine(1)
+    client = GatedProcessSpec.client
+    client.submit(
+        OffloadingManager.prepare_load, [_OTHER_KEY], [BS], ReqContext("other")
+    )
+    with pytest.raises(ManagerProcessError, match="not found in cache"):
+        wait_until(lambda: engine.step() == ({}, {}) and False)
+
+
+def test_engine_loads_what_it_stored_as_it_does_in_process(start_engine):
+    def serve(spec_cls: type[CPUOffloadingSpec]) -> list[tuple[int, list[list[int]]]]:
+        engine = start_engine(
+            0, num_free_chunks=3, access_mode="readwrite", spec_cls=spec_cls
+        )
+        served = []
+        for num_chunks in (2, 2, 3, 2):
+            # Only the CPU cache survives this.
+            assert engine.scheduler.reset_prefix_cache()
+            engine.add_request(num_chunks, common_prefix_len=num_chunks * BS)
+            served.append(engine.serve_request())
+        engine.scheduler.shutdown()
+        return served
+
+    in_process = serve(CPUOffloadingSpec)
+    assert [hit for hit, _ in in_process] == [0, 2 * BS, 2 * BS, 2 * BS]
+    assert serve(AsyncCPUOffloadingSpec) == in_process
+
+
+class _CacheExecutor(Executor):
+    """Supply one layer's cache layout without loading a model."""
+
+    @override
+    def _init_executor(self) -> None:
+        pass
+
+    @override
+    def check_health(self) -> None:
+        pass
+
+    @override
+    def collective_rpc(self, method, *args, **kwargs):
+        if method == "get_kv_cache_layer_configs":
+            spec = AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+            )
+            return [{"layer": full_layer(spec)}]
+        if method == "get_supported_kv_cache_layouts":
+            return [["LBNHC"]]
+        if method == "determine_available_memory":
+            return [1 << 20]
+        return []
+
+
+def _start_core(spec_cls, executor=_CacheExecutor) -> EngineCore:
+    config = create_vllm_config(
+        max_model_len=128,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": spec_cls.__name__,
+            "spec_module_path": spec_cls.__module__,
+            "cpu_bytes_to_use": SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        },
+    )
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.enable_extensible_kv_cache = False
+    return EngineCore(config, executor, collect_stats=True)
+
+
+def test_engine_core_owns_the_manager_process():
+    for spec in (CPUOffloadingSpec, AsyncCPUOffloadingSpec, AsyncCPUOffloadingSpec):
+        core = _start_core(spec)
+        try:
+            assert len(_manager_processes()) == int(spec is AsyncCPUOffloadingSpec)
+            assert core.reset_prefix_cache(reset_connector=True)
+        finally:
+            core.shutdown()
+        assert not _manager_processes()
+
+
+def test_failed_handshake_releases_the_manager_process():
+    class FailedHandshake(_CacheExecutor):
+        @override
+        def get_kv_connector_handshake_metadata(self):
+            assert len(_manager_processes()) == 1
+            raise RuntimeError("handshake failed")
+
+    with pytest.raises(RuntimeError, match="handshake failed"):
+        _start_core(AsyncCPUOffloadingSpec, FailedHandshake)
+    gc.collect()
+    assert not _manager_processes()

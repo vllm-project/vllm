@@ -42,7 +42,7 @@ Native offload core
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `ManagerProcessClient` | A child process that runs one `OffloadingManager`, and the ordered channel to it. Never blocks a scheduler step. | Cache state, what a call means for a request. |
-| `AsyncCPUOffloadingManager` | The connector's view of a CPU manager in a child process: calls not answered yet, and which commits stay pinned meanwhile. | Eviction, the channel's transport. |
+| `AsyncCPUOffloadingManager` | The connector's view of a CPU manager in a child process: calls not answered yet, which commits stay pinned meanwhile, and a lost child. | Eviction, the channel's transport. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
@@ -91,6 +91,9 @@ Native offload core
 5. **Failure.** A tier that is not ready returns MISS or skips the store.
    Expected tier and I/O failures become events at the connector; invariant
    violations still assert. See CODE_PRINCIPLES **Failure** for the boundary.
+   When a manager process is lost, `is_available` becomes false. The connector
+   skips new lookups and stores and reports zero readiness. Transfers that
+   already have their slots still finish because the workers own the memory.
 6. **Group semantics.** Consume the normalized `OffloadingGroupConfig` fields
    (for example `sliding_window_size_in_chunks`); never import or branch on
    vLLM KV-cache spec classes. Group layout and sharding stay in the adapter.

@@ -20,6 +20,7 @@ from typing import Any, TypeVar
 import pytest
 from typing_extensions import override
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config.logging import LoggingConfig
 from vllm.logger import configure_logging
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
@@ -36,12 +37,16 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu import manager_process
+from vllm.v1.kv_offload.cpu.async_manager import AsyncCPUOffloadingManager
+from vllm.v1.kv_offload.cpu.async_spec import AsyncCPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.manager_process import (
     ManagerProcessClient,
     ManagerProcessError,
+    ManagerProcessLostError,
 )
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
 _R = TypeVar("_R")
 
@@ -72,6 +77,12 @@ class _SlowManager(CPUOffloadingManager):
     @override
     def on_workers_ready(self) -> None:
         time.sleep(0.01)
+
+
+class _BadConfigManager(CPUOffloadingManager):
+    @override
+    def config_info(self) -> Sequence[ConfigInfoMapping]:
+        raise RuntimeError("failed to read cache configuration")
 
 
 class _LockedManager(CPUOffloadingManager):
@@ -398,12 +409,11 @@ def test_too_many_unanswered_calls_count_as_a_failure(start_client):
             errors.append(str(error))
 
     lookup.add_done_callback(retry)
-    with pytest.raises(ManagerProcessError, match="pending calls") as failure:
+    with pytest.raises(ManagerProcessLostError, match="pending calls") as failure:
         for _ in range(100_000):
             client.submit(OffloadingManager.on_workers_ready)
-    gate.set()
     assert errors == [str(failure.value)]
-    with pytest.raises(ManagerProcessError, match="pending calls"):
+    with pytest.raises(ManagerProcessLostError, match="pending calls"):
         client.poll()
 
 
@@ -412,11 +422,10 @@ def test_child_that_never_answers_counts_as_a_failure(start_client, monkeypatch)
     client = start_client(partial(_GatedManager, gate))
     monkeypatch.setattr(manager_process, "_REPLY_TIMEOUT_S", 0.1)
     lookup = client.submit(OffloadingManager.lookup, [_A], ReqContext("req"))
-    with pytest.raises(ManagerProcessError, match="did not answer a call"):
+    with pytest.raises(ManagerProcessLostError, match="did not answer a call"):
         result_of(client, lookup)
-    with pytest.raises(ManagerProcessError, match="did not answer a call"):
+    with pytest.raises(ManagerProcessLostError, match="did not answer a call"):
         lookup.result(timeout=0)
-    gate.set()
 
 
 def test_reply_timeout_is_for_one_answer(start_client, monkeypatch):
@@ -463,7 +472,7 @@ def test_reply_that_cannot_be_decoded_counts_as_a_failure(start_client):
 def test_exit_of_the_child_is_reported(start_client, caplog_vllm):
     client = start_client(partial(_ExitingManager, 1))
     lookup = client.submit(OffloadingManager.lookup, [_A], ReqContext("req"))
-    with pytest.raises(ManagerProcessError, match="exited with code 3"):
+    with pytest.raises(ManagerProcessLostError, match="exited with code 3"):
         result_of(client, lookup)
     client.shutdown()
     assert "during shutdown" not in caplog_vllm.text
@@ -479,7 +488,7 @@ def test_submit_after_the_child_was_killed_reports_the_exit_code(start_client):
         client.submit(OffloadingManager.on_workers_ready)
         return False
 
-    with pytest.raises(ManagerProcessError, match="exit code -9"):
+    with pytest.raises(ManagerProcessLostError, match="exit code -9"):
         wait_until(is_refused)
 
 
@@ -640,3 +649,29 @@ def test_child_blocked_in_a_call_exits_when_the_client_process_dies(tmp_path):
         with pytest.raises(EOFError):
             observer.recv_bytes()
     assert path.read_text().split() == ["on_workers_ready"]
+
+
+def test_failed_config_query_stops_the_child(start_client):
+    client = start_client(partial(_BadConfigManager, 1))
+    child = client_process()
+    with pytest.raises(ManagerProcessError, match="failed to read cache configuration"):
+        AsyncCPUOffloadingManager(client)
+    assert child not in multiprocessing.active_children()
+
+
+def test_spec_reports_the_same_cache_as_in_process():
+    config = make_offloading_config()
+    expected = CPUOffloadingSpec(config).get_manager(None).config_info()
+    assert expected != [{}]
+    manager = AsyncCPUOffloadingSpec(config).get_manager(None)
+    try:
+        assert manager.config_info() == expected
+    finally:
+        manager.shutdown()
+
+
+def test_spec_rejects_a_trigger_that_cannot_wait_for_an_answer():
+    config = make_offloading_config(extra_config={"store_trigger": "on_preemption"})
+    CPUOffloadingSpec(config)
+    with pytest.raises(ValueError, match="on_preemption"):
+        AsyncCPUOffloadingSpec(config)
