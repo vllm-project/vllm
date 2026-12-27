@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import argparse
 import json
+import math
 from abc import ABC, abstractmethod
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -146,9 +147,10 @@ class PlotBinner:
         for op_key in PLOT_BINNERS:
             if op_key in s:
                 key, _, value = s.partition(op_key)
-                return PLOT_BINNERS[op_key](
-                    key.strip(), float(value.removeprefix(op_key).strip())
-                )
+                width = float(value.removeprefix(op_key).strip())
+                if not math.isfinite(width) or width <= 0:
+                    raise ValueError(f"Expected a positive finite bin width in {s!r}")
+                return PLOT_BINNERS[op_key](key.strip(), width)
         else:
             raise ValueError(
                 f"Invalid operator for plot binner '{s}'. "
