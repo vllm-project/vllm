@@ -4534,6 +4534,24 @@ class Scheduler(SchedulerInterface):
             num_failed_tokens += num_tokens
             bad_block_ids = blocks - sync_blocks_to_evict
             sync_blocks_to_evict |= blocks
+        # So can a request still waiting for its own async load, if it hit such
+        # a block before this report arrived: treat it like one holding an
+        # invalid block.
+        derived_block_ids = sync_blocks_to_evict - invalid_block_ids
+        if derived_block_ids:
+            req_ids, num_tokens, _ = self._update_requests_with_invalid_blocks(
+                (
+                    req
+                    for req in self.kv_holding_waiting
+                    if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                    and req.request_id not in async_failed_req_ids
+                ),
+                derived_block_ids,
+                evict_blocks=False,
+            )
+            async_failed_req_ids |= req_ids
+            total_failed_requests += len(req_ids)
+            total_failed_tokens += num_tokens
 
         total_failed_requests += len(sync_failed_req_ids)
         total_failed_tokens += num_failed_tokens

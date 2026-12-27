@@ -10,7 +10,7 @@ These tests verify correct behavior in three scenarios:
 3. Async recompute case: Invalid blocks should not be cached after transfer
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from unittest.mock import PropertyMock, patch
 
 import pytest
@@ -454,11 +454,17 @@ def test_async_recompute_blocks_not_cached_when_invalid(
 
 
 def _swa_async_scheduler(
-    policy: str, block_size: int, matched_tokens: dict[str, int], **config
+    policy: str,
+    block_size: int,
+    matched_tokens: dict[str, int],
+    async_load_req_ids: Container[str] = frozenset(),
+    sliding_window: int | None = None,
+    **config,
 ) -> Scheduler:
-    """One sliding-window KV cache group (window = block size), prefix caching,
-    async scheduling with two batches in flight and a mock connector that
-    synchronously loads `matched_tokens` per request."""
+    """One sliding-window KV cache group (window = block size by default),
+    prefix caching, async scheduling with two batches in flight and a mock
+    connector that loads `matched_tokens` per request, asynchronously for
+    `async_load_req_ids` and synchronously otherwise."""
     vllm_config = create_vllm_config(
         block_size=block_size, kv_load_failure_policy=policy, **config
     )
@@ -476,7 +482,9 @@ def _swa_async_scheduler(
                     dtype=torch.float32,
                 ),
                 SlidingWindowManager,
-                SlidingWindowManager.config(sliding_window=block_size),
+                SlidingWindowManager.config(
+                    sliding_window=sliding_window or block_size
+                ),
             )
         ],
     )
@@ -488,9 +496,14 @@ def _swa_async_scheduler(
         scheduler = create_scheduler(
             vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
         )
+
+    def get_num_new_matched_tokens(request: Request, _: int) -> tuple[int, bool]:
+        req_id = request.request_id
+        return matched_tokens.get(req_id, 0), req_id in async_load_req_ids
+
     scheduler.connector = create_mock_connector()
     scheduler.connector.get_num_new_matched_tokens.side_effect = (
-        _make_get_num_new_matched_tokens(matched_tokens, False)
+        get_num_new_matched_tokens
     )
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
@@ -582,3 +595,54 @@ def test_failed_sync_load_affects_swa_request_holding_later_chunk(policy: str):
     _assert_failed_with_derived_blocks_evicted(
         scheduler, policy, loader, sharer, sharer_blocks, later_block
     )
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_sync_invalid_block_affects_waiting_swa_request_holding_derived_block(
+    policy: str,
+):
+    """Like `test_sync_invalid_block_affects_swa_request_holding_derived_block`,
+    but the sharer also loads its next block asynchronously, so it is still
+    waiting for that load when the loader's failure is reported. It must be
+    failed, or recompute from the derived block once its load completes."""
+    block_size = 8
+    loader = create_request(num_tokens=24, common_prefix_len=24, block_size=block_size)
+    sharer = create_request(num_tokens=40, common_prefix_len=24, block_size=block_size)
+    # The sharer's window reaches back from its first computed token (32) to the
+    # derived block, but not to the failed one.
+    scheduler = _swa_async_scheduler(
+        policy,
+        block_size,
+        {loader.request_id: 16, sharer.request_id: 8},
+        async_load_req_ids={sharer.request_id},
+        sliding_window=2 * block_size,
+    )
+
+    # Step 1: the loader loads tokens 0..15 and computes 16..23 over them.
+    scheduler.add_request(loader)
+    loader_output = scheduler.schedule()
+    (loader_blocks,) = scheduler.kv_cache_manager.get_block_ids(loader.request_id)
+    failed_block, derived_block = loader_blocks[1], loader_blocks[2]
+
+    # Step 2, before step 1's output: the sharer hits 24 tokens and starts an
+    # asynchronous load of tokens 24..31.
+    scheduler.add_request(sharer)
+    scheduler.schedule()
+    assert sharer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (sharer_blocks,) = scheduler.kv_cache_manager.get_block_ids(sharer.request_id)
+    assert derived_block in sharer_blocks and failed_block not in sharer_blocks
+
+    scheduler.update_from_output(
+        loader_output,
+        create_model_runner_output([loader], invalid_block_ids={failed_block}),
+    )
+    if policy == "fail":
+        assert sharer.status == RequestStatus.FINISHED_ERROR
+    else:
+        assert sharer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert sharer.request_id in scheduler.failed_recving_kv_req_ids
+        assert sharer.num_computed_tokens <= (
+            sharer_blocks.index(derived_block) * block_size
+        )
+    block_pool = scheduler.kv_cache_manager.block_pool
+    assert block_pool.blocks[derived_block].block_hash is None
