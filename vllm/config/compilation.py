@@ -1691,12 +1691,7 @@ class CompilationConfig:
                 "and make sure compilation mode is VLLM_COMPILE"
             )
 
-        # For Mamba models with FULL decode cudagraphs, each decode
-        # sequence needs one Mamba cache block. The decode cudagraph
-        # dispatcher already caps batch sizes at max_num_seqs, so we just
-        # need to verify that enough blocks exist. Raising here instead
-        # of silently capping cudagraph_capture_sizes avoids unintended
-        # restrictions on PIECEWISE (prefill) cudagraphs.
+        # Check Mamba blocks for FULL graphs without capping PIECEWISE prefill.
         # See: https://github.com/vllm-project/vllm/issues/34094
         if (
             kv_cache_config is not None
@@ -1706,14 +1701,28 @@ class CompilationConfig:
             and kv_cache_config.has_mamba_layers
             and max_num_reqs > kv_cache_config.num_blocks
         ):
-            raise ValueError(
-                f"max_num_seqs ({max_num_reqs}) exceeds available Mamba cache "
-                f"blocks ({kv_cache_config.num_blocks}). Each decode sequence "
-                "requires one Mamba cache block, so CUDA graph capture cannot "
-                "proceed. Please lower max_num_seqs to at most "
-                f"{kv_cache_config.num_blocks} or increase "
-                "gpu_memory_utilization."
-            )
+            # Only a separate single-token decode routine is fully described
+            # by the request grid. Mixed FULL and speculative graphs can use
+            # token-keyed shapes, so keep the scheduler bound for those.
+            required_blocks = max_num_reqs
+            sizes = self.decode_cudagraph_capture_request_sizes
+            if (
+                cudagraph_mode.separate_routine()
+                and uniform_decode_query_len == 1
+                and sizes is not None
+                and self.max_cudagraph_capture_size is not None
+            ):
+                shapes = decode_cudagraph_capture_shapes(
+                    sizes, {1: max_num_reqs}, decode_cudagraph_capture_max_tokens(self)
+                )
+                required_blocks = max((n for n, _ in shapes), default=0)
+
+            if required_blocks > kv_cache_config.num_blocks:
+                raise ValueError(
+                    f"FULL CUDA graph request limit ({required_blocks}) exceeds "
+                    f"available Mamba cache blocks ({kv_cache_config.num_blocks}). "
+                    "Reduce max_num_seqs or provide more cache blocks."
+                )
 
         self.cudagraph_mode = cudagraph_mode
         return cudagraph_mode

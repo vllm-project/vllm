@@ -225,6 +225,29 @@ def test_mamba_cache_cg_padding(
         )
 
 
+def test_mamba_small_decode_graphs_with_larger_scheduler_limit(vllm_runner):
+    """A fixed pool can fit all decode graphs but not max_num_seqs."""
+    with vllm_runner(
+        HYBRID_MODELS[0],
+        enable_prefix_caching=False,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=32,
+        num_gpu_blocks_override=16,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4],
+        },
+    ) as model:
+        outputs = model.llm.generate(
+            ["Hello", "Good morning", "Good evening"],
+            SamplingParams(temperature=0, max_tokens=3, ignore_eos=True),
+        )
+        assert model.llm.llm_engine.vllm_config.scheduler_config.max_num_seqs == 32
+        assert [len(o.outputs[0].token_ids) for o in outputs] == [3, 3, 3]
+
+
 @pytest.mark.parametrize("model", [SSM_MODELS[0], HYBRID_MODELS[0]])
 def test_fail_upon_inc_requests_and_finished_requests_lt_available_blocks(
     vllm_runner,
