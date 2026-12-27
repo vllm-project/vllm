@@ -16,6 +16,9 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CompilationMode
+from vllm.distributed.aux_output_connector.connector import (
+    AuxOutputConnectorMetadata,
+)
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
     BatchDescriptor,
@@ -1211,7 +1214,11 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
     bind.assert_called_once_with(model, capturer)
     pcp_manager = Mock()
     connector._pcp_manager = pcp_manager
-    connector.begin_step(Mock())
+    connector.begin_step(
+        AuxOutputConnectorMetadata(
+            generation=0, requests={}, block_hashes={}, finished_requests=()
+        )
+    )
     assert connector.prepare_output(Mock()) is None
     if tp_first:
         capturer.restore_pcp_rows.assert_called_once_with(pcp_manager, write=False)
