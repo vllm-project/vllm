@@ -355,12 +355,13 @@ class _Qwen3StreamingParserEngine(StreamingParserEngine):
     def reset(self, initial_state: ParserState | None = None) -> None:
         super().reset(initial_state)
         self._param_tail = ""
-        self._wrapper = ""
+        self._wrappers: list[str] = []
         self._header: str | None = None
 
     def _take_pending(self) -> str:
-        pending = self._wrapper + (self._header or "") + self._param_tail
-        self._wrapper = self._param_tail = ""
+        pending = "".join(self._wrappers) + (self._header or "") + self._param_tail
+        self._wrappers.clear()
+        self._param_tail = ""
         self._header = None
         return pending
 
@@ -386,27 +387,39 @@ class _Qwen3StreamingParserEngine(StreamingParserEngine):
         if terminal == "CLOSE_ANGLE":
             return super()._on_terminal(terminal, value, token_count)
 
-        # A wrapper pair can itself be file content. Wait for a complete
-        # function header and its first parameter or closing tag.
-        events = []
-        if self._wrapper:
-            if self._header is None and terminal == "TOOL_START":
-                self._wrapper += value
+        # Either wrapper can be missing. Only consider a bare header if
+        # this grammar also allows it to open a call outside a parameter.
+        if self.state == ParserState.TOOL_ARG_VALUE and not self._param_tail:
+            if terminal == "TOOL_START" and self._header is None:
+                self._wrappers.append(value)
                 self._header = ""
                 return []
-            if self._header == "" and terminal == "FUNC_PREFIX":
-                self._header = value
-                return []
-            if self._header and terminal in ("PARAM_START", "FUNC_END", "TOOL_END"):
-                match = _FUNC_HEADER.fullmatch(self._header)
-                if match:
-                    self._take_pending()
-                    events = self._apply_transition(_RESTART, match[1])
+            if terminal == "FUNC_PREFIX" and not self._header:
+                source = (
+                    ParserState.TOOL_PREAMBLE
+                    if self._header == ""
+                    else ParserState.CONTENT
+                )
+                if (source, terminal) in self.config.transitions:
+                    self._header = value
+                    return []
 
-        if self._param_tail or self._wrapper:
+        # Without both wrappers, a closing tag can be part of a quoted
+        # example. Require the next parameter before switching functions.
+        events = []
+        if self._header and (
+            terminal == "PARAM_START"
+            or (len(self._wrappers) == 2 and terminal in ("FUNC_END", "TOOL_END"))
+        ):
+            match = _FUNC_HEADER.fullmatch(self._header)
+            if match:
+                self._take_pending()
+                events = self._apply_transition(_RESTART, match[1])
+
+        if self._param_tail or self._wrappers or self._header:
             events.extend(super()._emit_for_state(self._take_pending()))
         if self.state == ParserState.TOOL_ARG_VALUE and terminal == "TOOL_END":
-            self._wrapper = value
+            self._wrappers.append(value)
         else:
             events.extend(super()._on_terminal(terminal, value, token_count))
         return events
@@ -439,17 +452,17 @@ class _Qwen3StreamingParserEngine(StreamingParserEngine):
                     else ParserState.TOOL_ARGS
                 )
 
-        if self._wrapper:
+        if self._wrappers or self._header:
             if self._header:
                 candidate = self._header + text
                 if _FUNC_HEADER.fullmatch(candidate, partial=True):
                     self._header = candidate
                     return []
             elif not text.strip():
-                self._wrapper += text
+                self._wrappers[-1] += text
                 return []
-            text = self._wrapper + (self._header or "") + text
-            self._wrapper = ""
+            text = "".join(self._wrappers) + (self._header or "") + text
+            self._wrappers.clear()
             self._header = None
         return super()._emit_for_state(text, token_count)
 

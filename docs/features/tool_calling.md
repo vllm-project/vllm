@@ -196,10 +196,12 @@ as text, even with spaces around the `=` in `<parameter = content>`.
 If the model omits `</function>`, `</tool_call>` can still close the call
 after the last parameter or an empty argument list.
 
-If a parameter never closes, the parser can still recover the next call.
-It looks for `</tool_call>` followed by `<tool_call>`, a complete function
-header and the first parameter or a closing tag. Whitespace between the
-tags is optional. A quoted header alone stays in the parameter value.
+If a parameter never closes, a new function header followed by a
+`<parameter=...>` tag starts a separate call, even if the model omitted
+`</tool_call>`, the next `<tool_call>`, or both. A quoted header followed
+by prose or `</parameter>` stays in the value. To recover a call with no
+arguments, the parser needs both wrapper tags and a closing function or
+tool tag.
 
 Hermes and LongCat accept a complete JSON object without a closing tag.
 In non-streaming mode they keep literal examples such as

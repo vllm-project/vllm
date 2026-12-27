@@ -1126,6 +1126,10 @@ def test_qwen4_parser_opens_tool_calls_only_on_control_tokens():
     control = [_VOCAB["<tool_call>"], *map(ord, f"\n{call}"), _VOCAB["</tool_call>"]]
     assert stream(control) == ("", ["f"])
 
+    # A bare header inside an open value is not a second control token.
+    body = "<function=write_file><parameter=content>abc\n" + call
+    assert stream([control[0], *map(ord, body), control[-1]]) == ("", ["write_file"])
+
     _, content, tool_calls = make_parser().parse(
         call,
         request,

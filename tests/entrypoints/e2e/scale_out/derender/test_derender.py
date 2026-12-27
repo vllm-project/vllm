@@ -1763,15 +1763,23 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
             )
             for sep in ("=", " = ")
         ],
-        (
+        *[
             (
-                "<function=write_file><parameter=content>unfinished</tool_call>\n"
-                "<tool_call>\n<function=get_weather><parameter=city>Paris</parameter>"
-                "</function></tool_call>"
-            ),
-            "get_weather",
-            {"city": "Paris"},
-        ),
+                (
+                    "<function=write_file><parameter=content>unfinished"
+                    f"{wrappers}<function=get_weather><parameter=city>Paris</parameter>"
+                    "</function></tool_call>"
+                ),
+                "get_weather",
+                {"city": "Paris"},
+            )
+            for wrappers in (
+                "</tool_call>\n<tool_call>\n",
+                "\n<tool_call>\n",
+                "</tool_call>\n",
+                "\n",
+            )
+        ],
     ],
     ids=[
         "truncated-name",
@@ -1782,6 +1790,9 @@ async def test_e2e_parser_uses_caller_prompt_token_ids(qwen3_client):
         "literal-tool-end",
         "spaced-opener",
         "restart",
+        "restart-open",
+        "restart-close",
+        "restart-bare",
     ],
 )
 async def test_qwen3_tool_call_boundaries(qwen3_client, stream, body, name, parameters):

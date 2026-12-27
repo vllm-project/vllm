@@ -359,26 +359,44 @@ class TestStreaming:
             "content": "Use </tool_call> <tool_call><function=get> as text."
         }
 
+    @pytest.mark.parametrize("wrapper", ["", "<tool_call>", "</tool_call>"])
+    @pytest.mark.parametrize("suffix", ["", "</tool_call>"])
+    def test_literal_function_header(self, mock_request, wrapper, suffix):
+        parser = Qwen3Parser(
+            make_mock_tokenizer({}), chat_template_kwargs={"enable_thinking": False}
+        )
+        text = f"abc\n{wrapper}<function=get_weather>{suffix}"
+        chunks = [
+            "<tool_call><function=write_file><parameter=content>",
+            text,
+            "</parameter><parameter=path>notes.md</parameter></function></tool_call>",
+        ]
+        results = simulate_tool_streaming(parser, mock_request, chunks)
+        assert not collect_content(results)
+        assert collect_function_name(results) == "write_file"
+        assert json.loads(collect_tool_arguments(results)) == {
+            "content": text,
+            "path": "notes.md",
+        }
+
     @pytest.mark.parametrize("published", [False, True])
-    def test_restart_after_unclosed_parameter(self, mock_request, published):
+    @pytest.mark.parametrize(
+        "wrappers",
+        [("</tool_call>", "<tool_call>"), ("<tool_call>",), ("</tool_call>",), ()],
+        ids=["both", "open", "close", "bare"],
+    )
+    def test_restart_after_unclosed_parameter(self, mock_request, published, wrappers):
         parser = Qwen3Parser(
             make_mock_tokenizer({}), chat_template_kwargs={"enable_thinking": False}
         )
         opening = "<tool_call><function=write_file>"
         value = "<parameter=content>draft"
-        restart = "</tool_call>\n<tool_call>\n<function=get_weather><parameter=city>"
+        restart = [chunk for tag in wrappers for chunk in (tag, "\n")]
+        restart.extend(["<function=get_weather>", "<parameter=city>"])
         chunks = (
-            [
-                opening + value,
-                "</tool_call>",
-                "\n",
-                "<tool_call>",
-                "\n",
-                "<function=get_weather>",
-                "<parameter=city>",
-            ]
+            [opening + value, *restart]
             if published
-            else [opening, value + restart]
+            else [opening, value + "".join(restart)]
         )
         chunks.append("Paris</parameter></function></tool_call>")
         results = simulate_tool_streaming(parser, mock_request, chunks)
