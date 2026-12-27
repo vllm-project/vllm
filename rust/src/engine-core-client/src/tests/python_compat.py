@@ -597,6 +597,7 @@ class EngineCoreReadyResponse:
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
     allow_missing_mm_embeddings: bool = False
+    mm_device_do_normalize: bool = False
     is_kv_consumer: bool = False
     writes_aux_objects: bool = False
     max_mm_embeds_per_request: int | None = None
@@ -659,6 +660,7 @@ ready_response = EngineCoreReadyResponse(
     enable_expert_parallel=True,
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
+    mm_device_do_normalize=True,
     is_kv_consumer=True,
     writes_aux_objects=True,
     max_mm_embeds_per_request=16384,

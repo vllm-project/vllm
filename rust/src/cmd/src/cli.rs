@@ -286,6 +286,10 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Render image and video pixels as the raw `uint8` that an engine with
+    /// `--mm-device-do-normalize` takes; set it to the engine's.
+    #[arg(long)]
+    mm_device_do_normalize: bool,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -338,6 +342,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            mm_device_do_normalize: self.mm_device_do_normalize,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             tls,
@@ -621,6 +626,13 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
+
+    /// Send image and video pixels as raw `uint8` and rescale and normalize them
+    /// on the engine's device. Requires support from both the model and the
+    /// frontend's processor for it.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    #[serde(default)]
+    pub mm_device_do_normalize: bool,
 
     /// Fraction of video tokens the engine prunes from each video; pruning is
     /// enabled when it is greater than 0. The Rust frontend's multimodal
@@ -1235,6 +1247,7 @@ impl SharedRuntimeArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            mm_device_do_normalize: self.mm_device_do_normalize,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
@@ -1869,6 +1882,9 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        if self.runtime.mm_device_do_normalize {
+            managed_engine.python_args.push("--mm-device-do-normalize".to_string());
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.

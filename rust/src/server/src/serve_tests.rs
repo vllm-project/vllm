@@ -17,8 +17,12 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vllm_chat::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection};
+use vllm_engine_core_client::mock_engine::default_ready_response;
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_engine_core_client::test_utils::{IpcNamespace, spawn_mock_engine_task};
+use vllm_engine_core_client::test_utils::{
+    IpcNamespace, spawn_mock_engine_task, spawn_mock_engine_task_with_ready,
+};
 use vllm_engine_core_client::{EngineId, TransportMode};
 use vllm_llm::{
     BoxGenerateOutputStream, GenerateRequest, GenerationTask, Llm, LlmFingerprint, LlmInfo,
@@ -150,6 +154,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        mm_device_do_normalize: false,
         media_access: Default::default(),
         media_concurrency: NonZeroUsize::MIN,
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
@@ -167,6 +172,24 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         shutdown_timeout: Duration::from_secs(5),
         keep_alive_on_engine_death: false,
         keep_alive_timeout: Duration::from_secs(5),
+    }
+}
+
+/// An engine-core config that connects over `transport_mode`.
+fn engine_core_config(transport_mode: TransportMode) -> EngineCoreConfig {
+    EngineCoreConfig {
+        transport_mode,
+        coordinator_mode: CoordinatorMode::None,
+        lora_modules: Vec::new(),
+        default_mm_loras: Default::default(),
+        stream_interval: NonZeroU32::MIN,
+        admission_limits: Default::default(),
+        disable_log_stats: false,
+        log_stats_interval: None,
+        custom_histogram_buckets: Default::default(),
+        disable_request_id_randomization: false,
+        manages_engine: false,
+        profiler: None,
     }
 }
 
@@ -263,6 +286,68 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
 }
 
+/// Pixels normalized twice or never only show as wrong output, so one
+/// data-parallel rank that disagrees with the frontend fails the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rank_that_disagrees_on_pixel_normalization_fails_the_start() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3_vl","vocab_size":16,"image_token_id":1,"video_token_id":2,"vision_start_token_id":3,"vision_end_token_id":4,"vision_config":{"patch_size":16}}"#,
+    )
+    .expect("write config.json");
+    std::fs::write(
+        model_dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0,"<|image_pad|>":1,"<|video_pad|>":2},"unk_token":"<unk>"}}"#,
+    )
+    .expect("write tokenizer.json");
+
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let engines = [(0, true), (1, false)].map(|(rank, mm_device_do_normalize)| {
+        let ready_response = EngineCoreReadyResponse {
+            mm_device_do_normalize,
+            ..default_ready_response()
+        };
+        spawn_mock_engine_task_with_ready(
+            handshake_address.clone(),
+            EngineId::from_engine_index(rank),
+            ready_response,
+            |_dealer, _push| Box::pin(async {}),
+        )
+    });
+    let engine_core = engine_core_config(TransportMode::HandshakeOwner {
+        handshake_address,
+        advertised_host: "127.0.0.1".to_string(),
+        engine_start_index: 0,
+        engine_count: 2,
+        data_parallel_size: 2,
+        ready_timeout: Some(Duration::from_secs(10)),
+        local_input_address: Some(ipc.input_endpoint()),
+        local_output_address: Some(ipc.output_endpoint()),
+    });
+    let config = ServerConfig {
+        skip_tokenizer_init: false,
+        mm_device_do_normalize: true,
+        ..server_config(model_dir.path(), &model_dir.path().join("server.sock"))
+    };
+
+    let error = Server::new(
+        config,
+        LlmSource::EngineCore(engine_core),
+        crate::builtin_registry(),
+    )
+    .serve(CancellationToken::new())
+    .await
+    .expect_err("a rank that normalizes differently is refused");
+    expect_test::expect!["multimodal preprocessing error: the engine runs with mm_device_do_normalize=false, but the Rust frontend with true; start both with --mm-device-do-normalize if the model supports it, else both with --no-mm-device-do-normalize"].assert_eq(&error.to_string());
+
+    for (shutdown, engine) in engines {
+        let _ = shutdown.send(());
+        engine.await.expect("mock engine task");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
     let cache = MmProcessorShmCache::create(MmCacheConfig {
@@ -280,29 +365,16 @@ async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
         EngineId::from_engine_index(3),
         |_dealer, _push| Box::pin(async {}),
     );
-    let engine_core = EngineCoreConfig {
-        transport_mode: TransportMode::HandshakeOwner {
-            handshake_address,
-            advertised_host: "127.0.0.1".to_string(),
-            engine_start_index: 3,
-            engine_count: 1,
-            data_parallel_size: 4,
-            ready_timeout: Some(Duration::from_secs(10)),
-            local_input_address: Some(ipc.input_endpoint()),
-            local_output_address: Some(ipc.output_endpoint()),
-        },
-        coordinator_mode: CoordinatorMode::None,
-        lora_modules: Vec::new(),
-        default_mm_loras: Default::default(),
-        stream_interval: NonZeroU32::MIN,
-        admission_limits: Default::default(),
-        disable_log_stats: false,
-        log_stats_interval: None,
-        custom_histogram_buckets: Default::default(),
-        disable_request_id_randomization: false,
-        manages_engine: false,
-        profiler: None,
-    };
+    let engine_core = engine_core_config(TransportMode::HandshakeOwner {
+        handshake_address,
+        advertised_host: "127.0.0.1".to_string(),
+        engine_start_index: 3,
+        engine_count: 1,
+        data_parallel_size: 4,
+        ready_timeout: Some(Duration::from_secs(10)),
+        local_input_address: Some(ipc.input_endpoint()),
+        local_output_address: Some(ipc.output_endpoint()),
+    });
     let config = server_config(Path::new("model"), Path::new("server.sock"));
     let model_name = "with-mm-cache";
     let (llm, _) = connect_engine_core(

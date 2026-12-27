@@ -65,9 +65,7 @@ impl ManagedEngineConfig {
     }
 
     /// Env vars every managed engine needs when serving the Rust frontend:
-    /// `VLLM_USE_RUST_FRONTEND=1` tells Python vLLM to keep frontend-side
-    /// multimodal normalization (`mm_device_do_normalize = False`,
-    /// vllm/config/model.py) instead of expecting raw uint8 pixels.
+    /// `VLLM_USE_RUST_FRONTEND=1` tells Python vLLM which frontend serves it.
     pub fn rust_frontend_envs() -> Vec<(String, String)> {
         vec![("VLLM_USE_RUST_FRONTEND".to_string(), "1".to_string())]
     }
@@ -87,9 +85,11 @@ impl ManagedEngineConfig {
             .arg(self.handshake_port.to_string())
             .arg("--data-parallel-size")
             .arg(self.data_parallel_size.to_string())
-            // Managed serve overrides this default when it configures a cache.
+            // Managed serve overrides these defaults, the first when it
+            // configures a cache.
             .arg("--mm-processor-cache-gb")
-            .arg("0");
+            .arg("0")
+            .arg("--no-mm-device-do-normalize");
         if let Some(client_handshake_address) = &self.client_handshake_address {
             command.arg("--headless-client-handshake-address").arg(client_handshake_address);
         }
@@ -360,6 +360,7 @@ mod tests {
                 "4",
                 "--mm-processor-cache-gb",
                 "0",
+                "--no-mm-device-do-normalize",
                 "--data-parallel-size-local",
                 "2",
                 "--data-parallel-start-rank",
@@ -409,7 +410,7 @@ mod tests {
         let command = config.to_command();
         assert!(format!("{command:?}").contains("hf_secret"));
 
-        expect![[r#"VLLM_USE_RUST_FRONTEND="1" "python3" "-m" "vllm.entrypoints.cli.main" "serve" "Qwen/Qwen3-0.6B" "--headless" "--data-parallel-address" "127.0.0.1" "--data-parallel-rpc-port" "62100" "--data-parallel-size" "1" "--mm-processor-cache-gb" "0" "--hf-token" "***" "--api_key=***" "--hf-token" "--dtype" "float16""#]].assert_eq(&format!("{:?}", redacted_for_log(&command)));
+        expect![[r#"VLLM_USE_RUST_FRONTEND="1" "python3" "-m" "vllm.entrypoints.cli.main" "serve" "Qwen/Qwen3-0.6B" "--headless" "--data-parallel-address" "127.0.0.1" "--data-parallel-rpc-port" "62100" "--data-parallel-size" "1" "--mm-processor-cache-gb" "0" "--no-mm-device-do-normalize" "--hf-token" "***" "--api_key=***" "--hf-token" "--dtype" "float16""#]].assert_eq(&format!("{:?}", redacted_for_log(&command)));
     }
 
     #[tokio::test]

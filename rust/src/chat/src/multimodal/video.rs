@@ -207,7 +207,12 @@ fn build_video_item(
     mm_hash: String,
     model_dtype: ModelDtype,
 ) -> Result<PreparedItem> {
-    let tensors = tensor::collect_tensors(preprocessed, support.spec.primary_key(), model_dtype)?;
+    let tensors = tensor::collect_tensors(
+        preprocessed,
+        support.spec.primary_key(),
+        support.spec.raw_pixels,
+        model_dtype,
+    )?;
 
     let mut data = MmKwargsItem::new();
     for (key, tensor) in tensors {
@@ -295,6 +300,7 @@ mod tests {
                 Arc::new(qwen3_vl_tokenizer()),
                 std::collections::HashMap::new(),
                 &std::collections::HashMap::new(),
+                false,
                 &Default::default(),
                 &crate::multimodal::models::test_helpers::builtin(),
             )

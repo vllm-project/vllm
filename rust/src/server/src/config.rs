@@ -438,6 +438,9 @@ pub struct ServerConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Leave image and video pixels for the engine to normalize; must match the
+    /// engine's setting.
+    pub mm_device_do_normalize: bool,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.

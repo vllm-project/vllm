@@ -157,6 +157,9 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    /// Whether image and video pixels are left for the engine to normalize
+    /// (`--mm-device-do-normalize`).
+    mm_device_do_normalize: bool,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -273,6 +276,9 @@ struct ResolvedMultimodalSpec {
     renamed_metadata: HashMap<String, String>,
     /// Whether each item is preprocessed on its own rather than in one batch.
     separate_items: bool,
+    /// Whether the primary tensor is sent as raw `uint8` pixels, which the
+    /// engine normalizes.
+    raw_pixels: bool,
 }
 
 impl ResolvedMultimodalSpec {
@@ -285,6 +291,7 @@ impl ResolvedMultimodalSpec {
             encoder_input_key: raw.encoder_input_key_for(modality),
             renamed_metadata: HashMap::new(),
             separate_items: false,
+            raw_pixels: false,
         }
     }
 
@@ -615,6 +622,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        mm_device_do_normalize: bool,
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
@@ -687,6 +695,7 @@ impl MultimodalModelInfo {
                 mm_processor_kwargs,
                 "audio_kwargs",
             )?,
+            mm_device_do_normalize,
             limit_mm_per_prompt,
             media_access,
             registry,
@@ -701,17 +710,30 @@ impl MultimodalModelInfo {
         preprocessor_config: PreProcessorConfig,
         video_preprocessor_config: PreProcessorConfig,
         audio_preprocessor_config: PreProcessorConfig,
+        mm_device_do_normalize: bool,
         limit_mm_per_prompt: MmLimitPerPrompt,
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
-        let (image, video) = Self::resolve_vision_lanes(
+        let (mut image, mut video) = Self::resolve_vision_lanes(
             &context,
             model_spec,
             preprocessor_config,
             video_preprocessor_config,
             registry,
         )?;
+        if mm_device_do_normalize {
+            for lane in [&mut image, &mut video].into_iter().flatten() {
+                if !lane.processor.emits_pixel_bytes() {
+                    bail_multimodal!(
+                        "the Rust frontend can only send normalized `{}` pixels for this model; \
+                         pass --no-mm-device-do-normalize",
+                        lane.spec.modality
+                    );
+                }
+                lane.spec.raw_pixels = true;
+            }
+        }
         let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
 
         // The engine accepts the modalities the spec declares for this
@@ -813,7 +835,22 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            mm_device_do_normalize,
         }))
+    }
+
+    /// Check that an engine normalizes image and video pixels exactly when this
+    /// frontend leaves that to it; a mismatch would only show as wrong output.
+    pub fn check_engine_normalization(&self, mm_device_do_normalize: bool) -> Result<()> {
+        if mm_device_do_normalize != self.mm_device_do_normalize {
+            bail_multimodal!(
+                "the engine runs with mm_device_do_normalize={mm_device_do_normalize}, but the \
+                 Rust frontend with {}; start both with --mm-device-do-normalize if the model \
+                 supports it, else both with --no-mm-device-do-normalize",
+                self.mm_device_do_normalize
+            );
+        }
+        Ok(())
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -1807,6 +1844,7 @@ mod tests {
             preprocessor_config,
             video_preprocessor_config,
             audio_preprocessor_config,
+            false,
             limit_mm_per_prompt,
             &MediaAccess::default(),
             &registry,
@@ -3026,6 +3064,7 @@ mod tests {
             Arc::new(muse_spark_tokenizer()),
             HashMap::new(),
             &std::collections::HashMap::new(),
+            false,
             &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
@@ -3198,6 +3237,7 @@ mod tests {
             Arc::new(qwen3_vl_tokenizer()),
             limit_mm_per_prompt,
             &HashMap::new(),
+            false,
             &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
@@ -3829,9 +3869,9 @@ mod tests {
 
         let data = feature.data.as_ref().unwrap();
         // Normalized f32 patches flat over the image's 30x40 grid: the
-        // frontend rescales (1/255) and CLIP-normalizes in the processor
-        // because the engine runs with `mm_device_do_normalize=False` (an
-        // IdentityInputNorm pass-through).
+        // processor rescales (1/255) and CLIP-normalizes, and the engine runs
+        // with `mm_device_do_normalize=False` (an IdentityInputNorm
+        // pass-through).
         let pixels = &data["pixel_values"];
         assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
         let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {

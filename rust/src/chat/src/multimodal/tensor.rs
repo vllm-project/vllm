@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use half::{bf16, f16};
-use llm_multimodal::{EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs};
+use llm_multimodal::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs};
 use ndarray::ArrayD;
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
 use vllm_engine_core_client::protocol::multimodal::MmKwargValue as ProtocolKwargValue;
@@ -27,10 +27,12 @@ pub(super) enum KwargValue {
 ///
 /// `primary_key` names the encoder-input tensor as the model's forward kwargs
 /// expect it (e.g. `pixel_values` for images, `pixel_values_videos` for
-/// videos).
+/// videos). With `raw_pixels` it is sent as the processor's `uint8` pixels, else
+/// normalized in `float_dtype`.
 pub(super) fn collect_tensors(
     preprocessed: PreprocessedEncoderInputs,
     primary_key: &str,
+    raw_pixels: bool,
     float_dtype: ModelDtype,
 ) -> Result<HashMap<String, KwargValue>> {
     let PreprocessedEncoderInputs {
@@ -39,11 +41,21 @@ pub(super) fn collect_tensors(
         ..
     } = preprocessed;
 
-    let encoder_input = match encoder_input {
-        EncoderInput::F32(array) => array,
-        encoder_input => encoder_input.as_f32().into_owned(),
+    let primary_value = match encoder_input {
+        EncoderInput::U8 { .. } if raw_pixels => {
+            let shape = encoder_input.shape().to_vec();
+            let pixels =
+                encoder_input.into_bytes_as(EncoderDtype::Uint8).map_err(Error::Multimodal)?;
+            KwargValue::Tensor {
+                wire: WireTensor::from_raw(TensorDtype::U8, shape, pixels),
+            }
+        }
+        _ if raw_pixels => bail_multimodal!("processor returned no raw pixels for `{primary_key}`"),
+        EncoderInput::F32(array) => KwargValue::from_f32_array(array, float_dtype)?,
+        encoder_input => {
+            KwargValue::from_f32_array(encoder_input.as_f32().into_owned(), float_dtype)?
+        }
     };
-    let primary_value = KwargValue::from_f32_array(encoder_input, float_dtype)?;
 
     let mut tensors = HashMap::new();
     tensors.insert(primary_key.to_string(), primary_value);
@@ -291,6 +303,7 @@ fn raw_tensor_bytes(tensor: &WireTensor) -> Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm_multimodal::PixelNorm;
     use ndarray::{Array2, s};
 
     #[test]
@@ -320,7 +333,7 @@ mod tests {
             let shape = array.shape().to_vec();
             let preprocessed = PreprocessedEncoderInputs::new(array, vec![6], vec![(3, 2)]);
             let tensors =
-                collect_tensors(preprocessed, "pixel_values", ModelDtype::Float32).unwrap();
+                collect_tensors(preprocessed, "pixel_values", false, ModelDtype::Float32).unwrap();
 
             let ProtocolKwargValue::Tensor(tensor) =
                 ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
@@ -336,6 +349,33 @@ mod tests {
                 "{name} layout data"
             );
         }
+    }
+
+    #[test]
+    fn collect_tensors_sends_raw_pixels_unchanged_and_never_converts_to_them() {
+        let pixels = EncoderInput::bytes(
+            Array2::from_shape_vec((2, 3), vec![0_u8, 1, 2, 253, 254, 255]).unwrap(),
+            PixelNorm {
+                scale: 1.0,
+                offset: [127.5; 3],
+                divisor: [127.5; 3],
+                channel_block: 1,
+            },
+        );
+        let preprocessed = PreprocessedEncoderInputs::new(pixels, vec![6], vec![(3, 2)]);
+        let tensors =
+            collect_tensors(preprocessed, "pixel_values", true, ModelDtype::BFloat16).unwrap();
+        let KwargValue::Tensor { wire } = &tensors["pixel_values"] else {
+            panic!("expected tensor");
+        };
+        assert_eq!(
+            wire,
+            &WireTensor::from_raw(TensorDtype::U8, vec![2, 3], vec![0, 1, 2, 253, 254, 255])
+        );
+
+        let normalized =
+            PreprocessedEncoderInputs::new(Array2::<f32>::zeros((2, 3)), vec![6], vec![(3, 2)]);
+        assert!(collect_tensors(normalized, "pixel_values", true, ModelDtype::BFloat16).is_err());
     }
 
     #[test]

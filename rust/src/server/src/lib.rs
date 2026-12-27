@@ -179,6 +179,7 @@ async fn prepare(
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            mm_device_do_normalize: config.mm_device_do_normalize,
             media_access: config.media_access.clone(),
         },
         registry,
@@ -217,6 +218,11 @@ async fn build_state(
                 metrics_model_name.clone(),
             )
             .await?;
+            if let Some(info) = chat_backend.multimodal_model_info() {
+                for engine in llm.engine_core_client().ready_responses() {
+                    info.check_engine_normalization(engine.mm_device_do_normalize)?;
+                }
+            }
             (
                 Box::new(llm) as Box<dyn Llm>,
                 Some((engine_core, server_info)),
