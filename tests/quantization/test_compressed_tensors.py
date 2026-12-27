@@ -650,13 +650,40 @@ def test_compressed_tensors_transforms_perplexity(
 
 
 @pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Humming and Marlin require CUDA."
+    not (current_platform.is_cuda() and has_humming()),
+    reason="Humming requires CUDA and humming-kernels.",
 )
-@pytest.mark.parametrize("strategy", ["channel", "tensor"])
-def test_compressed_tensors_w8a16_fp8_with_fp16_activations(vllm_runner, strategy):
-    """Large activations must not overflow FP16 before weight scales are applied."""
-    model = f"nm-testing/TinyLlama-1.1B-Chat-v1.0-FP8A16_{strategy}-e2e"
-    with vllm_runner(model, dtype="float16", enforce_eager=True) as llm:
+@pytest.mark.parametrize(
+    "model,kernel",
+    [
+        (
+            "nm-testing/TinyLlama-1.1B-Chat-v1.0-FP8A16_channel-e2e",
+            "HummingFp8LinearKernel",
+        ),
+        (
+            "nm-testing/TinyLlama-1.1B-Chat-v1.0-FP8A16_tensor-e2e",
+            "HummingFp8LinearKernel",
+        ),
+        ("RedHatAI/Qwen2.5-1.5B-quantized.w8a16", "HummingLinearKernel"),
+    ],
+)
+def test_humming_w8a16_with_fp16_activations(vllm_runner, model, kernel):
+    # Humming up to 0.1.21.post1 narrowed the unscaled accumulator to FP16
+    # before applying 8-bit weight scales, so large sums became inf and the
+    # output NaN (vllm-project/humming#205, and #312 for SM10x/SM11x).
+    with vllm_runner(
+        model,
+        dtype="float16",
+        enforce_eager=True,
+        kernel_config={"linear_backend": "humming"},
+    ) as llm:
+
+        def qkv_kernel(model):
+            scheme = model.model.layers[0].self_attn.qkv_proj.scheme
+            selected = getattr(scheme, "linear_kernel", None) or scheme.kernel
+            return type(selected).__name__
+
+        assert llm.apply_model(qkv_kernel) == [kernel]
         perplexity = llm.generate_prompt_perplexity(
             ["The capital of France is Paris, and the capital of Italy is Rome."]
         )[0]
