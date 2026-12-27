@@ -384,7 +384,7 @@ def ep_entry(monkeypatch):
         return _EpContext(kw)
 
     moe = types.ModuleType("amd_kernels.moe")
-    moe.prepare_expert_parallel = prepare
+    vars(moe).update(prepare_expert_parallel=prepare)
     monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
     monkeypatch.setitem(sys.modules, "amd_kernels.moe", moe)
     monkeypatch.setattr(
@@ -503,9 +503,7 @@ def test_fused_ep8_options_in_the_cli_and_compile_factors():
 
     options = _ALL
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
-    args = parser.parse_args(
-        ["--kernel-config", json.dumps({"amd_kernels": options})]
-    )
+    args = parser.parse_args(["--kernel-config", json.dumps({"amd_kernels": options})])
     kc = args.kernel_config
     kc = KernelConfig(**kc) if isinstance(kc, dict) else kc
     assert all(getattr(kc.amd_kernels, o) for o in options)
