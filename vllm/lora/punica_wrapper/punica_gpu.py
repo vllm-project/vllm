@@ -12,7 +12,10 @@ import torch
 
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_torch
+from vllm.lora.ops.triton_ops import rocm_fused_lora as rfl
 from vllm.lora.utils import get_captured_lora_counts
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -76,6 +79,27 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             max_num_batched_tokens,
             device=device,
             captured_lora_counts=captured_lora_counts,
+        )
+        self._use_rocm_fused_lora = (
+            HAS_TRITON and current_platform.is_rocm() and current_platform.supports_mx()
+        )
+        if self._use_rocm_fused_lora:
+            rfl.preallocate_scratch(
+                max_num_batched_tokens, self.lora_config.max_lora_rank, device
+            )
+
+    def supports_quantized_input(
+        self,
+        x: QuantizedActivation,
+        lora_a_stacked: tuple[torch.Tensor, ...],
+        lora_b_stacked: tuple[torch.Tensor, ...],
+    ) -> bool:
+        return (
+            self._use_rocm_fused_lora
+            and x.quant_key == kMxfp8Dynamic
+            and rfl.can_use_rocm_fused_lora(
+                None, x.data, x.scale, lora_a_stacked, lora_b_stacked
+            )
         )
 
     def update_metadata(
@@ -252,6 +276,29 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             "To minimize overhead, the buffer should be created by "
             ".add_lora_linear() instead of being passed in."
         )
+        add_inputs = kwargs.pop("add_inputs", True)
+        if self._use_rocm_fused_lora:
+            x_data, x_scale = (
+                (x.data, x.scale) if isinstance(x, QuantizedActivation) else (x, None)
+            )
+            if rfl.can_use_rocm_fused_lora(
+                y, x_data, x_scale, lora_a_stacked, lora_b_stacked, tuple(output_slices)
+            ):
+                rfl.rocm_fused_lora_dispatch(
+                    y,
+                    x_data,
+                    x_scale,
+                    lora_a_stacked,
+                    lora_b_stacked,
+                    self.token_mapping_meta,
+                    specialize_active_lora=self.lora_config.specialize_active_lora,
+                    scaling=float(scale),
+                    add_inputs=add_inputs,
+                )
+                return
+        assert not isinstance(x, QuantizedActivation), (
+            "QuantizedActivation LoRA requires ROCm CDNA4 fused LoRA kernel"
+        )
         r = lora_b_stacked[0].size(-1)
         # We set the buffer to be float32 by default, refer to:
         # https://github.com/triton-lang/triton/issues/1387
@@ -259,7 +306,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         buffer = torch.empty(
             (len(output_slices), x.size(0), r), dtype=torch.float32, device=x.device
         )
-        add_inputs = kwargs.pop("add_inputs", True)
         self.add_shrink(
             buffer,
             x,
