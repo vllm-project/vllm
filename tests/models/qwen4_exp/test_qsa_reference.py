@@ -20,18 +20,23 @@ from vllm.models.qwen4_exp.common.qsa_indexer import (
 from vllm.models.qwen4_exp.nvidia import (
     model as _qwen4_exp_model,  # noqa: F401
 )
-from vllm.models.qwen4_exp.nvidia import qsa_hisparse, qsa_indexer
+from vllm.models.qwen4_exp.nvidia import qsa, qsa_hisparse, qsa_indexer, qsa_metadata
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
 from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+from vllm.models.qwen4_exp.nvidia.qsa_metadata import (
+    Qwen4ExpQSANvidiaMetadata,
+    Qwen4ExpQSANvidiaMetadataBuilder,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVQuantMode,
     MLAAttentionSpec,
 )
 from vllm.v1.worker.utils import clear_layer_kv_caches
@@ -78,6 +83,225 @@ _TINY_QSA_TEXT_CONFIG = {
     "indexer_compress_ratio": 4,
     "indexer_budget": 2048,
 }
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "has_triton", "dtype", "quant_mode", "expected"),
+    [
+        (
+            True,
+            True,
+            torch.bfloat16,
+            KVQuantMode.NONE,
+            AttentionCGSupport.ALWAYS,
+        ),
+        (
+            True,
+            True,
+            torch.float8_e4m3fn,
+            KVQuantMode.NONE,
+            AttentionCGSupport.ALWAYS,
+        ),
+        (
+            True,
+            False,
+            torch.bfloat16,
+            KVQuantMode.NONE,
+            AttentionCGSupport.UNIFORM_BATCH,
+        ),
+        (
+            False,
+            True,
+            torch.bfloat16,
+            KVQuantMode.NONE,
+            AttentionCGSupport.UNIFORM_BATCH,
+        ),
+        (
+            True,
+            True,
+            torch.uint8,
+            KVQuantMode.NVFP4,
+            AttentionCGSupport.UNIFORM_BATCH,
+        ),
+    ],
+)
+def test_qsa_main_cudagraph_support(
+    monkeypatch: pytest.MonkeyPatch,
+    is_cuda: bool,
+    has_triton: bool,
+    dtype: torch.dtype,
+    quant_mode: KVQuantMode,
+    expected: AttentionCGSupport,
+) -> None:
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", has_triton)
+    spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=dtype,
+        kv_quant_mode=quant_mode,
+    )
+    assert (
+        Qwen4ExpQSANvidiaMetadataBuilder.get_cudagraph_support(None, spec) == expected
+    )
+    assert (
+        qsa_hisparse.Qwen4ExpQSAHiSparseMetadataBuilder.get_cudagraph_support(
+            None, spec
+        )
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "has_triton", "expected"),
+    [
+        (True, True, AttentionCGSupport.ALWAYS),
+        (True, False, AttentionCGSupport.UNIFORM_BATCH),
+        (False, True, AttentionCGSupport.UNIFORM_BATCH),
+    ],
+)
+def test_qsa_indexer_cudagraph_support(
+    monkeypatch: pytest.MonkeyPatch,
+    is_cuda: bool,
+    has_triton: bool,
+    expected: AttentionCGSupport,
+) -> None:
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(qsa_common, "HAS_TRITON", has_triton)
+    spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert QSAIndexerMetadataBuilder.get_cudagraph_support(None, spec) == expected
+
+
+def test_qsa_mixed_full_runtime_metadata_skips_flashinfer_plan() -> None:
+    builder = Qwen4ExpQSANvidiaMetadataBuilder.__new__(Qwen4ExpQSANvidiaMetadataBuilder)
+    builder.reorder_batch_threshold = 1
+    builder.is_nvfp4 = False
+    builder.use_flashinfer = True
+    query_start_loc = torch.tensor([0, 2, 6, 6], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_actual_tokens=8,
+        num_reqs=3,
+        max_query_len=8,
+        block_table_tensor=torch.zeros((3, 2), dtype=torch.int32),
+        slot_mapping=torch.tensor([10, 11, 12, 13, 14, 15, -1, -1], dtype=torch.int64),
+        query_start_loc_cpu=query_start_loc,
+        seq_lens=torch.tensor([8, 12, 0], dtype=torch.int32),
+        is_mixed_full_cudagraph=True,
+    )
+
+    metadata = builder.build(0, common)
+
+    assert metadata.flashinfer_prefill is None
+    assert metadata.is_mixed_full_cudagraph
+    assert metadata.num_actual_tokens == 8
+    assert metadata.num_decodes == metadata.num_decode_tokens == 0
+    assert metadata.seq_lens.tolist() == [8, 12, 0]
+    capture = builder.build_for_cudagraph_capture(common)
+    assert capture.flashinfer_prefill is None
+    assert capture.is_mixed_full_cudagraph
+
+
+def test_qsa_indexer_mixed_full_runtime_metadata_pads_inert_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        qsa_common, "build_qsa_metadata", qsa_common._build_qsa_metadata_torch
+    )
+    monkeypatch.setattr(qsa_common.current_platform, "is_cpu", lambda: False)
+    num_tokens = 8
+    builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
+    builder.compress_ratio = 4
+    builder.reorder_batch_threshold = 1
+    builder.is_circular_buffer = False
+    builder.storage_block_size = 16
+    builder.kv_cache_spec = SimpleNamespace(block_size=16)
+    builder.request_capacity = 8
+    builder.token_to_req_buffer = torch.empty(num_tokens, dtype=torch.int32)
+    builder.slot_mapping_buffer = torch.empty(num_tokens, dtype=torch.int64)
+    builder.logical_positions_buffer = torch.empty(num_tokens, dtype=torch.int64)
+    builder.visible_blocks_buffer = torch.empty(num_tokens, dtype=torch.int32)
+    builder.k_work_metadata_buffer = torch.empty(8, 2, dtype=torch.int32)
+
+    def make_common(
+        q_lens: list[int],
+        seq_lens: list[int],
+        owners: list[int],
+    ) -> SimpleNamespace:
+        query_start_loc = torch.tensor(
+            [0, *itertools.accumulate(q_lens)], dtype=torch.int32
+        )
+        token_to_req = torch.tensor(owners, dtype=torch.int32)
+
+        def token_to_req_indices(buffer: torch.Tensor) -> torch.Tensor:
+            buffer[:num_tokens].copy_(token_to_req)
+            return buffer[:num_tokens]
+
+        return SimpleNamespace(
+            num_actual_tokens=num_tokens,
+            num_reqs=len(q_lens),
+            max_query_len=num_tokens,
+            max_seq_len=16,
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+            slot_mapping=torch.tensor(
+                [10, 11, 12, 13, 14, 15, -1, -1], dtype=torch.int64
+            ),
+            block_table_tensor=torch.tensor(
+                [[2, 0], [3, 0], [0, 0], [0, 0]], dtype=torch.int32
+            ),
+            token_to_req_indices=token_to_req_indices,
+            is_mixed_full_cudagraph=True,
+        )
+
+    metadata = builder.build(
+        0, make_common([2, 4, 0], [8, 12, 0], [0] * 2 + [1] * 4 + [0] * 2)
+    )
+    pointers = {
+        name: getattr(metadata, name).data_ptr()
+        for name in (
+            "token_to_req",
+            "logical_positions",
+            "visible_blocks",
+            "slot_mapping",
+            "k_work_metadata",
+        )
+    }
+
+    assert metadata.num_actual_tokens == num_tokens
+    assert metadata.num_decodes == metadata.num_decode_tokens == 0
+    assert metadata.num_prefills == 2
+    assert metadata.num_prefill_tokens == 6
+    assert metadata.decode_query_len == 0
+    assert metadata.is_mixed_full_cudagraph
+    assert metadata.logical_positions.tolist() == [6, 7, 8, 9, 10, 11, -1, -1]
+    assert metadata.visible_blocks.tolist() == [1, 2, 2, 2, 2, 3, 0, 0]
+    assert metadata.slot_mapping.tolist() == [-1, 33, -1, -1, -1, 50, -1, -1]
+    assert metadata.k_work_metadata.tolist() == [
+        [0, 0],
+        [1, 0],
+        [-1, -1],
+        [-1, -1],
+    ]
+
+    updated = builder.build(
+        0, make_common([1, 2, 3, 0], [5, 8, 12, 0], [0] + [1] * 2 + [2] * 3 + [0] * 2)
+    )
+    assert updated.num_actual_tokens == num_tokens
+    assert updated.num_prefills == 3
+    assert updated.num_prefill_tokens == 6
+    assert (updated.token_to_req[6:] == 0).all()
+    assert (updated.logical_positions[6:] == -1).all()
+    assert (updated.visible_blocks[6:] == 0).all()
+    assert (updated.slot_mapping[6:] == -1).all()
+    assert (updated.k_work_metadata[3:] == -1).all()
+    assert {name: getattr(updated, name).data_ptr() for name in pointers} == pointers
 
 
 @requires_qsa_kernels
@@ -1521,6 +1745,280 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
 
 
 @requires_qsa_kernels
+def test_qsa_mixed_full_graph_metadata_reuses_buffers() -> None:
+    """Runtime metadata builds keep the buffers captured by a mixed FULL graph."""
+    num_tokens, num_reqs = 8, 4
+    device = torch.device("cuda")
+    spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    cfg = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=num_tokens, max_num_seqs=num_reqs
+        ),
+    )
+    builder = QSAIndexerMetadataBuilder(spec, ["indexer"], cfg, device)
+    qsl = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+    seq_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
+    slots = torch.empty(num_tokens, dtype=torch.int64, device=device)
+    block_table = torch.empty((num_reqs, 8), dtype=torch.int32, device=device)
+
+    def make_common(q_lens: list[int], context_lens: list[int]):
+        qsl_cpu = torch.tensor([0, *itertools.accumulate(q_lens)], dtype=torch.int32)
+        qsl.copy_(qsl_cpu)
+        live = sum(q_lens)
+        seq_lens.copy_(torch.tensor(context_lens, dtype=torch.int32))
+        slots.copy_(
+            torch.tensor([100 + i for i in range(live)] + [-1] * (num_tokens - live))
+        )
+        block_table.copy_(torch.randint(1, 1 << 12, block_table.shape))
+        return CommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl_cpu,
+            seq_lens=seq_lens,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_tokens,
+            max_query_len=num_tokens,
+            max_seq_len=64,
+            block_table_tensor=block_table,
+            slot_mapping=slots,
+            is_mixed_full_cudagraph=True,
+        )
+
+    capture = make_common([1, 2, 3, 2], [8, 12, 16, 20])
+    metadata = builder.build_for_cudagraph_capture(capture)
+    fields = [
+        "token_to_req",
+        "logical_positions",
+        "visible_blocks",
+        "slot_mapping",
+        "k_work_metadata",
+    ]
+    pointers = {name: getattr(metadata, name).data_ptr() for name in fields}
+
+    for q_lens, context_lens in (
+        ([1, 1, 2, 0], [8, 12, 16, 0]),
+        ([2, 2, 4, 0], [8, 12, 20, 0]),
+        ([4, 0, 0, 4], [8, 0, 0, 20]),
+    ):
+        common = make_common(q_lens, context_lens)
+        updated = builder.build(0, common)
+        live = sum(q_lens)
+        assert updated.is_mixed_full_cudagraph
+        assert updated.num_actual_tokens == num_tokens
+        assert updated.num_prefills == sum(length > 0 for length in q_lens)
+        assert updated.num_prefill_tokens == live
+        assert updated.num_decodes == updated.num_decode_tokens == 0
+        assert updated.decode_query_len == 0
+        assert (updated.token_to_req[live:] == 0).all()
+        assert (updated.logical_positions[live:] == -1).all()
+        assert (updated.visible_blocks[live:] == 0).all()
+        assert (updated.slot_mapping[live:] == -1).all()
+        assert {name: getattr(updated, name).data_ptr() for name in fields} == pointers
+        expected = QSAIndexerMetadataBuilder(spec, ["expected"], cfg, device).build(
+            0, common
+        )
+        for name in fields:
+            assert torch.equal(getattr(updated, name), getattr(expected, name)), name
+
+
+@requires_qsa_kernels
+def test_qsa_mixed_prefill_decode_indexer_cuda_graph() -> None:
+    """Captured prefill selection replays changing mixed compositions and padding."""
+    num_tokens, num_reqs = 8, 4
+    compress_ratio, token_topk, block_topk = 4, 2048, 512
+    max_seq_len = 2048
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(41)
+    q = torch.randn(8, 4, 128, dtype=torch.bfloat16, device=device, generator=gen)
+    k_cache = torch.randn(
+        256, 16, 1, 128, dtype=torch.bfloat16, device=device, generator=gen
+    )
+    block_table = torch.randperm(256, device=device, generator=gen).int().view(4, 64)
+    qsl = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+    visible = torch.empty(num_tokens, dtype=torch.int32, device=device)
+    out = torch.empty(num_tokens, block_topk, dtype=torch.int32, device=device)
+
+    def fill(q_lens: list[int], seq_lens: list[int]) -> int:
+        q.copy_(torch.randn(q.shape, dtype=q.dtype, device=device, generator=gen))
+        qsl.copy_(torch.tensor([0, *itertools.accumulate(q_lens)], dtype=torch.int32))
+        positions: list[int] = []
+        for q_len, seq_len in zip(q_lens, seq_lens):
+            positions.extend(range(seq_len - q_len, seq_len))
+        live = len(positions)
+        visible.copy_(
+            torch.tensor(
+                [(position + 1) // compress_ratio for position in positions]
+                + [0] * (num_tokens - live),
+                dtype=torch.int32,
+            )
+        )
+        return live
+
+    def select(dst: torch.Tensor) -> None:
+        qsa_indexer_ops.qsa_select_paged_prefill(
+            q,
+            k_cache,
+            block_table,
+            qsl,
+            visible,
+            token_topk,
+            compress_ratio,
+            num_tokens,
+            dst,
+            max_seq_len,
+        )
+
+    qsa_indexer_ops.init_gvr2(num_tokens)
+    capture_stream = torch.cuda.Stream()
+    with torch.cuda.stream(capture_stream):
+        fill([1, 2, 3, 2], [800, 1200, 1600, 2000])
+        select(out)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        select(out)
+
+    for q_lens, seq_lens in (
+        ([1, 1, 2, 0], [800, 1200, 1600, 0]),
+        ([2, 2, 4, 0], [800, 1200, 2000, 0]),
+        ([4, 0, 0, 4], [800, 0, 0, 2000]),
+    ):
+        live = fill(q_lens, seq_lens)
+        expected = torch.empty_like(out)
+        select(expected)
+        out.fill_(1 << 20)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(out, expected)
+        if live < num_tokens:
+            assert (out[live:] == -1).all()
+            q[live:].mul_(100)
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert torch.equal(out, expected)
+
+
+@requires_qsa_kernels
+def test_qsa_mixed_prefill_decode_attention_cuda_graph() -> None:
+    """Captured split-K attention replays mixed rows without eager fallback."""
+    num_tokens, num_reqs = 8, 4
+    compress_ratio, block_topk = 4, 16
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(43)
+    q = torch.randn(8, 4, 128, dtype=torch.bfloat16, device=device, generator=gen)
+    gate = torch.randn(q.shape, dtype=q.dtype, device=device, generator=gen)
+    kv_cache = torch.randn(
+        64, 2, 16, 256, dtype=torch.bfloat16, device=device, generator=gen
+    )
+    block_table = torch.randperm(64, device=device, generator=gen).int().view(4, 16)
+    indices = torch.empty(num_tokens, block_topk, dtype=torch.int32, device=device)
+    positions = torch.empty(num_tokens, dtype=torch.int64, device=device)
+    token_to_req = torch.empty(num_tokens, dtype=torch.int32, device=device)
+    seq_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
+    metadata = Qwen4ExpQSANvidiaMetadata(
+        num_actual_tokens=num_tokens,
+        max_query_len=num_tokens,
+        block_table=block_table,
+        slot_mapping=torch.full((num_tokens,), -1, dtype=torch.int64, device=device),
+        num_decodes=0,
+        num_decode_tokens=0,
+        flashinfer_prefill=None,
+        seq_lens=seq_lens,
+        is_mixed_full_cudagraph=True,
+    )
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(compress_ratio=compress_ratio),
+        q_dtype=torch.bfloat16,
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+    )
+    impl = qsa.Qwen4ExpQSAImpl(
+        num_heads=4,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=2,
+        kv_cache_dtype="bfloat16",
+    )
+    out = torch.empty_like(q)
+
+    def fill(q_lens: list[int], context_lens: list[int]) -> int:
+        q.copy_(torch.randn(q.shape, dtype=q.dtype, device=device, generator=gen))
+        gate.copy_(
+            torch.randn(gate.shape, dtype=gate.dtype, device=device, generator=gen)
+        )
+        seq_lens.copy_(torch.tensor(context_lens, dtype=torch.int32))
+        pos: list[int] = []
+        owners: list[int] = []
+        selected: list[list[int]] = []
+        for req, (q_len, seq_len) in enumerate(zip(q_lens, context_lens)):
+            for position in range(seq_len - q_len, seq_len):
+                pos.append(position)
+                owners.append(req)
+                visible = min((position + 1) // compress_ratio, block_topk)
+                selected.append([*range(visible), *([-1] * (block_topk - visible))])
+        live = len(pos)
+        positions.copy_(
+            torch.tensor(pos + [-1] * (num_tokens - live), dtype=torch.int64)
+        )
+        token_to_req.copy_(
+            torch.tensor(owners + [0] * (num_tokens - live), dtype=torch.int32)
+        )
+        indices.copy_(torch.tensor(selected + [[0] * block_topk] * (num_tokens - live)))
+        return live
+
+    def attend(dst: torch.Tensor) -> None:
+        impl.forward(
+            layer,
+            q,
+            kv_cache,
+            metadata,
+            dst,
+            token_to_req=token_to_req,
+            use_prefill_config=True,
+            output_gate=gate,
+            block_indices=indices,
+            positions=positions,
+            use_mixed_full_graph=True,
+        )
+
+    fill([1, 2, 3, 2], [8, 12, 16, 20])
+    attend(out)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        attend(out)
+
+    for q_lens, context_lens in (
+        ([1, 1, 2, 0], [8, 12, 16, 0]),
+        ([2, 2, 4, 0], [8, 12, 20, 0]),
+        ([4, 0, 0, 4], [8, 0, 0, 20]),
+    ):
+        live = fill(q_lens, context_lens)
+        sentinel = torch.full_like(out, 0.375)
+        expected = sentinel.clone()
+        attend(expected)
+        torch.testing.assert_close(expected[live:], sentinel[live:], rtol=0, atol=0)
+        out.copy_(sentinel)
+        graph.replay()
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(out[:live], expected[:live], rtol=0, atol=0)
+        torch.testing.assert_close(out[live:], sentinel[live:], rtol=0, atol=0)
+        if live < num_tokens:
+            q[live:].mul_(100)
+            gate[live:].neg_()
+            graph.replay()
+            torch.accelerator.synchronize()
+            torch.testing.assert_close(out[live:], sentinel[live:], rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
 def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
     """Padded projected Q/K rows must not affect either indexer cache."""
@@ -2515,6 +3013,141 @@ def test_qsa_fp8_kernel_correctness(
     # Position -1 makes the padding row inert even though it maps to request 0.
     torch.testing.assert_close(actual[:-1], expected[:-1], rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(actual[-1], sentinel[-1], rtol=0, atol=0)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="the fp8 kernel runs on sm_100/sm_103",
+)
+@pytest.mark.parametrize("block_topk", [512, 1024, 2048])
+def test_qsa_fp8_mixed_full_graph_cuda_graph(block_topk: int) -> None:
+    """Captured Blackwell fp8 attention replays mixed batches with padding.
+
+    The batch uses GVR2 selection widths with every live row's selection fully
+    populated, so the capture covers the topk specialization that mixed
+    prefill+decode graphs launch on GB300.
+    """
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(0)
+    num_tokens, num_reqs = 8, 4
+    num_query_heads, num_kv_heads, head_dim = 6, 1, 256
+    page_size, compress_ratio = 1920, 4
+    k_scale, v_scale = 0.5, 2.0
+
+    context_lengths = [4 * block_topk + 16 + 8 * i for i in range(num_reqs)]
+    pages = [math.ceil(length / page_size) for length in context_lengths]
+    block_table = torch.full(
+        (num_reqs, max(pages)), -1, device=device, dtype=torch.int32
+    )
+    physical_pages = torch.randperm(
+        sum(pages), device=device, dtype=torch.int32, generator=generator
+    )
+    for req, (first, count) in enumerate(
+        zip(itertools.accumulate([0] + pages[:-1]), pages)
+    ):
+        block_table[req, :count] = physical_pages[first : first + count]
+    kv_cache = (
+        torch.randn(
+            sum(pages),
+            page_size,
+            num_kv_heads,
+            2 * head_dim,
+            device=device,
+            generator=generator,
+        )
+        .to(torch.bfloat16)
+        .to(torch.float8_e4m3fn)
+    )
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+    q = torch.randn(
+        num_tokens, num_query_heads, head_dim, device=device, generator=generator
+    ).to(torch.float8_e4m3fn)
+    output_gate = torch.randn(
+        num_tokens, num_query_heads, head_dim, device=device, generator=generator
+    ).to(torch.bfloat16)
+    block_ids = torch.empty((num_tokens, block_topk), device=device, dtype=torch.int32)
+    positions = torch.empty(num_tokens, device=device, dtype=torch.int64)
+    token_to_req = torch.empty(num_tokens, device=device, dtype=torch.int32)
+    out = torch.empty(q.shape, dtype=torch.bfloat16, device=device)
+    assert qsa_fp8_ops.use_fp8_decode_kernel(num_tokens * num_kv_heads, k_cache.dtype)
+
+    def fill(q_lens: list[int]) -> int:
+        pos: list[int] = []
+        owners: list[int] = []
+        rows: list[list[int]] = []
+        for req, (q_len, length) in enumerate(zip(q_lens, context_lengths)):
+            for position in range(length - q_len, length):
+                visible = (position + 1) // compress_ratio
+                assert visible >= block_topk
+                chosen = torch.randperm(visible, device=device, generator=generator)[
+                    :block_topk
+                ]
+                pos.append(position)
+                owners.append(req)
+                rows.append(chosen.tolist())
+        live = len(pos)
+        positions.copy_(torch.tensor(pos + [-1] * (num_tokens - live), device=device))
+        token_to_req.copy_(
+            torch.tensor(
+                owners + [0] * (num_tokens - live), device=device, dtype=torch.int32
+            )
+        )
+        block_ids.copy_(
+            torch.tensor(
+                rows + [[0] * block_topk] * (num_tokens - live),
+                device=device,
+                dtype=torch.int32,
+            )
+        )
+        return live
+
+    def attend(dst: torch.Tensor) -> None:
+        qsa_ops.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            block_ids,
+            block_table,
+            token_to_req,
+            use_prefill_config=True,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out=dst,
+            output_gate=output_gate,
+            positions=positions,
+            compress_ratio=compress_ratio,
+        )
+
+    fill([2, 2, 2, 2])
+    attend(out)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        attend(out)
+
+    for q_lens in ([1, 1, 2, 0], [2, 2, 4, 0], [4, 0, 0, 4], [2, 2, 2, 2]):
+        live = fill(q_lens)
+        sentinel = torch.full_like(out, 0.375)
+        expected = sentinel.clone()
+        attend(expected)
+        torch.testing.assert_close(expected[live:], sentinel[live:], rtol=0, atol=0)
+        out.copy_(sentinel)
+        graph.replay()
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(out[:live], expected[:live], rtol=0, atol=0)
+        torch.testing.assert_close(out[live:], sentinel[live:], rtol=0, atol=0)
+        if live < num_tokens:
+            # Padding rows stay inert even when their metadata points at a
+            # real request: only position -1 masks them.
+            output_gate[live:].neg_()
+            block_ids[live:].fill_(3)
+            token_to_req[live:].fill_(1)
+            out.copy_(sentinel)
+            graph.replay()
+            torch.accelerator.synchronize()
+            torch.testing.assert_close(out[live:], sentinel[live:], rtol=0, atol=0)
+            output_gate[live:].neg_()
 
 
 @requires_qsa_kernels

@@ -644,6 +644,7 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Key rows per physical cache block.
     storage_block_size: int
     compress_ratio: int
+    is_mixed_full_cudagraph: bool = False
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
@@ -651,6 +652,16 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> AttentionCGSupport:
+        if current_platform.is_cuda() and HAS_TRITON:
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
     @property
     def _build_k_work(self) -> bool:
@@ -716,26 +727,53 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     ) -> QSAIndexerMetadata:
         del common_prefix_len, fast_build
         num_tokens = common_attn_metadata.num_actual_tokens
-        decode_threshold = self.reorder_batch_threshold
-        assert decode_threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=decode_threshold,
-                require_uniform=True,
+        if common_attn_metadata.is_mixed_full_cudagraph:
+            query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+            num_decodes = num_decode_tokens = decode_query_len = 0
+            query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+            num_prefills = int((query_lens_cpu > 0).sum())
+            num_prefill_tokens = int(query_start_loc_cpu[-1])
+        else:
+            decode_threshold = self.reorder_batch_threshold
+            assert decode_threshold is not None
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=decode_threshold,
+                    require_uniform=True,
+                )
             )
+            assert num_decodes + num_prefills == common_attn_metadata.num_reqs
+            assert num_decode_tokens + num_prefill_tokens == num_tokens
+            decode_query_len = 0
+            if num_decodes > 0:
+                query_lens_cpu = torch.diff(
+                    common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+                )
+                nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
+                if nonzero_query_lens.numel() > 0:
+                    decode_query_len = int(nonzero_query_lens[0].item())
+                    assert torch.all(nonzero_query_lens == decode_query_len)
+        return self._build_metadata(
+            common_attn_metadata,
+            num_decodes=num_decodes,
+            num_prefills=num_prefills,
+            num_decode_tokens=num_decode_tokens,
+            num_prefill_tokens=num_prefill_tokens,
+            decode_query_len=decode_query_len,
         )
-        assert num_decodes + num_prefills == common_attn_metadata.num_reqs
-        assert num_decode_tokens + num_prefill_tokens == num_tokens
-        decode_query_len = 0
-        if num_decodes > 0:
-            query_lens_cpu = torch.diff(
-                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
-            )
-            nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
-            if nonzero_query_lens.numel() > 0:
-                decode_query_len = int(nonzero_query_lens[0].item())
-                assert torch.all(nonzero_query_lens == decode_query_len)
+
+    def _build_metadata(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        *,
+        num_decodes: int,
+        num_prefills: int,
+        num_decode_tokens: int,
+        num_prefill_tokens: int,
+        decode_query_len: int,
+    ) -> QSAIndexerMetadata:
+        num_tokens = common_attn_metadata.num_actual_tokens
         build_k_work = self._build_k_work
         k_work_metadata = self.k_work_metadata_buffer
         request_capacity = None
@@ -782,6 +820,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             max_seq_len=common_attn_metadata.max_seq_len,
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
+            is_mixed_full_cudagraph=common_attn_metadata.is_mixed_full_cudagraph,
         )
 
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
