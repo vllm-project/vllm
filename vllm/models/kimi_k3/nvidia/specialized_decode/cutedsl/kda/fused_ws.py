@@ -122,7 +122,8 @@ class KdaFusedWS:
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.kernel, args, self.ctas, THREADS, min_blocks_per_mp=1)
+        *args, pdl = args
+        launch(self.kernel, args, self.ctas, THREADS, pdl=pdl, min_blocks_per_mp=1)
 
     # ---------------------------------------------------------------- helpers
     @cute.jit

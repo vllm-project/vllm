@@ -4,17 +4,21 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import (
     DictObjectStore,
     wait_for_writer,
 )
 from vllm.config.aux_output import AuxOutputConfig
+from vllm.config.cache import CacheConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
 )
@@ -36,7 +40,11 @@ from vllm.distributed.aux_output_connector.object_store import (
 )
 from vllm.distributed.aux_output_connector.worker import (
     ObjectAuxOutputWorkerConnector,
+    configure_hidden_state_layers,
 )
+from vllm.model_executor.models.interfaces import SupportsEagle3
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 pytestmark = pytest.mark.cpu_test
 
@@ -587,6 +595,245 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     writer.close()
 
 
+def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
+    """A window and an opt-out request never exchange or export extra rows."""
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(enable_prefix_caching=True),
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix="window",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=config,
+        model=torch.nn.Linear(4, 4),
+    )
+    worker.initialize_output_storage(
+        KVCacheConfig(
+            num_blocks=0,
+            kv_cache_tensors=[],
+            kv_cache_groups=[],
+        )
+    )
+    batch = InputBatch.make_dummy(3, 24, InputBuffers(3, 24, torch.device("cpu")))
+    first, second, off = batch.req_ids
+    hidden = torch.arange(96).reshape(24, 4).to(torch.bfloat16)
+    span = ("window/@none/tail-test", 3, 6)
+    other = ("window/@none/tail-other", 2, 4)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=batch.req_ids,
+            object_block_size=4,
+            object_windows={first: (3, 6), second: (2, 4), off: (0, 0)},
+        )
+    )
+    try:
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=hidden)
+        )
+        assert pending is not None
+        assert pending.copy_slices == [slice(3, 6), slice(10, 12)]
+        assert pending.field_tensors_gpu[HIDDEN_STATES].shape == (5, 4)
+        pending.enqueue_cpu_copy(
+            np.ones(3, dtype=np.int32), np.zeros(3, dtype=np.int32)
+        )
+        assert pending.field_arrays[HIDDEN_STATES].shape == (5, 4)
+        pending.process_output()
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes={first: [span], second: [other]},
+            )
+        )
+        store = DictObjectStore.created[-1]
+        got, _, positions = read_aux_tensors(store, [span], HIDDEN_STATES, timeout_s=5)
+        assert torch.equal(got, hidden[3:6])
+        assert positions.tolist() == [3, 4, 5]
+        got, _, positions = read_aux_tensors(store, [other], HIDDEN_STATES, timeout_s=5)
+        assert torch.equal(got, hidden[10:12])
+        assert positions.tolist() == [2, 3]
+        assert set(store.objects) == {span[0], other[0]}
+    finally:
+        worker.close()
+
+
+class _FakeEagle3Model(torch.nn.Module, SupportsEagle3):
+    """Minimal SupportsEagle3 model without EagleModelMixin (e.g. DeepSeek-V3)."""
+
+    def __init__(self, default_layers: tuple[int, ...] = (1, 2)) -> None:
+        super().__init__()
+        self.configured_layers: tuple[int, ...] = ()
+        self._default_layers = default_layers
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.configured_layers = layers
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self._default_layers
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("layer_ids", [[0, 2], [0, 2, -1]])
+@pytest.mark.parametrize("window", [(0, 8), (2, 5)])
+def test_hidden_state_layers_preserve_order_and_snapshot_storage(
+    dist_init, dtype, layer_ids, window
+):
+    """Layer-scoped hidden_states survives source reuse and preserves layer order."""
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=layer_ids,
+            object_key_prefix="aux",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    model = _FakeEagle3Model()
+    worker = ObjectAuxOutputWorkerConnector(vllm_config=config, model=model)
+    assert worker.uses_aux_hidden_states
+    assert model.configured_layers == (0, 2)
+    worker.initialize_output_storage(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    batch = InputBatch.make_dummy(1, 8, InputBuffers(1, 8, torch.device("cpu")))
+    states = [torch.arange(32).reshape(8, 4).to(dtype) + i for i in (1, 2)]
+    final_hidden = torch.arange(32).reshape(8, 4).to(dtype) + 9
+    expected_list = states + ([final_hidden] if layer_ids[-1] == -1 else [])
+    start, end = window
+    expected = torch.stack(expected_list, dim=1)[start:end]
+    span = ("aux/@none/tail-test", start, end)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=batch.req_ids,
+            object_block_size=8,
+            object_windows={batch.req_ids[0]: window},
+        )
+    )
+    try:
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=(final_hidden, states))
+        )
+        assert pending is not None
+        assert pending.field_tensors_gpu[HIDDEN_STATES].shape == expected.shape
+        assert json.loads(pending.extra_metadata["hidden_state_layer_ids"]) == layer_ids
+        for state in states:
+            state.zero_()
+        final_hidden.zero_()
+        pending.enqueue_cpu_copy(
+            np.ones(1, dtype=np.int32), np.zeros(1, dtype=np.int32)
+        )
+        pending.process_output()
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes={batch.req_ids[0]: [span]},
+            )
+        )
+        store = DictObjectStore.created[-1]
+        got, token_ids, positions = read_aux_tensors(
+            store, [span], HIDDEN_STATES, timeout_s=5
+        )
+        assert got.dtype == dtype
+        assert torch.equal(got, expected)
+        np.testing.assert_array_equal(token_ids, batch.input_ids.numpy()[start:end])
+        np.testing.assert_array_equal(positions, np.arange(start, end))
+    finally:
+        worker.close()
+
+
+def test_hidden_state_layers_snapshot_rejects_missing_layers_and_short_rows():
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[0, 2], object_key_prefix="aux"
+        )
+    )
+    capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
+    states = [torch.zeros(3, 4), torch.zeros(3, 4)]
+    with pytest.raises(ValueError, match="configured layer IDs"):
+        capturer.snapshot(3, FieldCaptureContext(hidden_states=(None, states[:1])))
+    with pytest.raises(ValueError, match="scheduled rows"):
+        capturer.snapshot(4, FieldCaptureContext(hidden_states=(None, states)))
+
+
+def test_hidden_state_layers_slices_before_stack(monkeypatch):
+    """Window row_slices must slice each layer before stacking."""
+    config = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[0, 2, -1], object_key_prefix="aux"
+        )
+    )
+    capturer = AuxFieldCapturer(_FakeEagle3Model(), config)
+    states = [torch.arange(128).reshape(32, 4).float() + i for i in (1, 2)]
+    final_hidden = torch.arange(128).reshape(32, 4).float() + 9
+    stack_shapes: list[list[tuple[int, ...]]] = []
+    orig_stack = torch.stack
+
+    def recording_stack(tensors, *args, **kwargs):
+        stack_shapes.append([tuple(t.shape) for t in tensors])
+        return orig_stack(tensors, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "stack", recording_stack)
+    tensors, meta = capturer.snapshot(
+        32,
+        FieldCaptureContext(
+            hidden_states=(final_hidden, states),
+            row_slices=[slice(5, 8)],
+        ),
+    )
+    assert stack_shapes == [[(3, 4), (3, 4), (3, 4)]]
+    expected = torch.stack([*states, final_hidden], dim=1)[5:8]
+    assert torch.equal(tensors[HIDDEN_STATES], expected)
+    assert json.loads(meta["hidden_state_layer_ids"]) == [0, 2, -1]
+
+
+def test_hidden_state_layer_export_validation_and_eagle3_compat():
+    # Final-only [-1] does not require SupportsEagle3 or model taps.
+    final_cfg = create_test_vllm_config(
+        aux_output_config=AuxOutputConfig(
+            hidden_state_layer_ids=[-1], object_key_prefix="aux"
+        )
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=final_cfg, model=torch.nn.Linear(4, 4)
+    )
+    assert worker.uses_aux_hidden_states is False
+
+    with pytest.raises(ValueError, match="SupportsEagle3"):
+        configure_hidden_state_layers(torch.nn.Linear(4, 4), (1,))
+
+    # SupportsEagle3 without EagleModelMixin works and honors num_hidden_layers.
+    model = _FakeEagle3Model(default_layers=(1, 2))
+    configure_hidden_state_layers(model, (1, 2), num_hidden_layers=4)
+    assert model.configured_layers == (1, 2)
+
+    with pytest.raises(ValueError, match="exceed the model's layer count"):
+        configure_hidden_state_layers(model, (5,), num_hidden_layers=4)
+
+    # Matching EAGLE3 drafter layers are accepted without mutating taps; mismatch fails.
+    model.configured_layers = ()
+    spec = SimpleNamespace(uses_aux_hidden_states=True, draft_model_config=None)
+    configure_hidden_state_layers(model, (1, 2), num_hidden_layers=4, spec_config=spec)
+    assert model.configured_layers == ()
+
+    with pytest.raises(ValueError, match="must match the drafter's auxiliary layers"):
+        configure_hidden_state_layers(
+            model, (1, 3), num_hidden_layers=4, spec_config=spec
+        )
+
+
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
     """Large per-rank vocabularies (e.g. 248k vocab) must cap top-k chunk size
     so per-rank logits + fp32 workspace stays <= 512 MiB."""
@@ -633,3 +880,104 @@ def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
     assert call_row_counts == [360, 360, 280]
     assert tensors[TOPK_TOKEN_IDS].shape == (1000, 32)
     assert tensors[TOPK_LOGPROBS].shape == (1000, 32)
+
+
+@pytest.mark.parametrize("window", [(3, 6), (0, 0), (24, 30)])
+def test_window_skips_head_rows_before_topk(dist_init, window):
+    """Window filtering saves real LM-head rows and preserves stored top-k data."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    config = create_test_vllm_config(
+        model_config_kwargs={"dtype": "float32"},
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            return_topk_logprobs=4,
+            object_key_prefix="pre-topk",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    model = torch.nn.Module()
+    with set_current_vllm_config(config):
+        model.lm_head = ParallelLMHead(32, 4, params_dtype=torch.float32)
+        model.logits_processor = LogitsProcessor(32)
+    with torch.no_grad():
+        model.lm_head.weight.copy_(
+            torch.arange(model.lm_head.weight.numel())
+            .reshape_as(model.lm_head.weight)
+            .float()
+            .sin()
+        )
+
+    class HeadRows(TorchDispatchMode):
+        def __init__(self):
+            self.rows = []
+
+        def __torch_dispatch__(
+            self, func, types, args: tuple[Any, ...] = (), kwargs=None
+        ):
+            if func is torch.ops.aten.mm.default:
+                self.rows.append(args[0].shape[0])
+            return func(*args, **(kwargs or {}))
+
+    worker = ObjectAuxOutputWorkerConnector(vllm_config=config, model=model)
+    worker.initialize_output_storage(KVCacheConfig(0, [], []))
+    batch = InputBatch.make_dummy(2, 16, InputBuffers(2, 16, torch.device("cpu")))
+    first, off = batch.req_ids
+    hidden = torch.arange(64).reshape(16, 4).float().cos()
+    span = ("pre-topk/@none/tail-window", 3, 6)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=batch.req_ids,
+            object_block_size=4,
+            object_windows={first: window, off: (0, 0)},
+        )
+    )
+    try:
+        with torch.no_grad(), HeadRows() as head:
+            pending = worker.prepare_output(batch, FieldCaptureContext(hidden))
+        assert pending is not None
+        assert head.rows == ([3] if window == (3, 6) else [])
+        if window == (3, 6):
+            assert {t.shape[0] for t in pending.field_tensors_gpu.values()} == {3}
+            assert pending.input_ids_gpu.shape == (3,)
+        else:
+            assert pending.field_tensors_gpu == {}
+            assert pending.extra_metadata == {}
+        pending.enqueue_cpu_copy(
+            np.ones(2, dtype=np.int32), np.zeros(2, dtype=np.int32)
+        )
+        pending.process_output()
+        writes = {first: [span]} if window == (3, 6) else {}
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes=writes,
+            )
+        )
+        worker.flush(timeout_s=5)
+        store = DictObjectStore.created[-1]
+        if window != (3, 6):
+            assert store.objects == {}
+            return
+        logits = hidden[3:6] @ model.lm_head.weight[:32].T
+        values, ids = logits.log_softmax(-1).topk(4, dim=-1)
+        got_ids, _, pos = read_aux_tensors(store, [span], TOPK_TOKEN_IDS)
+        got_lps, _, _ = read_aux_tensors(store, [span], TOPK_LOGPROBS)
+        got_hidden, _, _ = read_aux_tensors(store, [span], HIDDEN_STATES)
+        assert pos.tolist() == [3, 4, 5]
+        assert torch.equal(got_ids, ids.to(torch.int32))
+        torch.testing.assert_close(got_lps, values)
+        assert torch.equal(got_hidden, hidden[3:6])
+    finally:
+        worker.close()
