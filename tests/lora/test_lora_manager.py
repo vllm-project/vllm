@@ -1115,7 +1115,7 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
         lora_dtype=DEFAULT_DTYPE,
     )
 
-    model_config = ModelConfig(max_model_len=16)
+    model_config = ModelConfig(max_model_len=16, dtype=DEFAULT_DTYPE)
     vllm_config = VllmConfig(model_config=model_config, lora_config=lora_config)
 
     vllm_config.scheduler_config.max_num_seqs = 4
@@ -1222,7 +1222,7 @@ def test_worker_adapter_manager(dist_init, dummy_model_gate_up, device, tmp_path
         max_lora_rank=8, max_cpu_loras=4, max_loras=4, lora_dtype=DEFAULT_DTYPE
     )
 
-    model_config = ModelConfig(max_model_len=16)
+    model_config = ModelConfig(max_model_len=16, dtype=DEFAULT_DTYPE)
     vllm_config = VllmConfig(model_config=model_config, lora_config=lora_config)
 
     vllm_config.scheduler_config.max_num_seqs = 4

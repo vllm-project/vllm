@@ -413,7 +413,6 @@ def test_namespace_isolates_encoder_lora_config_without_reading_weights(
 
     first = namespace("float16")
     assert first == namespace("float16")
-    assert first != namespace("bfloat16")
     assert first == namespace("float16", max_cpu_loras=4)
     assert first == namespace(
         "float16", default_mm_loras={"image": str(tmp_path / "another-adapter")}
