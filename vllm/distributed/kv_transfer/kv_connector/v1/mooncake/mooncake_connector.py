@@ -46,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVConnectorWorkerMemoryPlan,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -139,6 +140,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
+
+from ..compression import BufferSpan, CompressedChunk
+from .compression.adapter import compression_enabled
+from .compression.inline import InlineCompression
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -1107,6 +1112,38 @@ class MooncakeConnector(MooncakeBaseConnector):
                 connector_config=self.connector_config,
             )
 
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return not compression_enabled(
+            kv_transfer_config.kv_connector_extra_config
+        ) and super().supports_sleep_mode(kv_transfer_config)
+
+    @classmethod
+    def build_worker_memory_plan(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_specs: dict[str, Any],
+    ) -> KVConnectorWorkerMemoryPlan:
+        from .compression.adapter import build_memory_plan
+
+        plan = build_memory_plan(vllm_config, kv_cache_specs)
+        if plan is None:
+            return KVConnectorWorkerMemoryPlan()
+        return KVConnectorWorkerMemoryPlan(
+            reserved_bytes=plan.reserved_bytes,
+            connector_data=plan,
+        )
+
+    def initialize_worker_memory(
+        self, memory_plan: KVConnectorWorkerMemoryPlan | None
+    ) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.initialize_worker_memory(memory_plan)
+
+    def shutdown(self):
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
+
 
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""
@@ -1166,9 +1203,13 @@ class MooncakeConnectorScheduler:
         # remote prefill or aborted.
         self._reqs_not_processed: set[TransferId] = set()
         self._reqs_to_commit: set[TransferId] = set()
+        self._compression_configured = compression_enabled(
+            vllm_config.kv_transfer_config.kv_connector_extra_config
+        )
         self.far = ForwardAnchoredSends(
             kv_cache_config,
             enabled=self.is_kv_producer
+            and not self._compression_configured
             and not self._layerwise
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
@@ -1483,6 +1524,9 @@ class MooncakeConnectorScheduler:
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
+                    num_tokens=self._get_remote_prefill_token_count(req)
+                    if self._compression_configured
+                    else None,
                     num_external_tokens=num_external_tokens,
                 )
             self._reqs_need_recv.clear()
@@ -1511,6 +1555,12 @@ class MooncakeConnectorScheduler:
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
+                    num_tokens=min(
+                        req.num_computed_tokens - req.num_in_flight_tokens,
+                        req.num_prompt_tokens,
+                    )
+                    if self._compression_configured
+                    else None,
                     load_remote_cache=False,
                 )
             self._reqs_need_send.clear()
@@ -1660,6 +1710,9 @@ class MooncakeConnectorWorker:
     """Implementation of Worker side methods."""
 
     _uses_reader_pool_on_decode: ClassVar[bool] = False
+    _compression_configured = False
+    _inline_compression: InlineCompression | None = None
+    compression: Any = None
 
     @property
     def _layerwise(self) -> bool:
@@ -1692,6 +1745,23 @@ class MooncakeConnectorWorker:
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
         extra = kv_transfer_config.kv_connector_extra_config
+        self._compression_configured = compression_enabled(extra)
+        if self._compression_configured:
+            if kv_transfer_config.kv_role == "kv_both":
+                raise ValueError("Mooncake compression does not support kv_both")
+            parallel = vllm_config.parallel_config
+            if (
+                self._uses_reader_pool_on_decode
+                or self._layerwise
+                or kv_transfer_config.enable_kv_checksum
+                or self._kv_lease_duration is not None
+                or parallel.prefill_context_parallel_size > 1
+                or parallel.decode_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "Compression requires push mode without layerwise transfer, "
+                    "checksums, leases or context parallelism"
+                )
         needs_registration = not self.is_kv_consumer and self.pcp_rank == 0
         selection = resolve_transfer_engine_with_sources(extra)
         cfg, tent_overrides = resolve_worker_config(
@@ -1922,6 +1992,19 @@ class MooncakeConnectorWorker:
 
     def shutdown(self):
         """Cleanup background threads on destruction."""
+        if getattr(self, "_shutdown_complete", False):
+            return
+        self._shutdown_complete = True
+        inline = getattr(self, "_inline_compression", None)
+        if inline is not None:
+            try:
+                inline.shutdown()
+            except Exception:
+                logger.exception(
+                    "Compressed transfers did not drain; retaining registered memory"
+                )
+                return
+            self._inline_compression = None
         if self._layerwise:
             self._shutdown_layerwise()
             return
@@ -1951,6 +2034,8 @@ class MooncakeConnectorWorker:
             self.async_zmq_ctx.destroy(linger=0)
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
+        if self.compression is not None:
+            self.compression.shutdown()
 
     def _shutdown_executors(self) -> None:
         """Stop the worker pools once the loops that feed them are gone."""
@@ -2112,6 +2197,18 @@ class MooncakeConnectorWorker:
             ready_event.set()
             while True:
                 identity, metadata_bytes = await sock.recv_multipart()
+                if self._compression_configured:
+                    assert self._inline_compression is not None
+                    try:
+                        self._inline_compression.dispatch(
+                            identity, metadata_bytes, sock
+                        )
+                    except Exception:
+                        self._inline_compression.fail(
+                            "Invalid compressed Mooncake request"
+                        )
+                        raise
+                    continue
                 # Handle lease control inline so it never queues behind transfers.
                 if await self._handle_control_message(identity, metadata_bytes, sock):
                     continue
@@ -2770,6 +2867,10 @@ class MooncakeConnectorWorker:
         self.device_kv_caches = kv_caches
         logger.debug("Registered %d layer regions", len(layers))
 
+        if not self._compression_configured:
+            self._start_sender_listener()
+
+    def _start_sender_listener(self) -> None:
         # Only the producer's canonical PCP replica needs a sender listener.
         if not self.worker_config.needs_bootstrap_registration:
             return
@@ -2831,11 +2932,118 @@ class MooncakeConnectorWorker:
     def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
         """Hook called after a transfer leaves reqs_need_send."""
 
+    def initialize_worker_memory(
+        self, memory_plan: KVConnectorWorkerMemoryPlan | None
+    ) -> None:
+        if memory_plan is None or memory_plan.connector_data is None:
+            return
+
+        from .compression.adapter import create_worker_runtime
+
+        factors = set(self._layout.splits)
+        if len(factors) != 1:
+            raise ValueError("Compressed layers require matching kernel block splits")
+        plan = memory_plan.connector_data
+        self.compression = create_worker_runtime(
+            plan=plan,
+            cache_layout=self.kv_cache_config.kv_cache_layout or "LBHNC",
+            block_factor=factors.pop(),
+            device=torch.device("cuda", self.device_id),
+        )
+        # KV cache tensors are registered by ``initialize_kv_cache`` before
+        # this post allocation hook runs.  Bind them now and register the
+        # connector-owned pool with Mooncake before any transfer can start.
+        self.compression.bind_kv_caches(
+            self.device_kv_caches, self.kv_cache_config.transfer_group_index_by_layer
+        )
+        compression_ptrs, compression_lens = self.compression.registered_memory()
+        self.transfer_backend.register_regions(
+            self._memory_regions(compression_ptrs, compression_lens)
+        )
+        self._inline_compression = InlineCompression(self)
+        if not self.is_kv_consumer:
+            self._start_sender_listener()
+        logger.info(
+            "Initialized Mooncake in-process compression pool: "
+            "transport=%s reserved=%d arena=%d "
+            "aux_per_slot=%d workspace=%d slots=%d",
+            plan.config.transport,
+            plan.reserved_bytes,
+            plan.layout.arena_bytes,
+            plan.layout.aux_arena_bytes,
+            plan.codec_workspace_bytes,
+            plan.config.slot_count,
+        )
+
+    def _compression_block_sizes(self) -> dict[int, int]:
+        assert self.compression is not None
+        return {
+            index: self.kv_cache_config.transfer_groups[index].block_size
+            for index in self.compression.fa_group_indices
+        }
+
+    def _match_compression_blocks(
+        self,
+        send_meta: SendBlockMeta,
+        remote_block_ids: list[list[int]],
+    ) -> tuple[list[list[int]], list[list[int]]]:
+        if not remote_block_ids:
+            remote_block_ids = [[] for _ in send_meta.local_block_ids]
+        local_result: list[list[int]] = []
+        remote_result: list[list[int]] = []
+        for group_index, (local_group, remote_group) in enumerate(
+            zip(send_meta.local_block_ids, remote_block_ids, strict=True)
+        ):
+            is_mamba = issubclass(
+                self.kv_cache_config.transfer_groups[group_index].manager_cls,
+                MambaManager,
+            )
+            if is_mamba:
+                local_group = [b for b in local_group if b != NULL_BLOCK_ID]
+                remote_group = [b for b in remote_group if b != NULL_BLOCK_ID]
+            if len(local_group) < len(remote_group):
+                raise ValueError("P num blocks less than D")
+            local_result.append(
+                local_group[-len(remote_group) :] if remote_group else []
+            )
+            remote_result.append(remote_group)
+        return local_result, remote_result
+
+    def _send_compressed_blocks(
+        self,
+        chunk: CompressedChunk,
+        remote_session: str,
+        remote_buffers: tuple[BufferSpan, ...],
+    ) -> None:
+        if len(chunk.buffers) != len(remote_buffers):
+            raise ValueError("Compressed buffer count differs between peers")
+        sources, destinations, lengths = [], [], []
+        for (source, length), (destination, capacity) in zip(
+            chunk.buffers, remote_buffers, strict=True
+        ):
+            if not 0 <= length <= capacity or (length and not (source and destination)):
+                raise ValueError("Compressed buffer exceeds the peer slot capacity")
+            if length:
+                sources.append(source)
+                destinations.append(destination)
+                lengths.append(length)
+        if lengths:
+            error = self._send_blocks(
+                remote_session,
+                np.asarray(sources, dtype=np.uint64),
+                np.asarray(destinations, dtype=np.uint64),
+                np.asarray(lengths, dtype=np.uint64),
+            )
+            if error is not None:
+                raise RuntimeError(f"Mooncake compressed transfer failed: {error}")
+
     async def _expire_sends_periodically(self) -> None:
         while True:
             await asyncio.sleep(_SEND_EXPIRY_CHECK_INTERVAL_S)
             try:
                 self._expire_sends()
+                if self._inline_compression is not None:
+                    self._inline_compression.expire()
             except Exception:
                 logger.exception("Expiring unsent requests failed")
 
@@ -2895,6 +3103,8 @@ class MooncakeConnectorWorker:
         """
         if self._layerwise:
             return self._get_finished_layerwise()
+        if self._inline_compression is not None:
+            self._inline_compression.check_health()
         finished_sending_reqs = _drain(self.finished_sending_reqs)
         finished_recving_reqs = _drain(self.finished_recving_reqs)
 
@@ -3231,6 +3441,11 @@ class MooncakeConnectorWorker:
             return
 
         count = len(worker_addrs)
+        if self._compression_configured and count != 1:
+            self._handle_failed_recv(
+                pull_metas, list(pull_metas), "Compression requires one source worker"
+            )
+            return
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer TP ranks %s "
             "and PP ranks %s",
@@ -3243,9 +3458,16 @@ class MooncakeConnectorWorker:
             if self._layerwise:
                 self._received_layers[pull_meta.d_req_id] = set()
         for worker_addr in worker_addrs:
-            asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
-            )
+            if self._compression_configured:
+                assert self._inline_compression is not None
+                for pull_meta in pull_metas.values():
+                    asyncio.create_task(
+                        self._inline_compression.receive(worker_addr, pull_meta)
+                    )
+            else:
+                asyncio.create_task(
+                    self.receive_kv_from_single_worker(worker_addr, pull_metas)
+                )
 
     async def _query_bootstrap(self, remote_bootstrap_addr: str):
         """Query a bootstrap server, or wait for the query already running."""
@@ -3355,6 +3577,7 @@ class MooncakeConnectorWorker:
                     self.reqs_need_send[transfer_id] = send_meta
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
+                send_meta.num_tokens = metadata.num_tokens.get(p_req_id)
                 send_meta.kv_checksums = metadata.kv_checksums.get(p_req_id)
                 send_meta.expire_time = time.perf_counter() + (
                     self.worker_config.kv_retention_timeout
@@ -3461,6 +3684,8 @@ class MooncakeConnectorWorker:
             asyncio.create_task(self._send_lease_heartbeat(remote_engine_id, heartbeat))
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
+        if self._compression_configured and self._inline_compression is None:
+            raise RuntimeError("Compression worker memory must be initialized")
         if not self.is_kv_producer and metadata.reqs_to_recv:
             asyncio.run_coroutine_threadsafe(
                 self._start_load_kv(metadata.reqs_to_recv), self.receiver_loop
