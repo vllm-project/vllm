@@ -22,6 +22,11 @@ SHIPPED = os.path.join(initial_placement.PLANS_DIR, "expert_plan_S49.npz")
 COUNTS = os.path.join(
     os.path.dirname(__file__), "data", "expert_counts_agentx_c1024.npz"
 )
+# the expert load of the prefill instances the shipped prefill plans were
+# fitted on
+PREFILL_COUNTS = os.path.join(
+    os.path.dirname(__file__), "data", "expert_counts_agentx_prefill.npz"
+)
 
 
 def _experts(
@@ -200,6 +205,32 @@ def test_planner_reproduces_shipped_plan(tmp_path, capsys):
         for k in ("phys2log", "layer_ids", "draft_phys2log", "draft_layer_ids"):
             assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k])
         assert int(got["world_size"]) == int(want["world_size"]) == 8
+
+
+@pytest.mark.parametrize("ranks", [4, 2])
+def test_planner_reproduces_shipped_prefill_plans(tmp_path, ranks):
+    """`--ranks`: the prefill-instance plans are the planner's output on the
+    prefill counts, bit for bit, with no redundant experts."""
+    from vllm.models.deepseek_v41.amd import expert_placement_plan
+
+    out = str(tmp_path / "plan.npz")
+    slots = 384 // ranks
+    expert_placement_plan.main(
+        ["--counts", PREFILL_COUNTS, "--out", out, "--mode", "all"]
+        + ["--ranks", str(ranks), "--slots", str(slots)]
+    )
+    plan = initial_placement.load(
+        initial_placement.resolve(f"expert_plan_EP{ranks}_prefill.npz")
+    )
+    assert plan.world == ranks and plan.num_redundant_experts(384, ranks) == 0
+    with np.load(out) as got, np.load(plan.path) as want:
+        for k in ("phys2log", "layer_ids", "world_size"):
+            assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k])
+    with np.load(PREFILL_COUNTS) as z:
+        prefill = z["counts_prefill"]
+    for layer in range(40):
+        row = plan.row(layer, 384, 384, ranks)
+        assert expert_placement_plan.rank_imbalance(prefill[layer], row, ranks) < 1.001
 
 
 def test_planner_rules(tmp_path):
