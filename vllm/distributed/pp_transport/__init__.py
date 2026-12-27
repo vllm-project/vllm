@@ -188,6 +188,20 @@ class PPBroadcast(ABC):
         return False
 
 
+def _broadcast(tensor: torch.Tensor, group: "GroupCoordinator") -> None:
+    """Broadcast from the last PP rank through the PP group's
+    `sibling_broadcast()`, so a `pp_group_cls` that carries the inter-stage
+    tensors over its own transport can carry these too."""
+    from vllm.distributed import parallel_state
+
+    src = group.world_size - 1
+    pp_group = parallel_state._PP
+    if pp_group is None:
+        group.broadcast(tensor, src=src)
+    else:
+        pp_group.sibling_broadcast(tensor, src=src, group=group)
+
+
 class NcclBroadcast(PPBroadcast):
     """`PPBroadcast` over the PP broadcast group."""
 
@@ -213,7 +227,7 @@ class NcclBroadcast(PPBroadcast):
 
         group = get_pp_broadcast_group()
         for t in tensors.values():
-            group.broadcast(t.contiguous(), src=group.world_size - 1)
+            _broadcast(t.contiguous(), group)
 
     def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
         from vllm.distributed.parallel_state import get_pp_broadcast_group
@@ -225,7 +239,7 @@ class NcclBroadcast(PPBroadcast):
             for k, shape in shapes.items()
         }
         for t in out.values():
-            group.broadcast(t, src=group.world_size - 1)
+            _broadcast(t, group)
         return out
 
 
