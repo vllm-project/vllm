@@ -192,3 +192,35 @@ def test_single_call_per_rank_requires_uniform_windows_and_exact_fit():
     chunks[1] = _indexer_window(cap, 2 * cap - 1, reuse=True)
     chunks[2] = _indexer_window(2 * cap - 1, 3 * cap, reuse=True)
     assert not eligible(meta, 1024, 0)
+
+
+def test_single_call_per_rank_with_smaller_planned_windows():
+    from vllm.models.deepseek_v41.nvidia.prefill_windows import (
+        PrefillRowShard,
+        eligible,
+        local_windows,
+    )
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadata,
+        DeepseekV32IndexerPrefillMetadata,
+    )
+
+    # An uneven TP8 split can span three globally aligned windows.
+    rows, stride = 4063, 312
+    chunks = [
+        _indexer_window(i, min(i + stride, rows), reuse=i > 0)
+        for i in range(0, rows, stride)
+    ]
+    p = DeepseekV32IndexerPrefillMetadata(chunks, 524288)
+    empty = torch.empty(0, dtype=torch.int32)
+    meta = DeepseekV32IndexerMetadata(empty, 524288, empty, 0, 0, 1, rows, prefill=p)
+    assert eligible(meta, 1024, 0)
+    for rank in range(8):
+        shard = PrefillRowShard(0, [508] * 7 + [507], rank)
+        (chunk,) = local_windows(p, shard).chunks
+        assert not chunk.skip_kv_gather
+        assert (chunk.token_start, chunk.token_end) == (shard.start, shard.stop)
+        torch.testing.assert_close(
+            chunk.cu_seqlen_ke,
+            torch.arange(shard.start, shard.stop, dtype=torch.int32) + 23,
+        )

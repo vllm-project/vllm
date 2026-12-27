@@ -48,22 +48,23 @@ def eligible(meta: DeepseekV32IndexerMetadata, min_rows: int, min_len: int) -> b
     ):
         return False
     first = p.chunks[0]
-    cap = first.token_end
-    # Target context-dominated steps where every rank needs one logits call.
+    # Global planning may use a smaller stride than the physical row limit.
+    stride = first.token_end
+    cap = dense_logits_rows(first.max_seqlen_k)
     if cap >= 1024 or cdiv(meta.num_prefill_tokens, 8) > cap:
         return False
     if (
         first.skip_kv_gather
         or first.max_seqlen_k < 32768
         or first.token_start != 0
-        or first.token_end != dense_logits_rows(first.max_seqlen_k)
+        or not 0 < stride <= cap
     ):
         return False
     cursor = 0
     for c in p.chunks:
         if (
             c.token_start != cursor
-            or c.token_end != min(cursor + cap, meta.num_prefill_tokens)
+            or c.token_end != min(cursor + stride, meta.num_prefill_tokens)
             or c.token_end <= cursor
             or c.pcp_deinterleave_idx is not None
             or c.num_reqs != 1
@@ -81,8 +82,8 @@ def local_windows(
 ) -> DeepseekV32IndexerPrefillMetadata:
     """Keep the KV gather, resetting the logits budget at this rank's first row."""
     first = p.chunks[0]
-    cap = first.token_end
-    i, j = shard.start // cap, cdiv(shard.stop, cap)
+    stride = first.token_end
+    i, j = shard.start // stride, cdiv(shard.stop, stride)
     active = []
     for c in p.chunks[i:j]:
         rows = shard.narrow(c)
@@ -98,8 +99,8 @@ def local_windows(
                 skip_kv_gather=lo != shard.start,
             )
         )
-    if len(active) > cdiv(shard.stop - shard.start, cap):
-        # The dense op already sub-slices these bounds by dense_logits_rows.
+    # Eligibility guarantees that all rows on the rank fit in one call.
+    if len(active) > 1:
         active = [
             replace(
                 active[0],
@@ -197,7 +198,7 @@ class WindowedPrefill:
         return None
 
     def run(self, op, hidden, q, weights) -> bool:
-        info = self.active()
+        info = self.active() if hidden.shape[0] >= self.min_rows else None
         if info is None:
             if get_forward_context().attn_metadata is None:
                 reserve_exchange_memory(op.topk_indices_buffer, hidden.device)

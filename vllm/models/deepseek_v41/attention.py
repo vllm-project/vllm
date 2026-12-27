@@ -1056,6 +1056,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             windows = self.indexer.prefill_windows
             if (
                 windows is not None
+                and num_tokens >= windows.min_rows
                 and hidden_states.dtype == torch.bfloat16
                 and windows.active() is not None
             ):
@@ -1751,6 +1752,7 @@ class DeepseekV4Indexer(nn.Module):
         if (
             windows is not None
             and isinstance(qr, torch.Tensor)
+            and qr.shape[0] >= windows.min_rows
             and qr.dtype == torch.bfloat16
             and windows.active() is not None
         ):
