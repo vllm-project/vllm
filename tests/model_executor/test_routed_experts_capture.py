@@ -1210,13 +1210,13 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
     )
     bind.assert_called_once_with(model, capturer)
     pcp_manager = Mock()
-    connector.restore_pcp_rows(pcp_manager)
+    connector._pcp_manager = pcp_manager
+    connector.begin_step(Mock())
+    assert connector.prepare_output(Mock()) is None
     if tp_first:
         capturer.restore_pcp_rows.assert_called_once_with(pcp_manager, write=False)
     else:
         capturer.restore_pcp_rows.assert_not_called()
-    connector.begin_step(Mock())
-    assert connector.prepare_output(Mock()) is None
     capturer.snapshot_routing_data.assert_not_called()
 
 

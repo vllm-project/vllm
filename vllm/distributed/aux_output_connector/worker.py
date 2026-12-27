@@ -330,6 +330,7 @@ class AuxOutputWorkerConnector(ABC):
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
+    _pcp_manager: PCPManager | None = None
 
     def __init__(
         self,
@@ -459,9 +460,10 @@ class AuxOutputWorkerConnector(ABC):
         binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
         non-owning TP ranks drop their local results and return `None`.
         """
-        if self._step_metadata is None or (
-            not self._owns_output() and self._field_capturer is None
-        ):
+        if self._step_metadata is None:
+            return None
+        self._restore_pcp_rows()
+        if not self._owns_output() and self._field_capturer is None:
             return None
 
         request_ids = list(input_batch.req_ids)
@@ -535,13 +537,17 @@ class AuxOutputWorkerConnector(ABC):
     def _is_output_rank() -> bool:
         return get_tp_group().is_first_rank and get_pcp_group().is_first_rank
 
-    def restore_pcp_rows(self, pcp_manager: PCPManager) -> None:
+    def _restore_pcp_rows(self) -> None:
         """Restore the step's PCP-sharded rows on the output TP rank's group."""
         # Each PCP group has a fixed TP rank. Only the TP0 group has an output
         # owner, and all PCP ranks in that group must contribute their rows.
-        if self._capturer is None or not get_tp_group().is_first_rank:
+        if (
+            self._pcp_manager is None
+            or self._capturer is None
+            or not get_tp_group().is_first_rank
+        ):
             return
-        self._capturer.restore_pcp_rows(pcp_manager, write=self._owns_output())
+        self._capturer.restore_pcp_rows(self._pcp_manager, write=self._owns_output())
 
     def close(self) -> None:
         with self._lock:
@@ -1026,6 +1032,7 @@ def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
     connector = runner.aux_output_connector
     if connector is None and runner.vllm_config.aux_output_config.enabled:
         connector = get_aux_output_connector(runner.model, runner.vllm_config)
+        connector._pcp_manager = runner.pcp_manager
         runner.aux_output_connector = connector
         if connector.uses_aux_hidden_states:
             runner.use_aux_hidden_state_outputs = True
