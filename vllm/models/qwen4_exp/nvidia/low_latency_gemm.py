@@ -963,8 +963,8 @@ QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
 }
 
 
-# Ada (RTX 4090 / SM89) plans for Qwen4-35B-A3B TP=1. Shared-expert GEMMs
-# overlap routed MoE on the aux stream and are omitted based on E2E ablation.
+# Ada (RTX 4090 / SM89) plans for Qwen4-35B-A3B TP=1, TP=2 and TP=4. Shared-expert
+# GEMMs overlap routed MoE on the aux stream and are omitted based on E2E ablation.
 QWEN4_EXP_SM89_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # linear_attn.in_proj_ba.
     (64, 2048): {
@@ -1036,6 +1036,73 @@ QWEN4_EXP_SM89_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         8: SkinnyGemmConfig(8, 32, 1, k_unroll=2, vector_width=4),
         12: SkinnyGemmConfig(12, 32, 1, k_unroll=2, vector_width=4),
         16: SkinnyGemmConfig(16, 32, 2),
+    },
+    # --- TP=2 sharded shapes; out_proj (2048, 2048) reuses the mtp.fc plan ---
+    # linear_attn.in_proj_ba.
+    (32, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, vector_width=2, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz.
+    (6144, 2048): {
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1),
+        4: SkinnyGemmConfig(4, 32, 1),
+    },
+    # self_attn.qkv_proj + index_qk.
+    (5248, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, vector_width=4),
+        4: SkinnyGemmConfig(4, 32, 1),
+    },
+    # --- TP=4 sharded shapes ---
+    # linear_attn.in_proj_ba.
+    (16, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, vector_width=2, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, vector_width=4, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz.
+    (3072, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=4),
+        3: SkinnyGemmConfig(3, 64, 1, vector_width=4),
+        4: SkinnyGemmConfig(4, 32, 1),
+        6: SkinnyGemmConfig(6, 32, 1),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 32, 2, static_k=2048),
+    },
+    # self_attn.qkv_proj + index_qk.
+    (3200, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 2),
+        4: SkinnyGemmConfig(4, 32, 2),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=4, static_k=2048),
+    },
+    # GDN and QSA out_proj.
+    (2048, 1024): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=1024),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=4, static_k=1024),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=4, static_k=1024),
+        4: SkinnyGemmConfig(4, 32, 1),
+        6: SkinnyGemmConfig(6, 32, 1),
+        8: SkinnyGemmConfig(8, 32, 1),
+        12: SkinnyGemmConfig(12, 32, 1, static_k=1024),
+        16: SkinnyGemmConfig(16, 32, 2, static_k=1024),
     },
 }
 
