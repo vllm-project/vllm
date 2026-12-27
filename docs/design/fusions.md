@@ -173,11 +173,15 @@ Requires: AMD ROCm with AITER enabled and the `kv_cache` update op visible in th
 by using Inductor graph partition or removed from `splitting_ops`. The pass matches RoPE as a vLLM IR
 op, so it does not need the `rotary_embedding` custom op when enabled explicitly. It is enabled
 automatically for optimization level O1 and above when these conditions hold and the
-`rotary_embedding` custom op is active. Only full-rotary layers are fused.
+`rotary_embedding` custom op is active. Only full-rotary layers are fused. Models served by the
+Transformers modeling backend are fused too when their attention applies Transformers' standard
+`rotary_pos_emb`: with this fusion on, the backend's QKV fuser applies it with vLLM's rotary
+embedding (`get_rope`, as native models do) instead of the Transformers implementation.
 
 **Code locations.**
 
 - Pass: [`vllm/compilation/passes/fusion/rope_kvcache_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/rope_kvcache_fusion.py)
+- Transformers backend RoPE hand-off: [`vllm/model_executor/models/transformers/fusers/qkv.py`](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/transformers/fusers/qkv.py)
 
 ### QK Norm + RoPE (`enable_qk_norm_rope_fusion`)
 
