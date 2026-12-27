@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from abc import abstractmethod
+from fractions import Fraction
+from numbers import Rational, Real
 from typing import Any, ClassVar, TypeAlias, cast
 
 import numpy as np
@@ -207,6 +209,39 @@ VIDEO_LOADER_REGISTRY = VideoLoaderRegistry()
 VIDEO_LOADER_REGISTRY.register_gpu_codec("deepstream")
 
 
+def _frame_fractions(value: float) -> tuple[Fraction, Fraction]:
+    """Return exact binary and decimal representations of a sampling scalar."""
+    if isinstance(value, Rational):
+        # Keep integers exact and strip enum names and NumPy scalar types.
+        ratio = Fraction(int(value.numerator), int(value.denominator))
+        return ratio, ratio
+    number = float(value)
+    if number != value:
+        raise ValueError("lossy float conversion")
+    return Fraction(number), Fraction(str(number))
+
+
+def _at_frame_boundary(source: VideoSourceMetadata, fps: float, count: int) -> bool:
+    total = source.total_frames_num
+    original_fps = source.original_fps
+    try:
+        binary, decimal = _frame_fractions(fps)
+        _, duration = _frame_fractions(source.duration)
+        if isinstance(original_fps, Real) and 0 < original_fps < math.inf:
+            source_binary, source_decimal = _frame_fractions(original_fps)
+            if source.duration == total / original_fps:
+                # A derived duration can lose precision. The rate ratio can
+                # be exact in binary (e.g. NTSC) or only in decimal.
+                return (
+                    count * source_binary == total * binary
+                    or count * source_decimal == total * decimal
+                )
+        return duration * decimal == count
+    except (OverflowError, ValueError):
+        # Keep the floor if a conversion loses precision or overflows.
+        return False
+
+
 @VIDEO_LOADER_REGISTRY.register("opencv")
 class VideoBackend(VideoLoader):
     """Uniform-sampling video backend.
@@ -237,7 +272,13 @@ class VideoBackend(VideoLoader):
         if num_frames > 0:
             num_frames_to_sample = min(num_frames, total_frames_num)
         if fps > 0:
-            num_frames_to_sample = min(num_frames_to_sample, math.floor(duration * fps))
+            frames_by_fps = math.floor(duration * fps)
+            # Only correct a rounded-down product at an exact frame boundary.
+            if frames_by_fps < num_frames_to_sample and _at_frame_boundary(
+                source, fps, frames_by_fps + 1
+            ):
+                frames_by_fps += 1
+            num_frames_to_sample = min(num_frames_to_sample, frames_by_fps)
         num_frames_to_sample = max(1, num_frames_to_sample)
 
         if num_frames_to_sample == total_frames_num:
