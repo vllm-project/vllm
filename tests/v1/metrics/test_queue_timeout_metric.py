@@ -51,8 +51,8 @@ def test_no_series_until_the_deadline_fires():
     assert counts_by_priority() == {}
 
 
-def test_counts_track_the_running_totals():
-    """The scheduler reports totals; the metric takes the difference."""
+def test_counts_accumulate_each_report():
+    """The scheduler reports a delta; the counter adds it to the series."""
     logger = PrometheusStatLogger(build_config())
     logger.record(
         SchedulerStats(num_queue_timeouts_by_priority={"0": 1, "5": 3}),
@@ -61,20 +61,16 @@ def test_counts_track_the_running_totals():
     )
     assert counts_by_priority() == {"0": 1.0, "5": 3.0}
 
-    # Totals grow; the counter moves by the difference, not the total.
+    # A second window, reporting only what it aborted.
     logger.record(
-        SchedulerStats(num_queue_timeouts_by_priority={"0": 1, "5": 5}),
+        SchedulerStats(num_queue_timeouts_by_priority={"5": 2}),
         iteration_stats=None,
         engine_idx=0,
     )
     assert counts_by_priority() == {"0": 1.0, "5": 5.0}
 
-    # The same totals again must not double-count.
-    logger.record(
-        SchedulerStats(num_queue_timeouts_by_priority={"0": 1, "5": 5}),
-        iteration_stats=None,
-        engine_idx=0,
-    )
+    # A window with no abort leaves every series where it was.
+    logger.record(SchedulerStats(), iteration_stats=None, engine_idx=0)
     assert counts_by_priority() == {"0": 1.0, "5": 5.0}
 
 

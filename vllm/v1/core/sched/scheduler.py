@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
-import os
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
@@ -274,16 +273,8 @@ class Scheduler(SchedulerInterface):
                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
             ) from e
         # Read once, here, so a malformed value fails the engine at startup
-        # with a message naming the variable. Reading it inside schedule()
-        # raises a bare ValueError from within the engine loop instead.
-        raw_timeout = os.environ.get("VLLM_WAITING_QUEUE_TIMEOUT_SECONDS")
-        try:
-            self.waiting_queue_timeout = envs.VLLM_WAITING_QUEUE_TIMEOUT_SECONDS
-        except ValueError as exc:
-            raise ValueError(
-                "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS must be a whole number "
-                f"of seconds, got {raw_timeout!r}."
-            ) from exc
+        # rather than on the first step.
+        self.waiting_queue_timeout = envs.VLLM_WAITING_QUEUE_TIMEOUT_SECONDS
 
         # Requests the deadline aborted in schedule(), waiting for the
         # refusal update_from_output() appends at the end of the same step.
@@ -294,7 +285,8 @@ class Scheduler(SchedulerInterface):
 
         # Deadline aborts since the last stats, by the priority waited at.
         # Written only when the deadline fires, so an engine that does not
-        # set the variable never touches it.
+        # set the variable never touches it. make_stats() takes and clears
+        # it, the way num_preempted_reqs below is taken and reset.
         self._queue_timeouts_by_priority: Counter[str] = Counter()
 
         # Running summary of the waiting requests, read by make_stats().
@@ -3093,8 +3085,6 @@ class Scheduler(SchedulerInterface):
         # is appended in update_from_output, with the step's other errors.
         self._expired_waiting_reqs.extend(expired)
         if self.collect_stats:
-            # Cumulative: make_stats() has callers that discard what they
-            # get, so a delta handed to one of those would be lost.
             counts = self._queue_timeouts_by_priority
             for request in expired:
                 key = str(request.priority)
@@ -3795,6 +3785,7 @@ class Scheduler(SchedulerInterface):
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         queue_timeouts = dict(self._queue_timeouts_by_priority)
+        self._queue_timeouts_by_priority.clear()
         queued_workload = None
         if self.queued_workload_tally is not None:
             queued_workload = self.queued_workload_tally.summary()

@@ -214,9 +214,9 @@ class SchedulerIterationDetails:
 
 
 # Priority is supplied by the caller, so the per-priority timeout counts
-# would grow a key for every distinct value that ever expires. Past the
-# cap they fold into OTHER_PRIORITY_LABEL, which keeps the total right
-# while bounding both the dict and the metric's cardinality.
+# would mint a metric series for every distinct value that ever expires.
+# Past the cap they fold into OTHER_PRIORITY_LABEL, which keeps the total
+# right while bounding the metric's cardinality.
 MAX_TIMEOUT_PRIORITY_KEYS = 32
 OTHER_PRIORITY_LABEL = "other"
 
@@ -241,10 +241,8 @@ class SchedulerStats:
     num_skipped_waiting_reqs: int = 0
     # requests preempted since the previous stats, counted at preemption time
     num_preempted_reqs: int = 0
-    # Requests the waiting-queue deadline has aborted, keyed by the
-    # priority they were waiting at. Cumulative, not a delta: make_stats()
-    # has callers that discard the result (the engine-exception dump), and
-    # a delta handed to one of those would be lost. Empty unless
+    # Requests the waiting-queue deadline has aborted since the previous
+    # stats, keyed by the priority they were waiting at. Empty unless
     # VLLM_WAITING_QUEUE_TIMEOUT_SECONDS is set and has fired.
     num_queue_timeouts_by_priority: dict[str, int] = field(default_factory=dict)
 

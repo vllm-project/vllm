@@ -773,7 +773,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             ),
             labelnames=labelnames + ["priority"],
         )
-        self._queue_timeout_seen: dict[int, dict[str, int]] = {}
 
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
@@ -1142,23 +1141,15 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 ],
             )
 
-    def _count_queue_timeouts(self, engine_idx: int, totals: dict[str, int]) -> None:
+    def _count_queue_timeouts(self, engine_idx: int, counts: dict[str, int]) -> None:
         """Count the deadline aborts of each priority.
 
-        The scheduler reports running totals, because make_stats() has
-        callers that discard what they get; this takes the difference so a
-        discarded read costs nothing. The scheduler also caps the number
-        of distinct priorities, folding the rest into "other", so the
-        label set is bounded before it reaches here.
+        The scheduler caps the number of distinct priorities, folding the
+        rest into "other", so the label set is bounded before it gets here.
         """
-        seen = self._queue_timeout_seen.setdefault(engine_idx, {})
         labelvalues = self.per_engine_labelvalues[engine_idx]
-        for priority, total in totals.items():
-            delta = total - seen.get(priority, 0)
-            if delta <= 0:
-                continue
-            seen[priority] = total
-            self.counter_queue_timeouts.labels(*labelvalues, priority).inc(delta)
+        for priority, count in counts.items():
+            self.counter_queue_timeouts.labels(*labelvalues, priority).inc(count)
 
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()

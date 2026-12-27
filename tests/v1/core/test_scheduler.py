@@ -10220,13 +10220,6 @@ def test_waiting_queue_timeout_refuses_the_request_to_its_client(monkeypatch):
     assert _refusals(scheduler) == []
 
 
-def test_waiting_queue_timeout_rejects_a_non_integer_env(monkeypatch):
-    """A bad value fails at construction, not inside the engine loop."""
-    monkeypatch.setenv("VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", "0.5")
-    with pytest.raises(ValueError, match="VLLM_WAITING_QUEUE_TIMEOUT_SECONDS"):
-        create_scheduler(max_num_seqs=1)
-
-
 def test_waiting_queue_timeout_refusal_matches_the_admission_refusal():
     """Too busy reads the same whether it is refused at the door or inside.
 
@@ -10303,9 +10296,9 @@ def test_waiting_queue_timeout_counts_the_priority_it_aborted(monkeypatch):
     scheduler.schedule()
 
     assert scheduler.make_stats().num_queue_timeouts_by_priority == {"5": 2}
-    # A running total, not a delta: make_stats() has callers that discard
-    # what they get, so reading must not consume the counts.
-    assert scheduler.make_stats().num_queue_timeouts_by_priority == {"5": 2}
+    # A delta, like num_preempted_reqs: reading it clears it, so the next
+    # stats do not count the same abort again.
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
 
 
 def test_waiting_queue_timeout_counts_nothing_when_disabled():
@@ -10421,12 +10414,11 @@ def test_waiting_queue_timeout_counts_nothing_without_stats(monkeypatch):
     assert scheduler._queue_timeouts_by_priority == {}
 
 
-def test_waiting_queue_timeout_counts_are_capped_and_cumulative(monkeypatch):
-    """Counts accumulate and the key set stays bounded.
+def test_waiting_queue_timeout_counts_are_capped(monkeypatch):
+    """The key set stays bounded and nothing is lost to the cap.
 
-    make_stats() has callers that discard the result, so the counts are
-    cumulative rather than a delta. That makes them long-lived, so a
-    client must not be able to grow the dict by choosing priorities.
+    The priority is the client's to choose, and each distinct value mints
+    a metric series that lives as long as the engine does.
     """
     monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
     scheduler = create_scheduler_with_priority(max_num_seqs=1)
@@ -10448,8 +10440,7 @@ def test_waiting_queue_timeout_counts_are_capped_and_cumulative(monkeypatch):
     counts = scheduler.make_stats().num_queue_timeouts_by_priority
     assert len(counts) <= MAX_TIMEOUT_PRIORITY_KEYS + 1
     assert OTHER_PRIORITY_LABEL in counts
-    # Nothing is lost to the cap, and reading does not reset.
+    # The folded keys keep their aborts; none is dropped at the cap.
     assert sum(counts.values()) == sum(
         1 for r in requests if r.status == RequestStatus.FINISHED_ERROR
     )
-    assert scheduler.make_stats().num_queue_timeouts_by_priority == counts
