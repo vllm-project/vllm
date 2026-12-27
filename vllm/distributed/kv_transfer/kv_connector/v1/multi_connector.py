@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
+    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -45,6 +46,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -214,9 +216,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not connectors_config:
             return False
         for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
             if not KVConnectorFactory.supports_hma_config(child_config):
                 return False
         return True
@@ -246,6 +246,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
+        if vllm_config.kv_transfer_config.enable_kv_checksum and self._range_load:
+            checksum_children = [
+                type(c).__name__
+                for c in self._connectors
+                if getattr(
+                    getattr(c, "connector_scheduler", None), "kv_checksums", False
+                )
+            ]
+            if len(checksum_children) > 1:
+                raise ValueError(
+                    "MultiConnector with load_policy='range_aware' and "
+                    "enable_kv_checksum=true supports at most one child that "
+                    f"verifies offloaded KV checksums, got: "
+                    f"{', '.join(checksum_children)}"
+                )
         self._scheduler_block_size = None
         if self._range_load:
             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -297,9 +312,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not connectors_config:
             return False
         for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
             connector_cls = KVConnectorFactory.get_connector_class(child_config)
             if not connector_cls.supports_lookahead_block_hashes(child_config):
                 return False
@@ -309,7 +322,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_child_config(
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
-        cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
+        cfg: dict[str, Any] = {
+            "engine_id": parent.engine_id,
+            "enable_kv_checksum": parent.enable_kv_checksum,
+            **child,
+        }
         if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
             # Another child's range may complete this child's prefix hit,
             # including the windows at its end.
@@ -317,7 +334,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 **child.get("kv_connector_extra_config", {}),
                 "range_aware_load": True,
             }
-        return KVTransferConfig(**cfg)
+        config = KVTransferConfig(**cfg)
+        if config.enable_kv_checksum != parent.enable_kv_checksum:
+            raise ValueError("Set enable_kv_checksum on the parent MultiConnector")
+        return config
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
@@ -396,6 +416,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             )
         return ret
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        for c in self._connectors:
+            c.set_kv_checksum_worker(kv_checksum_worker)
 
     def register_kv_caches(self, kv_caches: "KVCacheViews"):
         for c in self._connectors:
@@ -928,6 +952,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return self._connectors[chosen_connector].get_external_cache_hit_sources(
             request, num_external_tokens
         )
+
+    def get_kv_checksum_mismatch_callback(
+        self, request: "Request"
+    ) -> KVChecksumMismatchCallback | None:
+        req_id = request.request_id
+        indices = (
+            self._load_plans[req_id].connector_indices
+            if self._range_load
+            else (self._requests_to_connector[req_id],)
+        )
+        for i in indices:
+            on_mismatch = self._connectors[i].get_kv_checksum_mismatch_callback(request)
+            if on_mismatch is not None:
+                if len(indices) != 1:
+                    # Guaranteed by the range_load check in __init__.
+                    raise ValueError(
+                        "KV checksums require a single load source with "
+                        "range_aware loading"
+                    )
+                return on_mismatch
+        return None
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

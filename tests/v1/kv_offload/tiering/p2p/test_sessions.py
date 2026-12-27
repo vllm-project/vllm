@@ -51,6 +51,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     ConnectAckMsg,
     ConnectMsg,
     DisconnectMsg,
+    DropChunksMsg,
     FetchMsg,
     LookupMsg,
     LookupRespMsg,
@@ -368,6 +369,9 @@ class FakeParent:
 
     def on_demand(self, keys: Sequence[OffloadKey], at: float) -> None:
         self.demands.append(list(keys))
+
+    def discard(self, keys: Sequence[OffloadKey]) -> None:
+        self.calls.append(("discard", tuple(keys)))
 
 
 def _released(result: LoadResult) -> bool:
@@ -4695,3 +4699,79 @@ def test_drain_aborted_round_sends_only_abort_ack():
         m for m in conn._sent if m[TYPE_KEY] in (TransferDoneMsg.TYPE, AbortAckMsg.TYPE)
     ]
     assert [m[TYPE_KEY] for m in terminals] == [AbortAckMsg.TYPE]
+
+
+def _drop_chunks(conn: FakeConnection, keys: list[bytes]) -> None:
+    conn.enqueue({TYPE_KEY: DropChunksMsg.TYPE, DropChunksMsg.KEYS: keys})
+
+
+class TestDropChunks:
+    """A consumer's bad-block report makes the source drop what it served."""
+
+    def _serve_k1(self) -> tuple[P2PSession, FakeConnection, FakeParent]:
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        return session, conn, FakeParent(stored={OffloadKey(b"k1"): 0})
+
+    def _discards(self, parent: FakeParent) -> list[tuple]:
+        return [c for c in parent.calls if c[0] == "discard"]
+
+    def test_served_key_is_discarded_once_and_others_ignored(self):
+        session, conn, parent = self._serve_k1()
+        # k2 was never served to this peer, so its report must not evict it.
+        _drop_chunks(conn, [b"k1", b"k2"])
+        session.poll()
+        assert self._discards(parent) == []
+        _serve(session, parent)
+        assert self._discards(parent) == [("discard", (OffloadKey(b"k1"),))]
+
+        # A repeated report finds nothing left to drop.
+        _drop_chunks(conn, [b"k1"])
+        session.poll()
+        _serve(session, parent)
+        assert len(self._discards(parent)) == 1
+
+    def test_report_without_any_serve_is_ignored(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        parent = FakeParent(stored={OffloadKey(b"k1"): 0})
+        _drop_chunks(conn, [b"k1"])
+        session.poll()
+        _serve(session, parent)
+        assert self._discards(parent) == []
+
+    def test_report_bad_blocks_splits_long_reports(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        keys = [OffloadKey(b"k%d" % i) for i in range(DropChunksMsg.MAX_KEYS + 1)]
+        session.report_bad_blocks(keys)
+        sent = [m for m in conn._sent if m[TYPE_KEY] == DropChunksMsg.TYPE]
+        assert [len(m[DropChunksMsg.KEYS]) for m in sent] == [
+            DropChunksMsg.MAX_KEYS,
+            1,
+        ]
+        assert sum((m[DropChunksMsg.KEYS] for m in sent), []) == keys
+
+    def test_report_before_handshake_is_sent_on_ready(self):
+        session, conn, _ = _make_session()
+        session.report_bad_blocks([OffloadKey(b"k1")])
+        assert not any(m[TYPE_KEY] == DropChunksMsg.TYPE for m in conn._sent)
+        _activate(session, conn)
+        assert any(m[TYPE_KEY] == DropChunksMsg.TYPE for m in conn._sent)
+
+
+class TestDropChunksMsgValidation:
+    def test_valid_message_passes(self):
+        DropChunksMsg.validate({DropChunksMsg.KEYS: [b"k1", bytearray(b"k2")]})
+
+    def test_too_many_keys(self):
+        keys = [b"k"] * (DropChunksMsg.MAX_KEYS + 1)
+        with pytest.raises(ValueError, match="at most"):
+            DropChunksMsg.validate({DropChunksMsg.KEYS: keys})
+
+    def test_non_bytes_key(self):
+        with pytest.raises(ValueError, match="invalid key"):
+            DropChunksMsg.validate({DropChunksMsg.KEYS: ["k1"]})

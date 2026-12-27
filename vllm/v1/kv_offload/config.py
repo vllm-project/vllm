@@ -160,3 +160,7 @@ class OffloadingConfig:
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+    # Names an adapter-defined extension of the per-block byte format (e.g.
+    # per-block metadata stored after the KV). Blocks of different tags are
+    # not interchangeable, so the tag joins the storage namespace.
+    layout_tag: str | None = None

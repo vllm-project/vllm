@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
@@ -53,6 +54,14 @@ class TransferStats:
         return self.load.is_empty() and self.store.is_empty()
 
 
+class StoredBlockHashes(NamedTuple):
+    """The prefix hashes of a store's blocks, for their KV checksums."""
+
+    # Block position of hashes[0] in the request.
+    first: int
+    hashes: tuple[bytes, ...]
+
+
 @dataclass(slots=True)
 class TransferJob:
     """A transfer job bundling request context with transfer spec.
@@ -67,6 +76,8 @@ class TransferJob:
     dst_spec: LoadStoreSpec
     # Load only: completed before this step's forward pass.
     sync: bool = False
+    # Store only, when the stored KV carries checksums.
+    block_hashes: StoredBlockHashes | None = None
 
 
 @dataclass(slots=True)

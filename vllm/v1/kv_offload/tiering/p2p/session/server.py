@@ -18,6 +18,7 @@ coordinator's `_dispatch_message` can reuse its existing
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
@@ -45,6 +46,9 @@ _CANCEL_DRAIN_TIMEOUT_S = 10.0
 # cancellation is retried at this rate instead of on every poll tick.
 _CANCEL_RETRY_INTERVAL_S = 0.1
 _PENDING_SERVE_TIMEOUT_S = 5.0
+# Keys last served to the peer, per session, that its DropChunksMsg may
+# name. ~100 B per entry; a report about an older serve is ignored.
+_MAX_SERVED_KEYS = 16384
 
 
 class StoreResult(NamedTuple):
@@ -303,6 +307,11 @@ class ServerRole:
         # Parked aborts already warned about for exceeding
         # _CANCEL_DRAIN_TIMEOUT_S.
         self._slow_aborts: set[tuple[str, int]] = set()
+        # Keys written to the peer, oldest first, up to _MAX_SERVED_KEYS.
+        self._served_keys: OrderedDict[OffloadKey, None] = OrderedDict()
+        # Served keys the peer reported bad, until serve_external_requests().
+        # Each key is taken out of _served_keys first, so this stays bounded.
+        self._bad_keys: list[OffloadKey] = []
         # PollResult.peer_fault, once reported; no new WRITE after that.
         self.peer_fault: str | None = None
         # True once peer_fault came from _check_stalled_transfers.
@@ -520,6 +529,27 @@ class ServerRole:
             for ctx in self._finished_lookup_ctxs:
                 parent.on_request_finished(ctx)
             self._finished_lookup_ctxs = []
+        if self._bad_keys:
+            parent.discard(self._bad_keys)
+            self._bad_keys = []
+
+    def on_drop_chunks(self, keys: Iterable[OffloadKey]) -> None:
+        """Handle a DropChunksMsg: queue the keys served to this peer."""
+        accepted = ignored = 0
+        for key in keys:
+            if key in self._served_keys:
+                del self._served_keys[key]
+                self._bad_keys.append(key)
+                accepted += 1
+            else:
+                ignored += 1
+        logger.warning(
+            "P2PSession %s: peer reported bad blocks: dropping %d served to it, "
+            "ignoring %d not served to it recently",
+            self._peer_id,
+            accepted,
+            ignored,
+        )
 
     def report_demand(self, parent: ParentManager) -> None:
         for keys, at in self._demands:
@@ -1245,6 +1275,11 @@ class ServerRole:
                 transfer_id,
                 len(result.local_idxs),
             )
+            for key in result.keys:
+                self._served_keys[key] = None
+                self._served_keys.move_to_end(key)
+            while len(self._served_keys) > _MAX_SERVED_KEYS:
+                self._served_keys.popitem(last=False)
             rnd.inflight += 1
             self._inflight_add(
                 transfer_id,

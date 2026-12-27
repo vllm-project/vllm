@@ -669,6 +669,15 @@ class OffloadingManager(ABC):
         """Called with `lock` held once all workers can take transfers."""
         return
 
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        """Drop the stored data of keys found to be bad, e.g. by a KV checksum.
+
+        Unlike eviction, this also drops retained keys. A key still in use by
+        a transfer is dropped once the transfer releases it, so later lookups
+        miss it either way. Keys not stored are ignored.
+        """
+        return
+
     def reset_cache(self) -> None:
         """Evict all tracked blocks and reset internal state."""
         return

@@ -208,18 +208,33 @@ class CPUOffloadingManager(OffloadingManager):
                 retained += 1
                 continue
             applied += 1
-            if chunk.ref_cnt == 0:
-                self._num_evictable_cache_chunks -= 1
-                assert self._num_evictable_cache_chunks >= 0
-                self._remove_chunk(key, chunk)
-                removed_keys.append(key)
-            else:
-                chunk.invalidated = True
+            self._drop(key, chunk, removed_keys)
         self._add_removed_event(removed_keys)
         self._count_hint_keys(
             INVALIDATE_ACTION_TYPE,
             HintKeyOutcomes(applied=applied, not_cached=not_cached, retained=retained),
         )
+
+    def _drop(
+        self, key: OffloadKey, chunk: ChunkStatus, removed_keys: list[OffloadKey]
+    ) -> None:
+        """Remove an idle chunk now, or mark it to be removed once released."""
+        if chunk.ref_cnt == 0:
+            self._num_evictable_cache_chunks -= 1
+            assert self._num_evictable_cache_chunks >= 0
+            self._remove_chunk(key, chunk)
+            removed_keys.append(key)
+        else:
+            chunk.invalidated = True
+
+    @override
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        removed_keys: list[OffloadKey] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is not None and not chunk.invalidated:
+                self._drop(key, chunk, removed_keys)
+        self._add_removed_event(removed_keys)
 
     def _get_load_store_spec(
         self,

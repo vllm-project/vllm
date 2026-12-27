@@ -127,6 +127,9 @@ search for `from vllm` under the package and fix the one you touch.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
    drained from the connector.
+7. A load that fails its KV checksum → the connector's checksum handler →
+   `manager.discard`; every tier drops the keys, and a remote tier reports
+   them to the peer that served them.
 
 ## Where does my change go?
 

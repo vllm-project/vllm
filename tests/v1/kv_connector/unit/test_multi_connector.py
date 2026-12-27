@@ -365,6 +365,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.options = config.kv_transfer_config.kv_connector_extra_config
         self.loads = []
         self.lookups = []
+        self.checksum_mismatches = {}
         self.completions = KVConnectorTransferResults()
 
     @property
@@ -401,6 +402,11 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
 
     def get_external_cache_hit_sources(self, request, num_external_tokens):
         return {CacheHitSource.DISK: num_external_tokens} if num_external_tokens else {}
+
+    def get_kv_checksum_mismatch_callback(self, request):
+        if self.options.get("checksum") and self._kv_transfer_config.enable_kv_checksum:
+            return self.checksum_mismatches.__setitem__
+        return None
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         self.loads.append(num_external_tokens)
@@ -557,6 +563,51 @@ def _range_loads(connector: MultiConnector):
 
 def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
     return MultiConnector(_range_config(options, policy), role, _range_cache())
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "policy,local,expected", [(None, 0, 64), (None, 64, 32), ("range_aware", 0, 96)]
+)
+def test_kv_checksum_mismatch_callback_follows_selected_child(policy, local, expected):
+    """Both children serve the same tier. Only the longer hit stores checksums."""
+    config = _range_config(
+        [{"endpoint": 64}, {"endpoint": 96, "range": False, "checksum": True}],
+        policy,
+    )
+    config.kv_transfer_config.enable_kv_checksum = True
+    connector = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, local) == (expected, True)
+    on_mismatch = connector.get_kv_checksum_mismatch_callback(request)
+    if expected == 64:
+        assert on_mismatch is None
+    else:
+        assert on_mismatch is not None
+        on_mismatch(request, {0: [1]})
+        child = connector.sub_connectors[1]
+        assert isinstance(child, RangeTransport)
+        assert child.checksum_mismatches == {request: {0: [1]}}
+
+
+@pytest.mark.cpu_test
+def test_kv_checksum_rejects_child_only_enablement():
+    config = _range_config([{}])
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[0]["enable_kv_checksum"] = True
+    with pytest.raises(ValueError, match="enable_kv_checksum"):
+        MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+
+
+@pytest.mark.cpu_test
+def test_kv_checksum_rejects_partial_verification():
+    config = _range_config([{"endpoint": 64}, {"endpoint": 96, "checksum": True}])
+    config.kv_transfer_config.enable_kv_checksum = True
+    connector = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    with pytest.raises(ValueError, match="single"):
+        connector.get_kv_checksum_mismatch_callback(request)
 
 
 @pytest.mark.parametrize(

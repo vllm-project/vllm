@@ -8,9 +8,11 @@
 from collections.abc import Sequence
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_checksum.checksum import kv_checksum_enabled
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
+    offloads_kv_checksums,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
@@ -169,6 +171,7 @@ class MooncakeStoreScheduler:
         )
         self._store_coord: MooncakeStoreCoordinator | None = None
         self.enable_partial_hash_hits = False
+        self.kv_checksums = False
         if not self._capacity_only:
             assert all(map(is_mamba_prefix_caching_group, mamba_groups.values())), (
                 "MooncakeStoreScheduler requires prefix caching for Mamba layers"
@@ -177,6 +180,17 @@ class MooncakeStoreScheduler:
                 kv_cache_config, vllm_config, self._block_size, self._hash_block_size
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
+            self.kv_checksums = offloads_kv_checksums(
+                self._store_coord, vllm_config, kv_cache_config
+            )
+            if kv_checksum_enabled(vllm_config) and not self.kv_checksums:
+                logger.warning(
+                    "KV checksums are enabled, but KV loaded from the Mooncake "
+                    "store is not checked: that needs rank-local keys (no "
+                    "store_tp_size, enable_store_tp_lcm or store_pp_size), full "
+                    "attention only, the hash block size equal to the block size, "
+                    "no custom_mem_pool and no HiSparse."
+                )
 
         self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
@@ -821,6 +835,28 @@ class MooncakeStoreScheduler:
         request no longer defers its own free.
         """
         return bool(self._pinned_saves)
+
+    def on_kv_checksum_mismatch(
+        self, request: Request, mismatches: dict[int, list[int]]
+    ) -> None:
+        """Best-effort eviction of corrupt blocks from every rank."""
+        blocks = [
+            (
+                self._store_group_id_by_kv_cache_group_id[group_id],
+                request.block_hashes[i],
+            )
+            for group_id, positions in mismatches.items()
+            if group_id in self._store_group_id_by_kv_cache_group_id
+            for i in positions
+        ]
+        if blocks:
+            logger.warning(
+                "Removing %d Mooncake store blocks of request %s that failed their "
+                "KV checksums.",
+                len(blocks),
+                request.request_id,
+            )
+            self.client.remove(blocks)
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.
