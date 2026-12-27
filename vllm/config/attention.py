@@ -289,6 +289,20 @@ class AttentionConfig:
         pc, model = vllm_config.parallel_config, vllm_config.model_config
         tp, dcp = pc.tensor_parallel_size, pc.decode_context_parallel_size
         indexer = pc.for_group(ParallelGroup.INDEXER)
+        sizes = pc.prefill_context_parallel_group_sizes
+        supports_q_proj_pcp = (
+            current_platform.is_cuda()
+            and sizes.get(ParallelGroup.ATTENTION, tp) == tp
+            and pc.max_dcp_size == pc.pipeline_parallel_size == 1
+            and self.hisparse_config is None
+            and vllm_config.lora_config is None
+        )
+        q_proj_pcp = sizes.get(ParallelGroup.Q_PROJ, 1)
+        if q_proj_pcp > 1 and not (supports_q_proj_pcp and q_proj_pcp == tp):
+            raise ValueError(
+                "-pcp.q_proj requires CUDA and must equal -tp and -pcp.attention. "
+                "It does not support PP, DCP, HiSparse or LoRA."
+            )
         if (
             self.sparse_mla_shard_q is False
             or tp == 1
@@ -298,19 +312,14 @@ class AttentionConfig:
         ):
             return
 
-        sizes = pc.prefill_context_parallel_group_sizes
         if ParallelGroup.ATTENTION not in sizes:
             sizes[ParallelGroup.ATTENTION] = tp
             pc._pcp_attention_auto = True
         if (
             self.sparse_mla_shard_q_mode == "fuse_sp"
             and model.architecture in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
-            and current_platform.is_cuda()
-            and sizes[ParallelGroup.ATTENTION] == tp
-            and dcp == pc.pipeline_parallel_size == 1
+            and supports_q_proj_pcp
             and pc.use_sequence_parallel_moe
-            and self.hisparse_config is None
-            and vllm_config.lora_config is None
         ):
             sizes.setdefault(ParallelGroup.Q_PROJ, tp)
 

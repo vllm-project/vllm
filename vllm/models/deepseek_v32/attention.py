@@ -130,27 +130,6 @@ def _local_query_tokens(metadata: "MLACommonMetadata | None") -> int | None:
     return None
 
 
-def _use_sp_shardq(config: VllmConfig) -> bool:
-    parallel = config.parallel_config
-    q_pcp = get_pcp_group(ParallelGroup.Q_PROJ).world_size
-    if q_pcp == parallel.prefill_context_parallel_size:
-        return False
-    if parallel.max_dcp_size > 1:
-        raise ValueError("pcp.q_proj cannot be combined with DCP.")
-    tp = parallel.tensor_parallel_size
-    attn_pcp = parallel.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size
-    if q_pcp != tp or attn_pcp != tp:
-        raise ValueError("pcp.q_proj and pcp.attention must both equal tp.")
-    if (
-        not current_platform.is_cuda()
-        or parallel.pipeline_parallel_size > 1
-        or config.attention_config.hisparse_config is not None
-        or config.lora_config is not None
-    ):
-        raise ValueError("pcp.q_proj requires CUDA, PP=1 and no HiSparse or LoRA.")
-    return True
-
-
 class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
@@ -166,7 +145,6 @@ class DeepseekV32Attention(MLAAttention):
         attn_backend: "type | None" = None,
         index_group_builder: "SparseMLAIndexGroupBuilder | None" = None,
     ) -> None:
-        use_sp_shardq = _use_sp_shardq(vllm_config)
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
 
@@ -257,7 +235,11 @@ class DeepseekV32Attention(MLAAttention):
             current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
         )
         self.num_local_heads = num_local_heads
-        self.use_sp_shardq = self.use_shardq and use_sp_shardq
+        self.use_sp_shardq = (
+            get_pcp_group(ParallelGroup.Q_PROJ).world_size
+            != parallel_config.prefill_context_parallel_size
+            and self.use_shardq
+        )
         if indexer is not None:
             indexer.k_cache.use_sp_shardq = self.use_sp_shardq
         self.qk_head_dim = qk_head_dim

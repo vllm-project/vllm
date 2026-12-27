@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
+from tests.config_utils import create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -2330,6 +2331,17 @@ def test_shardq_group_defaults(dcp, groups, shard_q, expected):
         ),
     )
     assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "sizes",
+    [{"pcp": {"q_proj": 2}}, {"pcp": {"q_proj": 4}, "dcp": {"indexer": 4}}],
+    ids=["not equal to tp", "with dcp"],
+)
+def test_unsupported_q_proj_pcp_fails(sizes):
+    with pytest.raises(ValueError, match="-pcp.q_proj requires"):
+        create_test_vllm_config(parallel_config=_group_config(**sizes))
 
 
 @pytest.mark.parametrize(
