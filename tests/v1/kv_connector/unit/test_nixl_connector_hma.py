@@ -30,9 +30,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
+from vllm.v1.hisparse import runtime as hisparse_runtime
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend
+from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayout,
     KVCacheTensor,
     MLAAttentionSpec,
     get_reusable_prefix_length,
@@ -122,6 +126,7 @@ def region_pull_worker():
         ],
     )
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, True)
     worker._dcp_replicated_groups = set()
     worker.region_group_ids = [0, 1]
     stage = remote_stage(worker, "P")
@@ -356,6 +361,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     worker = region_pull_worker
     worker.tp_rank = tp_rank
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, False)
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
     worker.remote_group_ids = {"P": [0, 1]}
@@ -403,6 +409,67 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "local_swa,remote_swa,local_cached_swa,expected_pairs",
+    [
+        # Trailing-aligned pairing skips a leading null block (0) in the
+        # remote sliding-window list instead of left-aligning onto it.
+        ([41, 42], [0, 11, 12], 0, [(141, 111), (142, 112)]),
+        # Exact in-window list after leading-null stripping on P.
+        ([41, 42], [11, 12], 0, [(141, 111), (142, 112)]),
+        # Local prefix hit on the sliding-window group: pair the uncached tail.
+        ([42], [11, 12], 1, [(142, 112)]),
+    ],
+)
+def test_dcp_pull_pairs_unsharded_swa_group_from_tail(
+    region_pull_worker, local_swa, remote_swa, local_cached_swa, expected_pairs
+):
+    """Unsharded head-sharded attention groups (e.g. a GQA sliding-window
+    drafter under a DCP target) are not interleaved across DCP ranks and must
+    pair from the trailing token rather than counting from token 0."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = region_pull_worker
+    worker.dcp_size = 8
+    worker.dcp_rank = 2
+    worker.tp_rank = 2
+    worker._group_spec_types = (MLAAttentionSpec, AttentionSpec)
+    worker._group_dcp_sharded = (True, False)
+    worker._dcp_replicated_groups = set()
+    stage = remote_stage(worker, "P")
+    worker.remote_group_ids = {"P": [0, 1]}
+    stage.pairs = region_pairs_by_index(2, groups=[0, 1])
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 8
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    worker.source_ranks["P"] = [(2,), (2,)]
+    stage.xfer_side_handles = {2: 1002}
+    _whole_block_descs(worker, (2,))
+    worker._remote_agents = {"P": {(0, 2): "P-rank2"}}
+    local = [[30, 31], local_swa]
+    meta = ReqMeta(
+        local,
+        local,
+        tp_size=8,
+        local_num_computed_blocks=(0, 0, local_cached_swa),
+        remote=RemoteMeta([[10, 11], remote_swa], "localhost", 1, "P", "P-req"),
+    )
+    worker._read_blocks_for_req("request", meta)
+    call = worker._read_blocks_mixed.call_args
+    pairs = list(
+        zip(
+            call.kwargs["local_block_descs_ids"],
+            call.kwargs["remote_block_descs_ids"],
+        )
+    )
+    assert pairs == [(30, 10), (31, 11), *expected_pairs]
+
+
+@pytest.mark.cpu_test
 def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     """Completion must preserve neighboring layers and already imported pages."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -445,6 +512,73 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     expected[1, 2] = 0
     assert torch.equal(backing, expected)
     assert result.finished_recving == {"request"}
+
+
+@pytest.mark.cpu_test
+def test_region_pull_completion_report_waits_for_post_processing(
+    region_pull_worker, monkeypatch
+):
+    """With a host-pinned KV cache, a receive whose completion queues GPU
+    post-processing is reported only once that work has completed: the report
+    frees an aborted request's blocks, which a zero-copy pull may reuse."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    events: list[Any] = []
+
+    class FakeEvent:
+        def __init__(self):
+            self.done = False
+            events.append(self)
+
+        def record(self):
+            pass
+
+        def query(self):
+            return self.done
+
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    worker = region_pull_worker
+    worker._expired_send_reqs = set()
+    worker.deferred_recv_report = bw.DeferredBlockRelease()
+    backing = torch.full((4, 3, 8), 7, dtype=torch.uint8)
+    caches = {"host": backing[:, 1], "indexer": backing[:, 2]}
+    worker.device_kv_caches = caches
+    worker.region_members = [[name] for name in caches]
+    worker.kv_caches_base_addr = {"D": {0: [c.data_ptr() for c in caches.values()]}}
+    worker.region_num_blocks = [4, 4]
+    worker.block_len_per_layer = [8, 8]
+    worker.block_stride_per_layer = [24, 24]
+    worker._skip_dram_xfer = False
+    worker._recving_metadata = {
+        "request": ReqMeta(
+            local_block_ids=[[1, 2], [0, 1]],
+            local_physical_block_ids=[[1, 2], [0, 1]],
+            tp_size=1,
+            remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
+        )
+    }
+    worker._get_new_notifs = MagicMock(return_value=set())
+    worker._pop_done_transfers = MagicMock(return_value=({"request"}, set()))
+    worker._replicated_pcp_done_sending = set()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._recv_failures = set()
+    worker._send_pending_recv_notifs = MagicMock()
+    worker._sync_device_after_direct_recv = MagicMock()
+    worker.use_host_buffer = False
+    worker._reqs_to_send = {}
+
+    # The zeroing is queued, so the receive is held back behind its event.
+    assert worker.get_transfer_results().finished_recving == set()
+    assert len(events) == 1
+
+    worker._pop_done_transfers = MagicMock(return_value=(set(), set()))
+    assert worker.get_transfer_results().finished_recving == set()
+    events[0].done = True
+    assert worker.get_transfer_results().finished_recving == {"request"}
+    assert worker.get_transfer_results().finished_recving == set()
 
 
 @pytest.mark.cpu_test
@@ -1653,6 +1787,33 @@ def test_exchange_clipped_blocks_ssm_single_state():
     assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
 
 
+@pytest.mark.cpu_test
+def test_exchange_clipped_blocks_swa_strips_leading_nulls():
+    """Sliding-window groups strip leading null-block placeholders freed by
+    remove_skipped_blocks so P and D exchange matching block lists."""
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched.blocks_per_sw = [0, 3]
+    sched._ssm_spec_blocks = [None, None]
+
+    # 3 blocks total, 1 skipped (0) + 2 active -> strip leading 0.
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 5, 6])) == (
+        [1, 2, 3],
+        [5, 6],
+    )
+    # 5 blocks total, 3 skipped + 2 active -> [-3:] has a leading 0 to strip.
+    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11])) == (
+        [1, 2],
+        [10, 11],
+    )
+    # 6 blocks total, 3 skipped + 3 active -> [-3:] has no leading 0.
+    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11, 12])) == (
+        [1, 2],
+        [10, 11, 12],
+    )
+    # All-null window yields an empty list instead of sending block 0.
+    assert sched.get_exchange_clipped_blocks(([1], [0, 0])) == ([1], [])
+
+
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────
 
 
@@ -1707,12 +1868,23 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
     physical_per_logical = spec.block_size // kernel_block_size
     physical_page_bytes = spec.page_size_bytes // physical_per_logical
-    host_cache = torch.zeros(
-        host_num_blocks * physical_per_logical, physical_page_bytes, dtype=torch.uint8
-    )
-    device_cache = torch.zeros(
-        gpu_num_blocks * physical_per_logical, physical_page_bytes, dtype=torch.uint8
-    )
+    host_pool = hisparse_runtime.HiSparseHostPool(vllm_config, kv_cache_config)
+    # Only pinning the host pool needs a GPU; NIXL reads where it is.
+    with (
+        patch.object(
+            hisparse_runtime,
+            "get_hisparse_backend",
+            return_value=CUDAHiSparseBackend(),
+        ),
+        patch.object(hisparse_runtime, "pin_tensor"),
+    ):
+        caches = allocate_hisparse_kv_caches(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [kernel_block_size] * 2,
+            host_pool,
+        )
 
     with (
         patch.object(bw, "NixlWrapper"),
@@ -1727,18 +1899,32 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         )
         worker.use_mla = True
         worker.nixl_wrapper.get_agent_metadata.return_value = b"metadata"
-        worker.register_kv_caches({"mla.host": host_cache, "mla.device": device_cache})
+        worker.register_kv_caches(caches)
 
     assert worker.num_blocks == gpu_num_blocks * physical_per_logical
     assert dict(zip(worker.region_group_ids, worker.region_num_blocks)) == {
         0: host_num_blocks * physical_per_logical,
         1: gpu_num_blocks * physical_per_logical,
     }
-    caches = {"mla.host": host_cache, "mla.device": device_cache}
     assert worker.kv_caches_base_addr[worker.engine_id][0] == [
         caches[name].data_ptr() for (name,) in worker.region_members
     ]
     assert worker.block_stride_per_layer == [physical_page_bytes] * 2
+    # NIXL registers the device allocation and the host pool's whole pinned
+    # range, which extends past the host blocks to a page boundary.
+    device_base, _ = caches.memory.base_tensors
+    registered = host_pool.registered
+    assert registered is not None and registered.nbytes > host_pool.backing.nbytes
+    ((ranges, mem_type),) = (
+        call.args for call in worker.nixl_wrapper.get_reg_descs.call_args_list
+    )
+    assert mem_type == "DRAM"
+    assert sorted(ranges) == sorted(
+        [
+            (device_base.data_ptr(), device_base.nbytes, 0, ""),
+            (registered.data_ptr(), registered.nbytes, 0, ""),
+        ]
+    )
 
 
 def _make_host_buffer_worker(copy_op):

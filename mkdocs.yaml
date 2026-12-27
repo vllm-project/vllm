@@ -121,7 +121,8 @@ plugins:
         training/weight_transfer/m2n.md: training/weight_updates/engines/m2n.md
         training/weight_transfer/modelexpress.md: training/weight_updates/engines/modelexpress.md
         training/weight_transfer/nccl.md: training/weight_updates/engines/nccl.md
-        training/weight_transfer/sharded_rdt.md: training/weight_updates/engines/sharded_rdt.md
+        training/weight_transfer/sharded_rdt.md: training/weight_updates/engines/sharded.md
+        training/weight_updates/engines/sharded_rdt.md: training/weight_updates/engines/sharded.md
         training/routed_experts.md: training/rollout_artifacts/routed_experts.md
         training/sampling_mask.md: training/rollout_artifacts/sampling_mask.md
         training/prompt_token_id_logprobs.md: training/rollout_artifacts/prompt_token_id_logprobs.md

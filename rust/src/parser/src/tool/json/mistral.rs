@@ -115,7 +115,7 @@ impl MistralJsonArrayToolParser {
         output: &mut ToolParserOutput,
     ) -> Result<()> {
         match event {
-            JsonToolCallEvent::Text { len } => output.push_text(&self.buffer.text[..len]),
+            JsonToolCallEvent::Text { len } => output.push_text_prefix(&self.buffer, len),
             JsonToolCallEvent::ToolCallStart => self.mode = Mode::Header,
             JsonToolCallEvent::ToolCallHeader { function_name } => {
                 let tool_index = self.emitted_tool_count;
@@ -236,7 +236,7 @@ impl ToolParser for MistralJsonArrayToolParser {
             }),
         }? {
             self.apply_event(event, output)?;
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -245,7 +245,7 @@ impl ToolParser for MistralJsonArrayToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            Mode::Text => output.push_text(&self.buffer.text),
+            Mode::Text => output.push_text(self.buffer.take()),
             Mode::Header | Mode::Arguments { .. } => {
                 return Err(ToolParserError::IncompleteToolCall { parser: "Mistral" });
             }
@@ -254,12 +254,12 @@ impl ToolParser for MistralJsonArrayToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = Mode::Text;
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
         self.call_ids.clear();
-        self.buffer.take().text
+        self.buffer.take()
     }
 }
 
@@ -499,7 +499,10 @@ mod tests {
             ToolParserOutput {
                 events: [
                     Text(
-                        "I'll help.\n",
+                        DecodedText {
+                            text: "I'll help.\n",
+                            attributions: [],
+                        },
                     ),
                     ToolCall(
                         ToolCallDelta {
@@ -748,6 +751,7 @@ mod tests {
                 tool_strict_level: ToolStrictLevel::Auto,
                 parallel_tool_calls: true,
                 answer: None,
+                commentary: None,
             })
             .unwrap()
             .unwrap();
@@ -762,6 +766,7 @@ mod tests {
                 tool_strict_level: ToolStrictLevel::Auto,
                 parallel_tool_calls: true,
                 answer: None,
+                commentary: None,
             })
             .unwrap()
             .unwrap();
@@ -777,6 +782,7 @@ mod tests {
                 tool_strict_level: ToolStrictLevel::Auto,
                 parallel_tool_calls: true,
                 answer: None,
+                commentary: None,
             })
             .unwrap();
         assert!(auto_non_strict.is_none());
@@ -788,6 +794,7 @@ mod tests {
                 tool_strict_level: ToolStrictLevel::Auto,
                 parallel_tool_calls: true,
                 answer: None,
+                commentary: None,
             })
             .unwrap()
             .unwrap();

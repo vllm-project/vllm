@@ -493,10 +493,17 @@ __global__ __launch_bounds__(NTHREADS) void prefix_attn(
         pf[2 * k + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
       }
       const h16v pb16 = __builtin_bit_cast(h16v, pf);
+    #if defined(__gfx1150__)
+      // gfx1150 has 1024 VGPRs/SIMD (160/wave at 24 waves/WGP); capping the PV
+      // LDS lookahead at 2 for block-K keeps prefix_attn at 0 scratch spills.
+      constexpr int depv = KC ? DEPV : 2;
+    #else
+      constexpr int depv = DEPV;
+    #endif
     #pragma unroll
       for (int c = 0; c < OFRAGS; ++c) {
         uint32_t voff = (uint32_t)vrow(HD * g + 16 * c + rr);
-        if (c >= DEPV) asm volatile("" : "+v"(voff) : "v"(O[c - DEPV][0]));
+        if (c >= depv) asm volatile("" : "+v"(voff) : "v"(O[c - depv][0]));
         const _Float16* vr = &sV[bf][0] + voff;
         const h8v lo = *(const h8v*)(vr + sw);
         const h8v hi = *(const h8v*)(vr + (8 ^ sw));
@@ -759,14 +766,16 @@ void octave_prefill(torch::stable::Tensor out, torch::stable::Tensor q,
                       cache.stride(1) % align == 0 &&
                       cache.stride(0) % align == 0,
                   "octave_prefill: misaligned slots");
-  // 0: gfx1100 or gfx1151 (WMMA), 1: gfx942 (MFMA, octave_prefill_cdna.cu).
+  // 0: gfx1100/gfx1150/gfx1151 (WMMA), 1: gfx942 (MFMA,
+  // octave_prefill_cdna.cu).
   static const int arch = [] {
     const std::string name = get_device_prop()->gcnArchName;
     if (octave::is_wmma_arch(name)) return 0;
     if (name.rfind("gfx942", 0) == 0) return 1;
     return -1;
   }();
-  STD_TORCH_CHECK(arch >= 0, "octave_prefill: gfx1100, gfx1151 or gfx942 only");
+  STD_TORCH_CHECK(arch >= 0,
+                  "octave_prefill: gfx1100, gfx1150, gfx1151 or gfx942 only");
   const int num_seqs = seq_lens.size(0);
   if (num_seqs == 0 || q.size(0) == 0) return;
   const torch::stable::accelerator::DeviceGuard guard(q.get_device_index());
