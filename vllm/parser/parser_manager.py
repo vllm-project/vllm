@@ -17,6 +17,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _unified_parser_cls(
+    split_parser_cls: type[ReasoningParser] | type[ToolParser],
+) -> type[Parser] | None:
+    """The unified parser that a registered reasoning or tool parser stands
+    for, or `None` if it parses on its own."""
+    unified_parser_cls = getattr(split_parser_cls, "unified_parser_cls", None)
+    return None if unified_parser_cls is None else unified_parser_cls()
+
+
 class ParserManager:
     """Provides a unified Parser by composing reasoning and tool parser adapters."""
 
@@ -185,23 +194,25 @@ class ParserManager:
             return HarmonyParser
 
         from vllm.parser.response_template import (
-            response_template_parser_cls,
+            ResponseTemplateParser,
             validate_tokenizer_response_template,
         )
 
-        template_parsers = {
-            response_template_parser_cls(parser_cls)
+        unified_parsers = {
+            _unified_parser_cls(parser_cls)
             for parser_cls in (reasoning_parser_cls, tool_parser_cls)
             if parser_cls is not None
         }
-        template_parser_cls = next(iter(template_parsers - {None}), None)
-        if template_parser_cls is not None:
-            if len(template_parsers) > 1:
+        unified_parser_cls = next(iter(unified_parsers - {None}), None)
+        if unified_parser_cls is not None:
+            if len(unified_parsers) > 1:
                 raise TypeError(
                     f"--reasoning-parser {reasoning_parser_name} and "
                     f"--tool-call-parser {tool_parser_name} cannot be combined"
                 )
-            if tokenizer is not None:
+            if tokenizer is not None and issubclass(
+                unified_parser_cls, ResponseTemplateParser
+            ):
                 validate_tokenizer_response_template(
                     tokenizer,
                     reasoning_parser=reasoning_parser_name,
@@ -209,8 +220,8 @@ class ParserManager:
                     tool_parser=tool_parser_name if tool_parser_cls else None,
                 )
             return type(
-                template_parser_cls.__name__,
-                (template_parser_cls,),
+                unified_parser_cls.__name__,
+                (unified_parser_cls,),
                 {
                     "reasoning_parser_cls": reasoning_parser_cls,
                     "tool_parser_cls": tool_parser_cls,

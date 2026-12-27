@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -12,6 +11,7 @@ use vllm_engine_core_client::protocol::utility::{CheckpointState, PauseMode};
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::utility_call_error;
 
 #[derive(Debug, Deserialize)]

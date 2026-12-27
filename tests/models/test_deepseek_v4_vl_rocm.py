@@ -131,6 +131,7 @@ def test_rocm_moe_routing_and_shared_experts_match_reference(
             * expected_weights[token, slot, None]
         )
     shared = moe.shared_experts
+    assert shared is not None
     expected += expert_reference(
         hidden, shared.gate_up_proj.weight, shared.down_proj.weight
     )
@@ -210,7 +211,6 @@ def test_rocm_moe_wires_vision_routing_on_hash_and_regular_layers(
     monkeypatch.setattr(rocm_model, "GateLinear", FakeGate)
     monkeypatch.setattr(rocm_model, "FusedMoEFactory", fake_factory)
     monkeypatch.setattr(rocm_model, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(rocm_model, "get_tensor_model_parallel_rank", lambda: 0)
 
     config = SimpleNamespace(
         hidden_size=16,
@@ -261,7 +261,6 @@ def test_rocm_fse_rejects_data_parallel_deployment(
     monkeypatch.setattr(rocm_model, "GateLinear", FakeGate)
     monkeypatch.setattr(rocm_model, "FusedMoEFactory", lambda **kwargs: nn.Identity())
     monkeypatch.setattr(rocm_model, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(rocm_model, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
         rocm_model.rocm_aiter_ops,
         "is_fusion_moe_shared_experts_enabled",

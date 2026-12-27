@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 import gc
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -14,8 +17,23 @@ from vllm.utils.torch_utils import PIN_MEMORY
 
 from ....utils import create_new_process_for_each_test
 
+if TYPE_CHECKING:
+    from vllm.device_allocator.xpumem import XpuMemAllocator
+
+
 DEVICE_TYPE = current_platform.device_type
 OFFLOAD_TAGS = {1: {"weights", "runtime", "cudagraph"}, 2: {"runtime", "cudagraph"}}
+
+
+def _get_allocator() -> cumem.CuMemAllocator | XpuMemAllocator:
+    allocator = get_mem_allocator_instance()
+    if isinstance(allocator, cumem.CuMemAllocator):
+        return allocator
+
+    from vllm.device_allocator.xpumem import XpuMemAllocator
+
+    assert isinstance(allocator, XpuMemAllocator)
+    return allocator
 
 
 def mapped_usage(allocator) -> int:
@@ -65,7 +83,7 @@ def assert_released(backups: dict[int, torch.Tensor]) -> None:
 
 
 def backup_state(worker) -> tuple[dict[int, tuple], int]:
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     state = {}
     for ptr, data in allocator.pointer_to_data.items():
         backup = data.cpu_backup_tensor
@@ -121,7 +139,7 @@ def test_python_error():
     """Test if Python error occurs when there's low-level
     error happening from the C++ side.
     """
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     total_bytes = torch.accelerator.get_memory_info()[1]
     alloc_bytes = int(total_bytes * 0.7)
     tensors = []
@@ -141,16 +159,23 @@ def test_python_error():
         allocator.wake_up()
 
 
-@pytest.mark.parametrize("register_error", [0, 1], ids=["pinned", "register-fails"])
+@pytest.mark.parametrize(
+    "alloc_error,mlock_result,host_page_tables",
+    [(0, 0, True), (0, -1, True), (1, 0, True), (0, -1, False)],
+    ids=["pinned", "mlock-fails", "alloc-fails", "no-ats"],
+)
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
-def test_basic_cumem(register_error, monkeypatch):
+@pytest.mark.skipif(
+    current_platform.is_xpu(), reason="Requires CUDA host allocation APIs"
+)
+def test_basic_cumem(alloc_error, mlock_result, host_page_tables, monkeypatch):
     # some tensors from default memory pool
     shape = (1024, 1024)
     x = torch.empty(shape, device=DEVICE_TYPE)
     x.zero_()
 
     # some tensors from custom memory pool
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     with allocator.use_memory_pool():
         # custom memory pool
         y = torch.empty(shape, device=DEVICE_TYPE)
@@ -176,23 +201,36 @@ def test_basic_cumem(register_error, monkeypatch):
         return original_empty_cache()
 
     monkeypatch.setattr(torch.accelerator, "empty_cache", record_empty_cache)
-    if register_error:
+    if alloc_error:
         monkeypatch.setattr(
-            cumem.libcudart, "cudaHostRegister", lambda *args: register_error
+            cumem.libcudart, "cudaHostAlloc", lambda *args: (0, alloc_error)
         )
-    unregistered = []
-    original_unregister = cumem.libcudart.cudaHostUnregister
+    freed = []
+    original_free_host = cumem.libcudart.cudaFreeHost
 
-    def record_unregister(ptr):
-        unregistered.append(ptr)
-        return original_unregister(ptr)
+    def record_free_host(ptr):
+        freed.append(ptr)
+        return original_free_host(ptr)
 
-    monkeypatch.setattr(cumem.libcudart, "cudaHostUnregister", record_unregister)
+    monkeypatch.setattr(cumem.libcudart, "cudaFreeHost", record_free_host)
     warnings = []
     monkeypatch.setattr(
         cumem.logger, "warning_once", lambda msg, *args: warnings.append(msg % args)
     )
-    pinned = PIN_MEMORY and not register_error
+    locked = []
+
+    def record_mlock(ptr, size):
+        locked.append(ptr)
+        return mlock_result
+
+    monkeypatch.setattr(cumem, "_libc_mlock", lambda: record_mlock)
+    monkeypatch.setattr(
+        cumem.CuMemAllocator,
+        "_uses_host_page_tables",
+        staticmethod(lambda device: host_page_tables),
+    )
+    pinned = PIN_MEMORY and not alloc_error
+    lock = pinned and host_page_tables
     backup_ptrs = None
     for _ in range(3):
         host_before = host_cache_bytes()
@@ -226,7 +264,7 @@ def test_basic_cumem(register_error, monkeypatch):
     with allocator.use_memory_pool("free-test"):
         temp = torch.full((4 << 20,), 7, dtype=torch.uint8, device=DEVICE_TYPE)
     allocator.sleep(offload_tags="free-test")
-    assert_released(backups)
+    # A freed address can back the next backup, so check release via cudaFreeHost.
     temp_backups = cpu_backups(allocator, {"free-test"}, pinned)
     allocator.wake_up()
     assert torch.equal(temp, torch.full_like(temp, 7))
@@ -238,13 +276,15 @@ def test_basic_cumem(register_error, monkeypatch):
         pass
     assert device_index is not None
     assert device_index in sync_devices
-    assert_released(temp_backups)
     assert not cpu_backups(allocator, set())
     assert backup_ptrs is not None
     released = [*backup_ptrs.values(), *data_ptrs(temp_backups).values()]
-    assert sorted(unregistered) == (sorted(released) if pinned else [])
-    assert bool(warnings) == (PIN_MEMORY and bool(register_error))
-    assert all("pageable" in warning for warning in warnings)
+    assert sorted(freed) == (sorted(released) if pinned else [])
+    # Each backup is locked once, when created, and only with host page tables.
+    assert sorted(locked) == (sorted(released) if lock else [])
+    assert bool(warnings) == bool(PIN_MEMORY and alloc_error or lock and mlock_result)
+    expected_warning = "pageable" if alloc_error else "mlock"
+    assert all(expected_warning in warning for warning in warnings)
 
 
 @pytest.mark.parametrize("full_sleep", [0, 1, 2], ids=["kv-only", "sleep-1", "sleep-2"])
@@ -267,7 +307,7 @@ def test_release_kv_cache_memory_preserves_generation(full_sleep, monkeypatch):
     expected = llm.generate(prompt, sampling_params)[0].outputs[0].token_ids
 
     def get_mapped_bytes_by_tag(worker):
-        allocator = get_mem_allocator_instance()
+        allocator = _get_allocator()
         mapped_bytes = mapped_usage(allocator)
         kv_cache_bytes = sum(
             data.handle[1]
@@ -333,7 +373,7 @@ def test_sleep_with_only_weights_asleep(first_level, second_level, monkeypatch):
     expected = llm.generate(prompt, sampling_params)[0].outputs[0].token_ids
 
     def get_mapped_bytes(worker):
-        return mapped_usage(get_mem_allocator_instance())
+        return mapped_usage(_get_allocator())
 
     backups_by_level: dict[int, dict[int, tuple]] = {}
     for level, other_level in (
@@ -361,7 +401,7 @@ def test_sleep_with_only_weights_asleep(first_level, second_level, monkeypatch):
 def test_discard_tags():
     """Test that discard(tags) selectively frees GPU memory for specific
     tags while keeping other tags mapped and usable."""
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
 
     with allocator.use_memory_pool("weights"):
         weights = torch.ones(1024, 1024, device=DEVICE_TYPE)
@@ -410,7 +450,7 @@ def test_discard_tags():
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 def test_selective_wake_restores_internal_tags(tag):
     """A selective wake defers only weights/kv_cache; other tags always wake."""
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     with allocator.use_memory_pool(tag):
         internal = torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE_TYPE)
     with allocator.use_memory_pool("kv_cache"):
@@ -434,7 +474,7 @@ def test_workspace_scratch_discarded_on_sleep():
     from vllm.device_allocator.sleep_mode_backend import CuMemBackend
     from vllm.v1.worker.workspace import WorkspaceManager
 
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     manager = WorkspaceManager(
         torch.device(DEVICE_TYPE),
         alloc_context=lambda: allocator.use_memory_pool("workspace"),
@@ -478,7 +518,7 @@ def test_workspace_scratch_discarded_on_sleep():
 def test_reentered_tag(free_x_early):
     """Enter a tag twice (two workspace ubatches): freeing X returns its memory
     by the next entry, without touching Y or breaking sleep/wake."""
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     nbytes = 64 << 20
     with allocator.use_memory_pool("t"):
         xs = [torch.empty(nbytes, dtype=torch.uint8, device=DEVICE_TYPE)]
@@ -517,7 +557,7 @@ def test_runtime_state_survives_sleep():
     from vllm.device_allocator.sleep_mode_backend import CuMemBackend
     from vllm.v1.worker import gpu_worker
 
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     built = {}
 
     def make_runner():
@@ -567,7 +607,7 @@ def test_level2_keeps_what_the_update_does_not_rewrite():
     """Only allocations holding nothing but discardable tensors are discarded."""
     from vllm.device_allocator.sleep_mode_backend import CuMemBackend
 
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     with allocator.use_memory_pool("weights"):
         weight = torch.zeros(32 << 20, dtype=torch.uint8, device=DEVICE_TYPE)
         small_weight = torch.zeros(4096, dtype=torch.uint8, device=DEVICE_TYPE)
@@ -591,7 +631,7 @@ def test_level2_keeps_what_the_update_does_not_rewrite():
 @pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
 def test_level2_discards_ordinary_tensor_with_weights_tag():
     """Discarded weights-tag memory is remapped; ROCm zeroes it over stale pages."""
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
 
     with allocator.use_memory_pool("weights"):
         fake_weight = torch.full((4096,), 0x44, dtype=torch.uint8, device=DEVICE_TYPE)
@@ -619,7 +659,7 @@ def test_level2_discards_ordinary_tensor_with_weights_tag():
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.skipif(current_platform.is_xpu(), reason="CUDA graph not supported on XPU")
 def test_cumem_with_cudagraph():
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     with allocator.use_memory_pool():
         weight = torch.eye(1024, device=DEVICE_TYPE)
     with allocator.use_memory_pool(tag="discard"):
@@ -669,8 +709,7 @@ def test_cumem_with_cudagraph():
     not current_platform.is_cuda_alike(), reason="cuMem CUDA graph pool"
 )
 def test_cudagraph_pool_sleep(level):
-    """Routing, and the graph pool backed up at both sleep levels and restored
-    in place by any wake."""
+    """Sleep releases graph scratch, backs up live and freed runtime allocations."""
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -681,14 +720,19 @@ def test_cudagraph_pool_sleep(level):
     )
     from vllm.device_allocator.sleep_mode_backend import CuMemBackend
 
-    allocator = get_mem_allocator_instance()
+    allocator = _get_allocator()
     on, off = (SimpleNamespace(use_cumem_cudagraph_pool=v) for v in (True, False))
     handle = current_platform.graph_pool_handle()
     for cfg, ctx in ((off, nullcontext()), (on, capture_outside_cumem_pool())):
         with ctx, capture_pool(handle, cfg) as used:
             assert used == handle and allocator.current_tag != "cudagraph"
     with allocator.use_memory_pool("weights"):
-        weight = torch.full((1 << 20,), 2.0, device=DEVICE_TYPE)
+        # 16 MiB: each tensor gets its own allocation.
+        weight = torch.full((4 << 20,), 2.0, device=DEVICE_TYPE)
+    with allocator.use_memory_pool("runtime"):
+        freed = torch.empty_like(weight)
+    freed_ptr = freed.data_ptr()
+    del freed  # Freed after the pool context: its allocation stays mapped.
     x = torch.ones_like(weight)
 
     def capture() -> list:
@@ -711,10 +755,106 @@ def test_cudagraph_pool_sleep(level):
 
     held, backend = capture(), CuMemBackend()
     mapped = graph_pool()
+    live = {t.data_ptr() for t in held[1:]}
     backend.suspend({weight.data_ptr()} if level == 2 else ())
+    data = {p: d for p, d in allocator.pointer_to_data.items() if d.tag == "cudagraph"}
+    holds_live = {
+        p: any(p <= t < p + d.handle[1] for t in live) for p, d in data.items()
+    }
+    assert {p: d.cpu_backup_tensor is not None for p, d in data.items()} == holds_live
+    assert not all(holds_live.values())  # x * weight was scratch: released.
+    assert allocator.pointer_to_data[freed_ptr].cpu_backup_tensor is not None
     backend.resume(tags=["kv_cache"])
     assert graph_pool() == mapped
     backend.resume(tags=["weights"])
     weight.fill_(2.0)  # Level 2 discards weights; emulate the reload.
     held[0].replay()
     assert torch.equal(held[1], torch.full_like(x, 5.0))
+
+
+def _patch_wake_copy_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    allocator: cumem.CuMemAllocator | XpuMemAllocator,
+    fail_on_call: int = 2,
+) -> tuple[list[int], str]:
+    calls = [0]
+    if isinstance(allocator, cumem.CuMemAllocator):
+        real_copy = cumem.libcudart.cudaMemcpy
+
+        def flaky_copy(dst, src, count):
+            calls[0] += 1
+            # NULL dst triggers a real non-sticky cudart/HIP error.
+            return real_copy(0 if calls[0] == fail_on_call else dst, src, count)
+
+        monkeypatch.setattr(cumem.libcudart, "cudaMemcpy", flaky_copy)
+        return calls, "CUDART error"
+
+    import vllm.device_allocator.xpumem as xpumem
+
+    real_xpu_copy = xpumem._xpu_memcpy_sync
+
+    def flaky_xpu_copy(*args):
+        calls[0] += 1
+        if calls[0] == fail_on_call:
+            raise RuntimeError("injected xpu copy failure")
+        return real_xpu_copy(*args)
+
+    monkeypatch.setattr(xpumem, "_xpu_memcpy_sync", flaky_xpu_copy)
+    return calls, "injected xpu copy failure"
+
+
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+def test_wake_up_retries_host_backup_after_copy_failure():
+    """Failed wake_up retries only the failed copy, clears non-sticky runtime
+    errors, and preserves host backup if sleep() runs before retrying."""
+    allocator = _get_allocator()
+    expected1 = torch.arange(1024, dtype=torch.int32, device=DEVICE_TYPE)
+    expected2 = expected1 + 1
+    # Two pools guarantee two distinct VMM allocations across CUDA/ROCm/XPU.
+    with allocator.use_memory_pool(tag="weights"):
+        w1 = expected1.clone()
+    with allocator.use_memory_pool(tag="weights"):
+        w2 = expected2.clone()
+
+    allocator.sleep(offload_tags=("weights",))
+    data1 = allocator.pointer_to_data[w1.data_ptr()]
+    data2 = allocator.pointer_to_data[w2.data_ptr()]
+    assert data1 is not data2
+    backup1, backup2 = data1.cpu_backup_tensor, data2.cpu_backup_tensor
+    assert backup1 is not None and backup2 is not None
+    assert data1.is_asleep and data2.is_asleep
+
+    # Case 1: fail -> retry wake_up skips w1, restores w2, leaves runtime clean.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        calls, error_match = _patch_wake_copy_failure(monkeypatch, allocator)
+        with pytest.raises(RuntimeError, match=error_match):
+            allocator.wake_up()
+
+        assert calls[0] == 2
+        assert not data1.is_asleep and not data2.is_asleep
+        assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+
+        allocator.wake_up()
+        assert calls[0] == 3
+        assert not data1.is_asleep and not data2.is_asleep
+        assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
+        assert torch.equal(w2 + 1, expected2 + 1)
+
+    # Case 2: fail -> overwrite un-restored device memory -> sleep -> wake_up
+    # preserves the reusable host backup without overwriting it from device memory.
+    allocator.sleep(offload_tags=("weights",))
+    assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _, error_match = _patch_wake_copy_failure(monkeypatch, allocator)
+        with pytest.raises(RuntimeError, match=error_match):
+            allocator.wake_up()
+
+    w2.fill_(-1)
+    torch.accelerator.synchronize()
+    allocator.sleep(offload_tags=("weights",))
+    assert data1.is_asleep and data2.is_asleep
+    assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+
+    allocator.wake_up()
+    assert not data1.is_asleep and not data2.is_asleep
+    assert torch.equal(w1, expected1) and torch.equal(w2, expected2)

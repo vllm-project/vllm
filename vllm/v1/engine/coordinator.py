@@ -53,26 +53,6 @@ class DPCoordinator:
     request wave / running state changes.
     """
 
-    def _wait_for_zmq_addrs(self, zmq_addr_pipe) -> tuple[str, str, str]:
-        try:
-            timeout = 120
-            ready = multiprocessing.connection.wait(
-                [zmq_addr_pipe, self.proc.sentinel], timeout=timeout
-            )
-            if not ready:
-                raise RuntimeError(
-                    "DP Coordinator process failed to report ZMQ addresses "
-                    f"within timeout={timeout} seconds during startup."
-                )
-            try:
-                return zmq_addr_pipe.recv()
-            except EOFError:
-                raise RuntimeError(
-                    "DP Coordinator process failed during startup."
-                ) from None
-        finally:
-            zmq_addr_pipe.close()
-
     def __init__(
         self,
         parallel_config: ParallelConfig,
@@ -114,17 +94,42 @@ class DPCoordinator:
         )
         self.proc.start()
         child_zmq_addr_pipe.close()
-        (
-            front_publish_address,
-            back_output_address,
-            back_publish_address,
-        ) = self._wait_for_zmq_addrs(parent_zmq_addr_pipe)
-
-        self.stats_publish_address = front_publish_address
-        self.coord_in_address = back_publish_address
-        self.coord_out_address = back_output_address
+        self._zmq_addr_pipe = parent_zmq_addr_pipe
+        self._startup_timeout = (
+            parallel_config.data_parallel_coordinator_startup_timeout_seconds
+        )
         self._coord_store: object | None = None
         self._finalizer = weakref.finalize(self, shutdown, [self.proc])
+
+    def wait_for_startup(self) -> None:
+        """Wait for the coordinator process to bind and report its addresses."""
+        try:
+            ready = multiprocessing.connection.wait(
+                [self._zmq_addr_pipe, self.proc.sentinel],
+                timeout=self._startup_timeout,
+            )
+            if not ready:
+                raise RuntimeError(
+                    "DP Coordinator process failed to report ZMQ addresses within "
+                    f"timeout={self._startup_timeout} seconds during startup. "
+                    "Set --data-parallel-coordinator-startup-timeout-seconds "
+                    "to adjust this wait."
+                )
+            try:
+                (
+                    self.stats_publish_address,
+                    self.coord_out_address,
+                    self.coord_in_address,
+                ) = self._zmq_addr_pipe.recv()
+            except EOFError:
+                raise RuntimeError(
+                    "DP Coordinator process failed during startup."
+                ) from None
+        except BaseException:
+            self._finalizer()
+            raise
+        finally:
+            self._zmq_addr_pipe.close()
 
     def get_stats_publish_address(self) -> str:
         return self.stats_publish_address

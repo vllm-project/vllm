@@ -21,6 +21,7 @@ from vllm.config import CacheConfig, ModelConfig
 from vllm.distributed.weight_transfer.sparse_nccl_engine import (
     SparseNCCLWeightTransferEngine,
 )
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -47,7 +48,6 @@ from vllm.model_executor.model_loader.reload.meta import (
 from vllm.model_executor.model_loader.reload.types import LayerReloadingInfo
 from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
 from vllm.model_executor.model_loader.weight_utils import (
-    composed_weight_loader,
     default_weight_loader,
     finalize_model_weights,
     load_attention_sink,
@@ -128,16 +128,25 @@ def test_attention_sink_model_loading_shards_once(
 @pytest.mark.parametrize(
     "module_name,class_name,attention_name,sink_name",
     [
-        ("deepseek_v4", "DeepseekV4Model", "attn", "attn_sink"),
-        ("deepseek_v41", "DeepseekV4Model", "attn", "attn_sink"),
-        ("hy_v4", "HYV4Model", "self_attn", "learnable_sink_param"),
+        ("deepseek_v4.nvidia", "DeepseekV4Model", "attn", "attn_sink"),
+        ("deepseek_v41.nvidia", "DeepseekV4Model", "attn", "attn_sink"),
+        ("hy_v4.nvidia", "HYV4Model", "self_attn", "learnable_sink_param"),
+        pytest.param(
+            "hy_v4.amd",
+            "HYV4Model",
+            "self_attn",
+            "learnable_sink_param",
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm HY-V4 model"
+            ),
+        ),
     ],
 )
 def test_attention_sink_deepseek_hy_loading_uses_parameter_loader(
     monkeypatch, tp_rank, module_name, class_name, attention_name, sink_name
 ):
     """DeepSeek and HY-V4 pass global sinks to the parameter's current loader."""
-    module = import_module(f"vllm.models.{module_name}.nvidia.model")
+    module = import_module(f"vllm.models.{module_name}.model")
     from vllm.model_executor.model_loader import weight_utils
 
     monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_world_size", lambda: 2)
@@ -164,6 +173,35 @@ def test_attention_sink_deepseek_hy_loading_uses_parameter_loader(
         sink.weight_loader.assert_called_once_with(sink, weight)
         assert torch.equal(sink[:4], weight.chunk(2)[tp_rank])
         assert torch.isneginf(sink[4:]).all()
+
+
+@pytest.mark.parametrize(
+    "module_name,class_name",
+    [
+        ("vllm.model_executor.models.deepseek_v2", "DeepseekV2Model"),
+        ("vllm.model_executor.models.glm4_moe_lite", "Glm4MoeLiteModel"),
+        ("vllm.models.deepseek_v32.amd.model", "DeepseekV32Model"),
+    ],
+)
+def test_deepseek_loading_skips_other_ep_ranks_experts(module_name, class_name):
+    """Experts another EP rank owns are not reported as loaded."""
+    cls = getattr(import_module(module_name), class_name)
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(n_routed_experts=2, n_shared_experts=0)
+    model.use_mha = False
+    model.fused_shared_expert_layers = set()
+    model.num_redundant_experts = 0
+    experts = torch.nn.Module()
+    w13 = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    w13.weight_loader = lambda *args, expert_id, **kwargs: expert_id == 0
+    experts.register_parameter("w13_weight", w13)
+    model.mlp = torch.nn.Module()
+    model.mlp.experts = torch.nn.Module()
+    model.mlp.experts.routed_experts = experts
+    weights = [(f"mlp.experts.{e}.gate_proj.weight", torch.ones(1)) for e in (0, 1)]
+
+    assert model.load_weights(weights) == {"mlp.experts.routed_experts.w13_weight"}
 
 
 def _gpt_oss_container(monkeypatch, quant_method=None):
@@ -855,20 +893,6 @@ def test_get_numel_loaded():
     assert ret == "value"
 
 
-def test_get_numel_loaded_caps_at_param_size():
-    # composed_weight_loader copies into the param twice (the load and the
-    # in-place post-load transform), but only param.numel() distinct elements
-    # are loaded. get_numel_loaded must not double-count, otherwise a layer's
-    # loaded-element total can be reached early and trailing params get dropped.
-    param = torch.empty(10)
-    loaded_weight = torch.ones(10)
-    loader = composed_weight_loader(default_weight_loader, lambda x: x + 1)
-
-    args = inspect.signature(loader).bind(param, loaded_weight)
-    num_loaded, _ = get_numel_loaded(loader, args)
-    assert num_loaded == 10
-
-
 def test_layerwise_loading_warning_only_checks_new_layers(monkeypatch):
     layers = [torch.nn.Linear(16, 1, bias=False) for _ in range(2)]
 
@@ -896,69 +920,6 @@ def test_layerwise_loading_warning_only_checks_new_layers(monkeypatch):
 
     assert get_info_size.call_count == 2
     warning_once.assert_called_once()
-
-
-class _ComposedLoaderLayer(torch.nn.Module):
-    """Mimics a Mamba2 mixer's equal-numel direct params (A, D, dt_bias).
-
-    `A` uses `composed_weight_loader` (an extra in-place transform copy),
-    matching `MambaMixer2` where `A` is loaded as `-exp(A_log)`.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.A = torch.nn.Parameter(torch.empty(4, dtype=torch.float32))
-        self.D = torch.nn.Parameter(torch.ones(4))
-        self.dt_bias = torch.nn.Parameter(torch.ones(4))
-        self.A.weight_loader = composed_weight_loader(
-            default_weight_loader, lambda x: -torch.exp(x.float())
-        )
-        self.D.weight_loader = default_weight_loader
-        self.dt_bias.weight_loader = default_weight_loader
-
-
-def test_layerwise_reload_composed_loader_does_not_drop_params(monkeypatch):
-    # Regression test: a composed_weight_loader param (A) used to double-count
-    # its elements, finalizing the layer before the trailing param (D) was
-    # loaded and leaving it as uninitialized materialized memory.
-    layer = _ComposedLoaderLayer()
-    model = torch.nn.Sequential(layer)
-
-    def materialize_with_sentinel(meta_tensor):
-        tensor = torch.empty_strided(
-            size=tuple(meta_tensor.size()),
-            stride=tuple(meta_tensor.stride()),
-            dtype=meta_tensor.dtype,
-            requires_grad=False,
-        )
-        tensor.fill_(float("nan"))
-        tensor.__class__ = meta_tensor.__class__
-        tensor.__dict__ = meta_tensor.__dict__.copy()
-        return tensor
-
-    monkeypatch.setattr(
-        reload_meta, "materialize_meta_tensor", materialize_with_sentinel
-    )
-
-    loaded = {
-        "A": torch.full((4,), 0.5),
-        "dt_bias": torch.full((4,), 3.0),
-        "D": torch.full((4,), 7.0),
-    }
-
-    record_metadata_for_reloading(model)
-    initialize_layerwise_reload(model)
-    # Mimic real load_weights: resolve params once, then load in checkpoint
-    # order with D last (the param that was dropped).
-    params = dict(layer.named_parameters())
-    for name in ("A", "dt_bias", "D"):
-        param = params[name]
-        param.weight_loader(param, loaded[name])
-    finalize_layerwise_reload(model, model_config=None)
-
-    assert torch.equal(layer.A, -torch.exp(loaded["A"]))
-    assert torch.equal(layer.dt_bias, loaded["dt_bias"])
-    assert torch.equal(layer.D, loaded["D"])
 
 
 class _RecordingQuantMethod(QuantizeMethodBase):
@@ -1518,12 +1479,16 @@ def test_direct_reload_keeps_lm_head_untied(vllm_runner, monkeypatch, tmp_path):
         assert llm.collective_rpc(_lm_head_state) == [(False, True)]
 
 
-def _reload_with_lora_expert_names(worker) -> None:
-    """Reload the checkpoint under the names that LoRA-wrapped experts load."""
+def _reload_with_lora_expert_names(worker, base_layer_names: bool = True) -> None:
+    """Reload the checkpoint under PEFT (`base_layer`) or plain expert names."""
 
     def lora_name(name: str) -> str:
         parts = name.split(".")
-        if "experts" in parts[:-2] and parts[parts.index("experts") + 1].isdigit():
+        if (
+            base_layer_names
+            and "experts" in parts[:-2]
+            and parts[parts.index("experts") + 1].isdigit()
+        ):
             parts.insert(parts.index("experts") + 3, "base_layer")
         return ".".join(parts)
 
@@ -1538,15 +1503,16 @@ def _reload_with_lora_expert_names(worker) -> None:
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="LoRA on quantized MoE requires CUDA"
 )
+@pytest.mark.parametrize("base_layer_names", [True, False])
 @pytest.mark.parametrize("reload_mode", ["layerwise", "direct"])
-def test_reload_weights_with_lora_moe(vllm_runner, monkeypatch, reload_mode):
+def test_reload_weights_with_lora_moe(
+    vllm_runner, monkeypatch, reload_mode, base_layer_names
+):
     monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    lora_path = hf_api().snapshot_download(
-        repo_id="vllm-project/qwen3-moe-text2sql-spider"
-    )
+    lora_path = hf_api().snapshot_download(repo_id="vllm/qwen3-moe-text2sql-spider")
     prompts = [
         (
             "<|im_start|>user\nCount the rows of table candidate.<|im_end|>\n"
@@ -1580,7 +1546,10 @@ def test_reload_weights_with_lora_moe(vllm_runner, monkeypatch, reload_mode):
     ) as llm:
         before = [prompt_logprobs(llm, 0), prompt_logprobs(llm, 1)]
         assert before[0] != before[1]
-        llm.collective_rpc(_reload_with_lora_expert_names)
+        llm.collective_rpc(
+            _reload_with_lora_expert_names,
+            kwargs={"base_layer_names": base_layer_names},
+        )
         after = [prompt_logprobs(llm, 0), prompt_logprobs(llm, 2)]
     assert after == before
 
@@ -1808,6 +1777,45 @@ def test_attention_post_load_reads_normalized_transform(dist_init):
     assert transform.weight.partitions[0].data[0, 0].item() == 0.5
 
 
+@pytest.mark.parametrize("platform", ["nvidia", "amd"])
+def test_ergo_residual_coefficients_keep_addresses_after_reload(platform: str):
+    """ErgoResidual coefficients are updated in place (#72247).
+
+    CUDA graphs are captured against the cold-start buffer addresses, so
+    `process_weights_after_loading` must copy into the existing buffers
+    instead of rebinding them to freshly allocated tensors.
+    """
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    ErgoResidual = import_module(f"vllm.models.ergo.{platform}.norm").ErgoResidual
+
+    # Models are built under their dtype; the coefficients must stay FP32.
+    with set_default_torch_dtype(torch.bfloat16):
+        residual = ErgoResidual(4)
+    assert residual.branch_coefficient.dtype == torch.float32
+    assert residual.residual_coefficient.dtype == torch.float32
+    residual.scale.data.fill_(0.0)
+    residual.process_weights_after_loading()
+    branch_ptr = residual.branch_coefficient.data_ptr()
+    residual_ptr = residual.residual_coefficient.data_ptr()
+
+    # Reload with fresh weights in the same storage.
+    residual.scale.data.fill_(10.0)
+    residual.process_weights_after_loading()
+
+    assert residual.branch_coefficient.data_ptr() == branch_ptr
+    assert residual.residual_coefficient.data_ptr() == residual_ptr
+    torch.testing.assert_close(
+        residual.branch_coefficient, torch.sigmoid(torch.full((4,), 10.0))
+    )
+    scale = torch.full((4,), 10.0)
+    sigmoid = torch.sigmoid(scale)
+    torch.testing.assert_close(
+        residual.residual_coefficient,
+        sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+    )
+
+
 def _loaded_model() -> _TwoLayerModel:
     model = _TwoLayerModel()
     model.load_weights([("a.weight", _full(1.0)), ("b.weight", _full(2.0))])
@@ -1833,10 +1841,16 @@ class TestModelHookOnSplitLoad:
         finalize_layerwise_reload(model, config)
         assert model.hook_saw == [(3.0, 4.0), (5.0, 4.0)]
 
-    def test_sparse_update(self):
+    @pytest.mark.parametrize("lora", [False, True])
+    def test_sparse_update(self, lora):
+        """A LoRA-wrapped layer takes its checkpoint name and keeps its wrapper."""
         model = _loaded_model()
+        if lora:
+            model.a = wrapper = BaseLayerWithLoRA()
+            wrapper.base_layer = torch.nn.Linear(2, 2, bias=False)
         engine = object.__new__(SparseNCCLWeightTransferEngine)
         engine.model = model
+        engine._plan_metadata = None
 
         engine.start_weight_update()
         for name, value in (("a.weight", 5.0), ("b.weight", 6.0)):
@@ -1846,3 +1860,5 @@ class TestModelHookOnSplitLoad:
         assert model.hook_saw == []
         engine.finish_weight_update()
         assert model.hook_saw == [(5.0, 6.0)]
+        if lora:
+            assert model.a is wrapper

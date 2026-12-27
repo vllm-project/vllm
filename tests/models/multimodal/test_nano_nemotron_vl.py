@@ -1,33 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+import math
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import httpx
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 from PIL import Image
-from transformers import BatchEncoding
+from safetensors.torch import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
-from vllm import envs
-from vllm.config import MultiModalConfig
+from tests.quantization.utils import is_quant_method_supported
+from tests.utils import RemoteLaunchRenderServer
+from vllm import SamplingParams, envs
+from vllm.config import ModelConfig, MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptFp8Config,
+    ModelOptLinearMethod,
+)
 from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLDummyInputsBuilder,
     NanoNemotronVLImagePixelInputsDynamic,
     NanoNemotronVLMultiModalProcessor,
     NanoNemotronVLVideoPixelInputs,
     NemotronH_Nano_VL_V2,
+    _has_vision_final_layernorm,
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalDataParser,
     VideoProcessorItems,
 )
+from vllm.multimodal.processing.context import profiling_media
+from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
 from vllm.transformers_utils.processors import nano_nemotron_vl as nemotron_processors
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
@@ -233,21 +250,47 @@ class _CharTokenizer:
         return BatchEncoding({"input_ids": self.encode(text)})
 
 
+@pytest.mark.parametrize("select_token_ids", [True, False])
+def test_nemotron_video_repl_embedding_mask(select_token_ids: bool):
+    tokenizer = _CharTokenizer()
+    img_context_token_ids = [3]
+    repl = NanoNemotronVLProcessor.get_video_repl(
+        tokens_per_frame=[2],
+        frames_indices=[0],
+        frame_duration_ms=500,
+        tokenizer=tokenizer,
+        img_start_token_ids=[1],
+        img_end_token_ids=[2],
+        img_context_token_ids=img_context_token_ids,
+        select_token_ids=select_token_ids,
+    )
+
+    if select_token_ids:
+        assert repl.is_embed is not None
+        assert repl.is_embed(repl.full).tolist() == [
+            token_id in img_context_token_ids for token_id in repl.full
+        ]
+    else:
+        assert repl.is_embed is None
+
+
 _NORM_MEAN = [0.485, 0.456, 0.406]
 _NORM_STD = [0.229, 0.224, 0.225]
 
 
-def _make_processor(**kwargs) -> NanoNemotronVLProcessor:
+def _make_processor(
+    *, static_tiling: bool = False, use_thumbnail: bool = False, **kwargs
+) -> NanoNemotronVLProcessor:
     config = SimpleNamespace(
         force_image_size=16,
         patch_size=4,
         downsample_ratio=0.5,
-        use_thumbnail=False,
+        use_thumbnail=use_thumbnail,
         norm_mean=_NORM_MEAN,
         norm_std=_NORM_STD,
         dtype=torch.bfloat16,
         vision_config=SimpleNamespace(
-            args={"min_num_patches": 4, "max_num_patches": 64},
+            args={} if static_tiling else {"min_num_patches": 4, "max_num_patches": 64},
             # As in the Nemotron 3 Nano Omni checkpoints.
             video_target_num_patches=16,
             video_maintain_aspect_ratio=True,
@@ -257,6 +300,276 @@ def _make_processor(**kwargs) -> NanoNemotronVLProcessor:
     return NanoNemotronVLProcessor(
         config=config, tokenizer=_CharTokenizer(), max_model_len=1024, **kwargs
     )
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("do_cpu_normalize", [False, True])
+@pytest.mark.parametrize("single_image", [False, True])
+def test_static_image_preprocessing_budget(
+    do_cpu_normalize: bool,
+    single_image: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+):
+    processor = _make_processor(
+        static_tiling=True,
+        use_thumbnail=True,
+        do_rescale=do_cpu_normalize,
+        do_normalize=do_cpu_normalize,
+    )
+    images = [Image.new("RGB", (8, 8)), Image.new("RGB", (16, 8))]
+    expected_patches = [1, 3]
+    if single_image:
+        images = images[1:]
+        expected_patches = expected_patches[1:]
+    text = "<image>" * len(images)
+    dtype = torch.bfloat16 if do_cpu_normalize else torch.uint8
+    # One tile for the first image, two tiles and a thumbnail for the second.
+    # The outputs coexist with their concatenated copy.
+    itemsize = torch.float32.itemsize if do_cpu_normalize else torch.uint8.itemsize
+    required_bytes = 2 * sum(expected_patches) * 3 * 16**2 * itemsize
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", required_bytes - 1)
+    with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
+        processor(text=text, images=images, max_num_tiles=2)
+    with profiling_media():
+        processor(text=text, images=images, max_num_tiles=2)
+    with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
+        processor(text=text, images=images, max_num_tiles=2)
+
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", required_bytes)
+    output = processor(text=text, images=images, max_num_tiles=2)
+    assert output["image_num_patches"].tolist() == expected_patches
+    assert output["pixel_values_flat"].dtype == dtype
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("static_tiling", "target_pixels"),
+    [(True, 2 * 16**2), (False, 32**2 + 8**2)],
+    ids=["static", "dynamic"],
+)
+def test_cpu_image_preprocessing_budget_counts_largest_source(
+    static_tiling: bool,
+    target_pixels: int,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+):
+    processor = _make_processor(static_tiling=static_tiling)
+    images = [Image.new("RGB", (64, 64)), Image.new("RGB", (8, 8))]
+    # The source float32 copies are created one at a time.
+    budget = (target_pixels + 64**2) * 3 * torch.float32.itemsize
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget - 1)
+    with pytest.raises(VLLMValidationError, match="Image preprocessing exceeds"):
+        processor(text="<image><image>", images=images, max_num_tiles=1)
+    with profiling_media():
+        profiled = processor(text="<image><image>", images=images, max_num_tiles=1)
+
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    output = processor(text="<image><image>", images=images, max_num_tiles=1)
+    torch.testing.assert_close(
+        output["pixel_values_flat"], profiled["pixel_values_flat"], rtol=0, atol=0
+    )
+
+
+@pytest.mark.core_model
+def test_dynamic_uint8_image_budget_counts_resize_temporary(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    processor = _make_processor(do_rescale=False, do_normalize=False)
+    image = Image.new("RGB", (48, 64))
+    # The 40x24 output may coexist with the source and horizontal resize buffer.
+    budget = 3 * (40 * 24 + 64 * 48 + 64 * 24)
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget - 1)
+    with pytest.raises(VLLMValidationError, match="Image preprocessing exceeds"):
+        processor(text="<image>", images=[image])
+
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    output = processor(text="<image>", images=[image])
+    assert output["imgs_sizes"] == [(40, 24)]
+    assert output["pixel_values_flat"].shape == (60, 3 * 4**2)
+    assert output["pixel_values_flat"].dtype == torch.uint8
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("do_cpu_normalize", [False, True])
+def test_dynamic_image_budget_counts_patch_packing(
+    do_cpu_normalize: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+):
+    processor = _make_processor(
+        do_rescale=do_cpu_normalize, do_normalize=do_cpu_normalize
+    )
+    images = [Image.new("RGB", (8, 8)) for _ in range(3)]
+    text = "<image>" * len(images)
+    dtype = torch.bfloat16 if do_cpu_normalize else torch.uint8
+    # The resized images, rearranged patches, and packed tensor coexist.
+    budget = 3 * len(images) * 8**2 * 3 * dtype.itemsize
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget - 1)
+    with pytest.raises(VLLMValidationError, match="Image preprocessing exceeds"):
+        processor(text=text, images=images)
+
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    output = processor(text=text, images=images)
+    assert output["image_num_patches"].tolist() == [4, 4, 4]
+    assert output["pixel_values_flat"].nbytes == budget // 3
+
+
+@pytest.mark.core_model
+def test_device_resize_image_budget_counts_staged_source_pixels(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    # Only configure the capability here. Actual resizing occurs in the model.
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
+    processor = _make_processor(
+        do_rescale=False, do_normalize=False, device_resize=True
+    )
+    images = [Image.new("RGB", (96, 96)), Image.new("RGB", (8, 8))]
+    budget = 3 * (96**2 + 8**2)
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget - 1)
+    with pytest.raises(VLLMValidationError, match="Image preprocessing exceeds"):
+        processor(text="<image><image>", images=images)
+
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", budget)
+    output = processor(text="<image><image>", images=images)
+    assert sum(tensor.nbytes for tensor in output["pixel_values_raw"]) == budget
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("static_tiling", "normalize_on_cpu", "first_image_size", "budget"),
+    [(True, False, 8, 2000), (False, False, 8, 650), (False, True, 64, 20_000)],
+    ids=["static", "dynamic", "dynamic-cpu-normalize"],
+)
+def test_render_rejects_over_budget_image_patches(
+    tmp_path, static_tiling, normalize_on_cpu, first_image_size, budget
+):
+    vision_args = {} if static_tiling else {"min_num_patches": 4, "max_num_patches": 64}
+    LlavaConfig(
+        architectures=["NemotronH_Nano_VL_V2"],
+        vision_config={"model_type": "clip_vision_model", "args": vision_args},
+        force_image_size=16,
+        patch_size=4,
+        downsample_ratio=0.5,
+        use_thumbnail=False,
+        norm_mean=_NORM_MEAN,
+        norm_std=_NORM_STD,
+    ).save_pretrained(tmp_path)
+    image_tokens = ["<img>", "<image>", "</img>"]
+    vocab = {token: i for i, token in enumerate(["[UNK]", *image_tokens])}
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        additional_special_tokens=image_tokens,
+        chat_template="{% for msg in messages %}{{ msg.content }}{% endfor %}",
+    ).save_pretrained(tmp_path)
+    images = [
+        {
+            "type": "image_url",
+            "image_url": {
+                "url": encode_image_url(Image.new("RGB", (size, size), color))
+            },
+        }
+        for size, color in ((first_image_size, "red"), (8, "blue"))
+    ]
+    model = str(tmp_path)
+    args = ["--host", "127.0.0.1", "--dtype", "float32", "--max-model-len", "128"]
+    if normalize_on_cpu:
+        args.append("--no-mm-device-do-normalize")
+    with RemoteLaunchRenderServer(
+        model,
+        args,
+        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": str(budget)},
+    ) as server:
+        url = server.url_for("v1/chat/completions/render")
+        for content, status in ((images, 400), (images[1:], 200)):
+            response = httpx.post(
+                url,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                },
+            )
+            assert response.status_code == status, response.text[:512]
+            if status == 400:
+                assert (
+                    "VLLM_MAX_MEDIA_PREPROCESSING_BYTES"
+                    in response.json()["error"]["message"]
+                )
+
+
+def test_nemotron_processor_keeps_videos_of_different_sizes_apart():
+    videos = [
+        (np.zeros((2, h, w, 3), dtype=np.uint8), {"fps": 2.0, "frames_indices": [0, 1]})
+        for h, w in [(8, 32), (32, 8)]
+    ]
+    _, inputs = _make_processor()._preprocess_video(["<video><video>"], videos)
+
+    sizes = [tuple(frames.shape[-2:]) for frames in inputs["pixel_values_flat_video"]]
+    assert sizes == [(8, 32), (32, 8)]
+    assert inputs["video_frame_sizes"].tolist() == [list(size) for size in sizes]
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("vision_fields", "image_processor_values", "expected"),
+    [
+        pytest.param(
+            {},
+            (64, False),
+            {"video_target_num_patches": 64, "video_maintain_aspect_ratio": False},
+            id="explicit-false",
+        ),
+        pytest.param(
+            {"video_target_num_patches": 16, "video_maintain_aspect_ratio": True},
+            (64, False),
+            {"video_target_num_patches": 16, "video_maintain_aspect_ratio": True},
+            id="vision-patch-count",
+        ),
+        pytest.param(
+            {"video_target_img_size": 32, "video_maintain_aspect_ratio": True},
+            (64, False),
+            {"video_maintain_aspect_ratio": True},
+            id="vision-image-size",
+        ),
+        pytest.param({}, (None, None), {}, id="null-values"),
+    ],
+)
+def test_nemotron_video_frame_size_config_precedence(
+    tmp_path, vision_fields, image_processor_values, expected
+):
+    # Use local metadata to control which sizing fields each file provides.
+    hf_config = LlavaConfig(architectures=["NemotronH_Omni_Reasoning_V3"])
+    hf_config.vision_config.update(vision_fields)
+    hf_config.save_pretrained(tmp_path)
+    target_patches, maintain_aspect_ratio = image_processor_values
+    image_processor_config = {
+        "video_target_num_patches": target_patches,
+        "video_maintain_aspect_ratio": maintain_aspect_ratio,
+    }
+    (tmp_path / "preprocessor_config.json").write_text(
+        json.dumps(image_processor_config)
+    )
+
+    config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+
+    vision_config = config.hf_config.vision_config
+    assert {
+        key: getattr(vision_config, key)
+        for key in image_processor_config
+        if hasattr(vision_config, key)
+    } == expected
+
+
+@pytest.mark.core_model
+def test_super_vl_video_frame_size_uses_image_processor_config():
+    config = ModelConfig(
+        model="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        skip_tokenizer_init=True,
+    )
+
+    assert config.hf_config.vision_config.video_target_num_patches == 1024
+    assert config.hf_config.vision_config.video_maintain_aspect_ratio is True
 
 
 @pytest.mark.parametrize(
@@ -308,10 +621,52 @@ def _sources(modality: str) -> list[np.ndarray]:
     return [rng.integers(0, 256, shape, dtype=np.uint8) for shape in shapes]
 
 
+def test_nemotron_dynamic_cpu_pixels_are_patch_flat(default_vllm_config):
+    processor = _make_processor()
+    sources = _sources("image")
+    _, inputs = _preprocess(processor, "image", sources)
+
+    tiler = processor.dynamic_tiler
+    assert tiler is not None
+    text_prompt_length = len(
+        processor.tokenizer(" Describe.", add_special_tokens=False).input_ids
+    )
+    params = tiler.compute_params(
+        [Image.fromarray(source) for source in sources],
+        tiler.max_num_tokens_available(text_prompt_length),
+    )
+    resized, expected_tokens = tiler.get_image_tensors(params, dtype=processor.dtype)
+    expected = DynamicResolutionImageTiler.stack(resized, processor.config.patch_size)[
+        0
+    ]
+    expected_num_patches = [
+        (image.shape[-2] // processor.config.patch_size)
+        * (image.shape[-1] // processor.config.patch_size)
+        for image in resized
+    ]
+
+    assert len({image.shape[-2:] for image in resized}) == len(sources)
+    assert inputs["imgs_sizes"] == [image.shape[-2:] for image in resized]
+    assert inputs["num_tokens_per_image"] == expected_tokens
+    assert inputs["image_num_patches"].tolist() == expected_num_patches
+    pixels = inputs["pixel_values_flat"]
+    assert pixels.shape == (sum(expected_num_patches), 3 * 4 * 4)
+    torch.testing.assert_close(pixels, expected, rtol=0, atol=0)
+
+    model = _uninitialized_model()
+    model.dynamic_resolution = True
+    model.patch_size = processor.config.patch_size
+    parsed = model._parse_and_validate_image_input(**inputs)
+    assert isinstance(parsed, NanoNemotronVLImagePixelInputsDynamic)
+    assert parsed.pixel_values_flat.shape == (1, *expected.shape)
+    torch.testing.assert_close(parsed.pixel_values_flat[0], pixels, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_nemotron_processor_device_resize_sends_source_pixels(
-    modality: str, default_vllm_config
+    modality: str, monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -329,22 +684,33 @@ def test_nemotron_processor_device_resize_sends_source_pixels(
     if modality == "image":
         resized = inputs.pop("pixel_values_flat")
         raw = raw_inputs.pop("pixel_values_raw")
-        sizes = raw_inputs["imgs_sizes"]
-        assert raw_inputs == inputs
+        assert raw_inputs.keys() == inputs.keys()
+        assert raw_inputs["imgs_sizes"] == inputs["imgs_sizes"]
+        assert raw_inputs["num_tokens_per_image"] == inputs["num_tokens_per_image"]
+        torch.testing.assert_close(
+            raw_inputs["image_num_patches"], inputs["image_num_patches"]
+        )
+        assert resized.shape == (
+            inputs["image_num_patches"].sum().item(),
+            3 * 4 * 4,
+        )
     else:
-        resized = [inputs["pixel_values_flat_video"]]
+        resized = inputs["pixel_values_flat_video"]
         raw = raw_inputs["pixel_values_raw_video"]
         sizes = raw_inputs["video_frame_sizes"].tolist()
         torch.testing.assert_close(
             raw_inputs["video_num_patches"], inputs["video_num_patches"]
         )
-    assert [tuple(size) for size in sizes] == [tuple(r.shape[-2:]) for r in resized]
+        assert [tuple(size) for size in sizes] == [tuple(r.shape[-2:]) for r in resized]
     for raw_pixels, source in zip(raw, sources, strict=True):
         assert raw_pixels.dtype == torch.uint8
         assert torch.equal(raw_pixels, torch.from_numpy(source))
 
 
-def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config):
+def test_nemotron_device_resize_profiles_a_real_video_resize(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -364,7 +730,7 @@ def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config
             ),
             sound_config=None,
         )
-        builder = NanoNemotronVLDummyInputsBuilder(info)  # type: ignore[arg-type]
+        builder = NanoNemotronVLDummyInputsBuilder(info)
         videos = cast(list, builder.get_dummy_mm_data(64, {"video": 1}, {})["video"])
         results[device_resize] = (
             videos[0][0].shape,
@@ -374,7 +740,7 @@ def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config
     shape, (text, inputs) = results[False]
     raw_shape, (raw_text, raw_inputs) = results[True]
     # Without device_resize, profiling frames are already at the target size.
-    assert tuple(inputs["pixel_values_flat_video"].shape[-2:]) == shape[1:3]
+    assert tuple(inputs["pixel_values_flat_video"][0].shape[-2:]) == shape[1:3]
     # With it, they are twice the target, so the profile run includes the
     # resize on the device; the prompt and token counts are unchanged.
     assert raw_text == text
@@ -519,7 +885,10 @@ def _uninitialized_model() -> NemotronH_Nano_VL_V2:
     return object.__new__(NemotronH_Nano_VL_V2)  # type: ignore[type-abstract]
 
 
-def test_nemotron_device_resize_embeds_videos_of_different_sizes_separately():
+@pytest.mark.parametrize(
+    "pixels_key", ["pixel_values_raw_video", "pixel_values_flat_video"]
+)
+def test_nemotron_embeds_videos_of_different_sizes_separately(pixels_key: str):
     # Videos that keep their aspect ratio can get different frame sizes, and
     # one encoder batch can hold several of them.
     model = _uninitialized_model()
@@ -536,7 +905,7 @@ def test_nemotron_device_resize_embeds_videos_of_different_sizes_separately():
         torch.zeros(2, 6, 6, 3, dtype=torch.uint8),
     ]
     kwargs = dict(
-        pixel_values_raw_video=frames,
+        **{pixels_key: frames},
         video_frame_sizes=torch.tensor([[32, 64], [48, 48]]),
         video_num_patches=torch.tensor([2, 2]),
         frames_indices=torch.tensor([[0, 1], [0, 1]]),
@@ -544,7 +913,7 @@ def test_nemotron_device_resize_embeds_videos_of_different_sizes_separately():
     )
     model.embed_multimodal(**kwargs)
     assert [k["video_frame_sizes"].tolist() for k in seen] == [[[32, 64]], [[48, 48]]]
-    assert all(k["pixel_values_raw_video"][0] is f for k, f in zip(seen, frames))
+    assert all(k[pixels_key][0] is f for k, f in zip(seen, frames))
     assert [k["video_num_patches"].tolist() for k in seen] == [[2], [2]]
 
     seen.clear()
@@ -733,6 +1102,23 @@ def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
     torch.testing.assert_close(output, expected)
 
 
+@pytest.mark.parametrize(
+    ("flag", "num_nextn_predict_layers", "expected"),
+    [
+        ({}, 0, False),
+        ({}, 1, True),  # MTP checkpoints (Nemotron Super) always have it
+        # The config flag alone, as in the HF model.
+        ({"vision_final_layernorm": True}, 0, True),
+    ],
+)
+def test_vision_final_layernorm_follows_config_flag_or_mtp(
+    flag, num_nextn_predict_layers, expected
+):
+    text_config = PreTrainedConfig(num_nextn_predict_layers=num_nextn_predict_layers)
+    config = PreTrainedConfig(text_config=text_config, **flag)
+    assert _has_vision_final_layernorm(config) is expected
+
+
 def _make_mm_items_with_video_bytes(
     video_bytes: bytes,
 ) -> MultiModalDataItems:
@@ -743,6 +1129,248 @@ def _make_mm_items_with_video_bytes(
         metadata=[{"original_video_bytes": video_bytes}],
     )
     return items
+
+
+_RADIO_BLOCK = "vision_model.radio_model.model.blocks.0"
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    "exclude_modules",
+    [
+        # nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8
+        ["language_model.lm_head", "mlp1*", "sound_encoder*", "vision_model*"],
+        # nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-FP8
+        ["model.layers.mlp1*", "model.layers.vision_model*", "lm_head"],
+    ],
+    ids=["omni", "nano-12b-v2"],
+)
+def test_checkpoint_names_map_to_vision_modules(exclude_modules):
+    """Quantization configs name the RADIO tower in its legacy checkpoint form;
+    mapped, they reach the module paths, so the excludes of real FP8
+    checkpoints keep the tower and projector unquantized."""
+    mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    assert mapper.apply_list(
+        [f"{_RADIO_BLOCK}.attn.qkv", f"{_RADIO_BLOCK}.attn", f"{_RADIO_BLOCK}.mlp.fc1"]
+    ) == [
+        "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.attention",
+        "vision_model.encoder.layer.0.mlp.fc1",
+    ]
+    quant_config = ModelOptFp8Config.from_config(
+        {"quantization": {"quant_algo": "FP8", "exclude_modules": exclude_modules}}
+    )
+    quant_config.apply_vllm_mapper(mapper)
+    for name in (
+        "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.mlp.fc1",
+        "mlp1.1",
+        "mlp1.3",
+    ):
+        assert quant_config.is_layer_excluded(name)
+    assert not quant_config.is_layer_excluded(
+        "language_model.model.layers.0.mixer.in_proj"
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not (
+        is_quant_method_supported("modelopt_mixed")
+        and is_quant_method_supported("modelopt")
+    ),
+    reason="ModelOpt mixed-precision FP8 is not supported on this platform.",
+)
+def test_quantized_vision_layers_load_from_checkpoint(
+    tmp_path, vllm_runner, enable_pickle
+):
+    """A MIXED_PRECISION recipe that names tower and projector layers loads
+    their FP8 checkpoint tensors and runs image generation end to end."""
+    recipe = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "kv_cache_quant_algo": None,
+        "quantized_layers": {
+            name: {"quant_algo": "FP8"}
+            for name in (
+                f"{_RADIO_BLOCK}.attn.qkv",
+                f"{_RADIO_BLOCK}.mlp.fc1",
+                "mlp1.1",
+            )
+        },
+    }
+    LlavaConfig(
+        architectures=["NemotronH_Nano_VL_V2"],
+        vision_config={
+            "model_type": "clip_vision_model",
+            "patch_size": 16,
+            "args": {"model": "vit_small_patch16_224", "cpe_max_size": 224},
+        },
+        text_config={
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "dtype": "bfloat16",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "hybrid_override_pattern": "M*",
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "mamba_num_heads": 2,
+            "mamba_head_dim": 32,
+            "ssm_state_size": 16,
+            "n_groups": 1,
+            "conv_kernel": 4,
+            "use_conv_bias": True,
+            "use_bias": False,
+            "mamba_hidden_act": "silu",
+        },
+        force_image_size=224,
+        patch_size=16,
+        downsample_ratio=0.5,
+        use_thumbnail=False,
+        template="n5h_5p5_nanov2",
+        ps_version="v2",
+        image_tag_type="internvl",
+        vit_hidden_size=384,
+        projector_hidden_size=64,
+        norm_mean=_NORM_MEAN,
+        norm_std=_NORM_STD,
+        quantization_config=recipe,
+    ).save_pretrained(tmp_path)
+    image_tokens = ["<img>", "<image>", "</img>"]
+    vocab = {token: i for i, token in enumerate(["[UNK]", *image_tokens])}
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        additional_special_tokens=image_tokens,
+    ).save_pretrained(tmp_path)
+
+    gen = torch.Generator().manual_seed(0)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen) * 0.02).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {
+        "language_model.backbone.embeddings.weight": rand(128, 64),
+        "language_model.backbone.norm_f.weight": torch.ones(64, dtype=torch.bfloat16),
+        "language_model.lm_head.weight": rand(128, 64),
+        "language_model.backbone.layers.0.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        # Mamba: in_proj = [z, x, B, C, dt], conv over [x, B, C].
+        "language_model.backbone.layers.0.mixer.in_proj.weight": rand(162, 64),
+        "language_model.backbone.layers.0.mixer.conv1d.weight": rand(96, 1, 4),
+        "language_model.backbone.layers.0.mixer.conv1d.bias": rand(96),
+        "language_model.backbone.layers.0.mixer.A_log": torch.zeros(2),
+        "language_model.backbone.layers.0.mixer.D": torch.ones(2),
+        "language_model.backbone.layers.0.mixer.dt_bias": torch.zeros(2),
+        "language_model.backbone.layers.0.mixer.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.0.mixer.out_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.1.mixer.q_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.k_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.v_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.o_proj.weight": rand(64, 64),
+        "vision_model.radio_model.model.patch_generator.embedder.weight": rand(
+            384, 3 * 16 * 16
+        ),
+        "vision_model.radio_model.model.patch_generator.pos_embed": rand(1, 196, 384),
+        "vision_model.radio_model.model.patch_generator.cls_token.token": rand(1, 384),
+        "mlp1.0.weight": torch.ones(4 * 384, dtype=torch.bfloat16),
+        "mlp1.3.weight": rand(64, 64),
+    }
+    for i in range(12):
+        block = f"vision_model.radio_model.model.blocks.{i}"
+        tensors |= {
+            f"{block}.norm1.weight": torch.ones(384, dtype=torch.bfloat16),
+            f"{block}.norm1.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.attn.qkv.weight": rand(3 * 384, 384),
+            f"{block}.attn.qkv.bias": torch.zeros(3 * 384, dtype=torch.bfloat16),
+            f"{block}.attn.proj.weight": rand(384, 384),
+            f"{block}.attn.proj.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.ls1": torch.full((384,), 0.1, dtype=torch.bfloat16),
+            f"{block}.norm2.weight": torch.ones(384, dtype=torch.bfloat16),
+            f"{block}.norm2.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.mlp.fc1.weight": rand(1536, 384),
+            f"{block}.mlp.fc1.bias": torch.zeros(1536, dtype=torch.bfloat16),
+            f"{block}.mlp.fc2.weight": rand(384, 1536),
+            f"{block}.mlp.fc2.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.ls2": torch.full((384,), 0.1, dtype=torch.bfloat16),
+        }
+    shapes = {
+        f"{_RADIO_BLOCK}.attn.qkv": (3 * 384, 384),
+        f"{_RADIO_BLOCK}.mlp.fc1": (1536, 384),
+        "mlp1.1": (64, 4 * 384),
+    }
+    expected_fp8: dict[str, torch.Tensor] = {}
+    for name, shape in shapes.items():
+        q = torch.randint(-4, 5, shape, generator=gen).to(torch.float8_e4m3fn)
+        tensors[f"{name}.weight"] = q
+        tensors[f"{name}.weight_scale"] = torch.tensor(2.0**-7)
+        tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
+        expected_fp8[name] = q.float() * 2.0**-7
+    save_file(tensors, tmp_path / "model.safetensors")
+
+    def check_model(loaded: nn.Module) -> None:
+        model = cast(NemotronH_Nano_VL_V2, loaded)
+        layer = model.vision_model.encoder.layer[0]
+        for name, linear in zip(
+            shapes, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
+        ):
+            assert isinstance(linear.quant_method, ModelOptLinearMethod)
+            assert linear.weight.dtype == current_platform.fp8_dtype()
+            # Compare dequantized values: backends may transpose the weight or
+            # rescale it (FNUZ), but must keep weight * scale.
+            weight = linear.weight.float() * linear.weight_scale
+            if weight.shape != shapes[name]:
+                weight = weight.t()
+            assert torch.equal(weight.cpu(), expected_fp8[name])
+        for linear in (
+            layer.attention.proj,
+            model.vision_model.encoder.layer[1].mlp.fc1,
+        ):
+            assert linear.weight.dtype == torch.bfloat16
+        assert isinstance(model.mlp1[3].quant_method, UnquantizedLinearMethod)
+        assert model.mlp1[3].weight.dtype == torch.bfloat16
+
+    with vllm_runner(
+        str(tmp_path),
+        dtype="bfloat16",
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        max_model_len=256,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=16 << 20,
+        gpu_memory_utilization=0.5,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        mm_processor_kwargs={"max_num_tiles": 1},
+    ) as llm:
+        llm.apply_model(check_model)
+        _, logprobs = llm.generate(
+            ["<image>", "<image>"],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=5),
+            images=[
+                Image.new("RGB", (224, 224), "red"),
+                Image.new("RGB", (224, 224), "blue"),
+            ],
+            return_logprobs=True,
+        )
+    assert [len(seq) for seq in logprobs] == [4, 4]
+    assert all(
+        math.isfinite(lp.logprob)
+        for seq in logprobs
+        for step in seq
+        for lp in step.values()
+    )
+    first_step = [{tok: lp.logprob for tok, lp in seq[0].items()} for seq in logprobs]
+    assert first_step[0] != first_step[1]
 
 
 def test_extract_audio_from_videos_passes_max_duration():

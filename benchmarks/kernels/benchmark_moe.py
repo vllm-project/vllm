@@ -258,7 +258,7 @@ def benchmark_config(
         from vllm.model_executor.layers.fused_moe import override_config
 
         if use_fp8_w8a8:
-            quant_dtype = torch.float8_e4m3fn
+            quant_dtype = FP8_DTYPE
         elif use_int8_w8a16:
             quant_dtype = torch.int8
         else:
@@ -862,17 +862,7 @@ def get_model_params(config):
     architectures = getattr(config, "architectures", None) or [type(config).__name__]
     architecture = architectures[0]
 
-    if architecture == "DbrxForCausalLM":
-        E = config.ffn_config.moe_num_experts
-        topk = config.ffn_config.moe_top_k
-        intermediate_size = config.ffn_config.ffn_hidden_size
-        hidden_size = config.hidden_size
-    elif architecture == "JambaForCausalLM":
-        E = config.num_experts
-        topk = config.num_experts_per_tok
-        intermediate_size = config.intermediate_size
-        hidden_size = config.hidden_size
-    elif architecture in (
+    if architecture in (
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
@@ -893,6 +883,7 @@ def get_model_params(config):
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
+        "ZayaForCausalLM",
     ):
         E = config.num_experts
         topk = config.num_experts_per_tok
@@ -902,6 +893,7 @@ def get_model_params(config):
         "Qwen3VLMoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeTextConfig",
+        "Qwen4MoeForConditionalGeneration",
     ):
         text_config = config.get_text_config()
         E = text_config.num_experts
@@ -927,6 +919,14 @@ def get_model_params(config):
         topk = text_config.top_k_experts
         intermediate_size = text_config.moe_intermediate_size
         hidden_size = text_config.hidden_size
+    elif architecture == "MuseSparkForConditionalGeneration":
+        # The routed experts run at moe_hidden_size (the pooled width), not at
+        # the model's hidden_size.
+        text_config = config.get_text_config()
+        E = text_config.num_local_experts
+        topk = text_config.num_experts_per_tok
+        intermediate_size = text_config.moe_intermediate_size
+        hidden_size = text_config.moe_hidden_size
     elif architecture == "HunYuanMoEV1ForCausalLM":
         E = config.num_experts
         topk = config.moe_topk[0]
