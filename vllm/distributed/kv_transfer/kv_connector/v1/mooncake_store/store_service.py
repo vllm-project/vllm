@@ -52,8 +52,9 @@ class MooncakeStoreService:
         results = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
         if not self._validate_results(results, len(keys)):
             return [-1] * len(keys)
-        # Mooncake also reads an object smaller than its buffers and returns the
-        # object's size; the rest of those blocks would keep stale data.
+        # A read from a file-backed (DISK) Mooncake replica returns the object's size
+        # even if it is smaller than the buffers; the rest of those blocks keeps
+        # stale data.
         return [
             -1 if 0 < result < sum(key_sizes) else result
             for result, key_sizes in zip(results, sizes, strict=True)

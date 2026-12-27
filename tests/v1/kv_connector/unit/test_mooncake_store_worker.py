@@ -2262,7 +2262,7 @@ def test_store_recving_thread_reports_failed_block_ids():
 
 
 def test_store_recving_thread_reports_short_reads_as_failed():
-    # Mooncake reads an object smaller than the 256-byte block and returns
+    # A DISK replica read of an object smaller than the 256-byte block returns
     # its size, e.g. one written by an endpoint with another TP or KV dtype.
     store = MagicMock()
     store.batch_get_into_multi_buffers.return_value = [256, 128, 256]
