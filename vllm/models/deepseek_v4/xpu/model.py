@@ -1109,11 +1109,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
+            self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, None)
             hidden_states = (
                 hidden_states.unsqueeze(-2).expand(-1, self.hc_mult, -1).contiguous()
             )
@@ -1125,7 +1127,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             input_ids = input_ids.to(torch.int64)
 
         residual, post_mix, res_mix = None, None, None
-        aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,

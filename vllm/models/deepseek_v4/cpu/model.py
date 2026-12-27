@@ -550,21 +550,22 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        # EAGLE3/DSpark/DFlash aux hidden states: post-mhc hidden state at
+        # each target layer, averaged over hc_mult streams to [T,
+        # hidden_size]. Empty unless a draft model set aux_hidden_state_layers.
+        aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
+            self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, None)
             hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
 
         residual, post_mix, res_mix = None, None, None
-        # EAGLE3/DSpark/DFlash aux hidden states: post-mhc hidden state at
-        # each target layer, averaged over hc_mult streams to [T,
-        # hidden_size]. Empty unless a draft model set aux_hidden_state_layers.
-        aux_hidden_states: list[torch.Tensor] = []
         # Reused below to avoid computing hc_post twice if the last layer is
         # also an aux layer.
         final_aux_recon: torch.Tensor | None = None

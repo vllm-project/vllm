@@ -834,6 +834,80 @@ def test_hidden_state_layer_export_validation_and_eagle3_compat():
         )
 
 
+def test_deepseek_v4_forward_collects_layer_zero_aux_hidden_state(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.models.deepseek_v4.nvidia import model as nv_model
+
+    class _AddOneLayer:
+        def __call__(
+            self, hidden_states, positions, input_ids, post_mix, res_mix, residual, **kw
+        ):
+            return hidden_states + 1.0, None, None, None
+
+    decoder = nv_model.DeepseekV4Model.__new__(nv_model.DeepseekV4Model)
+    torch.nn.Module.__init__(decoder)
+    decoder.start_layer = 0
+    decoder.end_layer = 1
+    decoder.layers = [_AddOneLayer()]
+    decoder.use_native_mega_moe = False
+    decoder.use_sequence_parallel = False
+    decoder.use_mega_gate = False
+    decoder._mtp_hidden_buffer = None
+    decoder.hc_head_fn = None
+    decoder.hc_head_scale = None
+    decoder.hc_head_base = None
+    decoder.rms_norm_eps = 1e-6
+    decoder.hc_eps = 1e-6
+    decoder.norm = lambda x: x
+
+    wrapper = nv_model.DeepseekV4ForCausalLM.__new__(nv_model.DeepseekV4ForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.model = decoder
+
+    monkeypatch.setattr(
+        nv_model,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        nv_model,
+        "mhc_post_tilelang",
+        lambda h, r, pm, rm: h.unsqueeze(1),
+    )
+    monkeypatch.setattr(
+        nv_model,
+        "hc_head_fused_kernel_tilelang",
+        lambda h, *args: h.squeeze(1),
+    )
+
+    inputs_embeds = torch.tensor([[1.0, 2.0], [10.0, 20.0]])
+    input_ids = torch.tensor([1, 2])
+    positions = torch.tensor([0, 1])
+
+    configure_hidden_state_layers(wrapper, (0,), num_hidden_layers=1)
+    final_hidden, aux_states = decoder.forward(
+        input_ids, positions, None, inputs_embeds=inputs_embeds
+    )
+    assert len(aux_states) == 1
+    assert torch.equal(aux_states[0], inputs_embeds)
+    assert torch.equal(final_hidden, inputs_embeds + 1.0)
+
+    configure_hidden_state_layers(wrapper, (0, 1), num_hidden_layers=1)
+    final_hidden, aux_states = decoder.forward(
+        input_ids, positions, None, inputs_embeds=inputs_embeds
+    )
+    assert len(aux_states) == 2
+    assert torch.equal(aux_states[0], inputs_embeds)
+    assert torch.equal(aux_states[1], inputs_embeds + 1.0)
+    assert torch.equal(final_hidden, inputs_embeds + 1.0)
+
+    wrapper.set_aux_hidden_state_layers(())
+    out = decoder.forward(input_ids, positions, None, inputs_embeds=inputs_embeds)
+    assert isinstance(out, torch.Tensor)
+    assert torch.equal(out, inputs_embeds + 1.0)
+
+
 def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
     """Large per-rank vocabularies (e.g. 248k vocab) must cap top-k chunk size
     so per-rank logits + fp32 workspace stays <= 512 MiB."""
