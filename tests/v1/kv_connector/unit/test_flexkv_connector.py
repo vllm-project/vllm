@@ -19,8 +19,10 @@ import pytest
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
-from vllm.config.kv_transfer import KVRole
+from vllm.config.kv_transfer import KVCacheAccess, KVRole
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from .utils import create_vllm_config
@@ -28,6 +30,8 @@ from .utils import create_vllm_config
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+_FLEXKV_ADAPTER = "flexkv.integration.vllm.vllm_v1_adapter"
 
 
 def _make_vllm_config(
@@ -229,3 +233,70 @@ class TestFlexKVConnectorDelegation:
         connector, impl = connector_and_impl
         connector.wait_for_layer_load("layer_0")
         impl.wait_for_layer_load.assert_called_once_with("layer_0")
+
+    def test_impl_gets_kv_cache_config(self):
+        """FlexKV reads vLLM's KV cache groups from the KV cache config."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        vllm_config = _make_vllm_config()
+        kv_cache_config = _make_kv_cache_config()
+        with _install_flexkv_mock(MagicMock()):
+            impl_cls = sys.modules[_FLEXKV_ADAPTER].FlexKVConnectorV1Impl
+            FlexKVConnectorV1(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        impl_cls.assert_called_once_with(
+            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+        )
+
+    def test_class_hooks_follow_flexkv(self):
+        """FlexKV answers what vLLM asks before building the connector, e.g. it
+        turns the extensible KV cache off, as it opens the KV cache via CUDA IPC."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        vllm_config = _make_vllm_config()
+        kv_transfer_config = vllm_config.kv_transfer_config
+        assert kv_transfer_config is not None
+        stats = KVConnectorStats()
+        prom_metrics = object()
+        with _install_flexkv_mock(MagicMock()):
+            impl_cls = sys.modules[_FLEXKV_ADAPTER].FlexKVConnectorV1Impl
+            impl_cls.supports_lookahead_block_hashes.return_value = False
+            impl_cls.kv_cache_access.return_value = KVCacheAccess.LEGACY_IPC
+            impl_cls.get_required_kvcache_layout.return_value = "LBNHC"
+            impl_cls.requires_piecewise_for_cudagraph.return_value = True
+            impl_cls.build_kv_connector_stats.return_value = stats
+            impl_cls.supports_sleep_mode.return_value = False
+            impl_cls.build_prom_metrics.return_value = prom_metrics
+
+            assert not FlexKVConnectorV1.supports_lookahead_block_hashes(
+                kv_transfer_config
+            )
+            assert kv_transfer_config.kv_cache_access() == KVCacheAccess.LEGACY_IPC
+            assert FlexKVConnectorV1.get_required_kvcache_layout(vllm_config) == (
+                "LBNHC"
+            )
+            assert FlexKVConnectorV1.requires_piecewise_for_cudagraph(
+                {"use_layerwise": True}
+            )
+            assert FlexKVConnectorV1.build_kv_connector_stats({}) is stats
+            assert not FlexKVConnectorV1.supports_sleep_mode(kv_transfer_config)
+            assert (
+                FlexKVConnectorV1.build_prom_metrics(vllm_config, {}, [], {})
+                is prom_metrics
+            )
+
+    def test_connector_metadata_reaches_vllm_and_impl(self, connector_and_impl):
+        """Attention layers call `wait_for_layer_load` only while the connector
+        holds metadata, and FlexKV's layer-wise loads read it."""
+        connector, impl = connector_and_impl
+        metadata = KVConnectorMetadata()
+        connector.bind_connector_metadata(metadata)
+        assert connector.has_connector_metadata()
+        impl.bind_connector_metadata.assert_called_once_with(metadata)
+
+        connector.clear_connector_metadata()
+        assert not connector.has_connector_metadata()
+        impl.clear_connector_metadata.assert_called_once_with()

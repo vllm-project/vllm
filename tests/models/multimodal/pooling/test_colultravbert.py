@@ -8,7 +8,9 @@ from transformers import Idefics3ImageProcessor
 from vllm.entrypoints.pooling.scoring.utils import compute_maxsim_score
 from vllm.model_executor.models.colultravbert import get_capped_longest_edge
 
-MODEL_NAME = "vllm-project/ColUltraVBERT"
+from ...utils import check_embeddings_close
+
+MODEL_NAME = "vllm/ColUltraVBERT"
 DTYPE = "bfloat16"
 PAGE_PROMPT = "User:<image>Describe the image.<end_of_utterance>\nAssistant:"
 IMAGE_SEQ_LEN = 64
@@ -124,3 +126,35 @@ def test_colultravbert_image_token_embed(colultravbert_model, image_assets):
     image_tokens = prompt_ids.count(tokenizer.convert_tokens_to_ids("<image>"))
     assert image_tokens == (rows * cols + 1) * IMAGE_SEQ_LEN
     assert emb.shape[0] == len(prompt_ids)
+
+
+def test_colultravbert_device_normalize(colultravbert_model, vllm_runner, image_assets):
+    """Device-side normalization, on by default, matches the HF processor's."""
+    inputs = colultravbert_model.get_inputs(
+        [PAGE_PROMPT],
+        images=[image_assets[0].pil_image],
+    )
+
+    def token_embed(vllm_model, mm_device_do_normalize):
+        mm_config = vllm_model.llm.llm_engine.model_config.multimodal_config
+        assert mm_config.mm_device_do_normalize == mm_device_do_normalize
+        return vllm_model.token_embed(inputs)[0].tolist()
+
+    device_outputs = token_embed(colultravbert_model, True)
+    with vllm_runner(
+        MODEL_NAME,
+        runner="pooling",
+        dtype=DTYPE,
+        max_model_len=2048,
+        enforce_eager=True,
+        gpu_memory_utilization=0.5,
+        mm_device_do_normalize=False,
+    ) as cpu_normalize_model:
+        cpu_outputs = token_embed(cpu_normalize_model, False)
+
+    check_embeddings_close(
+        embeddings_0_lst=cpu_outputs,
+        embeddings_1_lst=device_outputs,
+        name_0="cpu_normalize",
+        name_1="device_normalize",
+    )

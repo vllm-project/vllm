@@ -29,6 +29,20 @@ def test_create_processor_error_uses_served_model_name():
         MULTIMODAL_REGISTRY.create_processor(model_config)
 
 
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # No processor is registered for a text-only model.
+        ("facebook/opt-125m", False),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", False),
+        ("zai-org/GLM-5.3-Flash", True),
+    ],
+)
+def test_requires_rust_frontend(model, expected):
+    model_config = ModelConfig(model)
+    assert MULTIMODAL_REGISTRY.requires_rust_frontend(model_config) is expected
+
+
 def test_encoder_budget_excludes_modality_with_embeds_disabled():
     def encoder_cache_size(video_limit):
         model_config = ModelConfig(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi K3's cluster-split KDA recurrence (`KdaSplit`) with GLM-5.3-Flash's low-rank
-output gate folded in, and its GB300 TP4 schedules. An optional fifth warp projects F_B
+output gate folded in, and its Blackwell schedules. An optional fifth warp projects F_B
 and multicasts the decays while the main warps run the convolution and query/key
 normalization."""
 
@@ -13,6 +13,8 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.arch import store_async_dsmem
 from cutlass.cute.runtime import make_fake_stream
+
+from vllm.platforms import current_platform
 
 from .cutedsl.host import fake
 from .cutedsl.policy import (
@@ -825,6 +827,11 @@ class KdaSplit:
 # by token count; verify (q > 1) by request count.
 SCHEDULE = batch_table("32-64:3.16.4.2.1")
 SPEC_SCHEDULE = batch_table("8-16:1.8.4.4")
+# 8 heads (TP8) on Blackwell, from B300 sweeps.
+TP8_SCHEDULE = SCHEDULE | batch_table("2-31:1.16.4.4")
+TP8_SPEC_SCHEDULE = batch_table(
+    "1-2:1.8.2.8,3-5:1.8.3.8,6-8:1.8.2.4,9-12:1.8.3.4,13-16:1.8.4.4"
+)
 
 
 @cache
@@ -832,7 +839,11 @@ def executable(specs, heads, device, tokens=1, low_rank_gate=False):
     args = tuple(fake(shape, stride, dtype) for shape, stride, dtype in specs)
     requests = specs[0][0][0] // tokens
     table = SCHEDULE if tokens == 1 else SPEC_SCHEDULE
-    schedule = table.get(requests, (0, 0, 0)) if heads == 16 else (0, 0, 0)
+    if heads == 8 and current_platform.is_device_capability_family(100):
+        table = TP8_SCHEDULE if tokens == 1 else TP8_SPEC_SCHEDULE
+    elif heads != 16:
+        table = {}
+    schedule = table.get(requests, (0, 0, 0))
     if schedule[0] >= 2 and specs[9][1][-2:] != (128, 1):  # staging needs whole rows
         schedule = (1, *schedule[1:4])  # no evict hint without staging
     kernel = KdaSplit(heads, requests, 0, False, schedule, tokens, low_rank_gate)
