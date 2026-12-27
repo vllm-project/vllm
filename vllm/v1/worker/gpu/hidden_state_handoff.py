@@ -628,7 +628,10 @@ class HiddenStateHandoff:
                 "The final prefill chunk does not cover the drafter's window."
             )
             assert drafter_hidden_states is not None
-            sources += [drafter_hidden_states, *(aux_hidden_states or ())]
+            sources.append(drafter_hidden_states)
+            if layout.num_aux:
+                assert aux_hidden_states is not None
+                sources.extend(aux_hidden_states)
             assert len(sources) == 2 + layout.num_aux
         n = len(rows)
         # One copy: request indices, prompt lengths, last tokens, and each

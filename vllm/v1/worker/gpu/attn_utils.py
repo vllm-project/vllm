@@ -22,7 +22,6 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
@@ -277,9 +276,7 @@ def init_attn_backend(
                     f"{attn_backend.get_name()}."
                 )
             if layer_name in fast_prefill_eligible_layers:
-                attn_backend = create_fast_prefill_custom_backend(
-                    "FastPrefill", attn_backend
-                )
+                attn_backend = attn_backend.get_fast_prefill_backend_cls()
 
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 

@@ -23,7 +23,6 @@ mod step5;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
 use std::collections::{BTreeMap, btree_map};
-use std::sync::Once;
 
 pub use arguments::JsonStyle;
 pub(crate) use arguments::OpenToolCall;
@@ -48,7 +47,6 @@ pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use step5::Step5ToolParser;
-use tracing::warn;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::ToolChoice;
 pub use xgrammar_structural_tag::builders::StructuralTagBuilder;
@@ -263,8 +261,9 @@ pub trait ToolParser: Send {
     /// Build the visible language with the request's answer constraint
     /// composed in, as the Python frontend does: an optional call becomes
     /// `Or[calls built as required, answer]`, and a tool choice that obliges a
-    /// call ignores the answer. Parsers override [`Self::build_call_format`]
-    /// instead.
+    /// call admits only the calls, per the visible-text contract of
+    /// [`UnifiedParser::build_output_grammar`](crate::unified::UnifiedParser::build_output_grammar).
+    /// Parsers override [`Self::build_call_format`] instead.
     fn build_visible_format(
         &self,
         ctx: &OutputGrammarContext<'_>,
@@ -282,13 +281,7 @@ pub trait ToolParser: Send {
                 })?;
                 Ok(calls.map(|calls| Format::or(vec![calls, answer.clone()])))
             }
-            None => {
-                let calls = self.build_call_format(ctx)?;
-                if calls.is_some() {
-                    warn_answer_ignored_once();
-                }
-                Ok(calls)
-            }
+            None => self.build_call_format(ctx),
         }
     }
 
@@ -349,15 +342,6 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
         _ => return None,
     }
     Some(required)
-}
-
-/// Warn that a request's answer constraint is ignored because its tool
-/// choice obliges a call, as the Python frontend does.
-pub(crate) fn warn_answer_ignored_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        warn!("structured outputs are ignored because tool_choice forces a tool call");
-    });
 }
 
 /// Extension methods for easily testing `ToolParser` implementations.

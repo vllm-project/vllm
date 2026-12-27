@@ -457,7 +457,9 @@ def test_sliding_window_carrier_hands_over_record_blocks():
     handoff = scheduler.hidden_state_handoff
     assert handoff is not None and handoff.group_id == 0
     assert handoff.tail_tokens == TAIL_TOKENS
-    num_tokens = 3 * bs + bs - 1
+    # End at block_size - 2 so block 1 still holds a live window token and the
+    # record spills into block 4, keeping all `n_sw` trailing blocks non-null.
+    num_tokens = 3 * bs + bs - 2
     request = create_request(
         block_size=bs, num_tokens=num_tokens, do_remote_decode=True
     )
