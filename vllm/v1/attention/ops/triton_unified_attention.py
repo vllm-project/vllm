@@ -745,6 +745,8 @@ def kernel_unified_attention(
                     )
                 else:
                     sw_mask_v = sw_left_v & sw_right_v
+                if USE_TD:
+                    sw_mask_v = sw_mask_v & tile_mask[:, None]
             else:
                 sw_mask_v = sw_left_v
             V = tl.where(sw_mask_v, V, 0.0)

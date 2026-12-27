@@ -1190,7 +1190,7 @@ def test_triton_unified_attn_noncausal_sliding_window(
     num_seqs = len(seq_lens)
     num_query_heads, num_kv_heads = 4, 4
     head_size = 64
-    block_size = 16
+    block_size = 64
     max_blocks = (max(kv_lens_list) + block_size - 1) // block_size
     num_blocks = num_seqs * max_blocks
     scale = head_size**-0.5
@@ -1690,6 +1690,68 @@ def test_triton_unified_attn_use_td_tile_clamp(
         soft_cap=None,
         seq_threshold_3D=0,
     )
+
+
+def _run_use_td_noncausal_tail_nan_case(
+    causal_mode: bool | list[bool],
+) -> None:
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    q_len = kv_len = 16
+    num_query_heads = num_kv_heads = 1
+    head_size = 64
+    block_size = 32
+    sliding_window = 16
+    scale = head_size**-0.5
+
+    query = torch.zeros((q_len, num_query_heads, head_size), dtype=torch.float16)
+    key_cache = torch.zeros(
+        (1, block_size, num_kv_heads, head_size), dtype=torch.float16
+    )
+    value_cache = torch.empty_like(key_cache)
+    value_cache[:, :kv_len] = 1.0
+    value_cache[:, kv_len:] = float("nan")
+    output = torch.empty_like(query)
+
+    if isinstance(causal_mode, list):
+        causal_arg: bool | torch.Tensor = torch.tensor(causal_mode, dtype=torch.bool)
+    else:
+        causal_arg = causal_mode
+
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, q_len], dtype=torch.int32),
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32),
+        max_seqlen_q=q_len,
+        max_seqlen_k=kv_len,
+        softmax_scale=scale,
+        causal=causal_arg,
+        window_size=(sliding_window - 1, 0),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        use_td=True,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output, torch.ones_like(output), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("causal_mode", [False, [False], [True]])
+@torch.inference_mode()
+def test_triton_unified_attn_use_td_noncausal_sliding_window_tail_nan(
+    causal_mode: bool | list[bool],
+) -> None:
+    """Under `USE_TD`, unwritten KV tail slots must not leak `NaN` through the
+    widened non-causal / `per_seq_causal` sliding-window `V` mask."""
+    if not current_platform.is_xpu():
+        pytest.skip("TRITON_ATTN only uses tensor descriptors on XPU")
+    _run_use_td_noncausal_tail_nan_case(causal_mode)
 
 
 @triton.jit
