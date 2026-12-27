@@ -564,16 +564,19 @@ steps:
   timeout_in_minutes: 20
   device: h200_35gb
   source_file_dependencies:
-  - vllm/models/deepseek_v32/nvidia/glm53_decode/
+  - vllm/models/deepseek_v32/nvidia/
+  - vllm/models/dots3_note/
   - vllm/models/glm5next/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/model_loader/reload/
   - tests/models/deepseek_v32/test_glm53_decode_kernels.py
+  - tests/models/dots3_note/
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/glm5next
+    - pytest -v -s tests/models/dots3_note
     - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m 'not distributed'
   mirror:
     amd:
