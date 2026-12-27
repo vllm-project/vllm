@@ -3655,9 +3655,12 @@ class TestPeerReplacement:
     def test_expired_send_lease_reaped_per_step(self):
         """Leases are reaped in start_load_kv(), not by (possibly polled)
         get_transfer_results(), which reports them next."""
-        self.worker._reqs_to_process.add("sent")
-        self.worker._reqs_to_send["sent"] = time.perf_counter() - 1
+        self.worker._reqs_to_process.update(("sent", "renewed"))
+        expired = time.perf_counter() - 1
+        self.worker._reqs_to_send.update(sent=expired, renewed=expired)
         assert not self.worker.get_transfer_results().finished_sending
+        # A heartbeat that arrived before the step renews its lease first.
+        self.transport.get_new_notifs.return_value = {"d": [b"HB:renewed"]}
         self.worker.start_load_kv(NixlConnectorMetadata())
         assert self.worker.get_transfer_results().finished_sending == {"sent"}
         assert not self.worker.get_transfer_results().finished_sending
