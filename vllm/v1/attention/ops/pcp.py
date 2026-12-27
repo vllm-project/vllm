@@ -65,6 +65,12 @@ def zigzag_partition(
         padded_lens = -(-query_lens // num_chunks) * num_chunks
 
     ranks = np.arange(world)[:, None, None]
+    if keep_empty_heads:
+        # Rotate unit-width heads by the preceding short prefill tokens.
+        # Requests that fill all heads keep their original rank assignment.
+        short = np.where(query_lens < world, query_lens, 0)
+        shift = np.cumsum(short, axis=0) - short
+        ranks = np.where(short, (ranks - shift) % world, ranks)
     chunks = np.concatenate((ranks, num_chunks - 1 - ranks), axis=-1)
     starts = np.minimum(chunks * padded_lens // num_chunks, query_lens)
     ends = np.minimum((chunks + 1) * padded_lens // num_chunks, query_lens)

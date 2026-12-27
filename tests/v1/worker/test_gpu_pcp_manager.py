@@ -848,6 +848,28 @@ def test_split_prefill_rows_repeat_the_request_and_its_full_extent():
     assert extents.tolist() == [164, 164, 3, 3]
 
 
+@pytest.mark.parametrize("lengths", [[1] * 128, [1, 2, 3, 1, 1], [3, 3, 3]])
+def test_dcp_balances_short_prefill_tokens(lengths):
+    manager = PCPManager(
+        pcp_world_size=4,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        dcp_world_size=4,
+    )
+    scheduled = np.array(lengths, dtype=np.int32)
+    prefilling = np.ones(len(lengths), dtype=np.bool_)
+    total = sum(lengths)
+    assert manager.get_num_tokens_for_dispatch(scheduled, prefilling) == -(-total // 4)
+
+    starts = np.cumsum([0, *lengths[:-1]])
+    for rank, chunks in enumerate(manager._partition_queries(scheduled, prefilling)):
+        # One KV row per request, including those owned by other ranks.
+        assert [req for req, _, _ in chunks] == list(range(len(lengths)))
+        tokens = [starts[req] + offset for req, offset, size in chunks if size]
+        assert tokens == list(range(rank, total, 4))
+
+
 @pytest.mark.parametrize("pcp_world_size", [2, 4, 8])
 @pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9, 13, 17, 33, 49])
 def test_dcp_shards_short_prefills(pcp_world_size, query_len):
@@ -899,22 +921,23 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
 
 
 @pytest.mark.parametrize(
-    ("total", "rank", "decode_first", "query_lens", "seq_lens"),
+    ("total", "world", "rank", "decode_first", "query_lens", "seq_lens"),
     [
-        (2, 1, False, [0, 0], [1, 1]),  # entirely idle
-        (2, 1, True, [1, 0], [1, 1]),  # decode plus a KV-only prefill
-        (3, 1, False, [0, 1], [1, 2]),  # leading empty head
-        (6, 0, False, [1, 1], [1, 1]),  # empty tails are omitted
+        (2, 4, 2, False, [0, 0], [1, 1]),  # entirely idle
+        (2, 2, 1, False, [0, 1], [1, 1]),  # rotated second request
+        (2, 2, 1, True, [1, 0], [1, 1]),  # decode plus a KV-only prefill
+        (3, 2, 1, False, [0, 1], [1, 2]),  # leading empty head
+        (6, 2, 0, False, [1, 1], [1, 1]),  # empty tails are omitted
     ],
 )
-def test_dcp_empty_prefill_rows(total, rank, decode_first, query_lens, seq_lens):
+def test_dcp_empty_prefill_rows(total, world, rank, decode_first, query_lens, seq_lens):
     device = torch.device("cpu")
     manager = PCPManager(
-        pcp_world_size=2,
+        pcp_world_size=world,
         pcp_rank=rank,
         device=device,
         shard_decode_requests=False,
-        dcp_world_size=2,
+        dcp_world_size=world,
         max_num_reqs=2,
         max_num_tokens=8,
     )
@@ -936,7 +959,7 @@ def test_dcp_empty_prefill_rows(total, rank, decode_first, query_lens, seq_lens)
     assert local.pcp.dcp_local_seq_lens_cpu_upper_bound.tolist() == (
         get_dcp_local_seq_lens(
             torch.from_numpy(local.pcp.global_seq_lens_cpu_upper_bound_np),
-            2,
+            world,
             0,
             manager.cp_interleave,
         ).tolist()
