@@ -180,6 +180,7 @@ def _worker(
     worker.block_size = BLOCK_SIZE
     worker.use_mla = True
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker.model_config = SimpleNamespace(
         get_total_num_kv_heads=lambda: 1,
         get_head_size=lambda: 576,
@@ -537,6 +538,7 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker.world_size = 1 if is_producer else 2
     worker.use_mla = True
     worker._has_mamba = False
+    worker._num_mamba_transfer_groups = 0
     worker._single_kv_cache_group = True
     worker.layer_to_spec = {f"mla{i}": SPECS["latent"] for i in range(4)}
     worker._transfer_layer_names = set(worker.layer_to_spec)
@@ -748,6 +750,7 @@ def test_fan_in_dropping_gqa_heads_is_refused_at_the_handshake(monkeypatch):
 def test_unconnected_fan_in_writer_tells_the_owning_rank_how_many_write():
     worker = _handshake_worker(True, _refuse)
     worker.tp_rank, worker.world_size, worker._has_mamba = 1, 2, True
+    worker._num_mamba_transfer_groups = 1
     worker._is_mamba_layer = lambda layer_name: True  # type: ignore[method-assign]
     wrapper = _wrapper()
     sent = []
