@@ -199,7 +199,7 @@ When a request is finished, we free all its blocks if no other requests are usin
 
 ![Free queue after a request is freed](../assets/design/prefix_caching/free.png)
 
-This order applies to cached blocks, i.e., blocks with a hash. A freed block without a hash, typically the last block of a request, which is not full, can never be hit by another request. It is added to the head of the free queue instead, so that it is reused before any cached block is evicted. A cached block is also added to the head when `free_blocks` is called with `evict_first=True`, which is for blocks whose contents another tier already holds.
+This order applies to cached blocks, i.e., blocks with a hash. A freed block without a hash, typically the last block of a request, which is not full, can never be hit by another request. It is added to the head of the free queue instead, so that it is reused before any cached block is evicted.
 
 ### Eviction (LRU)
 
@@ -233,6 +233,6 @@ In this example, we assume the block size is 4 (each block can cache 4 tokens), 
 
 ![Example Time 5](../assets/design/prefix_caching/example-time-6.png)
 
-**Time 6: Request 2 comes in with the 29 prompt tokens, where the first 12 tokens are the same as request 0\.** Note that even the block order in the free queue was `6 - 4 - 7 - 8 - 9 - 3 - 2 - 5 - 1 - 0`, the cache hit blocks (i.e., 0, 1, 2) are touched and removed from the queue before allocation, so the free queue becomes `6 - 4 - 7 - 8 - 9 - 3 - 5`. As a result, the allocated blocks are 0 (cached), 1 (cached), 2 (cached), 6, 4, 7, 8, 9. Blocks 6 and 4 have no hash and are reused first, so no cached block is evicted. If the request needed one more block, block 3, the new head of the free queue, would be evicted.
+**Time 6: Request 2 comes in with the 29 prompt tokens, where the first 12 tokens are the same as request 0\.** Note that even the block order in the free queue was `6 - 4 - 7 - 8 - 9 - 3 - 2 - 5 - 1 - 0`, the cache hit blocks (i.e., 0, 1, 2) are touched and removed from the queue before allocation, so the free queue becomes `6 - 4 - 7 - 8 - 9 - 3 - 5`. As a result, the new blocks 6, 4, 7, 8 and 9 are popped from the head of the free queue and sorted by block ID, so the allocated blocks are 0 (cached), 1 (cached), 2 (cached), 4, 6, 7, 8, 9. Blocks 6 and 4 have no hash and are reused first, so no cached block is evicted. If the request needed one more block, block 3, the new head of the free queue, would be evicted.
 
 ![Example Time 6](../assets/design/prefix_caching/example-time-7.png)
