@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.attention.utils import create_vllm_config
+from tests.v1.attention.utils import (
+    BatchSpec,
+    create_common_attn_metadata,
+    create_vllm_config,
+)
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.distributed import get_dcp_group
@@ -820,14 +824,60 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
         # A missing head for one request and a missing tail for another
         # must not change the gather plan or the query budget.
         for ids, lengths in [([0, 1, 1], [1, 1, 1]), ([0, 1], [0, 1])]:
-            chunks = builder._split_pcp_dcp_prefill_chunks(
-                np.array(ids),
-                np.full(len(ids), context // dcp),
-                torch.tensor(lengths),
-                max_logits_bytes=10**15,
-                request_offset=0,
-            )
-            assert chunks == [(slice(0, len(ids)), slice(0, 4))]
+            # The tight budget fits one logits row per sub-chunk. Even an
+            # empty head must reserve two query slices on the dense path.
+            for budget in (10**15, context * 4):
+                chunks = builder._split_pcp_dcp_prefill_chunks(
+                    np.array(ids),
+                    np.full(len(ids), context // dcp),
+                    torch.tensor(lengths),
+                    max_logits_bytes=budget,
+                    request_offset=0,
+                )
+                if eligible or budget == 10**15:
+                    assert chunks == [(slice(0, len(ids)), slice(0, 4))]
+                else:
+                    assert chunks == [
+                        (rows, query)
+                        for rows in (slice(0, 1), slice(1, len(ids)))
+                        for query in (slice(0, 1), slice(1, 2))
+                    ]
+
+
+@requires_accelerator
+@pytest.mark.parametrize("num_decodes", [0, 1])
+def test_pcp_dcp_indexer_gathers_without_prefill_queries(dist_init, num_decodes):
+    device = torch.device(DEVICE_TYPE)
+    config = create_vllm_config(
+        max_model_len=1024,
+        hf_config_override=dict(index_n_heads=32, index_head_dim=128, index_topk=2048),
+    )
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    spec = MLAAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    builder = DeepseekV32IndexerMetadataBuilder(
+        spec, ["dummy"], config, device, block_table_width=4
+    )
+    common = create_common_attn_metadata(
+        BatchSpec([16] * (num_decodes + 1), [1] * num_decodes + [0]),
+        spec.block_size,
+        device,
+    )
+    common.pcp_partitioned = True
+    common.is_prefilling = torch.tensor([False] * num_decodes + [True])
+    common.dcp_local_seq_lens_cpu_upper_bound = torch.full(
+        (common.num_reqs,), 8, dtype=torch.int32
+    )
+    common.dcp_local_seq_lens = common.dcp_local_seq_lens_cpu_upper_bound.to(device)
+    metadata = builder.build(0, common)
+    assert metadata.num_decodes == num_decodes
+    assert metadata.num_prefills == 1 and metadata.prefill is not None
+    (chunk,) = metadata.prefill.chunks
+    assert chunk.token_start == chunk.token_end == num_decodes
+    assert not chunk.skip_kv_gather
+    assert chunk.local_total_seq_lens == 8 and chunk.total_seq_lens == 16
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():

@@ -1658,12 +1658,19 @@ def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
     )
     # First collect shards with no local prefill queries. The second pass
     # must be able to attend over those same shards with real queries.
-    chunk.tokens = slice(num_decodes, num_decodes)
     for rank in range(world):
         impl.dcp_rank = rank
-        impl.forward_mqa(q[:num_decodes], caches[rank], metadata, layer)
+        # Rank 0 has no queries at all. Its BF16 input must bypass FP8
+        # quantization, but its KV shard must still reach the other ranks.
+        count = num_decodes if rank else 0
+        metadata.num_decodes = metadata.num_decode_tokens = count
+        chunk.tokens = slice(count, count)
+        queries = q[:count] if count else q[:0].bfloat16()
+        out, _ = impl.forward_mqa(queries, caches[rank], metadata, layer)
+        assert out.shape[0] == count
     assert len(shards) == world
 
+    metadata.num_decodes = metadata.num_decode_tokens = num_decodes
     chunk.tokens = slice(num_decodes, n)
     outs, lses = [], []
     for rank in range(world):

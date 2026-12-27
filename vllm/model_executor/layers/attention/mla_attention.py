@@ -722,6 +722,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
+        pcp_dcp = self.use_pcp and self.impl.dcp_world_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -729,7 +730,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
         self.prefill_backend: MLAPrefillBackend | None
-        if self.impl.is_sparse and not (
+        if self.impl.is_sparse and pcp_dcp:
+            # PCP+DCP always uses sparse MQA. MHA planners may reject a
+            # batch mixing KV-only rows with active prefill queries.
+            self.prefill_backend = None
+        elif self.impl.is_sparse and not (
             self.impl.supports_dense_mha_prefill and self.supports_dense_mha_prefill
         ):
             logger.warning_once(
@@ -797,7 +802,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
                     _COMPUTE_PREFILL_METADATA_KERNEL.register_warmup()
 
-        if self.use_pcp and self.impl.dcp_world_size > 1 and not self.supports_pcp_dcp:
+        if pcp_dcp and not self.supports_pcp_dcp:
             raise NotImplementedError(
                 f"{type(self).__name__} does not support PCP+DCP."
             )
