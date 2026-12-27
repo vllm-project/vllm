@@ -2553,32 +2553,54 @@ class MambaManager(SingleTypeKVCacheManager):
                 )
                 num_external_blocks = num_hit_blocks - num_local_blocks
             num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
-            if num_table_new_blocks > 0:
-                table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
-                num_table_new_blocks = min(num_table_new_blocks, table_cap)
-
             has_partial_hit = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
                 )
                 or request_id in self._partial_hit_reqs
             )
+            checkpoint_end = (
+                min(num_tokens, prefill_end)
+                if apply_admission_cap and prefill_end > 0
+                else num_tokens
+            )
             checkpoint_position = self._select_prefill_checkpoint(
                 total_computed_tokens,
-                num_tokens,
+                checkpoint_end,
                 prefill_end,
                 num_prompt_tokens,
                 retention_interval,
             )
-            num_new_blocks = (
-                num_table_new_blocks
-                + int(has_partial_hit)
-                + int(checkpoint_position > 0)
-            )
+            detached_blocks = int(has_partial_hit) + int(checkpoint_position > 0)
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
+            if apply_admission_cap:
+                decode_hold = int(
+                    self.keep_decode_resume_state
+                    and self.scheduler_block_size > self.block_size
+                )
+                table_cap = 2 + decode_hold + self.num_speculative_blocks
+                recyclable_held = sum(
+                    not blk.is_null and blk.ref_cnt == 1 for blk in req_blocks
+                )
+                table_draw = min(
+                    num_table_new_blocks
+                    + num_external_blocks
+                    + num_evictable_computed_blocks,
+                    max(table_cap - recyclable_held, 0),
+                )
+                return table_draw + detached_blocks
+
+            if num_table_new_blocks > 0:
+                table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
+                num_table_new_blocks = min(num_table_new_blocks, table_cap)
+            return (
+                num_table_new_blocks
+                + detached_blocks
+                + num_external_blocks
+                + num_evictable_computed_blocks
+            )
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int

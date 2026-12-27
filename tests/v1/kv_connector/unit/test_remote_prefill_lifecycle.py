@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
+    DraftTokenIds,
     KVConnectorOutput,
     ModelRunnerOutput,
 )
@@ -1313,7 +1314,7 @@ def test_async_load_reserves_blocks_for_promotion_margin(
 
 @pytest.mark.parametrize(
     ("enable_prefix_caching", "mamba_block_size", "num_blocks"),
-    [(False, 128, 18), (True, 16, 18)],
+    [(False, 128, 18), (True, 16, 20)],
     ids=["no_prefix_caching", "prefix_caching"],
 )
 def test_async_load_does_not_double_reserve_mamba_spec_blocks(
@@ -1379,6 +1380,108 @@ def test_async_load_does_not_double_reserve_mamba_spec_blocks(
     for req in reqs:
         assert req.status == RequestStatus.RUNNING
         assert output.num_scheduled_tokens[req.request_id] > 0
+
+
+def test_async_load_reserves_mamba_first_spec_decode_step():
+    """Parked Mamba reservation includes the first spec decode step's target
+    tokens, holding a second load back when the pool lacks its Mamba block."""
+    block_size = 16
+    num_spec_tokens = 3
+    num_blocks = 19  # 18 usable: 1 short of running both loads' first decode step.
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_model_len=128,
+        num_speculative_tokens=num_spec_tokens,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    kv_cache_config = make_kv_cache_config(
+        block_size,
+        mamba_enabled=True,
+        num_blocks=num_blocks,
+        enable_prefix_caching=True,
+    )
+    groups = kv_cache_config.kv_cache_groups
+    groups[-1] = replace(
+        groups[-1],
+        manager_config=groups[-1].manager_config.replace_params(
+            num_speculative_blocks=num_spec_tokens
+        ),
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=num_blocks,
+        kv_cache_config=kv_cache_config,
+        hash_block_size=block_size,
+    )
+    # 62 + 1 + 3 = 66 (> 64) and 46 + 1 + 3 = 50 (> 48) cross into a new block
+    # only when the first spec decode step's target tokens are counted.
+    reqs = [
+        create_request(
+            request_id=i,
+            block_size=block_size,
+            num_tokens=num_tokens,
+            do_remote_prefill=True,
+            max_tokens=2,
+        )
+        for i, num_tokens in enumerate((62, 46), 1)
+    ]
+    for req in reqs:
+        scheduler.add_request(req)
+
+    def matched(request, num_computed_tokens, *_args, **_kwargs):
+        ext = request.num_prompt_tokens - 1 - num_computed_tokens
+        return (ext, True) if ext > 0 else (0, False)
+
+    loaded: set[str] = set()
+    draft = [0] * num_spec_tokens
+    with patch.object(
+        scheduler.connector, "get_num_new_matched_tokens", side_effect=matched
+    ):
+        output = scheduler.schedule()
+        assert scheduler._parked_reservations[reqs[0]] == 2
+        assert [r.status for r in reqs] == [
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+            RequestStatus.WAITING,
+        ]
+        for _ in range(15):
+            req_ids = list(output.num_scheduled_tokens)
+            started = {
+                req.request_id
+                for req in reqs
+                if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            } - loaded
+            loaded |= started
+            sampled = [
+                [0]
+                if scheduler.requests[rid].num_computed_tokens
+                >= scheduler.requests[rid].num_tokens
+                else []
+                for rid in req_ids
+            ]
+            scheduler.update_from_output(
+                output,
+                ModelRunnerOutput(
+                    req_ids=req_ids,
+                    sampled_token_ids=sampled,
+                    kv_connector_output=(
+                        KVConnectorOutput(finished_recving=started) if started else None
+                    ),
+                ),
+            )
+            live = [
+                rid
+                for rid, s in zip(req_ids, sampled)
+                if s and rid in scheduler.requests
+            ]
+            if live:
+                scheduler.update_draft_token_ids(
+                    DraftTokenIds(live, [draft.copy() for _ in live])
+                )
+            if all(req.is_finished() for req in reqs):
+                break
+            output = scheduler.schedule()
+
+    assert all(req.is_finished() and req.num_preemptions == 0 for req in reqs)
 
 
 def test_deferred_lookup_does_not_block_parked_load():

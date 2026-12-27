@@ -319,10 +319,16 @@ class KVCacheManager:
         return self.coordinator.group_block_sizes
 
     def get_request_remaining_blocks(
-        self, request: Request, num_extra_tokens: int = 0
+        self,
+        request: Request,
+        num_extra_tokens: int = 0,
+        num_extra_main_tokens: int | None = None,
     ) -> int:
         """Return blocks `request` still needs to hold its full sequence plus
-        `num_extra_tokens`, within max_model_len."""
+        `num_extra_tokens` (`num_extra_main_tokens` for target-only groups),
+        within `max_model_len`."""
+        if num_extra_main_tokens is None:
+            num_extra_main_tokens = num_extra_tokens
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
@@ -331,7 +337,9 @@ class KVCacheManager:
             num_encoder_tokens=0,
             total_computed_tokens=request.num_computed_tokens,
             num_local_computed_tokens=request.num_computed_tokens,
-            num_tokens_main_model=full_num_tokens,
+            num_tokens_main_model=min(
+                full_num_tokens + num_extra_main_tokens, self.max_model_len
+            ),
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
             num_prompt_tokens=request.num_prompt_tokens,
@@ -609,6 +617,7 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        num_decode_step_main_tokens: int | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -644,6 +653,8 @@ class KVCacheManager:
                 written by an async load and must not be zeroed concurrently.
             num_decode_step_tokens: Slots the first decode step adds past the
                 full sequence (1 + spec + lookahead tokens with spec decoding).
+            num_decode_step_main_tokens: Target-model portion of
+                `num_decode_step_tokens` (excluding drafter lookahead tokens).
 
         Blocks layout:
         ```
@@ -761,6 +772,11 @@ class KVCacheManager:
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
+            decode_main_tokens = (
+                num_decode_step_tokens
+                if num_decode_step_main_tokens is None
+                else num_decode_step_main_tokens
+            )
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
@@ -771,7 +787,9 @@ class KVCacheManager:
                 num_encoder_tokens=num_encoder_tokens,
                 total_computed_tokens=total_computed_tokens,
                 num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
+                num_tokens_main_model=min(
+                    full_num_tokens + decode_main_tokens, self.max_model_len
+                ),
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
