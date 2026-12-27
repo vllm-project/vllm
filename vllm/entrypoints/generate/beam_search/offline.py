@@ -3,7 +3,8 @@
 
 import itertools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from operator import itemgetter
 
 import torch
 from tqdm import tqdm
@@ -21,6 +22,7 @@ from vllm.sampling_params import (
 from vllm.tokenizers import TokenizerLike
 from vllm.v1.structured_output.backend_types import StructuredOutputBackend
 from vllm.v1.structured_output.request import get_structured_output_key
+from vllm.v1.structured_output.utils import allocate_token_bitmask
 
 from .utils import (
     BeamSearchInstance,
@@ -28,6 +30,7 @@ from .utils import (
     BeamSearchSequence,
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
+    get_beam_search_score,
 )
 
 logger = init_logger(__name__)
@@ -111,7 +114,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
 
         # generate 2 * beam_width candidates at each step
         # following the huggingface transformers implementation
-        # at https://github.com/huggingface/transformers/blob/e15687fffe5c9d20598a19aeab721ae0a7580f8a/src/transformers/generation/beam_search.py#L534 # noqa
+        # at https://github.com/huggingface/transformers/blob/e15687fffe5c9d20598a19aeab721ae0a7580f8a/src/transformers/generation/beam_search.py#L534
         base_sampling_params = SamplingParams(
             logprobs=2 * beam_width,
             max_tokens=1,
@@ -183,11 +186,17 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                         eos_token_ids=eos_token_ids,
                         ignore_eos=ignore_eos,
                         beam_width=beam_width,
-                        sort_beams_key=sort_beams_key,
+                        length_penalty=length_penalty,
                         structured_output_backend=structured_output_backend,
                         structured_output_key=structured_output_key,
                         structured_output_bitmask=structured_output_bitmask,
                     )
+                    # Finished hypotheses keep their scores. Only the best
+                    # beam_width per prompt can appear in the final output.
+                    for instance in instances_batch:
+                        if len(instance.completed) > beam_width:
+                            instance.completed.sort(key=sort_beams_key, reverse=True)
+                            del instance.completed[beam_width:]
                     if should_stop:
                         break
         finally:
@@ -218,7 +227,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         eos_token_ids: set[int],
         ignore_eos: bool,
         beam_width: int,
-        sort_beams_key: Callable,
+        length_penalty: float,
         structured_output_backend: StructuredOutputBackend | None,
         structured_output_key: tuple | None,
         structured_output_bitmask: torch.Tensor | None,
@@ -331,7 +340,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 instance.beams = []
                 continue
 
-            instance_new_beams = []
+            candidates = []
             for i in range(start, end):
                 current_beam = all_beams[i]
                 result = output[i]
@@ -357,25 +366,23 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                     for token_id, logprob_obj in logprobs.items():
                         if allowed is not None and token_id not in allowed:
                             continue
-                        new_beam = BeamSearchSequence(
-                            current_beam.orig_prompt,
-                            tokens=current_beam.tokens + [token_id],
-                            logprobs=current_beam.logprobs + [logprobs],
-                            lora_request=current_beam.lora_request,
-                            cum_logprob=current_beam.cum_logprob + logprob_obj.logprob,
-                        )
-
                         if token_id in eos_token_ids and not ignore_eos:
-                            instance.completed.append(new_beam)
+                            instance.completed.append(
+                                current_beam.append_token(token_id, logprobs)
+                            )
                         else:
-                            instance_new_beams.append(new_beam)
-            sorted_beams = sorted(
-                instance_new_beams,
-                key=sort_beams_key,
-                reverse=True,
-            )
+                            score = get_beam_search_score(
+                                len(current_beam.logprobs) + 1,
+                                current_beam.cum_logprob + logprob_obj.logprob,
+                                length_penalty,
+                            )
+                            candidates.append((score, current_beam, token_id, logprobs))
+
+            # Copy token and logprob histories only for beams that survive pruning.
+            candidates.sort(key=itemgetter(0), reverse=True)
             instance.beams = []
-            for beam in sorted_beams[:beam_width]:
+            for _, parent, token_id, logprobs in candidates[:beam_width]:
+                beam = parent.append_token(token_id, logprobs)
                 if len(beam.tokens) >= self.model_config.max_model_len:
                     beam.finish_reason = "length"
                     instance.completed.append(beam)
@@ -436,21 +443,11 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 tokenizer=tokenizer,
                 vocab_size=vocab_size,
             )
-        elif backend_name == "lm-format-enforcer":
-            from vllm.v1.structured_output.backend_lm_format_enforcer import (
-                LMFormatEnforcerBackend,
-            )
-
-            backend = LMFormatEnforcerBackend(
-                vllm_config=vllm_config,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-            )
         else:
             raise ValueError(f"Unsupported structured output backend: {backend_name}")
 
         structured_output_key = get_structured_output_key(structured_outputs)
-        bitmask = backend.allocate_token_bitmask(1)
+        bitmask = allocate_token_bitmask(1, vocab_size)
 
         return backend, structured_output_key, bitmask
 

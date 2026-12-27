@@ -3,13 +3,18 @@
 
 import atexit
 import gc
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 
-from vllm.device_allocator import DEFERRABLE_TAGS, AllocationData, HandleType
+from vllm.device_allocator import (
+    DEFERRABLE_TAGS,
+    AllocationData,
+    HandleType,
+    discardable_allocations,
+)
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -96,7 +101,7 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
 def use_memory_pool_with_allocator(
     python_malloc_fn: Callable[[HandleType], None],
     python_free_func: Callable[[int], HandleType],
-) -> Iterator[tuple[Any, Any]]:
+) -> Generator[tuple[Any, Any]]:
     mem_mod = _xpu_memory_module()
     if not _supports_xpu_mem_pool(mem_mod):
         raise RuntimeError(
@@ -166,7 +171,11 @@ class XpuMemAllocator:
         logger.debug("Freed %s bytes for %s at %s", data.handle[1], data.tag, ptr)
         return data.handle
 
-    def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None:
+    def sleep(
+        self,
+        offload_tags: tuple[str, ...] | str | None = None,
+        discardable: Collection[int] = (),
+    ) -> None:
         if offload_tags is None:
             offload_tags = (XpuMemAllocator.default_tag,)
         elif isinstance(offload_tags, str):
@@ -177,15 +186,14 @@ class XpuMemAllocator:
         total_bytes = 0
         backup_bytes = 0
         has_policy_conflict = False
+        discarded = discardable_allocations(self.allocator_and_pools, discardable)
 
         for ptr, data in self.pointer_to_data.items():
+            offload = data.tag in offload_tags and ptr not in discarded
             if data.is_asleep:
-                requests_offload = data.tag in offload_tags
-                was_offloaded = data.cpu_backup_tensor is not None
-                if requests_offload != was_offloaded:
+                if offload != (data.cpu_backup_tensor is not None):
                     has_policy_conflict = True
                 continue
-            offload = data.tag in offload_tags
             total_bytes += data.handle[1]
             if offload:
                 backup_bytes += data.handle[1]
@@ -214,19 +222,23 @@ class XpuMemAllocator:
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
         device, size_in_bytes, _, _ = data.handle
         if offload:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = torch.empty(
-                    size_in_bytes,
-                    dtype=torch.uint8,
-                    device="cpu",
-                    pin_memory=PIN_MEMORY,
+            if not data.needs_restore:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = torch.empty(
+                        size_in_bytes,
+                        dtype=torch.uint8,
+                        device="cpu",
+                        pin_memory=PIN_MEMORY,
+                    )
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                _xpu_memcpy_sync(
+                    cpu_ptr, ptr, size_in_bytes, MEMCPY_DEVICE_TO_HOST, device
                 )
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            _xpu_memcpy_sync(cpu_ptr, ptr, size_in_bytes, MEMCPY_DEVICE_TO_HOST, device)
         else:
             data.cpu_backup_tensor = None
         unmap_and_release(data.handle)
         data.is_asleep = True
+        data.needs_restore = False
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
@@ -259,8 +271,10 @@ class XpuMemAllocator:
             )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        for ptr, data in self.pointer_to_data.items():
-            if not data.is_asleep:
+        for ptr, data in list(self.pointer_to_data.items()):
+            if ptr not in self.pointer_to_data:
+                continue
+            if not (data.is_asleep or data.needs_restore):
                 continue
             if (
                 tags is not None
@@ -268,21 +282,20 @@ class XpuMemAllocator:
                 and data.tag in DEFERRABLE_TAGS
             ):
                 continue
-            create_and_allocate(data.handle)
-            data.is_asleep = False
-
-            cpu_backup_tensor = data.cpu_backup_tensor
-            if cpu_backup_tensor is None:
-                continue
-
-            device, size_in_bytes, _, _ = data.handle
-            _xpu_memcpy_sync(
-                ptr,
-                cpu_backup_tensor.data_ptr(),
-                size_in_bytes,
-                MEMCPY_HOST_TO_DEVICE,
-                device,
-            )
+            if data.is_asleep:
+                create_and_allocate(data.handle)
+                data.is_asleep = False
+                data.needs_restore = True
+            if data.cpu_backup_tensor is not None:
+                device, size_in_bytes, _, _ = data.handle
+                _xpu_memcpy_sync(
+                    ptr,
+                    data.cpu_backup_tensor.data_ptr(),
+                    size_in_bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                    device,
+                )
+            data.needs_restore = False
 
     def release_pools(self) -> None:
         """Release pools, retaining allocators until their allocations are freed."""

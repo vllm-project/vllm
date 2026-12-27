@@ -2,31 +2,37 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A QuantizedActivation is a pre-quantized activation produced by a fused kernel
 and consumed directly by a linear layer, letting the layer skip its own input
-quantization. A linear advertises the key its kernel can consume via
-expose_input_quant_key; the kernel validates and reads the activation via
-as_quantized_activation. Producers query the effective capability through
-get_input_quant_key, which hides the key when another consumer branch needs the
-original activation.
+quantization. A linear advertises the key (and block-scale layout) its kernel
+can consume via expose_input_quant_key; the kernel validates and reads the
+activation via as_quantized_activation. Producers query the effective
+capability through get_input_quant_key, which hides the key when another
+consumer branch needs the original activation, or when the producer does not
+write the scale layout the kernel reads.
 """
 
+import math
 from dataclasses import dataclass, replace
 
 import torch
 
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    ScaleLayout,
+)
 
 
-@dataclass
+@dataclass(slots=True)
 class QuantizedActivation:
     """A quantized activation paired with its scale and original metadata.
 
     The quant_key describes how data and scale are to be interpreted (dtype,
-    scale granularity, value packing). Details the key does not capture, such
-    as blockscale layout or activation padding, must follow the consumer
+    scale granularity, value packing); scale_layout how block scales are laid
+    out in memory, None meaning the consumer kernel's convention. Details
+    neither captures, such as activation padding, must follow the consumer
     kernel's convention.
 
-    TODO(mgoin): Encode layout and padding requirements in the contract so
-    producers can match consumer kernels without relying on convention.
+    TODO(mgoin): Name every block-scale layout (e.g. 128x4 swizzled) so None
+    only means "no block scales", and encode padding requirements.
     """
 
     data: torch.Tensor
@@ -34,6 +40,23 @@ class QuantizedActivation:
     orig_dtype: torch.dtype
     orig_shape: torch.Size
     quant_key: QuantKey
+    scale_layout: ScaleLayout | None = None
+
+    def flatten(self) -> "QuantizedActivation":
+        """Return a view with all leading dimensions collapsed into one.
+
+        Scales with one entry per token (per-token or per-group) are flattened
+        with the data; per-tensor and pre-flattened (e.g. swizzled) scales are
+        kept as they are.
+        """
+        data, scale = self.data, self.scale
+        if data.ndim > 2:
+            if scale.ndim == data.ndim:
+                scale = scale.view(-1, scale.shape[-1])
+            data = data.view(-1, data.shape[-1])
+        *lead, hidden = self.orig_shape
+        orig_shape = torch.Size((math.prod(lead), hidden))
+        return replace(self, data=data, scale=scale, orig_shape=orig_shape)
 
     def weak_ref(self) -> "QuantizedActivation":
         """Return a copy with non-owning tensor references for CUDA graph replay."""
@@ -47,7 +70,7 @@ class QuantizedActivation:
 
 
 def expose_input_quant_key(layer: torch.nn.Module, kernel) -> None:
-    """Store the kernel's pre-quantized input key on the layer, if any.
+    """Store the kernel's pre-quantized input key and scale layout on the layer.
 
     This is the bridge from a kernel's input_quant_key() to the layer capability
     that fusion call sites read through get_input_quant_key. The raw key is left
@@ -60,23 +83,36 @@ def expose_input_quant_key(layer: torch.nn.Module, kernel) -> None:
     key = kernel.input_quant_key()
     if key is not None:
         layer._input_quant_key = key
+        layer._input_scale_layout = kernel.input_scale_layout()
 
 
-def get_input_quant_key(layer: torch.nn.Module) -> QuantKey | None:
-    """Return the pre-quantized input key the complete layer can consume."""
+def get_input_quant_key(
+    layer: torch.nn.Module, scale_layout: ScaleLayout | None = None
+) -> QuantKey | None:
+    """Return the pre-quantized input key the complete layer can consume, when
+    its kernel reads block scales laid out as `scale_layout`."""
     if getattr(layer, "requires_unquantized_input", False):
+        return None
+    if get_input_scale_layout(layer) != scale_layout:
         return None
     return getattr(layer, "_input_quant_key", None)
 
 
+def get_input_scale_layout(layer: torch.nn.Module) -> ScaleLayout | None:
+    """Return the block-scale layout the layer's kernel reads."""
+    return getattr(layer, "_input_scale_layout", None)
+
+
 def as_quantized_activation(
-    x: "torch.Tensor | QuantizedActivation", expected_key: QuantKey | None
+    x: "torch.Tensor | QuantizedActivation",
+    expected_key: QuantKey | None,
+    expected_layout: ScaleLayout | None = None,
 ) -> "QuantizedActivation | None":
     """Validate and narrow a pre-quantized activation for a consumer kernel.
 
-    Returns the QuantizedActivation when x is one whose key matches the
-    kernel's declared expected_key, and None when x is a plain tensor (the
-    caller quantizes in-kernel). Raises on a key mismatch so a wrongly routed
+    Returns the QuantizedActivation when x is one whose key and scale layout
+    match the kernel's declared ones, and None when x is a plain tensor (the
+    caller quantizes in-kernel). Raises on a mismatch so a wrongly routed
     activation fails loudly instead of being silently re-quantized.
     """
     if not isinstance(x, QuantizedActivation):
@@ -84,5 +120,9 @@ def as_quantized_activation(
     assert x.quant_key == expected_key, (
         f"QuantizedActivation key {x.quant_key} != consumer kernel "
         f"input_quant_key {expected_key}"
+    )
+    assert x.scale_layout == expected_layout, (
+        f"QuantizedActivation scale layout {x.scale_layout} != consumer kernel "
+        f"input_scale_layout {expected_layout}"
     )
     return x

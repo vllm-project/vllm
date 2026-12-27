@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.buffer_utils import (
     FusedStagedWriter,
@@ -14,8 +15,24 @@ from vllm.v1.worker.gpu.buffer_utils import (
 )
 
 
+def make_slot_mappings(
+    num_groups: int, num_tokens: int, device: torch.device
+) -> torch.Tensor:
+    """Allocate a [num_groups, num_tokens] int64 slot-mapping buffer.
+
+    Each group's row is handed to attention as its own tensor, and some
+    kernels assume an aligned base address (DeepSeek-V4's CuTe DSL compressor
+    requires 64 bytes). Pad the row stride so every row starts 128-byte
+    aligned whatever num_tokens is.
+    """
+    buffer = torch.zeros(
+        num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
+    )
+    return buffer[:, :num_tokens]
+
+
 class BlockTables:
-    # Set by the elastic EP warmup so KV writes land in the null block.
+    # Set by warmups so their KV writes land in the null block.
     redirect_writes_to_null_block = False
 
     def __init__(
@@ -52,10 +69,9 @@ class BlockTables:
         assert len(dcp_sharded) == self.num_kv_cache_groups
         self.dcp_sharded = torch.tensor(dcp_sharded, dtype=torch.bool, device=device)
         # Per group, how many tokens below a request's first scheduled position
-        # attention can still read (SlidingWindowSpec.num_retained_tokens);
-        # 0 disables it for the group. Under context parallelism a
-        # block-table column does not map to a contiguous token range, so the
-        # masking in gather_block_tables is disabled.
+        # attention can still read; 0 disables it for the group. Under context
+        # parallelism a block-table column does not map to a contiguous token
+        # range, so the masking in gather_block_tables is disabled.
         if sliding_window_reach is None or cp_size > 1:
             sliding_window_reach = [0] * self.num_kv_cache_groups
         assert len(sliding_window_reach) == self.num_kv_cache_groups
@@ -87,11 +103,8 @@ class BlockTables:
         ]
         self._num_dirty_rows = 0
 
-        self.slot_mappings = torch.zeros(
-            self.num_kv_cache_groups,
-            self.max_num_batched_tokens,
-            dtype=torch.int64,
-            device=self.device,
+        self.slot_mappings = make_slot_mappings(
+            self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
 
         self.init_block_table_layout_tensors()
@@ -125,7 +138,7 @@ class BlockTables:
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):
@@ -206,7 +219,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
-            BLOCK_SIZE=1024,  # type: ignore
+            BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
@@ -255,7 +268,7 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
-            TRITON_BLOCK_SIZE=1024,  # type: ignore
+            TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
 

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Generator
+from contextlib import contextmanager
 
 import torch
 from torch.distributed import ProcessGroup
@@ -101,8 +103,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
         )
-        from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+        from vllm.distributed.device_communicators.symm_mem import (
+            SymmMemAllGather,
+            SymmMemCommunicator,
+            uses_nccl_symm_mem_backend,
+        )
 
+        # Created by symm_mem_all_gather(), which routes all_gather through it.
+        self.symm_mem_gather: SymmMemAllGather | None = None
+        self._all_gather_via_symm_mem = False
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
@@ -119,15 +128,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
+        self.use_aiter_tp_all_gather: bool = False
 
         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
         config = get_current_vllm_config_or_none()
         register = config is None or not config.use_cumem_cudagraph_pool
 
+        # PyTorch's NCCL symmetric-memory backend rendezvouses through the
+        # group's NCCL communicator, so it needs the device group, not Gloo's.
+        symm_mem_group = (
+            self.device_group
+            if self.device_group is not None and uses_nccl_symm_mem_backend(self.device)
+            else None
+        )
         if use_torch_symm_mem and current_platform.is_cuda():
             self.symm_mem_comm = SymmMemCommunicator(
                 group=self.cpu_group,
                 device=self.device,
+                symm_mem_group=symm_mem_group,
             )
 
         if self.use_flashinfer_allreduce and self.world_size > 1:
@@ -163,6 +181,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
                 ),
                 register_graph_buffers=register,
+                symm_mem_group=symm_mem_group,
             )
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
@@ -187,6 +206,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.aiter_ar_comm = None
             else:
                 self.use_aiter_ag_rs = True
+        elif self.aiter_ar_comm is not None and self.world_size in (2, 4, 8):
+            from vllm.platforms.rocm import get_cdna_version
+
+            self.use_aiter_tp_all_gather = get_cdna_version() in (3, 4)
 
         if (
             use_custom_allreduce
@@ -260,6 +283,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     tcp_store_group,
                     device_group=self.device_group,
                 )
+            elif self.all2all_backend == "mooncake_ep":
+                from .mooncake_ep import MooncakeEPAll2AllManager
+
+                self.all2all_manager = MooncakeEPAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
             elif self.all2all_backend == "nixl_ep":
                 from .all2all import NixlEPAll2AllManager
 
@@ -308,7 +337,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
     def _log_all_reduce_backend_selection(self) -> None:
         """Log the all-reduce backends that are active for this group.
 
-        The dispatch chain in ``all_reduce`` tries backends in this order and
+        The dispatch chain in `all_reduce` tries backends in this order and
         falls through to the next one if the current backend rejects the
         input (size/dtype gates) or is disabled. The list of "enabled"
         backends below is the subset of potential backends that may be
@@ -381,6 +410,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    @property
+    def supports_sharded_sequential_sampling(self) -> bool:
+        return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+
     def all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
@@ -437,15 +470,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return out
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
-            # Integer sums are exact in any order and stay on RCCL.
+            # Integer sums are exact in any order and stay on NCCL/RCCL.
             from vllm.model_executor.determinism.batch_invariant import (
                 all_reduce_batch_invariant,
             )
 
-            return all_reduce_batch_invariant(input_, self.device_group)
+            return all_reduce_batch_invariant(
+                input_,
+                self.device_group,
+                pynccl_comm=self.pynccl_comm if current_platform.is_cuda() else None,
+            )
         symm_mem_comm = self.symm_mem_comm
         if symm_mem_comm is not None and symm_mem_comm.should_use_symm_mem(input_):
             out = symm_mem_comm.all_reduce(input_)
@@ -479,7 +516,33 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return None
         return ca_comm.custom_reduce_scatter(input_.contiguous())
 
+    @contextmanager
+    def symm_mem_all_gather(self, max_bytes: int) -> Generator[None]:
+        """Routes all_gather through symmetric memory inside the context, so the
+        all-gathers captured there launch no NCCL kernel, as a CUDA graph
+        conditional body requires. The first use allocates a buffer for max_bytes
+        of gathered output, collectively; later uses must fit in it."""
+        from vllm.distributed.device_communicators.symm_mem import SymmMemAllGather
+
+        if self.symm_mem_gather is None:
+            self.symm_mem_gather = SymmMemAllGather(
+                self.cpu_group, self.device, max_bytes
+            )
+        elif self.symm_mem_gather.max_bytes < max_bytes:
+            raise ValueError(
+                f"symm_mem_all_gather: {max_bytes} bytes requested, but the buffer "
+                f"holds {self.symm_mem_gather.max_bytes}."
+            )
+        previous, self._all_gather_via_symm_mem = self._all_gather_via_symm_mem, True
+        try:
+            yield
+        finally:
+            self._all_gather_via_symm_mem = previous
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        if self._all_gather_via_symm_mem:
+            assert self.symm_mem_gather is not None
+            return self.symm_mem_gather.all_gather(input_, dim)
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
         # enabled (mirrors reduce_scatter); otherwise fall back to the
         # PyNccl/base-class all-gather. Sequence parallelism's
@@ -499,6 +562,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # copy on every step. This is on the hot path for TP forward passes, so
         # keep ROCm on the base-class collective to avoid a decode regression.
         if current_platform.is_rocm():
+            out = self._maybe_aiter_all_gather(input_, dim)
+            if out is not None:
+                return out
             return super().all_gather(input_, dim)
 
         input_size = input_.size()
@@ -507,6 +573,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output_size, dtype=input_.dtype, device=input_.device
         )
         pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        if dim == 0:
+            # NCCL writes rank shards in the order needed for a dim-0 gather.
+            return output_tensor
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -515,10 +584,43 @@ class CudaCommunicator(DeviceCommunicatorBase):
             + input_size[dim + 1 :]
         )
 
+    def _maybe_aiter_all_gather(
+        self, input_: torch.Tensor, dim: int
+    ) -> torch.Tensor | None:
+        aiter_comm = self.aiter_ar_comm
+        if (
+            not self.use_aiter_tp_all_gather
+            or aiter_comm is None
+            or input_.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+            or input_.numel() == 0
+            or not input_.is_contiguous()
+            or not aiter_comm.should_custom_ag(input_)
+        ):
+            return None
+        input_size = input_.size()
+        if dim > 0:
+            row = input_size[dim:].numel()
+            if row * input_.element_size() % 16 != 0:
+                return None
+            input_ = input_.view(-1, row)
+        # While a graph is captured this reads the input in place, so the graph
+        # records no copy into the registered buffer; otherwise it is the
+        # copy-in all-gather.
+        output = aiter_comm.custom_all_gather(input_, dim=0 if dim == 0 else -1)
+        if output is None:
+            return None
+        return output.view(
+            input_size[:dim]
+            + (self.world_size * input_size[dim],)
+            + input_size[dim + 1 :]
+        )
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
-        assert pynccl_comm is not None
+        if pynccl_comm is None or pynccl_comm.disabled:
+            # Fall back when pynccl is unavailable, e.g. an old NCCL version.
+            return super().reduce_scatter(input_, dim)
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
@@ -533,14 +635,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
             from vllm.model_executor.determinism.batch_invariant import (
                 reduce_scatter_batch_invariant,
             )
 
-            output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
+            output = reduce_scatter_batch_invariant(
+                input_tensor,
+                self.device_group,
+                pynccl_comm=pynccl_comm if current_platform.is_cuda() else None,
+            )
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
         else:
@@ -689,9 +795,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         """Persistent, pre-registered NCCL symmetric-memory scratch buffer.
 
         Allocating a fresh symm tensor per collective pays the
-        ``nccl_symm_mem_context`` snapshot + window-registration scan on every
+        `nccl_symm_mem_context` snapshot + window-registration scan on every
         call (~0.5 ms/RS+AG pair, dwarfing the NVLS transfer itself). Instead,
-        each ``(role, shape[1:], dtype, device)`` keeps a geometric high-water
+        each `(role, shape[1:], dtype, device)` keeps a geometric high-water
         allocation and returns a leading slice. Superseded allocations remain
         referenced because a captured CUDA graph may still use their pointers;
         geometric growth bounds their total capacity to less than twice the
@@ -831,6 +937,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
+        # Under PyTorch's NCCL symmetric-memory backend this buffer is
+        # deregistered through the device group's NCCL communicator.
+        self.symm_mem_comm = None
+        self.symm_mem_gather = None
         if self.aiter_ar_comm is not None:
             self.aiter_ar_comm.close()
             self.aiter_ar_comm = None

@@ -21,6 +21,8 @@ _MXFP4_GROUP_SIZE = 32
 class FlashInferMxFp4LinearKernel(MxFp4LinearKernel):
     """MXFP4 W4A4 GEMM via FlashInfer CUTLASS (SM100+)."""
 
+    backend = "flashinfer_cutlass"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -34,6 +36,10 @@ class FlashInferMxFp4LinearKernel(MxFp4LinearKernel):
         if config.activation_quant_key != kMxfp4Dynamic:
             return False, "only supports MXFP4 dynamic activation"
         return True, None
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         N, scale_K = layer.weight_scale.shape
