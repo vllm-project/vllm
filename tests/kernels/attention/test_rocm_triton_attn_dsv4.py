@@ -932,6 +932,9 @@ def test_aiter_sparse_prefill_opus_selection_rejects_incompatible_inputs() -> No
         torch.empty_like(narrow_q),
         on_gfx950=True,
     )
+    assert not _can_use_aiter_sparse_prefill_opus(
+        q.half(), kv.half(), attn_sink, output.half(), on_gfx950=True
+    )
 
 
 @pytest.mark.parametrize("with_sink", [True, False])
@@ -942,7 +945,7 @@ def test_sparse_attn_prefill_aiter_opus_routing(monkeypatch, with_sink: bool) ->
     kv = torch.empty(2, 1, HEAD_DIM, dtype=torch.bfloat16)
     indices = torch.tensor([[0], [1]], dtype=torch.int32)
     topk_length = torch.ones(2, dtype=torch.int32)
-    attn_sink = torch.empty(1, dtype=torch.float32) if with_sink else None
+    attn_sink = torch.zeros(1, dtype=torch.float32) if with_sink else None
     output = torch.empty_like(q)
     opus_calls = 0
 
@@ -953,12 +956,15 @@ def test_sparse_attn_prefill_aiter_opus_routing(monkeypatch, with_sink: bool) ->
         assert args[3].dtype == torch.int32
         assert args[5].numel() == 0
         assert torch.count_nonzero(args[6]) == 0
-        assert (args[7] is None) is not with_sink
+        if with_sink:
+            assert torch.equal(args[7], attn_sink)
+        else:
+            assert args[7].tolist() == pytest.approx([-1e30])
         out.zero_()
         return out
 
     monkeypatch.setattr(mod, "_can_use_aiter_sparse_prefill_opus", lambda *args: True)
-    monkeypatch.setattr(mod, "_get_aiter_sparse_prefill_opus", lambda **_: fake_opus)
+    monkeypatch.setattr(mod, "_get_aiter_sparse_prefill_opus", lambda: fake_opus)
     monkeypatch.setattr(
         mod,
         "build_ragged_indices_from_dense",
@@ -1013,7 +1019,7 @@ def test_sparse_attn_prefill_preserves_dense_triton_fallback(monkeypatch) -> Non
         return out
 
     monkeypatch.setattr(mod, "_can_use_aiter_sparse_prefill_opus", lambda *args: True)
-    monkeypatch.setattr(mod, "_get_aiter_sparse_prefill_opus", lambda **_: None)
+    monkeypatch.setattr(mod, "_get_aiter_sparse_prefill_opus", lambda: None)
     monkeypatch.setattr(mod, "_can_use_aiter_pa_prefill_sparse", lambda *args: False)
     monkeypatch.setattr(mod, "_rocm_sparse_attn_prefill_triton", fake_dense_fallback)
     monkeypatch.setattr(
@@ -1149,13 +1155,11 @@ def test_sparse_attn_prefill_routes_gfx942_pa_prefill_sparse(
 @pytest.mark.parametrize("with_sink", [True, False])
 @torch.inference_mode()
 def test_sparse_attn_prefill_ragged_aiter_opus(monkeypatch, with_sink: bool) -> None:
-    opus_mod = pytest.importorskip("aiter.ops.mla_sparse_prefill")
-    if not hasattr(opus_mod, "mla_sparse_prefill"):
-        pytest.skip("AITER < 0.1.28 has no mla_sparse_prefill")
+    opus_mod = pytest.importorskip("aiter.ops.pa_sparse_prefill_opus")
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
 
     monkeypatch.setattr(
-        mod, "_get_aiter_sparse_prefill_opus", lambda **_: opus_mod.mla_sparse_prefill
+        mod, "_get_aiter_sparse_prefill_opus", lambda: opus_mod.pa_sparse_prefill_opus
     )
 
     device = torch.device("cuda")

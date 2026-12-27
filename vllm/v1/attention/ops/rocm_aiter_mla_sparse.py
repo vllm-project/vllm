@@ -72,27 +72,17 @@ def _decode_logits_workspace(num_rows: int, max_model_len: int) -> torch.Tensor:
 
 
 @functools.cache
-def _get_aiter_sparse_prefill_opus(
-    no_sink: bool = False,
-) -> Callable[..., torch.Tensor] | None:
+def _get_aiter_sparse_prefill_opus() -> Callable[..., torch.Tensor] | None:
     from vllm._aiter_ops import rocm_aiter_ops
 
     if not rocm_aiter_ops.is_mla_enabled():
         return None
     try:
-        # AITER >= 0.1.28; also takes attn_sink=None.
-        from aiter.ops.mla_sparse_prefill import mla_sparse_prefill as opus
+        from aiter.ops.pa_sparse_prefill_opus import pa_sparse_prefill_opus
     except ImportError:
-        if no_sink:
-            return None
-        try:
-            from aiter.ops.pa_sparse_prefill_opus import (
-                pa_sparse_prefill_opus as opus,
-            )
-        except ImportError:
-            return None
+        return None
     logger.info_once("Using AITER OPUS for large sparse MLA prefill on gfx950")
-    return opus
+    return pa_sparse_prefill_opus
 
 
 # Conservative perf gate, not a correctness bound: OPUS is correct for any query
@@ -4271,7 +4261,8 @@ def _can_use_aiter_sparse_prefill_opus(
         # The only head width OPUS is compiled for.
         and q.shape[-1] == 512
         and kv.shape[-1] == q.shape[-1]
-        and q.dtype in (torch.bfloat16, torch.float16)
+        # AITER raises for fp16 since v0.1.30.
+        and q.dtype == torch.bfloat16
         and kv.dtype == q.dtype
         and output.dtype == q.dtype
         and kv.device == q.device
@@ -4299,15 +4290,20 @@ def _rocm_sparse_attn_prefill_ragged_aiter_opus(
     attn_sink: torch.Tensor | None,
     output: torch.Tensor,
 ) -> bool:
-    sparse_prefill_opus = _get_aiter_sparse_prefill_opus(no_sink=attn_sink is None)
-    if sparse_prefill_opus is None:
+    pa_sparse_prefill_opus = _get_aiter_sparse_prefill_opus()
+    if pa_sparse_prefill_opus is None:
         return False
+    if attn_sink is None:
+        # exp(-1e30 - max) is 0, so this sink adds nothing to the denominator.
+        # attn_sink=None can give wrong output at up to 32 heads: -ffast-math drops
+        # the kernels' -inf for a missing sink (ROCm/aiter#10334 fixes it).
+        attn_sink = q.new_full((q.shape[1],), -1e30, dtype=torch.float32)
 
     indices = _as_int32_contiguous_1d(indices)
     indptr = _as_int32_contiguous_1d(indptr)
     empty_indices = indices[:0]
     empty_indptr = torch.zeros_like(indptr)
-    sparse_prefill_opus(
+    pa_sparse_prefill_opus(
         q,
         kv,
         indices,
@@ -4315,7 +4311,7 @@ def _rocm_sparse_attn_prefill_ragged_aiter_opus(
         kv[:1],
         empty_indices,
         empty_indptr,
-        None if attn_sink is None else attn_sink.contiguous(),
+        attn_sink.contiguous(),
         float(scale),
         out=output,
     )
@@ -5109,7 +5105,7 @@ def rocm_sparse_attn_prefill(
     opus_attn_sink = None if attn_sink is None else attn_sink[: q.shape[1]]
     if (
         _can_use_aiter_sparse_prefill_opus(q, kv.squeeze(1), opus_attn_sink, output)
-        and _get_aiter_sparse_prefill_opus(no_sink=opus_attn_sink is None) is not None
+        and _get_aiter_sparse_prefill_opus() is not None
     ):
         if ragged_indices is None or ragged_indptr is None:
             assert indices is not None
