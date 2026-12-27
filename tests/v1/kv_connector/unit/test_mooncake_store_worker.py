@@ -2261,6 +2261,18 @@ def test_store_recving_thread_reports_failed_block_ids():
     assert thread.get_and_clear_block_ids_with_load_errors() == set()
 
 
+def test_store_recving_thread_reports_short_reads_as_failed():
+    # Mooncake reads an object smaller than the 256-byte block and returns
+    # its size, e.g. one written by an endpoint with another TP or KV dtype.
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 128, 256]
+    thread = _make_store_recving_thread(store)
+
+    thread._handle_request(_make_load_req("req-a", [b"a0", b"a1", b"a2"], token_len=48))
+
+    assert thread.get_and_clear_block_ids_with_load_errors() == {1}
+
+
 def test_store_recving_thread_reports_failed_block_ids_after_rotation():
     store = MagicMock()
     store.batch_get_into_multi_buffers.return_value = [256, -5, 256]

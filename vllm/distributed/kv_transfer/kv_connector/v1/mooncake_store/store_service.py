@@ -50,9 +50,14 @@ class MooncakeStoreService:
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
     ) -> list[int]:
         results = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-        return (
-            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
-        )
+        if not self._validate_results(results, len(keys)):
+            return [-1] * len(keys)
+        # Mooncake also reads an object smaller than its buffers and returns the
+        # object's size; the rest of those blocks would keep stale data.
+        return [
+            -1 if 0 < result < sum(key_sizes) else result
+            for result, key_sizes in zip(results, sizes, strict=True)
+        ]
 
     def lookup_exists(
         self, keys: list[str], exists_fn: Callable[[list[str]], list[int]]
