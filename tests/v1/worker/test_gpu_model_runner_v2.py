@@ -950,8 +950,15 @@ def test_aux_output_window_through_llm(
                 req_tokens[start:end], list(range(start, end)), row_tokens, positions
             )
             if obj_out.token_ids == full.token_ids:
+                # solo_win checks bit-exactness; guard BS=4 vs BS=1 BF16 GEMM drift.
+                cos = torch.nn.functional.cosine_similarity(
+                    got.float(), reference[start:end].float(), dim=-1
+                )
+                assert cos.min().item() > 0.995, (
+                    f"min row cosine similarity {cos.min().item():.6f} <= 0.995"
+                )
                 torch.testing.assert_close(
-                    got, reference[start:end], atol=0.5, rtol=5e-2
+                    got, reference[start:end], atol=1.5, rtol=1e-1
                 )
             for name, expected in topk_reference.items():
                 actual, _, tok_pos = read_aux_tensors(store, obj_out.aux_objects, name)
