@@ -1437,6 +1437,10 @@ class NixlBaseConnectorWorker:
             fut = self._handshake_futures.get(engine_id)
             if fut is not None:
                 return fut
+            if self._kv_unregistered:
+                fut = Future()
+                fut.set_exception(RuntimeError("Local KV cache is unregistered"))
+                return fut
             fut = self._handshake_initiation_executor.submit(
                 self._nixl_handshake,
                 host,
@@ -1453,18 +1457,27 @@ class NixlBaseConnectorWorker:
                 f: Future[tuple[dict[tuple[int, int], str], float]],
                 eid=engine_id,
             ):
+                drop_agents: dict[tuple[int, int], str] | None = None
                 with self._handshake_lock:
                     del self._handshake_futures[eid]
+                    if f.cancelled():
+                        return
                     try:
                         remote_agents, clock_offset = f.result()
-                        self._remote_agents[eid] = remote_agents
-                        self._engine_clock_offset[eid] = clock_offset
-                        # Exported lease deadlines are rebased with this offset.
-                        logger.info(
-                            "NIXL clock offset to engine %s: %.3fs", eid, clock_offset
-                        )
-                        self._engine_last_active[eid] = time.perf_counter()
-                        self._track_remote_engine_replacement(eid, host, port)
+                        if self._kv_unregistered:
+                            # Handshake loaded agents on memory unregister drops.
+                            drop_agents = remote_agents
+                        else:
+                            self._remote_agents[eid] = remote_agents
+                            self._engine_clock_offset[eid] = clock_offset
+                            # Exported lease deadlines are rebased with this offset.
+                            logger.info(
+                                "NIXL clock offset to engine %s: %.3fs",
+                                eid,
+                                clock_offset,
+                            )
+                            self._engine_last_active[eid] = time.perf_counter()
+                            self._track_remote_engine_replacement(eid, host, port)
                     except Exception as e:
                         self._log_failure(
                             failure_type="handshake_setup_failed",
@@ -1474,6 +1487,14 @@ class NixlBaseConnectorWorker:
                         )
                         # Count once per handshake, regardless of waiting requests.
                         self.xfer_stats.record_failed_handshake()
+                        if self._kv_unregistered:
+                            drop_agents = {}
+                if drop_agents is not None:
+                    self._cleanup_remote_engine(
+                        eid, log_eviction=False, agents=drop_agents
+                    )
+                    # A handshake that outlived unregister may have rebuilt these.
+                    self._release_local_xfer_handles()
 
             fut.add_done_callback(done_callback)
             return fut
@@ -1752,16 +1773,52 @@ class NixlBaseConnectorWorker:
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
 
+    def _on_handshake_thread(self) -> bool:
+        return threading.current_thread().name.startswith(
+            "vllm-nixl-handshake-initiator"
+        )
+
+    def _drain_handshake_executor(self) -> None:
+        """Wait for in-flight handshakes and their callbacks.
+
+        The executor has one worker, and a task's done callbacks run on that
+        worker before the next task, so a dummy submit waits for both. Waiting
+        from the handshake thread itself would deadlock; cancel queued work
+        instead. Tolerate an executor that has already been shut down.
+        """
+        if self._on_handshake_thread():
+            with self._handshake_lock:
+                for fut in self._handshake_futures.values():
+                    fut.cancel()
+            return
+        with contextlib.suppress(RuntimeError):
+            self._handshake_initiation_executor.submit(lambda: None).result()
+
+    def _release_inflight_transfers(self) -> None:
+        for handles in self._recving_transfers.values():
+            for handle in handles:
+                try:
+                    self.nixl_wrapper.release_xfer_handle(handle)
+                except Exception:
+                    logger.exception(
+                        "NIXL transfer-handle release failed at unregister."
+                    )
+        self._recving_transfers.clear()
+
     def unregister_kv_caches(self) -> None:
         if self._kv_unregistered or not self._registered_descs:
             return
+        # Refuse new handshakes and let callbacks see unregister before drain.
+        with self._handshake_lock:
+            self._kv_unregistered = True
+        self._drain_handshake_executor()
+        self._release_inflight_transfers()
         self._release_local_xfer_handles()
         # Remote engines hold local handles too; they handshake again on demand.
         for engine_id in list(self._remote_agents):
             self._cleanup_remote_engine(engine_id, log_eviction=False)
         for descs in self._registered_descs:
             self.nixl_wrapper.deregister_memory(descs)
-        self._kv_unregistered = True
 
     def restore_kv_caches(self) -> None:
         if self.xfer_handshake_metadata is None:
@@ -1782,6 +1839,8 @@ class NixlBaseConnectorWorker:
         # A checkpoint restore gives the engine a new id.
         agent_metadata.engine_id = self.engine_id
         payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
+        # Drop any handshake that finished against the unregistered cache.
+        self._drain_handshake_executor()
         self._kv_unregistered = False
 
     @staticmethod
@@ -3286,15 +3345,21 @@ class NixlBaseConnectorWorker:
         )
 
     def _cleanup_remote_engine(
-        self, engine_id: EngineId, *, log_eviction: bool = True
+        self,
+        engine_id: EngineId,
+        *,
+        log_eviction: bool = True,
+        agents: dict[tuple[int, int], str] | None = None,
     ) -> None:
         """Remove all state for a single remote engine.
 
         Releases NIXL resources (dlist handles, remote agents) and clears
         all per-engine data structures. Used by TTL eviction, replaced/invalid
-        peer cleanup and shutdown.
+        peer cleanup and shutdown. `agents` is set when a handshake finished
+        after unregister and never published into `_remote_agents`.
         """
-        assert engine_id in self._remote_agents
+        if agents is None:
+            assert engine_id in self._remote_agents
 
         # Notif-only engines (push-mode D side) have no stages.
         for stage in self._remote_stages.pop(engine_id, {}).values():
@@ -3302,7 +3367,10 @@ class NixlBaseConnectorWorker:
                 self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
-            agents = self._remote_agents.pop(engine_id)
+            if agents is None:
+                agents = self._remote_agents.pop(engine_id)
+            else:
+                self._remote_agents.pop(engine_id, None)
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
                     del self._engine_by_address[address]
