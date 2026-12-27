@@ -322,35 +322,36 @@ class AsyncLookupManager(ABC):
             pending = self._lookup_queue.get()
             if pending is None:
                 break
+            self._process_batch(pending)
+            # Drop the batch before blocking on the next queue read.
+            del pending
 
-            # Group by req_id.
-            batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
-            for key, req_context, generation in pending:
-                req_id = req_context.req_id
-                if req_id not in batches:
-                    batches[req_id] = (req_context, [])
-                batches[req_id][1].append((key, generation))
+    def _process_batch(self, pending: list[tuple[OffloadKey, ReqContext, int]]) -> None:
+        # Group by req_id.
+        batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
+        for key, req_context, generation in pending:
+            req_id = req_context.req_id
+            if req_id not in batches:
+                batches[req_id] = (req_context, [])
+            batches[req_id][1].append((key, generation))
 
-            if not batches:
+        for req_context, entries in batches.values():
+            # reset() clears _lookup_batch, so a batch never mixes generations
+            # from before and after a reset. One entry represents the group.
+            if entries[0][1] < self._first_live_generation:
                 continue
+            keys = [key for key, _ in entries]
+            try:
+                hits = list(self.batch_lookup(keys, req_context))
+            except Exception as exc:
+                logger.warning(
+                    "batch_lookup failed on tier %s for %d keys: %s",
+                    self._tier_type,
+                    len(keys),
+                    exc,
+                )
+                hits = [False] * len(keys)
 
-            for req_context, entries in batches.values():
-                # reset() clears _lookup_batch, so a batch never mixes generations
-                # from before and after a reset. One entry represents the group.
-                if entries[0][1] < self._first_live_generation:
-                    continue
-                keys = [key for key, _ in entries]
-                try:
-                    hits = list(self.batch_lookup(keys, req_context))
-                except Exception as exc:
-                    logger.warning(
-                        "batch_lookup failed on tier %s for %d keys: %s",
-                        self._tier_type,
-                        len(keys),
-                        exc,
-                    )
-                    hits = [False] * len(keys)
-
-                # Post each completed request group before processing the next
-                # group. The lists are not modified after they are enqueued.
-                self._pending_results.put((entries, hits))
+            # Post each completed request group before processing the next
+            # group. The lists are not modified after they are enqueued.
+            self._pending_results.put((entries, hits))

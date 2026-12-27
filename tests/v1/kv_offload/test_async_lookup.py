@@ -4,6 +4,7 @@
 
 import queue
 import threading
+import weakref
 from collections.abc import Iterable
 
 import pytest
@@ -259,6 +260,27 @@ class TestAsyncLookupManager:
         mgr.cleanup("req_a")
         assert _key(1) not in mgr._lookup_state
         mgr.shutdown()
+
+    def test_idle_worker_releases_completed_request(self):
+        class TrackedContext(ReqContext):
+            __slots__ = ("__weakref__",)
+
+        mgr = InMemoryLookupManager()
+        try:
+            released = threading.Event()
+            ctx = TrackedContext(req_id="r1")
+            weakref.finalize(ctx, released.set)
+            assert mgr.lookup([_key(1)], ctx) == [None]
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.drain_results()
+            mgr.cleanup(ctx.req_id)
+            del ctx
+
+            # No further batch or shutdown should be needed to release the context.
+            assert released.wait(timeout=5)
+        finally:
+            mgr.shutdown()
 
     def test_cleanup_preserves_shared_entries(self):
         mgr = InMemoryLookupManager(existing_keys={_key(1)})
