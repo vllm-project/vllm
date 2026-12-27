@@ -38,6 +38,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     scheduler as scheduler_mod,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
+    transfer as transfer_mod,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_mod,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
@@ -1194,3 +1197,126 @@ def test_ec_both_outbound_push_holds_receive_slot_across_cancel(
 
     # Once settled, the lease is released and both slots can be reclaimed.
     assert both.reuse_free_slots() == 2
+
+
+class _OverlapCheckingEngine:
+    """Fake Mooncake engine that rejects overlapping registrations."""
+
+    def __init__(self) -> None:
+        self.regions: dict[int, int] = {}
+
+    def initialize(self, hostname, metadata, protocol, device) -> int:
+        return 0
+
+    def get_rpc_port(self) -> int:
+        return 1
+
+    def batch_register_memory(self, addresses, lengths) -> int:
+        pending: list[tuple[int, int]] = []
+        for addr, length in zip(addresses, lengths):
+            end = addr + length
+            for base, size in (*self.regions.items(), *pending):
+                if addr < base + size and base < end:
+                    return -302
+            pending.append((addr, length))
+        for addr, length in pending:
+            self.regions[addr] = length
+        return 0
+
+    def unregister_memory(self, address: int) -> int:
+        return 0 if self.regions.pop(address, None) is not None else -1
+
+    def batch_unregister_memory(self, addresses) -> int:
+        for address in addresses:
+            if self.regions.pop(address, None) is None:
+                return -1
+        return 0
+
+    def batch_transfer_sync_write(self, session, sources, destinations, lengths) -> int:
+        for src, dst, length in zip(sources, destinations, lengths):
+            end = src + length
+            if not any(
+                base <= src < base + size and end <= base + size
+                for base, size in self.regions.items()
+            ):
+                return -1
+            ctypes.memmove(dst, src, length)
+        return 0
+
+
+def test_ec_both_outbound_push_fallback_skips_registered_receive_slot(
+    ec, monkeypatch, request
+):
+    completed_tids: set[str] = set()
+    both_pushed = threading.Event()
+    orig_complete = ec.worker._reservations.complete
+
+    def observe_complete(transfer_id, reservation_id):
+        result = orig_complete(transfer_id, reservation_id)
+        if transfer_id in {"t-out-1", "t-out-2"}:
+            completed_tids.add(transfer_id)
+            if completed_tids == {"t-out-1", "t-out-2"}:
+                both_pushed.set()
+        return result
+
+    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
+    ec.worker._control_port = get_open_port()
+    ec.worker.start_services()
+    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
+
+    engine = _OverlapCheckingEngine()
+    monkeypatch.setattr(transfer_mod, "TransferEngine", lambda: engine)
+    monkeypatch.setattr(worker_mod, "MooncakeTransfer", transfer_mod.MooncakeTransfer)
+
+    both, runner_ec = _make_ec_both_runner(monkeypatch, request)
+    # Fill the staging slab so _push_batch falls back to acquire_sources().
+    held = both.worker._producer_memory.stage(
+        [
+            torch.zeros(SHAPE, dtype=torch.bfloat16),
+            torch.zeros(SHAPE, dtype=torch.bfloat16),
+        ]
+    )
+    assert held is not None
+    request.addfinalizer(lambda: both.worker._producer_memory.release(held))
+
+    both.push("t-in", "h1", value=7.0)
+    both.encoder_cache["h2"] = torch.full(SHAPE, 11.0, dtype=torch.bfloat16)
+
+    req1 = _ec_both_request(
+        "r-out-1",
+        "h1",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out-1"}]},
+    )
+    req2 = _ec_both_request(
+        "r-out-2",
+        "h2",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out-2"}]},
+    )
+    both.sched.update_state_after_alloc(req2, 0)
+    assert not both.sched.ensure_cache_available(req1, 0)
+
+    step_out = SchedulerOutput.make_empty()
+    step_out.ec_connector_metadata = both.meta()
+    with runner_ec.maybe_get_output(step_out) as ec_out:
+        pass
+    assert ec_out is not None
+    both.sched.update_connector_output(ec_out)
+
+    assert both_pushed.wait(timeout=10)
+    ec.load(
+        ECMooncakeConnectorMetadata(
+            loads=[
+                ECMooncakeLoadSpec("h1", NBYTES, SHAPE, "bfloat16", "t-out-1"),
+                ECMooncakeLoadSpec("h2", NBYTES, SHAPE, "bfloat16", "t-out-2"),
+            ]
+        )
+    )
+    assert torch.equal(
+        ec.encoder_cache["h1"], torch.full(SHAPE, 7.0, dtype=torch.bfloat16)
+    )
+    assert torch.equal(
+        ec.encoder_cache["h2"], torch.full(SHAPE, 11.0, dtype=torch.bfloat16)
+    )
+    assert both.worker._consumer_memory.tensor is not None
+    assert both.worker._consumer_memory.tensor.data_ptr() in engine.regions
+    assert both.worker._transfer._source_registrations == {}
