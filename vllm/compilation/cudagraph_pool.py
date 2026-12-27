@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 from vllm.config import VllmConfig
 from vllm.device_allocator import get_mem_allocator_instance
-from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
+from vllm.distributed.device_communicators.pynccl_allocator import use_graph_pool
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -37,9 +37,8 @@ def capture_pool(
     graph memory, and point NCCL's graph allocator at it."""
     if vllm_config.use_cumem_cudagraph_pool and not _outside_cumem.get():
         allocator = cast("CuMemAllocator", get_mem_allocator_instance())
-        with allocator.cudagraph_pool() as cumem_pool:
-            set_graph_pool_id(cumem_pool)
+        with allocator.cudagraph_pool() as cumem_pool, use_graph_pool(cumem_pool):
             yield cumem_pool
     else:
-        set_graph_pool_id(pool or current_platform.graph_pool_handle())
-        yield pool
+        with use_graph_pool(pool or current_platform.graph_pool_handle()):
+            yield pool

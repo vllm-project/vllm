@@ -47,13 +47,6 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_pool_id():
-    pynccl_allocator._graph_pool_id = None
-    yield
-    pynccl_allocator._graph_pool_id = None
-
-
 def _create_vllm_config() -> MagicMock:
     compilation_config = CompilationConfig(
         cudagraph_mode=CUDAGraphMode.FULL,
@@ -132,10 +125,24 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
             "graph",
             return_value=mock_cuda_graph_ctx,
         ) as mock_cuda_graph,
+        pynccl_allocator.use_graph_pool((1, 2)),
     ):
         manager.capture(create_forward_fn, capture_descs={CUDAGraphMode.FULL: [desc]})
+        assert pynccl_allocator._graph_pool_id == (1, 2)
 
     mock_cuda_graph.assert_called_once()
+
+
+def test_capture_pool_restores_outer_pool_on_error():
+    config = _create_vllm_config()
+    with gpu_cudagraph_utils.capture_pool((1, 2), config):
+        with (
+            pytest.raises(RuntimeError, match="capture failed"),
+            gpu_cudagraph_utils.capture_pool((3, 4), config),
+        ):
+            assert pynccl_allocator._graph_pool_id == (3, 4)
+            raise RuntimeError("capture failed")
+        assert pynccl_allocator._graph_pool_id == (1, 2)
 
 
 @pytest.mark.parametrize("once", [False, True])
@@ -266,6 +273,37 @@ def test_capture_prepare_order_for_warmed_and_skipped_descs(
 
     assert calls[warmed] == expected_warmed
     assert calls[skipped] == expected_skipped
+
+
+def test_profiling_sample_is_not_dispatchable(monkeypatch):
+    manager = _make_spec_decode_manager(monkeypatch, decode_query_len=1)
+    manager.release_graphs()
+    manager.vllm_config.use_cumem_cudagraph_pool = False
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture"),
+        patch.object(gpu_cudagraph_utils, "current_stream"),
+        patch.object(gpu_cudagraph_utils, "get_offloader"),
+        patch.object(torch.cuda, "CUDAGraph"),
+        patch.object(torch.cuda, "graph", return_value=nullcontext()),
+        patch.object(torch.accelerator, "synchronize"),
+        patch.object(torch.accelerator, "get_memory_info", return_value=(100, 100)),
+    ):
+        with manager.sample_full_graph_memory() as samples:
+            manager.capture(lambda desc: lambda mode: None)
+
+        assert len(samples) == 2
+        assert manager.captured_token_counts() == [4, 8]
+        assert manager.plan is not None
+        assert manager.plan.match(1, 1, 1, 0).cg_mode == CUDAGraphMode.FULL
+        assert manager.dispatch(1, 1, 1, 0).cg_mode == CUDAGraphMode.NONE
+        with pytest.raises(RuntimeError, match="completed CUDA graph capture"):
+            manager.activate()
+
+        manager.release_graphs()
+        manager.capture(lambda desc: lambda mode: None)
+
+    assert manager.captured_token_counts() == [1, 2, 4, 8]
+    assert manager.dispatch(1, 1, 1, 0).cg_mode == CUDAGraphMode.FULL
 
 
 def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
@@ -507,7 +545,7 @@ def test_capture_inputs_match_execute_model(
     )
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens, num_tokens)
 
-    def capture(self, create_forward_fn, progress_bar_desc):
+    def capture(self, create_forward_fn, progress_bar_desc, *, activate):
         create_forward_fn(desc)(CUDAGraphMode.NONE)
 
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
@@ -638,7 +676,7 @@ def test_capture_default_model_state_clears_input_ids(monkeypatch, tmp_path):
     )
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens, num_tokens)
 
-    def capture(self, create_forward_fn, progress_bar_desc):
+    def capture(self, create_forward_fn, progress_bar_desc, *, activate):
         create_forward_fn(desc)(CUDAGraphMode.NONE)
 
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
@@ -795,7 +833,7 @@ def _make_spec_decode_manager(
         varlen_decode=varlen_decode,
     )
     manager.prepare_capture()
-    manager._graphs_captured = True
+    manager._capture_state = gpu_cudagraph_utils._CaptureState.ACTIVE
     return manager
 
 
@@ -1312,7 +1350,9 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
     assert speculator.prefill_cudagraph_manager is not None
     speculator.prefill_cudagraph_manager.prepare_capture()
-    speculator.prefill_cudagraph_manager._graphs_captured = True
+    speculator.prefill_cudagraph_manager._capture_state = (
+        gpu_cudagraph_utils._CaptureState.ACTIVE
+    )
     batch = SimpleNamespace(
         num_reqs=4,
         num_tokens=num_tokens,
@@ -1444,7 +1484,9 @@ def test_pcp_draft_prefill_keeps_the_target_size(
     speculator.init_cudagraph_manager(mode)
     assert speculator.prefill_cudagraph_manager is not None
     speculator.prefill_cudagraph_manager.prepare_capture()
-    speculator.prefill_cudagraph_manager._graphs_captured = True
+    speculator.prefill_cudagraph_manager._capture_state = (
+        gpu_cudagraph_utils._CaptureState.ACTIVE
+    )
 
     speculator.propose(
         batch,
@@ -1575,7 +1617,7 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
             graph = MagicMock()
             graph.replay.side_effect = lambda k=k: replayed_widths.append(k)
             manager.graphs[desc] = graph
-        manager._graphs_captured = True
+        manager._capture_state = gpu_cudagraph_utils._CaptureState.ACTIVE
 
     monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
     manager = spec_cudagraph_utils.SpeculatorCudaGraphManager(

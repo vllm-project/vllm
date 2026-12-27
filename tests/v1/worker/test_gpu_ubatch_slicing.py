@@ -835,7 +835,7 @@ def _make_cudagraph_manager(capture_sizes: list[int]) -> CudaGraphManager:
             ubatch_runner=cast(UBatchRunner, object()),
         )
     manager.prepare_capture()
-    manager._graphs_captured = True
+    manager._capture_state = cudagraph_utils._CaptureState.ACTIVE
     return manager
 
 

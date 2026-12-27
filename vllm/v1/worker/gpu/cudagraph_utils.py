@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from itertools import groupby, product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -256,6 +257,12 @@ class CudaGraphPlan:
         )
 
 
+class _CaptureState(Enum):
+    INACTIVE = auto()
+    RECORDED = auto()
+    ACTIVE = auto()
+
+
 class CudaGraphManager:
     """Captures and dispatches the CUDA graphs of one runner.
 
@@ -308,13 +315,8 @@ class CudaGraphManager:
         # their eager breaks) can capture on it to share the pool's free blocks.
         self.capture_stream: torch.cuda.Stream | None = None
 
-        self._graphs_captured = False
-
-        # Profiling hooks, set only by profile_cudagraph_memory() below: cap
-        # FULL-mode capture at the N largest descriptors and record each
-        # captured FULL graph's memory delta for extrapolation.
-        self._max_full_descs_to_capture: int | None = None
-        self._capture_mem_samples: list[int] | None = None
+        self._capture_state = _CaptureState.INACTIVE
+        self._full_graph_mem_samples: list[int] | None = None
 
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
         self.use_breakable_cg = (
@@ -484,8 +486,8 @@ class CudaGraphManager:
 
     def release_graphs(self) -> None:
         """Release this manager's recordings, keeping its plan."""
+        self._capture_state = _CaptureState.INACTIVE
         self.graphs.clear()
-        self._graphs_captured = False
         self.capture_stream = None
         if self.breakable_cg_runner is not None:
             self.breakable_cg_runner.clear_graphs()
@@ -494,6 +496,22 @@ class CudaGraphManager:
         if self.plan is not None:
             return bool(self.plan.capture_descs)
         return next(self._capture_descriptors(), None) is not None
+
+    @contextmanager
+    def sample_full_graph_memory(self) -> Generator[list[int]]:
+        """Measure only the largest FULL graphs. The sample cannot serve requests."""
+        samples: list[int] = []
+        self._full_graph_mem_samples = samples
+        try:
+            yield samples
+        finally:
+            self._full_graph_mem_samples = None
+
+    def activate(self) -> None:
+        """Allow dispatch once the graphs this manager depends on are ready."""
+        if self._capture_state is not _CaptureState.RECORDED:
+            raise RuntimeError("Expected a completed CUDA graph capture")
+        self._capture_state = _CaptureState.ACTIVE
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
@@ -515,6 +533,7 @@ class CudaGraphManager:
         *,
         capture_descs: Mapping[CUDAGraphMode, Sequence[BatchExecutionDescriptor]]
         | None = None,
+        activate: bool = True,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -526,11 +545,15 @@ class CudaGraphManager:
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
             capture_descs: Descriptors specialized for this capture only.
+            activate: Allow dispatch immediately after capture.
 
         """
+        if self.capture_stream is not None:
+            raise RuntimeError("Release CUDA graphs before capturing again")
         plan = self.prepare_capture()
         if capture_descs is None:
             capture_descs = plan.capture_descs
+        full_graph_mem_samples = self._full_graph_mem_samples
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -544,14 +567,11 @@ class CudaGraphManager:
                     continue
 
                 descs = capture_descs[mode]
-                if (
-                    mode == CUDAGraphMode.FULL
-                    and self._max_full_descs_to_capture is not None
-                ):
+                if mode == CUDAGraphMode.FULL and full_graph_mem_samples is not None:
                     # Profiling only: capture a sample of the largest FULL
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
-                    descs = descs[: self._max_full_descs_to_capture]
+                    descs = descs[:_FULL_GRAPH_PROFILING_SAMPLES]
                 to_warm = descs_to_warm(
                     descs, self.compilation_config, self.max_num_reqs
                 )
@@ -582,7 +602,7 @@ class CudaGraphManager:
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
+                        if full_graph_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
@@ -600,14 +620,17 @@ class CudaGraphManager:
                             # forks copy_stream, but wait_prefetch only happens in
                             # the next forward pass.
                             get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
+                        if full_graph_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
+                            full_graph_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
                         compilation_counter.num_cudagraph_captured += 1
 
-        self._graphs_captured = True
+        if full_graph_mem_samples is None:
+            self._capture_state = _CaptureState.RECORDED
+            if activate:
+                self.activate()
 
     def captured_token_counts(self) -> list[int]:
         """Sorted token counts with a captured graph, ignoring LoRA variants."""
@@ -624,9 +647,9 @@ class CudaGraphManager:
         max_query_len: int | None = None,
         num_ubatches: int = 1,
     ) -> BatchExecutionDescriptor:
-        """Dispatch eagerly until this manager has completed capture."""
+        """Dispatch eagerly until the caller enables these recordings."""
         effective_num_loras = self._resolve_effective_loras(num_active_loras)
-        if self._graphs_captured:
+        if self._capture_state is _CaptureState.ACTIVE:
             assert self.plan is not None
             return self.plan.match(
                 num_reqs,
@@ -737,6 +760,8 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
+        *,
+        activate: bool = True,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
@@ -943,7 +968,7 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(create_forward_fn, progress_bar_desc, activate=activate)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
@@ -1139,11 +1164,10 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
-            manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
-            mem_samples: list[int] = []
-            manager._capture_mem_samples = mem_samples
-
-            with capture_outside_cumem_pool():
+            with (
+                capture_outside_cumem_pool(),
+                manager.sample_full_graph_memory() as mem_samples,
+            ):
                 measured = int(runner.capture_model(profile_only=True))
 
             # The measured delta covers PIECEWISE, encoder and speculator graphs

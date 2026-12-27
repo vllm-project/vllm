@@ -364,66 +364,78 @@ def test_capture_with_no_eager_break_records_one_graph(cuda_capture_stream):
     assert cap.num_eager_breaks == 0
 
 
-def test_manager_reuses_plan_after_release(dist_init, cuda_capture_stream):
-    """Both FULL and breakable graphs must replay without rerunning Python."""
+@torch.inference_mode()
+def test_manager_reuses_plan_after_release(
+    dist_init, workspace_init, cuda_capture_stream
+):
+    """Replay the same plan after delayed activation and normal runner capture."""
     from tests.config_utils import create_test_vllm_config
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import BatchDescriptor, set_forward_context
-    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-    config = create_test_vllm_config()
-    config.compilation_config.prefill_cudagraph_capture_token_sizes = [4]
-    config.compilation_config.decode_cudagraph_capture_request_sizes = [4]
-    x = torch.zeros(4, device=DEVICE_TYPE)
-    manager = CudaGraphManager(
-        config, x.device, CUDAGraphMode.FULL_AND_PIECEWISE, {1: 4}
-    )
 
     class Increment(torch.nn.Module):
         calls = 0
 
-        def forward(self, x):
+        def forward(self, input_ids, **kwargs):
             self.calls += 1
-            return x.add_(1)
+            return input_ids.add_(1)
 
-    model = Increment()
-    manager.init_breakable_cg_runner(model)
-    runner = GPUModelRunner(config, x.device)
-    runner.cudagraph_manager = manager
-    runner.model_state = DefaultModelState(config, model, None, x.device)
-
-    def forward(mode):
-        if mode == CUDAGraphMode.PIECEWISE:
-            with set_forward_context(
-                None,
-                config,
-                cudagraph_runtime_mode=mode,
-                batch_descriptor=BatchDescriptor(num_tokens=4),
-            ):
-                manager.run_pw_graph(model, {"x": x})
-        else:
-            model(x)
+    config = create_test_vllm_config()
+    config.compilation_config.use_breakable_cudagraph = True
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = [4]
+    config.compilation_config.decode_cudagraph_capture_request_sizes = [4]
+    device = torch.device(DEVICE_TYPE)
+    runner = GPUModelRunner(config, device)
+    model = runner.model = Increment()
+    runner.model_state = DefaultModelState(config, model, None, device)
+    runner.kv_cache_config = KVCacheConfig(1, [], [])
+    runner.attn_groups = []
+    runner.block_tables = BlockTables([], 4, 4, [], device)
+    manager = runner.cudagraph_manager = ModelCudaGraphManager(
+        config, device, CUDAGraphMode.FULL_AND_PIECEWISE, {1: 4}
+    )
 
     plan = manager.prepare_capture()
     full = plan.match(3, 3, 1, 0)
     pw = plan.match(1, 3, None, 0)
     assert (full.cg_mode, pw.cg_mode) == (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE)
-    for value in (3, 7):
-        assert manager.dispatch(3, 3, 1, 0).cg_mode == CUDAGraphMode.NONE
-        assert manager.dispatch(1, 3, None, 0).cg_mode == CUDAGraphMode.NONE
-        manager.capture(lambda _: forward, stream=cuda_capture_stream)
+
+    def replay_and_release(value):
         assert manager.dispatch(3, 3, 1, 0) == full
         assert manager.dispatch(1, 3, None, 0) == pw
         calls = model.calls
+        x = runner.input_buffers.input_ids[:4]
         x.fill_(value)
         manager.run_fullgraph(full)
-        forward(pw.cg_mode)
+        with set_forward_context(
+            None,
+            config,
+            cudagraph_runtime_mode=pw.cg_mode,
+            batch_descriptor=BatchDescriptor(num_tokens=4),
+        ):
+            manager.run_pw_graph(
+                model, {"input_ids": x, "positions": runner.input_buffers.positions[:4]}
+            )
         assert model.calls == calls
         assert x.tolist() == [value + 2] * 4
         runner.release_graphs()
         assert manager.plan is plan
+
+    runner.capture_decoder_graphs()
+    assert manager.dispatch(3, 3, 1, 0).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(1, 3, None, 0).cg_mode == CUDAGraphMode.NONE
+    manager.activate()
+    replay_and_release(3)
+
+    assert manager.dispatch(3, 3, 1, 0).cg_mode == CUDAGraphMode.NONE
+    assert manager.dispatch(1, 3, None, 0).cg_mode == CUDAGraphMode.NONE
+    runner.capture_model()
+    replay_and_release(7)
 
 
 def test_shutdown_allows_recapture_with_live_outputs(cuda_capture_stream):

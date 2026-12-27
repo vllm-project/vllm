@@ -1274,6 +1274,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    def capture_decoder_graphs(self) -> None:
+        """Record the target and its inner graphs, leaving dispatch disabled."""
+        assert self.cudagraph_manager is not None
+        input_buffers = self.input_buffers
+        if self.pcp_manager is not None:
+            input_buffers = self.pcp_manager.input_buffers
+        self.cudagraph_manager.capture(
+            self.model,
+            self.model_state,
+            input_buffers,
+            self.intermediate_tensors,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            pcp_manager=self.pcp_manager,
+            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+            lora_capture_hook=create_lora_capture_hook(self.lora_config, self),
+            pp_handler=self.pp_handler,
+            activate=False,
+        )
+        self.model_state.capture_inner_cudagraphs(
+            input_buffers,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            self.cudagraph_manager.capture_stream,
+        )
+
+    @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
         capture_encoder = (
@@ -1301,39 +1330,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model_state.encoder_runner.capture()
 
                 if capture_decoder:
-                    input_buffers = self.input_buffers
-                    if self.pcp_manager is not None:
-                        input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
-                        pp_handler=self.pp_handler,
-                    )
-                    self.model_state.capture_inner_cudagraphs(
-                        input_buffers,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        self.cudagraph_manager.capture_stream,
-                    )
+                    self.capture_decoder_graphs()
                     if self.speculator is not None:
                         with self.draft_context():
                             self.speculator.capture()
-                    if self.adaptive_verification is not None and not profile_only:
-                        self.profile_adaptive_verification()
-                        # Release the profiling runs' activations, or the
-                        # allocator cache is counted as graph memory below.
-                        torch.accelerator.empty_cache()
+                    if not profile_only:
+                        self.cudagraph_manager.activate()
+                        if self.adaptive_verification is not None:
+                            self.profile_adaptive_verification()
+                            # Exclude the profiling runs' cached activations
+                            # from the graph memory measurement below.
+                            torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
 
             # Warmup activations stay cached on the capture streams, which

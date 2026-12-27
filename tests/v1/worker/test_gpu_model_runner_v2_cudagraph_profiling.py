@@ -42,9 +42,6 @@ class _FakeCudaGraphManager(cgu.CudaGraphManager):
             for n in range(1, num_full_descs + 1)
         ]
         self.plan = cgu.CudaGraphPlan([], descs if needs_capture else [], [0])
-        # Profiling hooks set by profile_cudagraph_memory.
-        self._max_full_descs_to_capture: int | None = None
-        self._capture_mem_samples: list[int] | None = None
         self.use_breakable_cg = False
 
     def needs_capture(self) -> bool:
@@ -84,9 +81,7 @@ def _make_profiling_runner(
         events.append("capture")
         runner.capture_pool = cgu.current_platform.get_global_graph_pool()
         # Simulate the manager's per-FULL-graph memory sampling.
-        samples = runner.cudagraph_manager._capture_mem_samples
-        if samples is not None:
-            samples.extend(mem_samples or [])
+        runner.cudagraph_manager._full_graph_mem_samples.extend(mem_samples or [])
         return captured_bytes
 
     runner.capture_model = _capture_model
@@ -161,11 +156,8 @@ def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
     assert runner.events == ["init", "capture", "teardown"]
     # Capture must use a throwaway pool, not the persistent global pool.
     assert runner.capture_pool == THROWAWAY_POOL
-    # FULL capture must be limited to the largest few graphs.
-    assert (
-        runner.cudagraph_manager._max_full_descs_to_capture
-        == cgu._FULL_GRAPH_PROFILING_SAMPLES
-    )
+    assert cgu.current_platform.get_global_graph_pool() == GLOBAL_POOL
+    assert runner.cudagraph_manager._full_graph_mem_samples is None
 
 
 @pytest.mark.parametrize(
