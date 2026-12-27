@@ -63,8 +63,8 @@ class LoRAConfig:
     `max_loras`."""
     lora_dtype: torch.dtype | LoRADType = "auto"
     """Data type for LoRA weights. If "auto", will use the base model data type.
-    On CUDA and ROCm, an explicit float16 or bfloat16 must match the base model
-    data type."""
+    When the Triton LoRA kernels are used, such as on CUDA and ROCm, an explicit
+    float16 or bfloat16 must match the base model data type."""
     target_modules: list[str] | None = None
     """Restrict LoRA to specific module suffixes (e.g., ["o_proj", "qkv_proj"]).
     An explicit list takes precedence over `enable_lora_embedding_modules`."""

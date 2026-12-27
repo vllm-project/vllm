@@ -571,7 +571,7 @@ vllm serve model --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4
 
 `--lora-dtype` sets the data type of the LoRA weights. The default, `auto`, uses the base model's data type and is recommended.
 
-On CUDA and ROCm, an explicit `float16` or `bfloat16` must match the base model's data type. Otherwise, vLLM raises an error at startup.
+When the Triton LoRA kernels are used, such as on CUDA and ROCm, an explicit `float16` or `bfloat16` must match the base model's data type. Otherwise, vLLM raises an error at startup.
 
 ### Restricting LoRA to Specific Modules
 
