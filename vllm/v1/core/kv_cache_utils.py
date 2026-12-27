@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
 
-import copy
 import hashlib
 import math
 import os
@@ -627,24 +626,27 @@ def _gen_mm_extra_hash_keys(
     return extra_keys, curr_mm_idx
 
 
-def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, str, str]]:
+def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, ...]]:
     """Generate extra keys related to LoRA for block hash computation.
 
-    The adapter path is included so that re-pointing a LoRA name at a different
-    adapter does not reuse KV computed with the previous one.
+    The adapter path and version are included so that re-pointing a LoRA name at
+    a different adapter does not reuse KV computed with the previous one.
 
     Args:
         request: The request object.
 
     Returns:
-        Return the LoRA name and path of the request if it is a LoRA request.
-        Return empty list otherwise.
+        Return the LoRA name, path and version (if set) of the request if it is
+        a LoRA request. Return empty list otherwise.
 
     """
     lora_request = request.lora_request
     if not lora_request:
         return []
-    return [("lora", lora_request.lora_name, lora_request.lora_path)]
+    key = ("lora", lora_request.lora_name, lora_request.lora_path)
+    if lora_request.lora_version is not None:
+        return [(*key, lora_request.lora_version)]
+    return [key]
 
 
 def _gen_prompt_embeds_extra_hash_keys(
@@ -1169,23 +1171,6 @@ def get_max_concurrency_for_kv_cache_config(
             kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
         )
     return min(limits)
-
-
-def generate_scheduler_kv_cache_config(
-    kv_cache_configs: list[KVCacheConfig],
-) -> KVCacheConfig:
-    """Generate the KV cache configuration for the scheduler."""
-    assert all(
-        [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
-    )
-    assert all(
-        cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
-        for cfg in kv_cache_configs
-    )
-    # Worker configs share scheduler geometry and the resolved zeroing
-    # decision, so use an arbitrary one to initialize the scheduler.
-    cfg = copy.deepcopy(kv_cache_configs[0])
-    return cfg
 
 
 def get_kv_cache_capacity(

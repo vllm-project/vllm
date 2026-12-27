@@ -400,101 +400,6 @@ def prepare_nvfp4_moe_layer_for_marlin(
     return w13, w13_scale, w13_scale_2, w2, w2_scale, w2_scale_2
 
 
-def prepare_moe_fp4_layer_for_marlin(layer: torch.nn.Module) -> None:
-    is_nvfp4 = hasattr(layer, "w13_weight_scale_2")
-
-    group_size = 16 if is_nvfp4 else 32
-
-    # Use the per-rank (local) expert count: under expert parallelism the
-    # w13_weight/w2_weight tensors only hold this rank's experts (created with
-    # local_num_experts), whereas moe_config.num_experts is the global count.
-    # With no EP the two are equal, so the non-EP path is unchanged.
-    e = layer.moe_config.num_local_experts
-    k = layer.moe_config.hidden_dim
-    n = layer.moe_config.intermediate_size_per_partition
-
-    param_dtype = layer.params_dtype
-
-    # WEIGHT
-    # Repack weights to marlin format
-    for name in ["w13_weight", "w2_weight"]:
-        weight = getattr(layer, name)
-        if "w13" in name:
-            size_n, size_k = n * 2, k
-        else:
-            size_n, size_k = k, n
-
-        assert weight.shape == (e, size_n, size_k // 2)
-
-        weight = _repack_marlin_experts(weight, size_n, size_k)
-        replace_parameter(layer, name, weight)
-
-    # WEIGHT SCALES
-    # Permute scales
-    for name in ["w13", "w2"]:
-        scales = getattr(layer, name + "_weight_scale")
-        if not is_nvfp4:
-            scales = scales.view(torch.float8_e8m0fnu)
-        scales = scales.to(param_dtype)
-        if is_nvfp4:
-            global_scale = getattr(layer, name + "_weight_scale_2")
-
-        tensor_list = []
-        if "w13" in name:
-            size_n, size_k = n * 2, k
-        else:
-            size_n, size_k = k, n
-
-        # For NVFP4: compute unified scale_factor across all experts
-        combined_scale_factor = None
-        if is_nvfp4:
-            combined_scale_factor = _nvfp4_compute_scale_factor(scales, param_dtype)
-
-        for i in range(e):
-            scale = scales[i].T
-
-            marlin_scales = marlin_permute_scales(
-                s=scale,
-                size_k=size_k,
-                size_n=size_n,
-                group_size=group_size,
-            )
-            if is_nvfp4:
-                marlin_scales, _ = nvfp4_marlin_process_scales(
-                    marlin_scales,
-                    scale_factor=combined_scale_factor,
-                    a_dtype=param_dtype,
-                )
-            else:
-                marlin_scales = mxfp4_marlin_process_scales(marlin_scales)
-            tensor_list.append(marlin_scales)
-
-        scales = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
-        replace_parameter(layer, name + "_weight_scale", scales)
-
-        if is_nvfp4:
-            assert combined_scale_factor is not None
-            global_scale = nvfp4_marlin_process_global_scale(global_scale, param_dtype)
-            global_scale = global_scale / combined_scale_factor
-            replace_parameter(layer, name + "_weight_scale_2", global_scale)
-
-    # BIAS
-    # Permute bias
-    for name in ["w13_bias", "w2_bias"]:
-        if not hasattr(layer, name):
-            continue
-        bias = getattr(layer, name).to(param_dtype)
-
-        tensor_list = []
-        for i in range(e):
-            expert_bias = bias[i]
-
-            tensor_list.append(marlin_permute_bias(expert_bias))
-
-        bias = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
-        replace_parameter(layer, name, bias)
-
-
 def prepare_moe_mxfp4_layer_for_marlin(
     layer: torch.nn.Module,
     w13: torch.Tensor,
@@ -511,11 +416,8 @@ def prepare_moe_mxfp4_layer_for_marlin(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    """Pure-function version of prepare_moe_fp4_layer_for_marlin for MXFP4.
-
-    Takes weight tensors as inputs and returns transformed tensors.
-    Does NOT modify the layer in-place.
-    """
+    """Repack MXFP4 MoE weights and scales for Marlin without modifying the
+    layer."""
     group_size = 32  # MXFP4 block size
 
     # Derive dimensions from actual weight shapes to handle both gated (2*N)

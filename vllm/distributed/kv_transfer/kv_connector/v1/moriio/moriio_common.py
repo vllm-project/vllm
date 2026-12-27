@@ -113,8 +113,9 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
-    # Leading blocks the consumer already holds from its own prefix cache.
-    num_skip_blocks: int = 0
+    # Leading blocks the consumer already holds or loads from another source,
+    # for every group or per group.
+    num_skip_blocks: int | list[int] = 0
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
@@ -160,6 +161,13 @@ class MoRIIOAgentMetadata(
     # Tokens per block of each attention layer. Hybrid models size attention
     # blocks to the recurrent-state page, which depends on the TP size.
     attention_block_sizes: dict[str, int] = {}
+    # Bytes between consecutive blocks of each attention layer. A block-outer
+    # layout packs every layer a worker holds into one block row, so a pipeline
+    # stage's row is shorter than the peer's.
+    attention_block_strides: dict[str, int] = {}
+    # Attention layers this worker does not shard over DCP, e.g. a draft that
+    # runs without DCP under a DCP target.
+    dcp_replicated_layers: list[str] = []
     # Layer name -> index of its first region in kv_caches_base_addr. Peers can
     # register different layers (a pipeline stage holds a slice of them).
     layer_base_addr_index: dict[str, int] = {}
@@ -167,6 +175,31 @@ class MoRIIOAgentMetadata(
     dcp_size: int | None = None
     cp_kv_cache_interleave_size: int | None = None
     tp_size: int | None = None
+    # Per-transfer-group sliding-window reach in tokens (0: not a
+    # sliding-window group). WRITE and Mamba-hybrid READ peers cut
+    # sliding-window prompt spans from it, so they must agree. None: a peer
+    # that does not advertise it.
+    sliding_window_reaches: list[int] | None = None
+
+
+def validate_peer_window_reaches(
+    local: list[int] | None, remote: list[int] | None
+) -> None:
+    """WRITE peers and Mamba-hybrid READ peers select a sliding-window
+    group's prompt blocks from N - reach, and the two block lists are paired
+    front-aligned, so a different reach (e.g. different speculative configs
+    on the two instances, which set the cache manager's extra retained
+    tokens) would shift the sliding-window KV by whole blocks without any
+    error."""
+    if local is None or remote is None or list(local) == list(remote):
+        return
+    raise ValueError(
+        f"sliding-window reach per transfer group differs: {list(local)} here, "
+        f"{list(remote)} on the peer. It is the window minus one plus the "
+        "cache manager's extra retained tokens, which depend on the "
+        "speculative config; run both instances with the same speculative "
+        "config (method and number of speculative tokens)"
+    )
 
 
 class RoleManager:
@@ -634,12 +667,18 @@ class ReqMeta:
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     blocks_to_zero: set[int]
+    # WRITE producer: transfers whose decode blocks arrived, or that the decode
+    # released without allocating (prefill_admission="after_decode_alloc").
+    allocated_transfer_ids: set[TransferId] = field(default_factory=set)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
     ) -> "MoRIIOConnectorWorkerMetadata":
         assert isinstance(other, MoRIIOConnectorWorkerMetadata)
-        return MoRIIOConnectorWorkerMetadata(self.blocks_to_zero | other.blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(
+            self.blocks_to_zero | other.blocks_to_zero,
+            self.allocated_transfer_ids | other.allocated_transfer_ids,
+        )
 
 
 class MoRIIOConnectorMetadata(KVConnectorMetadata):

@@ -10,9 +10,7 @@ mod types;
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 
 use crate::error::{ApiError, chat_request_error, text_request_error};
@@ -21,6 +19,7 @@ use crate::routes::tokenize::types::{
     TokenizeRequest, TokenizeResponse,
 };
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::resolve_request_id;
 
 /// Build the `token_strs` vector when requested, via the tokenizer vocab.
@@ -36,9 +35,8 @@ async fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiErr
 pub async fn tokenize(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<TokenizeRequest>, JsonRejection>,
+    Json(body): Json<TokenizeRequest>,
 ) -> Result<Json<TokenizeResponse>, ApiError> {
-    let Json(body) = body?;
     // Python names it `tokenize-<X-Request-Id or a random ID>`.
     let request_id = resolve_request_id(&headers, "tokenize-", None)?;
     let tokenizer = state.chat.text().tokenizer();
@@ -104,9 +102,8 @@ async fn tokenize_chat(
 
 pub async fn detokenize(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<DetokenizeRequest>, JsonRejection>,
+    Json(body): Json<DetokenizeRequest>,
 ) -> Result<Json<DetokenizeResponse>, ApiError> {
-    let Json(body) = body?;
     check_model(&state, body.model.as_deref()).await?;
     let tokenizer = state.chat.text().tokenizer();
     let prompt = tokenizer

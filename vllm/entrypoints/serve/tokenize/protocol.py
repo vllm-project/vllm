@@ -15,7 +15,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import (
-    ChatParams,
+    RawChatParams,
     ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
@@ -151,20 +151,32 @@ class TokenizeChatRequest(OpenAIBaseModel):
             )
         return data
 
-    def build_chat_params(self) -> ChatParams:
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_empty_tools(cls, data):
+        # Like ChatCompletionRequest, render an empty tools array as no tools.
+        if isinstance(data, dict) and data.get("tools") == []:
+            data = {**data, "tools": None}
+        return data
+
+    def build_chat_params(
+        self, *, tools: list[dict[str, Any]] | None = None
+    ) -> RawChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
         )
 
-        return ChatParams(
+        return RawChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
+            tools=tools,
             media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
             reasoning_effort=self.reasoning_effort,
             response_format=self.response_format,
         )

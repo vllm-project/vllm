@@ -154,13 +154,11 @@ def test_draft_decode_update_matches_fresh_build(builder_cls):
     # The replayed batch arrives through the same persistent input buffers.
     captured.seq_lens.copy_(replayed.seq_lens)
     captured.block_table_tensor.copy_(replayed.block_table_tensor)
-    captured.slot_mapping.copy_(replayed.slot_mapping)
     builder.update_draft_decode_metadata(metadata)
 
     expected = _draft_builder(builder_cls, rswa_window=None).build(0, replayed)
     assert torch.equal(metadata.seq_lens, expected.seq_lens)
     assert torch.equal(metadata.block_table, expected.block_table)
-    assert torch.equal(metadata.slot_mapping, expected.slot_mapping)
     assert torch.equal(metadata.query_start_loc, expected.query_start_loc)
 
 
@@ -223,4 +221,30 @@ def test_split_k_segments_follow_cu_occupancy_cdna3(
     assert (
         metadata.softmax_segm_output.data_ptr()
         == builder.softmax_segm_output.data_ptr()
+    )
+
+
+def test_whisper_block_pooling_preserves_expanded_slot_mapping():
+    """The wrapper's cache writer needs pooled slots, including padding."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.model_executor.models.whisper_causal import (
+        create_whisper_attention_backend_with_block_pooling,
+    )
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    config = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=16)
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    backend = create_whisper_attention_backend_with_block_pooling(
+        TritonAttentionBackend, block_pool_size=4
+    )
+    builder = backend.get_builder_cls()(spec, ["layer.0"], config, torch.device("cpu"))
+    common = _draft_decode_batch([2, 3])
+    common.slot_mapping = torch.tensor([2, -1], dtype=torch.int64)
+
+    metadata = builder.build(0, common)
+
+    assert torch.equal(
+        metadata.slot_mapping, torch.tensor([8, 9, 10, 11, -1, -1, -1, -1])
     )

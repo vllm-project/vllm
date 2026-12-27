@@ -250,6 +250,7 @@ class InklingFA4RelAttentionKernel(
 
         rel_logits = rel_logits.contiguous()
         flash_attn_varlen_func: Callable[..., Any]
+        bias_kwargs: dict[str, Any]
         if current_platform.is_device_capability_family(80):
             return _sm80_rel_attention(
                 q,
@@ -272,7 +273,7 @@ class InklingFA4RelAttentionKernel(
             )
 
             flash_attn_varlen_func = tml_flash_attn_varlen_func
-            bias_kwargs: dict[str, Any] = {"rel_bias": rel_logits}
+            bias_kwargs = {"rel_bias": rel_logits}
         else:
             from vllm.vllm_flash_attn.cute import (
                 flash_attn_varlen_func as cute_flash_attn_varlen_func,
