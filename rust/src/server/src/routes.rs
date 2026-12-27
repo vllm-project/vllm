@@ -250,6 +250,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if gates.dev_mode {
+        warn!(
+            "SECURITY WARNING: Development endpoints are enabled! This should NOT be used in \
+             production!"
+        );
         // Development-only
         router = router
             .route("/reset_prefix_cache", post(cache::reset_prefix_cache))
@@ -264,6 +268,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 "/shutdown_weight_transfer_engine",
                 post(weight_transfer::shutdown_weight_transfer_engine),
             )
+            .route("/stage_weights", post(weight_transfer::stage_weights))
             .route(
                 "/start_weight_update",
                 post(weight_transfer::start_weight_update),

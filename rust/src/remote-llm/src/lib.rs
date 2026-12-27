@@ -199,7 +199,7 @@ impl Llm for GrpcLlm {
         ])
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> Result<()> {
+    async fn abort(&self, _external_ids: &[String]) -> Result<usize> {
         Err(Error::Unsupported {
             field: "abort by request ID",
         })
