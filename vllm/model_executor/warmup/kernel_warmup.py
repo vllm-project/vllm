@@ -8,6 +8,7 @@ happen during model execution.
 import gc
 import json
 import sys
+import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -575,42 +576,66 @@ def _run_flashinfer_autotune_dummy_runs(
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
 
 
-def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
-    """Identify a saved autotune file by its FlashInfer metadata and size."""
+def _read_autotune_cache(path: Path) -> tuple[object, dict] | None:
     try:
         configs = json.loads(path.read_text())
         metadata = configs.pop("_metadata", None)
     except (OSError, ValueError, AttributeError):
         return None
-    return json.dumps(metadata, sort_keys=True), len(configs)
-
-
-def _all_ranks_have_matching_cache(path: Path, group) -> bool:
-    """True iff every rank in `group` has its own, mutually consistent file."""
-    fingerprint = _autotune_cache_fingerprint(path)
-    if group.world_size == 1:
-        return fingerprint is not None
-    gathered: list[tuple[str, int] | None] = [None] * group.world_size
-    torch.distributed.all_gather_object(gathered, fingerprint, group=group.cpu_group)
-    return fingerprint is not None and all(f == fingerprint for f in gathered)
+    return metadata, configs
 
 
 def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     """Load the per-rank autotune cache into the tuner, group-wide.
 
-    Returns True only when every rank of the tune group had a matching file
+    Returns True only when every rank of the tune group has a complete cache
     and loaded it: the dummy-run sweep contains collectives, so skipping it
-    is safe only if the decision is unanimous.
+    is safe only if the decision is unanimous. Ranks may hold different
+    entries because MoE tactics are keyed by rank, so their files are merged
+    into one complete cache before loading.
     """
-    if not _all_ranks_have_matching_cache(cache_path, tune_group):
+    local = _read_autotune_cache(cache_path)
+    if tune_group.world_size == 1:
+        if local is None:
+            return False
+        loaded = tuner.load_configs(str(cache_path))
+        if not loaded:
+            tuner.clear_cache()
+        return loaded
+
+    gathered: list[tuple[object, dict] | None] = [None] * tune_group.world_size
+    torch.distributed.all_gather_object(gathered, local, group=tune_group.cpu_group)
+    if any(entry is None for entry in gathered):
         return False
-    loaded = tuner.load_configs(str(cache_path))
-    if tune_group.world_size > 1:
-        loaded_by_rank: list[bool | None] = [None] * tune_group.world_size
-        torch.distributed.all_gather_object(
-            loaded_by_rank, loaded, group=tune_group.cpu_group
-        )
-        loaded = all(loaded_by_rank)
+    metadata = gathered[0][0]
+    if any(entry[0] != metadata for entry in gathered):
+        return False
+
+    configs = gathered[0][1]
+    if all(entry[1] == configs for entry in gathered):
+        loaded = tuner.load_configs(str(cache_path))
+    else:
+        merged: dict = {}
+        for _, rank_configs in gathered:
+            merged.update(rank_configs)
+        payload = dict(merged)
+        if metadata is not None:
+            payload["_metadata"] = metadata
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as handle:
+            json.dump(payload, handle)
+            merged_path = Path(handle.name)
+        try:
+            loaded = tuner.load_configs(str(merged_path))
+        finally:
+            merged_path.unlink(missing_ok=True)
+
+    loaded_by_rank: list[bool | None] = [None] * tune_group.world_size
+    torch.distributed.all_gather_object(
+        loaded_by_rank, loaded, group=tune_group.cpu_group
+    )
+    loaded = all(loaded_by_rank)
     if not loaded:
         tuner.clear_cache()
     return loaded
