@@ -99,7 +99,10 @@ vllm serve Qwen/Qwen4-35B-A3B \
 Use Model Runner V2, text inputs, BF16 target KV on CUDA and matching target
 and draft tensor parallel sizes. Keep pipeline, context and data parallel
 sizes at one. Set the request temperature to zero for greedy comparisons.
-The target can replay decode graphs while the drafter runs eagerly.
+Drafting runs eagerly by default. With target decode graphs enabled, add
+`"enforce_eager": false` inside `--speculative-config` to capture DSpine2
+draft forwards for configured decode batch sizes. Prefill, mixed batches
+and unmatched sizes still run eagerly. History updates stay outside capture.
 Use `--enforce-eager` to disable target graphs as well.
 The drafter reconstructs the target embedding and output
 matrices on each tensor parallel rank. Allow approximately 1.9 GiB per rank

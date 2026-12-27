@@ -273,10 +273,12 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
 
 
 @pytest.mark.parametrize("target_eager", [False, True])
-def test_dspine2_preserves_target_execution_mode(target_eager):
+@pytest.mark.parametrize("draft_eager", [None, True, False])
+def test_dspine2_preserves_target_execution_mode(target_eager, draft_eager):
     from vllm.config.compilation import CUDAGraphMode
 
     spec = SimpleNamespace(
+        enforce_eager=draft_eager,
         draft_tensor_parallel_size=2,
         enable_adaptive_verification=False,
         draft_early_exit=False,
@@ -300,11 +302,66 @@ def test_dspine2_preserves_target_execution_mode(target_eager):
     )
     DSpine2SpeculatorConfig(spec).verify_and_update_config(config)
     assert config.model_config.enforce_eager is target_eager
-    assert spec.enforce_eager
+    assert spec.enforce_eager is (draft_eager is not False)
     mode = CUDAGraphMode.NONE if target_eager else CUDAGraphMode.FULL_DECODE_ONLY
     worker = object.__new__(DSpine2Speculator)
+    worker.speculative_config = spec
+    worker.vllm_config = config
+    worker.device = torch.device("cpu")
+    worker.max_num_reqs = 4
+    from unittest.mock import Mock
+
+    worker.graph_manager_cls = Mock()
     worker.init_cudagraph_manager(mode)
     worker.capture()
+    if not target_eager and draft_eager is False:
+        worker.graph_manager_cls.return_value.capture_draft.assert_called_once_with(
+            worker
+        )
+    else:
+        worker.graph_manager_cls.assert_not_called()
+
+
+def test_dspine2_graph_refreshes_inputs_and_rejects_padded_buckets():
+    from unittest.mock import Mock
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.spec_decode.dspine.speculator import DSpine2GraphManager
+
+    manager = object.__new__(DSpine2GraphManager)
+    manager.device = torch.device("cpu")
+    desc = SimpleNamespace(num_reqs=2, cg_mode=CUDAGraphMode.FULL)
+    manager.dispatch = Mock(return_value=desc)
+    worker = object.__new__(DSpine2Speculator)
+    worker.device = manager.device
+    worker.hidden_size = 1
+    worker._qsa_layer_ids = (23,)
+    worker._bnd = {lid: torch.zeros(3, 3, 1) for lid in (34, 38)}
+    worker._gdn_layers = {
+        lid: SimpleNamespace(kv_cache=(None, torch.arange(5))) for lid in (34, 38)
+    }
+    worker.draft_tokens = torch.zeros(2, 7, dtype=torch.long)
+
+    def step(anc_tok, gdn_state_slots, gdn_ssm_pools, **kwargs):
+        result = anc_tok + gdn_ssm_pools[34][gdn_state_slots[34].long()]
+        return result[:, None].expand(-1, 7), None
+
+    def capture(prepare, label):
+        forward = prepare(desc)
+        manager.run_fullgraph = lambda d: forward(d.cg_mode)
+
+    worker.model = SimpleNamespace(forward_draft_step=step)
+    manager.capture = capture
+    manager.capture_draft(worker)
+    assert not manager.replay_draft(1, {})
+    from torch.utils._pytree import tree_map
+
+    inputs = tree_map(torch.clone, manager.inputs[2])
+    for offset in (0, 10):
+        inputs["anc_tok"].copy_(torch.tensor([1, 3]) + offset)
+        inputs["gdn_state_slots"][34].copy_(torch.tensor([4, 2]))
+        assert manager.replay_draft(2, inputs)
+        assert (worker.draft_tokens == 5 + offset).all()
 
 
 @pytest.mark.parametrize(

@@ -19,6 +19,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.models.qwen4_exp.common.qsa_indexer import _logical_to_physical_qsa_slots
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
     DFlash2Speculator,
     context_anchor_rows,
@@ -162,10 +166,73 @@ def qsa_page_indices(
     return page.clamp_(0, num_pages - 1), physical % page_size, invalid[..., None, None]
 
 
+class DSpine2GraphManager(CudaGraphManager):
+    """Capture the read-only b8 forward after the target commits its rows."""
+
+    def capture_draft(self, worker: DSpine2Speculator) -> None:
+        self.inputs: dict[int, dict[str, Any]] = {}
+
+        def prepare(desc: BatchExecutionDescriptor):
+            n = desc.num_reqs
+            assert n is not None
+            hidden = worker._bnd[34].new_zeros((n, worker.hidden_size))
+            index = torch.zeros(n, dtype=torch.int32, device=self.device)
+            valid = torch.zeros(n, dtype=torch.bool, device=self.device)
+            args = dict(
+                anc_tok=index.long(),
+                anc_pos=index.long(),
+                valid_prev=valid,
+                h_prev=hidden,
+                aux_prev=hidden.new_zeros((n, len(_AUX_INDICES), worker.hidden_size)),
+                qsa_sel_positions={
+                    lid: index.new_full((n, _K_SEL), -1)
+                    for lid in worker._qsa_layer_ids
+                },
+                qsa_sel_counts={lid: index.clone() for lid in worker._qsa_layer_ids},
+                gdn_state_slots={lid: index.clone() for lid in _GDN_LAYERS},
+                gdn_bnd_x={
+                    lid: buf[:n].clone().zero_() for lid, buf in worker._bnd.items()
+                },
+                gdn_bnd_valid=valid.new_zeros((n, 3)),
+            )
+            self.inputs[n] = args
+            pools = {lid: worker._gdn_layers[lid].kv_cache[1] for lid in _GDN_LAYERS}
+
+            def forward(mode: CUDAGraphMode) -> None:
+                # Allocate the reader's request and column indices in the graph
+                # pool so they survive after the capture callback is released.
+                reader = worker._make_qsa_kv_reader(n)
+                out, _ = worker.model.forward_draft_step(
+                    **args, qsa_kv_reader=reader, gdn_ssm_pools=pools
+                )
+                worker.draft_tokens[:n].copy_(out)
+
+            return forward
+
+        self.capture(prepare, "Capturing DSpine2 draft graphs")
+
+    def replay_draft(self, n: int, inputs: dict[str, Any]) -> bool:
+        desc = self.dispatch(n, n, 1, 0)
+        # Never let padded requests read a live target state or block table.
+        if desc.cg_mode != CUDAGraphMode.FULL or desc.num_reqs != n:
+            return False
+        for name, dst in self.inputs[n].items():
+            src = inputs[name]
+            if isinstance(dst, dict):
+                for lid, tensor in dst.items():
+                    tensor.copy_(src[lid])
+            else:
+                dst.copy_(src)
+        self.run_fullgraph(desc)
+        return True
+
+
 class DSpine2Speculator(DraftModelSpeculator):
     """DSpine with Qwen4 target-state reads and a causal tail corrector."""
 
     _speculator_name = "DSpine2"
+    graph_manager_cls = DSpine2GraphManager
+    draft_graph: DSpine2GraphManager | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -209,6 +276,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         self._qsa_hooks.clear()
 
     def shutdown(self) -> None:
+        self.draft_graph = None
         self._remove_qsa_hooks()
         super().shutdown()
 
@@ -316,11 +384,21 @@ class DSpine2Speculator(DraftModelSpeculator):
             self._kv_group_by_qsa_lid[lid] = gid
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # MRV2 passes the target mode here. Drafting stays eager after replay.
-        return
+        self.draft_graph = None
+        if (
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            and self.speculative_config.enforce_eager is False
+        ):
+            self.draft_graph = self.graph_manager_cls(
+                self.vllm_config,
+                self.device,
+                CUDAGraphMode.FULL_DECODE_ONLY,
+                decode_query_lens={1: self.max_num_reqs},
+            )
 
     def capture(self) -> None:
-        return
+        if self.draft_graph is not None:
+            self.draft_graph.capture_draft(self)
 
     def _gdn_state_slots(self, md: Any, committed: torch.Tensor) -> torch.Tensor:
         num_reqs = len(committed)
@@ -550,7 +628,7 @@ class DSpine2Speculator(DraftModelSpeculator):
             .long()
             .masked_fill(~should_draft, 0)
         )
-        out, _ = self.model.forward_draft_step(
+        inputs = dict(
             anc_tok=anc_tok,
             anc_pos=committed_len,
             valid_prev=should_draft & (committed_len > 0),
@@ -560,10 +638,20 @@ class DSpine2Speculator(DraftModelSpeculator):
             ).bfloat16(),
             qsa_sel_positions=qsa_positions,
             qsa_sel_counts=qsa_counts,
-            qsa_kv_reader=self._make_qsa_kv_reader(num_reqs),
-            gdn_ssm_pools=gdn_ssm_pools,
             gdn_state_slots=gdn_state_slots,
             gdn_bnd_x={lid: history[state_idx] for lid, history in self._bnd.items()},
             gdn_bnd_valid=self._bnd_valid[state_idx],
         )
+        if (
+            self.draft_graph is not None
+            and not input_batch.has_prefill
+            and self.draft_graph.replay_draft(num_reqs, inputs)
+        ):
+            out = self.draft_tokens[:num_reqs]
+        else:
+            out, _ = self.model.forward_draft_step(
+                **inputs,
+                qsa_kv_reader=self._make_qsa_kv_reader(num_reqs),
+                gdn_ssm_pools=gdn_ssm_pools,
+            )
         return out.masked_fill(~should_draft[:, None], -1)
