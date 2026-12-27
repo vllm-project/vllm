@@ -431,6 +431,8 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
             return False
         with self._job_lock:
             self._futures.pop(id(job), None)
+            self._queued_stores.discard(id(job))
+            self._queued_loads.discard(id(job))
         job.fail(
             job.keys,
             f"{TRANSFER_NOT_ATTEMPTED}: queued behind a blocked UMBP {self.mode} "
@@ -447,6 +449,7 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
                 with self._job_lock:
                     self._futures.pop(id(job), None)
                     self._store_deadlines.pop(id(job), None)
+                    self._queued_stores.discard(id(job))
                 job.cancel("preempted")
             # A running store only reads blocks the scheduler keeps pinned.
             return job

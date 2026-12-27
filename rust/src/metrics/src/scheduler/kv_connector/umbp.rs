@@ -26,10 +26,11 @@ pub struct UmbpOperationCounts {
     /// drops it from the log line. Absent on a payload that predates it.
     #[serde(default)]
     pub in_flight: u64,
-    /// Jobs a transfer thread has started, a subset of `in_flight`.
+    /// Jobs no transfer thread has picked up, a subset of `in_flight`.
     #[serde(default)]
-    pub running: u64,
-    /// Per-step store batches awaiting completion; `store` reports it alone.
+    pub queued: u64,
+    /// Worker-local per-step store batches awaiting completion, summed over
+    /// the engine's ranks; `store` reports it alone.
     #[serde(default)]
     pub backlog: u64,
 }
@@ -69,7 +70,7 @@ pub(super) struct UmbpMetrics {
     transfer_failed_total: UmbpOperationCounterFamily,
     transfer_bytes_total: UmbpOperationCounterFamily,
     transfer_jobs_in_flight: UmbpOperationGaugeFamily,
-    transfer_jobs_running: UmbpOperationGaugeFamily,
+    transfer_jobs_queued: UmbpOperationGaugeFamily,
     store_backlog_batches: Family<EngineLabels, U64Gauge>,
 }
 
@@ -107,23 +108,26 @@ impl UmbpMetrics {
         registry.register(
             "vllm:umbp_transfer_jobs_in_flight",
             "UMBP transfer jobs submitted to the runtime whose completion the worker \
-             has not yet observed, summed over the engine's ranks",
+             has not yet reaped, summed over the engine's ranks",
             transfer_jobs_in_flight.clone(),
         );
 
-        let transfer_jobs_running = Family::default();
+        let transfer_jobs_queued = Family::default();
         registry.register(
-            "vllm:umbp_transfer_jobs_running",
-            "UMBP transfer jobs a runtime transfer thread has started, summed over the \
-             engine's ranks",
-            transfer_jobs_running.clone(),
+            "vllm:umbp_transfer_jobs_queued",
+            "UMBP transfer jobs submitted to the runtime that no transfer thread has \
+             picked up yet, summed over the engine's ranks. A sustained value means the \
+             runtime's transfer threads are the bottleneck",
+            transfer_jobs_queued.clone(),
         );
 
         let store_backlog_batches = Family::default();
         registry.register(
             "vllm:umbp_store_backlog_batches",
-            "Per-step batches of UMBP stores whose completion the worker has not yet \
-             reported to the scheduler, summed over the engine's ranks",
+            "Worker-local per-step batches of UMBP stores whose completion the worker \
+             has not yet reported to the scheduler, summed over the engine's ranks. One \
+             scheduler store event becomes one batch per rank, so this counts \
+             worker-local batches and not deduplicated logical store events",
             store_backlog_batches.clone(),
         );
 
@@ -133,7 +137,7 @@ impl UmbpMetrics {
             transfer_failed_total,
             transfer_bytes_total,
             transfer_jobs_in_flight,
-            transfer_jobs_running,
+            transfer_jobs_queued,
             store_backlog_batches,
         }
     }
@@ -150,7 +154,7 @@ impl UmbpMetrics {
             self.transfer_failed_total.get_or_create(&labels).inc_by(counts.failed);
             self.transfer_bytes_total.get_or_create(&labels).inc_by(counts.num_bytes);
             self.transfer_jobs_in_flight.get_or_create(&labels).set(counts.in_flight);
-            self.transfer_jobs_running.get_or_create(&labels).set(counts.running);
+            self.transfer_jobs_queued.get_or_create(&labels).set(counts.queued);
         }
         // Only stores are batched per step, so only they carry a backlog.
         if let Some(counts) = stats.0.get("store") {
@@ -190,9 +194,9 @@ mod tests {
 
         let kv_connector_stats: KvConnectorStats = serde_json::from_value(serde_json::json!({
             "load": {"submitted": 3, "completed": 2, "failed": 1, "num_bytes": 8192,
-                     "in_flight": 4, "running": 1},
+                     "in_flight": 4, "queued": 1},
             "store": {"submitted": 1, "completed": 0, "failed": 0, "num_bytes": 0,
-                      "in_flight": 2, "running": 2, "backlog": 3},
+                      "in_flight": 2, "queued": 2, "backlog": 3},
         }))
         .unwrap();
         handles.kv_connector.record(&kv_connector_stats);
@@ -208,8 +212,8 @@ mod tests {
             vllm:umbp_transfer_failed_total{model_name="model",engine="0",operation="store"} 0
             vllm:umbp_transfer_jobs_in_flight{model_name="model",engine="0",operation="load"} 4
             vllm:umbp_transfer_jobs_in_flight{model_name="model",engine="0",operation="store"} 2
-            vllm:umbp_transfer_jobs_running{model_name="model",engine="0",operation="load"} 1
-            vllm:umbp_transfer_jobs_running{model_name="model",engine="0",operation="store"} 2
+            vllm:umbp_transfer_jobs_queued{model_name="model",engine="0",operation="load"} 1
+            vllm:umbp_transfer_jobs_queued{model_name="model",engine="0",operation="store"} 2
             vllm:umbp_transfer_submitted_total{model_name="model",engine="0",operation="load"} 6
             vllm:umbp_transfer_submitted_total{model_name="model",engine="0",operation="store"} 2"#]]
         .assert_eq(&umbp_series());
@@ -240,17 +244,17 @@ mod tests {
 
         record(serde_json::json!({
             "store": {"submitted": 2, "completed": 0, "failed": 0, "num_bytes": 0,
-                      "in_flight": 2, "running": 1, "backlog": 1},
+                      "in_flight": 2, "queued": 1, "backlog": 1},
         }));
         record(serde_json::json!({
             "store": {"submitted": 0, "completed": 2, "failed": 0, "num_bytes": 64,
-                      "in_flight": 0, "running": 0, "backlog": 0},
+                      "in_flight": 0, "queued": 0, "backlog": 0},
         }));
 
         expect![[r#"
             vllm:umbp_store_backlog_batches{model_name="model",engine="0"} 0
             vllm:umbp_transfer_jobs_in_flight{model_name="model",engine="0",operation="store"} 0
-            vllm:umbp_transfer_jobs_running{model_name="model",engine="0",operation="store"} 0"#]]
+            vllm:umbp_transfer_jobs_queued{model_name="model",engine="0",operation="store"} 0"#]]
         .assert_eq(&gauges());
     }
 
@@ -272,7 +276,7 @@ mod tests {
                 failed: 0,
                 num_bytes: 32,
                 in_flight: 0,
-                running: 0,
+                queued: 0,
                 backlog: 0,
             }
         "#]]

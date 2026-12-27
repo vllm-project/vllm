@@ -14,6 +14,7 @@ import pytest
 from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
 from tests.v1.kv_connector.umbp_test_utils import _WorkerHandle
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
 )
@@ -26,6 +27,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
     _MoriWorkerHandle,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.standalone import (
+    _SharedPoolWorkerHandle,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.stats import (
     UMBPStoreConnectorStats,
     UMBPStorePromMetrics,
@@ -34,12 +38,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 TEST_MODEL = "test-model"
 RUST_EXPORTER = (
     Path(__file__).resolve().parents[4]
     / "rust/src/metrics/src/scheduler/kv_connector/umbp.rs"
 )
+# Long enough that a loaded CI host cannot turn a wait into a flake, and only
+# ever waited on when the condition under test has already failed.
+WAIT_S = 30
 
 
 def _plans(*keys: str) -> list[BlockTransferPlan]:
@@ -67,13 +75,53 @@ class _PendingHandle(_WorkerHandle):
     def poll(self, job: TransferJobState) -> TransferJobState | None:
         return job if job.completed_keys else None
 
-    def running_transfers(self) -> tuple[int, int]:
+    def queued_transfers(self) -> tuple[int, int]:
         self.live_count_reads += 1
         return (0, 0)
 
     def release(self) -> None:
         for job in self.jobs:
             job.complete()
+
+
+class _GatedClient:
+    """A MORI client whose transfers block until the test releases them.
+
+    One transfer thread picks the jobs up in submission order, so the test
+    addresses them by that order rather than by racing on wall-clock time.
+    """
+
+    def __init__(self, jobs: int, *, succeed: bool = True) -> None:
+        self.started = [threading.Event() for _ in range(jobs)]
+        self.gates = [threading.Event() for _ in range(jobs)]
+        self._succeed = succeed
+        self._next = 0
+
+    def _transfer(self, keys, *args):
+        index, self._next = self._next, self._next + 1
+        if index < len(self.gates):
+            self.started[index].set()
+            assert self.gates[index].wait(WAIT_S)
+        # Past that, the runtime is retrying objects of a job already counted.
+        return [self._succeed] * len(keys)
+
+    batch_put_ranges_from_ptr = _transfer
+    batch_get_ranges_into_ptr = _transfer
+
+    def flush(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        pass
+
+    def release_all(self) -> None:
+        for gate in self.gates:
+            gate.set()
+
+
+def _handle(cls, client, tmp_path, *, timeout_s: float = WAIT_S):
+    """A one-thread transfer pool, so queueing is deterministic."""
+    return cls(client, "live", RankTopology(), str(tmp_path), 1, timeout_s)
 
 
 def _payload_fields() -> set[str]:
@@ -87,6 +135,11 @@ def _payload_fields() -> set[str]:
 def _live(worker: UMBPStoreConnectorWorker) -> dict[str, Any]:
     stats = worker.get_kv_connector_stats()
     return {} if stats is None else stats.data
+
+
+def _store_counts(worker: UMBPStoreConnectorWorker) -> tuple[int, int]:
+    store = _live(worker)["store"]
+    return store["in_flight"], store["queued"]
 
 
 # --------------------------------------------------------------------------
@@ -156,9 +209,10 @@ def test_store_backlog_counts_the_batches_awaiting_completion():
     handle = _PendingHandle()
     worker = UMBPStoreConnectorWorker(handle)
 
-    for step, key in enumerate(("s1", "s2")):
+    # Two steps, three jobs: the backlog counts batches, not the jobs in them.
+    for step, keys in enumerate((("s1", "s2"), ("s3",))):
         worker.enqueue_stores(
-            UMBPConnectorMetadata(store_plans=_plans(key), store_event=step)
+            UMBPConnectorMetadata(store_plans=_plans(*keys), store_event=step)
         )
         worker.wait_for_save()
     backlogged = _live(worker)
@@ -167,42 +221,12 @@ def test_store_backlog_counts_the_batches_awaiting_completion():
     worker.build_connector_worker_meta()
     cleared = _live(worker)
 
-    assert (backlogged["store"]["in_flight"], backlogged["store"]["backlog"]) == (2, 2)
+    assert (backlogged["store"]["in_flight"], backlogged["store"]["backlog"]) == (3, 2)
     assert (cleared["store"]["in_flight"], cleared["store"]["backlog"]) == (0, 0)
 
 
-def test_a_job_queued_behind_a_busy_pool_is_in_flight_but_not_running(tmp_path):
-    """One transfer thread, two stores: the second is submitted and counted as
-    in flight, but no thread has picked it up."""
-    started, release = threading.Event(), threading.Event()
-
-    def blocking_put(keys, *args):
-        started.set()
-        release.wait(30)
-        return [True] * len(keys)
-
-    client = SimpleNamespace(
-        batch_put_ranges_from_ptr=blocking_put, flush=lambda: True, close=lambda: None
-    )
-    handle = _MoriWorkerHandle(client, "live", RankTopology(), str(tmp_path), 1, 30)
-    worker = UMBPStoreConnectorWorker(handle)
-    try:
-        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
-        assert started.wait(30)
-        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s2")))
-        worker.wait_for_save()
-        queued = _live(worker)
-    finally:
-        release.set()
-        handle.close()
-
-    assert queued["store"]["in_flight"] == 2
-    assert queued["store"]["running"] == 1
-
-
 def test_reading_live_counts_leaves_an_idle_runtime_untouched():
-    """The runtime's job lock guards the submit and poll path, so an idle
-    worker must not reach for it at all."""
+    """The runtime is asked for its queue only while the worker holds jobs."""
     handle = _PendingHandle()
     worker = UMBPStoreConnectorWorker(handle)
 
@@ -216,6 +240,209 @@ def test_reading_live_counts_leaves_an_idle_runtime_untouched():
 
 
 # --------------------------------------------------------------------------
+# Queued jobs, against a real transfer pool
+# --------------------------------------------------------------------------
+
+RUNTIMES = pytest.mark.parametrize(
+    "handle_cls",
+    [_MoriWorkerHandle, _SharedPoolWorkerHandle],
+    ids=["embedded", "standalone"],
+)
+
+
+@RUNTIMES
+def test_a_store_waiting_for_a_busy_pool_is_queued(handle_cls, tmp_path):
+    """One transfer thread, two stores: the second is in flight and queued,
+    the first is in flight and running."""
+    client = _GatedClient(2)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
+        assert client.started[0].wait(WAIT_S)
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s2")))
+        worker.wait_for_save()
+
+        assert _store_counts(worker) == (2, 1)
+    finally:
+        client.release_all()
+        handle.close()
+
+
+@RUNTIMES
+def test_a_load_waiting_for_a_busy_pool_is_queued(handle_cls, tmp_path):
+    client = _GatedClient(2)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        for request, key in (("a", "l1"), ("b", "l2")):
+            worker.start_load_kv(
+                None,
+                UMBPConnectorMetadata(
+                    async_load=True, load_requests={request: _plans(key)}
+                ),
+            )
+            if key == "l1":
+                assert client.started[0].wait(WAIT_S)
+        load = _live(worker)["load"]
+
+        assert (load["in_flight"], load["queued"]) == (2, 1)
+    finally:
+        client.release_all()
+        handle.close()
+
+
+@RUNTIMES
+def test_a_finished_store_the_worker_has_not_reaped_is_not_queued(handle_cls, tmp_path):
+    """The runtime keeps a finished job's bookkeeping until the worker reaps
+    it, so a finished job must not be reported as waiting for a thread."""
+    client = _GatedClient(1)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
+        assert client.started[0].wait(WAIT_S)
+        client.gates[0].set()
+        job = handle._futures[next(iter(handle._futures))]
+        assert job.result(WAIT_S) is not None
+
+        # Still in flight: the worker has not polled. Not queued: it ran.
+        assert _store_counts(worker) == (1, 0)
+    finally:
+        handle.close()
+
+
+@RUNTIMES
+def test_every_finished_store_stays_in_flight_until_it_is_reaped(handle_cls, tmp_path):
+    client = _GatedClient(3)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(
+            UMBPConnectorMetadata(store_plans=_plans("s1", "s2", "s3"))
+        )
+        client.release_all()
+        for started in client.started:
+            assert started.wait(WAIT_S)
+        for future in list(handle._futures.values()):
+            assert future.result(WAIT_S) is not None
+
+        assert _store_counts(worker) == (3, 0)
+
+        worker.wait_for_save()
+        worker.build_connector_worker_meta()
+
+        assert _store_counts(worker) == (0, 0)
+    finally:
+        handle.close()
+
+
+@RUNTIMES
+def test_queued_running_and_finished_stores_are_counted_apart(handle_cls, tmp_path):
+    """Three stores behind one thread: release the first, and the payload must
+    separate the finished one, the running one and the queued one."""
+    client = _GatedClient(3)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(
+            UMBPConnectorMetadata(store_plans=_plans("s1", "s2", "s3"))
+        )
+        assert client.started[0].wait(WAIT_S)
+        client.gates[0].set()
+        assert client.started[1].wait(WAIT_S)
+
+        # s1 finished but unreaped, s2 running, s3 waiting for the thread.
+        assert _store_counts(worker) == (3, 1)
+    finally:
+        client.release_all()
+        handle.close()
+
+
+@RUNTIMES
+def test_preempting_a_queued_store_takes_it_out_of_the_queue(handle_cls, tmp_path):
+    client = _GatedClient(2)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
+        assert client.started[0].wait(WAIT_S)
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s2")))
+        assert _store_counts(worker) == (2, 1)
+
+        worker.handle_preemptions(UMBPConnectorMetadata(preempted_request_ids={"s2"}))
+
+        assert _store_counts(worker)[1] == 0
+    finally:
+        client.release_all()
+        handle.close()
+
+
+@RUNTIMES
+def test_a_failed_store_the_worker_has_not_reaped_is_not_queued(handle_cls, tmp_path):
+    client = _GatedClient(1, succeed=False)
+    handle = _handle(handle_cls, client, tmp_path)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
+        assert client.started[0].wait(WAIT_S)
+        client.gates[0].set()
+        for future in list(handle._futures.values()):
+            assert future.result(WAIT_S).failed_keys
+
+        assert _store_counts(worker) == (1, 0)
+    finally:
+        handle.close()
+
+
+def test_a_store_failed_behind_a_blocked_transfer_leaves_the_queue(tmp_path):
+    """The shared pool fails a job still waiting for a thread once an earlier
+    transfer is stuck. That job holds no buffers and is no longer queued."""
+    client = _GatedClient(2)
+    handle = _handle(_SharedPoolWorkerHandle, client, tmp_path, timeout_s=0.5)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
+        assert client.started[0].wait(WAIT_S)
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s2")))
+        worker.wait_for_save()
+        assert _store_counts(worker) == (2, 1)
+
+        # Wait for the blocked transfer to pass its deadline, not for a sleep.
+        tick = threading.Event()
+        while not handle._blocked_transfers():
+            assert not tick.wait(0.01)
+        worker.build_connector_worker_meta()
+
+        assert _store_counts(worker) == (1, 0)
+    finally:
+        client.release_all()
+        handle.close()
+
+
+def test_a_refused_store_is_in_flight_but_not_queued(tmp_path):
+    """The shared pool refuses new transfers while an earlier one is blocked.
+    A refused job never reaches a thread, but it is not waiting for one."""
+    client = _GatedClient(2)
+    handle = _handle(_SharedPoolWorkerHandle, client, tmp_path, timeout_s=0.05)
+    worker = UMBPStoreConnectorWorker(handle)
+    try:
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s1")))
+        assert client.started[0].wait(WAIT_S)
+        # Wait for the blocked transfer to pass its deadline, not for a sleep.
+        deadline = threading.Event()
+        while not handle._blocked_transfers():
+            assert not deadline.wait(0.01)
+
+        worker.enqueue_stores(UMBPConnectorMetadata(store_plans=_plans("s2")))
+
+        assert _store_counts(worker) == (2, 0)
+    finally:
+        client.release_all()
+        handle.close()
+
+
+# --------------------------------------------------------------------------
 # Interval payload
 # --------------------------------------------------------------------------
 
@@ -225,23 +452,85 @@ def test_aggregate_sums_live_counts_across_ranks():
     ranks = []
     for in_flight in (3, 2):
         stats = UMBPStoreConnectorStats()
-        stats.record("store", submitted=in_flight, in_flight=in_flight, running=1)
+        stats.record("store", submitted=in_flight, in_flight=in_flight, queued=1)
         ranks.append(stats)
 
     merged = ranks[0].aggregate(ranks[1])
 
     assert merged.data["store"]["in_flight"] == 5
-    assert merged.data["store"]["running"] == 2
+    assert merged.data["store"]["queued"] == 2
     assert merged.data["store"]["submitted"] == 5
+
+
+def test_aggregate_sums_a_busy_rank_with_an_idle_one():
+    """Ranks finish asynchronously, so an idle rank must contribute zero
+    rather than hold the merged value at its own reading."""
+    busy = UMBPStoreConnectorStats()
+    busy.record("store", in_flight=4, queued=2, backlog=1)
+    idle = UMBPStoreConnectorStats()
+    idle.record("store", in_flight=0, queued=0, backlog=0)
+
+    assert busy.aggregate(idle).data["store"] == idle.aggregate(busy).data["store"]
+    assert busy.aggregate(idle).data["store"]["in_flight"] == 4
+    assert busy.aggregate(idle).data["store"]["backlog"] == 1
+
+
+def _merge_ranks(ranks: list[dict[str, int] | None]) -> dict[str, int]:
+    """Merge one step's payloads the way the executor merges its workers'."""
+    aggregator = KVOutputAggregator(expected_finished_count=len(ranks))
+    outputs = []
+    for counts in ranks:
+        stats = None
+        if counts is not None:
+            stats = UMBPStoreConnectorStats()
+            stats.record("store", **counts)
+        outputs.append(
+            ModelRunnerOutput(
+                req_ids=[],
+                kv_connector_output=KVConnectorOutput(kv_connector_stats=stats),
+            )
+        )
+    merged = aggregator.aggregate(outputs).kv_connector_output.kv_connector_stats
+    return merged.data["store"]
+
+
+def test_the_output_aggregator_sums_live_counts_over_tensor_parallel_ranks():
+    """The executor merges each rank's payload before the scheduler sees it."""
+    merged = _merge_ranks(
+        [
+            {"submitted": 3, "in_flight": 3, "queued": 1, "backlog": 1},
+            {"submitted": 2, "in_flight": 2, "queued": 0, "backlog": 1},
+        ]
+    )
+
+    assert merged["in_flight"] == 5
+    assert merged["queued"] == 1
+    assert merged["backlog"] == 2
+    assert merged["submitted"] == 5
+
+
+def test_a_rank_that_reports_nothing_contributes_zero_to_the_merge():
+    """A rank only goes quiet once its own counts are zero, so the merge must
+    read a missing payload as zero rather than hold the last reading."""
+    busy = {"submitted": 3, "in_flight": 3, "queued": 1, "backlog": 1}
+    drained = {"submitted": 0, "in_flight": 0, "queued": 0, "backlog": 0}
+
+    assert _merge_ranks([busy, None]) == _merge_ranks([busy, drained])
+
+
+def test_the_backlog_counts_one_batch_per_rank_for_one_store_event():
+    """A scheduler store event becomes a worker-local batch on every rank, so
+    four ranks saving one event report four batches, not one."""
+    rank = {"submitted": 2, "in_flight": 2, "queued": 0, "backlog": 1}
+
+    assert _merge_ranks([rank] * 4)["backlog"] == 4
 
 
 def test_reduce_keeps_counters_and_drops_live_counts():
     """A logging interval merges payloads from several steps, where summing a
     live count is meaningless, so the log line reports the counters alone."""
     stats = UMBPStoreConnectorStats()
-    stats.record(
-        "store", submitted=1, completed=1, num_bytes=16, in_flight=4, running=2
-    )
+    stats.record("store", submitted=1, completed=1, num_bytes=16, in_flight=4, queued=2)
 
     assert stats.reduce() == {
         "store_submitted": 1,
@@ -290,12 +579,12 @@ def _prom_metrics(engines: int = 1) -> UMBPStorePromMetrics:
     return metrics
 
 
-def _payload(in_flight: int, running: int, backlog: int) -> dict[str, Any]:
+def _payload(in_flight: int, queued: int, backlog: int) -> dict[str, Any]:
     """Drive the real container, so the keys observed are the ones a worker
     produces rather than keys restated here."""
     stats = UMBPStoreConnectorStats()
-    stats.record("load", submitted=1, completed=1, in_flight=in_flight, running=running)
-    stats.record("store", in_flight=in_flight, running=running, backlog=backlog)
+    stats.record("load", submitted=1, completed=1, in_flight=in_flight, queued=queued)
+    stats.record("store", in_flight=in_flight, queued=queued, backlog=backlog)
     return stats.to_dict()
 
 
@@ -306,7 +595,7 @@ def test_live_counts_are_set_by_each_payload_rather_than_accumulated():
     metrics.observe(_payload(1, 0, 0))
 
     assert _sample("vllm:umbp_transfer_jobs_in_flight", operation="load") == 1
-    assert _sample("vllm:umbp_transfer_jobs_running", operation="store") == 0
+    assert _sample("vllm:umbp_transfer_jobs_queued", operation="store") == 0
     assert _sample("vllm:umbp_store_backlog_batches") == 0
     # The counters beside them still accumulate.
     assert _sample("vllm:umbp_transfer_submitted_total", operation="load") == 2

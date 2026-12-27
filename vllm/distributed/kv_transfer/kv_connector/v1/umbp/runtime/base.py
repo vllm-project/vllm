@@ -66,8 +66,8 @@ class UMBPWorkerHandle(Protocol):
     def cancel(self, job: TransferJobState) -> TransferJobState:
         """Cancel if possible, otherwise wait until buffers are safe to reuse."""
 
-    def running_transfers(self) -> tuple[int, int]:
-        """Return the (load, store) jobs a transfer thread has started."""
+    def queued_transfers(self) -> tuple[int, int]:
+        """Return the (load, store) jobs no transfer thread has picked up."""
         return (0, 0)
 
     def take_evicted_keys(self) -> Sequence[str]:

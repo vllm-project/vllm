@@ -412,20 +412,24 @@ class UMBPStoreConnectorWorker:
 
     def _live_counts(self) -> dict[str, dict[str, int]]:
         """Jobs this worker has submitted and not yet reaped, by operation."""
-        loads = sum(len(jobs) for jobs in self._load_jobs.values())
-        batched = [len(batch.jobs) for batch in self._pending_stores]
-        stores = len(self._store_jobs) + sum(batched)
-        running_loads = running_stores = 0
+        loads = sum(map(len, self._load_jobs.values()))
+        stores = len(self._store_jobs) + sum(
+            [len(batch.jobs) for batch in self._pending_stores]
+        )
+        queued_loads = queued_stores = 0
         if loads or stores:
-            running = getattr(self.runtime, "running_transfers", None)
-            if running is not None:
-                running_loads, running_stores = running()
+            # Only the runtime knows which jobs a transfer thread has reached;
+            # a job the worker still holds may be running, finished but not
+            # reaped, or refused outright, none of which are queued.
+            queued = getattr(self.runtime, "queued_transfers", None)
+            if queued is not None:
+                queued_loads, queued_stores = queued()
         return {
-            "load": {"in_flight": loads, "running": running_loads},
+            "load": {"in_flight": loads, "queued": queued_loads},
             "store": {
                 "in_flight": stores,
-                "running": running_stores,
-                "backlog": len(batched),
+                "queued": queued_stores,
+                "backlog": len(self._pending_stores),
             },
         }
 
