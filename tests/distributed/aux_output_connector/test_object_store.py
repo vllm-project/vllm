@@ -2415,3 +2415,17 @@ def test_parallel_write_serialization_dispatches_above_threshold(monkeypatch, us
         wait_for_writer(writer)
         assert writer._free_mr_slots is not None and writer._free_mr_slots.qsize() == 3
     writer.close()
+
+
+def test_plan_read_chunks_batches_64mib_objects(monkeypatch):
+    """64 MiB frontier hidden-state objects must pack 4-per-chunk, not 1-by-1."""
+    native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    obj_bytes = 64 * 1024 * 1024
+    monkeypatch.setattr(
+        store,
+        "_query_key_sizes",
+        lambda keys: [obj_bytes] * len(keys),
+    )
+    chunks = store.plan_read_chunks([f"k/{i}" for i in range(8)])
+    assert [len(c) for c in chunks] == [4, 4]
+    store.close()
