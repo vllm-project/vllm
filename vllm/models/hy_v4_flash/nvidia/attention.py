@@ -238,7 +238,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             assert hidden_states.is_contiguous() and out.is_contiguous()
             out = hpc_gated_mla_gemm(hidden_states, self.linear_gate.weight, out)
         else:
-            out = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
+            out, _ = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
         out = self.o_proj(out)[0]
         if self.post_proj_norm is None:
             return out

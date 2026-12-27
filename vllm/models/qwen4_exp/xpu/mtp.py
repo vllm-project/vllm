@@ -253,7 +253,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.layers = nn.ModuleList(
                 Qwen4ExpDecoderLayer(
                     draft_vllm_config,
-                    layer_type="qwen_sparse_attention",
+                    layer_type="indexed_attention",
                     prefix=f"{prefix}.layers.{self.mtp_start_layer_idx + idx}",
                     topk_indices_buffer=topk_indices_buffer,
                 )
@@ -437,9 +437,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
 
 class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
-    # Declared so the target keeps its input embedding on the last PP rank,
-    # where the draft runs (see `spec_decode_needs_target_embed`).
-    has_own_embed_tokens = False
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -502,14 +499,19 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         )
         return self.logits_processor(self.lm_head, hidden_states)
 
+    @classmethod
+    def is_unused_checkpoint_weight(cls, name: str) -> bool:
+        # lm_head and embed_tokens are shared from the target model.
+        remapped_name = _remap_mtp_weight_name(name)
+        return remapped_name is None or remapped_name.startswith(
+            ("lm_head.", "model.embed_tokens.")
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:
-                remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None and not remapped_name.startswith(
-                    ("lm_head.", "model.embed_tokens.")
-                ):
-                    yield remapped_name, weight
+                if not self.is_unused_checkpoint_weight(name):
+                    yield _remap_mtp_weight_name(name), weight
 
         mapper = WeightsMapper(
             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}

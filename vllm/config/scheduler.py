@@ -110,6 +110,11 @@ class SchedulerConfig:
     The cap is not applied when the request is the only one in the batch,
     since there is no other request for it to starve."""
 
+    enable_prefill_progress: bool = False
+    """Report per-request prefill progress to the frontend, so a router can
+    price a running request by what the worker has left instead of by what it
+    charged at admission."""
+
     long_prefill_token_threshold_adaptive: bool = Field(default=False)
     """Floor the effective long prefill token threshold at a fair share of
     the token budget: max_num_batched_tokens divided by the number of
@@ -117,9 +122,10 @@ class SchedulerConfig:
     long_prefill_token_threshold is nonzero."""
 
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
-    """Pipeline parallelism only. Size prefill chunks at the uncached prefill
-    backlog / pp_size, but not below this value, so they fill every stage.
-    0 disables."""
+    """Lower bound on the per-step prefill token limit for pipeline parallelism.
+    vLLM computes the limit by dividing the uncached prefill backlog by the
+    number of stages and rounding up. Individual chunks can be smaller.
+    Set to 0 to disable this limit without disabling chunked prefill."""
 
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
@@ -303,9 +309,10 @@ class SchedulerConfig:
     """
 
     async_scheduling_depth: int = Field(default=2, ge=2)
-    """Steps in flight with async scheduling: the step on the GPU plus
-    `async_scheduling_depth - 1` steps scheduled ahead of it (per pipeline
-    stage beyond the first). The default 2 overlaps one step's host work
+    """Maximum number of batches in flight with async scheduling on a single
+    pipeline stage. Each additional stage adds one batch, for a total of
+    `pipeline_parallel_size + async_scheduling_depth - 1` batches.
+    The default of 2 overlaps one step's host work
     (output processing, scheduling, input preparation) with the next step's GPU
     work. A deeper queue helps when the host round trip is longer than a GPU
     step, as in low-batch decode across nodes with speculative decoding.
@@ -376,6 +383,7 @@ class SchedulerConfig:
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
             "pp_microbatch_min_tokens",
+            "enable_prefill_progress",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
             "enable_chunked_prefill",

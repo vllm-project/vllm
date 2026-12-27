@@ -11,6 +11,7 @@ from msgspec.structs import replace
 
 from vllm.engine.protocol import StreamingInput
 from vllm.exceptions import VLLMValidationError
+from vllm.lora.dp_manager import DPLoRAManager
 from vllm.outputs import STREAM_FINISHED, RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
@@ -253,6 +254,7 @@ async def test_generate_with_async_generator():
 @pytest.mark.asyncio
 async def test_empty_input_stream_finishes_without_engine_request(monkeypatch):
     llm = AsyncLLM.__new__(AsyncLLM)
+    llm._dp_lora_manager = DPLoRAManager(MagicMock())
     monkeypatch.setattr(llm, "_validate_streaming_input_sampling_params", MagicMock())
     monkeypatch.setattr(
         llm, "get_supported_tasks", AsyncMock(return_value=("generate",))
@@ -287,6 +289,7 @@ def _make_streaming_llm(
     monkeypatch: pytest.MonkeyPatch, num_chunks: int, has_request: bool = True
 ):
     llm = AsyncLLM.__new__(AsyncLLM)
+    llm._dp_lora_manager = DPLoRAManager(MagicMock())
     monkeypatch.setattr(llm, "_validate_streaming_input_sampling_params", MagicMock())
     monkeypatch.setattr(llm, "_validate_resumable_request", MagicMock())
     monkeypatch.setattr(

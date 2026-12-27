@@ -368,7 +368,7 @@ def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
 
     scheduler.add_request(dup)
     row = hold.local_row()
-    assert row.queued == 0 and row.x == 0
+    assert row.work == 0 and row.queued == 0 and row.x == 0
 
     hold.hold = True
     output = scheduler.schedule()

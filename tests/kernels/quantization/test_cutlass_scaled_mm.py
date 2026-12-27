@@ -240,8 +240,17 @@ BLOCKWISE_PREFILL_FACTORS = [
     (5120, 5120, 5120),
 ]
 
+# M just above the swap-AB limit and at prefill scale, both not a multiple of 4:
+# on SM 9.0 these run the non-swap-AB path with padded activation scales.
+BLOCKWISE_MISALIGNED_FACTORS = [
+    (65, 6144, 4096),
+    (4097, 4096, 12288),
+]
 
-@pytest.mark.parametrize("m,n,k", MNK_FACTORS + BLOCKWISE_PREFILL_FACTORS)
+
+@pytest.mark.parametrize(
+    "m,n,k", MNK_FACTORS + BLOCKWISE_PREFILL_FACTORS + BLOCKWISE_MISALIGNED_FACTORS
+)
 @pytest.mark.parametrize(
     "a_scale_group_shape,b_scale_group_shape", [((1, 128), (128, 128))]
 )
@@ -648,6 +657,16 @@ def test_cutlass_cuda_graph(per_act_token: bool, per_out_ch: bool):
 
 def test_cutlass_support_opcheck():
     opcheck(torch.ops._C.cutlass_scaled_mm_supports_fp8, (capability_int,))
+
+
+@pytest.mark.parametrize(
+    "supports",
+    [ops.cutlass_scaled_mm_supports_fp8, ops.cutlass_scaled_mm_supports_block_fp8],
+)
+def test_cutlass_fp8_support_requires_compiled_kernel(supports):
+    # Kernel selection trusts these helpers, so they must not report support
+    # for an arch with no compiled CUTLASS FP8 kernel (no build has SM 13.0).
+    assert not supports(130)
 
 
 @pytest.mark.parametrize("num_experts", [8, 64])
