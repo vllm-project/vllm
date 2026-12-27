@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         NixlBaseConnectorWorker,
     )
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
@@ -463,17 +463,34 @@ class NixlPushConnector(NixlBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
+
+    def can_preempt(self, request_id: str) -> bool:
+        return (
+            self.connector_scheduler is None
+            or self.connector_scheduler.far.can_preempt(request_id)
+        )
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Drive push processing on the worker.
 
         The worker enqueues registrations / finished blocks for the
-        background `nixl-push-writer` thread; the writer issues the
-        WRITE transfers and polls NIXL notifs without further
-        engine-thread involvement.
+        background `nixl-push-writer` thread; armed blocks are handed over
+        in `wait_for_save`. The writer issues the WRITE transfers and polls
+        NIXL notifs without further engine-thread involvement.
         """
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def wait_for_save(self):
+        super().wait_for_save()
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.wait_for_save(self._connector_metadata)
 
 
 # Backward compatibility: NixlConnector is the pull-based connector.

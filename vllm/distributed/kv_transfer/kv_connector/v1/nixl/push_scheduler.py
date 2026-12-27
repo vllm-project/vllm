@@ -13,7 +13,9 @@ In push mode, scheduler-side responsibilities are:
   into `_finished_request_blocks` for the lease, and into
   `_newly_finished_push_blocks` so the P worker picks them up via
   `meta.push_finished_blocks` and matches against any D registrations
-  it already received via NIXL notifications.
+  it already received via NIXL notifications. Eligible `max_tokens == 1`
+  requests are armed earlier on their last prefill step via
+  `meta.push_armed_blocks`.
 * Both sides: `has_pending_push_work` keeps the engine main loop stepping
   while pushes are in flight. `update_connector_output` cleans up
   `_finished_request_blocks` once the WRITE completes.
@@ -35,7 +37,10 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     OutgoingTransfer,
     RequestInfo,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
+    ForwardAnchoredSends,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
@@ -49,12 +54,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -108,6 +116,29 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self.decoder_kv_blocks_ttl,
             )
         )
+        self._kv_cache_manager: KVCacheManager | None = None
+        self.far = ForwardAnchoredSends(
+            kv_cache_config,
+            enabled=not vllm_config.kv_transfer_config.is_kv_consumer
+            and not self.use_host_buffer
+            and not vllm_config.kv_transfer_config.enable_kv_checksum
+            and current_platform.is_cuda_alike(),
+        )
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        self._kv_cache_manager = kv_cache_manager
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        params = request.kv_transfer_params
+        if (
+            params
+            and params.get("do_remote_decode")
+            and get_transfer_id(params) is not None
+        ):
+            self.far.track(request)
 
     def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
         """In push mode, D doesn't pull: it registers its blocks with P and
@@ -166,10 +197,20 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
     def on_events(self, events: Sequence[KVEvent]) -> None:
         for event in events:
+            req_id = event.request_id
             # Drop any pending registration deadline; the request either
             # completed or was cancelled.
-            self._push_registration_deadlines.pop(event.request_id, None)
+            self._push_registration_deadlines.pop(req_id, None)
+            if self.far.finish(req_id):
+                # Armed send was not committed by `outgoing` (e.g. aborted):
+                # keep the blocks pinned until the worker releases it.
+                self._finished_request_blocks[req_id] = ()
         super().on_events(events)
+
+    def request_finished(self, request: Request) -> tuple[bool, None]:
+        """Whether the workers report the request's blocks sent: either a
+        send `outgoing` started, or an armed send cancelled in `on_events`."""
+        return request.request_id in self._finished_request_blocks, None
 
     def outgoing(
         self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
@@ -196,6 +237,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         block_ids = blocks.block_ids
         if any(block_ids):
+            was_armed = self.far.finish(request.request_id)
             logger.debug(
                 "NixlPushConnector outgoing(%s) waiting for %d seconds "
                 "before releasing blocks",
@@ -208,10 +250,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # Store finished blocks for worker-level matching with D
             # registrations (via NIXL notifications).
             self._finished_request_blocks[request.request_id] = block_ids
-            self._newly_finished_push_blocks[request.request_id] = (
-                block_ids,
-                transfer_id,
-            )
+            if not was_armed:
+                self._newly_finished_push_blocks[request.request_id] = (
+                    block_ids,
+                    transfer_id,
+                )
 
         return self._outgoing_transfer(request, num_tokens, blocks, is_p_node=True)
 
@@ -261,6 +304,17 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # Their KV checksums, sent with the WRITE's completion notif.
             meta.push_finished_kv_checksums = (
                 scheduler_output.kv_checksums_to_send or {}
+            )
+
+        for req, prompt_blocks in self.far.arm(
+            scheduler_output, self._kv_cache_manager
+        ):
+            assert req.kv_transfer_params is not None
+            transfer_id = get_transfer_id(req.kv_transfer_params)
+            assert transfer_id is not None
+            meta.push_armed_blocks[req.request_id] = (
+                self._transfer_blocks(prompt_blocks).block_ids,
+                transfer_id,
             )
 
         return meta

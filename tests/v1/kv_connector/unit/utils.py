@@ -29,6 +29,7 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    ForwardAnchoredSends,
     contiguous_byte_ranges,
     pair_shards,
     serialize_layer_meta_tensors,
@@ -962,6 +963,8 @@ def make_nixl_push_scheduler(
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
+    sched._kv_cache_manager = None
+    sched.far = ForwardAnchoredSends(sched.kv_cache_config, enabled=False)
 
     # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
     # the handoff planner on both the P and D prefill paths.

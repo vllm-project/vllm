@@ -71,8 +71,7 @@ class BlockMappingTests(unittest.TestCase):
     def test_state_boundary_and_missing_slot(self):
         for num_spec in (0, 1, 3):
             with self.subTest(num_spec=num_spec):
-                # The producer's scratch slots must be excluded before
-                # compacting nulls; the destination is its state slot.
+                # Scratch slots must be excluded before compacting nulls.
                 src_scratch = [30, 0, 32][:num_spec]
                 result = mapping._build_state_block_slice(
                     [0, 12, 0, 13] + src_scratch,
