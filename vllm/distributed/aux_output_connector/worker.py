@@ -531,6 +531,10 @@ class AuxOutputWorkerConnector(ABC):
     def _flush_deferred_put(self, deferred: Any) -> None:  # noqa: B027
         pass
 
+    @staticmethod
+    def _is_output_rank() -> bool:
+        return get_tp_group().is_first_rank and get_pcp_group().is_first_rank
+
     def restore_pcp_rows(self, pcp_manager: PCPManager) -> None:
         """Restore the step's PCP-sharded rows on the output TP rank's group."""
         # Each PCP group has a fixed TP rank. Only the TP0 group has an output
@@ -568,7 +572,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         """Create the output data plane once the KV cache layout is resolved."""
         # Every TP and PCP rank participates in capture collectives, but only
         # the executor output rank owns the auxiliary output data plane.
-        if not (get_tp_group().is_first_rank and get_pcp_group().is_first_rank):
+        if not self._is_output_rank():
             return
 
         vllm_config = self._vllm_config
@@ -848,7 +852,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         # Non-last PP stages never hold LM-head inputs or write objects.
         if not get_pp_group().is_last_rank:
             return
-        is_output_rank = get_tp_group().is_first_rank and get_pcp_group().is_first_rank
+        is_output_rank = self._is_output_rank()
         config = self._vllm_config.aux_output_config
         if config.aux_fields:
             capturer = AuxFieldCapturer(

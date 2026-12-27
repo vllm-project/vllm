@@ -68,6 +68,7 @@ def _capturer_with_buffer(
     tp_size: int = 1,
     pcp_size: int = 1,
     pcp_rank: int = 0,
+    use_ep: bool = True,
     dtype: torch.dtype = torch.int32,
 ) -> RoutedExpertsCapturer:
     # Bypass __init__ so the test can use a CPU buffer and skip the
@@ -85,6 +86,7 @@ def _capturer_with_buffer(
     )
     c.pcp_size = pcp_size
     c.pcp_rank = pcp_rank
+    c.use_ep = use_ep
     return c
 
 
@@ -622,6 +624,7 @@ def test_routed_experts_capturer_exposes_output_profile(
             data_parallel_rank=0,
             tensor_parallel_size=1,
             prefill_context_parallel_size=pcp_size,
+            enable_expert_parallel=False,
         ),
     )
 
@@ -938,7 +941,7 @@ def _run_pcp_step(
             **_PCP_LAYOUT,
         )
         groups.append(_FakePCPGroup(rank_inputs, pcp_rank))
-        with patch(f"{_REC_MODULE}.get_pcp_group", return_value=groups[-1]):
+        with patch.object(pcp_manager_module, "get_pcp_group", return_value=groups[-1]):
             capturer.restore_pcp_rows(manager, write=pcp_rank == 0)
     return capturers, groups
 
@@ -1027,10 +1030,24 @@ def test_pcp_sequence_parallel_capture_recovers_the_local_rows(num_local_tokens)
     assert (capturer.device_buffer[num_local_tokens:] == -1).all()
 
 
-def test_pcp_capture_handles_non_ep_dp_local_sizes():
-    """Non-EP DP+PCP sets `local_sizes` per DP rank; DP+PCP slice takes priority."""
-    capturer = _capturer_with_buffer(dp_rank=1, pcp_size=2, pcp_rank=1, tp_size=2)
-    metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, 5]))
+@pytest.mark.parametrize(
+    ("dp_rank", "pcp_rank", "expected_slice"),
+    [
+        (0, 0, slice(0, 3)),
+        (1, 0, slice(3, 8)),
+        (0, 1, slice(8, 11)),
+        (1, 1, slice(11, 16)),
+    ],
+)
+def test_pcp_capture_handles_non_ep_dp_layouts(dp_rank, pcp_rank, expected_slice):
+    """Non-EP DP+PCP gathers PCP-major (`[DP0_p0, DP1_p0, DP0_p1, DP1_p1]`)
+    and sets SP `local_sizes` per DP rank (len = dp_size * sp_size)."""
+    num_tokens_dp = torch.tensor([3, 5])
+    n_local = int(num_tokens_dp[dp_rank].item())
+    capturer = _capturer_with_buffer(
+        dp_rank=dp_rank, pcp_size=2, pcp_rank=pcp_rank, tp_size=4, use_ep=False
+    )
+    metadata = DPMetadata(num_tokens_across_dp_cpu=num_tokens_dp)
     ctx = _forward_context(dp_metadata=metadata)
     rows = torch.arange(32, dtype=torch.int32).reshape(16, 2)
     with (
@@ -1038,9 +1055,23 @@ def test_pcp_capture_handles_non_ep_dp_local_sizes():
         override_forward_context(ctx),
     ):
         capturer.capture(0, rows)
+    torch.testing.assert_close(
+        capturer.device_buffer[:n_local, 0], rows[expected_slice]
+    )
+    assert (capturer.device_buffer[n_local:, 0] == -1).all()
 
-    torch.testing.assert_close(capturer.device_buffer[:5, 0], rows[11:16])
-    assert (capturer.device_buffer[5:, 0] == -1).all()
+    # Non-EP SP-MoE with TP=4: DP0 pads 6->8 ([2,2,2,2]), DP1 pads 10->12 ([3,3,3,3]).
+    with (
+        metadata.sp_local_sizes(4, pcp_size=2, use_ep=False) as sizes,
+        override_forward_context(ctx),
+    ):
+        sp_rows = torch.arange(2 * sum(sizes), dtype=torch.int32).reshape(-1, 2)
+        dp_base = 0 if dp_rank == 0 else 8
+        sp_start = dp_base + pcp_rank * n_local
+        capturer.capture(1, sp_rows)
+    torch.testing.assert_close(
+        capturer.device_buffer[:n_local, 1], sp_rows[sp_start : sp_start + n_local]
+    )
 
 
 def test_pcp_capture_single_dp_tp_layout_priority_and_sp():

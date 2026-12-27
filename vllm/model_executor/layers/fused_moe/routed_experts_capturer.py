@@ -97,6 +97,9 @@ class RoutedExpertsCapturer:
 
     # Layer id -> row on the layer axis; `None` indexes rows by layer id.
     layer_slots: dict[int, int] | None = None
+    pcp_size: int = 1
+    pcp_rank: int = 0
+    use_ep: bool = True
 
     def __init__(
         self,
@@ -123,12 +126,14 @@ class RoutedExpertsCapturer:
             dtype=torch.int32,
             device=current_platform.device_type,
         )
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
-        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        parallel_config = vllm_config.parallel_config
+        self.dp_rank = parallel_config.data_parallel_rank
+        self.tp_size = parallel_config.tensor_parallel_size
+        self.use_ep = parallel_config.enable_expert_parallel
         self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
             self._restore_local_topk_ids
         )
-        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.pcp_size = parallel_config.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
 
     def set_capture_layers(self, layer_ids: list[int]) -> None:
@@ -160,19 +165,8 @@ class RoutedExpertsCapturer:
         self.device_buffer[offset : offset + len(local_topk_ids), slot] = local_topk_ids
 
     def restore_pcp_rows(self, pcp_manager: PCPManager, write: bool) -> None:
-        """Map the step's PCP rank rows to global batch order, written to
-        `device_buffer` if `write`.
-
-        Every rank of the output PCP group calls this after the forward,
-        outside CUDA graphs. One all-gather covers every layer.
-        """
-        num_local_tokens = pcp_manager.num_gathered_tokens // self.pcp_size
-        gathered = get_pcp_group().all_gather(
-            self.device_buffer[:num_local_tokens], dim=0
-        )
-        if write:
-            rows = pcp_manager.restore_gathered(gathered)
-            self.device_buffer[: len(rows)] = rows
+        """Map the step's PCP rank rows to global batch order in `device_buffer`."""
+        pcp_manager.restore_buffer(self.device_buffer, write=write)
 
     def _restore_local_topk_ids(
         self, topk_ids: torch.Tensor, ctx: ForwardContext
@@ -180,19 +174,13 @@ class RoutedExpertsCapturer:
         """Restore this DP/PCP rank's token rows, trimming trailing SP padding.
 
         Layout priority: cross-DP(/PCP) batch, local batch, PCP-gathered batch,
-        gathered DP/PCP/TP shards, then a local TP shard. Gathered rows are
-        DP-major, PCP-middle, TP-minor; preserve this priority when layout sizes
-        coincide.
-
-        Without DP metadata, use the pre-SP batch descriptor. Unknown counts
-        pass through when PCP is disabled; known counts must match a full,
-        sharded or padded batch. A full local batch avoids gathering, including
-        zero/one-token batches where only the publishing TP0 rank needs the
-        real rows.
+        gathered DP/PCP/TP shards, then a local TP shard. Under EP, gathered
+        rows are DP-major, PCP-middle, TP-minor; without EP, DP gathers before
+        PCP (`MoERunner._maybe_dispatch`) so cross-DP+PCP rows are PCP-major.
         """
         n = topk_ids.shape[0]
         pcp_size = self.pcp_size
-        pcp_rank = self.pcp_rank if pcp_size > 1 else 0
+        pcp_rank = self.pcp_rank
         dp_metadata = ctx.dp_metadata
         if dp_metadata is None:
             if ctx.batch_descriptor is None:
@@ -205,9 +193,14 @@ class RoutedExpertsCapturer:
         else:
             num_tokens_dp = dp_metadata.num_tokens_across_dp_cpu
             num_local_tokens = int(num_tokens_dp[self.dp_rank].item())
-            if n == pcp_size * int(num_tokens_dp.sum().item()):
+            total_dp = int(num_tokens_dp.sum().item())
+            if n == pcp_size * total_dp:
                 dp_start = int(num_tokens_dp[: self.dp_rank].sum().item())
-                start = pcp_size * dp_start + pcp_rank * num_local_tokens
+                start = (
+                    pcp_size * dp_start + pcp_rank * num_local_tokens
+                    if self.use_ep or pcp_size == 1
+                    else pcp_rank * total_dp + dp_start
+                )
                 return topk_ids[start : start + num_local_tokens]
 
         if n == num_local_tokens:
@@ -220,10 +213,15 @@ class RoutedExpertsCapturer:
         if dp_metadata is not None:
             shard_sizes = dp_metadata.local_sizes
             if shard_sizes is not None and n == sum(shard_sizes):
-                num_ranks = len(num_tokens_dp) * pcp_size
+                pcp_in_shards = self.use_ep and pcp_size > 1
+                num_ranks = (
+                    len(num_tokens_dp) * pcp_size
+                    if pcp_in_shards
+                    else len(num_tokens_dp)
+                )
                 if len(shard_sizes) % num_ranks != 0:
                     rank_label = (
-                        "DP/PCP rank count" if pcp_size > 1 else "DP rank count"
+                        "DP/PCP rank count" if pcp_in_shards else "DP rank count"
                     )
                     raise ValueError(
                         "RoutedExpertsCapturer: gathered shard count "
@@ -231,9 +229,14 @@ class RoutedExpertsCapturer:
                         f"{num_ranks}"
                     )
                 shards_per_rank = len(shard_sizes) // num_ranks
-                rank = self.dp_rank * pcp_size + pcp_rank
-                first_shard = rank * shards_per_rank
-                start = sum(shard_sizes[:first_shard])
+                rank = (
+                    self.dp_rank * pcp_size + pcp_rank
+                    if pcp_in_shards
+                    else self.dp_rank
+                )
+                start = sum(shard_sizes[: rank * shards_per_rank])
+                if pcp_size > 1 and not self.use_ep:
+                    start += pcp_rank * num_local_tokens
                 return topk_ids[start : start + num_local_tokens]
 
         shard_n = (num_local_tokens + self.tp_size - 1) // self.tp_size
