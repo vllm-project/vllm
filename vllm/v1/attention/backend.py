@@ -70,6 +70,9 @@ class AttentionBackend(ABC):
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
+    # Does it verify tree drafts along `CommonAttentionMetadata.spec_tree_parents`?
+    supports_spec_tree_verify: ClassVar[bool] = False
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
@@ -509,6 +512,22 @@ class CommonAttentionMetadata:
     """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
+
+    spec_tree_parents: torch.Tensor | None = None
+    """(batch_size, num_speculative_tokens + 1) parent of each verify row of a
+    speculator that drafts trees: row r of request i's query attends its
+    context, itself and its ancestors along `spec_tree_parents[i]` (-1 at the
+    root, -2 for unused sparse slots; a chain for requests without drafts).
+    `None` for chain speculation. Only backends that declare
+    `supports_spec_tree_verify` read it."""
+
+    spec_tree_depths: torch.Tensor | None = None
+    """(batch_size, num_speculative_tokens + 1) int32 logical depth of each
+    verify row, populated alongside `spec_tree_parents` by `SpecTreeInputs`."""
+
+    spec_tree_anc_masks: torch.Tensor | None = None
+    """(batch_size, num_speculative_tokens + 1) int64 ancestor bitmask of each
+    verify row (bit k is set iff row k is row r or an ancestor of row r)."""
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None

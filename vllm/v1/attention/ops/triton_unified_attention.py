@@ -20,6 +20,7 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
     compute_kv_seq_mask,
+    compute_spec_tree_masks,
     compute_tile_loop_bounds,
     find_seq_idx,
     init_softmax_M,
@@ -415,6 +416,12 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    USE_SPEC_TREE: tl.constexpr = False,
+    TREE_SIZE: tl.constexpr = 0,
+    spec_tree_depths_ptr=None,
+    spec_tree_anc_masks_ptr=None,
+    spec_tree_depths_stride: tl.int64 = 0,
+    spec_tree_anc_stride: tl.int64 = 0,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -547,6 +554,31 @@ def kernel_unified_attention(
     if USE_QQ_BIAS:
         qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
 
+    is_tree_seq = False
+    q_depth = query_pos
+    q_anc_mask = tl.zeros([BLOCK_M], dtype=tl.int64)
+    tree_q_abs_lo = context_len + q_block_local_idx * BLOCK_Q
+    if USE_SPEC_TREE:
+        is_tree_seq = cur_batch_query_len <= TREE_SIZE
+        tree_q_mask = is_tree_seq & query_mask_0
+        q_depth = tl.load(
+            spec_tree_depths_ptr + seq_idx * spec_tree_depths_stride + query_pos,
+            mask=tree_q_mask,
+            other=0,
+        )
+        q_depth = tl.where(is_tree_seq, q_depth, query_pos)
+        q_anc_mask = tl.load(
+            spec_tree_anc_masks_ptr + seq_idx * spec_tree_anc_stride + query_pos,
+            mask=tree_q_mask,
+            other=0,
+        )
+        min_q_depth = tl.min(tl.where(query_mask_0, q_depth, TREE_SIZE))
+        tree_q_abs_lo = tl.where(
+            is_tree_seq,
+            context_len + min_q_depth,
+            context_len + q_block_local_idx * BLOCK_Q,
+        )
+
     loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
         context_len,
         seq_len,
@@ -571,6 +603,8 @@ def kernel_unified_attention(
         mm_prefix_range_ptr,
         seq_idx,
         segm_base_tile_or_0=segm_base_tile,
+        USE_SPEC_TREE=USE_SPEC_TREE,
+        tree_q_abs_lo=tree_q_abs_lo,
     )
 
     # iterate through tiles (now limited to the sliding window range)
@@ -644,10 +678,27 @@ def kernel_unified_attention(
             v_tile_mask = tile_mask
             if MASK_V_IN_LOAD:
                 # P is 0 outside the window, but stale blocks may hold inf/NaN.
-                v_tile_mask = v_tile_mask & (
-                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
-                    < SLIDING_WINDOW
-                )
+                if USE_SPEC_TREE:
+                    is_tk_v = (
+                        is_tree_seq
+                        & (seq_offset >= context_len)
+                        & (seq_offset < seq_len)
+                    )
+                    tk_v = tl.where(is_tk_v, seq_offset - context_len, 0)
+                    kd_v = tl.load(
+                        spec_tree_depths_ptr + seq_idx * spec_tree_depths_stride + tk_v,
+                        mask=is_tk_v,
+                        other=0,
+                    )
+                    k_abs_v = tl.where(is_tk_v, context_len + kd_v, seq_offset)
+                    v_tile_mask = v_tile_mask & (
+                        tree_q_abs_lo - k_abs_v < SLIDING_WINDOW
+                    )
+                else:
+                    v_tile_mask = v_tile_mask & (
+                        context_len + q_block_local_idx * BLOCK_Q - seq_offset
+                        < SLIDING_WINDOW
+                    )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
                 mask=dim_mask[None, :] & v_tile_mask[:, None],
@@ -675,26 +726,67 @@ def kernel_unified_attention(
                 v_scale_cache_ptr + v_scale_idx, mask=tile_mask, other=1.0
             )
 
-        query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = compute_kv_seq_mask(
-            query_abs_pos,
-            seq_offset,
-            seq_idx,
-            seq_len,
-            mm_prefix_range_ptr,
-            SLIDING_WINDOW,
-            USE_MM_PREFIX,
-            MAX_MM_RANGES,
-            USE_CAUSAL,
-            USE_PER_SEQ_CAUSAL,
-            per_seq_causal_ptr,
-            rswa_prefix_lens_ptr,
-            R_SWA_WINDOW,
-            USE_R_SWA,
-            CHUNK_LOOKBACK,
-            CHUNK_SIZE,
-            MM_PREFIX_CLAMP_SW,
-        )
+        key_abs_pos_1d = seq_offset
+        if USE_SPEC_TREE:
+            is_tree_k = (
+                is_tree_seq & (seq_offset >= context_len) & (seq_offset < seq_len)
+            )
+            tree_k = tl.where(is_tree_k, seq_offset - context_len, 0)
+            k_depth = tl.load(
+                spec_tree_depths_ptr + seq_idx * spec_tree_depths_stride + tree_k,
+                mask=is_tree_k,
+                other=0,
+            )
+            key_abs_pos_1d = tl.where(is_tree_k, context_len + k_depth, seq_offset)
+            query_abs_pos = context_len + q_depth[:, None]
+            is_prefix_k = seq_offset[None, :] < context_len
+            is_anc_k = ((q_anc_mask[:, None] >> tree_k[None, :].to(tl.int64)) & 1) != 0
+            tree_mask = is_prefix_k | (is_tree_k[None, :] & is_anc_k)
+            if SLIDING_WINDOW > 0 and not USE_R_SWA:
+                tree_mask = tree_mask & (
+                    (query_abs_pos - key_abs_pos_1d[None, :]) < SLIDING_WINDOW
+                )
+            causal_mask = compute_kv_seq_mask(
+                context_len + query_pos[:, None],
+                seq_offset,
+                seq_idx,
+                seq_len,
+                mm_prefix_range_ptr,
+                SLIDING_WINDOW,
+                USE_MM_PREFIX,
+                MAX_MM_RANGES,
+                USE_CAUSAL,
+                USE_PER_SEQ_CAUSAL,
+                per_seq_causal_ptr,
+                rswa_prefix_lens_ptr,
+                R_SWA_WINDOW,
+                USE_R_SWA,
+                CHUNK_LOOKBACK,
+                CHUNK_SIZE,
+                MM_PREFIX_CLAMP_SW,
+            )
+            seq_mask = tl.where(is_tree_seq, tree_mask, causal_mask)
+        else:
+            query_abs_pos = context_len + query_pos[:, None]
+            seq_mask = compute_kv_seq_mask(
+                query_abs_pos,
+                seq_offset,
+                seq_idx,
+                seq_len,
+                mm_prefix_range_ptr,
+                SLIDING_WINDOW,
+                USE_MM_PREFIX,
+                MAX_MM_RANGES,
+                USE_CAUSAL,
+                USE_PER_SEQ_CAUSAL,
+                per_seq_causal_ptr,
+                rswa_prefix_lens_ptr,
+                R_SWA_WINDOW,
+                USE_R_SWA,
+                CHUNK_LOOKBACK,
+                CHUNK_SIZE,
+                MM_PREFIX_CLAMP_SW,
+            )
 
         # S : (BLOCK_M, TILE_SIZE)
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
@@ -726,8 +818,11 @@ def kernel_unified_attention(
         acc = acc * alpha[:, None]
 
         if SLIDING_WINDOW and not MASK_V_IN_LOAD:
-            qpos_lo = q_block_local_idx * BLOCK_Q
-            dist = context_len + qpos_lo - seq_offset[:, None]
+            if USE_SPEC_TREE:
+                dist = tree_q_abs_lo - key_abs_pos_1d[:, None]
+            else:
+                qpos_lo = q_block_local_idx * BLOCK_Q
+                dist = context_len + qpos_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
                 is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
                 sw_mask_v = tl.where(
@@ -1216,6 +1311,9 @@ def unified_attention(
     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
     # False forces the whole-sequence split (for testing and A/B runs).
     window_aware_segments: bool = True,
+    spec_tree_parents: torch.Tensor | None = None,
+    spec_tree_depths: torch.Tensor | None = None,
+    spec_tree_anc_masks: torch.Tensor | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1637,6 +1735,20 @@ def unified_attention(
     # causal window and one query token per sequence (what
     # split_k_segment_layout assumes), split only the window's tiles
     # instead. Every other case keeps the whole-sequence split.
+    use_spec_tree = spec_tree_parents is not None
+    spec_tree_size = 0
+    st_depths_stride = 0
+    st_anc_stride = 0
+    if use_spec_tree:
+        assert spec_tree_parents is not None
+        if spec_tree_depths is None or spec_tree_anc_masks is None:
+            spec_tree_depths, spec_tree_anc_masks = compute_spec_tree_masks(
+                spec_tree_parents
+            )
+        spec_tree_size = spec_tree_parents.shape[1]
+        st_depths_stride = spec_tree_depths.stride(0)
+        st_anc_stride = spec_tree_anc_masks.stride(0)
+
     window_segments = bool(
         use_3d
         and window_aware_segments
@@ -1647,6 +1759,7 @@ def unified_attention(
         and not use_per_seq_causal
         and not use_mm_prefix
         and not use_rswa
+        and not use_spec_tree
     )
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
@@ -1790,6 +1903,12 @@ def unified_attention(
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
+        USE_SPEC_TREE=use_spec_tree,
+        TREE_SIZE=spec_tree_size,
+        spec_tree_depths_ptr=spec_tree_depths if use_spec_tree else None,
+        spec_tree_anc_masks_ptr=spec_tree_anc_masks if use_spec_tree else None,
+        spec_tree_depths_stride=st_depths_stride,
+        spec_tree_anc_stride=st_anc_stride,
         **launch_kwargs,
     )
 
