@@ -72,9 +72,8 @@ class SpeculatorConfig:
     # `prefill_context_kv_only` and drafts read only its sliding-window tail.
     projects_context_kv: ClassVar[bool] = False
 
-    def limit_prefix_cache_hit(self, num_tokens: int, bound: int | None) -> int | None:
-        """Tighten a local prefix lookup to rebuild uncached draft inputs."""
-        return bound
+    # Local prefix hits must leave enough input rows to rebuild draft state.
+    min_prefix_recompute_tokens: ClassVar[int] = 1
 
     # --- SpeculativeConfig setup ---
 

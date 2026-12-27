@@ -794,12 +794,43 @@ def test_gdn_history_keeps_only_committed_rows_across_chunks():
     ],
 )
 def test_dspine2_caps_lookup_before_selecting_recurrent_state(length, bound, expected):
-    config = DSpine2SpeculatorConfig(SimpleNamespace())
-    assert config.limit_prefix_cache_hit(length, bound) == expected
-    assert (
-        DSpineSpeculatorConfig(SimpleNamespace()).limit_prefix_cache_hit(length, bound)
-        == bound
+    from unittest.mock import Mock
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.request import Request
+
+    manager = object.__new__(KVCacheManager)
+    manager.enable_caching = True
+    manager.enable_kv_cache_events = False
+    manager.num_kv_cache_groups = 1
+    manager.min_prefix_recompute_tokens = (
+        DSpine2SpeculatorConfig.min_prefix_recompute_tokens
     )
+    manager.coordinator = Mock()
+    manager.coordinator.find_longest_cache_hit.side_effect = (
+        lambda hashes, limit, *args: (([],), limit // 16 * 16, 0)
+    )
+    manager.create_kv_cache_blocks = Mock()
+    req = SimpleNamespace(
+        num_tokens=length, prefix_cache_hit_limit=None, block_hashes=[]
+    )
+    req.get_max_cache_hit_length = lambda limit: Request.get_max_cache_hit_length(
+        req, limit
+    )
+    probe = max(0, length - 3) // 16 * 16
+    assert manager.get_num_cached_tokens(req) == probe
+    assert manager.get_num_cached_tokens_per_group(req) == (probe,)
+    manager.prefix_probe_group_ids = [0]
+    manager.block_pool = Mock(hash_block_size=16)
+    req.block_hashes = list(range(length // 16))
+    assert manager.extend_cached_prefix(req, 0) == probe
+    req.block_hashes = []
+    assert manager.get_computed_blocks(req, bound)[1] == expected // 16 * 16
+    manager.coordinator.find_longest_cache_hit.assert_called_with([], expected, length)
+    manager.min_prefix_recompute_tokens = (
+        DSpineSpeculatorConfig.min_prefix_recompute_tokens
+    )
+    assert manager.get_num_cached_tokens(req) == (length - 1) // 16 * 16
 
 
 def test_dspine2_prefix_hit_rebuilds_both_histories_across_chunks():
@@ -808,9 +839,7 @@ def test_dspine2_prefix_hit_rebuilds_both_histories_across_chunks():
     worker._bnd = {lid: torch.zeros(2, 3, 1) for lid in (34, 38)}
     worker._bnd_valid = torch.zeros(2, 3, dtype=torch.bool)
     rows = torch.arange(2051).float()[:, None]
-    start = DSpine2SpeculatorConfig(SimpleNamespace()).limit_prefix_cache_hit(
-        2051, None
-    )
+    start = len(rows) - DSpine2SpeculatorConfig.min_prefix_recompute_tokens
     for slot, chunk in [(0, rows), (1, rows[start:-1]), (1, rows[-1:])]:
         worker._update_gdn_history(
             torch.tensor([slot]),

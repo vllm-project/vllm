@@ -177,6 +177,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        min_prefix_recompute_tokens: int = 1,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -185,6 +186,7 @@ class KVCacheManager:
         if max_in_flight_tokens is None:
             max_in_flight_tokens = max_model_len
 
+        self.min_prefix_recompute_tokens = min_prefix_recompute_tokens
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
         self.collect_stats = collect_stats
@@ -336,6 +338,10 @@ class KVCacheManager:
         """Whether a local prefix cache lookup may be run for this request."""
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
+    def _prefix_lookup_limit(self, request: Request) -> int:
+        # Probe and allocation must choose the same recurrent checkpoint.
+        return max(0, request.num_tokens - self.min_prefix_recompute_tokens)
+
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
 
@@ -352,9 +358,8 @@ class KVCacheManager:
         """
         if not self.prefix_cache_lookup_enabled(request):
             return 0
-        # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, self._prefix_lookup_limit(request)
         )
         return num_computed_tokens
 
@@ -366,11 +371,11 @@ class KVCacheManager:
         coordinator = self.coordinator
         if isinstance(coordinator, HybridKVCacheCoordinator):
             _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-                request.block_hashes, request.num_tokens - 1
+                request.block_hashes, self._prefix_lookup_limit(request)
             )
             return per_group_hits
         _, num_computed_tokens, _ = coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, self._prefix_lookup_limit(request)
         )
         return (num_computed_tokens,) * self.num_kv_cache_groups
 
@@ -383,8 +388,9 @@ class KVCacheManager:
             return num_tokens
         block_size = self.block_pool.hash_block_size
         block_hashes = request.block_hashes
-        # The last token is always recomputed.
-        max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
+        max_blocks = min(
+            len(block_hashes), self._prefix_lookup_limit(request) // block_size
+        )
         num_blocks = num_tokens // block_size
         while num_blocks < max_blocks and self.block_pool.get_cached_block(
             block_hashes[num_blocks], self.prefix_probe_group_ids
@@ -433,13 +439,12 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0
 
-        # NOTE: When all tokens hit the cache, we must recompute the last token
-        # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
-        # This can trigger recomputation of an entire block, rather than just
-        # the single last token, because allocate_slots() requires
-        # num_computed_tokens to be block-size aligned. Removing this limitation
-        # could slightly improve performance in the future.
-        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        # Apply before the block lookup. Truncating a hit afterwards would
+        # retain the wrong recurrent state at a block boundary.
+        max_cache_hit_length = min(
+            request.get_max_cache_hit_length(max_cache_hit_length),
+            self._prefix_lookup_limit(request),
+        )
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length, request.num_tokens
