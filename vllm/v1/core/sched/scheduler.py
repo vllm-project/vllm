@@ -107,11 +107,13 @@ logger = init_logger(__name__)
 # number of seconds, so a finer sweep cannot change which requests expire.
 REAP_INTERVAL_SECONDS = 1.0
 
-# Sent to a request the waiting-queue deadline aborted. Retryable, so the
-# serving layer renders it as 503 Service Unavailable - the status vLLM
-# already returns when max_num_queued_reqs refuses a request at admission,
-# so a client sees one contract for "this instance is too busy" whether it
-# is refused at the door or after waiting inside.
+# Sent to a request the waiting-queue deadline aborted. RequestError.
+# to_exception() renders this code as a GracefulHTTPError carrying 503,
+# which is exactly what QueueOverflowError gives when max_num_queued_reqs
+# refuses a request at admission: same status and same error type. A
+# client sees one contract for "this instance is too busy", whether it is
+# refused at the door or after waiting inside. Only the clause naming the
+# cause differs from the admission message.
 WAITING_QUEUE_TIMEOUT_ERROR = RequestError(
     code="waiting_queue_timeout",
     message=(
@@ -3064,7 +3066,7 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting,
                 self.async_kv_waiting,
             )
-            for request in queue.unordered()
+            for request in queue
             if request.status == RequestStatus.WAITING
             and request.num_computed_tokens == 0
             and request.waiting_since is not None
@@ -3542,7 +3544,7 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting,
                 self.async_kv_waiting,
             ):
-                for request in queue.unordered():
+                for request in queue:
                     if request.waiting_since is None:
                         continue
                     # A request queued during the pause has waited no

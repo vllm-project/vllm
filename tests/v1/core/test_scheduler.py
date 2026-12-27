@@ -4,6 +4,7 @@ import dataclasses
 import random
 import time
 from concurrent.futures import Future
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -72,7 +73,6 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue
 from vllm.v1.core.sched.scheduler import (
     REAP_INTERVAL_SECONDS,
     WAITING_QUEUE_TIMEOUT_ERROR,
@@ -10227,17 +10227,24 @@ def test_waiting_queue_timeout_rejects_a_non_integer_env(monkeypatch):
         create_scheduler(max_num_seqs=1)
 
 
-def test_waiting_queue_timeout_error_renders_as_503():
-    """The refusal reaches the client as 503, not 500.
+def test_waiting_queue_timeout_refusal_matches_the_admission_refusal():
+    """Too busy reads the same whether it is refused at the door or inside.
 
     vLLM already answers 503 when max_num_queued_reqs refuses a request at
-    admission (QueueOverflowError), so a request refused after waiting
-    inside must not report a different status for the same condition.
+    admission (QueueOverflowError). A request refused after waiting must
+    carry the same status and the same error type, or a client matching on
+    error.type sees two names for one condition.
     """
-    from http import HTTPStatus
+    from vllm.entrypoints.serve.exception_handling.error_response import (
+        create_error_response,
+    )
+    from vllm.exceptions import QueueOverflowError
 
-    exception = WAITING_QUEUE_TIMEOUT_ERROR.to_exception()
-    assert exception.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    admission = create_error_response(QueueOverflowError()).error
+    deadline = create_error_response(WAITING_QUEUE_TIMEOUT_ERROR.to_exception()).error
+
+    assert deadline.type == admission.type == "Service Unavailable"
+    assert deadline.code == admission.code == HTTPStatus.SERVICE_UNAVAILABLE.value
 
 
 def test_waiting_queue_timeout_does_not_charge_a_blocked_wait(monkeypatch):
@@ -10412,15 +10419,6 @@ def test_waiting_queue_timeout_counts_nothing_without_stats(monkeypatch):
 
     assert scheduler.make_stats() is None
     assert scheduler._queue_timeouts_by_priority == {}
-
-
-def test_request_queue_unordered_default_is_concrete():
-    """A queue implementation that predates unordered() still works.
-
-    Checked on __abstractmethods__ rather than on the symbol existing: an
-    abstract method also exists, and then fails at construction.
-    """
-    assert "unordered" not in RequestQueue.__abstractmethods__
 
 
 def test_waiting_queue_timeout_counts_are_capped_and_cumulative(monkeypatch):
