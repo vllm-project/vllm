@@ -1660,7 +1660,7 @@ def check_goodput_args(args):
                     "The service level objective name should be one of "
                     f"{str(VALID_NAMES)}. "
                 )
-            if slo_val < 0:
+            if math.isnan(slo_val) or slo_val < 0:
                 raise ValueError(
                     f"Invalid value found, {slo_name}: {slo_val}. "
                     "The service level objective value should be "
