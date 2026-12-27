@@ -583,11 +583,15 @@ def _iter_mr_chunks(
     slot is returned automatically before advancing to the next chunk or on
     error, so callers must finish decoding/copying within each loop body.
     """
-    chunk_fn = getattr(store, "read_pipe_chunk_size", None)
-    pipe_chunk = chunk_fn(all_keys) if callable(chunk_fn) else _READ_MR_PIPE_CHUNK
-    chunks = [
-        list(all_keys[i : i + pipe_chunk]) for i in range(0, len(all_keys), pipe_chunk)
-    ]
+    plan_fn = getattr(store, "plan_read_chunks", None)
+    chunks = (
+        plan_fn(all_keys)
+        if callable(plan_fn)
+        else [
+            list(all_keys[i : i + _READ_MR_PIPE_CHUNK])
+            for i in range(0, len(all_keys), _READ_MR_PIPE_CHUNK)
+        ]
+    )
     ready_q: queue.Queue[Any] = queue.Queue()
     stop_event = threading.Event()
     mr_store: Any = store
