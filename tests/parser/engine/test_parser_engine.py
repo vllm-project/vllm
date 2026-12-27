@@ -41,6 +41,7 @@ from vllm.parser.engine.parser_engine_config import (
 from vllm.parser.glm47_moe import glm47_moe_config
 from vllm.parser.parser_manager import ParserManager
 from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.utils import close_truncated_json
 
 # ── Shared test configs ──────────────────────────────────────────────
 
@@ -1912,40 +1913,42 @@ class TestSafeArgPrefix:
         )
 
 
-class TestJsonPrefixTerminator:
-    """Unit tests for ParserEngine._json_prefix_terminator.
-
-    Every non-empty suffix must make the prefix parse; a prefix with no valid
-    completion yields "" so the caller can decline to close it.
-    """
+class TestCloseTruncatedJson:
+    """Unit tests for `close_truncated_json`."""
 
     @pytest.mark.parametrize(
-        "prefix, expected",
+        "text, expected",
         [
-            ('{"a": "x', '"}'),
-            ('{"a": [', "]}"),
-            ('{"a": {"b": "x', '"}}'),
-            # A dangling separator is completed with null, the one value every
-            # schema type accepts.
-            ('{"count": ', "null}"),
-            ('{"a": "x", "b": ', "null}"),
-            ('{"a": {"b": ', "null}}"),
-            ('{"a": "x", "items": [1, ', "null]}"),
-            # An object after a comma cannot be completed without inventing a key.
-            ('{"a": 1, ', ""),
-            # A partial escape cannot be completed without inventing characters.
-            ('{"t": "ab\\', ""),
-            ('{"t": "ab\\u12', ""),
-            ('{"flag": tr', ""),
-            ("", ""),
+            ('{"a": "x', '{"a": "x"}'),
+            ('{"a": [', '{"a": []}'),
+            ('{"a": {"b": "x', '{"a": {"b": "x"}}'),
+            ('{"a": [{"b": 1}, {"b": 2', '{"a": [{"b": 1}, {"b": 2}]}'),
+            ('{"a": "x", "n": 4', '{"a": "x", "n": 4}'),
+            # A key without a value is dropped with its separator, at any depth.
+            ('{"count": ', "{}"),
+            ('{"a": "x", "b": ', '{"a": "x"}'),
+            ('{"a": "x", "b', '{"a": "x"}'),
+            ('{"a": {"b": 1, "c": ', '{"a": {"b": 1}}'),
+            ('{"a": "x", "items": [1, ', '{"a": "x", "items": [1]}'),
+            ('{"a": 1, ', '{"a": 1}'),
+            # Partial literals and escapes are dropped, not guessed.
+            ('{"a": 1, "flag": tr', '{"a": 1}'),
+            ('{"a": [1, -', '{"a": [1]}'),
+            ('{"t": "ab\\', '{"t": "ab"}'),
+            ('{"t": "ab\\u12', '{"t": "ab"}'),
+            ('{"t": "ab\\\\', '{"t": "ab\\\\"}'),
+            ('{"t": ["}", "b\\"', '{"t": ["}", "b\\""]}'),
+            # Not cut off, or not JSON at all.
+            ("", None),
+            ('{"a": 1}', None),
+            ('{"a": bad}', None),
+            ('{"a": bad, "b": "x', None),
         ],
     )
-    def test_json_prefix_terminator(self, prefix, expected):
-        """Each prefix gets its shortest parsing suffix, or "" when none exists."""
-        suffix = ParserEngine._json_prefix_terminator(prefix)
-        assert suffix == expected
-        if suffix:
-            json.loads(prefix + suffix)
+    def test_close_truncated_json(self, text, expected):
+        assert close_truncated_json(text) == expected
+        if expected is not None:
+            json.loads(expected)
 
 
 # ── Coercion instability regression tests ────────────────────────

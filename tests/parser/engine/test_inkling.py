@@ -741,15 +741,15 @@ class TestStreaming:
 class TestTruncatedArgsFlush:
     """Generation that stops inside the args object must still stream valid JSON.
 
-    A span with no completion (a key, a comma, a partial literal or escape) is
-    closed after its last complete value.
+    A dangling key, separator, partial literal or partial escape is dropped, and
+    the span is closed after its last complete value.
     """
 
     @pytest.mark.parametrize(
         "args, expected",
         [
             ('{"s": "hello", "n": 4', {"s": "hello", "n": 4}),
-            ('{"s": "hello", "n": ', {"s": "hello", "n": None}),
+            ('{"s": "hello", "n": ', {"s": "hello"}),
             ('{"s": "hello", "xs": [1, 2', {"s": "hello", "xs": [1, 2]}),
             ('{"s": "hello", "n', {"s": "hello"}),
             ('{"s": "hello", "n"', {"s": "hello"}),
@@ -761,6 +761,8 @@ class TestTruncatedArgsFlush:
             ('{"n": 42, ', {"n": 42}),
             ('{"n": 42, "ok": tr', {"n": 42}),
             ('{"n": 42, "s": "hello", "ok": tr', {"n": 42, "s": "hello"}),
+            ('{"n": tr', {}),
+            ('{"s":"a","n":"42","ok":tr', {"s": "a", "n": "42"}),
         ],
         ids=[
             "number",
@@ -776,6 +778,8 @@ class TestTruncatedArgsFlush:
             "comma_after_number",
             "literal_after_number",
             "literal_after_string_after_number",
+            "first_value",
+            "streamed_value_stays_uncoerced",
         ],
     )
     @pytest.mark.parametrize("end", ["", END_MESSAGE], ids=["eos", "end_message"])

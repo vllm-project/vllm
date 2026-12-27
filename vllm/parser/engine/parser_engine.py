@@ -30,7 +30,11 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.utils import JsonMemberScan, partial_escape_start
+from vllm.parser.utils import (
+    JsonMemberScan,
+    close_truncated_json,
+    partial_escape_start,
+)
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -1297,98 +1301,20 @@ class ParserEngine(Parser):
             final_json = converter(slot.args, False)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
-            return None
-
-        if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
+            final_json = ""
 
         prev = slot.streamed_json
-        if final_json and len(final_json) > len(prev):
-            if prev and not final_json.startswith(prev):
-                return self._close_streamed_json(slot, prev)
-            diff = final_json[len(prev) :]
-            try:
-                json.loads(final_json)
-            except (json.JSONDecodeError, ValueError):
-                # A verbatim converter (inkling) can return a span that EOS cut
-                # off. Without a completion (a key, a comma, a partial literal
-                # or escape), close it after its last complete value instead.
-                suffix = self._json_prefix_terminator(final_json)
-                if not suffix:
-                    cut, _ = self._safe_arg_prefix(final_json)
-                    tail = self._json_prefix_terminator(cut) if cut else ""
-                    if tail and len(cut) > len(prev) and cut.startswith(prev):
-                        slot.streamed_json = cut + tail
-                        return cut[len(prev) :] + tail
-                    return self._close_streamed_json(slot, prev)
-                diff += suffix
-            slot.streamed_json = prev + diff
-            return diff
-        if prev:
-            return self._close_streamed_json(slot, prev)
-        return None
-
-    def _close_streamed_json(self, slot: ToolCallSlot, prev: str) -> str | None:
-        """Close the streamed argument prefix `prev`.
-
-        Returns `None` when `prev` has no completion. Used when the flush
-        result does not extend `prev`, e.g. it drops a parameter the model
-        left open.
-        """
-        suffix = self._json_prefix_terminator(prev)
-        if not suffix:
+        if final_json:
+            # A verbatim converter (inkling) returns a cut-off span as is.
+            final_json = close_truncated_json(final_json) or final_json
+            final_json = self._fix_arg_types(final_json, slot.name, prev)
+        if not final_json.startswith(prev):
+            # E.g. the converter dropped a parameter the model left open.
+            final_json = close_truncated_json(prev) or prev
+        if len(final_json) <= len(prev):
             return None
-        slot.streamed_json = prev + suffix
-        return suffix
-
-    @staticmethod
-    def _json_prefix_terminator(prefix: str) -> str:
-        """Return the shortest suffix that makes `prefix` parse, or `""`."""
-        in_string = False
-        escape = False
-        stack: list[str] = []
-        for c in prefix:
-            if escape:
-                escape = False
-                continue
-            if in_string:
-                if c == "\\":
-                    escape = True
-                elif c == '"':
-                    in_string = False
-                continue
-            if c == '"':
-                in_string = True
-            elif c == "{":
-                stack.append("}")
-            elif c == "[":
-                stack.append("]")
-            elif c in "}]" and stack:
-                stack.pop()
-        if escape:
-            # A lone trailing backslash cannot be completed without inventing
-            # the character it escapes.
-            return ""
-        suffix = ""
-        if in_string:
-            suffix += '"'
-        else:
-            # `null` only makes the prefix parse; it may still fail the tool's
-            # schema. An object cannot be completed after a comma without
-            # inventing a key, so that case yields no suffix.
-            tail = prefix.rstrip()
-            if tail.endswith(":") or (
-                tail.endswith(",") and stack and stack[-1] == "]"
-            ):
-                suffix += "null"
-        suffix += "".join(reversed(stack))
-        if not suffix:
-            return ""
-        try:
-            json.loads(prefix + suffix)
-        except (json.JSONDecodeError, ValueError):
-            return ""
-        return suffix
+        slot.streamed_json = final_json
+        return final_json[len(prev) :]
 
     _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)"')
 
