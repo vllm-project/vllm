@@ -88,6 +88,21 @@ class DmaCopyBackend:
             )
         )
 
+    def flush(self) -> None:
+        """Wait until all previously queued copies have been submitted."""
+        if (
+            self._shutdown
+            or self._queue is None
+            or self._thread is None
+            or not self._thread.is_alive()
+        ):
+            return
+        done = threading.Event()
+        self._queue.put(done)
+        while not done.wait(timeout=0.05):
+            if self._shutdown or not self._thread.is_alive():
+                return
+
     def shutdown(self) -> None:
         if self._shutdown:
             return
@@ -109,6 +124,9 @@ class DmaCopyBackend:
             item = q.get()
             if item is None:
                 return
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
             (
                 src_blocks,
                 dst_blocks,
