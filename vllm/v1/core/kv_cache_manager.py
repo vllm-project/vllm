@@ -9,7 +9,7 @@ from typing import Literal, NamedTuple, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -463,8 +463,48 @@ class KVCacheManager:
             preempted=request.num_preemptions > 0,
         )
 
+    def _partial_hit_exceeds_pool_capacity(
+        self,
+        request: Request,
+        computed_blocks: tuple[list[KVCacheBlock], ...],
+        num_new_computed_tokens: int,
+        num_extra_tokens: int = 0,
+    ) -> bool:
+        """Whether a sub-block partial hit's CoW reservation makes the request
+        exceed total usable GPU pool capacity on an idle engine."""
+        if num_new_computed_tokens <= 0:
+            return False
+        num_local_computed_tokens = (
+            request.num_computed_tokens + num_new_computed_tokens
+        )
+        if not any(
+            manager._has_partial_local_hit(blocks, num_local_computed_tokens)
+            for manager, blocks in zip(
+                self.coordinator.single_type_managers, computed_blocks
+            )
+        ):
+            return False
+        total_usable = self.block_pool.num_gpu_blocks - 1
+        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        needed_with_cow = self.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
+            new_computed_blocks=computed_blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=num_local_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=full_num_tokens,
+            apply_admission_cap=True,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            num_prompt_tokens=request.num_prompt_tokens,
+        )
+        return needed_with_cow > total_usable
+
     def get_computed_blocks(
-        self, request: Request, max_cache_hit_length: int | None = None
+        self,
+        request: Request,
+        max_cache_hit_length: int | None = None,
+        num_extra_tokens: int = 0,
     ) -> tuple[KVCacheBlocks, int, int]:
         """Get the computed (cached) blocks for the request.
         Note that the computed blocks must be full.
@@ -474,6 +514,9 @@ class KVCacheManager:
             max_cache_hit_length: Upper bound on the hit length. Defaults to
                 `request.get_max_cache_hit_length()`; explicit bounds can only
                 reduce the request's cache hit limit.
+            num_extra_tokens: Optional lookahead/decode-step tokens reserved by
+                the caller alongside the full sequence when checking whether a
+                partial-hit CoW reservation fits within total pool capacity.
 
         Returns:
             A tuple containing:
@@ -506,6 +549,25 @@ class KVCacheManager:
             )
         )
 
+        # If a sub-block partial hit's CoW reservation causes an otherwise
+        # admissible request to permanently exceed total usable pool capacity
+        # (which would livelock an idle engine), step down to whole scheduler-
+        # block boundaries until the returned hit is affordable or 0.
+        sched_bs = self.coordinator.scheduler_block_size
+        while num_new_computed_tokens > 0 and self._partial_hit_exceeds_pool_capacity(
+            request, computed_blocks, num_new_computed_tokens, num_extra_tokens
+        ):
+            whole_block_cap = round_down(num_new_computed_tokens, sched_bs)
+            if whole_block_cap >= num_new_computed_tokens:
+                whole_block_cap -= sched_bs
+            if whole_block_cap <= 0:
+                return self.empty_kv_cache_blocks, 0, 0
+            computed_blocks, num_new_computed_tokens, num_uncached = (
+                self.coordinator.find_longest_cache_hit(
+                    request.block_hashes, whole_block_cap, request.num_tokens
+                )
+            )
+
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
         # (e.g. gateway) can learn about them.
@@ -514,7 +576,9 @@ class KVCacheManager:
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
+            self.coordinator.emit_cached_block_events(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.

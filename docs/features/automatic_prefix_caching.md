@@ -4,13 +4,17 @@
 
 Automatic Prefix Caching (APC in short) caches the KV cache of existing queries, so that a new query can directly reuse the KV cache if it shares the same prefix with one of the existing queries, allowing the new query to skip the computation of the shared part.
 
-APC reuses only the longest run of full blocks at the start of the prompt that is already cached. Each block's hash covers every token before it, so a prompt that differs at one token recomputes that block and every block after it, even if the later text is identical. Technical details on how vLLM implements APC can be found [here](../design/prefix_caching.md).
+APC normally reuses the longest run of full blocks at the start of the prompt that is already cached. On supported hybrid layouts (such as Mamba models with a finer `--prefix-match-unit`, or compressed hybrid KV caches whose physical page covers multiple compressed states), APC can also reuse a sub-block prefix tail via copy-on-write at the model's legal recovery alignment. Each block's hash covers every token before it, so a prompt that differs at one token recomputes that block and every block after it, even if the later text is identical. Technical details on how vLLM implements APC can be found [here](../design/prefix_caching.md).
 
 ## Enabling APC in vLLM
 
 Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an example:
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
+
+## Compressed hybrid KV caches
+
+Hybrid models with compressed KV states (where a KV cache spec has `tokens_per_state > 1`, such as compressed MLA paired with sliding-window attention) can have a small prefix hash unit `H` while a single physical page covers many tokens `B` (for example, `H=2`, `B=4096` with `tokens_per_state=128`). When local prefix caching is enabled without Mamba or an external KV connector, vLLM automatically derives the smallest recovery alignment `A` compatible with all compression ratios and non-append-only cache groups (`H <= A < B`) and reuses reachable prompt and shared-prefix boundaries inside append-only attention blocks via copy-on-write without changing physical page sizes. No extra CLI flag is required.
 
 ## Hybrid Mamba models
 

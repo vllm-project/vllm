@@ -214,6 +214,7 @@ class SingleTypeKVCacheManager(ABC):
         # Hybrid fine-grained lookup may lower this after all participating
         # managers have been validated by the coordinator.
         self.cache_hit_alignment_tokens = scheduler_block_size
+        self.compressed_partial_hits = False
         # The block size for this manager; used for actual block allocation.
         self.dcp_world_size = dcp_world_size if kv_cache_group.dcp_sharded else 1
         # The group's block size before DCP scaling.
@@ -690,6 +691,16 @@ class SingleTypeKVCacheManager(ABC):
         reachable_boundaries = [*replay_boundaries]
         if request.shared_prefix_boundary:
             reachable_boundaries.append(request.shared_prefix_boundary)
+        if self.compressed_partial_hits and type(self) is SlidingWindowManager:
+            # Retain scheduler-block-aligned fallback tails (e.g. 4096)
+            # alongside finer compressed-recovery tails (e.g. 128) so siblings
+            # diverging before the finer tail never regress vs baseline hits.
+            for raw_pos in replay_boundaries:
+                sched_fallback = (
+                    raw_pos // self.scheduler_block_size
+                ) * self.scheduler_block_size
+                if sched_fallback > 0:
+                    reachable_boundaries.append(sched_fallback)
 
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,
@@ -709,6 +720,11 @@ class SingleTypeKVCacheManager(ABC):
             block_size=self.block_size,
             kv_cache_group_id=self.kv_cache_group_id,
             block_mask=block_mask,
+            keep_partial_hashes=(
+                self.compressed_partial_hits
+                and isinstance(self, FullAttentionManager)
+                and self.cache_hit_alignment_tokens < self.block_size
+            ),
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
@@ -924,25 +940,29 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             # DCP shards each block's KV across ranks; hashes must be viewed at
             # the sharded block size.
             block_size *= dcp_world_size
+        hash_block_size = block_pool.hash_block_size
         block_hashes = resolve_block_hashes(
             block_hashes,
-            block_pool.hash_block_size,
+            hash_block_size,
             block_size,
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
 
-        # Fine-grained mode (alignment_tokens == hash_block_size <
-        # block_size): resolve_block_hashes kept the raw hash-granularity
-        # list so interior boundaries can be probed.
+        # Fine-grained mode (hash_block_size <= alignment_tokens < block_size):
+        # resolve_block_hashes kept the raw hash-granularity list so interior
+        # boundaries can be probed at `alignment_tokens` multiples.
         fine_grained = (
-            alignment_tokens < block_size and block_size % alignment_tokens == 0
+            alignment_tokens < block_size
+            and block_size % alignment_tokens == 0
+            and alignment_tokens % hash_block_size == 0
+            and not isinstance(block_hashes, BlockHashListWithBlockSize)
         )
         if fine_grained:
-            # list or lazy BlobBlockHashes view
+            # list or lazy BlobBlockHashes view (at hash_block_size stride)
             assert isinstance(block_hashes, Sequence)
             full_block_hashes: BlockHashList = BlockHashListWithBlockSize(
-                block_hashes, alignment_tokens, block_size
+                block_hashes, hash_block_size, block_size
             )
         else:
             full_block_hashes = block_hashes
@@ -961,26 +981,31 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         hit_length = len(computed_blocks[0]) * block_size
 
         # Phase 2 (fine-grained only): extend into the first non-full block by
-        # probing its interior hash boundaries high-to-low (longest hit first).
+        # probing its interior `alignment_tokens` boundaries high-to-low
+        # (longest hit first).
         if fine_grained:
-            # list or lazy BlobBlockHashes view
+            # list or lazy BlobBlockHashes view (at hash_block_size stride)
             assert isinstance(block_hashes, Sequence)
-            scale_factor = block_size // alignment_tokens
-            first_partial_idx = len(computed_blocks[0]) * scale_factor
-            max_partial_idx = min(
-                first_partial_idx + scale_factor - 1,
-                max_length // alignment_tokens,
-                len(block_hashes),
+            max_probe_tokens = min(
+                hit_length + block_size - alignment_tokens,
+                max_length,
+                len(block_hashes) * hash_block_size,
             )
-            for fine_idx in range(max_partial_idx - 1, first_partial_idx - 1, -1):
+            max_aligned_tokens = (
+                max_probe_tokens // alignment_tokens
+            ) * alignment_tokens
+            for boundary_tokens in range(
+                max_aligned_tokens, hit_length, -alignment_tokens
+            ):
+                raw_idx = boundary_tokens // hash_block_size - 1
                 cached_tail = block_pool.get_cached_block(
-                    block_hashes[fine_idx], kv_cache_group_ids
+                    block_hashes[raw_idx], kv_cache_group_ids
                 )
                 if not cached_tail:
                     continue
                 for computed, cached in zip(computed_blocks, cached_tail):
                     computed.append(cached)
-                hit_length = (fine_idx + 1) * alignment_tokens
+                hit_length = boundary_tokens
                 break
 
         hit_length -= hit_length % alignment_tokens
@@ -1003,47 +1028,87 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
-        hash_block_size = self.block_pool.hash_block_size
-        if self.block_size == hash_block_size:
+        alignment_tokens = self.cache_hit_alignment_tokens
+        if (
+            alignment_tokens >= self.block_size
+            or self.block_size % alignment_tokens != 0
+            or alignment_tokens % self.block_pool.hash_block_size != 0
+        ):
             return
-        self._cache_partial_tail_block(request, num_tokens)
+        self._cache_partial_tail_block(
+            request,
+            num_tokens,
+            replay_boundaries=replay_boundaries,
+        )
 
     def _cache_partial_tail_block(
         self,
         request: Request,
         num_tokens: int,
+        *,
+        replay_boundaries: Sequence[int] = (),
     ) -> None:
-        """Cache the prompt tail when it ends inside a cache block.
+        """Cache reachable interior boundaries inside full-attention blocks.
 
-        Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
+        Registers only bounded semantic boundaries (resend, prompt extension,
+        and any detected shared-prefix junction) floored to
+        `self.cache_hit_alignment_tokens`. Append-only attention blocks preserve
+        earlier aliases on the same physical block so siblings hitting an
+        earlier boundary remain reachable via CoW.
         """
         hash_block_size = self.block_pool.hash_block_size
-        boundary_tokens = min(
-            get_reusable_prefix_length(
-                request.num_prompt_tokens,
-                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
-                alignment_tokens=hash_block_size,
-            ),
-            len(request.block_hashes) * hash_block_size,
-        )
-        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
-            return
-        if boundary_tokens % self.block_size == 0:
+        alignment_tokens = self.cache_hit_alignment_tokens
+        max_hashed_tokens = len(request.block_hashes) * hash_block_size
+        is_compressed_partial = self.compressed_partial_hits
+
+        if is_compressed_partial:
+            raw_candidates: list[int] = list(replay_boundaries)
+            if not raw_candidates:
+                raw_candidates.append(
+                    get_reusable_prefix_length(
+                        request.num_prompt_tokens,
+                        num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+                        alignment_tokens=alignment_tokens,
+                    )
+                )
+            if request.shared_prefix_boundary:
+                raw_candidates.append(request.shared_prefix_boundary)
+        else:
+            # Preserve exact existing Mamba hybrid behavior.
+            raw_candidates = [
+                get_reusable_prefix_length(
+                    request.num_prompt_tokens,
+                    num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+                    alignment_tokens=hash_block_size,
+                )
+            ]
+
+        boundaries: set[int] = set()
+        for raw_pos in raw_candidates:
+            capped = min(raw_pos, max_hashed_tokens)
+            boundary_tokens = (capped // alignment_tokens) * alignment_tokens
+            if (
+                0 < boundary_tokens <= num_tokens
+                and boundary_tokens % self.block_size != 0
+            ):
+                boundaries.add(boundary_tokens)
+
+        if not boundaries:
             return
 
         blocks = self.req_to_blocks[request.request_id]
-        block_idx = boundary_tokens // self.block_size
-        if block_idx >= len(blocks):
-            return
-        self.block_pool.cache_partial_block(
-            request=request,
-            block=blocks[block_idx],
-            num_tokens=boundary_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
+        for boundary_tokens in sorted(boundaries):
+            block_idx = boundary_tokens // self.block_size
+            if block_idx >= len(blocks):
+                continue
+            self.block_pool.cache_partial_block(
+                request=request,
+                block=blocks[block_idx],
+                num_tokens=boundary_tokens,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_size=self.block_size,
+                keep_existing_hashes=is_compressed_partial,
+            )
 
 
 class RSWAManager(FullAttentionManager):

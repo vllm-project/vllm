@@ -763,8 +763,24 @@ class Scheduler(SchedulerInterface):
                 request, max_cache_hit_length
             )
 
+        extra_tokens = (
+            max(
+                getattr(self, "num_lookahead_tokens", 0),
+                getattr(self, "_decode_step_tokens", 0)
+                if getattr(self, "scheduler_reserve_full_isl", False)
+                else 0,
+            )
+            if self.connector is None
+            else 0
+        )
         blocks, num_local, shared_prefix_boundary = (
-            self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+            self.kv_cache_manager.get_computed_blocks(
+                request, max_cache_hit_length, num_extra_tokens=extra_tokens
+            )
+            if extra_tokens
+            else self.kv_cache_manager.get_computed_blocks(
+                request, max_cache_hit_length
+            )
         )
         return blocks, num_local, shared_prefix_boundary, False
 
