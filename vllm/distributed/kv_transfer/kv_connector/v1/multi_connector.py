@@ -933,11 +933,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         request: "Request",
         num_computed_tokens: int,
+        num_reconciled_tokens: int,
     ) -> tuple[int, int] | None:
         # Only consulted when no connector had matched tokens, so no
         # connector has been assigned to this request yet.
         for i, connector in enumerate(self._connectors):
-            result = connector.get_hybrid_backfill_tokens(request, num_computed_tokens)
+            result = connector.get_hybrid_backfill_tokens(
+                request, num_computed_tokens, num_reconciled_tokens
+            )
             if result is None:
                 # The child committed a boundary that is still being
                 # promoted. Remember it for the non-range load path and let

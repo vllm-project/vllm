@@ -241,6 +241,7 @@ class KVConnectorBase_V1(ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
+        num_reconciled_tokens: int,
     ) -> tuple[int, int] | None:
         """Resolve a divergent local hybrid hit by backfilling external state.
 
@@ -257,6 +258,9 @@ class KVConnectorBase_V1(ABC):
             request: the request object.
             num_computed_tokens: the number of locally computed tokens
                 backing the divergent hit (block-aligned).
+            num_reconciled_tokens: the local hit every group agrees on, which
+                the scheduler resumes from otherwise; a backfilled boundary
+                must lie past it.
 
         Returns:
             A `(num_local_tokens, num_external_tokens)` tuple: keep the local

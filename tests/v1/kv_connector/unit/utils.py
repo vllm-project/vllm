@@ -768,6 +768,7 @@ class MockKVConnector(KVConnectorBase_V1):
         self,
         request: Request,
         num_computed_tokens: int,
+        num_reconciled_tokens: int,
     ) -> tuple[int, int] | None:
         if self.config.hybrid_backfill_pending:
             return None

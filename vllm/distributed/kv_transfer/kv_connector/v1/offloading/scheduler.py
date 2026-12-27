@@ -2073,18 +2073,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
         return self.config.supports_hybrid_backfill
 
     def get_hybrid_backfill_tokens(
-        self, request: Request, num_computed_tokens: int
+        self, request: Request, num_computed_tokens: int, num_reconciled_tokens: int
     ) -> tuple[int, int] | None:
         """Find the deepest fully-backed boundary at or below a divergent hit.
 
-        Looks up every chunk boundary below `num_computed_tokens` in one
-        manager call and commits the per-group chunk set of the deepest one
-        the tiers hold. Returns `(num_local, num_external)` so the scheduler
-        keeps the local prefix below that boundary and loads just the boundary
-        chunk, which restores the lagging recurrent state. Returns `(0, 0)`
-        when no boundary is fully backed, or `None` while the lookup or the
-        committed boundary is pending; the plan then waits under this step's
-        inputs, so the next `get_num_new_matched_tokens()` commits it again.
+        Looks up every chunk boundary past `num_reconciled_tokens` and up to
+        `num_computed_tokens` in one manager call and commits the per-group
+        chunk set of the deepest one the tiers hold. Returns
+        `(num_local, num_external)` so the scheduler keeps the local prefix
+        below that boundary and loads just the boundary chunk, which restores
+        the lagging recurrent state. Returns `(0, 0)` when no boundary is fully
+        backed, or `None` while the lookup or the committed boundary is
+        pending; the plan then waits under this step's inputs, so the next
+        `get_num_new_matched_tokens()` commits it again.
 
         Must be called after `get_num_new_matched_tokens()`, which refreshes
         the per-group offload keys and releases any previous load plan.
@@ -2112,7 +2113,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._release_plan(req_status)
         self._report_request_keys(req_status)
         candidates: list[tuple[int, KeyBatch]] = []
-        for boundary in range(num_boundaries, 0, -1):
+        min_boundary = num_reconciled_tokens // tokens_per_chunk
+        for boundary in range(num_boundaries, min_boundary, -1):
             req_status.num_locally_computed_tokens = (boundary - 1) * tokens_per_chunk
             batch = self._keys_to_commit(req_status, boundary * tokens_per_chunk)
             if batch.keys:

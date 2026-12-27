@@ -12592,7 +12592,7 @@ def test_hybrid_backfill_returns_deepest_fully_backed_boundary():
     _as_mock(scheduler.manager.lookup).side_effect = lookup
     _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
 
-    assert scheduler.get_hybrid_backfill_tokens(request, 48) == (16, 16)
+    assert scheduler.get_hybrid_backfill_tokens(request, 48, 0) == (16, 16)
     assert req_status.num_locally_computed_tokens == 16
     assert req_status.num_offload_hit_tokens == 16
     assert req_status.load_sources
@@ -12603,13 +12603,34 @@ def test_hybrid_backfill_returns_deepest_fully_backed_boundary():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_reconciled_tokens,expected", [(16, (16, 16)), (32, (0, 0))]
+)
+def test_hybrid_backfill_stays_past_the_reconciled_hit(
+    num_reconciled_tokens: int, expected: tuple[int, int]
+):
+    """A backfill must resume deeper than the local hit every group agrees
+    on; otherwise reconciling is no worse and loads nothing."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_backfill_request(scheduler)
+    lookup, commit_hits = _commit_after_lookup(1, b"h11")
+    _as_mock(scheduler.manager.lookup).side_effect = lookup
+    _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
+
+    assert (
+        scheduler.get_hybrid_backfill_tokens(request, 48, num_reconciled_tokens)
+        == expected
+    )
+
+
+@pytest.mark.cpu_test
 def test_hybrid_backfill_misses_when_no_boundary_is_fully_backed():
     scheduler = _make_partial_tail_scheduler()
     request = _make_backfill_request(scheduler)
     req_status = scheduler._req_status["req"]
     _as_mock(scheduler.manager.commit_hits).return_value = None
 
-    assert scheduler.get_hybrid_backfill_tokens(request, 48) == (0, 0)
+    assert scheduler.get_hybrid_backfill_tokens(request, 48, 0) == (0, 0)
     assert req_status.num_locally_computed_tokens == 0
     assert req_status.num_offload_hit_tokens == 0
     assert req_status.load_sources == {}
@@ -12637,7 +12658,7 @@ def test_hybrid_backfill_keeps_pending_boundary_until_readable():
     _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
 
     assert scheduler.get_num_new_matched_tokens(request, 48)[0] == 0
-    assert scheduler.get_hybrid_backfill_tokens(request, 48) is None
+    assert scheduler.get_hybrid_backfill_tokens(request, 48, 0) is None
     plan = req_status.committed_plan
     assert plan is not None
     assert req_status.num_locally_computed_tokens == 48
@@ -12650,7 +12671,7 @@ def test_hybrid_backfill_keeps_pending_boundary_until_readable():
 
     readable = True
     assert scheduler.get_num_new_matched_tokens(request, 48)[0] == 0
-    assert scheduler.get_hybrid_backfill_tokens(request, 48) == (32, 16)
+    assert scheduler.get_hybrid_backfill_tokens(request, 48, 0) == (32, 16)
 
 
 @pytest.mark.cpu_test
@@ -12659,7 +12680,7 @@ def test_hybrid_backfill_respects_external_kv_opt_out():
     request = _make_backfill_request(scheduler)
     request.skip_reading_external_kv = True
 
-    assert scheduler.get_hybrid_backfill_tokens(request, 48) == (0, 0)
+    assert scheduler.get_hybrid_backfill_tokens(request, 48, 0) == (0, 0)
     _as_mock(scheduler.manager.commit_hits).assert_not_called()
 
 

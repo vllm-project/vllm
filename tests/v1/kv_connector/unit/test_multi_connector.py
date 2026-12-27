@@ -2695,7 +2695,7 @@ def test_hybrid_backfill_delegates_and_assigns_non_range(mc):
     first.get_hybrid_backfill_tokens.return_value = (0, 0)
     second.get_hybrid_backfill_tokens.return_value = (16, 16)
 
-    assert mc.get_hybrid_backfill_tokens(request, 48) == (16, 16)
+    assert mc.get_hybrid_backfill_tokens(request, 48, 0) == (16, 16)
     assert mc._requests_to_connector["request"] == 1
 
 
@@ -2704,7 +2704,7 @@ def test_hybrid_backfill_pending_child_defers_non_range(mc):
     request = MagicMock(request_id="request")
     first.get_hybrid_backfill_tokens.return_value = None
 
-    assert mc.get_hybrid_backfill_tokens(request, 48) is None
+    assert mc.get_hybrid_backfill_tokens(request, 48, 0) is None
     assert mc._requests_to_connector["request"] == 0
 
 
@@ -2716,7 +2716,7 @@ def test_hybrid_backfill_builds_range_load_plan():
         return_value=(16, 16)
     )
 
-    assert connector.get_hybrid_backfill_tokens(request, 48) == (16, 16)
+    assert connector.get_hybrid_backfill_tokens(request, 48, 0) == (16, 16)
     plan = connector._load_plans["request"]
     assert plan.is_async
     assert plan.connector_indices == (1,)

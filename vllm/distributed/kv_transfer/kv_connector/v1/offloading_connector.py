@@ -250,12 +250,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_hybrid_backfill_tokens(
-        self, request: "Request", num_computed_tokens: int
+        self, request: "Request", num_computed_tokens: int, num_reconciled_tokens: int
     ) -> tuple[int, int] | None:
         if self.connector_scheduler is None:
             return (0, 0)
         return self.connector_scheduler.get_hybrid_backfill_tokens(
-            request, num_computed_tokens
+            request, num_computed_tokens, num_reconciled_tokens
         )
 
     def update_state_after_alloc(
