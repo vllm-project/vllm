@@ -103,6 +103,24 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# How often the waiting-queue deadline is swept for. The deadline is a whole
+# number of seconds, so a finer sweep cannot change which requests expire.
+REAP_INTERVAL_SECONDS = 1.0
+
+# Sent to a request the waiting-queue deadline aborted. Retryable, so the
+# serving layer renders it as 503 Service Unavailable - the status vLLM
+# already returns when max_num_queued_reqs refuses a request at admission,
+# so a client sees one contract for "this instance is too busy" whether it
+# is refused at the door or after waiting inside.
+WAITING_QUEUE_TIMEOUT_ERROR = RequestError(
+    code="waiting_queue_timeout",
+    message=(
+        "The engine is currently busy and could not schedule this request "
+        "in time. Please try again later or on a different instance."
+    ),
+    retryable=True,
+)
+
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
@@ -265,10 +283,12 @@ class Scheduler(SchedulerInterface):
                 f"of seconds, got {raw_timeout!r}."
             ) from exc
 
-        # Requests the deadline aborted, waiting to be reported to their
-        # clients. The scheduler cannot reach the output queue, so the
-        # engine drains this after each schedule() and sends the 503.
+        # Requests the deadline aborted in schedule(), waiting for the
+        # refusal update_from_output() appends at the end of the same step.
         self._expired_waiting_reqs: list[Request] = []
+
+        # When the waiting queues were last swept for expired requests.
+        self._last_reap = -REAP_INTERVAL_SECONDS
 
         # Deadline aborts since the last stats, by the priority waited at.
         # Written only when the deadline fires, so an engine that does not
@@ -2044,12 +2064,11 @@ class Scheduler(SchedulerInterface):
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
-        # A new chunk starts a new wait. The session was not queued for a
-        # slot while it waited on the caller, and a long-lived one would
-        # otherwise carry its first stamp and expire the moment it
-        # returned. A request that has run keeps its stamp - the deadline
-        # spares it on num_computed_tokens anyway.
-        session.waiting_since = None
+        # A new chunk starts a new wait. The session is already in a waiting
+        # queue, so _enqueue_waiting_request will not stamp it again; without
+        # this a long-lived session would carry its first stamp and expire
+        # the moment the caller sent more input.
+        self._restamp_waiting_request(session)
         self._refresh_queued_workload(session)
 
         if self.collect_stats:
@@ -2794,6 +2813,22 @@ class Scheduler(SchedulerInterface):
                     )
                 )
 
+        if self._expired_waiting_reqs:
+            # Refused by the waiting-queue deadline. schedule() already
+            # finished these, so only the refusal is left to send.
+            expired, self._expired_waiting_reqs = self._expired_waiting_reqs, []
+            for request in expired:
+                outputs[request.client_index].append(
+                    EngineCoreOutput(
+                        request_id=request.request_id,
+                        new_token_ids=[],
+                        finish_reason=request.get_finished_reason(),
+                        events=request.take_events(),
+                        trace_headers=request.trace_headers,
+                        error=WAITING_QUEUE_TIMEOUT_ERROR,
+                    )
+                )
+
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
             self._update_from_kv_xfer_finished(kv_connector_output)
@@ -2972,6 +3007,17 @@ class Scheduler(SchedulerInterface):
         else:
             self.waiting.add_request(request)
 
+    def _restamp_waiting_request(self, request: Request) -> None:
+        """Start the wait again, for a request that is queued again now.
+
+        A request in a blocked status was not waiting for a slot: it was
+        loading remote KV, compiling a grammar, or waiting on the caller
+        for its next chunk. The sweep skips those statuses, so keeping the
+        first stamp would charge that time to the deadline and expire the
+        request on the very step it became schedulable again.
+        """
+        request.waiting_since = time.monotonic()
+
     def _reap_expired_waiting_requests(self) -> None:
         """Abort requests that have sat in the waiting queue too long.
 
@@ -3003,6 +3049,13 @@ class Scheduler(SchedulerInterface):
         if timeout <= 0 or self._pause_state != PauseState.UNPAUSED:
             return
         now = time.monotonic()
+        # The sweep walks every waiting request, and schedule() runs many
+        # times a second. The deadline is a whole number of seconds, so
+        # sweeping more often than once a second cannot change which
+        # requests expire - it only pays the scan again.
+        if now - self._last_reap < REAP_INTERVAL_SECONDS:
+            return
+        self._last_reap = now
         cutoff = now - timeout
         expired = [
             request
@@ -3032,10 +3085,10 @@ class Scheduler(SchedulerInterface):
         )
         self.finish_requests(
             [request.request_id for request in expired],
-            RequestStatus.FINISHED_ABORTED,
+            RequestStatus.FINISHED_ERROR,
         )
-        # finish_requests frees the request but tells the caller nothing.
-        # Without this the client waits for an answer that never comes.
+        # finish_requests frees the request but emits no output. The refusal
+        # is appended in update_from_output, with the step's other errors.
         self._expired_waiting_reqs.extend(expired)
         if self.collect_stats:
             # Cumulative: make_stats() has callers that discard what they
@@ -3046,16 +3099,6 @@ class Scheduler(SchedulerInterface):
                 if key not in counts and len(counts) >= MAX_TIMEOUT_PRIORITY_KEYS:
                     key = OTHER_PRIORITY_LABEL
                 counts[key] += 1
-
-    def take_expired_waiting_requests(self) -> list[Request]:
-        """Hand over the requests the deadline aborted, and forget them.
-
-        The engine calls this after schedule() to send each one a refusal.
-        """
-        if not self._expired_waiting_reqs:
-            return []
-        expired, self._expired_waiting_reqs = self._expired_waiting_reqs, []
-        return expired
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.
@@ -3492,15 +3535,23 @@ class Scheduler(SchedulerInterface):
             # waiting for a slot. Without this, a pause longer than the
             # deadline - an RL weight sync, say - refuses the whole queue
             # the moment it resumes.
-            paused_for = time.monotonic() - self._paused_since
+            now = time.monotonic()
+            paused_since = self._paused_since
             for queue in (
                 self.waiting,
                 self.kv_holding_waiting,
                 self.async_kv_waiting,
             ):
                 for request in queue.unordered():
-                    if request.waiting_since is not None:
-                        request.waiting_since += paused_for
+                    if request.waiting_since is None:
+                        continue
+                    # A request queued during the pause has waited no
+                    # schedulable time at all, so its wait starts now;
+                    # shifting it by the whole pause would credit it with
+                    # time that passed before it arrived.
+                    request.waiting_since = now - max(
+                        0.0, paused_since - request.waiting_since
+                    )
             self._paused_since = None
         self._pause_state = pause_state
 
@@ -4017,6 +4068,7 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.PREEMPTED
             else:
                 request.status = RequestStatus.WAITING
+            self._restamp_waiting_request(request)
             self._refresh_queued_workload(request)
 
         elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
@@ -4032,6 +4084,7 @@ class Scheduler(SchedulerInterface):
                 return False
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING
+            self._restamp_waiting_request(request)
 
         elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             # Streaming input request waiting for more input.

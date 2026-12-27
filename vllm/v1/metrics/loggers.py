@@ -761,8 +761,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         # Deadline aborts, by the priority the request was waiting at. The
         # deadline is off by default, so this stays empty unless
         # VLLM_WAITING_QUEUE_TIMEOUT_SECONDS is set and has fired. Children
-        # are created the first time a priority expires rather than up
-        # front, because the range of priorities is the caller's to choose.
+        # are made by labels() the first time a priority expires rather
+        # than up front, because the range of priorities is the caller's
+        # to choose.
         self.counter_queue_timeouts = self._counter_cls(
             name="vllm:waiting_queue_timeouts",
             documentation=(
@@ -772,7 +773,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             ),
             labelnames=labelnames + ["priority"],
         )
-        self._queue_timeout_children: dict[tuple[int, str], Counter] = {}
         self._queue_timeout_seen: dict[int, dict[str, int]] = {}
 
         counter_prompt_tokens = self._counter_cls(
@@ -1158,11 +1158,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             if delta <= 0:
                 continue
             seen[priority] = total
-            counter = self._queue_timeout_children.get((engine_idx, priority))
-            if counter is None:
-                counter = self.counter_queue_timeouts.labels(*labelvalues, priority)
-                self._queue_timeout_children[engine_idx, priority] = counter
-            counter.inc(delta)
+            self.counter_queue_timeouts.labels(*labelvalues, priority).inc(delta)
 
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
