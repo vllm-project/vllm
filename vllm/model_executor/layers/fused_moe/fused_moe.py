@@ -1692,11 +1692,8 @@ def get_default_config(
         else:
             config = {"BLOCK_SIZE_M": 64, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
     else:
-        # General defaults for bf16/fp16 and fp8 per-tensor.
-        # Each expert processes roughly tokens_per_expert tokens, so tile sizes
-        # and warp count scale with per-expert load rather than raw batch M.
-        # Thresholds leave ~25% headroom for routing variance so experts do not
-        # spill into a second M-block and re-read weights.
+        # General defaults for bf16/fp16 and fp8 per-tensor: scale tile sizes
+        # with per-expert load (~25% routing-skew headroom).
         tokens_per_expert = (M * topk) / max(E, 1)
         if tokens_per_expert <= 10:
             block_m = 16
@@ -1707,17 +1704,12 @@ def get_default_config(
         else:
             block_m = 128
 
-        # Memory-bound per-expert tiles (block_m <= 32) favor longer K
-        # reductions with BN=64 (keeping BF16 SMEM <= 60 KiB, safe on SM75/T4)
-        # and 4 warps; compute-bound regimes promote to BN=128, BK=64, 8 warps.
+        # Memory-bound tiles keep BN=64, BK=128 (BF16 SMEM <= 60 KiB) & 4 warps.
         block_n = 64 if block_m <= 32 else 128
         block_k = 128 if dtype == "fp8_w8a8" or block_m <= 32 else 64
         num_warps = 4 if block_m <= 32 else 8
 
-        # Group adjacent M-blocks for L2 weight reuse once experts span
-        # multiple M-blocks. Fine-grained MoEs (E > 32) have smaller per-expert
-        # weights and span unrelated experts under moderate group sizes, so
-        # only enable grouping there once each expert spans >= 8 M-blocks.
+        # Enable M-block L2 grouping once each expert spans multiple M-blocks.
         m_blocks_per_expert = tokens_per_expert / block_m
         if m_blocks_per_expert >= (4 if E <= 32 else 8):
             group_m = 16
