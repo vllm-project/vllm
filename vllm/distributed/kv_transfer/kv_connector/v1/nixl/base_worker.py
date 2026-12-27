@@ -204,12 +204,13 @@ class DeferredBlockRelease:
     has completed: an event recorded on the current stream, polled with
     Event.query() so nothing blocks.
 
-    With a host-pinned KV cache, a receive that queues post-processing kernels
-    (block-size or heterogeneous-attention conversion) is reported done only once
-    they finish: the report can free an aborted request's blocks, and a zero-copy
-    pull could otherwise land in them while the kernels still run. Blocks of
-    finished requests need no guard here: the scheduler frees them only after the
-    output of their last step (see KVConnectorBase_V1.has_unordered_loads)."""
+    A receive that queues post-processing kernels (block-size or
+    heterogeneous-attention conversion, zeroing) is reported done only once they
+    finish: the report can free an aborted request's blocks, and a pull into
+    device or host-pinned memory could otherwise land in them while the kernels
+    still run. Blocks of finished requests need no guard here: the scheduler
+    frees them only after the output of their last step (see
+    KVConnectorBase_V1.has_unordered_loads)."""
 
     def __init__(self) -> None:
         self._pending: list[tuple[ReqId, torch.cuda.Event]] = []
@@ -231,7 +232,7 @@ class DeferredBlockRelease:
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
 
-    # Created in __init__ with a host-pinned KV cache (see DeferredBlockRelease).
+    # Created in __init__ with a CUDA KV buffer (see DeferredBlockRelease).
     deferred_recv_report: DeferredBlockRelease | None = None
 
     # Transfer mode included in the NIXL compatibility hash so that a push
@@ -862,10 +863,7 @@ class NixlBaseConnectorWorker:
         # Receives that queue post-processing kernels are reported once those
         # finish: the report can free an aborted request's blocks.
         self.deferred_recv_report = (
-            DeferredBlockRelease()
-            if vllm_config.cache_config.kv_cache_host_pinned
-            and self.kv_buffer_device == "cuda"
-            else None
+            DeferredBlockRelease() if self.kv_buffer_device == "cuda" else None
         )
 
         # Note: host xfer buffer ops when use_host_buffer is True

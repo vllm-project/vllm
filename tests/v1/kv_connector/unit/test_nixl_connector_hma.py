@@ -518,9 +518,9 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
 def test_region_pull_completion_report_waits_for_post_processing(
     region_pull_worker, monkeypatch
 ):
-    """With a host-pinned KV cache, a receive whose completion queues GPU
-    post-processing is reported only once that work has completed: the report
-    frees an aborted request's blocks, which a zero-copy pull may reuse."""
+    """A receive whose completion queues GPU post-processing is reported only
+    once that work has completed: the report frees an aborted request's blocks,
+    which another request's pull may refill."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         RemoteMeta,
         ReqMeta,

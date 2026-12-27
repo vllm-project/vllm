@@ -3444,7 +3444,7 @@ def test_pull_from_hma_pp_stages_only_notifies_a_stage_without_blocks_to_read(
 
 
 @pytest.mark.cpu_test
-def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
+def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(monkeypatch):
     """PP stages pair the uncached token suffix and leave no stale padding.
 
     D's 8-token manager blocks split into two 4-token kernel pages; P's
@@ -3452,6 +3452,10 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
     only the last P page belongs in the first half of D's uncached block.
     Its second half is allocation padding and must be zeroed on completion.
     """
+    # The zeroing runs eagerly on CPU, so the event guarding its report is done.
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: MagicMock(**{"query.return_value": True})
+    )
     decode = _make_pp_attn_worker(
         "decode", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], block_size=8
     )

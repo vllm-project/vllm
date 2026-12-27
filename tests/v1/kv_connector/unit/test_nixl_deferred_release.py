@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NIXL with a host-pinned KV cache: DeferredBlockRelease reports requests only
-after the GPU work queued when they were handed in has completed (used for
-receives with post-processing kernels); finished requests keep the upstream
-release path, fenced by the scheduler."""
+"""NIXL DeferredBlockRelease reports requests only after the GPU work queued
+when they were handed in has completed (used for receives with post-processing
+kernels); finished requests keep the upstream release path, fenced by the
+scheduler."""
 
 import copy
+from unittest.mock import patch
 
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     DeferredBlockRelease,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
     NixlBaseConnector,
+    NixlConnector,
 )
+from vllm.platforms.interface import Platform
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
@@ -24,6 +28,7 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    make_kv_cache_config,
 )
 
 
@@ -66,6 +71,34 @@ def test_no_event_recorded_without_pending(fake_events):
     for _ in range(3):
         dbr.on_step([])
     assert fake_events.recorded == [] and dbr.ready() == set()
+
+
+class _CudaPlatform(Platform):
+    device_type: str = "cuda"
+
+
+@pytest.mark.parametrize("kv_cache_host_pinned", [False, True])
+def test_cuda_kv_buffer_holds_post_processed_receives(
+    default_vllm_config, dist_init, kv_cache_host_pinned
+):
+    """A pull into device memory is no more ordered with queued post-processing
+    kernels than a zero-copy pull into host-pinned memory, so either KV cache
+    reports such receives only after the kernels complete."""
+    vllm_config = create_vllm_config()
+    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    vllm_config.cache_config.kv_cache_host_pinned = kv_cache_host_pinned
+    base_worker = "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker"
+    with (
+        patch(f"{base_worker}.NixlWrapper"),
+        patch(f"{base_worker}.threading.Event"),
+        patch(f"{base_worker}.threading.Thread"),
+        patch(f"{base_worker}.current_platform", _CudaPlatform),
+    ):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        )
+    assert connector.connector_worker is not None
+    assert connector.connector_worker.deferred_recv_report is not None
 
 
 def _with_kv_output(**kwargs):
