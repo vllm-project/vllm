@@ -537,7 +537,7 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     attention of steps of 4096 tokens or more as Ulysses attention (BF16 attention
     weights, kept whole on every rank). Steps that no sharded feature serves are
     sharded from 1024 tokens, and only above the rows the `ergo_boundary_*` routes
-    serve at the TP size when they are on (16384 at TP8). A set
+    serve at the TP size when they are on (32768 at TP8). A set
     `VLLM_RESIDUAL_SP_MIN_TOKENS` shards every step of at least that many tokens
     instead (0 never shards) and the sharded features then run from the larger of
     their minimum and that value, so an explicit 1024 differs from unset. Per-GPU

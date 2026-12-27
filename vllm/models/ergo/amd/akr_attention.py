@@ -11,8 +11,8 @@
 - `attn_swa_verify`: verify attention of the sliding-window (BF16 KV) layers
   (`attention.swa_decode_bf16kv`).
 - `attn_prefill_fp8kv`: global-layer prefill / extend attention
-  (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
-  sequence.
+  (`attention.fp8kv_prefill`) of steps with at most
+  `ergo_prefill_fp8kv_max_query_len` new tokens per sequence.
 
 The routes serve every step size their entries accept, including the parts
 of a `--monokernel` step that run in vLLM (the attention, the first layer's
