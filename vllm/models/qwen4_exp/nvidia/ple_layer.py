@@ -205,6 +205,47 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         conv_state: torch.Tensor,
         conv_weights: torch.Tensor,
     ) -> None:
+        inputs = inputs[: metadata.num_actual_tokens]
+        residual = residual[: metadata.num_actual_tokens]
+        if outer_residual is not None:
+            outer_residual = outer_residual[: metadata.num_actual_tokens]
+
+        if getattr(metadata, "use_mixed_cudagraph", False):
+            state_indices = metadata.state_indices_tensor
+            query_start_loc = metadata.query_start_loc
+            num_accepted_tokens = metadata.num_accepted_tokens
+            spec_sequence_masks = metadata.spec_sequence_masks
+            has_initial_states = metadata.has_initial_states_d
+            assert state_indices is not None
+            assert query_start_loc is not None
+            assert num_accepted_tokens is not None
+            assert spec_sequence_masks is not None
+            assert has_initial_states is not None
+            ple_conv(
+                inputs=inputs,
+                residual=residual,
+                conv_state=conv_state,
+                conv_weights=conv_weights,
+                state_indices=state_indices,
+                outer_residual=outer_residual,
+                mode="mixed",
+                dilation=self.short_conv_dilation,
+                query_start_loc=query_start_loc,
+                num_accepted_tokens=num_accepted_tokens,
+                spec_sequence_masks=spec_sequence_masks,
+                has_initial_states=has_initial_states,
+                spec_query_len=metadata.spec_query_len,
+            )
+            checkpoint = metadata.checkpoint
+            if checkpoint is not None:
+                self._checkpoint_exporter.export(
+                    checkpoint,
+                    raw_qkv=inputs,
+                    conv_state=conv_state,
+                    cu_seqlens=query_start_loc,
+                )
+            return
+
         num_prefills = metadata.num_prefills
         num_decodes = metadata.num_decodes
         num_decode_tokens = metadata.num_decode_tokens
@@ -213,10 +254,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         has_decode = num_decodes > 0
         has_spec = metadata.spec_sequence_masks is not None
         has_non_spec = has_prefill or has_decode
-        inputs = inputs[: metadata.num_actual_tokens]
-        residual = residual[: metadata.num_actual_tokens]
-        if outer_residual is not None:
-            outer_residual = outer_residual[: metadata.num_actual_tokens]
 
         spec_token_indices = None
         non_spec_token_indices = None

@@ -291,6 +291,7 @@ def _ple_conv_kernel(
     state_idx_ptr,
     qsl_ptr,
     num_acc_ptr,
+    spec_mask_ptr,
     has_init_ptr,
     token_idx_ptr,
     has_token_map,
@@ -351,6 +352,14 @@ def _ple_conv_kernel(
             slot_off = tl.minimum(tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1).to(
                 tl.int32
             )
+        elif MODE == "mixed":
+            is_spec = tl.load(spec_mask_ptr + r) != 0
+            num_acc = tl.load(num_acc_ptr + r)
+            slot_off = tl.where(
+                is_spec,
+                tl.minimum(tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1),
+                0,
+            ).to(tl.int32)
         else:
             slot_off = tl.full([], 0, tl.int32)
 
@@ -366,6 +375,10 @@ def _ple_conv_kernel(
         # prior state; null slots in other modes denote inactive rows.
         read_state = state_ok
         out_ok = in_range
+    elif MODE == "mixed":
+        is_spec = tl.load(spec_mask_ptr + r) != 0
+        read_state = state_ok & in_range & (is_spec | has_init)
+        out_ok = in_range & (is_spec | state_ok)
     else:
         read_state = state_ok & has_init
         out_ok = in_range & state_ok
@@ -417,17 +430,24 @@ def _ple_conv_kernel(
         ple_output = (residual + conv_output).to(residual_ptr.dtype.element_ty)
         outer_residual = tl.load(
             outer_residual_ptr + output_t * C + c_offs,
-            mask=c_mask,
+            mask=c_mask & out_ok,
             other=0.0,
         )
         ple_output = outer_residual.to(tl.float32) + ple_output.to(tl.float32)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
-    tl.store(
-        residual_ptr + output_t * C + c_offs,
-        ple_output,
-        mask=c_mask,
-    )
+    if MODE == "mixed":
+        tl.store(
+            residual_ptr + output_t * C + c_offs,
+            ple_output,
+            mask=c_mask & out_ok,
+        )
+    else:
+        tl.store(
+            residual_ptr + output_t * C + c_offs,
+            ple_output,
+            mask=c_mask,
+        )
 
     if MODE == "decode":
         # Decode has one program per request and channel block, so no peer can
@@ -461,6 +481,7 @@ def _ple_conv_writeback_kernel(
     state_idx_ptr,
     qsl_ptr,
     num_acc_ptr,
+    spec_mask_ptr,
     has_init_ptr,
     token_idx_ptr,
     has_token_map,
@@ -497,22 +518,47 @@ def _ple_conv_writeback_kernel(
             tl.int32
         )
         shift = 1
+    elif MODE == "mixed":
+        is_spec = tl.load(spec_mask_ptr + r) != 0
+        num_acc = tl.load(num_acc_ptr + r)
+        slot_off = tl.where(
+            is_spec,
+            tl.minimum(tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1),
+            0,
+        ).to(tl.int32)
+        shift = tl.where(is_spec, 1, qlen)
     else:
         slot_off = tl.full([], 0, tl.int32)
         shift = qlen
-        if qlen <= 0:
-            return
+    if qlen <= 0:
+        return
 
     has_init = tl.load(has_init_ptr + r) != 0 if HAS_INIT else True
-    src_ok = state_ok if MODE == "spec" else state_ok & has_init
+    if MODE == "spec":
+        src_ok = state_ok
+    elif MODE == "mixed":
+        src_ok = state_ok & (is_spec | has_init)
+    else:
+        src_ok = state_ok & has_init
 
-    WRITE_W: tl.constexpr = STATE_WIDTH if MODE == "spec" else STATE_LEN
+    WRITE_W: tl.constexpr = (
+        STATE_WIDTH if MODE == "spec" or MODE == "mixed" else STATE_LEN
+    )
     base_state = state_ptr + sid * state_bs
     for i in tl.static_range(0, WRITE_W):
         m = shift + i
         from_state = m <= STATE_LEN - 1
         # Short or graph-padded spec chunks preserve the unused state tail.
-        do_write = i < STATE_LEN + qlen - 1 if MODE == "spec" else True
+        if MODE == "spec":
+            do_write = i < STATE_LEN + qlen - 1
+        elif MODE == "mixed":
+            do_write = tl.where(
+                is_spec,
+                i < STATE_LEN + qlen - 1,
+                i < STATE_LEN,
+            )
+        else:
+            do_write = True
         state_value = tl.load(
             base_state + (slot_off + m) * state_ws + c_offs * state_cs,
             mask=c_mask & from_state & src_ok,
@@ -545,10 +591,11 @@ def ple_conv(
     state_indices: torch.Tensor,
     outer_residual: torch.Tensor | None,
     *,
-    mode: Literal["decode", "spec", "prefill"],
+    mode: Literal["decode", "spec", "prefill", "mixed"],
     dilation: int,
     query_start_loc: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
+    spec_sequence_masks: torch.Tensor | None = None,
     has_initial_states: torch.Tensor | None = None,
     spec_query_len: int = 1,
     token_indices: torch.Tensor | None = None,
@@ -557,7 +604,7 @@ def ple_conv(
     A non-None outer_residual enables both fused residual additions.
     """
     BLOCK_C = 512
-    kernel_spec_query_len = spec_query_len if mode == "spec" else 1
+    kernel_spec_query_len = spec_query_len if mode == "spec" or mode == "mixed" else 1
     T, C = inputs.shape
     K = conv_weights.shape[1]
     state_len = (K - 1) * dilation
@@ -591,6 +638,20 @@ def ple_conv(
         num_reqs = state_indices.numel()
         binary_search_iters = max(num_reqs, 1).bit_length()
         has_initial_states_arg = True
+    elif mode == "mixed":
+        if (
+            query_start_loc is None
+            or num_accepted_tokens is None
+            or spec_sequence_masks is None
+            or has_initial_states is None
+        ):
+            raise ValueError(
+                "query_start_loc, num_accepted_tokens, spec_sequence_masks, and "
+                "has_initial_states are required for mixed short-conv"
+            )
+        num_reqs = state_indices.numel()
+        binary_search_iters = max(num_reqs, 1).bit_length()
+        has_initial_states_arg = True
     else:
         raise ValueError(f"Unsupported short-conv mode: {mode}")
 
@@ -610,6 +671,7 @@ def ple_conv(
         state_indices,
         query_start_loc,
         num_accepted_tokens,
+        spec_sequence_masks if spec_sequence_masks is not None else state_indices,
         has_initial_states,
         token_indices if token_indices is not None else state_indices,
         token_indices is not None,
@@ -640,6 +702,7 @@ def ple_conv(
             state_indices,
             query_start_loc,
             num_accepted_tokens,
+            spec_sequence_masks if spec_sequence_masks is not None else state_indices,
             has_initial_states,
             token_indices if token_indices is not None else state_indices,
             token_indices is not None,
