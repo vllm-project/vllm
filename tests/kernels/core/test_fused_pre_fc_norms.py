@@ -112,3 +112,27 @@ def test_fused_pre_fc_norms_split_correctness(
         rtol=rtol,
         atol=atol,
     )
+
+
+@requires_cuda
+@pytest.mark.parametrize("split", [False, True])
+def test_fused_pre_fc_norms_large_values(split: bool):
+    set_random_seed(0)
+    embeds = torch.randn(4, 257, device="cuda") * 1e20
+    hidden = torch.randn(4, 129 if split else 257, device="cuda") * 1e20
+    embeds[0].zero_()
+    hidden[1].zero_()
+    emb_w = torch.randn(embeds.shape[-1], device="cuda") * 0.2
+    hid_w = torch.randn(hidden.shape[-1], device="cuda") * 0.2
+
+    if split:
+        emb_out, hid_out = fused_pre_fc_norms_split(embeds, hidden, emb_w, hid_w, EPS)
+    else:
+        out = fused_pre_fc_norms(embeds, hidden, emb_w, hid_w, EPS)
+        emb_out, hid_out = out.chunk(2, dim=-1)
+
+    for x, w, out in [(embeds, emb_w, emb_out), (hidden, hid_w, hid_out)]:
+        x64 = x.double()
+        ref = x64 * torch.rsqrt(x64.square().mean(-1, keepdim=True) + EPS)
+        ref *= 1 + w.double()
+        torch.testing.assert_close(out, ref.float(), rtol=1e-6, atol=1e-6)
