@@ -13,6 +13,9 @@ prefix cache, modeled as an LRU, then the CPU tier, which is vLLM's own
   as if the others came with `max_offload_tokens: 0`. The label is an oracle: it reads
   the whole trace. `10% wrong` flips a tenth of the labels at random.
 
+`Stored tokens reused` is the share of the stored tokens that a later request loads
+before they are evicted. The others were written for nothing.
+
 Download the public Mooncake traces and replay them:
     curl -LO "https://raw.githubusercontent.com/kvcache-ai/Mooncake/main/FAST25-release/traces/{toolagent,conversation,synthetic}_trace.jsonl"
     python benchmarks/kv_offload/benchmark_trace_replay.py *_trace.jsonl
@@ -113,6 +116,8 @@ def replay(
     """
     gpu_cache: OrderedDict[OffloadKey, None] = OrderedDict()
     tokens: Counter[str] = Counter()
+    # Blocks that were stored, counted, and not loaded yet.
+    unused: set[OffloadKey] = set()
     for i, (req, store) in enumerate(zip(requests, stores)):
         ctx = ReqContext(req_id=str(i))
         manager.on_new_request(ctx)
@@ -159,6 +164,9 @@ def replay(
             tokens["hit"] += hits * block_size
             tokens["loaded"] += len(loaded) * block_size
             tokens["stored"] += len(stored) * block_size
+            tokens["reused"] += len(unused.intersection(loaded)) * block_size
+            unused.difference_update(loaded)
+            unused.update(stored)
     return tokens
 
 
@@ -220,9 +228,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         requests = [r for r in requests if r["input_length"] <= args.max_prompt_tokens]
         requests.sort(key=lambda r: r["timestamp"])
         # The labels read the whole trace, even if only a part of it is replayed.
-        label_size = max(args.block_size, args.chunk_hash_size)
         labels = oracle_labels(
-            [block_keys(r, label_size, args.chunk_hash_size) for r in requests]
+            [block_keys(r, args.block_size, args.chunk_hash_size) for r in requests]
         )
         requests = [r for r in requests if r["timestamp"] < end]
         counted = [r for r in requests if r["timestamp"] >= start]
@@ -234,8 +241,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"\n{path.stem}: {len(counted):,} requests from {first:,.0f} s to "
             f"{last:,.0f} s, {prompt_tokens:,} prompt tokens\n"
         )
-        print("| Policy | Prefix hit rate | Tokens loaded | Tokens stored |")
-        print("| --- | --- | --- | --- |")
+        print(
+            "| Policy | Prefix hit rate | Tokens loaded | Tokens stored "
+            "| Stored tokens reused |"
+        )
+        print("| --- | --- | --- | --- | --- |")
 
         rng = random.Random(0)
         wrong_labels = [label != (rng.random() < 0.1) for label in labels]
@@ -266,9 +276,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 start,
             )
             hit_rate = tokens["hit"] / prompt_tokens
+            reused = tokens["reused"] / tokens["stored"] if tokens["stored"] else 0
             print(
                 f"| {name} | {hit_rate:.1%} | {tokens['loaded']:,} "
-                f"| {tokens['stored']:,} |",
+                f"| {tokens['stored']:,} | {reused:.1%} |",
                 flush=True,
             )
 

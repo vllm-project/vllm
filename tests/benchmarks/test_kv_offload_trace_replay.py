@@ -59,22 +59,22 @@ def test_trace_replay_compares_store_policies(tmp_path, capsys, ids_per_block):
 
     assert replay() == (
         "tiny: 7 requests from 0 s to 6 s, 11,588 prompt tokens",
-        "| no offload | 0.0% | 0 | 0 |",
-        "| store all | 0.0% | 0 | 8,704 |",
+        "| no offload | 0.0% | 0 | 0 | 0.0% |",
+        "| store all | 0.0% | 0 | 8,704 | 0.0% |",
         # The second turn stores blocks 1 and 2. The third loads them and stores 4.
-        "| store_threshold 2 | 8.8% | 1,024 | 1,536 |",
+        "| store_threshold 2 | 8.8% | 1,024 | 1,536 | 66.7% |",
         # The first turn stores 1 and 2, the second loads them and stores 4, and the
         # third loads all three.
-        "| by label | 22.1% | 2,560 | 1,536 |",
+        "| by label | 22.1% | 2,560 | 1,536 | 100.0% |",
     )
     # With the first three prompts as a warm-up, the second turn still loads what the
     # first one stored, but only the store of block 4 counts.
     assert replay("--window", "3", "inf") == (
         "tiny: 4 requests from 3 s to 6 s, 7,280 prompt tokens",
-        "| no offload | 0.0% | 0 | 0 |",
-        "| store all | 0.0% | 0 | 5,632 |",
-        "| store_threshold 2 | 14.1% | 1,024 | 1,536 |",
-        "| by label | 35.2% | 2,560 | 512 |",
+        "| no offload | 0.0% | 0 | 0 | 0.0% |",
+        "| store all | 0.0% | 0 | 5,632 | 0.0% |",
+        "| store_threshold 2 | 14.1% | 1,024 | 1,536 | 66.7% |",
+        "| by label | 35.2% | 2,560 | 512 | 100.0% |",
     )
 
 
@@ -87,3 +87,17 @@ def test_oracle_label_skips_partial_blocks():
     requests = [{"input_length": n, "hash_ids": ids} for n, ids in turns]
     keys = [block_keys(request, 512, 512) for request in requests]
     assert oracle_labels(keys) == [True, True, False]
+
+
+def test_oracle_label_counts_blocks_smaller_than_a_hash_id(tmp_path, capsys):
+    """A prompt that does not fill one hash ID still has blocks to reuse."""
+    trace = tmp_path / "short.jsonl"
+    with trace.open("w") as f:
+        for second, prompt in enumerate([1, 2, 1]):
+            request = {"timestamp": second, "input_length": 100, "hash_ids": [prompt]}
+            f.write(json.dumps(request) + "\n")
+
+    # The GPU cache holds one prompt of 6 blocks, so the third turn needs the CPU tier.
+    main([str(trace), "--block-size=16", "--gpu-tokens=96", "--cpu-tokens=192"])
+
+    assert "| by label | 32.0% | 96 | 96 | 100.0% |" in capsys.readouterr().out
