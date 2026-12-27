@@ -33,7 +33,7 @@ class CompressedSlotMappingKernel(
 ):
     TRITON_BLOCK_SIZE = 1024
 
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         compress_ratio: int
         triton_block_size: int
@@ -95,18 +95,21 @@ class CompressedSlotMappingKernel(
             block_numbers = tl.load(
                 block_table_ptr + batch_idx * block_table_stride + block_ids,
                 mask=mask & is_valid,
+                other=0,
             )
             slot_ids = block_numbers.to(tl.int64) * block_size + (
                 pos_after_compress % block_size
             )
 
-            # NOTE
-            slot_ids = tl.where(is_valid, slot_ids, PAD_ID)
+            # Block 0 is the reserved null block; dummy or padded rows whose
+            # block_table entry is 0 must map to PAD_ID rather than writing
+            # into overlaid physical block 0.
+            slot_ids = tl.where(is_valid & (block_numbers != 0), slot_ids, PAD_ID)
             tl.store(
                 compressed_slot_mapping_ptr + query_start + offset, slot_ids, mask=mask
             )
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         compress_ratio: int,
@@ -195,11 +198,11 @@ def get_compressed_slot_mapping(
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
 ) -> torch.Tensor:
-    """Slot mapping for writing the compressed states of ``num_tokens`` tokens.
+    """Slot mapping for writing the compressed states of `num_tokens` tokens.
 
-    Every ``compress_ratio`` tokens share one compressed state, written by the
+    Every `compress_ratio` tokens share one compressed state, written by the
     last of them: that token maps to the state's slot, the others to PAD. A
-    token whose own ``slot_mapping`` entry is PAD maps to PAD too: SWA bounded
+    token whose own `slot_mapping` entry is PAD maps to PAD too: SWA bounded
     replay recomputes tokens whose KV is cached already, and their compressed
     states must not be rewritten either.
     """

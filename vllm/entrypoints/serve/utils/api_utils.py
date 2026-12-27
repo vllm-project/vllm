@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
-import orjson
+import meteorjson
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -17,10 +17,7 @@ from starlette.background import BackgroundTask, BackgroundTasks
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 
 def create_json_response(
@@ -39,8 +36,8 @@ def create_json_response(
     else:
         content = [item.model_dump() for item in result]
     try:
-        body = orjson.dumps(
-            content, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY
+        body = meteorjson.dumps(
+            content, option=meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY
         )
     except TypeError:
         # Preserve JSONResponse support for integers outside the 64-bit range.
@@ -148,12 +145,12 @@ def json_or_sse_responses(
     chunk_model: type[BaseModel],
     error_responses: dict[int, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Route kwargs for an endpoint answering with ``unary_model`` as JSON, or
-    with SSE ``data`` events carrying ``chunk_model`` when ``stream=true``.
+    """Route kwargs for an endpoint answering with `unary_model` as JSON, or
+    with SSE `data` events carrying `chunk_model` when `stream=true`.
 
-    FastAPI only registers models reachable from ``response_model`` or an
-    additional response's ``model``. The chunk model rides on the 200 entry,
-    which also overwrites the JSON schema, so ``openapi_extra`` restores it.
+    FastAPI only registers models reachable from `response_model` or an
+    additional response's `model`. The chunk model rides on the 200 entry,
+    which also overwrites the JSON schema, so `openapi_extra` restores it.
     """
     unary_ref = {"$ref": f"#/components/schemas/{unary_model.__name__}"}
     chunk_ref = {"$ref": f"#/components/schemas/{chunk_model.__name__}"}

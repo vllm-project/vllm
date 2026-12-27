@@ -3,8 +3,9 @@
 """Check agent instruction files and skills against vLLM's conventions.
 
 Agents fail silently on a broken setup: a skill with no `.claude/skills` symlink
-or with unparsable frontmatter is simply never offered, and a dead link reads as
-missing guidance. See `docs/contributing/editing-agent-instructions.md` for the
+or with unparsable frontmatter is simply never offered, an `AGENTS.md` without a
+`CLAUDE.md` stub is skipped by some Claude Code sessions, and a dead link reads
+as missing guidance. See `docs/contributing/editing-agent-instructions.md` for the
 rules enforced here.
 
 Usage:
@@ -26,6 +27,7 @@ SYMLINK = "120000"
 ROOT_GUIDE_MAX_LINES = 200
 DOMAIN_GUIDE_MAX_LINES = 300
 SKILL_MAX_LINES = 500
+CLAUDE_STUB = "@AGENTS.md\n"
 
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -104,13 +106,23 @@ def check_skill_frontmatter(files: dict[str, str]) -> tuple[list[str], list[str]
     return errors, notes
 
 
-def check_no_claude_md(files: dict[str, str]) -> list[str]:
-    return [
-        f"{path}: remove it; Claude Code reads AGENTS.md, but not where a "
-        "CLAUDE.md exists"
-        for path in files
-        if posixpath.basename(path) == "CLAUDE.md"
-    ]
+def check_claude_md_stubs(files: dict[str, str]) -> list[str]:
+    # Claude Code skips AGENTS.md when any CLAUDE.md (e.g. a contributor's own)
+    # is at or above the working directory, so each one is imported explicitly.
+    errors = []
+    for path in files:
+        name = posixpath.basename(path)
+        if name == "AGENTS.md":
+            stub = posixpath.join(posixpath.dirname(path), "CLAUDE.md")
+            if stub not in files:
+                Path(stub).write_text(CLAUDE_STUB)
+                errors.append(f"{stub}: was missing; created it, please `git add` it")
+        elif name == "CLAUDE.md" and (
+            Path(path).read_text() != CLAUDE_STUB
+            or posixpath.join(posixpath.dirname(path), "AGENTS.md") not in files
+        ):
+            errors.append(f"{path}: allowed only as {CLAUDE_STUB!r} next to AGENTS.md")
+    return errors
 
 
 def check_line_budgets(files: dict[str, str]) -> list[str]:
@@ -164,7 +176,7 @@ def check(files: dict[str, str]) -> tuple[list[str], list[str]]:
     """Return (errors, advisory notes) for the tracked files under the cwd."""
     errors, notes = check_skill_frontmatter(files)
     errors += check_skill_links(files)
-    errors += check_no_claude_md(files)
+    errors += check_claude_md_stubs(files)
     errors += check_line_budgets(files)
     errors += check_links(files)
     return errors, notes

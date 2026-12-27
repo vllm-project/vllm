@@ -1,0 +1,7 @@
+model_name: "openai/gpt-oss-20b"
+# Measured 0.3215 and 0.3161 (AITER) on gfx1201.
+accuracy_threshold: 0.32
+tolerance: 0.05
+num_questions: 1319
+num_fewshot: 5
+server_args: "--max-model-len 8192"
