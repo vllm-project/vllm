@@ -108,9 +108,6 @@ def explore_comb_workloads(
     print(f"Bench parameters: {bench_comb.as_text() or '(None)'}")
     print(f"Number of workload iterations: {workload_iters}")
 
-    if workload_iters < 2:
-        raise ValueError("`workload_iters` should be at least 2")
-
     dataset_size = DEFAULT_NUM_PROMPTS
     if "num_prompts" in bench_comb:
         dataset_size = int(bench_comb["num_prompts"])
@@ -225,6 +222,9 @@ def explore_combs_workloads(
     warmup_num_prompts: int,
     continue_on_error: bool,
 ):
+    if workload_iters < 2:
+        raise ValueError("`workload_iters` should be at least 2")
+
     if any(bench_comb.has_param(workload_var) for bench_comb in bench_params):
         raise ValueError(
             f"You should not override `{workload_var}` in `bench_params` "
