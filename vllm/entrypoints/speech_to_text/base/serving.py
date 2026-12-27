@@ -559,7 +559,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
         list_result_generator = []
         try:
-            for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
+            for chunk_idx, engine_input in enumerate(engine_inputs):
+                request_id_item = engine_request_ids[chunk_idx]
                 self._log_inputs(
                     request_id_item,
                     engine_input,
@@ -588,6 +589,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     and not request.stream
                     and sampling_params.temperature == 0
                 ):
+
+                    def _track_attempt_id(
+                        attempt_id: str, idx: int = chunk_idx
+                    ) -> None:
+                        engine_request_ids[idx] = attempt_id
+
                     generator = generate_with_temperature_fallback(
                         self.engine_client.generate,
                         engine_input,
@@ -595,6 +602,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         request_id_item,
                         vocab_size=self.model_config.get_vocab_size(),
                         long_form=len(engine_inputs) > 1,
+                        on_attempt=_track_attempt_id,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
