@@ -28,7 +28,9 @@ The planner assumes that an expert's load splits evenly over its replicas,
 which EPLB's per-token hash does on average. The shipped
 `vllm/distributed/eplb/plans/expert_plan_S49.npz` is
 `--slots 49 --mode 2d --draft-mode all` (draft slots 17) on the counts of
-`tests/models/deepseek_v41/amd/data/expert_counts_agentx_c1024.npz`.
+`tests/models/deepseek_v41/amd/data/expert_counts_agentx_c1024.npz`;
+`expert_plan_S49_decode.npz`, for decode-only (PD decode) instances, is the
+same with `--mode decode`.
 
 Usage:
     python -m vllm.models.deepseek_v41.amd.expert_placement_plan \\

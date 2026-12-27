@@ -362,6 +362,23 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
     --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
 ```
 
+The decode instance of a disaggregated prefill/decode deployment runs decode
+steps only. For it, vLLM also ships `expert_plan_S49_decode.npz`, made from the
+same counts by the planner below with `--mode decode`. It balances the
+decode-step load alone, so do not use it on an instance that runs prefill. At
+decode batch sizes a rank's MoE time follows how many of its experts receive
+tokens; this plan keeps that count even across ranks, while dynamic EPLB
+balances the token load only and can let the count drift apart between
+rearrangements.
+
+```bash
+# decode instance
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 8 --enable-expert-parallel --moe-backend aiter_mega_moe \
+    --enable-eplb \
+    --eplb-config '{"initial_placement":"expert_plan_S49_decode.npz","rebalance":false}'
+```
+
 A plan fitted on your own traffic usually balances better. To make one:
 
 1. Serve with `VLLM_DSV41_EXPERT_COUNTS=<dir>` and run representative traffic.
@@ -370,7 +387,7 @@ A plan fitted on your own traffic usually balances better. To make one:
    `<dir>/expert_counts_dp<rank>.npz` every 60 s and at exit. Traffic before CUDA
    graph capture (profiling, warm-up) is not counted.
 2. Run the planner (CPU only), which prints the rank load max/mean of the default
-   placement and of the plan:
+   placement and of the plan (add `--mode decode` for a decode-only instance):
 
     ```bash
     python -m vllm.models.deepseek_v41.amd.expert_placement_plan \

@@ -87,9 +87,18 @@ def test_aiter_profile_keyed_on_aiter_slots(
     assert registered == expected
 
 
-def test_shipped_plan_resolves_and_fits():
-    plan = initial_placement.load(initial_placement.resolve("expert_plan_S49.npz"))
-    assert plan.path == SHIPPED and plan.world == 8
+# the shipped plans and the planner mode that made each
+SHIPPED_PLANS = [
+    ("expert_plan_S49.npz", "2d"),
+    ("expert_plan_S49_decode.npz", "decode"),
+]
+
+
+@pytest.mark.parametrize("name", [name for name, _ in SHIPPED_PLANS])
+def test_shipped_plan_resolves_and_fits(name):
+    plan = initial_placement.load(initial_placement.resolve(name))
+    assert plan.path == os.path.join(initial_placement.PLANS_DIR, name)
+    assert plan.world == 8
     # the DSpark draft rows the planner also writes are not loaded
     assert sorted(plan.layers) == list(range(40))
     for layer in range(40):
@@ -188,15 +197,19 @@ def test_shipped_plan_balances_measured_load():
     assert np.mean(plan_ratio) < 1.08 < np.mean(default_ratio) - 0.3
 
 
-def test_planner_reproduces_shipped_plan(tmp_path, capsys):
+@pytest.mark.parametrize(("name", "mode"), SHIPPED_PLANS)
+def test_planner_reproduces_shipped_plan(tmp_path, capsys, name, mode):
     """The planner CLI on the measured counts writes the shipped plan's
     arrays, bit for bit."""
     from vllm.models.deepseek_v41.amd import expert_placement_plan
 
     out = str(tmp_path / "plan.npz")
-    expert_placement_plan.main(["--counts", COUNTS, "--out", out, "--slots", "49"])
+    expert_placement_plan.main(
+        ["--counts", COUNTS, "--out", out, "--slots", "49", "--mode", mode]
+    )
     assert "wrote" in capsys.readouterr().out
-    with np.load(out) as got, np.load(SHIPPED) as want:
+    shipped = os.path.join(initial_placement.PLANS_DIR, name)
+    with np.load(out) as got, np.load(shipped) as want:
         for k in ("phys2log", "layer_ids", "draft_phys2log", "draft_layer_ids"):
             assert got[k].dtype == want[k].dtype and np.array_equal(got[k], want[k])
         assert int(got["world_size"]) == int(want["world_size"]) == 8
