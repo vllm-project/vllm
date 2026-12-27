@@ -5,6 +5,7 @@ import asyncio
 import itertools
 import json
 import time
+from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from collections.abc import Sequence as GenericSequence
 from typing import NamedTuple, Self, cast
@@ -422,6 +423,25 @@ _PROBE_INDEX = 987654321
 _encode_delta_text = json.JSONEncoder(ensure_ascii=False).encode
 
 
+def _make_prompt_tokens_details(
+    results: Iterable[RequestOutput],
+) -> PromptTokenUsageInfo | None:
+    """Add up the cached tokens of a request's prompts, given one result for each."""
+    num_cached_tokens = 0
+    by_source: Counter[str] = Counter()
+    for res in results:
+        if res.num_cached_tokens is None:
+            return None
+        num_cached_tokens += res.num_cached_tokens
+        by_source.update(res.cached_tokens_by_source or {})
+    # A hit without a source leaves the split short of the total.
+    is_complete = by_source.total() == num_cached_tokens
+    return PromptTokenUsageInfo(
+        cached_tokens=num_cached_tokens,
+        cached_tokens_details=by_source if is_complete else None,
+    )
+
+
 def _delta_frame_template(
     request_id: str, created_time: int, model_name: str
 ) -> tuple[str, str, str] | None:
@@ -790,9 +810,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
         previous_texts = [""] * num_choices * num_prompts
         has_echoed = [False] * num_choices * num_prompts
         num_prompt_tokens = [0] * num_prompts
-        num_cached_tokens = None
-        cached_tokens_by_source = None
-        first_iteration = True
+        # The last result of each prompt, for its cached tokens.
+        prompt_results: dict[int, RequestOutput] = {}
 
         stream_options = request.stream_options
         include_usage, include_continuous_usage = should_include_usage(
@@ -818,14 +837,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 )
 
             async for prompt_idx, res in result_generator:
-                last_res = res
+                last_res = prompt_results[prompt_idx] = res
                 prompt_token_ids = res.prompt_token_ids
                 prompt_logprobs = res.prompt_logprobs
-
-                if first_iteration:
-                    num_cached_tokens = res.num_cached_tokens
-                    cached_tokens_by_source = res.cached_tokens_by_source
-                    first_iteration = False
 
                 # Prompt details are excluded from later streamed outputs
                 if prompt_token_ids is not None:
@@ -1078,10 +1092,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 total_tokens=total_prompt_tokens + total_completion_tokens,
             )
 
-            if self.enable_prompt_tokens_details and num_cached_tokens is not None:
-                final_usage_info.prompt_tokens_details = PromptTokenUsageInfo(
-                    cached_tokens=num_cached_tokens,
-                    cached_tokens_details=cached_tokens_by_source,
+            if self.enable_prompt_tokens_details:
+                final_usage_info.prompt_tokens_details = _make_prompt_tokens_details(
+                    prompt_results.values()
                 )
 
             if include_usage:
@@ -1277,15 +1290,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
             total_tokens=num_prompt_tokens + num_generated_tokens,
         )
 
-        if (
-            self.enable_prompt_tokens_details
-            and last_final_res
-            and last_final_res.num_cached_tokens is not None
-        ):
-            usage.prompt_tokens_details = PromptTokenUsageInfo(
-                cached_tokens=last_final_res.num_cached_tokens,
-                cached_tokens_details=last_final_res.cached_tokens_by_source,
-            )
+        if self.enable_prompt_tokens_details:
+            usage.prompt_tokens_details = _make_prompt_tokens_details(final_res_batch)
 
         request_metadata.final_usage_info = usage
 

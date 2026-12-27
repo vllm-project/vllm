@@ -1000,8 +1000,8 @@ async def test_completion_stream_matches_model_serialization(
         18,
     )
     assert usage.prompt_tokens_details is not None
-    assert usage.prompt_tokens_details.cached_tokens == 2
-    assert usage.prompt_tokens_details.cached_tokens_details == {"device": 2}
+    assert usage.prompt_tokens_details.cached_tokens == 4
+    assert usage.prompt_tokens_details.cached_tokens_details == {"device": 4}
     assert len(logs) == 12
     assert sum("(streaming complete)" in log for log in logs) == 4
     if request.return_token_ids:
