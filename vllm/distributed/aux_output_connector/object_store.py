@@ -1511,15 +1511,26 @@ class AuxObjectWriter:
         if slab_pair is None:
             return None
         slab_arr, slab_ptr = slab_pair
-        sizes_opt = [
-            _serialize_object_to_slice(
-                fields,
-                meta,
-                slab_arr[off : off + cap],
-                checksum_algo=algo,
-            )
+        work = [
+            (fields, meta, slab_arr[off : off + cap])
             for (_, fields, meta), off, cap in zip(objects, offsets, caps, strict=True)
         ]
+        if (
+            len(work) >= _PARALLEL_OBJECT_MIN_COUNT
+            and _batch_nbytes(objects) >= _PARALLEL_READ_MIN_BYTES
+        ):
+            sizes_opt = _pool_map_wait(
+                _get_read_pool(),
+                lambda item: _serialize_object_to_slice(
+                    item[0], item[1], item[2], checksum_algo=algo
+                ),
+                work,
+            )
+        else:
+            sizes_opt = [
+                _serialize_object_to_slice(fields, meta, dst, checksum_algo=algo)
+                for fields, meta, dst in work
+            ]
         if not all(sz is not None for sz in sizes_opt):
             return None
         return _PreparedBatch(
@@ -1536,21 +1547,26 @@ class AuxObjectWriter:
         if existing := self._existing_content_keys([k for k, _, _ in objects]):
             objects = [obj for obj in objects if obj[0] not in existing]
         if not objects:
-            if slot is not None and self._free_mr_slots is not None:
-                self._free_mr_slots.put(slot)
             return _PreparedBatch(batch, None, [], ptrs=[], sizes=[])
         keys = [key for key, _, _ in objects]
-        if slot is not None:
-            if (
-                slab := self._try_mr_slab(batch, objects, keys, slot, algo)
-            ) is not None:
-                return slab
-            assert self._free_mr_slots is not None
-            self._free_mr_slots.put(slot)
-        values = [
-            _serialize_object(fields, meta, checksum_algo=algo)
-            for _, fields, meta in objects
-        ]
+        if slot is not None and (
+            (slab := self._try_mr_slab(batch, objects, keys, slot, algo)) is not None
+        ):
+            return slab
+        if (
+            len(objects) >= _PARALLEL_OBJECT_MIN_COUNT
+            and _batch_nbytes(objects) >= _PARALLEL_READ_MIN_BYTES
+        ):
+            values = _pool_map_wait(
+                _get_read_pool(),
+                lambda obj: _serialize_object(obj[1], obj[2], checksum_algo=algo),
+                objects,
+            )
+        else:
+            values = [
+                _serialize_object(fields, meta, checksum_algo=algo)
+                for _, fields, meta in objects
+            ]
         return _PreparedBatch(batch, None, keys, values=values)
 
     def _finish_send(self, prepared: _PreparedBatch) -> None:
@@ -1698,6 +1714,12 @@ class AuxObjectWriter:
                         from_prepare=True,
                     )
                     continue
+                if (
+                    slot is not None
+                    and prepared.slot is None
+                    and self._free_mr_slots is not None
+                ):
+                    self._free_mr_slots.put(slot)
                 if batch.on_done is not None:
                     batch.on_done()
                 if self._send_queue is not None:
