@@ -1852,58 +1852,30 @@ def test_streaming_input_stop_is_chunk_boundary():
 
 
 def test_streaming_input_prompt_keeps_prior_output_tokens():
-    """A resumed streaming prompt includes kept output tokens from the
-    previous chunk, matching scheduler session updates."""
+    """Each turn's prompt includes all but the last output token of the prior
+    turns, without changing the prompt of already emitted outputs."""
     processor = OutputProcessor(None, collect_stats=False)
-    request_id = "stream-req"
-    queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id=request_id)
-    processor.add_request(
-        _make_streaming_input_request(request_id, [1, 2, 3]), None, queue=queue
-    )
-    processor.add_request(_make_streaming_input_request(request_id, [7, 8]), None)
+    queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
+    processor.add_request(_make_streaming_input_request("stream-req", [11]), None)
 
-    processor.process_outputs(
-        [
-            EngineCoreOutput(
-                request_id=request_id,
-                new_token_ids=[4, 5],
-                finish_reason=FinishReason.STOP,
-            )
-        ]
-    )
+    outputs = []
+    for new_token_ids in ([4, 5], [9, 10], [12]):
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.STOP,
+                )
+            ]
+        )
+        outputs.append(queue.get_nowait())
 
-    req_state = processor.request_states[request_id]
-    assert req_state.prompt_token_ids == [1, 2, 3, 4, 7, 8]
-    assert req_state.prompt_len == 6
-    queue.get_nowait()
-
-    processor.process_outputs(
-        [
-            EngineCoreOutput(
-                request_id=request_id,
-                new_token_ids=[9, 10],
-                finish_reason=FinishReason.STOP,
-            )
-        ]
-    )
-    second_output = queue.get_nowait()
-    assert second_output is not None
-    assert isinstance(second_output, RequestOutput)
-    assert second_output.prompt_token_ids == [1, 2, 3, 4, 7, 8]
-
-    # A later resume must fold in only the new chunk's kept output tokens.
-    processor.add_request(_make_streaming_input_request(request_id, [11]), None)
-    processor.process_outputs(
-        [
-            EngineCoreOutput(
-                request_id=request_id,
-                new_token_ids=[12],
-                finish_reason=FinishReason.STOP,
-            )
-        ]
-    )
-    req_state = processor.request_states[request_id]
-    assert req_state.prompt_token_ids == [1, 2, 3, 4, 7, 8, 9, 11]
+    assert [output.prompt_token_ids for output in outputs] == [
+        [1, 2, 3],
+        [1, 2, 3, 4, 7, 8],
+        [1, 2, 3, 4, 7, 8, 9, 11],
+    ]
 
 
 @pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
