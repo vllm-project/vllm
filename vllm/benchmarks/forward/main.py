@@ -70,7 +70,10 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
         "--routing",
         choices=["auto", "real", "balanced", "zipf"],
         default="auto",
-        help="MoE routing. balanced: fixed routing with equal load per EP rank. "
+        help="MoE routing. In balanced mode, per-layer EP assignment counts "
+        "differ by at most one for linear placement and equal-length contiguous "
+        "prefixes on all DP ranks. Count each logical row once before masking. "
+        "Replication and PCP can change per-device counts. "
         "zipf: fixed weighted sampling without replacement (alpha=1.25), "
         "with expert popularity shuffled per layer. "
         "auto: zipf with dummy weights, else real; falls back to real when "

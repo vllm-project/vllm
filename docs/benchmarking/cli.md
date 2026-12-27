@@ -31,15 +31,22 @@ token rows. When replacing expert IDs, both synthetic modes preserve inactive
 `-1` slots and leave routing weights unchanged, so padded rows remain unrouted.
 The expert-ID hook performs this mask selection inside the timed forward; the
 gate-logits hook relies on the model's downstream padding mask.
-Zipf allows EP load imbalance; `--routing balanced` gives equal
-load per EP rank. Neither synthetic mode supports grouped top-k routing;
+
+With linear expert placement, `--routing balanced` distributes token–expert
+assignments across EP ranks. In each layer, counts differ by at most one
+when every DP rank uses an equally long contiguous prefix of its routing
+table. Count each logical row once, before masking. Masked slots, replicated
+rows and prefill context parallelism (PCP) can change the counts observed
+on each device.
+
+Zipf allows EP load imbalance. Neither synthetic mode supports grouped top-k routing.
 Zipf also does not support prefill context parallelism.
 
 The default `--routing auto` selects Zipf with dummy weights and real routing
 otherwise. When the model or parallel layout does not support the synthetic
-fixture, `auto` warns and falls back to real routing. Use `--routing balanced`
-to explicitly request equal EP load. Zipf is a synthetic workload, not a fit
-to a particular model's routing or speculative-token correlations.
+fixture, `auto` warns and falls back to real routing. Zipf is a synthetic
+workload, not a fit to a particular model's routing or speculative-token
+correlations.
 
 The standard forward benchmark captures an exact-shape, one-shot graph with
 the runner's CUDA graph manager disabled. It does not add serving capture-bucket
