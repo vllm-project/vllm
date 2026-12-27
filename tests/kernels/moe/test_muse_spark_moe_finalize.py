@@ -200,3 +200,45 @@ def test_padding_skips_per_expert_weight():
     ref = _ref_finalize(routed, None, route_weights, 1e-6, False)
     assert (out[-1] == 0).all()
     torch.testing.assert_close(out.float(), ref, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.parametrize("activation_scale", [2e18, 1e20])
+@pytest.mark.parametrize("weight_first", [False, True])
+@pytest.mark.parametrize("round_routes", [False, True])
+def test_triton_finalize_large_finite_routes(
+    activation_scale: float, weight_first: bool, round_routes: bool
+) -> None:
+    """Finite routes must not normalize to zero when their FP32 sum overflows."""
+    torch.manual_seed(0)
+    tokens, topk, hidden = 16, 2, 256
+    routed = torch.randn(tokens, topk, hidden, device="cuda") * activation_scale
+    # Include a zero and an ordinary route in the same batch.
+    routed[0, 0].zero_()
+    routed[1, 0].div_(activation_scale)
+    gain = torch.linspace(0.5, 1.5, hidden, device="cuda")
+    weights = torch.full((tokens, topk), 0.5, device="cuda")
+    output = torch.empty(tokens, hidden, device="cuda")
+    eps = 1e-5
+
+    fused_post_expert_finalize(
+        routed,
+        gain,
+        weights,
+        eps,
+        0.0,
+        weight_first,
+        output,
+        round_routes=round_routes,
+    )
+
+    # FP64 reference avoids the FP32 square and accumulation overflow.
+    x = routed.double()
+    if weight_first:
+        x = x * gain.double()
+    y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    if not weight_first:
+        y = y * gain.double()
+    if round_routes:
+        y = y.float().double()
+    expected = (y * weights.double()[..., None]).sum(1).float()
+    torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
