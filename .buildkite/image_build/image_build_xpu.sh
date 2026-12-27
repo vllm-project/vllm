@@ -39,6 +39,59 @@ if [[ ${BUILDKITE_PULL_REQUEST:-} == false && ${BUILDKITE_BRANCH:-} == "${BUILDK
   publish_base=true
 fi
 
+build_dpclang_image() (
+  local context=${DPCLANG_BUILD_CONTEXT:-}
+  local run_id=${DPCLANG_ARTIFACT_RUN_ID:-41099398586}
+  local wheel_dir=${DPCLANG_WHEEL_DIR:-Torch-XPU-Wheel-5950-41099398586-1-dpclang}
+  local api=https://api.github.com/repos/intel/torch-xpu-ops/actions
+  local token=${DPCLANG_GITHUB_TOKEN:-}
+  local artifacts artifact artifact_id archive
+
+  if [[ -z $context ]]; then
+    if [[ -z $token && ${BUILDKITE_BRANCH:-} == add_dpclang_nightly &&
+          ${BUILDKITE_PULL_REQUEST:-} == false && ${NIGHTLY:-} == 1 ]]; then
+      if ! token=$(buildkite-agent secret get DPCLANG_GITHUB_TOKEN) || [[ -z $token ]]; then
+        echo "Unable to read the Buildkite secret DPCLANG_GITHUB_TOKEN" >&2
+        return 1
+      fi
+    fi
+    if [[ -z $token ]]; then
+      echo "Set DPCLANG_GITHUB_TOKEN for artifact downloads or DPCLANG_BUILD_CONTEXT for pre-downloaded artifacts" >&2
+      return 1
+    fi
+    context=$(mktemp -d)
+    trap 'rm -rf -- "$context"' EXIT
+    artifacts=$(curl -fsS --retry 3 --header @- "$api/runs/$run_id/artifacts?per_page=100" \
+      <<< "Authorization: Bearer $token")
+    archive="$context/artifact.zip"
+    for artifact in dpclang "$wheel_dir"; do
+      if ! artifact_id=$(jq -er --arg name "$artifact" \
+        '.artifacts[] | select(.name == $name and .expired == false) | .id' <<< "$artifacts"); then
+        echo "Artifact $artifact is missing or expired in Intel CI run $run_id" >&2
+        return 1
+      fi
+      echo "Downloading $artifact from Intel CI run $run_id"
+      curl -fsSL --retry 3 --header @- --output "$archive" "$api/artifacts/$artifact_id/zip" \
+        <<< "Authorization: Bearer $token"
+      unzip -q "$archive" -d "$context/$artifact"
+      rm -- "$archive"
+    done
+  fi
+
+  if [[ ! -f $context/dpclang/install-dpclang.tgz ]] ||
+      ! compgen -G "$context/$wheel_dir/torch-*.whl" > /dev/null ||
+      ! compgen -G "$context/$wheel_dir/triton_xpu-*.whl" > /dev/null; then
+    echo "Missing compiler or wheel artifacts in $context (wheel directory: $wheel_dir)" >&2
+    return 1
+  fi
+  docker buildx build --file docker/Dockerfile.dpclang --target vllm-ci --load \
+    --build-context vllm-source=. \
+    --build-arg "BUILDKITE_COMMIT=$BUILDKITE_COMMIT" \
+    --build-arg "WHEEL_DIR=$wheel_dir" \
+    --tag "$IMAGE" --progress plain "$context"
+  docker push "$IMAGE"
+)
+
 build_xpu_image() {
   local image_exists=false base_key base_image base_digest="" metadata_file status
 
@@ -53,6 +106,11 @@ build_xpu_image() {
 
   # Main still needs to publish the base if the final image already exists.
   if [[ $image_exists == true && $publish_base == false ]]; then
+    return
+  fi
+
+  if [[ ${BUILDKITE_BRANCH:-} == add_dpclang_nightly ]]; then
+    build_dpclang_image
     return
   fi
 

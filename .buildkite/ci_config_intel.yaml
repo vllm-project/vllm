@@ -6,6 +6,7 @@ run_all_patterns:
   - ".buildkite/image_build/image_build_xpu.sh"
   - ".buildkite/scripts/hardware_ci/run-intel-test.sh"
   - "docker/Dockerfile"
+  - "docker/Dockerfile.dpclang"
   - "docker/Dockerfile.xpu"
   - "docker/docker-bake-xpu.hcl"
   - "CMakeLists.txt"
