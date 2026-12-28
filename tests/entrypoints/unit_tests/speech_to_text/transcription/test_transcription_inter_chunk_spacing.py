@@ -397,3 +397,52 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
         assert not isinstance(out_zh, ErrorResponse)
         assert isinstance(out_zh, TranscriptionResponse)
         assert out_zh.text == "你好世界"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_audio_clip_s", [30, None])
+@pytest.mark.parametrize(
+    ("max_completion_tokens", "expected"), [(None, 5), (3, 3), (200, 5)]
+)
+async def test_server_max_new_tokens_caps_transcription(
+    max_audio_clip_s, max_completion_tokens, expected
+):
+    async def gen() -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output("hello")
+
+    engine_client = MagicMock(errored=False)
+    engine_client.model_config = MagicMock(
+        max_model_len=8192,
+        generation_config="auto",
+        override_generation_config={"max_new_tokens": 5},
+    )
+    engine_client.model_config.get_diff_sampling_param.return_value = {"max_tokens": 5}
+    engine_client.generate.side_effect = lambda *_args, **_kwargs: gen()
+    models = MagicMock(
+        spec=OpenAIServingModels, lora_requests={}, skip_model_name_validation=False
+    )
+
+    with (
+        patch(
+            "vllm.model_executor.model_loader.get_model_cls",
+            return_value=_StubTranscriptionModel,
+        ),
+        patch.object(
+            SpeechToTextBaseServing,
+            "_preprocess_speech_to_text",
+            AsyncMock(return_value=([MagicMock()], 1.0, [0.0])),
+        ),
+    ):
+        serving = OpenAIServingTranscription(engine_client, models, request_logger=None)
+        serving.asr_config = SpeechToTextConfig(max_audio_clip_s=max_audio_clip_s)
+        request = TranscriptionRequest.model_construct(
+            file=MagicMock(),
+            model="stub-model",
+            language="en",
+            response_format="json",
+            max_completion_tokens=max_completion_tokens,
+        )
+        out = await serving.create_transcription(b"", request, raw_request=None)
+
+    assert isinstance(out, TranscriptionResponse)
+    assert engine_client.generate.call_args.args[1].max_tokens == expected
