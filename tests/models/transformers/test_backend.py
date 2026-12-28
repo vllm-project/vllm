@@ -54,7 +54,10 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import (
+    TransformersMultiModalForCausalLM,
+    causal,
+)
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -393,6 +396,79 @@ def test_packed_qkv_quant_config(
         if isinstance(module, QKVParallelLinear)
     )
     assert quant_config.get_layer_quant_config_from_name(packed) == layer_quant
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_packed_qkv_tower_order(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A vision tower fused after the language model does not overwrite its
+    `packed_modules_mapping` entry when both share a module name."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import (
+        CLIPImageProcessor,
+        CLIPVisionConfig,
+        LlavaConfig,
+        LlavaProcessor,
+        TokenizersBackend,
+    )
+    from transformers.models.llava.modeling_llava import LlavaModel
+
+    orig_init = LlavaModel.__init__
+
+    def init_lm_first(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._modules["vision_tower"] = self._modules.pop("vision_tower")
+
+    monkeypatch.setattr(LlavaModel, "__init__", init_lm_first)
+
+    vocab = {"<pad>": 0, "<bos>": 1, "<eos>": 2, "<image>": 3}
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<pad>")),
+        pad_token="<pad>",
+        bos_token="<bos>",
+        eos_token="<eos>",
+    )
+    config = LlavaConfig(
+        architectures=["LlavaForConditionalGeneration"],
+        vision_config=CLIPVisionConfig(
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            image_size=30,
+            patch_size=15,
+            projection_dim=64,
+        ),
+        text_config=Phi3Config(
+            num_key_value_heads=2,
+            intermediate_size=128,
+            **PACKED_QKV_KWARGS,
+        ),
+        image_token_index=vocab["<image>"],
+    )
+    config.save_pretrained(tmp_path)
+    LlavaProcessor(
+        image_processor=CLIPImageProcessor(size={"shortest_edge": 30}, crop_size=30),
+        tokenizer=tokenizer,
+        patch_size=15,
+        vision_feature_select_strategy="default",
+    ).save_pretrained(tmp_path)
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            model_impl="transformers",
+            dtype="bfloat16",
+            enforce_eager=True,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        model = TransformersMultiModalForCausalLM(  # ty: ignore[abstract-class-instantiation]
+            vllm_config=vllm_config
+        )
+
+    assert count_modules(model.get_submodule("model.vision_tower"), QKVParallelLinear)
+    assert model.packed_modules_mapping["qkv_proj"] == ["qkv_proj"]
 
 
 @create_new_process_for_each_test("spawn")

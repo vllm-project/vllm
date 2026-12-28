@@ -703,7 +703,11 @@ class Base(
             orig_to_new_stacked.update(fuser.orig_to_new_stacked(prefix))
 
             packed_modules_mapping = fuser.packed_modules_mapping
-            self.packed_modules_mapping.update(packed_modules_mapping)
+            # Only the language model takes LoRA, so a tower never replaces its entry
+            in_tower = any(prefix.startswith(f"{t}.") for t in self._tower_model_names)
+            for name, parts in packed_modules_mapping.items():
+                if not in_tower or name not in self.packed_modules_mapping:
+                    self.packed_modules_mapping[name] = parts
             if self.quant_config is not None:
                 # Only LoRA needs an entry for a projection that maps to itself. Quark
                 # would ignore the projection's own config because of it.
