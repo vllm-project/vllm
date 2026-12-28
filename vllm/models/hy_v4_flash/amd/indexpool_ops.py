@@ -112,6 +112,101 @@ def select_groups(logits, upper, budget):
     return F.pad(indices, (0, budget - count), value=-1)
 
 
+_SELECT_BLOCK = 8192
+
+
+# The width follows the context length in eager mode; keep it runtime.
+@triton.jit(do_not_specialize=["width"])
+def _select_groups_kernel(
+    Out,
+    OutScores,
+    Scores,
+    Columns,
+    Upper,
+    width,
+    BUDGET: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Keep each block's BUDGET highest scores above -inf, ties by lowest position.
+
+    They fill the block's BUDGET output slots in position order; unused slots
+    hold -1 and -inf.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    block = tl.program_id(1)
+    bound = width
+    if Upper is not None:
+        bound = tl.minimum(tl.load(Upper + row), width)
+    index = block * BLOCK + tl.arange(0, BLOCK)
+    score = tl.load(Scores + row * width + index, index < bound, float("-inf"))
+    # Unsigned keys in the order of torch.topk: NaN above +inf, -0.0 below +0.0.
+    bits = score.to(tl.uint32, bitcast=True)
+    key = tl.where(bits >= 0x80000000, ~bits, bits | 0x80000000)
+    key = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0xFFFFFFFF, key)
+    neg_inf_key: tl.constexpr = 0x007FFFFF
+    threshold = tl.full((), neg_inf_key, tl.uint32)
+    ties_kept = tl.full((), 0, tl.int32)
+    if tl.sum((key > neg_inf_key).to(tl.int32), 0) > BUDGET:
+        threshold = tl.full((), 0, tl.uint32)
+        above = tl.full((), 0, tl.int32)
+        for shift in tl.static_range(31, -1, -1):
+            candidate = threshold | (1 << shift)
+            reaching = tl.sum((key >= candidate).to(tl.int32), 0)
+            threshold = tl.where(reaching >= BUDGET, candidate, threshold)
+            above = tl.where(reaching >= BUDGET, above, reaching)
+        ties_kept = BUDGET - above
+    tie = key == threshold
+    keep = (key > threshold) | (tie & (tl.cumsum(tie.to(tl.int32), 0) <= ties_kept))
+    slot = tl.cumsum(keep.to(tl.int32), 0) - 1
+    kept = tl.sum(keep.to(tl.int32), 0)
+    column = index
+    if Columns is not None:
+        column = tl.load(Columns + row * width + index, keep, -1)
+    out = (row * tl.num_programs(1) + block) * BUDGET
+    lane = tl.arange(0, BLOCK)
+    unused = (lane >= kept) & (lane < BUDGET)
+    tl.store(Out + out + slot, column, keep)
+    tl.store(Out + out + lane, tl.full((BLOCK,), -1, tl.int32), unused)
+    if OutScores is not None:
+        tl.store(OutScores + out + slot, score, keep)
+        tl.store(
+            OutScores + out + lane,
+            tl.full((BLOCK,), float("-inf"), tl.float32),
+            unused,
+        )
+
+
+def select_groups_triton(logits, upper, budget):
+    """`select_groups` in Triton launches, with equal scores kept by lowest column."""
+    scores, upper = logits.contiguous(), upper.contiguous()
+    rows = scores.shape[0]
+    # Each pass must shrink the row, so a block holds at least two budgets.
+    block = triton.next_power_of_2(max(_SELECT_BLOCK, 2 * budget))
+    columns = None
+    while True:
+        width = scores.shape[1]
+        blocks = max(1, triton.cdiv(width, block))
+        kept = torch.empty(
+            (rows, blocks * budget), dtype=torch.int32, device=scores.device
+        )
+        kept_scores = torch.empty_like(kept, dtype=scores.dtype) if blocks > 1 else None
+        if rows:
+            _select_groups_kernel[(rows, blocks)](
+                kept,
+                kept_scores,
+                scores,
+                columns,
+                upper,
+                width,
+                BUDGET=budget,
+                BLOCK=block,
+            )
+        if blocks == 1:
+            return kept
+        assert kept_scores is not None
+        scores, columns, upper = kept_scores, kept, None
+
+
 @triton.jit
 def _scatter_rows(
     Dst,

@@ -160,7 +160,8 @@ class ProducerPushManager:
         tensor: torch.Tensor,
         ready_event: torch.Event | None,
         acquire_source_release: Callable[[], Callable[[], None] | None] | None = None,
-    ) -> None:
+    ) -> bool:
+        bound = False
         with self._lock:
             waiters = self._source_waiters.pop(mm_hash, OrderedDict())
             for transfer_id in waiters:
@@ -174,7 +175,9 @@ class ProducerPushManager:
                 record.source_event = ready_event
                 if acquire_source_release is not None:
                     record.source_release = acquire_source_release()
+                bound = True
         self._wake()
+        return bound
 
     def submit_batches(
         self,
@@ -206,10 +209,20 @@ class ProducerPushManager:
                     grouped.setdefault(key, []).append(record)
             batches = list(grouped.values())
             for records in batches:
-                future = executor.submit(run_batch, records)
-                for record in records:
-                    record.batch_future = future
-                    self._batch_ids[record.spec.transfer_id] = None
+                accepted: Future[bool] = Future()
+                ready = False
+                try:
+                    future = executor.submit(
+                        lambda records=records, accepted=accepted: (
+                            run_batch(records) if accepted.result() else None
+                        )
+                    )
+                    for record in records:
+                        record.batch_future = future
+                        self._batch_ids[record.spec.transfer_id] = None
+                    ready = True
+                finally:
+                    accepted.set_result(ready)
         return pending_event
 
     def resolve_reservations(self, record: ProducerPushRecord) -> list[dict[str, Any]]:
