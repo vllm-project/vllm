@@ -218,6 +218,10 @@ def scratch_layout(sh, rows: int) -> dict[str, tuple[int, int]]:
         "ba": gdn.handoff_words(sh, rows)[1] * 4,
         "core": gdn.handoff_words(sh, rows)[2] * 4,
         "part": _part_words(sh, rows) * 4,
+        # out_proj's partials where it shares a phase with the projection
+        "opart": gdn.out_plan(sh.VALUE_DIM).partial_words(rows) * 4
+        if tiled.resident(rows)
+        else 0,
         "route": 2 * rows * SLOTS * 4,
         "x4": rows * HIDDEN // 8 * 4,
         "x4s": rows * HIDDEN // 32 * 4,
@@ -251,6 +255,7 @@ class Scratch(TraceInvariant):
     ba: fx.Int64
     core: fx.Int64
     part: fx.Int64
+    opart: fx.Int64
     route: fx.Int64
     x4: fx.Int64
     x4s: fx.Int64
@@ -445,10 +450,18 @@ def build(key: LayerBuild):
             end_phase(f"{tag}.mix_up")
             return pre_next
 
-        def back(weights, source, k, pending=None, name="out+allreduce+combine"):
+        def back(
+            weights,
+            source,
+            k,
+            pending=None,
+            name="out+allreduce+combine",
+            part=scr.part,
+            fold0=0,
+        ):
             xch = exchange(ATTN)
             tile = ex_.GroupTile(gl.aux.ptr, S)
-            gdn.out(g, gemm, weights, source, scr.part, tile, xch, k, 0, pending)
+            gdn.out(g, gemm, weights, source, part, tile, xch, k, fold0, pending)
             pre_down = ahead(hc.down_weights(m_di), hc.down_plan(S))
             hc.combine(g, xch, state, scr.inj_a, scr.rrms, S, key.hc_eps)
             issued = end_phase(name, lambda: hc.mix_issue(g, m_di, m_up, S))
@@ -547,6 +560,9 @@ def build(key: LayerBuild):
                 gdn.recur(g, w, b, aux_f32, S, key.gdn_eps, None, gtag)
                 source = tagged.Pairs(g, scr.core, sh.VALUE_DIM, gtag)
                 name = "gdn+out+allreduce+combine"
+                # no grid barrier separates the two folds: counters and
+                # partials of their own
+                part, fold0 = scr.opart, gdn.proj_plan(sh).groups
             else:
                 gdn.proj(g, gemm, w, b, S, 0, proj_w)
                 end_phase("gdn_proj+conv")
@@ -556,7 +572,8 @@ def build(key: LayerBuild):
                 end_phase("gdn_recur")
                 source = tiled.Source(scr.core, sh.VALUE_DIM)  # type: ignore[assignment]
                 name = "out+allreduce+combine"
-            mlp_half(back(out_w, source, sh.VALUE_DIM, pending, name))
+                part, fold0 = scr.part, 0
+            mlp_half(back(out_w, source, sh.VALUE_DIM, pending, name, part, fold0))
         if const_expr(key.kind == "qsa_back"):
             pending = back(
                 tiled.Bf16Weights(w_out, HIDDEN, sh.QSA_CORE),
