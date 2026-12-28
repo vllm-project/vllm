@@ -629,9 +629,9 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Offload cached GPU blocks near eviction.
 
-        Empty blocks and blocks already on CPU count toward the target.
-        Snapshot eviction order is best effort because evicting a snapshot
-        can change which blocks the next one releases.
+        Walks the GPU free queue from its head, counting blocks that are
+        free-or-offloaded (safe for the allocator to evict). Stops when
+        target_free blocks are covered or CPU capacity is reached.
         """
         kv_cache_manager = self._kv_cache_manager
         if kv_cache_manager is None or self._target_free <= 0:
@@ -666,19 +666,23 @@ class SimpleCPUOffloadScheduler:
                 scheduler_output.scheduled_cached_reqs.new_block_ids
             ):
                 return [], [], [], None
+            # The CPU must fit every copy, or a load could wait on stores forever.
+            target = min(target, num_cpu_free)
 
         gpu_ids: list[int] = []
+
         for info in kv_cache_manager.iter_free_block_hashes(target):
             if len(gpu_ids) >= num_cpu_free:
                 break
+
             bhash = info.block_hash
+
             if bhash is None or info.block_id == NULL_BLOCK_ID:
                 continue
             cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
             if cached is None:
                 gpu_ids.append(info.block_id)
-            elif snapshots and len(self.prefix_cacheable_group_ids) > 1:
-                # Keep CPU copies together as other groups approach eviction.
+            elif snapshots:
                 cpu_pool.free_block_queue.move_to_end(cached)
 
         if snapshots:

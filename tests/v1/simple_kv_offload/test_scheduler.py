@@ -1516,6 +1516,24 @@ def test_lazy_load_stores_blocks_it_evicts() -> None:
     gpu_pool.free_blocks(fillers + load_blocks)
 
 
+def test_lazy_stores_do_not_block_a_load_forever() -> None:
+    """Lazy: stores for a waiting load must not evict each other's CPU copies."""
+    fix = make_scheduler(num_cpu_blocks=48, num_gpu_blocks=33, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    loaded, gpu_only = make_request(num_blocks=24), make_request(num_blocks=32)
+    for pool, request in ((sched.cpu_block_pool, loaded), (gpu_pool, gpu_only)):
+        num_blocks = len(request.block_hashes)
+        pool.free_blocks(_allocate_gpu_blocks(pool, request, num_blocks))
+
+    for _ in range(4):
+        assert sched.get_num_new_matched_tokens(loaded, 0) == (24 * BLOCK_SIZE, True)
+        if gpu_pool.get_num_free_blocks() >= 24:
+            return
+        meta = sched.build_connector_meta(make_scheduler_output({}))
+        simulate_store_completion(sched, meta.store_event)
+    pytest.fail("the load never got its GPU blocks")
+
+
 def test_lazy_store_after_snapshot_cache_drains() -> None:
     """An old long prompt must not cause a scan to pin every short prompt."""
     config = _make_kv_cache_config(96, num_groups=2)
