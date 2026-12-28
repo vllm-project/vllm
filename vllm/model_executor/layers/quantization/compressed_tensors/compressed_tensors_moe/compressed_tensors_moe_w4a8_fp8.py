@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.oracle.w4a8 import (
+    W4A8MoeBackend,
     convert_to_w4a8_moe_kernel_format,
     make_w4a8_moe_kernel,
     make_w4a8_moe_quant_config,
@@ -25,7 +26,11 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8 import (
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa E501
     CompressedTensorsMoEMethod,
 )
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import (
+    move_parameter,
+    replace_parameter,
+    set_weight_attrs,
+)
 
 
 class CompressedTensorsW4A8Fp8MoEMethod(CompressedTensorsMoEMethod):
@@ -66,11 +71,12 @@ class CompressedTensorsW4A8Fp8MoEMethod(CompressedTensorsMoEMethod):
         layer.orig_dtype = params_dtype
         layer.weight_block_size = None
 
-        # requirement for CUTLASS reorder_tensor
-        assert hidden_size % 256 == 0, f"{hidden_size=} must be divisible by 256"
-        assert intermediate_size_per_partition % 256 == 0, (
-            f"{intermediate_size_per_partition=} must be divisible by 256"
-        )
+        if self.w4a8_backend == W4A8MoeBackend.CUTLASS:
+            # requirement for CUTLASS reorder_tensor
+            assert hidden_size % 256 == 0, f"{hidden_size=} must be divisible by 256"
+            assert intermediate_size_per_partition % 256 == 0, (
+                f"{intermediate_size_per_partition=} must be divisible by 256"
+            )
         # storage type, pack 8xint4 into int32
         params_dtype = torch.int32
 
@@ -149,8 +155,7 @@ class CompressedTensorsW4A8Fp8MoEMethod(CompressedTensorsMoEMethod):
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         for name in ("w13", "w2"):
-            setattr(layer, f"{name}_weight", getattr(layer, f"{name}_weight_packed"))
-            delattr(layer, f"{name}_weight_packed")
+            move_parameter(layer, f"{name}_weight_packed", f"{name}_weight")
 
         (
             w13_weight,
@@ -194,6 +199,7 @@ class CompressedTensorsW4A8Fp8MoEMethod(CompressedTensorsMoEMethod):
                 group_size=self.group_size,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(self, layer: torch.nn.Module) -> FusedMoEQuantConfig:
         return make_w4a8_moe_quant_config(

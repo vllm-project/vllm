@@ -1,0 +1,166 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "HY4.1-Flash"
+  slug: "hy4.1-flash"
+  provider: "Hunyuan (Tencent)"
+  description: "Tencent HY4.1 Flash multimodal MoE — 220B total (including 63.5B of Engram embeddings) / 12B active, 1M context, DFly speculative decoding"
+  date_added: 2026-12-24
+  date_updated: 2026-12-24
+  tasks:
+    - text
+    - multimodal
+  related_recipes:
+    - "tencent/Hy4-flash"
+  hardware:
+    h200: verified
+    gb200: verified
+
+model:
+  model_id: "tencent/Hy4.1-flash"
+  docker_image: "vllm/vllm-openai:hy41-flash"
+  install:
+    docker:
+      note: "Dedicated HY4.1 Flash image — no released vLLM wheel supports this model yet"
+    pip: false
+  architecture: moe
+  parameter_count: "220B"
+  active_parameters: "12B"
+  context_length: 1048576
+  base_args:
+    - "--dtype"
+    - "bfloat16"
+    - "--max-model-len"
+    - "131072"
+    - "--max-num-batched-tokens"
+    - "8192"
+    - "--limit-mm-per-prompt"
+    - '{"image":1,"video":0}'
+
+features:
+  # HY4 pairs its tool and reasoning parsers: either feature emits both
+  # (dedupe is last-wins, so enabling both yields one copy of each flag).
+  tool_calling:
+    description: "HY4 tool call parser with automatic tool choice (also enables the paired hy_v4 reasoning parser)"
+    args:
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hy_v4"
+      - "--reasoning-parser"
+      - "hy_v4"
+  reasoning:
+    description: "HY4 reasoning parser for thinking-content extraction (also enables the paired hy_v4 tool call parser)"
+    args:
+      - "--reasoning-parser"
+      - "hy_v4"
+      - "--tool-call-parser"
+      - "hy_v4"
+  spec_decoding:
+    description: "DFly speculative decoding with the checkpoint's built-in five-layer draft (7 speculative tokens)"
+    args:
+      - "--speculative-config"
+      - '{"num_speculative_tokens":7,"method":"dfly"}'
+
+opt_in_features:
+  - tool_calling
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 377
+    supported_hardware: ["arch:sm90", "arch:sm100", "arch:sm103"]
+    tp: { h200: 8, gb200: 4 }
+    description: "BF16 checkpoint — 314 GB of GPU weights, plus 127 GB of Engram tables in host memory"
+  int4:
+    model_id: "tencent/Hy4.1-flash-INT4"
+    precision: int4
+    vram_minimum_gb: 107
+    supported_hardware: ["arch:sm90", "arch:sm100", "arch:sm103"]
+    tp: { h200: 8, gb200: 4 }
+    description: "INT4 experts with FP8 activations (W4A8) — 88 GB of GPU weights, plus 127 GB of Engram tables in host memory"
+    hardware_overrides:
+      # CUTLASS W4A8 cannot split the experts across 8 TP ranks, so keep them whole.
+      # It also hangs in DFly's logit-correction MLP; disabling it selects Humming.
+      hopper:
+        extra_args:
+          - "--enable-expert-parallel"
+        extra_env:
+          VLLM_DISABLED_KERNELS: "CutlassW4A8LinearKernel"
+
+compatible_strategies:
+  - single_node_tp
+  - single_node_tep
+  - single_node_dep
+
+strategy_overrides:
+  single_node_dep:
+    extra_args:
+      - "--all2all-backend"
+      - "allgather_reducescatter"
+
+troubleshooting:
+  - title: "INT4 hangs on the first image request (RPC sample_tokens timeout)"
+    when: { hardware: [hopper], variants: [int4], features: [spec_decoding] }
+    body: |
+      DFly's logit-correction layer hangs with the CUTLASS W4A8 linear kernel on
+      Hopper. The generated command sets
+      `VLLM_DISABLED_KERNELS=CutlassW4A8LinearKernel` to avoid it; keep that
+      variable if you adapt the command.
+
+guide: |
+  ## Overview
+
+  HY4.1 Flash is Tencent's multimodal Mixture-of-Experts model: 220B total
+  parameters, 12B active per token, and up to 1M tokens of context. It keeps the
+  HY4 Flash architecture: 42 decoder layers with hybrid sliding-window and
+  compressed sparse attention, Engram embeddings, and a five-layer DFly draft.
+
+  - [HY4.1 Flash BF16](https://huggingface.co/tencent/Hy4.1-flash) — the default variant
+  - [HY4.1 Flash INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) — INT4 experts, FP8 attention projections
+
+  DFly speculative decoding is on by default; turn it off to serve the target
+  model alone.
+
+  ## Prerequisites
+
+  - **Hardware**: verified on one 8x H200 node and one 4x GB200 tray.
+  - **vLLM**: the dedicated `vllm/vllm-openai:hy41-flash` Docker image. No
+    released vLLM wheel supports this model yet.
+  - **Host memory**: the Engram tables (127 GB) are kept in host RAM by default,
+    so provision it in addition to GPU memory.
+
+  ## Context and memory
+
+  The checkpoint supports 1,048,576 positions, but the recipe serves 131,072
+  tokens, the longest context tested. Raise `--max-model-len` if your workload
+  needs more.
+
+  INT4 on Hopper always runs with expert parallelism, so the Tensor Parallel
+  strategy gives the same command as Tensor + Expert Parallel there.
+
+  ## Client usage
+
+  Use the selected checkpoint ID as the model name (`tencent/Hy4.1-flash`, or
+  `tencent/Hy4.1-flash-INT4` for INT4):
+
+  ```python
+  from openai import OpenAI
+
+  client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+  resp = client.chat.completions.create(
+      model="tencent/Hy4.1-flash",
+      messages=[{
+          "role": "user",
+          "content": [
+              {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}},
+              {"type": "text", "text": "Summarize this chart."},
+          ],
+      }],
+  )
+  print(resp.choices[0].message.content)
+  ```
+
+  ## References
+
+  - [BF16 checkpoint](https://huggingface.co/tencent/Hy4.1-flash)
+  - [INT4 checkpoint](https://huggingface.co/tencent/Hy4.1-flash-INT4)
+  - [HY4 Flash recipe](https://recipes.vllm.ai/tencent/Hy4-flash)

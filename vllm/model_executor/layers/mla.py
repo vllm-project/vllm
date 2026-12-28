@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config import CacheConfig
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class MLAModules:
     """Modules used in MLA."""
 
@@ -37,6 +38,7 @@ class MLAModules:
     indexer_rotary_emb: torch.nn.Module | None = None
     g_proj: torch.nn.Module | None = None
     index_group_builder: "SparseMLAIndexGroupBuilder | None" = None
+    mla_attention_cls: type[MLAAttention] = MLAAttention
 
 
 # --8<-- [start:multi_head_latent_attention]
@@ -78,6 +80,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         non_causal_multi_token_decode: bool = False,
         allow_short_prefill_indexer_scoring_skip: bool = False,
         fuse_qkv_rmsnorm: bool = False,
+        shardq_eligible: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -110,16 +113,14 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # When True, fuse the q_a and kv_a RMSNorms into a single kernel launch
         # (MLA layers with q-LoRA). Opt-in; default False preserves other models.
         self.fuse_qkv_rmsnorm = fuse_qkv_rmsnorm
-        # qrep is active when the query projection is a DCP-group-sharded layer
-        # that materializes the full group head set locally.
         q_proj_layer = self.q_b_proj if self.q_lora_rank is not None else self.q_proj
-        self.dcp_q_replicate = getattr(q_proj_layer, "qrep_active", False)
+        assert q_proj_layer is not None
         if self.indexer is not None:
             assert hasattr(self.indexer, "topk_tokens")
             self.topk_tokens = self.indexer.topk_tokens
             self.topk_indices_buffer = mla_modules.topk_indices_buffer
 
-        self.mla_attn = MLAAttention(
+        self.mla_attn = mla_modules.mla_attention_cls(
             num_heads=self.num_heads,
             scale=scale,
             qk_nope_head_dim=self.qk_nope_head_dim,
@@ -131,12 +132,15 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             kv_b_proj=self.kv_b_proj,
-            dcp_q_replicate=self.dcp_q_replicate,
+            dcp_q_replicate=(
+                q_proj_layer.tp_size < get_tensor_model_parallel_world_size()
+            ),
             use_sparse=self.is_sparse,
             indexer=self.indexer,
             topk_indices_buffer=mla_modules.topk_indices_buffer,
             index_group_builder=mla_modules.index_group_builder,
             non_causal_multi_token_decode=non_causal_multi_token_decode,
+            shardq_eligible=shardq_eligible,
         )
         indexer_op = getattr(self.indexer, "indexer_op", None)
         if indexer_op is not None and hasattr(
@@ -165,6 +169,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
         q_c = None
         kv_lora = None
@@ -219,10 +224,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         k_pe = k_pe.unsqueeze(1)
 
         q = q_proj_layer(q_proj_input)[0]
-        heads = self.num_heads
-        if self.dcp_q_replicate:
-            heads *= q_proj_layer.group_size
-        q = q.view(-1, heads, self.qk_head_dim)
+        q = q.unflatten(-1, (-1, self.qk_head_dim))
 
         if self.rotary_emb is not None:
             q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
@@ -237,19 +239,16 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         if llama_4_scaling is not None:
             q *= llama_4_scaling
 
-        q_dcp_replicated = None
-        if self.dcp_q_replicate:
-            q_dcp_replicated, q = q, q_proj_layer._local_view(q)
-
         attn_out = self.mla_attn(
             q,
             kv_c_normed,
             k_pe,
             output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
-            q_dcp_replicated=q_dcp_replicated,
         )
 
         if self.g_proj is not None:
             attn_out = attn_out * self.g_proj(hidden_states)[0].sigmoid()
 
+        if skip_o_proj:
+            return attn_out
         return self.o_proj(attn_out)[0]

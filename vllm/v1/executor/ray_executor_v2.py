@@ -49,7 +49,7 @@ else:
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class RayWorkerHandle:
     """Handle for a Ray worker actor, compatible with MultiprocExecutor."""
 
@@ -165,7 +165,7 @@ class RayWorkerProc(WorkerProc):
     ) -> None:
         """Complete initialization after GPU assignment is known.
 
-        *driver_env_vars* are applied with ``setdefault`` — they fill
+        *driver_env_vars* are applied with `setdefault` — they fill
         in missing vars but never overwrite node-local values.
         *env_vars* always overwrite.
         *assigned_physical_gpu_ids* maps local_rank to physical CUDA device ID.
@@ -182,6 +182,7 @@ class RayWorkerProc(WorkerProc):
             vllm_config.parallel_config.assigned_physical_gpu_ids = (
                 assigned_physical_gpu_ids
             )
+            vllm_config.parallel_config.assigned_visible_device_ids = None
 
         self._init_kwargs["distributed_init_method"] = distributed_init_method
         self.local_rank = local_rank
@@ -358,7 +359,7 @@ class RayExecutorV2(MultiprocExecutor):
         wt_cfg = self.vllm_config.weight_transfer_config
         extra_actor_options: dict[str, object] = {}
         if wt_cfg is not None and wt_cfg.backend == "sharded_rdt":
-            from vllm.distributed.weight_transfer.sharded_rdt_common import (
+            from vllm.distributed.weight_transfer.sharded_rdt_engine import (
                 check_ray_rdt_version,
             )
 
@@ -564,14 +565,14 @@ class RayExecutorV2(MultiprocExecutor):
                 return
             self.shutting_down = True
 
-        self._join_monitor_thread()
-
         for handle in getattr(self, "ray_worker_handles", []):
             try:
                 ray.kill(handle.actor)
                 logger.debug("Killed actor rank=%d", handle.rank)
             except Exception:
                 logger.exception("Failed to kill actor rank=%d", handle.rank)
+
+        self._join_monitor_thread()
 
         if rpc_broadcast_mq := getattr(self, "rpc_broadcast_mq", None):
             rpc_broadcast_mq.shutdown()

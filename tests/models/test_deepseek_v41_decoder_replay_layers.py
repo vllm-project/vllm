@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DecoderReplayLayers runs the replay layers on the forward's replay batch."""
 
+from contextlib import contextmanager
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 
 from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
+from vllm.distributed.parallel_state import GraphCaptureContext
 from vllm.forward_context import (
     BatchDescriptor,
     ForwardContext,
@@ -99,6 +101,35 @@ def test_run_gathers_states():
     assert outputs[0][1:173].abs().sum() == 0
 
 
+def test_parts_run_in_order_under_their_contexts():
+    """A replay batch with parts: each part's rows run under its own forward
+    context, in order, and the outputs land on the batch's rows."""
+    seen = []
+
+    def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
+        seen.append((get_forward_context().attn_metadata, hidden_states.clone()))
+        return residual, pre_mix
+
+    layers = DecoderReplayLayers(WINDOW, run_layers, MagicMock(), set(), "swa")
+    states = _states(NUM_TOKENS)
+    hidden, residual = states[0], states[-1]
+    # the last part starts over rows that the part before it ran
+    spans = [(0, 100), (100, 200), (129, 229)]
+    _set_replay_batch(layers, REPLAY_ROWS, {})
+    layers.replay_batch.parts = lambda: (
+        (lo, hi, _context(i)) for i, (lo, hi) in enumerate(spans)
+    )
+    with override_forward_context(_context(object())):
+        outputs = layers(*states)
+
+    rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
+    assert [metadata for metadata, _ in seen] == [0, 1, 2]
+    for (lo, hi), (_, part_hidden) in zip(spans, seen):
+        assert torch.equal(part_hidden, hidden[rows[lo:hi]])
+    assert torch.equal(outputs[0][rows], residual[rows])
+    assert outputs[0][1:173].abs().sum() == 0
+
+
 def test_no_replay_batch_runs_the_whole_batch():
     seen = {}
 
@@ -158,8 +189,16 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     """The replay graph of the next captured size pads and runs the rows. Input ids
     arrive as the model passes them: int32, cast to int64 for native MegaMoE only."""
     monkeypatch.setattr(cudagraph_utils, "get_pp_group", MagicMock)
-    capture = torch.cuda.stream(torch.cuda.Stream())
-    monkeypatch.setattr(cudagraph_utils, "graph_capture", lambda device: capture)
+
+    @contextmanager
+    def fake_graph_capture(device, stream=None):
+        if stream is None:
+            stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            yield GraphCaptureContext(stream)
+
+    monkeypatch.setattr(cudagraph_utils, "graph_capture", fake_graph_capture)
     compilation = CompilationConfig(decoder_replay_cudagraph_capture_sizes=[4])
     cfg = MagicMock(compilation_config=compilation, speculative_config=None)
     # Mocking it true would capture into the cuMem pool, which breaks on ROCm.
@@ -168,6 +207,7 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     cfg.cache_config.use_kda_recoverssm = False
     cfg.model_config.hf_config = MagicMock(hc_mult=HC, hidden_size=HIDDEN)
     cfg.model_config.dtype = torch.float32
+    cfg.model_config.max_model_len = 64
     cfg.kernel_config.moe_backend = moe_backend
 
     def run_layers(hidden, positions, ids, pre, post, mix, residual):
