@@ -862,8 +862,11 @@ def test_fp8_cache_writes_saturate(dtype: torch.dtype, paged_layout: str) -> Non
     fp8_dtype = current_platform.fp8_dtype()
     fp8_max = torch.finfo(fp8_dtype).max
     head_size = 45 if paged_layout == "flash_unaligned" else 64
-    # Around the rounding border of the maximum, far beyond it, and infinite.
-    peaks = fp8_max * torch.tensor([0.5, 1.0, 1.03, 1.05, 1.5, 100.0, torch.inf])
+    # Around the rounding border of the maximum, far beyond it, infinite, and NaN,
+    # which stays NaN.
+    peaks = fp8_max * torch.tensor(
+        [0.5, 1.0, 1.03, 1.05, 1.5, 100.0, torch.inf, torch.nan]
+    )
     key = peaks.repeat(10)[:head_size].to(device, dtype).expand(3, 2, -1).clone()
     key[:, 1].neg_()
     key[1] = 1  # in-range rows and neighbors keep their values
@@ -888,7 +891,9 @@ def test_fp8_cache_writes_saturate(dtype: torch.dtype, paged_layout: str) -> Non
     for cache, x, scale in ((key_cache, key, k_scale), (value_cache, value, v_scale)):
         stored = cache.flatten(0, 1)[slots].contiguous().view(fp8_dtype)
         expected = (x.float() / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
-        torch.testing.assert_close(stored.float(), expected.float(), rtol=0, atol=0)
+        torch.testing.assert_close(
+            stored.float(), expected.float(), rtol=0, atol=0, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)
