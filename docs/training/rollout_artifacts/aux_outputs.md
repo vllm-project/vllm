@@ -2,7 +2,7 @@
 
 An RL trainer recomputes the logprobs of the tokens an inference engine sampled. Some values the engine computed on the way cannot be recomputed by the trainer, such as the experts each MoE layer routed a position to (routed experts, R3). They have to travel with the rollout. Returned inline, they force the client to hold every row it received and hand it to each request or trainer worker that needs the same prefix; for long multi-turn rollouts that is most of the data.
 
-This page specifies the second path: an engine started with `object_key_prefix` writes every request's rows once to a shared object store, and the response lists object keys instead of rows. Any process that can reach the store reads them. The path is chosen per engine, not per request: an engine with `object_key_prefix` delivers every request this way, and one without returns every request's rows inline. On such an engine a request's `cache_salt` is its **scope**: the requests that share KV and objects, and the objects removed together. The user guide is [Routed Experts Return](routed_experts.md#delivering-routed-experts-through-a-shared-object-store).
+This page specifies the second path: an engine started with `object_key_prefix` writes auxiliary rows to a shared object store, and the response lists object keys instead of rows. Any process that can reach the store reads them. The delivery path is chosen per engine; each request can select its rows or opt out with [a collection window](#per-request-collection-windows). Without `object_key_prefix`, only routed experts support inline delivery; hidden states and raw top-k outputs require the object store. On an object-store engine a request's `cache_salt` is its **scope**: the requests that share KV and objects, and the objects removed together. The user guide is [Routed Experts Return](routed_experts.md#delivering-routed-experts-through-a-shared-object-store).
 
 **Single-tenant deployments only.** A cache salt appears, percent-encoded, in the keys of the objects it scopes, and those keys are listed to the client and readable by every process that reaches the store. Use this mode for RL rollouts whose clients all belong to one job, with the session or trajectory id as the salt, never with salts used as secrets that separate tenants.
 
@@ -16,6 +16,9 @@ This page specifies the second path: an engine started with `object_key_prefix` 
 - **Listing.** The `aux_objects` of a response: `[key, start, end]` entries, each saying that the rows of positions `[start, end)` are the first `end - start` rows of object `key`.
 
 ## Rows follow the KV
+
+This section describes full collection. Finite windows use a separate KV namespace and request-private objects as described under
+[collection windows](#per-request-collection-windows).
 
 A request that reuses KV computed its later tokens against that KV, so the rows it needs for those positions are those of the computation that produced the KV. The design makes the name of a span identify that computation:
 
@@ -42,10 +45,11 @@ Requests without a salt share one scope across the engine, directory `@none`. Re
 | --- | --- |
 | `cache_salt` | The scope (an existing request field, top-level on every route). Without it the request is in the scope of all requests without a salt. |
 | `routed_experts_prompt_start` | How many leading positions the client already holds rows for, `0 <= S <= prompt length` (default 0). It also sets where inline rows start. |
+| `aux_output_start` / `aux_output_end` | `SamplingParams` absolute positions, applied to all enabled object fields together. `start` alone trims the listing; with `end`, only `[start, end)` is stored; `end=0` opts out. See [collection windows](#per-request-collection-windows). |
 
 `routed_experts_prompt_start` is a `SamplingParams` field, accepted on `POST /inference/v1/generate` (inside `sampling_params`), top-level on the OpenAI routes, and by the offline `LLM` API. The listing is returned there and offline; the OpenAI routes return none. With `object_key_prefix` configured, every request is rejected with a validation error (`VLLMValidationError`) with `n > 1` (send each sample as its own request), with `stop` strings (the frontend would end the request before the engine returns its listing; use `stop_token_ids`), and as a streaming-input request. The input processor rejects `n > 1`, since the engine core receives each sample as its own request; the engine core rejects the other two and returns the error to the client.
 
-The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. The entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
+The final output of a request that stops or is aborted (the last chunk when streaming) carries `aux_objects`, in order of `start`. With the default collection range, the entries cover `[S, num_tokens - 1)` for a stopped request without a gap or an overlap, one key per span. They include the spans the request took from the prefix cache, so the first entry is the object that holds position `S` and can start before it. A finite window instead lists only its intersection with the computed positions, using private objects; opt-out requests list no objects. A key is listed whether its write has landed, is pending, or was dropped. A stopped request with nothing to list gets an empty listing.
 
 - **Aborted.** An aborted request lists the positions its returned tokens cover from `S`: full objects for the spans they complete, then a tail for the rest, or nothing (`aux_objects` is null) if they cover no position at or after `S`. One whose rows were dropped before it ran again (a prefix-cache reset while it was preempted, or a `recompute` of a failed load below its written spans) lists only its written spans, with no tail, so its listing can end before its returned tokens; continue the trajectory from the listing's end. When a client aborts its own request, `AsyncLLM.abort` delivers a final output with `finish_reason` `abort` and no listing (`aux_objects` is null), while offline `LLMEngine.abort_request` produces no final output at all; either way, the engine still writes the request's spans and an unlisted tail, removed with the scope.
 - **Preempted.** A preempted request writes the full spans it computed. It resumes from its prefix-cache hit, a span boundary, and computes the positions after it again; as for inline rows, its listing holds that recomputation.
@@ -59,11 +63,11 @@ The final output of a request that stops or is aborted (the last chunk when stre
 | Full | `<object_key_prefix>/<directory>/<hash of the span's last hash block, hex>` | the rows of one span |
 | Tail | `<object_key_prefix>/<directory>/tail-<UUID4 hex>` | the rows of the positions after the last full object a request lists |
 
-An object is a safetensors file with one array, `routed_experts`, of the inline rows' layout: `[positions, layer visits, experts per token]`, `uint8` up to 256 experts, else `uint16`. A tail's name is drawn at random when the engine lists it and carried by the listing; a name derived from the request id could repeat across retries or replicas.
+An object is a safetensors file containing the enabled fields and their bound `token_ids`. When enabled, `routed_experts` uses the inline rows' layout: `[positions, layer visits, experts per token]`, `uint8` up to 256 experts, else `uint16`. Hidden-state fields carry dtype metadata so the tensor readers can restore BF16 from stored integer bit patterns. A tail's name is drawn at random when the engine lists it and carried by the listing; a name derived from the request id could repeat across retries or replicas.
 
 **Partial hash hits.** When a Mamba or linear-attention group with prefix caching has a block larger than the hash block, vLLM lets prefix-cache hits end inside a KV block. Objects then span one hash block (`--prefix-match-unit` when set, else the gcd of the prefix-cacheable groups' block sizes), so every hit ends on an object boundary. Otherwise an object spans one block of the anchor group (the full-attention group, else group 0), whatever the block sizes of the other groups.
 
-**Write rule.** A run writes every full span it computes, once the span is hashed, whatever any KV cache group keeps (the full-attention prefix cache, a sliding-window or Mamba group, a KV tier, a host tier that publishes blocks late). Every span another request can hit was therefore computed by a run that wrote it. The object is written from the run's rows once the step that computed the span's last position has delivered them: a running request writes the spans its settled steps completed; a request that finishes or is preempted also writes the spans its steps in flight complete. A tail is written only when the request stops or is aborted. A listing names full objects only up to the last span the request's runs wrote or hit; the positions after it are its tail. Writing a key that exists keeps the first copy.
+**Write rule.** A run writes every full span it computes, once the span is hashed, whatever any KV cache group keeps (the full-attention prefix cache, a sliding-window or Mamba group, a KV tier, a host tier that publishes blocks late). Every span another request can hit was therefore computed by a run that wrote it. The exception is a [finite window](#per-request-collection-windows), which writes only its own rows and shares KV with no full-collection request. The object is written from the run's rows once the step that computed the span's last position has delivered them: a running request writes the spans its settled steps completed; a request that finishes or is preempted also writes the spans its steps in flight complete. A tail is written only when the request stops or is aborted. A listing names full objects only up to the last span the request's runs wrote or hit; the positions after it are its tail. Writing a key that exists keeps the first copy.
 
 **Errors and KV that fails to load.** A request that ends with an error still writes the spans it computed, so that a request that hit them, in the same step or later, finds them. Under the default `fail` policy (`kv_load_failure_policy`), the scheduler reports the requests whose KV failed to load before ending them with an error; their steps in flight computed over the failed KV and write nothing more.
 
@@ -96,6 +100,24 @@ The trainer appends each listing with one rule: **the earlier copy wins.** With 
 Example, span 16. Turn 1, `routed_experts_prompt_start` 0: a 40-token prompt and 20 generated tokens, positions `[0, 59)`. It lists `h0 [0, 16)`, `h1 [16, 32)`, `h2 [32, 48)` and its tail `xA [48, 59)`. Turn 2 sends the 60 tokens plus a 25-token tool result, `routed_experts_prompt_start` 59, and generates 15 tokens. It hits spans 0 to 2, computes positions 48 to 98, and lists `h3 [48, 64)`, `h4 [64, 80)`, `h5 [80, 96)` and its tail `xB [96, 99)`. Splicing with `e = 59` takes `[59, 64)` of `h3` at offset 11 and appends the rest: positions 48 to 58 stay on turn 1's tail, the computation its tokens were sampled from.
 
 **Several samples from one trajectory.** A sample may start or end at any position, also inside a span: read the keys that cover its positions and keep the rows of those positions, at offset `position - start` in each object. A span read by two samples is shared, so release the scope only after both settle (see [Release](#release)). Each sample's tokens must be a sequence the engine computed: a prefix of one request's prompt and output, spliced by the rule above. A sample assembled from pieces that no request saw together, such as a response followed by a rewritten history, has no rows that match it.
+
+## Per-request collection windows
+
+`SamplingParams` can select the positions `[start, end)` a request collects:
+
+| `aux_output_start` | `aux_output_end` | Stored | Listed |
+| --- | --- | --- | --- |
+| unset | unset | every row, shared | from `routed_experts_prompt_start` |
+| `S` | unset | every row, shared | from the span that holds `S` |
+| `S` or unset | `E` | rows `[S or 0, E)`, private | the same rows |
+| any | `0`, or equal to the start | nothing | nothing |
+
+- **Positions are absolute**, not offsets into the output. With a prompt of `P` tokens, row `P - 1 + j` predicts output token `j`. A teacher that scores a response `y` after a context `x` submits `x + y` with `max_tokens=1`, `aux_output_start=len(x) - 1` and `aux_output_end=len(x) + len(y) - 1`.
+- **A window covers every enabled field**; per-field windows are not supported. To keep complete routed experts, set no end and read only the hidden-state rows needed.
+- **A start alone only trims the listing.** It says which rows the client already holds, and overrides `routed_experts_prompt_start`. KV and objects stay shared as in full collection. The first entry can start before `S`; `read_aux_tensors(..., token_ranges=[(start, end)])` selects exact positions.
+- **An end makes the objects private.** The KV of such a request has no shared objects, so only requests with an end, opt-out included, reuse it. They recompute the positions inside their window. In a trajectory that mixes turns with and without a window, send `aux_output_end=0` on the turns without one, so that all turns share KV.
+- **Rows outside a window are dropped on the GPU**, before the top-k projection and the host copy. The forward pass is unchanged.
+- **Object-store delivery is required**, and the Rust frontend rejects both fields.
 
 ## Release
 
@@ -133,12 +155,14 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
 | `enable_return_routed_experts` | Capture routed experts. |
+| `enable_return_hidden_states` | Store final LM-head inputs as `hidden_states`; requires `object_key_prefix`. |
+| `return_topk_logprobs` | Store raw top-k logprobs and token IDs; requires `object_key_prefix`. |
 | `hidden_state_layer_ids` | Export ordered layers in `hidden_states` (`[rows, layers, hidden_size]`); nonnegative IDs use EAGLE layer-boundary indices (requires `SupportsEagle3` and `PP == 1`), optional trailing `-1` selects the final post-norm LM-head input. Requires `object_key_prefix`. |
 | `object_key_prefix` | Delivers every request's rows as objects instead of inline, scoped by `cache_salt`. Non-empty, without `/`; the first segment of every key. |
 | `object_store` | `"mooncake"` (default), or the qualified name of a class implementing `AuxObjectStore`, `create` included ([the store](#the-store)). |
 | `object_store_extra_config` | Keyword arguments of the store's `create`. Mooncake: `"config_path"`, its configuration file (default `MOONCAKE_CONFIG_PATH`); `"hard_pin"`, pin objects in memory (default `false`). |
 
-With `object_key_prefix` and `enable_return_routed_experts` set, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
+With object-store delivery enabled for any auxiliary field, the engine refuses to start without prefix caching, and when a KV cache group uses prefix replay (DeepSeek-V4.1 sliding-window bounded replay recomputes the window instead of hitting it; pass `--no-swa-bounded-replay`). Every other KV cache layout is accepted: sliding window, Mamba and linear attention, sink and R-SWA full attention, HiSparse, partial hash hits and hash look-ahead. The checks of routed experts themselves apply as before.
 
 When `hidden_state_layer_ids` is set, read the exported `[rows, layers, hidden_size]` tensor with `read_aux_tensors(store, output.aux_objects, "hidden_states")`; objects also record JSON `hidden_state_layer_ids` metadata. When an EAGLE3 drafter is active, nonnegative layer IDs must match its configured taps.
 
@@ -159,3 +183,6 @@ MoE models whose routers the capture binds run with the default configuration; D
 | Rows computed over KV that failed to load | Under `recompute`, or under `fail` for a request preempted or aborted with a step in flight before the failure was reported (asynchronous scheduling) | Objects of those positions can be written and listed, or a listing can name a key nobody writes (masked). | Keep the default `fail` policy. |
 
 Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes, which return none (the Rust frontend does not reject `n > 1`).
+
+Collection windows are configured through Python `SamplingParams`; this change
+does not add OpenAI HTTP window parameters.
