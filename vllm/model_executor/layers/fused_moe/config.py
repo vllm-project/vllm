@@ -1394,6 +1394,12 @@ class FusedMoEConfig:
     # Only honored on the non-reduced (late-AR) TP path. Default False.
     skip_final_all_reduce: bool = False
 
+    # Set by a model whose `post_gemm2_hook` reduces every route itself (Ergo
+    # normalizes each route before the top-k sum). Experts that fix their
+    # output when they are built (FlashInfer MoE-EP) then return unreduced
+    # rows; the others decide per call from the hook.
+    reduce_routes_in_hook: bool = False
+
     # Requested through `defer_moe_finalize()`, read through
     # `should_defer_moe_finalize()`.
     _defer_moe_finalize: bool = field(default=False, init=False)
