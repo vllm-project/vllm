@@ -33,7 +33,7 @@ if python3 -c "import torch; assert torch.version.hip" 2>/dev/null; then
     fi
 else
     if [ "${TORCH_NIGHTLY:-0}" = "1" ]; then
-        TORCH_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132"
+        TORCH_INDEX_URL="https://download.pytorch.org/whl/${TORCH_CHANNEL:-nightly}/cu132"
     else
         TORCH_INDEX_URL="https://download.pytorch.org/whl/cu132"
     fi

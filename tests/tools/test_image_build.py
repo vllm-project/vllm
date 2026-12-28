@@ -107,6 +107,14 @@ def run_image_build(tmp_path: Path, tag: str, **env: str) -> tuple[int, list[str
             "test-ci-arm64",
             "",
         ),
+        # Likewise an older release candidate.
+        (
+            "R/repo:c1-torch-test-arm64",
+            {"TORCH_NIGHTLY": "1", "TORCH_CHANNEL": "test"},
+            "arm64.hcl",
+            "test-ci-arm64",
+            "",
+        ),
     ],
 )
 def test_cache_refs_per_image(tmp_path, tag, env, bake_file, target, cache_refs):

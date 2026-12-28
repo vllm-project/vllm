@@ -5,7 +5,8 @@
 #
 # Usage: uv_install_cuda.sh <torch_nightly> <cuda_version> <index_base_url> <what>...
 #   torch_nightly   "1" first installs the torch libs pinned in
-#                   ./torch_lib_versions.txt from the nightly index, then
+#                   ./torch_lib_versions.txt from the ${PYTORCH_CHANNEL:-nightly}
+#                   index (nightly, or test for release candidates), then
 #                   resolves against that index. Anything else uses the
 #                   release index.
 #   cuda_version    e.g. 13.2.1
@@ -30,7 +31,7 @@ if [ "${torch_nightly}" = "1" ]; then
         echo "torch_lib_versions.txt is missing or empty; nightly torch would be unpinned" >&2
         exit 1
     }
-    nightly_index="${index_base_url}/nightly/${cuda_tag}"
+    nightly_index="${index_base_url}/${PYTORCH_CHANNEL:-nightly}/${cuda_tag}"
     uv pip install --system -r torch_lib_versions.txt --pre \
         --index-url "${nightly_index}"
     uv pip install --system "$@" --verbose \

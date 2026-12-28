@@ -24,6 +24,7 @@ NC='\033[0m' # No Color
 PIPELINE="ci"
 DRY_RUN=true
 TORCH_NIGHTLY=false
+TORCH_TEST=false
 
 usage() {
     cat <<EOF
@@ -42,6 +43,8 @@ Options:
     --message        Custom build message (default: auto-generated)
     --torch-nightly  Also build and run the full suite against torch nightly
                      (sets TORCH_NIGHTLY=1)
+    --torch-test     Same, against the release candidate on the PyTorch test
+                     index (sets TORCH_NIGHTLY=1 TORCH_CHANNEL=test)
     --help           Show this help message
 
 Prerequisites:
@@ -102,6 +105,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --torch-nightly)
             TORCH_NIGHTLY=true
+            shift
+            ;;
+        --torch-test)
+            TORCH_NIGHTLY=true
+            TORCH_TEST=true
             shift
             ;;
         --help|-h)
@@ -183,6 +191,9 @@ echo ""
 BUILD_ENV=("RUN_ALL=1" "NIGHTLY=1")
 if [[ "$TORCH_NIGHTLY" == true ]]; then
     BUILD_ENV+=("TORCH_NIGHTLY=1")
+fi
+if [[ "$TORCH_TEST" == true ]]; then
+    BUILD_ENV+=("TORCH_CHANNEL=test")
 fi
 
 log_info "Pipeline: ${PIPELINE}"

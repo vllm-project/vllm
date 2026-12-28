@@ -19,9 +19,15 @@ case "${4:-x86}" in
     # with the -torch-nightly-cpu suffix the test steps pull on the nightly lane.
     # Its cache gets its own ref too: it resolves a different torch, so sharing
     # one with the regular lane would have the two evict each other on every run.
+    # TORCH_CHANNEL=test builds against the release candidate instead, tagged
+    # -torch-test-cpu so it never reuses a nightly image of the same commit.
     if [[ "${TORCH_NIGHTLY:-0}" == "1" ]]; then
-      SUFFIX="torch-nightly-cpu"
-      BUILD_ARGS+=(--build-arg PYTORCH_NIGHTLY=1)
+      case "${TORCH_CHANNEL:-nightly}" in
+        nightly) SUFFIX="torch-nightly-cpu" ;;
+        test) SUFFIX="torch-test-cpu" ;;
+        *) echo "Unknown TORCH_CHANNEL '${TORCH_CHANNEL}' (expected nightly or test)" >&2; exit 1 ;;
+      esac
+      BUILD_ARGS+=(--build-arg PYTORCH_NIGHTLY=1 --build-arg PYTORCH_CHANNEL="${TORCH_CHANNEL:-nightly}")
     fi
     ;;
   arm64)  # a native build, without the torch nightly lane

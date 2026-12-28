@@ -8,6 +8,10 @@ variable "TORCH_NIGHTLY" {
   default = "0"
 }
 
+variable "TORCH_CHANNEL" {
+  default = "nightly"
+}
+
 target "test-ci-arm64" {
   inherits  = ["_common", "_ci", "_labels"]
   target    = "test"
@@ -19,6 +23,7 @@ target "test-ci-arm64" {
     torch_cuda_arch_list = "9.0 10.0 11.0 12.0"
     nvcc_threads         = 4
     PYTORCH_NIGHTLY      = TORCH_NIGHTLY
+    PYTORCH_CHANNEL      = TORCH_CHANNEL
   }
   cache-from = [
     for ref in compact(distinct([CACHE_FROM, CACHE_FROM_BASE_BRANCH, CACHE_FROM_MAIN])) :
