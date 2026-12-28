@@ -245,9 +245,11 @@ def test_bench_throughput_hf_counts_all_generated_sequences(
         env={**os.environ, "VLLM_TARGET_DEVICE": "cpu", "OMP_NUM_THREADS": "1"},
         capture_output=True,
         text=True,
-        check=True,
     )
+    print(result.stdout)
+    print(result.stderr)
 
+    assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
     assert f"Total num output tokens:  {output_tokens}\n" in result.stdout
     assert json.loads(output_path.read_text())["total_num_tokens"] == 16 + output_tokens
 
