@@ -273,6 +273,15 @@ To get prompt token IDs before generation, use
 a self-contained Responses request without inference and returns the prompt
 token IDs, so a separate `/tokenize` call is not needed.
 
+#### Client tool search
+
+By default, the Python frontend sends schemas loaded by `tool_search_output`
+in a tool message. If the model repeats the search instead of calling the
+loaded function, pass `extra_body={"render_search_tools": True}` on the
+follow-up request. This also lists newly loaded functions in the chat
+template. Changing that list can reduce prompt cache reuse. The response
+still echoes only the declared tools.
+
 #### Sampling parameters
 
 In addition to the OpenAI request fields, the Responses API forwards vLLM

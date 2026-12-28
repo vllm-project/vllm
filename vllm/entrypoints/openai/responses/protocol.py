@@ -543,6 +543,8 @@ class ResponsesRequest(OpenAIBaseModel):
     temperature: float | None = None
     text: ResponseTextConfig | None = None
     tool_choice: ToolChoice = "auto"
+    render_search_tools: bool = False
+    """List functions loaded by client tool search in the chat template."""
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: TopLogprobsParam = 0
     top_p: float | None = None
@@ -788,16 +790,20 @@ class ResponsesRequest(OpenAIBaseModel):
     """Tools that tool search loaded and `tools` did not declare.
 
     They are merged into `tools`, so the tool parser and the tool-call grammar
-    know them, but are left out of the chat template's tool list (see
+    know them, but by default are left out of the chat template's tool list (see
     `template_tools`). The model sees their schemas in the tool messages.
     """
 
     def template_tools(self) -> list[Tool]:
         """`tools` as the chat template should list them.
 
-        Tools that only tool search loaded are left out, so the start of the
+        By default, tools that only tool search loaded are left out, so the start of the
         prompt, and with it the prompt cache, stays the same across searches.
         """
+        return self.tools if self.render_search_tools else self.declared_tools()
+
+    def declared_tools(self) -> list[Tool]:
+        """Return the tools to echo, regardless of how the prompt is rendered."""
         return _without_tools(self.tools, _tool_keys(self._tool_search_tools))
 
     _DEFAULT_SAMPLING_PARAMS: ClassVar[dict] = {
@@ -1276,8 +1282,8 @@ class ResponsesRequest(OpenAIBaseModel):
         each item. A loaded tool that `tools` already declares (typically a
         deferred one) keeps its declaration. An undeclared one is added to
         `tools`, so that the tool parser and grammar know it, and recorded in
-        `_tool_search_tools`, so that the chat template does not list it.
-        Either way the template's tool list does not change across searches.
+        `_tool_search_tools`, so that the response omits it and the
+        template can omit it unless render_search_tools is set.
 
         Pydantic runs `wrap` validators before every `before` validator, so
         `additional_tools` items are hoisted here first, and the tools they
@@ -1456,7 +1462,7 @@ class ResponsesResponse(OpenAIBaseModel):
             temperature=sampling_params.temperature,
             tool_choice=request.tool_choice,
             # The declared tools, without the ones only tool search loaded.
-            tools=request.template_tools(),
+            tools=request.declared_tools(),
             top_p=sampling_params.top_p,
             background=request.background,
             max_output_tokens=sampling_params.max_tokens,
