@@ -904,7 +904,8 @@ def test_mono_decode_matches_the_model(
     # Each layer's outputs for those tokens, mono against vLLM's path, token by
     # token. x is the layer's MoE output, whose activations the kernels quantize
     # to MXFP8 by their own convention: 3% at layer 0 (3.75% with fp8_e4m3 KV,
-    # whose input differs the most), 8% past it (random weights amplify the
+    # whose input differs the most, and on 128 CTAs, where one token reaches
+    # 3.4% with the default KV), 8% past it (random weights amplify the
     # previous layer's difference). The residual stream: 1%.
     # A small error shows in the spread instead: the errors' upper quartile by
     # layer is close to the same every run (CLEAN_UPPER_QUARTILES) and must
@@ -919,7 +920,8 @@ def test_mono_decode_matches_the_model(
     # the tokens may flip; its quartiles are not bounded.
     gfx942 = arch == "gfx942"
     res_bound = 0.03 if gfx942 else 0.01
-    first_bound = 0.06 if gfx942 else 0.0375 if kv == "fp8_e4m3" else 0.03
+    wide_bound = kv == "fp8_e4m3" or BLOCKS < 256
+    first_bound = 0.06 if gfx942 else 0.0375 if wide_bound else 0.03
     clean = None if gfx942 else CLEAN_UPPER_QUARTILES.get((tp, rows, kv))
     flip_divisor = 3 if gfx942 else 4
     for rank in range(tp):

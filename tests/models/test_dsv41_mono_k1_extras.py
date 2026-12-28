@@ -371,6 +371,10 @@ def test_k1_index_projections_match(monkeypatch: pytest.MonkeyPatch, tp: int):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if BLOCKS < 256:
+        pytest.skip("K1 takes the index projections on 256 CTAs only")
     multi_process_parallel(monkeypatch, tp, 1, _ixp_worker)
 
 
@@ -448,6 +452,10 @@ def test_tag_free_peer_words_tp8_match_generic(monkeypatch: pytest.MonkeyPatch):
     if torch.accelerator.device_count() < 8:
         pytest.skip("needs 8 GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import TAG_FREE_TPS
+
+    if 8 not in TAG_FREE_TPS:
+        pytest.skip("no tag-free peer words at TP8 on this GPU")
     multi_process_parallel(monkeypatch, 8, 1, _tag_free_worker)
 
 
@@ -473,15 +481,17 @@ def _checks_a_step(runner, layers, checks: list[bool], x) -> list[bool]:
 
 
 def _check_err_words(rank: int, tp: int, device, monkeypatch) -> None:
-    """Each runner asserts its own sticky word once a step, at the first layer
+    """Each runner asserts its own sticky words once a step, at the first layer
     it launches: the target's (layer 0) and the DSpark draft's, which has a
-    peer buffer of its own and layer ids past the target's. K1's index
-    projections flag the same word (`stages.ixp`)."""
+    peer buffer of its own and layer ids past the target's. The words are the
+    tagged and epoch waits' and, with tag-free peer words, those waits'. K1's
+    index projections flag the latter (`stages.ixp`)."""
     from types import SimpleNamespace
 
     from vllm.distributed import get_tp_group
     from vllm.models.deepseek_v41.amd import mono_decode as md
-    from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
+    from vllm.models.deepseek_v41.amd.mono.layer import has_err_word
+    from vllm.models.deepseek_v41.amd.mono.runner import EPOCH_WORDS, DSV41MonoLayer
 
     group = get_tp_group().cpu_group
     target = DSV41MonoLayer(
@@ -493,14 +503,15 @@ def _check_err_words(rank: int, tp: int, device, monkeypatch) -> None:
         ug_groups=md.DRAFT_UG_GROUPS, swa_width=192, plain_fp8_kv=True,
         merge_widths=md.MERGE_WIDTHS.get((tp, True), ()),
     )  # fmt: skip
-    # the draft's layers take tag-free words (the FFN seam) at these widths
-    assert all(draft.build(5 * r, 0).dense_seam for r in (1, 2, 4))
-    # K1's index projections flag the target's word
-    w_kv = torch.zeros(1024, HIDDEN, dtype=torch.bfloat16, device=device)
-    w_w = torch.zeros(32, HIDDEN, dtype=torch.bfloat16, device=device)
-    assert int(target._ixp_block(w_kv, w_w)[5]) == target.err_word().data_ptr()
-    # the two runners' words are their own
-    assert target.err_word().data_ptr() != draft.err_word().data_ptr()
+    if has_err_word(tp):
+        # the draft's layers take tag-free words (the FFN seam) at these widths
+        assert all(draft.build(5 * r, 0).dense_seam for r in (1, 2, 4))
+        # K1's index projections flag the target's word
+        w_kv = torch.zeros(1024, HIDDEN, dtype=torch.bfloat16, device=device)
+        w_w = torch.zeros(32, HIDDEN, dtype=torch.bfloat16, device=device)
+        assert int(target._ixp_block(w_kv, w_w)[5]) == target.err_word().data_ptr()
+        # the two runners' words are their own
+        assert target.err_word().data_ptr() != draft.err_word().data_ptr()
 
     checks: list[bool] = []
     monkeypatch.setattr(
@@ -513,12 +524,17 @@ def _check_err_words(rank: int, tp: int, device, monkeypatch) -> None:
         layers = [
             SimpleNamespace(attn=SimpleNamespace(layer_id=first + i)) for i in range(3)
         ]
-        err = runner.err_word()
-        assert _checks_a_step(runner, layers, checks, x) == [True], "one a step"
-        err.fill_(1)  # a wait that gave up
-        assert _checks_a_step(runner, layers, checks, x) == [False], "step fails"
-        err.zero_()
-        assert _checks_a_step(runner, layers, checks, x) == [True]
+        words = [runner.epoch[EPOCH_WORDS : EPOCH_WORDS + 1]]
+        if has_err_word(tp):
+            words.append(runner.err_word())
+        ok = [True] * len(words)
+        assert _checks_a_step(runner, layers, checks, x) == ok, "once a step"
+        for i, word in enumerate(words):
+            word.fill_(1)  # a wait that gave up
+            want = [j != i for j in range(len(words))]
+            assert _checks_a_step(runner, layers, checks, x) == want, "step fails"
+            word.zero_()
+        assert _checks_a_step(runner, layers, checks, x) == ok
 
 
 @ray.remote(num_gpus=1, max_calls=1)
