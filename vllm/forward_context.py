@@ -80,6 +80,21 @@ class DPMetadata:
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
 
+    # One object serves every MoE layer of a step, so what the layers derive
+    # from the token counts is computed once.
+    _max_num_tokens: int | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _sp_num_tokens: dict[tuple[int, int, bool], list[int]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    @property
+    def max_num_tokens(self) -> int:
+        if self._max_num_tokens is None:
+            self._max_num_tokens = int(self.num_tokens_across_dp_cpu.max())
+        return self._max_num_tokens
+
     @staticmethod
     def make(
         parallel_config: ParallelConfig,
@@ -109,9 +124,12 @@ class DPMetadata:
         """Context manager for setting self.local_sizes. Same as self.chunked_sizes
         but without any chunking.
         """
-        self.local_sizes = _compute_sp_num_tokens(
-            self.num_tokens_across_dp_cpu, sequence_parallel_size, pcp_size, use_ep
-        )
+        key = (sequence_parallel_size, pcp_size, use_ep)
+        if key not in self._sp_num_tokens:
+            self._sp_num_tokens[key] = _compute_sp_num_tokens(
+                self.num_tokens_across_dp_cpu, *key
+            )
+        self.local_sizes = self._sp_num_tokens[key]
         try:
             yield self.local_sizes
         finally:
