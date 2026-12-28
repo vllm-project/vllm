@@ -68,7 +68,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and self.q_b_proj is not None
             and isinstance(self.q_b_proj.quant_method, UnquantizedLinearMethod)
             and self.rotary_emb is None
-            and not self.dcp_q_replicate
             and self.indexer is None
         )
         self._w_fold: torch.Tensor | None = None
@@ -370,7 +369,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         output_shape = (num_tokens, self.num_heads * self.v_head_dim)
 
         attn_metadata = layer = kv_cache = slot_mapping = None
-        fuse = self._fused_qk_prep and not self.dcp_q_replicate
+        fuse = self._fused_qk_prep
         if fuse:
             attn_metadata, layer, kv_cache, slot_mapping = get_attention_context(
                 self.mla_attn.layer_name
@@ -389,10 +388,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q = q_proj_input
         else:
             q = q_proj_layer(q_proj_input)[0]
-            heads = self.num_heads
-            if self.dcp_q_replicate:
-                heads *= q_proj_layer.group_size
-            q = q.view(-1, heads, self.qk_head_dim)
+            q = q.unflatten(-1, (-1, self.qk_head_dim))
 
             if self.rotary_emb is not None:
                 q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
@@ -404,10 +400,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
             if llama_4_scaling is not None:
                 q *= llama_4_scaling
-
-        q_dcp_replicated = None
-        if self.dcp_q_replicate:
-            q_dcp_replicated, q = q, q_proj_layer._local_view(q)
 
         if fuse:
             attn_out = self._fused_decode(
@@ -426,7 +418,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 kv_c_normed,
                 k_pe,
                 output_shape=output_shape,
-                q_dcp_replicated=q_dcp_replicated,
             )
 
         if self.g_proj is not None:
