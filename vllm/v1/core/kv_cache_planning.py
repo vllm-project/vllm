@@ -963,6 +963,18 @@ def get_kv_cache_groups(
         if not isinstance(v.spec, HiddenStateCacheSpec)
     }
 
+    if count := getattr(vllm_config.cache_config, "replayssm_groups", 0):
+        groups = []
+        for bucket in _bucket_layers(filtered_spec):
+            manager = next(iter(bucket.values())).manager_cls
+            n = count if manager is MambaManager else 1
+            names = list(bucket)
+            for i in range(n):
+                groups.append(
+                    KVCacheGroup.from_layers({k: bucket[k] for k in names[i::n]})
+                )
+        return groups
+
     if packed_groups := _get_packed_kv_cache_groups(vllm_config, filtered_spec):
         # Block-outermost blocks are strided by the widest group, so hidden
         # groups need no page alignment.

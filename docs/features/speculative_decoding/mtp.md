@@ -80,3 +80,35 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   helps most on bandwidth-bound GPUs with a large vocabulary; see
   [Quantizing the drafter's lm_head](../quantization/online.md#quantizing-the-drafters-lm_head)
   for its memory cost.
+
+## Choosing a cache layout for GDN with ReplaySSM
+
+For a single GPU with prefix caching, one MTP draft token and an explicit
+`kv_cache_memory_bytes` budget, you can let vLLM choose the block size and
+the number of GDN state groups at startup. Leave the block size and
+`VLLM_KV_CACHE_LAYOUT` unset. The backend must support `BLNHC`.
+
+For example, if eight requests each have 256 prompt tokens and typically
+generate 48 tokens, add the following to your `LLM` arguments:
+
+```python
+additional_config = {
+    "auto_replayssm": True,
+    "replayssm_load": [[256, 48, 8]],
+}
+```
+
+Each sample contains the prompt length, generated length and number of
+outstanding requests. Supply up to 256 samples. Repeated samples carry
+more weight. The planner estimates how many batches each layout needs
+and keeps the default on ties. This estimate ignores prefix sharing and
+kernel timings. A layout that avoids preemptions can still run slower.
+
+To use observed requests, omit `replayssm_load`. The first run uses the
+default layout. On clean shutdown the scheduler saves up to 256 samples
+under `VLLM_CACHE_ROOT`. Each sample uses the peak number of outstanding
+requests since the queue was last empty. The next startup reads the file.
+Set `replayssm_profile_dir` to a separate directory for each service to
+avoid overwriting another instance's history. The layout stays fixed
+until restart. With only `gpu_memory_utilization`, vLLM keeps the default
+because the memory profile runs after layout selection.

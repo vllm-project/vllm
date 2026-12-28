@@ -326,9 +326,17 @@ class EngineCore:
             reason = executor.extensible_kv_cache_unsupported_reason(layer_configs)
             if reason is not None:
                 executor.disable_extensible_kv_cache(reason)
+        supported = self.model_executor.get_supported_kv_cache_layouts()
+        extra = vllm_config.additional_config
+        if isinstance(extra, dict) and extra.get("auto_replayssm") is True:
+            from vllm.v1.core.replayssm_layout import choose_layout
+
+            layer_configs = choose_layout(
+                vllm_config, self.model_executor, layer_configs, supported
+            )
         layout = resolve_kv_cache_layout(
             vllm_config,
-            self.model_executor.get_supported_kv_cache_layouts(),
+            supported,
             [lc for layers in layer_configs for lc in layers.values()],
         )
 
