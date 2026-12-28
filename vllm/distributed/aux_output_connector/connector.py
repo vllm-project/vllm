@@ -805,8 +805,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     ) -> int:
         num_hit = num_local + num_external
         if aux_output_window(request.sampling_params) is not None:
-            # A whole-prompt load (P/D) leaves the window's rows to this engine.
-            return num_external if num_hit <= self._hit_limit(request) else 0
+            # A whole-prompt load (P/D) still recomputes the last prompt token.
+            computed = min(num_hit, request.num_tokens - 1)
+            return num_external if computed <= self._hit_limit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(
             hashed, self._before_dropped(request)

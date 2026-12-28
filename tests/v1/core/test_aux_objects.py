@@ -67,7 +67,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.worker_base import WorkerBase
@@ -1134,14 +1134,40 @@ def test_open_start_keeps_external_hits():
 def test_window_past_the_prompt_keeps_whole_prompt_external_hits():
     """A P/D load of the whole prompt serves a window on generated rows only."""
     engine = _Engine(num_blocks=10, max_model_len=128)
-    decode_only, straddling = (
+    decode_only, last_prompt_row, straddling = (
         _requests([name], 64, 8, aux_output_start=start, aux_output_end=start + 8)[0]
-        for name, start in (("decode-only", 64), ("straddling", 60))
+        for name, start in (
+            ("decode-only", 64),
+            ("last-prompt-row", 63),
+            ("straddling", 60),
+        )
     )
     assert engine.connector.cap_external_hit(decode_only, 0, 64) == 64
+    assert engine.connector.cap_external_hit(last_prompt_row, 0, 64) == 64
     assert engine.connector.cap_external_hit(straddling, 0, 64) == 0
     assert engine.connector.cap_external_hit(straddling, 0, 48) == 48
     engine.close()
+
+
+def test_window_past_the_prompt_loads_the_whole_prompt_through_the_scheduler():
+    """The decode side recomputes only the last prompt token and lists the window."""
+    engine = _Engine(
+        num_blocks=10,
+        max_model_len=128,
+        use_kv_connector=MockKVConfig(matched_tokens=64, is_async=True),
+    )
+    req = _add(engine, "pd", 64, 8, aux_output_start=64, aux_output_end=72)
+    out = engine.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    loaded = _model_output(out, {})
+    loaded.kv_connector_output = KVConnectorOutput(finished_recving={"pd"})
+    engine.update_from_output(out, loaded)
+    out = engine.schedule()
+    assert out.num_scheduled_tokens == {"pd": 1}
+    assert engine.hits["pd"] == 63
+    engine.step(out, {"pd": [0]})
+    engine.close()
+    assert _spans(engine.listings["pd"])[0][0] == 64
 
 
 def test_open_start_past_the_end_stores_every_span():
