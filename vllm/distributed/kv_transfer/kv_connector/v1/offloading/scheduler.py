@@ -2103,6 +2103,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return (0, 0)
 
         tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
+        if (cap := req_status.max_load_tokens) is not None and cap < tokens_per_chunk:
+            return (0, 0)
         num_boundaries = min(
             num_computed_tokens // tokens_per_chunk,
             *(len(group_state.offload_keys) for group_state in req_status.group_states),

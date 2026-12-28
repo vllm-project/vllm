@@ -12538,11 +12538,13 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
 
 
 def _make_backfill_request(
-    scheduler: OffloadingConnectorScheduler, num_tokens: int = 48
+    scheduler: OffloadingConnectorScheduler,
+    num_tokens: int = 48,
+    kv_transfer_params: dict | None = None,
 ) -> MagicMock:
     request = MagicMock()
     request.request_id = "req"
-    request.kv_transfer_params = None
+    request.kv_transfer_params = kv_transfer_params
     request.num_prompt_tokens = num_tokens
     request.num_tokens = num_tokens
     request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(num_tokens // 4)]
@@ -12621,6 +12623,26 @@ def test_hybrid_backfill_stays_past_the_reconciled_hit(
         scheduler.get_hybrid_backfill_tokens(request, 48, num_reconciled_tokens)
         == expected
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "max_load_tokens,expected",
+    [(0, (0, 0)), (15, (0, 0)), (16, (16, 16)), (None, (16, 16))],
+)
+def test_hybrid_backfill_honors_max_load_tokens(
+    max_load_tokens: int | None, expected: tuple[int, int]
+):
+    """The backfill loads one whole chunk, so a load cap below a chunk (zero
+    disables external loads) leaves the request to reconcile."""
+    scheduler = _make_partial_tail_scheduler()
+    params = None if max_load_tokens is None else {"max_load_tokens": max_load_tokens}
+    request = _make_backfill_request(scheduler, kv_transfer_params=params)
+    lookup, commit_hits = _commit_after_lookup(1, b"h11")
+    _as_mock(scheduler.manager.lookup).side_effect = lookup
+    _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
+
+    assert scheduler.get_hybrid_backfill_tokens(request, 48, 0) == expected
 
 
 @pytest.mark.cpu_test
