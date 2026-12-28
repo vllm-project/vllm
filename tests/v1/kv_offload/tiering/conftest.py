@@ -114,7 +114,7 @@ def _lookup_and_promote(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with manager.lock:
-            results = [manager.lookup(k, req_ctx) for k in keys]
+            results = list(manager.lookup(keys, req_ctx))
             if all(r == LookupResult.HIT for r in results):
                 return
             assert all(
@@ -206,7 +206,7 @@ def run_eviction_and_cross_tp_restart_promotion(
 
         probe_ctx = ReqContext(req_id="after-eviction")
         with manager1.lock:
-            assert [primary1.lookup(k, probe_ctx) for k in target_keys] == [
+            assert list(primary1.lookup(target_keys, probe_ctx)) == [
                 LookupResult.MISS
             ] * len(target_keys)
             manager1.on_new_request(probe_ctx)
@@ -225,7 +225,7 @@ def run_eviction_and_cross_tp_restart_promotion(
     try:
         restart_ctx = ReqContext(req_id="tp2-restart")
         with manager2.lock:
-            assert [primary2.lookup(k, restart_ctx) for k in target_keys] == [
+            assert list(primary2.lookup(target_keys, restart_ctx)) == [
                 LookupResult.MISS
             ] * len(target_keys)
             manager2.on_new_request(restart_ctx)
