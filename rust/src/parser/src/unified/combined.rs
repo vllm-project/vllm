@@ -35,7 +35,7 @@ impl CombinedParser {
 
     fn parse_tool(&mut self, content: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         let Some(tool) = self.tool.as_mut() else {
-            output.push_text(content.text);
+            output.push_text(content);
             return Ok(());
         };
 
@@ -158,8 +158,8 @@ impl UnifiedParser for CombinedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
-        self.tool.as_mut().map_or_else(String::new, |parser| parser.reset())
+    fn reset(&mut self) -> DecodedText {
+        self.tool.as_mut().map_or_else(DecodedText::default, |parser| parser.reset())
     }
 }
 
@@ -253,6 +253,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 };
                 let tool = create_tool(ToolParserContext {
                     tools: &tools,
@@ -389,7 +390,7 @@ mod tests {
             chunk: DecodedText,
             output: &mut crate::tool::ToolParserOutput,
         ) -> crate::tool::Result<()> {
-            output.push_text(chunk.text);
+            output.push_text(chunk);
             Ok(())
         }
 
@@ -397,8 +398,8 @@ mod tests {
             Ok(crate::tool::ToolParserOutput::default())
         }
 
-        fn reset(&mut self) -> String {
-            String::new()
+        fn reset(&mut self) -> DecodedText {
+            DecodedText::default()
         }
     }
 
@@ -410,7 +411,7 @@ mod tests {
             _chunk: DecodedText,
             output: &mut crate::tool::ToolParserOutput,
         ) -> crate::tool::Result<()> {
-            output.push_text("committed");
+            output.push_text(DecodedText::unattributed("committed"));
             Err(crate::tool::ToolParserError::ParsingFailed {
                 message: "synthetic failure".to_string(),
             })
@@ -420,8 +421,8 @@ mod tests {
             Ok(crate::tool::ToolParserOutput::default())
         }
 
-        fn reset(&mut self) -> String {
-            String::new()
+        fn reset(&mut self) -> DecodedText {
+            DecodedText::default()
         }
     }
 
@@ -436,13 +437,15 @@ mod tests {
 
         let output = collect(&mut parser, &["<think>work</think>answer"]);
 
+        let pieces = decode_chunks(
+            tokenizer.as_ref(),
+            &["<think>", "work", "</think>", "answer"],
+        );
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Reasoning(
-                    decode_chunks(tokenizer.as_ref(), &["work"]).remove(0)
-                ),
-                UnifiedParserEvent::Text("answer".to_string()),
+                UnifiedParserEvent::Reasoning(pieces[1].clone()),
+                UnifiedParserEvent::text(pieces[3].clone()),
             ]
         );
     }
@@ -457,6 +460,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -474,8 +478,9 @@ mod tests {
         }
         output.append(parser.finish().unwrap());
 
-        // The reasoning tokens keep their attributions through the combined
-        // parser; marker tokens (256 and 257) are dropped with their spans.
+        // The reasoning and answer tokens keep their attributions through the
+        // combined parser; marker tokens (256 and 257) are dropped with their
+        // spans.
         let reasoning_ids: Vec<u32> = output
             .events
             .iter()
@@ -493,12 +498,13 @@ mod tests {
                     text: "reason".to_string(),
                     attributions: [TokenAttribution {
                         token_id: 2,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 0 },
                     }]
                     .into_iter()
                     .collect(),
                 }),
-                UnifiedParserEvent::Text("answer".to_string()),
+                UnifiedParserEvent::text(chunk(4, "answer")),
             ]
         );
     }
@@ -570,7 +576,7 @@ mod tests {
                     name = name.or(call.name);
                     arguments.push_str(&call.arguments);
                 }
-                UnifiedParserEvent::Text(text) => panic!("unexpected text {text:?}"),
+                UnifiedParserEvent::Text { text, .. } => panic!("unexpected text {text:?}"),
             }
         }
         assert_eq!(reasoning, "reason");
@@ -588,7 +594,9 @@ mod tests {
         assert!(matches!(error, crate::unified::UnifiedParserError::Tool(_)));
         assert_eq!(
             output.events,
-            vec![UnifiedParserEvent::Text("committed".to_string())]
+            vec![UnifiedParserEvent::text(DecodedText::unattributed(
+                "committed"
+            ))]
         );
     }
 
@@ -669,6 +677,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
             tokenizer: Arc::new(tokenizer()),
@@ -708,6 +717,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let visible = Format::const_string("answer");
 
@@ -751,6 +761,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let visible = Format::const_string("visible");
 
@@ -789,6 +800,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let tokenizer = Arc::new(tokenizer());
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
@@ -867,6 +879,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer,
+            commentary: None,
         }
     }
 
@@ -928,7 +941,7 @@ mod tests {
         let expected = Format::or(vec![required_calls, answer.clone()]);
         assert_eq!(actual.unwrap().unwrap().format, reasoning(expected));
 
-        // A required call ignores the answer constraint.
+        // A choice that obliges a call admits only the calls.
         for tool_choice in [ToolChoice::required(), ToolChoice::function("get_weather")] {
             let with_answer = grammar_ctx(&tools, &tool_choice, Some(&answer));
             let without = grammar_ctx(&tools, &tool_choice, None);

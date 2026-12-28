@@ -55,13 +55,14 @@ def test_mixed_warmup_disables_watermarking():
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
             num_scheduled_spec_tokens=0,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(max_dcp_size=1),
         ),
         max_model_len=128,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         num_speculative_steps=0,
         model_state=SimpleNamespace(max_encoder_len=0),
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
     )
 
     assert run_mixed_prefill_decode_warmup(
@@ -96,13 +97,14 @@ def test_mixed_warmup_reserves_drafting_slots():
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
             num_scheduled_spec_tokens=0,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(max_dcp_size=1),
         ),
         max_model_len=128,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         num_speculative_steps=0,
         model_state=SimpleNamespace(max_encoder_len=0),
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
     )
 
     assert run_mixed_prefill_decode_warmup(

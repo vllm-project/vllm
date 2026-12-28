@@ -3211,7 +3211,7 @@ def test_indexer_insert_default_layout_unchanged() -> None:
 def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
     """ROCMAiterMLASparseImpl reads the fp8_ds_mla section of a merged cache:
     real cache writer in, forward_mqa over ragged top-k, fp32 reference."""
-    import vllm._C_stable_libtorch  # noqa: F401  (registers _C_cache_ops)
+    import vllm._C  # noqa: F401  (registers _C_cache_ops)
 
     from vllm import _custom_ops as ops
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
@@ -3289,6 +3289,7 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
     impl.owns_indexer = True
     impl.index_epoch = 0
     impl.dcp_world_size = 1
+    impl.num_heads = num_heads
 
     metadata = SimpleNamespace(
         num_actual_tokens=num_q,

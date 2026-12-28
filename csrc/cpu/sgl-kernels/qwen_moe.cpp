@@ -205,11 +205,8 @@ void routed_experts_small(const at::BFloat16* x, const packed_t* w13,
                 /*M=*/1, BLOCK_N, inter, inter, BLOCK_N, BLOCK_N, /*brg=*/false,
                 block_k);
             const __m512 weight = _mm512_set1_ps(topk_weights[pair]);
-            acc0 = _mm512_add_ps(acc0, round_bf16(_mm512_mul_ps(
-                                           load_bf16x16(expert_out), weight)));
-            acc1 = _mm512_add_ps(
-                acc1, round_bf16(_mm512_mul_ps(load_bf16x16(expert_out + 16),
-                                               weight)));
+            acc0 = _mm512_fmadd_ps(load_bf16x16(expert_out), weight, acc0);
+            acc1 = _mm512_fmadd_ps(load_bf16x16(expert_out + 16), weight, acc1);
           }
           store_bf16x16(out + t * hidden + ob * BLOCK_N, acc0);
           store_bf16x16(out + t * hidden + ob * BLOCK_N + 16, acc1);
