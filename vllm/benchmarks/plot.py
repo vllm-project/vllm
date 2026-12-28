@@ -22,6 +22,13 @@ except ImportError:
     plt = _matplotlib.placeholder_attr("pyplot")
 
 
+def _format_itl_ms(seconds: float) -> str:
+    ms = seconds * 1000
+    # Drop conversion noise only if the shorter label round-trips.
+    label = f"{ms:.15g}"
+    return label if float(label) / 1000 == seconds else str(ms).removesuffix(".0")
+
+
 def generate_timeline_plot(
     results: list[dict[str, Any]],
     output_path: Path,
@@ -41,7 +48,7 @@ def generate_timeline_plot(
             - output_tokens: Number of output tokens
         output_path: Path where the HTML file will be saved
         colors: List of colors for ITL categories (default: green, orange, red, black)
-        itl_thresholds: ITL thresholds in seconds (default: [1.0, 4.0, 6.0])
+        itl_thresholds: ITL thresholds in seconds (default: [0.025, 0.050])
         labels: Labels for ITL categories (default based on thresholds)
 
     """
@@ -51,10 +58,11 @@ def generate_timeline_plot(
     if itl_thresholds is None:
         itl_thresholds = [0.025, 0.050]
     if labels is None:
+        low, high = map(_format_itl_ms, itl_thresholds[:2])
         labels = [
-            f"ITL < {itl_thresholds[0] * 1000:.0f}ms",
-            f"{itl_thresholds[0] * 1000:.0f}ms ≤ ITL < {itl_thresholds[1] * 1000:.0f}ms",  # noqa
-            f"ITL ≥ {itl_thresholds[1] * 1000:.0f}ms",
+            f"ITL < {low}ms",
+            f"{low}ms ≤ ITL < {high}ms",
+            f"ITL ≥ {high}ms",
         ]
 
     labels_colors = {"TTFT": "#636EFA", **dict(zip(labels, colors))}
