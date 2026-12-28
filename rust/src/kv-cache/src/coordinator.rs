@@ -91,6 +91,17 @@ impl KVCacheCoordinator {
         let has_sparse_swa = manager_configs
             .iter()
             .any(|c| matches!(c, ManagerConfig::SparseSlidingWindow { .. }));
+        let has_remove_skipped = manager_configs.iter().any(|c| match c {
+            ManagerConfig::FullAttention { .. }
+            | ManagerConfig::CircularBuffer { .. }
+            | ManagerConfig::CrossAttention { .. } => false,
+            ManagerConfig::Rswa { .. }
+            | ManagerConfig::SlidingWindow { .. }
+            | ManagerConfig::DFlashSlidingWindow { .. }
+            | ManagerConfig::SparseSlidingWindow { .. }
+            | ManagerConfig::ChunkedLocal { .. }
+            | ManagerConfig::Mamba { .. } => true,
+        });
         if has_sparse_swa && enable_caching && retention_interval != Some(0) {
             bail_invalid_config!(
                 "SparseSlidingWindowManager requires retention_interval == 0 when caching is enabled"
@@ -202,7 +213,6 @@ impl KVCacheCoordinator {
             })
             .collect();
 
-        let has_remove_skipped = managers.iter_mut().any(|m| m.as_skip_eviction_mut().is_some());
         let has_mamba_prefix_cached = managers
             .iter()
             .any(|m| m.as_mamba().is_some_and(MambaManager::is_prefix_cached));
@@ -588,15 +598,13 @@ impl KVCacheCoordinator {
             return Ok(());
         }
         for mgr in &mut self.managers {
-            if let Some(evictor) = mgr.as_skip_eviction_mut() {
-                evictor.remove_skipped_blocks(
-                    &mut self.pool,
-                    &self.config,
-                    req_id,
-                    processed_tokens,
-                    num_prompt_tokens,
-                )?;
-            }
+            mgr.remove_skipped_blocks(
+                &mut self.pool,
+                &self.config,
+                req_id,
+                processed_tokens,
+                num_prompt_tokens,
+            )?;
         }
         self.bump_block_table_version();
         Ok(())

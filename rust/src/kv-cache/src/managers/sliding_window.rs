@@ -12,9 +12,9 @@ use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
-    SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
-    allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
-    capped_required_blocks, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, cache_full_blocks_in_table, capped_required_blocks,
+    estimate_table_cached_tokens, record_table_blocks_for_zeroing,
     remove_blocks_in_range_early_stop, scan_groups_forward, standard_blocks_to_allocate,
 };
 
@@ -352,15 +352,29 @@ impl SingleTypeManager for SlidingWindowManager {
         Ok(())
     }
 
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        let skipped = self.skipped_tokens(processed_tokens);
+        if skipped == 0 {
+            return Ok(());
+        }
+        let Some(state) = self.requests.get_mut(&req_id) else {
+            return Ok(());
+        };
+        remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped / self.block_size)
+    }
+
     fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         Some(self)
     }
 
     fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
         Some(self)
     }
 }
@@ -538,26 +552,6 @@ impl PrefixCacheManager for SlidingWindowManager {
                 .get(&req_id)
                 .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table))
         })
-    }
-}
-
-impl SkipEvictionManager for SlidingWindowManager {
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        let skipped = self.skipped_tokens(processed_tokens);
-        if skipped == 0 {
-            return Ok(());
-        }
-        let Some(state) = self.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped / self.block_size)
     }
 }
 
@@ -816,15 +810,22 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         self.tb.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
     }
 
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        self.tb.remove_skipped_blocks(pool, req_id, processed_tokens)
+    }
+
     fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         Some(self)
     }
 
     fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
         Some(self)
     }
 }
@@ -973,19 +974,6 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         self.tb.inner.estimate_cached_tokens(pool, req_id)
-    }
-}
-
-impl SkipEvictionManager for DFlashSlidingWindowManager {
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        self.tb.remove_skipped_blocks(pool, req_id, processed_tokens)
     }
 }
 
@@ -1194,15 +1182,22 @@ impl SingleTypeManager for SparseSlidingWindowManager {
         self.tb.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
     }
 
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        self.tb.remove_skipped_blocks(pool, req_id, processed_tokens)
+    }
+
     fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         Some(self)
     }
 
     fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
         Some(self)
     }
 }
@@ -1286,18 +1281,5 @@ impl PrefixCacheManager for SparseSlidingWindowManager {
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         self.tb.inner.estimate_cached_tokens(pool, req_id)
-    }
-}
-
-impl SkipEvictionManager for SparseSlidingWindowManager {
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        self.tb.remove_skipped_blocks(pool, req_id, processed_tokens)
     }
 }

@@ -14,10 +14,9 @@ use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_len
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, PrefixCacheManager,
-    SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
-    allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
-    estimate_table_cached_tokens, remove_blocks_in_range_early_stop, standard_blocks_to_allocate,
-    truncate_computed_table,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, cache_full_blocks_in_table, estimate_table_cached_tokens,
+    remove_blocks_in_range_early_stop, standard_blocks_to_allocate, truncate_computed_table,
 };
 
 pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
@@ -730,15 +729,85 @@ impl SingleTypeManager for MambaManager {
         Ok(())
     }
 
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        if !self.enable_prefix_caching {
+            let skipped = Self::skipped_tokens(processed_tokens);
+            if skipped == 0 {
+                return Ok(());
+            }
+            if let Some(state) = self.requests.get_mut(&req_id) {
+                remove_blocks_in_range_early_stop(
+                    pool,
+                    &mut state.table,
+                    0,
+                    skipped / self.block_size,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let keep_resume = self.keep_decode_resume_state(coord);
+        let sched_bs = coord.scheduler_block_size;
+        let block_size = self.block_size;
+        let Some(state) = self.requests.get_mut(&req_id) else {
+            return Ok(());
+        };
+        if keep_resume
+            && let Some(prompt_tokens) = num_prompt_tokens
+            && let Some(resume_idx) =
+                (processed_tokens / sched_bs * sched_bs / block_size).checked_sub(1)
+            && resume_idx >= prompt_tokens / block_size
+            && !state.mid_block_states.contains(&resume_idx)
+            && state.table.get(resume_idx).is_some_and(|bid| bid != 0)
+        {
+            state.decode_resume_block_idx = Some(resume_idx);
+        }
+
+        let skipped_tokens = Self::skipped_tokens(processed_tokens);
+        if skipped_tokens > 0 {
+            let skipped_blocks = skipped_tokens / block_size;
+            let resume_idx = state.decode_resume_block_idx;
+            let start = state.num_retired_blocks;
+            let end = skipped_blocks.min(state.table.total_len());
+            if start < end {
+                let mut released = Vec::new();
+                state.table.clear_range_rev(start, end, false, resume_idx, &mut released);
+                state.num_retired_blocks = match resume_idx {
+                    Some(idx) if start <= idx && idx < end => idx,
+                    _ => end,
+                };
+                if !released.is_empty() {
+                    pool.release(released.into_iter())?;
+                }
+            }
+        }
+
+        let first_required_block = processed_tokens.div_ceil(block_size).saturating_sub(1);
+        if let Some(block_idx) = state.last_state_block_idx
+            && Some(block_idx) != state.decode_resume_block_idx
+            && block_idx < first_required_block
+            && block_idx < state.table.total_len()
+        {
+            let bid = state.table.set_zero(block_idx);
+            if bid != 0 {
+                pool.release_one(bid)?;
+            }
+        }
+        Ok(())
+    }
+
     fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         Some(self)
     }
 
     fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
         Some(self)
     }
 
@@ -947,82 +1016,6 @@ impl PrefixCacheManager for MambaManager {
             group_cached = group_cached.max(*tip_tokens);
         }
         Some(group_cached)
-    }
-}
-
-impl SkipEvictionManager for MambaManager {
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        if !self.enable_prefix_caching {
-            let skipped = Self::skipped_tokens(processed_tokens);
-            if skipped == 0 {
-                return Ok(());
-            }
-            if let Some(state) = self.requests.get_mut(&req_id) {
-                remove_blocks_in_range_early_stop(
-                    pool,
-                    &mut state.table,
-                    0,
-                    skipped / self.block_size,
-                )?;
-            }
-            return Ok(());
-        }
-
-        let keep_resume = self.keep_decode_resume_state(coord);
-        let sched_bs = coord.scheduler_block_size;
-        let block_size = self.block_size;
-        let Some(state) = self.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        if keep_resume
-            && let Some(prompt_tokens) = num_prompt_tokens
-            && let Some(resume_idx) =
-                (processed_tokens / sched_bs * sched_bs / block_size).checked_sub(1)
-            && resume_idx >= prompt_tokens / block_size
-            && !state.mid_block_states.contains(&resume_idx)
-            && state.table.get(resume_idx).is_some_and(|bid| bid != 0)
-        {
-            state.decode_resume_block_idx = Some(resume_idx);
-        }
-
-        let skipped_tokens = Self::skipped_tokens(processed_tokens);
-        if skipped_tokens > 0 {
-            let skipped_blocks = skipped_tokens / block_size;
-            let resume_idx = state.decode_resume_block_idx;
-            let start = state.num_retired_blocks;
-            let end = skipped_blocks.min(state.table.total_len());
-            if start < end {
-                let mut released = Vec::new();
-                state.table.clear_range_rev(start, end, false, resume_idx, &mut released);
-                state.num_retired_blocks = match resume_idx {
-                    Some(idx) if start <= idx && idx < end => idx,
-                    _ => end,
-                };
-                if !released.is_empty() {
-                    pool.release(released.into_iter())?;
-                }
-            }
-        }
-
-        let first_required_block = processed_tokens.div_ceil(block_size).saturating_sub(1);
-        if let Some(block_idx) = state.last_state_block_idx
-            && Some(block_idx) != state.decode_resume_block_idx
-            && block_idx < first_required_block
-            && block_idx < state.table.total_len()
-        {
-            let bid = state.table.set_zero(block_idx);
-            if bid != 0 {
-                pool.release_one(bid)?;
-            }
-        }
-        Ok(())
     }
 }
 

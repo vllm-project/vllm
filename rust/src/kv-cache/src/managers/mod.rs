@@ -628,10 +628,8 @@ pub(crate) fn record_table_blocks_for_zeroing(
 // ---------------------------------------------------------------------------
 
 /// Core per-request block lifecycle implemented by every cache manager.
-/// Shared policy capabilities (`PrefixCacheManager`, `SkipEvictionManager`)
-/// live in dedicated sub-traits, while Mamba-only hooks live directly on
-/// `MambaManager` (`as_mamba` / `as_mamba_mut`), keeping this trait free of
-/// default no-op behavioral stubs.
+/// Prefix-caching methods live in `PrefixCacheManager`, while Mamba-only hooks
+/// live directly on `MambaManager` (`as_mamba` / `as_mamba_mut`).
 pub(crate) trait SingleTypeManager: Send + Sync {
     fn block_size(&self) -> usize;
 
@@ -712,6 +710,17 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>>;
 
+    fn remove_skipped_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        _processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn cache_retained_blocks(
         &mut self,
         _pool: &mut BlockPool,
@@ -747,10 +756,6 @@ pub(crate) trait SingleTypeManager: Send + Sync {
     }
 
     fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        None
-    }
-
-    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
         None
     }
 
@@ -822,19 +827,6 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
     fn num_cached_entries(&self) -> usize;
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize>;
-}
-
-/// Capability trait for managers that evict skipped prefix blocks during decoding
-/// (sliding window, chunked local, RSWA, Mamba).
-pub(crate) trait SkipEvictionManager {
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> Result<()>;
 }
 
 pub(crate) fn create_manager(

@@ -132,8 +132,7 @@ The Rust implementation uses two main components:
 - A unified `BlockPool` (contiguous arena + intrusive LRU free queue +
   per-group prefix hash index, with atomic batch mutations on error).
 - A `KVCacheCoordinator` coordinating multi-group prefix reconciliation and
-  two-phase block adoption over independent `SingleTypeManager` policy modules
-  (with capability sub-traits for prefix caching and skip eviction).
+  two-phase block adoption over independent `SingleTypeManager` policy modules.
 
 Block IDs are local to a pool. Two backends may assign different IDs to
 the same logical block. Each must preserve block positions and sharing

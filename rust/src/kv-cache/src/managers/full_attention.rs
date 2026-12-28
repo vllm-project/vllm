@@ -12,10 +12,10 @@ use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_len
 use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
-    SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
-    allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
-    estimate_table_cached_tokens, record_table_blocks_for_zeroing,
-    remove_blocks_in_range_early_stop, scan_groups_forward, standard_blocks_to_allocate,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, cache_full_blocks_in_table, estimate_table_cached_tokens,
+    record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop, scan_groups_forward,
+    standard_blocks_to_allocate,
 };
 
 pub(crate) struct FullAttentionManager {
@@ -526,15 +526,31 @@ impl SingleTypeManager for RswaManager {
         self.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
     }
 
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> Result<()> {
+        let Some(prompt_tokens) = num_prompt_tokens else {
+            return Ok(());
+        };
+        let Some(state) = self.inner.requests.get_mut(&req_id) else {
+            return Ok(());
+        };
+        let bs = self.inner.block_size;
+        let first_gap = prompt_tokens.div_ceil(bs);
+        let last_gap = prompt_tokens.max(processed_tokens.saturating_sub(self.rswa_window)) / bs;
+        remove_blocks_in_range_early_stop(pool, &mut state.table, first_gap, last_gap)
+    }
+
     fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         Some(self)
     }
 
     fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
-        Some(self)
-    }
-
-    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
         Some(self)
     }
 }
@@ -618,27 +634,5 @@ impl PrefixCacheManager for RswaManager {
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         self.inner.estimate_cached_tokens(pool, req_id)
-    }
-}
-
-impl SkipEvictionManager for RswaManager {
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> Result<()> {
-        let Some(prompt_tokens) = num_prompt_tokens else {
-            return Ok(());
-        };
-        let Some(state) = self.inner.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        let bs = self.inner.block_size;
-        let first_gap = prompt_tokens.div_ceil(bs);
-        let last_gap = prompt_tokens.max(processed_tokens.saturating_sub(self.rswa_window)) / bs;
-        remove_blocks_in_range_early_stop(pool, &mut state.table, first_gap, last_gap)
     }
 }
