@@ -104,7 +104,7 @@ def use_replicated_offload_layout(
         tp_size > 1
         and parallel.pipeline_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
-        and parallel.decode_context_parallel_size == 1
+        and parallel.max_dcp_size == 1
         and parallel.world_size == tp_size
         and parallel.distributed_executor_backend == "mp"
         and parallel.local_world_size > 1
@@ -158,7 +158,7 @@ def build_offloading_config(
         raise ValueError("KV offloading found no eligible cache groups.")
 
     group_tokens_per_block = tuple(
-        resolve_dcp_kv_block_size(group, parallel_config.decode_context_parallel_size)
+        resolve_dcp_kv_block_size(group, parallel_config.max_dcp_size)
         for _, group in selected_groups
     )
     _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
@@ -245,7 +245,7 @@ def build_offloading_config(
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,
-            parallel_config.decode_context_parallel_size,
+            parallel_config.max_dcp_size,
         )
     canonical_layout = get_bool_option(extra_config, "canonical_layout", False)
     tp_size = parallel_config.tensor_parallel_size
@@ -328,7 +328,7 @@ def build_offloading_config(
         is_parallelism_agnostic = (
             len(layer_specs) > 0
             and all(spec_certifiable(group, spec) for group, spec in layer_specs)
-            and parallel_config.decode_context_parallel_size == 1
+            and parallel_config.max_dcp_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size == tp_size
         )
@@ -424,7 +424,7 @@ def build_offloading_config(
             tp_size=parallel_config.tensor_parallel_size,
             pp_size=parallel_config.pipeline_parallel_size,
             pcp_size=parallel_config.prefill_context_parallel_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size,
             data_parallel_index=parallel_config.data_parallel_index,
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
