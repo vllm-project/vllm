@@ -77,6 +77,8 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.ops.dcp import (
+    blank_zero_context_rows,
+    fa2_dcp_key_lens,
     run_split_fa2_dcp_context_attention,
     should_skip_dcp_context_attention,
     should_split_fa2_dcp_context_attention,
@@ -1774,6 +1776,15 @@ class FlashAttentionImpl(AttentionImpl):
                 num_context_prefill_tokens,
             )
         else:
+            # FlashAttention 2 must not get a row without keys, see
+            # fa2_dcp_key_lens. This call gets whole rows without local
+            # context too, for example a new prompt next to an extended one
+            # when nothing is decoding (#77626).
+            blank_zero_rows = self.vllm_flash_attn_version == 2
+            context_kv_lens = attn_metadata.dcp_context_kv_lens
+            assert context_kv_lens is not None
+            if blank_zero_rows:
+                context_kv_lens = fa2_dcp_key_lens(context_kv_lens)
             context_attn_out, context_lse = flash_attn_varlen_func(
                 q=query_across_dcp,
                 k=key_cache,
@@ -1781,7 +1792,7 @@ class FlashAttentionImpl(AttentionImpl):
                 out=dcp_context_out,
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
-                seqused_k=attn_metadata.dcp_context_kv_lens,
+                seqused_k=context_kv_lens,
                 max_seqlen_k=attn_metadata.max_dcp_context_kv_len,
                 softmax_scale=self.scale,
                 causal=False,
@@ -1797,6 +1808,13 @@ class FlashAttentionImpl(AttentionImpl):
                 v_descale=v_descale,
                 num_splits=attn_metadata.max_num_splits,
             )
+            if blank_zero_rows:
+                context_attn_out, context_lse = blank_zero_context_rows(
+                    context_attn_out,
+                    context_lse,
+                    attn_metadata.dcp_context_kv_lens,
+                    cu_seqlens_q,
+                )
         # FA returns LSE in shape [ H, B ] but DCP combine wants [ B, H ]
         context_attn_out_cor, context_lse_cor = self.dcp_combine(
             context_attn_out,

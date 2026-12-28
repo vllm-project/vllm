@@ -35,8 +35,10 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.dcp import (
+    blank_zero_context_rows,
     cp_lse_ag_out_rs,
     dcp_a2a_lse_reduce,
+    fa2_dcp_key_lens,
     run_split_fa2_dcp_context_attention,
     should_skip_dcp_context_attention,
     should_split_fa2_dcp_context_attention,
@@ -737,6 +739,8 @@ class XpuAttentionImpl(AttentionImpl):
                 attn_metadata.num_dcp_extend_tokens,
             )
         else:
+            # The kernel must not get a row without keys, see
+            # fa2_dcp_key_lens (#77626).
             context_attn_out, context_lse = xpu_flash_attn_varlen_func(
                 q=query_across_dcp,
                 k=key_cache,
@@ -744,7 +748,7 @@ class XpuAttentionImpl(AttentionImpl):
                 out=dcp_context_out,
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
-                seqused_k=attn_metadata.dcp_context_kv_lens,
+                seqused_k=fa2_dcp_key_lens(attn_metadata.dcp_context_kv_lens),
                 max_seqlen_k=attn_metadata.max_dcp_context_kv_len,
                 softmax_scale=self.scale,
                 causal=False,
@@ -756,6 +760,12 @@ class XpuAttentionImpl(AttentionImpl):
                 q_descale=q_descale,
                 k_descale=k_descale,
                 v_descale=v_descale,
+            )
+            context_attn_out, context_lse = blank_zero_context_rows(
+                context_attn_out,
+                context_lse,
+                attn_metadata.dcp_context_kv_lens,
+                cu_seqlens_q,
             )
         # The kernels return the LSE as [H, B]; the DCP combine wants [B, H].
         context_attn_out_cor, context_lse_cor = self.dcp_combine(

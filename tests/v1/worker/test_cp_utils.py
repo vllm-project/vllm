@@ -9,6 +9,8 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops.dcp import (
+    blank_zero_context_rows,
+    fa2_dcp_key_lens,
     should_skip_dcp_context_attention,
     should_split_fa2_dcp_context_attention,
     split_dcp_context_queries,
@@ -260,3 +262,46 @@ def test_split_fa2_leaves_a_batch_with_context_everywhere_unchanged():
     assert calls[0]["seqused_k"].tolist() == [400, 1200]
     assert torch.all(out == 1)
     assert torch.all(lse == 0.5)
+
+
+def test_fa2_key_lens_never_hand_an_empty_row_to_the_kernel():
+    key_lens = fa2_dcp_key_lens(torch.tensor([0, 1200, 0], dtype=torch.int32))
+
+    assert key_lens.tolist() == [1, 1200, 1]
+
+
+def test_blank_zero_context_rows_blanks_only_the_rows_without_context():
+    """The unsplit call is used when nothing decodes, so a new prompt and an
+    extended one are submitted together (#77626)."""
+    query_lens, context_lens = [130, 300], [0, 1500]
+    num_tokens = sum(query_lens)
+    out = torch.ones(num_tokens, 4, 8)
+    lse = torch.zeros(4, num_tokens)
+    cu_seqlens_q = torch.tensor([0, 130, 430], dtype=torch.int32)
+
+    result, result_lse = blank_zero_context_rows(
+        out,
+        lse,
+        torch.tensor(context_lens, dtype=torch.int32),
+        cu_seqlens_q,
+    )
+
+    assert torch.count_nonzero(result[:130]) == 0
+    assert torch.isneginf(result_lse[:, :130]).all()
+    assert torch.all(result[130:] == 1)
+    assert torch.all(result_lse[:, 130:] == 0)
+
+
+def test_blank_zero_context_rows_leaves_a_batch_with_context_everywhere_unchanged():
+    out = torch.ones(60, 4, 8)
+    lse = torch.zeros(4, 60)
+
+    result, result_lse = blank_zero_context_rows(
+        out,
+        lse,
+        torch.tensor([20, 40], dtype=torch.int32),
+        torch.tensor([0, 20, 60], dtype=torch.int32),
+    )
+
+    assert torch.all(result == 1)
+    assert torch.all(result_lse == 0)

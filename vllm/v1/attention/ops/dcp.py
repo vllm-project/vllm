@@ -2021,6 +2021,43 @@ def should_split_fa2_dcp_context_attention(
     )
 
 
+def fa2_dcp_key_lens(dcp_context_kv_lens: torch.Tensor) -> torch.Tensor:
+    """Key count per row to hand to FlashAttention 2.
+
+    FlashAttention 2 mishandles a row with no keys: the kernel returns early
+    but still stores its LSE at an offset that assumes a padded batch, so the
+    store lands in another row or past the buffer
+    (vllm-project/flash-attention#238). A rank can hold no local context for a
+    request, for example a new prompt in a batch with an extended one
+    (#77626). Such a row reads one slot of its own first block instead, and
+    `blank_zero_context_rows` discards what it produced.
+    """
+    return torch.clamp(dcp_context_kv_lens, min=1)
+
+
+def blank_zero_context_rows(
+    dcp_context_out: torch.Tensor,
+    context_lse: torch.Tensor,
+    dcp_context_kv_lens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Blank the tokens of the requests for which this rank holds no context.
+
+    Their output is set to zero and their LSE to -inf, which makes the DCP
+    combine skip this rank for them. Only static-shape tensor operations are
+    used, so a CUDA graph can capture them.
+    """
+    num_reqs = cu_seqlens_q.shape[0] - 1
+    has_context = dcp_context_kv_lens[:num_reqs] > 0
+    query_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    has_context_tokens = has_context.repeat_interleave(
+        query_lens, output_size=dcp_context_out.shape[0]
+    )
+    dcp_context_out.masked_fill_(~has_context_tokens[:, None, None], 0)
+    context_lse.masked_fill_(~has_context_tokens[None, :], -torch.inf)
+    return dcp_context_out, context_lse
+
+
 def run_split_fa2_dcp_context_attention(
     flash_attn_varlen_func: Any,
     query_across_dcp: torch.Tensor,
@@ -2056,15 +2093,9 @@ def run_split_fa2_dcp_context_attention(
         device=query_across_dcp.device,
     )
 
-    # FlashAttention 2 mishandles a row with no keys: the kernel returns
-    # early but still stores its LSE at an offset that assumes a padded batch,
-    # so the store lands in another row or past the buffer
-    # (vllm-project/flash-attention#238). The extend region is not ordered,
-    # so a new prompt without context can sit inside it (#77626). Give every
-    # row at least one key to read, and blank the rows without context below;
-    # an LSE of -inf makes the DCP combine skip them.
-    has_context = dcp_context_kv_lens[: cu_seqlens_q.shape[0] - 1] > 0
-    key_lens = torch.clamp(dcp_context_kv_lens, min=1)
+    # The extend region is not ordered, so a new prompt without context can
+    # sit inside it (#77626).
+    key_lens = fa2_dcp_key_lens(dcp_context_kv_lens)
 
     if num_decode_tokens > 0:
         _, decode_context_lse = flash_attn_varlen_func(
@@ -2129,10 +2160,6 @@ def run_split_fa2_dcp_context_attention(
         )
         context_lse[:, prefill_start:prefill_end] = prefill_context_lse
 
-    query_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-    has_context_tokens = has_context.repeat_interleave(
-        query_lens, output_size=query_across_dcp.shape[0]
+    return blank_zero_context_rows(
+        dcp_context_out, context_lse, dcp_context_kv_lens, cu_seqlens_q
     )
-    dcp_context_out.masked_fill_(~has_context_tokens[:, None, None], 0)
-    context_lse.masked_fill_(~has_context_tokens[None, :], -torch.inf)
-    return dcp_context_out, context_lse
