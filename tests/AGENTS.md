@@ -69,5 +69,7 @@
   Subclass `DecodeNumerics` and name the package in the subclass body: the
   suite then derives the float64 reference and the error bound from the
   arithmetic the model declares. CI warns about a package with no such test
-  rather than blocking it, and `.buildkite/decode_numerics_allowlist.txt`
-  holds the pre-existing gaps, not new ones.
+  rather than blocking it;
+  `docs/contributing/model/specialized_decode_numerics.md` is the how-to, and
+  `.buildkite/decode_numerics_allowlist.txt` holds the pre-existing gaps, not
+  new ones.

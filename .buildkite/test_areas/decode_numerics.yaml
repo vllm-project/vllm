@@ -7,7 +7,7 @@ steps:
   automatic_shard: false
   timeout_in_minutes: 10
   device: cpu-small
-  working_dir: "/vllm-workspace/"
+  working_dir: /vllm-workspace/
   source_file_dependencies:
     - .buildkite/check-decode-numerics.py
     - .buildkite/decode_numerics_allowlist.txt
@@ -49,5 +49,5 @@ steps:
         # step, not a gap in a model, so it fails rather than warns.
         if [ "$rc" -eq 2 ]; then exit 1; fi
         if [ "$rc" -ne 0 ]; then
-          buildkite-agent annotate --style warning --context decode-numerics "An AMD specialized decode has no DecodeNumerics adapter. See this job's log and #68016." || true
+          buildkite-agent annotate --style warning --context decode-numerics "Decode numerics coverage: see this job's log. An AMD specialized decode has no DecodeNumerics adapter, or the allowlist is stale. Guide: docs/contributing/model/specialized_decode_numerics.md" || true
         fi

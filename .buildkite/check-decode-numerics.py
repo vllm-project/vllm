@@ -6,13 +6,15 @@ A specialized decode replaces a whole decoder layer with one hand-written
 kernel, so "is it right?" cannot be answered by the surrounding code. The
 shared `DecodeNumerics` suite derives both a float64 reference and an error
 bound from one declaration of the arithmetic, instead of a hand-picked
-tolerance. Nothing makes a package join it, which is how `mistral_large4`
-reached five figures of kernel code with no numerics test.
+tolerance. Nothing makes a package join it, which is how a package can reach
+five figures of kernel code with its math checked by nothing.
 
 This reports the gap, it does not enforce it: the CI step that runs it turns a
-non-zero exit into a warning annotation, so a missing adapter is visible on the
-PR without blocking anything. That is why the reading below is deliberately
-trusting, and each place it trusts says so.
+missing adapter into a warning annotation on a green step, so it is visible on
+the PR without blocking anything. That is why the reading below is deliberately
+trusting, and each place it trusts says so. The one exit that does fail the step
+is 2, the model source being absent, because that is the step misreporting
+rather than a model missing a test.
 
 A package is enforced when it is a directory named `specialized_decode` or
 `mono` under `vllm/models/`, with an `__init__.py`, an `/amd/` path segment,
@@ -59,6 +61,11 @@ SRC_PREFIX = "src/"
 # The contract and its own self-test live here, so nothing under it registers a
 # package.
 CONTRACT_PREFIX = "tests/models/common/"
+
+# Where a contributor is sent when their package has no adapter. Named here
+# so the warning cannot drift from the file; the self-test holds it to a path
+# that exists.
+GUIDE_PATH = "docs/contributing/model/specialized_decode_numerics.md"
 
 PACKAGE_DIR_NAMES = ("specialized_decode", "mono")
 BASE_CLASS = "DecodeNumerics"
@@ -376,9 +383,8 @@ def run_check() -> int:
         print(f"error: {message}")
     for package in pending:
         print(
-            f"warning: {package} has no {BASE_CLASS} adapter: add a test under "
-            f"{TESTS_PREFIX} that subclasses it and names this package, or add a "
-            f"line to {allowlist_name} saying why it has none yet"
+            f"warning: {package} has no {BASE_CLASS} adapter: add a numerics "
+            f"test for it, see {GUIDE_PATH}"
         )
     print(
         f"note: {len(covered & enforced)} of {len(enforced)} "
