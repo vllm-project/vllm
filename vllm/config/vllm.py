@@ -1869,6 +1869,17 @@ class VllmConfig:
         if is_target:
             self.parallel_config.apply_deprecated_dcp_q_replicate(self.model_config)
         self.try_verify_and_update_config()
+        if (
+            self.scheduler_config.max_num_scheduled_tokens is not None
+            and self.scheduler_config.max_num_scheduled_tokens
+            > self.scheduler_config.max_num_batched_tokens
+        ):
+            raise ValueError(
+                "max_num_scheduled_tokens "
+                f"({self.scheduler_config.max_num_scheduled_tokens}) cannot be "
+                "greater than max_num_batched_tokens "
+                f"({self.scheduler_config.max_num_batched_tokens})."
+            )
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
 
