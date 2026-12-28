@@ -1376,7 +1376,30 @@ class CompilationConfig:
                         )
                         self.pass_config.fuse_qk_norm_rope_kvcache = False
                     self.splitting_ops.append("vllm::unified_kv_cache_update")
-                    self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
+                    from vllm.utils import torch_utils
+
+                    if (
+                        self.pass_config.fuse_rope_kvcache_cat_mla
+                        and torch_utils._USE_LAYERNAME
+                    ):
+                        # LayerName is hoisted as a value-type graph input, so
+                        # keeping unified_mla_kv_cache_update unsplit avoids
+                        # per-layer recompilation (#33267) and lets
+                        # MLARoPEKVCacheCatFusionPass match at default -O2.
+                        pass
+                    else:
+                        if self.pass_config.fuse_rope_kvcache_cat_mla:
+                            logger.warning_once(
+                                "fuse_rope_kvcache_cat_mla is enabled, but "
+                                "splitting_ops is None, Inductor graph partition "
+                                "is not enabled, and VLLM_USE_LAYERNAME is off. "
+                                "Disabling fuse_rope_kvcache_cat_mla. Please "
+                                "enable VLLM_USE_LAYERNAME, set splitting_ops to "
+                                "an empty list [], or set "
+                                "use_inductor_graph_partition to True."
+                            )
+                            self.pass_config.fuse_rope_kvcache_cat_mla = False
+                        self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
 
             elif len(self.splitting_ops) == 0:
                 if (
