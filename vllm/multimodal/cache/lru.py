@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Implementation of Key-Replicated Cache (see docs/configuration/optimization.md)."""
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
         PlaceholderMetadataResolver,
     )
     from vllm.multimodal.inputs import MultiModalFeatureSpec
+    from vllm.multimodal.processing.processor import ResolvedPromptUpdate
 
 from ..inputs import MultiModalKwargsItem
 from .base import (
@@ -55,6 +57,13 @@ class LruKeyReplicatedSenderCache(BaseMultiModalProcessorCache):
     @override
     def is_cached_item(self, mm_hash: str) -> bool:
         return mm_hash in self._cache
+
+    @override
+    def get_cached_prompt_updates(
+        self, mm_hash: str
+    ) -> Sequence["ResolvedPromptUpdate"]:
+        cached_item = self._cache.peek(mm_hash)
+        return cached_item.prompt_updates if cached_item is not None else ()
 
     @override
     def get_and_update_item(

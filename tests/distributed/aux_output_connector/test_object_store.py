@@ -1128,6 +1128,7 @@ class _FakeMooncakeNative:
         self.events = events
         self.mr_put_calls = self.put_batch_calls = 0
         self.buf_get_calls = self.get_into_calls = 0
+        self.transient_errors: dict[str, list[int]] = {}
         self.closed = False
 
     def register_buffer(self, ptr: int, size: int) -> int:
@@ -1178,6 +1179,9 @@ class _FakeMooncakeNative:
         self.get_into_calls += 1
         rcs: list[int] = []
         for k, p, cap in zip(keys, ptrs, sizes, strict=True):
+            if errs := self.transient_errors.get(k):
+                rcs.append(errs.pop(0))
+                continue
             val = self.objects.get(k)
             if val is None:
                 rcs.append(_MC_KEY_NOT_FOUND)
@@ -1369,19 +1373,25 @@ def test_read_aux_spans_batch_pipelined_mr_get_into_and_oversized_fallback():
         spans_list.append(spans)
     wait_for_writer(writer)
 
-    # Trigger -600 oversized fallback on first read by setting a tiny slot cap
-    store._read_slot_cap = 32
+    # Trigger -600 oversized fallback and transient -703 (REPLICA_IS_NOT_READY) retry.
+    native.transient_errors["job/g/s0/b0"] = [-703]
+    native.transient_errors["job/g/s0/b1"] = [-600]
     prealloc = np.empty_like(expected)
     res = read_aux_spans_batch(
         store, spans_list, field="routed_experts", timeout_s=5.0, out=prealloc
     )
     assert native.get_into_calls >= 1
+    assert not native.transient_errors["job/g/s0/b0"]
+    assert not native.transient_errors["job/g/s0/b1"]
+    assert native.buf_get_calls >= 1
     assert len(res) == n_seqs
     for s, (rows, r_tids, r_pos, _) in enumerate(res):
         np.testing.assert_array_equal(rows, expected[s])
         np.testing.assert_array_equal(r_tids, tids)
         np.testing.assert_array_equal(r_pos, np.arange(len(tids), dtype=np.int64))
-    assert store._read_slot_cap > 32
+    native.transient_errors["job/g/s0/b0"] = [-701]
+    with pytest.raises(RuntimeError, match="-701"):
+        store.get_batch_into_mr(["job/g/s0/b0"], 0)
     writer.close()
     assert not native.registered
 
@@ -1602,7 +1612,7 @@ def test_audit_regressions_two_tuple_drop_memoryview_mr_abort_and_out_validation
             )
         )
     # Consumer break on chunk 0 unwinds fetcher waiting on a missing key fast.
-    mr_store.read_pipe_chunk_size = lambda _keys: 1  # type: ignore[method-assign]
+    mr_store.plan_read_chunks = lambda ks: [[k] for k in ks]  # type: ignore[method-assign]
     t0 = time.monotonic()
     gen = _iter_mr_chunks(
         mr_store, ["job/g/ok-0", "job/g/never-written"], time.monotonic() + 30.0, 30.0
@@ -1764,4 +1774,644 @@ def test_aux_output_metrics_counters():
     assert get_aux_output_metrics()["aux_mr_slab_bytes"] >= 64 * 1024 * 1024
     mr_store.close()
     assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
+    writer.close()
+
+
+def test_aux_object_writer_flush_sync_mr_pipeline_and_markers():
+    """`AuxObjectWriter.flush` waits for sync puts, Stage-2 MR sends, and drop
+    markers, raises `TimeoutError` on expiry, and returns cleanly after `close`."""
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class _GatedStore(DictObjectStore):
+        def put_batch(self, keys: list[str], values: list[bytes]) -> None:
+            entered.set()
+            assert gate.wait(timeout=5.0)
+            super().put_batch(keys, values)
+
+    store = _GatedStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    try:
+        # Idle flush returns immediately.
+        writer.flush(timeout_s=1.0)
+
+        data = np.arange(8, dtype=np.int32).reshape(4, 2)
+        tids = np.arange(4, dtype=np.int32)
+        writer.put(
+            [("job/g/b0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            writer.flush(timeout_s=0.05)
+        gate.set()
+        writer.flush(timeout_s=5.0)
+        assert "job/g/b0" in store.objects
+    finally:
+        gate.set()
+        writer.close()
+
+    # Stage-2 MR pipeline: flush must wait for `_sender_thread` RDMA send.
+    mr_gate = threading.Event()
+    mr_entered = threading.Event()
+    backing, mr_store = _make_fake_mr_store(mr_put=True)
+    orig_mr_put = mr_store.put_batch_from_mr
+
+    def _gated_mr_put(keys, ptrs, sizes):
+        mr_entered.set()
+        assert mr_gate.wait(timeout=5.0)
+        return orig_mr_put(keys, ptrs, sizes)
+
+    mr_store.put_batch_from_mr = _gated_mr_put
+    mr_writer = AuxObjectWriter(mr_store, timeout_s=5.0)
+    try:
+        mr_writer.put(
+            [("job/g/mr0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert mr_entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            mr_writer.flush(timeout_s=0.05)
+        mr_gate.set()
+        mr_writer.flush(timeout_s=5.0)
+        assert "job/g/mr0" in backing.objects
+    finally:
+        mr_gate.set()
+        mr_writer.close()
+
+    # Drop-marker settlement: flush must wait until failed-write marker lands.
+    mk_gate = threading.Event()
+    mk_entered = threading.Event()
+
+    class _MarkerGatedStore(DictObjectStore):
+        def put_batch(self, keys: list[str], values: list[bytes]) -> None:
+            if any(k.endswith(".dropped") for k in keys):
+                mk_entered.set()
+                assert mk_gate.wait(timeout=5.0)
+                super().put_batch(keys, values)
+                return
+            raise RuntimeError("injected write failure")
+
+    mk_store = _MarkerGatedStore()
+    mk_writer = AuxObjectWriter(mk_store, timeout_s=5.0)
+    try:
+        mk_writer.put(
+            [("job/g/m0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert mk_entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            mk_writer.flush(timeout_s=0.05)
+        mk_gate.set()
+        mk_writer.flush(timeout_s=5.0)
+        assert "job/g/m0.dropped" in mk_store.objects
+    finally:
+        mk_gate.set()
+        mk_writer.close()
+
+    # Flushing an already-closed writer returns immediately without blocking.
+    mk_writer.flush(timeout_s=1.0)
+
+
+def test_worker_flush_aux_output_and_connector_delegation():
+    """`WorkerBase.flush_aux_output` applies metadata then drains pending writes,
+    and `ObjectAuxOutputWorkerConnector.flush` delegates to `AuxObjectWriter.flush`."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.aux_output_connector.worker import (
+        ObjectAuxOutputWorkerConnector,
+    )
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    events: list[tuple] = []
+
+    class _FakeConnector:
+        def begin_step(self, meta) -> None:
+            events.append(("begin_step", meta))
+
+        def flush(self, timeout_s: float | None = None) -> None:
+            events.append(("flush", timeout_s))
+
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(aux_output_connector=_FakeConnector())
+    )
+    WorkerBase.flush_aux_output(worker, "meta0")  # type: ignore[arg-type]
+    assert events == [("begin_step", "meta0"), ("flush", None)]
+
+    worker_none = SimpleNamespace(
+        model_runner=SimpleNamespace(aux_output_connector=None)
+    )
+    WorkerBase.flush_aux_output(worker_none, "meta0")  # type: ignore[arg-type]
+
+    # ObjectAuxOutputWorkerConnector.flush forwards to its AuxObjectWriter.
+    flushed: list[float | None] = []
+    conn = object.__new__(ObjectAuxOutputWorkerConnector)
+    conn._writer = SimpleNamespace(  # type: ignore[assignment]
+        flush=lambda timeout_s=None: flushed.append(timeout_s)
+    )
+    conn.flush(timeout_s=2.5)
+    assert flushed == [2.5]
+    conn._writer = None
+    conn.flush()
+
+
+def test_read_aux_fields_single_pass_cp_out_and_validation():
+    import torch
+
+    from vllm.distributed.aux_output_connector.fields import (
+        HIDDEN_STATES,
+        TOPK_LOGPROBS,
+        TOPK_TOKEN_IDS,
+    )
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        read_aux_fields,
+        read_aux_fields_batch,
+    )
+
+    class _CountingStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_keys: list[str] = []
+
+        def get(self, key: str) -> bytes | None:
+            self.get_keys.append(key)
+            return super().get(key)
+
+    store = _CountingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    n_tok, k, hidden_dim, block_size = 16, 8, 12, 4
+    tids = np.arange(300, 300 + n_tok, dtype=np.int32)
+    topk_ids = torch.arange(n_tok * k, dtype=torch.int32).reshape(n_tok, k)
+    topk_lps = -torch.rand((n_tok, k), dtype=torch.float32)
+    hidden = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16)
+    spans = [(f"run/g/b{i}", i * block_size, (i + 1) * block_size) for i in range(4)]
+
+    writer.put(
+        [
+            (
+                key,
+                {
+                    "token_ids": tids[s:e],
+                    TOPK_TOKEN_IDS: topk_ids[s:e].numpy(),
+                    TOPK_LOGPROBS: topk_lps[s:e].numpy(),
+                    HIDDEN_STATES: hidden[s:e].view(torch.int16).numpy(),
+                },
+                {"start": str(s), f"{HIDDEN_STATES}_dtype": "bfloat16"},
+            )
+            for key, s, e in spans
+        ]
+    )
+    wait_for_writer(writer)
+
+    # 1. Single-pass read of 3 fields fetches each of the 4 objects once.
+    store.get_keys.clear()
+    out_bufs = {
+        TOPK_TOKEN_IDS: torch.empty((n_tok, k), dtype=torch.int32),
+        TOPK_LOGPROBS: torch.empty((n_tok, k), dtype=torch.float32),
+        HIDDEN_STATES: torch.empty((n_tok, hidden_dim), dtype=torch.bfloat16),
+    }
+    got, got_tids, got_pos = read_aux_fields(
+        store,
+        spans,
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS, HIDDEN_STATES),
+        out=out_bufs,
+    )
+    assert len(store.get_keys) == 4
+    assert got[TOPK_TOKEN_IDS].data_ptr() == out_bufs[TOPK_TOKEN_IDS].data_ptr()
+    assert got[TOPK_LOGPROBS].data_ptr() == out_bufs[TOPK_LOGPROBS].data_ptr()
+    assert got[HIDDEN_STATES].data_ptr() == out_bufs[HIDDEN_STATES].data_ptr()
+    assert torch.equal(got[TOPK_TOKEN_IDS], topk_ids)
+    assert torch.equal(got[TOPK_LOGPROBS], topk_lps)
+    assert got[HIDDEN_STATES].dtype == torch.bfloat16
+    assert torch.equal(got[HIDDEN_STATES], hidden)
+    verify_aux_rows(tids, np.arange(n_tok), got_tids, got_pos)
+
+    # 2. Partial out dict + duplicate field names deduplicate cleanly.
+    store.get_keys.clear()
+    partial_out = {TOPK_LOGPROBS: torch.empty((n_tok + 2, k), dtype=torch.float32)}
+    got2, _, _ = read_aux_fields(
+        store,
+        spans,
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS, TOPK_TOKEN_IDS),
+        out=partial_out,
+    )
+    assert len(store.get_keys) == 4
+    assert got2[TOPK_LOGPROBS].data_ptr() == partial_out[TOPK_LOGPROBS].data_ptr()
+    assert got2[TOPK_LOGPROBS].shape == (n_tok, k)
+    assert torch.equal(got2[TOPK_TOKEN_IDS], topk_ids)
+    assert torch.equal(got2[TOPK_LOGPROBS], topk_lps)
+
+    # 3. Batch + CP=4 zigzag selective read + empty sequence in same batch.
+    store.get_keys.clear()
+    ranges = cp_token_ranges(n_tok, 0, 4, zigzag=True)
+    batch_res = read_aux_fields_batch(
+        store,
+        [spans, []],
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS),
+        out=[None, None],
+        token_ranges_list=[ranges, None],
+    )
+    assert set(store.get_keys) == {"run/g/b0", "run/g/b3"}
+    assert len(store.get_keys) == 2
+    cp_got, cp_tids, cp_pos = batch_res[0]
+    assert torch.equal(
+        cp_got[TOPK_TOKEN_IDS], torch.cat([topk_ids[0:2], topk_ids[14:16]], dim=0)
+    )
+    assert torch.equal(
+        cp_got[TOPK_LOGPROBS], torch.cat([topk_lps[0:2], topk_lps[14:16]], dim=0)
+    )
+    verify_aux_rows(
+        np.concatenate([tids[0:2], tids[14:16]]),
+        np.array([0, 1, 14, 15], dtype=np.int64),
+        cp_tids,
+        cp_pos,
+    )
+    empty_got, empty_tids, empty_pos = batch_res[1]
+    assert len(empty_got[TOPK_TOKEN_IDS]) == 0
+    assert len(empty_got[TOPK_LOGPROBS]) == 0
+    assert len(empty_tids) == 0 and len(empty_pos) == 0
+
+    # 4. Input & error validation (incl. Mapping-as-out, 1-field label, dtype/shape,
+    # bfloat16 vs int16 conflation, non-contiguous/read-only NumPy, inverted spans,
+    # empty spans_list checks, and Iterable fields like dict_keys / frozenset).
+    assert read_aux_fields_batch(store, [], frozenset({TOPK_LOGPROBS})) == []
+    got_keys, _, _ = read_aux_fields(store, spans, out_bufs.keys(), out=out_bufs)
+    assert set(got_keys) == set(out_bufs)
+
+    # Pruned/empty sequence with pre-allocated out preserves dtype & 0-row shape.
+    pruned_out = {
+        TOPK_LOGPROBS: torch.empty((4, k), dtype=torch.float32),
+        HIDDEN_STATES: torch.empty((4, hidden_dim), dtype=torch.bfloat16),
+    }
+    pruned_res, pruned_tids, pruned_pos = read_aux_fields(
+        store, spans, (TOPK_LOGPROBS, HIDDEN_STATES), out=pruned_out, token_ranges=[]
+    )
+    assert pruned_res[TOPK_LOGPROBS].shape == (0, k)
+    assert pruned_res[TOPK_LOGPROBS].dtype == torch.float32
+    assert (
+        pruned_res[TOPK_LOGPROBS].untyped_storage().data_ptr()
+        == pruned_out[TOPK_LOGPROBS].untyped_storage().data_ptr()
+    )
+    assert pruned_res[HIDDEN_STATES].shape == (0, hidden_dim)
+    assert pruned_res[HIDDEN_STATES].dtype == torch.bfloat16
+    assert (
+        pruned_res[HIDDEN_STATES].untyped_storage().data_ptr()
+        == pruned_out[HIDDEN_STATES].untyped_storage().data_ptr()
+    )
+    assert len(pruned_tids) == 0 and len(pruned_pos) == 0
+
+    # NumPy out (writable C-contiguous) works zero-copy; non-contiguous/read-only fail.
+    np_out_buf = np.empty((n_tok, k), dtype=np.float32)
+    got_np, _, _ = read_aux_fields(
+        store, spans, (TOPK_LOGPROBS,), out={TOPK_LOGPROBS: np_out_buf}
+    )
+    assert got_np[TOPK_LOGPROBS].data_ptr() == np_out_buf.ctypes.data
+    ro_buf = np.empty((n_tok, k), dtype=np.float32)
+    ro_buf.setflags(write=False)
+    with pytest.raises(ValueError, match="C-contiguous and writable"):
+        read_aux_fields(store, spans, (TOPK_LOGPROBS,), out={TOPK_LOGPROBS: ro_buf})
+    strided_buf = np.empty((n_tok, k * 2), dtype=np.float32)[:, ::2]
+    with pytest.raises(ValueError, match="C-contiguous and writable"):
+        read_aux_fields(
+            store, spans, (TOPK_LOGPROBS,), out={TOPK_LOGPROBS: strided_buf}
+        )
+
+    with pytest.raises(TypeError, match="not a str"):
+        read_aux_fields(store, spans, TOPK_LOGPROBS)
+    with pytest.raises(TypeError, match="not a str"):
+        read_aux_fields(store, spans, bytearray(b"topk"))
+    with pytest.raises(TypeError, match="non-empty str"):
+        read_aux_fields(store, spans, [123])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="fields must be non-empty"):
+        read_aux_fields(store, spans, ())
+    with pytest.raises(TypeError, match="not a mapping"):
+        read_aux_fields_batch(
+            store,
+            [spans],
+            (TOPK_LOGPROBS,),
+            out={TOPK_LOGPROBS: out_bufs[TOPK_LOGPROBS]},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="token_ranges_list length"):
+        read_aux_fields_batch(store, [], (TOPK_LOGPROBS,), token_ranges_list=[None])
+    with pytest.raises(ValueError, match="out length"):
+        read_aux_fields_batch(store, [], (TOPK_LOGPROBS,), out=[None])
+    with pytest.raises(ValueError, match="unknown field"):
+        read_aux_fields(
+            store,
+            spans,
+            (TOPK_TOKEN_IDS, TOPK_LOGPROBS),
+            out={"typo_field": torch.empty((n_tok, k), dtype=torch.float32)},
+        )
+    with pytest.raises(ValueError, match="out\\[0\\]\\['topk_logprobs'\\] has shape"):
+        read_aux_fields(
+            store,
+            spans,
+            (TOPK_LOGPROBS,),
+            out={TOPK_LOGPROBS: torch.empty((2, k), dtype=torch.float32)},
+        )
+    with pytest.raises(ValueError, match="out\\[0\\]\\['topk_token_ids'\\] has shape"):
+        read_aux_fields(
+            store,
+            spans,
+            (TOPK_TOKEN_IDS,),
+            out={TOPK_TOKEN_IDS: torch.empty((n_tok, k), dtype=torch.int64)},
+        )
+    # bfloat16 vs int16 out conflation must be rejected before scattering.
+    with pytest.raises(ValueError, match="dtype int16, expected bfloat16"):
+        read_aux_fields(
+            store,
+            spans,
+            (HIDDEN_STATES,),
+            out={HIDDEN_STATES: torch.empty((n_tok, hidden_dim), dtype=torch.int16)},
+        )
+    with pytest.raises(ValueError, match="invalid range"):
+        read_aux_fields(store, [("run/g/b0", 4, 2)], (TOPK_LOGPROBS,))
+    with pytest.raises(AuxObjectCorrupted, match="has no field 'missing'"):
+        read_aux_fields(store, spans, (TOPK_TOKEN_IDS, "missing"))
+
+    # 5. Cross-object schema/metadata mismatch must raise AuxObjectCorrupted.
+    bad_store = DictObjectStore()
+    bad_writer = AuxObjectWriter(bad_store, timeout_s=5.0)
+    bad_writer.put(
+        [
+            (
+                "m/b0",
+                {
+                    "token_ids": tids[:4],
+                    "f": np.zeros((4, 4), dtype=np.float32),
+                },
+                {"start": "0"},
+            ),
+            (
+                "m/b1",
+                {
+                    "token_ids": tids[4:8],
+                    "f": np.zeros((4, 4), dtype=np.int16),
+                },
+                {"start": "4", "f_dtype": "bfloat16"},
+            ),
+        ]
+    )
+    wait_for_writer(bad_writer)
+    with pytest.raises(AuxObjectCorrupted, match="expected trailing shape"):
+        read_aux_fields(bad_store, [("m/b0", 0, 4), ("m/b1", 4, 8)], ("f",))
+    # Genuine int16 object must reject torch.bfloat16 out buffer.
+    bad_writer.put(
+        [
+            (
+                "m/i16",
+                {"token_ids": tids[:4], "raw_i16": np.zeros((4, 4), dtype=np.int16)},
+                {"start": "0"},
+            )
+        ]
+    )
+    wait_for_writer(bad_writer)
+    with pytest.raises(ValueError, match="dtype bfloat16"):
+        read_aux_fields(
+            bad_store,
+            [("m/i16", 0, 4)],
+            ("raw_i16",),
+            out={"raw_i16": torch.empty((4, 4), dtype=torch.bfloat16)},
+        )
+    bad_writer.close()
+
+    # 6. GRPO multi-sequence shared prefix + parallel RDMA MR pipeline path.
+    native, mr_store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    mr_fetched_keys: list[str] = []
+    orig_get_into = native.batch_get_into
+
+    def _recording_get_into(keys: list[str], ptrs: list[int], sizes: list[int]):
+        mr_fetched_keys.extend(keys)
+        return orig_get_into(keys, ptrs, sizes)
+
+    native.batch_get_into = _recording_get_into  # type: ignore[method-assign]
+    mr_writer = AuxObjectWriter(mr_store, timeout_s=5.0)
+    fp16 = torch.randn((n_tok, 6), dtype=torch.float16)
+    mr_objs = [
+        (
+            f"grpo/b{i}",
+            {
+                "token_ids": tids[i * 4 : (i + 1) * 4],
+                TOPK_TOKEN_IDS: topk_ids[i * 4 : (i + 1) * 4].numpy(),
+                TOPK_LOGPROBS: topk_lps[i * 4 : (i + 1) * 4].numpy(),
+                "fp16_feat": fp16[i * 4 : (i + 1) * 4].numpy(),
+            },
+            {"start": str(i * 4), "fp16_feat_dtype": "float16"},
+        )
+        for i in range(3)
+    ]
+    mr_objs.append(
+        (
+            "grpo/s1_b2",
+            {
+                "token_ids": tids[12:16],
+                TOPK_TOKEN_IDS: topk_ids[12:16].numpy(),
+                TOPK_LOGPROBS: topk_lps[12:16].numpy(),
+                "fp16_feat": fp16[12:16].numpy(),
+            },
+            {"start": "8", "fp16_feat_dtype": "float16"},
+        )
+    )
+    mr_writer.put(mr_objs)
+    wait_for_writer(mr_writer)
+    # seq0 uses [b0, b1, b2], seq1 shares prefix [b0, b1] and diverges at [s1_b2]
+    seq0_spans = [("grpo/b0", 0, 4), ("grpo/b1", 4, 8), ("grpo/b2", 8, 12)]
+    seq1_spans = [("grpo/b0", 0, 4), ("grpo/b1", 4, 8), ("grpo/s1_b2", 8, 12)]
+    fp16_out = torch.empty((12, 6), dtype=torch.float16)
+    mr_res = read_aux_fields_batch(
+        mr_store,
+        [seq0_spans, seq1_spans],
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS, "fp16_feat"),
+        out=[{"fp16_feat": fp16_out}, None],
+    )
+    assert native.get_into_calls >= 1
+    # 4 unique keys across 2 sequences and 3 fields -> fetched once per key.
+    assert len(mr_fetched_keys) == 4
+    assert set(mr_fetched_keys) == {"grpo/b0", "grpo/b1", "grpo/b2", "grpo/s1_b2"}
+    assert mr_res[0][0]["fp16_feat"].data_ptr() == fp16_out.data_ptr()
+    assert torch.equal(mr_res[0][0]["fp16_feat"], fp16[:12])
+    assert torch.equal(mr_res[0][0][TOPK_TOKEN_IDS], topk_ids[:12])
+    assert torch.equal(
+        mr_res[1][0][TOPK_LOGPROBS], torch.cat([topk_lps[:8], topk_lps[12:16]], dim=0)
+    )
+    assert mr_store._read_mr_slots.qsize() == 2
+    mr_writer.close()
+    mr_store.close()
+
+    writer.close()
+
+
+def test_packed_read_mr_handles_mixed_and_small_then_large_without_cliff(monkeypatch):
+    """Exact packed Read MR handles small-then-large and mixed sizes with zero cliff."""
+    from vllm.distributed.aux_output_connector import _mooncake
+    from vllm.distributed.aux_output_connector.object_store import (
+        read_aux_spans_batch,
+    )
+
+    def _rep(sz: int, kind: str, status: str = "COMPLETE"):
+        def _bad(want: str):
+            raise RuntimeError(f"Expected {want}")
+
+        return SimpleNamespace(
+            status=SimpleNamespace(name=status),
+            is_memory_replica=lambda: kind == "mem",
+            is_disk_replica=lambda: kind == "disk",
+            is_local_disk_replica=lambda: kind == "local_disk",
+            get_memory_descriptor=lambda: (
+                SimpleNamespace(buffer_descriptor=SimpleNamespace(size=sz))
+                if kind == "mem"
+                else _bad("MemoryDescriptor")
+            ),
+            get_disk_descriptor=lambda: (
+                SimpleNamespace(object_size=sz)
+                if kind == "disk"
+                else _bad("DiskDescriptor")
+            ),
+            get_local_disk_descriptor=lambda: (
+                SimpleNamespace(object_size=sz)
+                if kind == "local_disk"
+                else _bad("LocalDiskDescriptor")
+            ),
+        )
+
+    native, store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    desc_calls, seen_sizes, pending_once = [], [], {"mix/0"}
+    kinds = ("mem", "disk", "local_disk")
+
+    def _batch_desc(keys: list[str]):
+        desc_calls.append(list(keys))
+        out = {}
+        for i, k in enumerate(keys):
+            if (val := native.objects.get(k)) is None:
+                continue
+            status = "PROCESSING" if k in pending_once else "COMPLETE"
+            pending_once.discard(k)
+            out[k] = [_rep(len(val), kinds[i % 3], status)]
+        return out
+
+    orig_get_into = native.batch_get_into
+    monkeypatch.setattr(native, "batch_get_replica_desc", _batch_desc, raising=False)
+    monkeypatch.setattr(
+        native,
+        "batch_get_into",
+        lambda ks, ptrs, szs: (
+            seen_sizes.append(list(szs)),
+            orig_get_into(ks, ptrs, szs),
+        )[1],
+    )
+    monkeypatch.setattr(_mooncake, "_READ_MR_TARGET_SLAB_BYTES", 256 * 1024)
+
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    rng = np.random.default_rng(9)
+
+    def _write_seq(prefix: str, parts: list[np.ndarray]):
+        objs, spans, cur = [], [], 0
+        for i, arr in enumerate(parts):
+            k = f"{prefix}/{i}"
+            tids = np.arange(cur, cur + len(arr), dtype=np.int32)
+            objs.append(
+                (k, {"hidden_states": arr, "token_ids": tids}, {"start": str(cur)})
+            )
+            spans.append((k, cur, cur + len(arr)))
+            cur += len(arr)
+        writer.put(objs)
+        wait_for_writer(writer)
+        return spans, cur
+
+    # 1) Small batch first (previously latched a tiny _read_slot_cap).
+    small = [rng.integers(0, 100, (16, 16), dtype=np.int16) for _ in range(4)]
+    s_spans, _ = _write_seq("small", small)
+    got_s, _, _, _ = read_aux_spans_batch(store, [s_spans], field="hidden_states")[0]
+    np.testing.assert_array_equal(got_s, np.concatenate(small))
+    assert native.buf_get_calls == 0
+
+    # 2) Mixed large (192 KiB) + small tails (24 KiB): byte-budgeted packing.
+    mix = [rng.integers(-1000, 1000, (16, 6144), dtype=np.int16) for _ in range(4)] + [
+        rng.integers(-1000, 1000, (2, 6144), dtype=np.int16) for _ in range(2)
+    ]
+    m_spans, total = _write_seq("mix", mix)
+    seen_sizes.clear()
+    got_m, tids, pos, _ = read_aux_spans_batch(
+        store, [m_spans], field="hidden_states", timeout_s=5.0
+    )[0]
+    assert native.buf_get_calls == 0 and len(seen_sizes) >= 3 and len(desc_calls) >= 2
+    flat_sz = [sz for call in seen_sizes for sz in call]
+    assert min(flat_sz) < max(flat_sz) // 4
+    np.testing.assert_array_equal(got_m, np.concatenate(mix))
+    verify_aux_rows(
+        np.arange(total, dtype=np.int32), np.arange(total, dtype=np.int64), tids, pos
+    )
+    assert store._read_mr_slots.qsize() == 2
+
+    # 3) Single object above _READ_MR_MAX_SLAB_BYTES falls back without poisoning MR.
+    monkeypatch.setattr(_mooncake, "_READ_MR_MAX_SLAB_BYTES", 64 * 1024)
+    g0, b0 = native.get_into_calls, native.buf_get_calls
+    views = store.get_batch_into_mr([m_spans[0][0]], 0)
+    assert len(views) == 1 and views[0] is not None
+    assert (native.get_into_calls, native.buf_get_calls) == (g0, b0 + 1)
+    assert store._supports_mr_get is True
+    writer.close()
+
+
+@pytest.mark.parametrize("use_mr", [True, False], ids=["mr-slab", "put-batch"])
+def test_parallel_write_serialization_dispatches_above_threshold(monkeypatch, use_mr):
+    """Large write batches serialize in parallel via _pool_map_wait."""
+    monkeypatch.setattr(object_store, "_PARALLEL_READ_MIN_BYTES", 4096)
+    pool_calls: list[int] = []
+    orig_pool_map = object_store._pool_map_wait
+    monkeypatch.setattr(
+        object_store,
+        "_pool_map_wait",
+        lambda p, fn, items: (
+            pool_calls.append(len(items)),
+            orig_pool_map(p, fn, items),
+        )[1],
+    )
+    _, store = _make_fake_mr_store(mr_put=use_mr, mr_get=use_mr)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    rng = np.random.default_rng(5)
+    t4 = np.arange(4, dtype=np.int32)
+    tiny = rng.integers(0, 10, (4, 8), dtype=np.int16)
+    # Below threshold -> inline.
+    writer.put(
+        [
+            (f"p/t-{i}", {"hidden_states": tiny, "token_ids": t4}, {"start": "0"})
+            for i in range(2)
+        ]
+    )
+    wait_for_writer(writer)
+    assert pool_calls == []
+
+    # Above threshold -> parallel via _pool_map_wait.
+    big = rng.integers(-500, 500, (6, 8, 64), dtype=np.int16)
+    objs = [
+        (
+            f"p/b-{i}",
+            {
+                "hidden_states": big[i],
+                "token_ids": np.arange(i * 8, (i + 1) * 8, dtype=np.int32),
+            },
+            {"start": str(i * 8)},
+        )
+        for i in range(6)
+    ]
+    spans = [(f"p/b-{i}", i * 8, (i + 1) * 8) for i in range(6)]
+    writer.put(objs)
+    wait_for_writer(writer)
+    assert pool_calls == [6]
+    got, tids, pos = read_aux_spans(store, spans, field="hidden_states")
+    np.testing.assert_array_equal(got, big.reshape(-1, 64))
+    verify_aux_rows(
+        np.arange(48, dtype=np.int32), np.arange(48, dtype=np.int64), tids, pos
+    )
+
+    if use_mr:
+        # Fallback exception after _try_mr_slab -> None must not double-put slot.
+        monkeypatch.setattr(writer, "_try_mr_slab", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            object_store, "_serialize_object", Mock(side_effect=RuntimeError("boom"))
+        )
+        writer.put(
+            [("p/err", {"hidden_states": tiny, "token_ids": t4}, {"start": "0"})]
+        )
+        wait_for_writer(writer)
+        assert writer._free_mr_slots is not None and writer._free_mr_slots.qsize() == 3
     writer.close()
