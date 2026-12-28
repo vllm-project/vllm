@@ -6,11 +6,19 @@ import pytest
 import regex as re
 from PIL import Image
 
+from tests.models.registry import HF_EXAMPLE_MODELS
 from vllm.assets.audio import AudioAsset
 from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5
 from vllm.multimodal.utils import encode_audio_url
 from vllm.sampling_params import SamplingParams
 from vllm.transformers_utils.utils import maybe_model_redirect
+
+
+def _resolve_model(model_id: str) -> str:
+    resolved = maybe_model_redirect(model_id)
+    if resolved == model_id:
+        HF_EXAMPLE_MODELS.find_hf_info(model_id).check_available_online(on_fail="skip")
+    return resolved
 
 
 def test_minicpmo_version_dispatch():
@@ -42,7 +50,7 @@ def test_minicpmo_audio_prompt(model_id):
     from vllm.config import ModelConfig
     from vllm.multimodal import MULTIMODAL_REGISTRY
 
-    config = ModelConfig(model=maybe_model_redirect(model_id), trust_remote_code=True)
+    config = ModelConfig(model=_resolve_model(model_id), trust_remote_code=True)
     processor = MULTIMODAL_REGISTRY.create_processor(config)
     audio = np.zeros(33600, dtype=np.float32)  # 2.1 seconds at 16 kHz
     result = processor(
@@ -65,7 +73,7 @@ def test_minicpmo5_5_chat_video():
     from vllm.renderers.registry import renderer_from_config
 
     model = ModelConfig(
-        model=maybe_model_redirect("openbmb/MiniCPM-o-5_5"),
+        model=_resolve_model("openbmb/MiniCPM-o-5_5"),
         trust_remote_code=True,
         enforce_eager=True,
     )
@@ -116,11 +124,12 @@ def test_minicpmo5_5_weight_mapping():
 
 def test_minicpmo5_5_mixed_audio_image(vllm_runner):
     """Audio before an image must not displace the visual embeddings."""
+    model = _resolve_model("openbmb/MiniCPM-o-5_5")
     audio = AudioAsset("mary_had_lamb").audio_and_sample_rate
     image = Image.new("RGB", (448, 448), color="red")
     question = "What color is the image? Reply with one English word."
     with vllm_runner(
-        maybe_model_redirect("openbmb/MiniCPM-o-5_5"),
+        model,
         trust_remote_code=True,
         enforce_eager=True,
         moe_backend="triton",
@@ -182,7 +191,7 @@ def test_minicpmo5_5_image_and_video_normalization():
     from vllm.multimodal import MULTIMODAL_REGISTRY
 
     config = ModelConfig(
-        model=maybe_model_redirect("openbmb/MiniCPM-o-5_5"), trust_remote_code=True
+        model=_resolve_model("openbmb/MiniCPM-o-5_5"), trust_remote_code=True
     )
     processor = MULTIMODAL_REGISTRY.create_processor(config)
     image = Image.new("RGB", (448, 448), color="red")
