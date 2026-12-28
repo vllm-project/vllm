@@ -11,6 +11,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -23,6 +24,8 @@ from vllm.compilation.backends import VllmBackend
 from vllm.compilation.caching import (
     StandaloneCompiledArtifacts,
     VllmSerializableFunction,
+    get_code_factors,
+    read_code_files,
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.decorators import support_torch_compile
@@ -32,6 +35,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.utils import hash_factors
 from vllm.envs import disable_envs_cache
 from vllm.forward_context import set_forward_context
 from vllm.ir import ops
@@ -73,6 +77,19 @@ class CompiledMod(torch.nn.Module):
 
     def forward(self, x: torch.Tensor):
         return reference_fn(x)
+
+
+_generated_namespace: dict[str, Any] = {}
+exec("def generated_add_one(x):\n    return x + 1\n", _generated_namespace)
+
+
+@support_torch_compile
+class CompiledModWithGeneratedCode(torch.nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+
+    def forward(self, x: torch.Tensor):
+        return _generated_namespace["generated_add_one"](reference_fn(x))
 
 
 @support_torch_compile
@@ -191,6 +208,87 @@ def test_save_and_load(monkeypatch: pytest.MonkeyPatch):
                 "Expected was_aot_compile_fn_loaded_from_disk to be True"
             )
             assert torch.allclose(ret, expected)
+
+
+def test_save_and_load_with_generated_code(
+    monkeypatch: pytest.MonkeyPatch, fresh_vllm_cache: str
+):
+    """Inlined `exec` code must not change the compile cache dir on AOT load."""
+    x = torch.arange(100, dtype=torch.float32, device=current_platform.device_type)
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
+    monkeypatch.setenv("VLLM_USE_STANDALONE_COMPILE", "1")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "0")
+
+    def run(*, load: bool):
+        monkeypatch.setenv("VLLM_FORCE_AOT_LOAD", str(int(load)))
+        disable_envs_cache()
+        config = make_vllm_config()
+        with (
+            use_vllm_config(config),
+            compilation_counter.expect(
+                num_aot_compiles=int(not load),
+                num_aot_artifacts_saved=int(not load),
+                num_aot_artifacts_loaded=int(load),
+            ),
+        ):
+            mod = CompiledModWithGeneratedCode(vllm_config=config)
+            output = mod(x.reshape(10, 10))
+        assert mod.was_aot_compile_fn_loaded_from_disk == load
+        return output, config.compilation_config.cache_dir
+
+    try:
+        expected, cold_cache_dir = run(load=False)
+        loaded = compilation_counter.num_compiled_artifacts_loaded
+        updated = compilation_counter.num_cache_entries_updated
+        actual, warm_cache_dir = run(load=True)
+        torch.testing.assert_close(actual, expected)
+        cache = Path(fresh_vllm_cache) / "torch_compile_cache"
+        hash_dirs = {p.name for p in cache.iterdir() if p.is_dir()}
+        hash_dirs.discard("torch_aot_compile")
+        assert len(hash_dirs) == 1
+        assert warm_cache_dir == cold_cache_dir
+        assert compilation_counter.num_compiled_artifacts_loaded > loaded
+        assert compilation_counter.num_cache_entries_updated == updated
+    finally:
+        disable_envs_cache()
+
+
+def test_get_code_factors_skips_pseudo_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    model = tmp_path / "model.py"
+    model.write_text("x = 1")
+    link = tmp_path / "link.py"
+    link.symlink_to(model)
+    helper = Path("<angle>/helper.py")
+    helper.parent.mkdir()
+    helper.write_text("")
+    missing = tmp_path / "missing.py"
+    real = {model, link, helper, tmp_path / helper, missing}
+    pseudo = {
+        Path("<string>"),
+        Path("<frozen importlib._bootstrap>"),
+        Path("<decorator-gen-1>"),
+        Path("<eval_with_key>.0"),
+        Path("<eval_with_key>.0 from /path/file.py:7 in f"),
+    }
+
+    factors = get_code_factors(read_code_files(real))
+    with_pseudo = get_code_factors(read_code_files(real | pseudo))
+    assert with_pseudo == factors
+    assert get_code_factors({Path("<angle>/missing.py"): None}) == []
+    by_path = {entry["path"]: entry for entry in factors}
+    assert by_path[str(missing)] == {"path": str(missing)}
+    for path in real - {missing}:
+        assert by_path[str(path)]["hash"] == hash_factors({"content": path.read_text()})
+
+    before = hash_factors({"files": factors})
+    helper.write_text("y = 2")
+    assert get_code_factors({helper: ""}) == [by_path[str(helper)]]
+    assert hash_factors({"files": get_code_factors(read_code_files(real))}) != before
 
 
 @pytest.mark.skipif(

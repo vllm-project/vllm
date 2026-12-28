@@ -53,9 +53,12 @@ def get_code_factors(contents: Mapping[Path, str | None]) -> list[dict[str, str]
     """Per-file factors for the compile cache key, sorted by path."""
     code_factors: list[dict[str, str]] = []
     for path, content in sorted(contents.items()):
+        # Unreadable <-prefixed pseudo-paths (e.g. <string> from exec) have no
+        # source file and are omitted by AOT source_info; skip them in cache keys.
+        if content is None and str(path).startswith("<"):
+            continue
         entry = {"path": str(path)}
-        # Dynamically generated code (e.g. <string> from exec) can't be checked.
-        if content is not None and not str(path).startswith("<"):
+        if content is not None:
             entry["hash"] = hash_factors({"content": content})
         code_factors.append(entry)
     return code_factors
