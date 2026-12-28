@@ -864,8 +864,8 @@ def _supports_compressed_partial_lookup(
     """Whether a manager implements append-only sub-block recovery at
     compression-aligned boundaries.
 
-    Restricts sub-block recovery to ``FullAttentionManager`` subclasses that
-    keep ``supports_fine_grained_hash_lookup = True`` so recycling managers
+    Restricts sub-block recovery to `FullAttentionManager` subclasses that
+    keep `supports_fine_grained_hash_lookup = True` so recycling managers
     (e.g. sliding window) retain their whole-block alignment in the recovery
     LCM even if they opt into separate fine-grained lookup paths.
     """
@@ -884,12 +884,12 @@ def _compressed_partial_hit_alignment(
     manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
 ) -> int | None:
     """Resolve the sub-block cache-hit alignment for non-Mamba compressed
-    hybrid KV layouts, or ``None`` if not applicable.
+    hybrid KV layouts, or `None` if not applicable.
 
     A compressed hybrid layout has at least one prefix-cacheable group whose
-    KV states span multiple raw tokens (``tokens_per_state > 1``) and at least
+    KV states span multiple raw tokens (`tokens_per_state > 1`) and at least
     one append-only fine-grained-capable group whose physical block size
-    exceeds the minimum legal recovery alignment ``A``:
+    exceeds the minimum legal recovery alignment `A`:
 
         A = lcm(
             hash_block_size,
@@ -898,8 +898,8 @@ def _compressed_partial_hit_alignment(
         )
 
     Every prefix-cacheable group must either land on whole-block boundaries at
-    ``A`` (``A % block_size == 0``) or support fine-grained sub-block lookups
-    at ``A``-token boundaries (``block_size % A == 0``).
+    `A` (`A % block_size == 0`) or support fine-grained sub-block lookups
+    at `A`-token boundaries (`block_size % A == 0`).
     """
     if dcp_world_size != 1 or len(kv_cache_groups) <= 1:
         return None
@@ -973,9 +973,9 @@ def resolve_partial_hash_hit_alignment(
 ) -> int | None:
     """Return the sub-block prefix-cache hit alignment if enabled, else None.
 
-    - Mamba hybrid layouts land on ``hash_block_size`` (existing behavior).
+    - Mamba hybrid layouts land on `hash_block_size` (existing behavior).
     - Non-Mamba compressed hybrid layouts (e.g. compressed MLA with
-      ``tokens_per_state > 1``) land on the smallest recovery alignment ``A``
+      `tokens_per_state > 1`) land on the smallest recovery alignment `A`
       compatible with all compression ratios and non-fine-grained groups.
     """
     if partial_hash_hits_enabled(

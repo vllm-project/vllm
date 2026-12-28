@@ -783,10 +783,6 @@ class BlockPool:
         if not self.enable_kv_cache_events:
             return
         for block_hash in block_hashes:
-            # Suppress BlockRemoved while another physical copy still owns the
-            # hash in the prefix cache (e.g. concurrent cold prefills or CoW).
-            if self.cached_block_hash_to_block.get_one_block(block_hash) is not None:
-                continue
             self.kv_event_queue.append(
                 BlockRemoved(
                     block_hashes=[maybe_convert_block_hash(get_block_hash(block_hash))],

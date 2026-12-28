@@ -695,7 +695,7 @@ class SingleTypeKVCacheManager(ABC):
             # Retain scheduler-block-aligned fallback tails (e.g. 4096)
             # alongside finer compressed-recovery tails (e.g. 128) so siblings
             # diverging before the finer tail never regress vs baseline hits.
-            for raw_pos in replay_boundaries:
+            for raw_pos in tuple(reachable_boundaries):
                 sched_fallback = (
                     raw_pos // self.scheduler_block_size
                 ) * self.scheduler_block_size

@@ -1236,3 +1236,64 @@ def test_restart_changes_epoch(publisher):
         c.close()
         if replacement:
             replacement.shutdown()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_snapshot_duplicate_physical_copies(partial):
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    pool = BlockPool(5, True, 128, enable_kv_cache_events=True)
+    snap = KVCacheSnapshot()
+    blocks = pool.get_new_blocks(2)
+    req = make_request("seed", list(range(128)), 128, sha256)
+
+    def check_references(expected):
+        snap.apply(pool.take_events())
+        assert sum(counts(wire(snap.export())).values()) == expected
+
+    for expected, block in enumerate(blocks, 1):
+        if partial:
+            pool.cache_partial_block(req, block, 128, 0, 256, keep_existing_hashes=True)
+        else:
+            pool.cache_full_blocks(req, [block], 0, 1, 128, 0)
+        check_references(expected)
+
+    pool.free_blocks(blocks)
+    pool.evict_blocks({blocks[0].block_id})
+    surviving = pool.get_cached_block(req.block_hashes[0], [0])
+    assert surviving is not None and surviving[0] is blocks[1]
+    check_references(1)
+
+    pool.evict_blocks({blocks[1].block_id})
+    assert pool.get_cached_block(req.block_hashes[0], [0]) is None
+    check_references(0)
+
+
+def test_snapshot_partial_promotion_and_eviction_clears_all_aliases():
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    pool = BlockPool(5, True, 128, enable_kv_cache_events=True)
+    snap = KVCacheSnapshot()
+    blk = pool.get_new_blocks(1)[0]
+    req = make_request("promo", list(range(256)), 128, sha256)
+
+    pool.cache_partial_block(req, blk, 128, 0, 256, keep_existing_hashes=True)
+    snap.apply(pool.take_events())
+    assert sum(counts(wire(snap.export())).values()) == 1
+
+    pool.cache_full_blocks(req, [blk], 0, 1, 256, 0, keep_partial_hashes=True)
+    snap.apply(pool.take_events())
+    assert sum(counts(wire(snap.export())).values()) == 2
+
+    pool.free_blocks([blk])
+    pool.evict_blocks({blk.block_id})
+    snap.apply(pool.take_events())
+    assert sum(counts(wire(snap.export())).values()) == 0

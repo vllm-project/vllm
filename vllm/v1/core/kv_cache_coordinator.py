@@ -674,6 +674,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
     _partial_hash_hit_alignment: int | None = None
     _cache_commit_alignment: int | None = None
+    _can_short_circuit_miss: bool = False
 
     def __init__(
         self,
@@ -774,6 +775,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 self.enable_partial_hash_hits and not mamba_partial
             )
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        # Only native compressed attention groups: a first-group miss bounds
+        # all later lookups by zero. Exclude managers with independent hits.
+        self._can_short_circuit_miss = (
+            self.enable_partial_hash_hits
+            and not mamba_partial
+            and all(
+                type(m) in (FullAttentionManager, SlidingWindowManager)
+                for m in self.single_type_managers
+            )
+        )
         self.verify_and_split_kv_cache_groups()
 
     @property
@@ -934,6 +945,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     ].dcp_world_size,
                     num_request_tokens=num_request_tokens,
                 )
+                if (
+                    _new_hit_length == 0
+                    and longest_hit_length == 0
+                    and self._can_short_circuit_miss
+                ):
+                    return tuple([] for _ in range(num_groups)), 0, 0
                 curr_hit_length = _new_hit_length
                 for group_id, blocks in zip(group_ids, hit_blocks):
                     hit_blocks_by_group[group_id] = blocks
