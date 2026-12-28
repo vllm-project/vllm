@@ -429,6 +429,7 @@ class Scheduler(SchedulerInterface):
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        self._stripped_encoder_input_ids: dict[str, set[int]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -2069,6 +2070,7 @@ class Scheduler(SchedulerInterface):
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._stripped_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
@@ -3341,14 +3343,29 @@ class Scheduler(SchedulerInterface):
                 and "address" not in feature.data
                 and feature.shm_encoder_input_source is None
             }
+            mm_features = self.requests[new_request.req_id].mm_features
+            self._stripped_encoder_input_ids[new_request.req_id] = {
+                i
+                for i, feature in enumerate(new_request.mm_features)
+                if feature.data is not mm_features[i].data
+            }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
             request = self.requests[req_id]
+            encoding = scheduled_encoder_inputs.get(req_id, ())
+            stripped = self._stripped_encoder_input_ids.get(req_id)
+            if stripped:
+                # An encoder cache reset can schedule a stripped input again.
+                for input_id in stripped.intersection(encoding):
+                    updates.setdefault(req_id, {})[input_id] = request.mm_features[
+                        input_id
+                    ].data
+                    stripped.remove(input_id)
+                    self._pending_encoder_input_ids[req_id].add(input_id)
             pending = self._pending_encoder_input_ids.get(req_id)
             if not pending:
                 continue
-            encoding = scheduled_encoder_inputs.get(req_id, ())
 
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
@@ -3616,6 +3633,7 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._stripped_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:

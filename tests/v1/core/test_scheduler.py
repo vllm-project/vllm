@@ -2057,6 +2057,14 @@ def test_same_step_duplicate_encoder_input_stays_cached():
     assert cache.get_cached_input_ids(request) == {1}
     assert "image" not in cache.freeable
 
+    # A reset drops the embedding, so the stripped duplicate is sent again.
+    scheduler.reset_encoder_cache()
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs == {request.request_id: [1]}
+    assert output.encoder_input_updates == {
+        request.request_id: {0: None, 1: request.mm_features[1].data}
+    }
+
 
 @pytest.mark.parametrize("warm_encoder_cache", [False, True])
 def test_no_mm_input_chunking(warm_encoder_cache: bool):
