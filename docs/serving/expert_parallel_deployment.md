@@ -160,6 +160,14 @@ EPv2 limitations:
 
 ### FlashInfer MegaMoE on SM107
 
+For the separate modular `flashinfer_prims_ts` NVFP4 expert backend, see
+[NVFP4 MoE with FlashInfer Prims-TS](../features/quantization/nvfp4_moe.md).
+
+The Rubin Docker build installs `flashinfer-python[sm107]==0.7.7` through
+`requirements/rubin-prerelease.txt` when `INSTALL_RUBIN_PRERELEASE=true`.
+The shared CUDA requirements retain the plain FlashInfer pin so CUDA 12
+builds do not install CUDA 13 NVSHMEM bindings.
+
 `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on SM107 (compute capability 10.7, NVIDIA Rubin) GPUs for NVFP4 and MXFP4 expert checkpoints. MXFP4 weights are used as stored and run with MXFP8 activations, whatever activation scheme the checkpoint declares. ModelOpt NVFP4 and the MXFP4 experts of DeepSeek-V4.1 are validated; other checkpoints, for example compressed-tensors, have not yet been tested on SM107. It is never selected automatically.
 
 Requirements:
@@ -175,6 +183,13 @@ Behavior:
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
 - Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
 - Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
+
+For NVFP4 experts on SM107, vLLM builds the kernel with `knobs="cache"`: FlashInfer takes the
+offline tuner's winner for the layer's configuration from
+`FLASHINFER_MOE_EP_KNOB_CACHE` (default
+`~/.cache/flashinfer/moe_ep_knob_cache.json`), else its built-in SM107
+heuristic. To tune, run `python -m flashinfer.moe_ep.tune` and give every rank
+the resulting cache. MXFP4 experts retain FlashInfer's default knob selection.
 
 ## Multi-Node Deployment
 

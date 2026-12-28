@@ -54,6 +54,12 @@ Explicit activation overrides and backend choices take precedence. For example,
 emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
 requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
 
+## Selecting NVFP4 MoE Backends
+
+For the opt-in `--moe-backend flashinfer_prims_ts` expert GEMMs on Blackwell
+and Vera Rubin, including compilation and autotuning behavior, see
+[NVFP4 MoE with FlashInfer Prims-TS](nvfp4_moe.md).
+
 ## Hadamard Input Transforms (QuIP)
 
 Compressed-tensors NVFP4 checkpoints with a QuIP-style Hadamard input transform (`transform_config` with `type: hadamard` and `head_dim` of 16, 32, 64, or 128) run on the Humming backend by default on compute capability 10.0 and newer. The Hadamard is fused with input quantization, and the activation dtype declared by the checkpoint is used, with no fallback to 16-bit activations.

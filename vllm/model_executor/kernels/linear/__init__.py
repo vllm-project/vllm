@@ -51,6 +51,7 @@ from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferFp8DeepGemmDynamicBlockLinearKernel,
     FlashInferFp8LinearKernel,
+    FlashInferMxfp8DeepGemmBlockLinearKernel,
     FlashInferTrtllmFp8BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.humming import (
@@ -429,6 +430,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
 ] = {
     PlatformEnum.CUDA: [
         FlashInferFp8DeepGemmDynamicBlockLinearKernel,
+        FlashInferMxfp8DeepGemmBlockLinearKernel,
         DeepGemmFp8BlockLinearKernel,
         FlashInferTrtllmFp8BlockLinearKernel,
         CutlassFp8BlockLinearKernel,
@@ -1451,6 +1453,7 @@ __all__ = [
     "_KernelT",
     "DeepGemmFp8BlockLinearKernel",
     "FlashInferFp8DeepGemmDynamicBlockLinearKernel",
+    "FlashInferMxfp8DeepGemmBlockLinearKernel",
     "FlashInferTrtllmFp8BlockLinearKernel",
     "B12xFp8BlockLinearKernel",
     "B12xTensorFp8LinearKernel",
