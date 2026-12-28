@@ -444,12 +444,14 @@ def stage_reduce_slice(c, task, reduce=True):
         frows = fused.get("rows", list(range(c["d"].tp)))
         nred = len(frows)
         fdense, fpoll = fused.get("dense"), fused["poll"]
+        fdense_err = fused.get("dense_err")
 
         def poll_fused():
             if fdense is None:
                 return fpoll(rspecs + mspecs, nred + MIX // 2, True)
             return dense_poll(
-                [(fdense, dense_pair(src, t, s, col), 2) for src in frows]
+                [(fdense, dense_pair(src, t, s, col), 2) for src in frows],
+                err=fdense_err,
             ) + fpoll(mspecs, MIX // 2)
 
         rspecs = [(fused["red"], attn_region_pair(src, t, s, col), 2) for src in frows]

@@ -2649,6 +2649,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         if const_expr(key.dense_ffn(True)):
             dense = par + dense_shift(tp, ep)
             fused["dense"] = preg(B["sym"] + dense, dense_bytes(tp), "ffn")
+            fused["dense_err"] = preg(B["sym"], dense_err_offset(tp), "err")
             fused["rows"] = [tp] if key.two_stage else list(range(tp))
         _k1_body(
             nkey,
