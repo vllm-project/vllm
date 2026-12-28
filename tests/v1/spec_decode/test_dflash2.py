@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
@@ -589,18 +590,19 @@ def test_draft_scales_embedding_rows(monkeypatch, model_name, nested):
 
 
 @pytest.mark.skip_global_cleanup
-def test_beam_draft_reads_top_level_embedding_scale(monkeypatch):
-    """The ROCm Beam draft reads `input_embedding_scale` itself."""
+@pytest.mark.parametrize("vendor", ["amd", "nvidia"])
+def test_beam_draft_scales_embedding_rows(monkeypatch, vendor):
+    """The Beam drafts read `input_embedding_scale` themselves."""
     from vllm.config import set_current_vllm_config
-    from vllm.models.beam.amd.dflash2 import DFlash2BeamModel
 
+    beam_dflash2 = importlib.import_module(f"vllm.models.beam.{vendor}.dflash2")
     hf_config = _dflash2_hf_config(None, None, 5)
     hf_config.num_hidden_layers = 0
     hf_config.dflash_config["target_layer_ids"] = [0]
     hf_config.input_embedding_scale = 4.0
     vllm_config = _draft_vllm_config(monkeypatch, hf_config)
     with set_current_vllm_config(vllm_config):
-        model = DFlash2BeamModel(vllm_config=vllm_config)
+        model = beam_dflash2.DFlash2BeamModel(vllm_config=vllm_config)
     weight = torch.nn.init.normal_(model.embed_tokens.weight)
     input_ids = torch.arange(hf_config.vocab_size)
 

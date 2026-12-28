@@ -331,6 +331,12 @@ class DFlash2BeamModel(nn.Module):
         self.config = config
         draft_config = config.dflash_config
         params_dtype = vllm_config.model_config.dtype
+        self.input_embedding_scale = float(
+            draft_config.get(
+                "input_embedding_scale",
+                getattr(config, "input_embedding_scale", 1.0),
+            )
+        )
 
         # Replaced by the target's embedding when the speculator loads the draft.
         self.embed_tokens = VocabParallelEmbedding(
@@ -376,7 +382,10 @@ class DFlash2BeamModel(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        embeds = self.embed_tokens(input_ids)
+        if self.input_embedding_scale != 1.0:
+            embeds = embeds * self.input_embedding_scale
+        return embeds
 
     def build_context_kv_weights(self) -> None:
         """Stack every layer's K/V projection and K-norm weight.
