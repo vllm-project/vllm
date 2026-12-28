@@ -121,6 +121,27 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
+    warm_prefill_reserve_tokens: int = Field(default=0, ge=0)
+    """Token budget reserved per step from multi-step running chunked prefills
+    for queued short or warm (prefix-cached) prefills. 0 (the default) disables
+    reservation and preserves standard scheduling behavior.
+
+    When nonzero alongside chunked prefill, an in-progress prefill that cannot
+    finish in the current step yields up to this many tokens so queued short
+    requests can complete in the same step instead of waiting behind multi-step
+    prefills. If no queued request fits during a reserved slice, a short
+    cooldown restores full `max_num_batched_tokens` utilization. Must be
+    strictly smaller than `max_num_batched_tokens` when nonzero, and is ignored
+    when chunked prefill is disabled."""
+
+    warm_prefill_max_skips: int = Field(default=4, ge=0)
+    """Maximum consecutive steps a waiting long prefill may be skipped in favor
+    of shorter queued requests during a `warm_prefill_reserve_tokens` slice
+    before it is admitted unconditionally. Bounds waiting-request delay to
+    prevent starvation under continuous short-request traffic. Set to 0 to
+    disable skipping waiting long prefills. Only applies when
+    `warm_prefill_reserve_tokens > 0`."""
+
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Lower bound on the per-step prefill token limit for pipeline parallelism.
     vLLM computes the limit by dividing the uncached prefill backlog by the
@@ -382,6 +403,8 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "warm_prefill_reserve_tokens",
+            "warm_prefill_max_skips",
             "pp_microbatch_min_tokens",
             "enable_prefill_progress",
             "max_num_queued_reqs",
@@ -417,6 +440,7 @@ class SchedulerConfig:
             self.disable_chunked_mm_input = True
             self.enable_chunked_prefill = False
             self.long_prefill_token_threshold = 0
+            self.warm_prefill_reserve_tokens = 0
             logger.info(
                 "Encoder-decoder models do not support chunked prefill nor"
                 " prefix caching; disabling both."
@@ -436,6 +460,27 @@ class SchedulerConfig:
             raise ValueError(
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
+            )
+
+        effective_max_tokens = (
+            self.max_num_scheduled_tokens
+            if self.max_num_scheduled_tokens is not None
+            else self.max_num_batched_tokens
+        )
+        if (
+            self.warm_prefill_reserve_tokens > 0
+            and self.warm_prefill_reserve_tokens >= effective_max_tokens
+        ):
+            raise ValueError(
+                "warm_prefill_reserve_tokens "
+                f"({self.warm_prefill_reserve_tokens}) must be smaller than "
+                f"max_num_batched_tokens ({self.max_num_batched_tokens})"
+                + (
+                    f" and max_num_scheduled_tokens ({self.max_num_scheduled_tokens})"
+                    if self.max_num_scheduled_tokens is not None
+                    else ""
+                )
+                + "."
             )
 
         self.verify_max_model_len(max_model_len)
