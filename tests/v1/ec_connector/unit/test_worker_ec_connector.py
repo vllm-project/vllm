@@ -116,7 +116,7 @@ def test_async_worker_publishes_only_final_outputs(direct):
         source: torch.Tensor | None = None
         output: torch.Tensor | None = None
 
-    class MemoryLoader(ECAsyncLoadWorker[str, MemoryLoad]):
+    class MemoryLoader(ECAsyncLoadWorker):
         def prepare_load(self, spec, device):
             if spec == "rejected":
                 return None

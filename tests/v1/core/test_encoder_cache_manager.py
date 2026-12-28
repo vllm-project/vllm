@@ -843,6 +843,92 @@ def test_late_load_completion_does_not_restore_cancelled_request(reset):
     assert manager.num_freeable_slots == 4
 
 
+def test_default_load_selection_defers_existence_checks_to_worker():
+    """Worker-confirmed hits/misses share reservations and do not retry misses."""
+    import threading
+    import time
+
+    from tests.v1.core.utils import create_requests
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+        ECAsyncLoadWorker,
+    )
+
+    owner, peer = create_requests(
+        num_requests=2,
+        num_tokens=8,
+        mm_hashes_list=[["a", "missing"], ["a"]],
+        mm_positions=[
+            [PlaceholderRange(0, 2), PlaceholderRange(2, 2)],
+            [PlaceholderRange(0, 2)],
+        ],
+    )
+    manager = EncoderCacheManager(4)
+    coordinator = ECAsyncLoadScheduler()
+    coordinator.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    coordinator.bind_encoder_cache_reservation(manager.reserve_loads)
+    values = {"a": torch.arange(4).reshape(2, 2)}
+    entered, finish = threading.Event(), threading.Event()
+    reads = []
+    caller = threading.get_ident()
+
+    class MemoryWorker(ECAsyncLoadWorker):
+        def prepare_load(self, spec, device):
+            return spec
+
+        def load(self, load):
+            reads.append((load, threading.get_ident()))
+            entered.set()
+            assert finish.wait(5)
+            return load in values
+
+        def get_output(self, load):
+            return load, values[load]
+
+        def drain_load(self, load):
+            return None
+
+    worker = MemoryWorker()
+    cache = {}
+    try:
+        assert not coordinator.prepare(owner, [0, 1])
+        assert not coordinator.prepare(peer, [], blocked_input_id=0)
+        assert not reads and manager.num_free_slots == 0
+        assert manager.get_cached_num_encoder_embeds(owner, 0) is None
+        jobs = coordinator.take_loads()
+        assert {job.identifier for job in jobs} == {"a", "missing"}
+        for job in jobs:
+            worker.submit(job.load_id, job.identifier, "cpu")
+        assert entered.wait(5)
+        assert worker.progress(cache) == ({}, set())
+        finish.set()
+        results = {}
+        deadline = time.monotonic() + 5
+        while len(results) < len(jobs):
+            assert time.monotonic() < deadline
+            failed, ready = worker.progress(cache)
+            results.update(failed)
+            results.update(dict.fromkeys(ready, True))
+        assert {job.identifier: results[job.load_id] for job in jobs} == {
+            "a": True,
+            "missing": False,
+        }
+        assert sorted(key for key, _ in reads) == ["a", "missing"]
+        assert all(thread != caller for _, thread in reads)
+        assert coordinator.complete(results) == {"a"}
+        assert set(cache) == {"a"} and torch.equal(cache["a"], values["a"])
+        assert manager.num_free_slots == 2
+        assert manager.get_cached_num_encoder_embeds(peer, 0) == 2
+        assert coordinator.prepare(owner, [0, 1])
+        assert not coordinator.take_loads()
+        manager.free(owner)
+        manager.free(peer)
+        assert manager.num_freeable_slots == 4
+    finally:
+        finish.set()
+        worker.shutdown()
+
+
 @pytest.fixture
 def generic_async_connector(tmp_path):
     from tests.config_utils import create_test_vllm_config
@@ -877,7 +963,7 @@ def generic_async_connector(tmp_path):
             ]
             return super().prepare(request, selected, blocked_input_id)
 
-        def lookup(self, identifiers):
+        def select_loads(self, identifiers):
             self.queries.append(set(identifiers))
             return set(identifiers) & self.hits & self.eligible
 

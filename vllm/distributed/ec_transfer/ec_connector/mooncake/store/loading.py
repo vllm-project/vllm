@@ -72,7 +72,7 @@ class StoreLoadScheduler(ECAsyncLoadScheduler):
                 key: spec for key, spec in self._specs.items() if key in self._entries
             }
 
-    def lookup(self, identifiers: list[str]) -> set[str]:
+    def select_loads(self, identifiers: list[str]) -> set[str]:
         expected = {key: self._specs[key] for key in identifiers}
         return {
             key
@@ -121,7 +121,7 @@ class _StoreLoad:
     copy: EmbeddingStoreCopy | None = None
 
 
-class StoreLoadWorker(ECAsyncLoadWorker[StoreLoadSpec, _StoreLoad]):
+class StoreLoadWorker(ECAsyncLoadWorker):
     """Read into Mooncake staging, then materialize a usable device output."""
 
     def __init__(

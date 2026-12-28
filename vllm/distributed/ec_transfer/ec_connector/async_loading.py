@@ -8,16 +8,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     import torch
 
     from vllm.distributed.ec_transfer.ec_connector.base import EncoderCacheReservation
     from vllm.v1.request import Request
-
-Spec = TypeVar("Spec")
-Load = TypeVar("Load")
 
 
 @dataclass
@@ -30,10 +27,10 @@ class ECAsyncLoad:
     dispatched: bool = False
 
 
-class ECAsyncLoadScheduler(ABC):
+class ECAsyncLoadScheduler:
     """Share pending loads and settle Manager reservations at safe completion.
 
-    Connectors select eligible hits and dispatch admitted loads through their
+    Connectors select load candidates and dispatch admitted loads through their
     own worker metadata. Report True only when the
     GPU output is usable, or False after a failed transfer has safely stopped.
     """
@@ -45,9 +42,9 @@ class ECAsyncLoadScheduler(ABC):
         self._query: Callable[[Request, int], int | None] = lambda request, i: None
         self._reserve: EncoderCacheReservation | None = None
 
-    @abstractmethod
-    def lookup(self, identifiers: list[str]) -> set[str]:
-        """Return loadable hits; connectors own input eligibility and metadata."""
+    def select_loads(self, identifiers: list[str]) -> set[str]:
+        """Select attempts without I/O; override to filter before reservation."""
+        return set(identifiers)
 
     def bind_encoder_cache_query(
         self, query: Callable[[Request, int], int | None]
@@ -82,8 +79,8 @@ class ECAsyncLoadScheduler(ABC):
             key for key in inputs if key not in tried and key not in self._entries
         ]
         if candidates:
-            hits = self.lookup(candidates)
-            tried.update(set(candidates) - hits)
+            selected = self.select_loads(candidates)
+            tried.update(set(candidates) - selected)
         shared = inputs.keys() & self._entries.keys()
         for key in shared:
             entry = self._entries[key]
@@ -168,7 +165,7 @@ class ECAsyncLoadScheduler(ABC):
         self._tried.clear()
 
 
-class ECAsyncLoadWorker(Generic[Spec, Load], ABC):
+class ECAsyncLoadWorker(ABC):
     """Run connector loads in the background and publish only usable outputs.
 
     Only load() runs on a background thread. Preparation, output polling and
@@ -182,28 +179,26 @@ class ECAsyncLoadWorker(Generic[Spec, Load], ABC):
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix=thread_name_prefix
         )
-        self._loads: dict[str, tuple[Load | None, Future[bool]]] = {}
+        self._loads: dict[str, tuple[Any, Future[bool]]] = {}
         self._closed = False
 
     @abstractmethod
-    def prepare_load(self, spec: Spec, device: torch.device | str) -> Load | None:
+    def prepare_load(self, spec: Any, device: torch.device | str) -> Any:
         """Prepare connector-owned state or return None for safe rejection."""
 
     @abstractmethod
-    def load(self, load: Load) -> bool:
+    def load(self, load: Any) -> bool:
         """Execute background work; True allows polling, False is safe failure."""
 
     @abstractmethod
-    def get_output(
-        self, load: Load
-    ) -> tuple[str, torch.Tensor] | Literal[False] | None:
+    def get_output(self, load: Any) -> tuple[str, torch.Tensor] | Literal[False] | None:
         """Advance without waiting: return usable output, safe failure, or pending."""
 
     @abstractmethod
-    def drain_load(self, load: Load) -> None:
+    def drain_load(self, load: Any) -> None:
         """Wait for issued transfers to stop at a paused dispatch boundary."""
 
-    def submit(self, load_id: str, spec: Spec, device: torch.device | str) -> None:
+    def submit(self, load_id: str, spec: Any, device: torch.device | str) -> None:
         if self._closed:
             raise RuntimeError("EC loader is closed")
         if load_id in self._loads:
