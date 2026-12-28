@@ -34,6 +34,27 @@ To measure throughput, benchmark your workload with `vllm bench serve`.
 
 It's often advantageous to exploit the inherent parallelism of experts by using a separate parallelism strategy for the expert layers. vLLM supports large-scale deployment combining Data Parallel attention with Expert or Tensor Parallel MoE layers. For more information, see [Data Parallel Deployment](data_parallel_deployment.md).
 
+### Shard the attention output projection
+
+On DeepSeek V2, V3, V3.2, V4 and V4.1, `-tp.o_proj` sets the total
+number of weight shards for the attention output projection. The default
+is the model's TP size. To reduce resident weight memory, use
+`TP × PCP × D`, where D divides the data-parallel size. For example,
+with `-tp 2 -pcp 2 -dp 4`, use `-tp.o_proj 4` for PCP alone or
+`-tp.o_proj 8` to share with two DP replicas. This leaves attention heads
+and the KV cache unchanged. V4 and V4.1 split the same whole groups in
+`wo_a` and `wo_b`, so the shard count must divide `o_groups`.
+
+Prefill gathers TP-local weights asynchronously during attention. If one
+DP peer in a sharing group prefills, the entire group uses this path.
+Decode with replicated rows reduces partial outputs. Request-sharded PCP
+gathers rows and reduce-scatters outputs. Cross-DP decode uses all-to-all
+to send each input slice to its weight owner, then reduce-scatter to
+return rows to their owners. The normal TP reduction remains separate.
+
+Cross-DP sharding requires synchronized MoE workers. Extended sharding
+requires fixed ranks and does not support LoRA or microbatching.
+
 ## Single-node deployment
 
 vLLM supports distributed tensor-parallel and pipeline-parallel inference and serving. The implementation includes [Megatron-LM's tensor parallel algorithm](https://arxiv.org/pdf/1909.08053.pdf).

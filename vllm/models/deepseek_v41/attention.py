@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -494,7 +495,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             prefix=f"{prefix}.wo_a",
         )
         self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_a.bmm_batch_size = self.wo_a.n_local_groups
         self._o_proj_block_size = (
             32 if getattr(self.wo_a, "weight_block_size", None) == [1, 32] else 128
         )
@@ -505,7 +506,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            parallel_group=ParallelGroup.O_PROJ,
         )
+        if self.wo_b.o_projection is not None:
+            self.wo_b.o_projection.wo_a = self.wo_a
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
         self.gemm_rs: GemmRsAr | None = None
@@ -791,6 +795,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
+        projection = self.wo_b.o_projection
+        if projection is not None:
+            projection.prefetch(self.wo_b)
         self._prepare_and_attn(
             hidden_states,
             qr,
@@ -801,6 +808,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             positions,
             attn_out,
         )
+        if projection is not None:
+            return self.wo_a.project_shards(self, attn_out, positions)
         return self._o_proj(attn_out, positions)
 
     def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
@@ -862,6 +871,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         # The layer owns the reduction under sequence parallel.
         assert not self.wo_b.reduce_results
+        if self.wo_b.o_projection is not None:
+            # The decoder performs the deferred TP reduction after projection.
+            return
         gemm_rs = get_gemm_rs_ar()
         if gemm_rs.can_run(self.wo_b):
             self.gemm_rs = gemm_rs

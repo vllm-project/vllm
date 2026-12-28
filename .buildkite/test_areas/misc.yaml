@@ -453,6 +453,7 @@ steps:
   depends_on:
     - image-build-cpu
   source_file_dependencies:
+    - tests/distributed/test_o_proj_tp.py
     - vllm/config/
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
@@ -478,6 +479,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     # split the test to avoid interference
+    - pytest -v -s tests/distributed/test_o_proj_tp.py
     - pytest -v -s -m 'cpu_test' tests/v1/core
     - pytest -v -s tests/v1/structured_output
     - pytest -v -s tests/v1/test_serial_utils.py

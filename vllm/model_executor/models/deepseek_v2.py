@@ -204,6 +204,8 @@ class DeepseekAttention(nn.Module):
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
+            prefix=f"{prefix}.o_proj",
+            parallel_group=ParallelGroup.O_PROJ,
             reduce_results=reduce_results,
             quant_config=quant_config,
         )
@@ -244,6 +246,8 @@ class DeepseekAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
+        if self.o_proj.o_projection is not None:
+            self.o_proj.o_projection.prefetch(self.o_proj)
         attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
@@ -546,6 +550,7 @@ class DeepseekV2Attention(nn.Module):
             reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            parallel_group=ParallelGroup.O_PROJ,
         )
         if config.rope_parameters["rope_type"] != "default":
             config.rope_parameters["rope_type"] = (
@@ -635,6 +640,8 @@ class DeepseekV2Attention(nn.Module):
         v = torch.nn.functional.pad(
             v, [0, self.qk_head_dim - self.v_head_dim], value=0
         ).view(-1, self.num_local_heads * self.qk_head_dim)
+        if self.o_proj.o_projection is not None:
+            self.o_proj.o_projection.prefetch(self.o_proj)
         attn_output = self.attn(q, k, v)
         attn_output = attn_output.view(-1, self.num_local_heads, self.qk_head_dim)[
             ..., : self.v_head_dim
@@ -1046,6 +1053,7 @@ class DeepseekV2MLAAttention(nn.Module):
             reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            parallel_group=ParallelGroup.O_PROJ,
         )
 
         if config.rope_parameters["rope_type"] != "default":

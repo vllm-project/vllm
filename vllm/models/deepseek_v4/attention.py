@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -283,7 +284,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             prefix=f"{prefix}.wo_a",
         )
         self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_a.bmm_batch_size = self.wo_a.n_local_groups
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
             self.hidden_size,
@@ -291,7 +292,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            parallel_group=ParallelGroup.O_PROJ,
         )
+        if self.wo_b.o_projection is not None:
+            self.wo_b.o_projection.wo_a = self.wo_a
 
         # Initialize rotary embedding before the indexer/compressor consume it.
         self.rotary_emb = build_deepseek_v4_rope(
@@ -489,6 +493,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
+        projection = self.wo_b.o_projection
+        if projection is not None:
+            projection.prefetch(self.wo_b)
         self._prepare_and_attn(
             hidden_states,
             qr,
@@ -502,6 +509,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         if isinstance(attn_out, torch.Tensor):
             attn_out = attn_out[:, : self.n_local_heads, :]
+        if projection is not None:
+            return self.wo_a.project_shards(self, attn_out, positions)
         return self._o_proj(attn_out, positions)
 
     def _alloc_attn_out(

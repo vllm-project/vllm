@@ -261,6 +261,9 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
         from .specialized_decode.ampere.attention import DeepseekV41AmpereAttention
 
         return DeepseekV41AmpereAttention
+    pc = vllm_config.parallel_config
+    # Mega attention consumes a complete TP-local wo_a.
+    extended_o = pc.o_proj_tp_size > pc.tensor_parallel_size
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         if backend not in (
             None,
@@ -294,7 +297,7 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
         # from its fused quantized output. LoRA wraps that layer after model
         # construction, so use the split-KV path whose grouped projection
         # explicitly applies the adapter delta.
-        if vllm_config.lora_config is not None:
+        if vllm_config.lora_config is not None or extended_o:
             return DeepseekV4FlashMLAAttention
         return DeepseekV4MegaAttnAttention
     if backend in (
@@ -312,8 +315,10 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     # implementation itself stores. It declines topologies it cannot serve
     # (non-SM100, TP that leaves fewer than WV_GROUP_SIZE heads per wo_a
     # group, a build without the kernel), which then fall through to FlashMLA.
-    if vllm_config.lora_config is None and DeepseekV4MegaAttnAttention.is_available_for(
-        vllm_config
+    if (
+        not extended_o
+        and vllm_config.lora_config is None
+        and DeepseekV4MegaAttnAttention.is_available_for(vllm_config)
     ):
         return DeepseekV4MegaAttnAttention
     return DeepseekV4FlashMLAAttention
@@ -1849,6 +1854,12 @@ class DeepseekV41LLMForCausalLM(
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
+        pc = vllm_config.parallel_config
+        if (
+            self.specialized_decode_config is not None
+            and pc.o_proj_tp_size > pc.tensor_parallel_size
+        ):
+            raise ValueError("Specialized decode requires a TP-local O projection.")
         self.specialized_decode: SpecializedDecode | None = None
         # SM80 records the metadata builds of FULL decode steps.
         self.records_decode_metadata = records_decode_metadata(vllm_config)
