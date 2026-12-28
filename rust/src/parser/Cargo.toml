@@ -11,8 +11,9 @@ test-util = []
 auto_impl.workspace = true
 easy-ext.workspace = true
 educe.workspace = true
-regex-automata.workspace = true
-regex-syntax.workspace = true
+pcre2.workspace = true
+rand.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -27,9 +28,6 @@ xgrammar-structural-tag.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 expect-test.workspace = true
-futures.workspace = true
-openai-protocol.workspace = true
-tool-parser.workspace = true
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
 
 [[bench]]

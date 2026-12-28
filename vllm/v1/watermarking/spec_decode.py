@@ -13,7 +13,11 @@ from vllm.v1.watermarking.watermarker import (
     SupportsSpeculativeDecoding,
     Watermarker,
 )
-from vllm.v1.worker.gpu.sample.watermark import draft_watermarking_mask
+from vllm.v1.worker.gpu.sample.watermark import (
+    draft_philox_candidate_sample,
+    draft_watermarking_mask,
+)
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 
 
@@ -78,7 +82,11 @@ class DraftWatermarker:
         if steps.ndim == 0:
             steps = steps.expand(num_rows)
         state = self.state
-        enabled = state.enabled[:num_rows] & (request_temperatures != 0)
+        enabled = (
+            state.enabled[:num_rows]
+            & (request_temperatures != 0)
+            & (contexts >= 0).all(dim=-1)
+        )
         if state.deduplicate_contexts == "none":
             return steps, enabled
         assert state.all_token_ids is not None
@@ -222,10 +230,56 @@ class DraftWatermarker:
             )
         return sampled.view(-1)
 
+    def sample_candidates(
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seed: torch.Tensor,
+        sample_pos: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        realized_scores: torch.Tensor,
+        use_fp64: bool = False,
+    ) -> None:
+        state = self.state
+        draft_philox_candidate_sample(
+            scores,
+            candidate_ids,
+            state.contexts,
+            _philox_key(self.watermarker),
+            expanded_idx_mapping=idx_mapping,
+            temperatures=temperature,
+            seeds=seed,
+            positions=sample_pos - 1,
+            enabled=state.enabled,
+            draft_tokens=draft_tokens,
+            realized_scores=realized_scores,
+            use_fp64=use_fp64,
+            prior_contexts=state.prior_contexts,
+            all_token_ids=state.all_token_ids,
+            prompt_lens=state.prompt_lens,
+            total_lens=state.total_lens,
+            deduplicate=state.deduplicate_contexts != "none",
+            max_history=state.deduplicate_contexts_max_history,
+            include_prompt=state.deduplicate_contexts == "all",
+        )
+
 
 def create_speculative_target_watermarker(watermarker: Watermarker) -> Watermarker:
     if isinstance(watermarker, SupportsSpeculativeDecoding):
         return watermarker.target_watermarker
+    return watermarker
+
+
+def create_sampler_watermarker(
+    watermarker: Watermarker, draft_sample_method: str | None
+) -> Watermarker:
+    """Probabilistic drafts carry their own watermark, so the sampler keeps only
+    the target role. Greedy drafts are verified against the sampler's own
+    sample, which therefore keeps the full algorithm."""
+    if draft_sample_method == "probabilistic":
+        return create_speculative_target_watermarker(watermarker)
     return watermarker
 
 
@@ -251,8 +305,9 @@ def create_speculative_draft_watermarker(
         return None
     raise ValueError(
         f"The {type(watermarker).__name__} watermarking algorithm does not support "
-        "speculative decoding. Set allow_target_only_watermarking=true to "
-        "leave draft tokens unwatermarked."
+        "speculative decoding with probabilistic drafts. Use "
+        "draft_sample_method='greedy', or set allow_target_only_watermarking=true "
+        "to leave draft tokens unwatermarked."
     )
 
 
@@ -293,7 +348,7 @@ def speculative_target_watermark_key(
 
 def watermarked_rejection_sample(
     target_logits: torch.Tensor,
-    draft_logits: torch.Tensor | None,
+    draft_logits_cache: DraftLogitsCache | None,
     draft_sampled: torch.Tensor,
     cu_num_logits: torch.Tensor,
     pos: torch.Tensor,
@@ -313,7 +368,7 @@ def watermarked_rejection_sample(
     assert contexts.shape == (target_logits.shape[0], watermarker.context_width)
     return rejection_sample(
         target_logits,
-        draft_logits,
+        draft_logits_cache,
         draft_sampled,
         cu_num_logits,
         pos,

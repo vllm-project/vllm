@@ -12,12 +12,13 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.parameter import (
     GroupQuantScaleParameter,
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import move_parameter, replace_parameter
 
 logger = init_logger(__name__)
 
@@ -28,7 +29,9 @@ __all__ = ["CompressedTensorsW4A4Fp4"]
 class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
     def __init__(self, use_a16: bool = False):
         self.use_a16 = use_a16
-        self.kernel = init_nvfp4_linear_kernel(use_a16=use_a16)
+        self.kernel = init_nvfp4_linear_kernel(
+            activation_quant_key=None if use_a16 else kNvfp4Dynamic
+        )
         self.group_size = 16
 
     @classmethod
@@ -94,8 +97,7 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Rename CT checkpoint names to standardized names
-        layer.weight = layer.weight_packed
-        del layer.weight_packed
+        move_parameter(layer, "weight_packed", "weight")
 
         # Check for mismatched weight global scales
         if torch.unique(layer.weight_global_scale).numel() != 1:

@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for the V2 GPU model runner's EC connector wrapper."""
+"""Unit tests for the GPU model runner's EC connector wrapper."""
 
+import threading
+import time
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
+from vllm.distributed.ec_transfer.ec_connector.async_loading import ECAsyncLoadWorker
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
 )
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
-from vllm.v1.worker.ec_connector_model_runner_mixin import (
-    ECConnectorModelRunnerMixin,
-)
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR, ActiveECConnector
 
 pytestmark = pytest.mark.cpu_test
@@ -86,26 +88,6 @@ def test_connector_stats_are_reported_on_context_exit():
     assert output.ec_connector_stats is CONNECTOR_STATS
 
 
-def test_v1_producer_receives_existing_encoder_cache():
-    encoder_cache = {"mm_cached": None}
-    fake = MagicMock(spec=ECConnectorBase)
-    fake.is_producer = True
-    fake.is_consumer = False
-    fake.get_finished.return_value = (None, None)
-
-    module = "vllm.v1.worker.ec_connector_model_runner_mixin"
-    with (
-        patch(f"{module}.has_ec_transfer", return_value=True),
-        patch(f"{module}.get_ec_transfer", return_value=fake),
-        ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
-            _scheduler_output(), encoder_cache
-        ),
-    ):
-        pass
-
-    assert fake.start_save_caches.call_args.kwargs["encoder_cache"] is encoder_cache
-
-
 def test_no_forward_reports_without_running_the_model():
     connector, _ = _connector()
 
@@ -116,3 +98,126 @@ def test_no_forward_reports_without_running_the_model():
 
     empty = NO_OP_EC_CONNECTOR.no_forward(_scheduler_output())
     assert empty is EMPTY_MODEL_RUNNER_OUTPUT
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "staged"])
+def test_async_worker_publishes_only_final_outputs(direct):
+    """Direct writes and staged copies share async execution and safe publication."""
+    entered, finish, copied = threading.Event(), threading.Event(), threading.Event()
+    caller = threading.get_ident()
+    reads, copies, drains, polled = [], [], [], set()
+    targets = {}
+    value = torch.arange(4).reshape(2, 2)
+
+    @dataclass
+    class MemoryLoad:
+        spec: str
+        device: torch.device | str
+        source: torch.Tensor | None = None
+        output: torch.Tensor | None = None
+
+    class MemoryLoader(ECAsyncLoadWorker):
+        def prepare_load(self, spec, device):
+            if spec == "rejected":
+                return None
+            task = MemoryLoad(spec, device)
+            if direct:
+                task.output = targets[spec] = torch.empty_like(value, device=device)
+            return task
+
+        def load(self, load, device):
+            reads.append((load.spec, threading.get_ident()))
+            entered.set()
+            assert finish.wait(5)
+            if load.spec == "missing":
+                return False
+            if direct:
+                load.output.copy_(value)
+            else:
+                load.source = value.clone()
+            return True
+
+        def poll_load(self, load, result):
+            assert threading.get_ident() == caller
+            if load.output is None:
+                copies.append(load.spec)
+                load.output = targets[load.spec] = load.source.to(
+                    load.device, copy=True
+                )
+            polled.add(load.spec)
+            if not copied.is_set():
+                return None
+            if load.spec == "late-failure":
+                return False
+            return load.spec, load.output
+
+        def drain_load(self, load, result):
+            if load.output is not None:
+                drains.append(load.output)
+                assert copied.wait(5)
+
+    loader = MemoryLoader()
+    cache, published = {}, []
+
+    def on_loaded(tensor, identifier):
+        assert threading.get_ident() == caller
+        published.append(identifier)
+        assert torch.equal(tensor, value)
+
+    def progress_until(condition):
+        deadline = time.monotonic() + 5
+        results, completed = {}, set()
+        while not condition(results, completed):
+            assert time.monotonic() < deadline
+            read_results, copy_done = loader.progress(cache, on_loaded)
+            results.update(read_results)
+            completed.update(copy_done)
+        return results, completed
+
+    try:
+        loader.submit("0", "a", "cpu")
+        assert entered.wait(5)
+        loader.submit("0", "a", "cpu")
+        assert loader.progress(cache, on_loaded) == ({}, set())
+        loader.submit("1", "missing", "cpu")
+        loader.submit("rejected", "rejected", "cpu")
+        finish.set()
+        results, completed = progress_until(
+            lambda results, _: (
+                "1" in results and "rejected" in results and "a" in polled
+            )
+        )
+        assert results == {"1": False, "rejected": False} and not completed
+        assert copies == ([] if direct else ["a"]) and not cache and not published
+        assert sorted(spec for spec, _ in reads) == ["a", "missing"]
+        assert all(thread != caller for _, thread in reads)
+
+        copied.set()
+        assert loader.progress(cache, on_loaded) == ({}, {"0"})
+        assert cache["a"] is targets["a"]
+        assert torch.equal(cache["a"], value) and published == ["a"]
+        assert loader.progress(cache, on_loaded) == ({}, set())
+
+        loader.submit("failed", "late-failure", "cpu")
+        assert progress_until(lambda results, _: "failed" in results) == (
+            {"failed": False},
+            set(),
+        )
+        assert set(cache) == {"a"} and published == ["a"]
+
+        copied.clear()
+        loader.submit("2", "b", "cpu")
+        assert progress_until(lambda *_: "b" in polled) == ({}, set())
+        assert copies == ([] if direct else ["a", "late-failure", "b"])
+        assert "b" not in cache
+        copied.set()
+        loader.reset()
+        assert len(drains) == 1 and torch.equal(drains[0], value)
+        assert loader.progress(cache, on_loaded) == ({}, set())
+        assert "b" not in cache and published == ["a"]
+    finally:
+        finish.set()
+        copied.set()
+        loader.shutdown()
+    with pytest.raises(RuntimeError, match="closed"):
+        loader.submit("3", "c", "cpu")

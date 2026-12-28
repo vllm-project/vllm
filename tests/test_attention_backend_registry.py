@@ -20,7 +20,7 @@ class CustomAttentionImpl(AttentionImpl):
     """Mock custom attention implementation for testing."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        pass
 
     def forward(self, *args, **kwargs):
         """Mock forward pass."""
@@ -48,7 +48,7 @@ class CustomMambaAttentionImpl(AttentionImpl):
     """Mock custom mamba attention implementation for testing."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        pass
 
     def forward(self, *args, **kwargs):
         """Mock forward pass."""
@@ -88,10 +88,6 @@ class StringDecoratorAttentionBackend(AttentionBackend):
     def get_builder_cls():
         return None
 
-    @staticmethod
-    def get_required_kv_cache_layout():
-        return None
-
 
 class StringDecoratorMambaBackend(AttentionBackend):
     """Mock mamba backend defined at module level so get_class() can
@@ -109,10 +105,6 @@ class StringDecoratorMambaBackend(AttentionBackend):
     def get_builder_cls():
         return None
 
-    @staticmethod
-    def get_required_kv_cache_layout():
-        return None
-
 
 def test_custom_attention_backend_requires_dcp_opt_in():
     """A new implementation remains usable without implicitly opting into DCP."""
@@ -128,6 +120,21 @@ def test_custom_attention_backend_requires_dcp_opt_in():
     kwargs["use_dcp"] = True
     assert CustomAttentionBackend.validate_configuration(**kwargs) == [
         "DCP not supported"
+    ]
+
+
+def test_custom_attention_backend_requires_hisparse_opt_in():
+    """Backends without a HiSparse path must not be selected with HiSparse."""
+    config = AttentionSelectorConfig(
+        head_size=64,
+        dtype=torch.float16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        use_hisparse=True,
+    )
+    kwargs = dict(device_capability=DeviceCapability(9, 0), **config._asdict())
+    assert CustomAttentionBackend.validate_configuration(**kwargs) == [
+        "HiSparse not supported"
     ]
 
 

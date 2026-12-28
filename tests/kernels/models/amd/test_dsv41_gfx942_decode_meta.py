@@ -29,13 +29,13 @@ MAX_SEQS = 128
 TOPK = 512
 
 
-def _swa_case(g, max_rows):
-    """A random decode batch. It mixes short sequences, sequences at 128k,
-    padded tokens with slot -1, a replay start inside the window, null blocks
-    (block 0) and block sizes 64 and 128. Returns None when the batch has more
-    rows than the fused launch takes."""
+def _swa_case(g, max_rows, max_reqs=5):
+    """A random decode batch of up to max_reqs requests. It mixes short
+    sequences, sequences at 128k, padded tokens with slot -1, a replay start
+    inside the window, null blocks (block 0) and block sizes 64 and 128.
+    Returns None when the batch has more than max_rows rows."""
     block_size = (64, 128)[int(torch.randint(0, 2, (1,), generator=g))]
-    num_reqs = int(torch.randint(1, 6, (1,), generator=g))
+    num_reqs = int(torch.randint(1, max_reqs + 1, (1,), generator=g))
     q_len = (1, 6)[int(torch.randint(0, 2, (1,), generator=g))]
     lens = []
     for _ in range(num_reqs):
@@ -84,6 +84,7 @@ def _swa_buffers(width, noncausal):
         lens=torch.full((MAX_TOKENS,), 5, dtype=torch.int32, device="cuda"),
         ragged=torch.empty(MAX_TOKENS * width, dtype=torch.int32, device="cuda"),
         indptr=torch.empty(MAX_TOKENS + 1, dtype=torch.int32, device="cuda"),
+        counts=torch.empty(MAX_TOKENS, dtype=torch.int32, device="cuda"),
     )
 
 
@@ -138,7 +139,12 @@ def _swa_old_ops(c, b):
 
 
 @pytest.mark.parametrize("noncausal", [False, True])
-def test_swa_decode_meta_matches_vllm_ops(noncausal):
+@pytest.mark.parametrize(
+    "max_reqs, cases",
+    # one program (up to ONE_PROGRAM_ROWS rows) and the two launches
+    [(5, 300), (MAX_SEQS, 40)],
+)
+def test_swa_decode_meta_matches_vllm_ops(noncausal, max_reqs, cases):
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
@@ -147,8 +153,8 @@ def test_swa_decode_meta_matches_vllm_ops(noncausal):
     width = get_dspark_swa_index_width(WINDOW, 5) if noncausal else WINDOW
     g = torch.Generator().manual_seed(1234)
     failed, done = [], 0
-    while done < 300:
-        c = _swa_case(g, swa_decode_meta.MAX_ROWS)
+    while done < cases:
+        c = _swa_case(g, MAX_TOKENS, max_reqs)
         if c is None:
             continue
         done += 1
@@ -173,6 +179,7 @@ def test_swa_decode_meta_matches_vllm_ops(noncausal):
             b["lens"],
             b["ragged"],
             b["indptr"],
+            b["counts"],
             c["query_start_loc"],
             c["seq_lens"],
             c["token_to_req"],
@@ -256,3 +263,32 @@ def test_topk_pack_matches_vllm():
         if bad:
             failed.append((i, case[0].shape[0], bad))
     assert not failed, f"batches that differ (case, rows, outputs): {failed}"
+
+
+@pytest.mark.parametrize("rows", [1024, 2048])
+def test_topk_pack_from_row_lens_matches_vllm(rows):
+    from vllm.models.deepseek_v41.amd import rocm
+
+    g = torch.Generator().manual_seed(rows)
+    block_size = 64
+    row_lens = torch.randint(0, 2 * TOPK, (rows,), generator=g, dtype=torch.int32)
+    topk = torch.randint(0, 2 * TOPK, (rows, TOPK), generator=g, dtype=torch.int32)
+    topk[torch.arange(TOPK) >= row_lens[:, None]] = -1
+    block_table = torch.randint(
+        0, 300000, (rows, 2 * TOPK // block_size), generator=g, dtype=torch.int32
+    )
+    case = (
+        topk.cuda(),
+        torch.arange(rows, dtype=torch.int32).cuda(),
+        block_table.cuda(),
+        block_size,
+        (torch.rand(rows, generator=g) > 0.15).cuda(),
+    )
+    ref = rocm._compute_global_topk_ragged_indices_and_indptr_old(*case)
+    out = rocm.compute_global_topk_ragged_indices_and_indptr(
+        *case, row_lens=row_lens.cuda()
+    )
+    nnz = int(ref[1][-1])
+    assert torch.equal(out[2], ref[2])
+    assert torch.equal(out[1], ref[1])
+    assert torch.equal(out[0][:nnz], ref[0][:nnz])

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Small-batch routed experts: ``ClusterExpertsTP16`` (TP16 B1/B2, six-CTA split-K
-clusters exchanging quantized hidden rows) and ``ClusterExpertsTP8`` (TP8 B1, one
+"""Small-batch routed experts: `ClusterExpertsTP16` (TP16 B1/B2, six-CTA split-K
+clusters exchanging quantized hidden rows) and `ClusterExpertsTP8` (TP8 B1, one
 six-CTA cluster per routing slot)."""
 
 from typing import Any
@@ -34,7 +34,6 @@ from ...common.primitives import (
     prefetch_map,
     published,
     release_tmem,
-    require_zero_tmem,
     shared_address,
     situ,
     smem_desc,
@@ -197,7 +196,6 @@ class ClusterExpertsTP16(_ClusterExperts):
                     wait(empty.iterator + slot, ((n // 6) - 1) % 2)
                     self.issue(sm, maps, s13, s2, full, n, e0, e1, rank, tile0, tiles)
         elif warp == 1:
-            require_zero_tmem(tmem)
             adesc = smem_desc(sm.iterator, True)
             sfa = smem_desc(sm.iterator + self.off_sfa, False)
             xdesc = smem_desc(sm.iterator + self.off_x, True)
@@ -205,7 +203,7 @@ class ClusterExpertsTP16(_ClusterExperts):
             wait_tmem(xall.iterator)
             with cute.arch.elect_one():
                 for n in cutlass.range_constexpr(14):
-                    copy_scale(self.col_xsf + n * 4, xsf + n * 8)
+                    copy_scale(tmem + self.col_xsf + n * 4, xsf + n * 8)
             cute.arch.sync_warp()
             for t in cutlass.range(self.batch, unroll=1):
                 for n in cutlass.range_constexpr(7):
@@ -213,11 +211,13 @@ class ClusterExpertsTP16(_ClusterExperts):
                     slot = (t + n) % 6
                     wait_tmem(full.iterator + slot, (g // 6) % 2)
                     with cute.arch.elect_one():
-                        col = self.col_sfa + 8 * slot
+                        col = tmem + self.col_sfa + 8 * slot
                         copy_scale(col, sfa + 64 * slot)
                         copy_scale(col + 4, sfa + 64 * slot + 32)
-                        d, a, b = 8 * t, adesc + 2048 * slot, xdesc + 128 * n
-                        mma_steps(d, a, b, col, self.col_xsf + 8 * n, n != 0, False)
+                        d, a, b = tmem + 8 * t, adesc + 2048 * slot, xdesc + 128 * n
+                        mma_steps(
+                            d, a, b, col, tmem + self.col_xsf + 8 * n, n != 0, False
+                        )
                         commit_asm(empty.iterator + slot)
                         if cutlass.const_expr(n == 6):
                             commit_asm(acc1.iterator + t)
@@ -230,7 +230,7 @@ class ClusterExpertsTP16(_ClusterExperts):
                 hsf = smem_desc(sm.iterator + self.off_hsf + t * 1152, False)
                 with cute.arch.elect_one():
                     for k in cutlass.range_constexpr(6):
-                        copy_scale(self.col_hsf + 24 * t + 4 * k, hsf + k * 8)
+                        copy_scale(tmem + self.col_hsf + 24 * t + 4 * k, hsf + k * 8)
                 cute.arch.sync_warp()
                 for i in cutlass.range_constexpr(5):
                     if i < tiles:
@@ -238,11 +238,14 @@ class ClusterExpertsTP16(_ClusterExperts):
                         slot = g % 6
                         wait_tmem(full.iterator + slot, (g // 6) % 2)
                         with cute.arch.elect_one():
-                            col = self.col_sfa + 8 * slot
+                            col = tmem + self.col_sfa + 8 * slot
                             copy_scale(col, sfa + 64 * slot)
                             copy_scale(col + 4, sfa + 64 * slot + 32)
-                            d, a = self.col_acc2 + 8 * (5 * t + i), adesc + 2048 * slot
-                            mma_steps(d, a, hdesc, col, self.col_hsf + 24 * t, 0, True)
+                            d = tmem + self.col_acc2 + 8 * (5 * t + i)
+                            a = adesc + 2048 * slot
+                            mma_steps(
+                                d, a, hdesc, col, tmem + self.col_hsf + 24 * t, 0, True
+                            )
                             commit_asm(empty.iterator + slot)
                             commit_asm(acc2.iterator + 5 * t + i)
                         cute.arch.sync_warp()
@@ -512,7 +515,7 @@ class ClusterExpertsTP8(_ClusterExperts):
                 if lane == 0:
                     maxima[ew] = amax
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
-                sb = mx_exponent(max(amax, maxima[ew ^ 1]), True)
+                sb = mx_exponent(max(amax, maxima[ew ^ 1]))
                 if up:
                     byte = fp8_bits(hidden * mx_rescale(sb))
                     sm[self.off_stage + ew * 16 + local] = byte
@@ -522,8 +525,8 @@ class ClusterExpertsTP8(_ClusterExperts):
                     words = load_words(src, count=4, shared=True)
                     kc = 4 * rank + ew
                     offset = self.off_h + (kc // 8) * 1024 + (kc % 8) * 16
-                    sw = Uint32(mx_exponent(max(maxima[0], maxima[1]), True))
-                    sw |= Uint32(mx_exponent(max(maxima[2], maxima[3]), True)) << 8
+                    sw = Uint32(mx_exponent(max(maxima[0], maxima[1])))
+                    sw |= Uint32(mx_exponent(max(maxima[2], maxima[3]))) << 8
                     for peer in range(6):
                         dst = sm.iterator + cute.assume(offset, divby=16)
                         store_async_dsmem(dst, words, hbar, peer)

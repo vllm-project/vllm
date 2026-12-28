@@ -19,6 +19,11 @@ class _SpecConfig:
     def use_dspark(self) -> bool:
         return self._dspark
 
+    @property
+    def uses_separate_workspace_lane(self) -> bool:
+        # Only DSpark drafts in a separate workspace lane.
+        return self._dspark
+
 
 class _VllmConfig:
     def __init__(self, spec_config: _SpecConfig | None) -> None:
@@ -26,21 +31,19 @@ class _VllmConfig:
 
 
 @pytest.mark.parametrize(
-    ("use_v2_model_runner", "spec_config", "expected"),
+    ("spec_config", "expected"),
     [
-        (True, _SpecConfig(True), 2),
-        (False, _SpecConfig(True), 1),
-        (True, _SpecConfig(False), 1),
-        (True, None, 1),
+        (_SpecConfig(True), 2),
+        (_SpecConfig(False), 1),
+        (None, 1),
     ],
 )
 def test_workspace_lane_count_is_dspark_only(
-    use_v2_model_runner: bool,
     spec_config: _SpecConfig | None,
     expected: int,
 ) -> None:
     config = cast(VllmConfig, _VllmConfig(spec_config))
-    assert _num_workspace_lanes(config, use_v2_model_runner) == expected
+    assert _num_workspace_lanes(config) == expected
 
 
 def test_workspace_lanes_do_not_alias_and_restore_context(monkeypatch) -> None:
@@ -187,3 +190,94 @@ def test_persistent_tensor_preserves_contents_and_rejects_changes() -> None:
     assert manager.get_persistent("locks", (8,), torch.int32) is first
     with pytest.raises(AssertionError, match="was not allocated during warmup"):
         manager.get_persistent("new", (8,), torch.int32)
+
+
+def test_retained_span_survives_small_scratch_at_the_tail(monkeypatch) -> None:
+    """The retained span sits at the workspace end, so head-sized scratch
+    requests leave its bytes intact and the next same-key call reports so."""
+    monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: 0)
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    (full,) = manager.get_simultaneous(((4096,), torch.uint8))
+
+    span, intact = manager.get_retained("kv", (256,), torch.int32)
+    assert not intact
+    assert span.data_ptr() == full.data_ptr() + 4096 - 1024
+    span.copy_(torch.arange(256, dtype=torch.int32))
+
+    (head,) = manager.get_simultaneous(((3072,), torch.uint8))
+    head.fill_(7)
+    again, intact = manager.get_retained("kv", (256,), torch.int32)
+    assert intact
+    assert again.data_ptr() == span.data_ptr()
+    assert torch.equal(again, torch.arange(256, dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "disturb",
+    ["scratch_overlap", "other_key", "other_size", "reallocation"],
+)
+def test_retained_span_reports_disturbance(monkeypatch, disturb: str) -> None:
+    monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: 0)
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    manager.get_simultaneous(((4096,), torch.uint8))
+    manager.get_retained("kv", (256,), torch.int32)
+
+    if disturb == "scratch_overlap":
+        # One byte past the head of the span is enough.
+        manager.get_simultaneous(((3073,), torch.uint8))
+    elif disturb == "other_key":
+        manager.get_retained("other", (256,), torch.int32)
+    elif disturb == "other_size":
+        manager.get_retained("kv", (128,), torch.int32)
+    else:
+        manager.get_simultaneous(((8192,), torch.uint8))
+
+    _, intact = manager.get_retained("kv", (256,), torch.int32)
+    assert not intact
+    # The call itself re-arms the span.
+    _, intact = manager.get_retained("kv", (256,), torch.int32)
+    assert intact
+
+
+def test_retained_span_is_per_slot(monkeypatch) -> None:
+    monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: 0)
+    manager = workspace.WorkspaceManager(torch.device("cpu"), num_lanes=2)
+    manager.get_simultaneous(((4096,), torch.uint8))
+    manager.get_retained("kv", (256,), torch.int32)
+    with workspace.use_workspace_lane(1):
+        # Another lane's scratch and span requests do not touch lane 0.
+        manager.get_simultaneous(((4096,), torch.uint8))
+        _, intact = manager.get_retained("kv", (256,), torch.int32)
+        assert not intact
+    _, intact = manager.get_retained("kv", (256,), torch.int32)
+    assert intact
+
+
+def test_profile_reservation_covers_microbatches_per_lane(monkeypatch):
+    """Every slot fits after locking without growing lanes or shrinking peers."""
+    active_ubatch = 0
+    monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: active_ubatch)
+    manager = workspace.WorkspaceManager(
+        torch.device("cpu"), num_ubatches=2, num_lanes=2
+    )
+    manager.get_simultaneous(((512,), torch.uint8))
+    with workspace.use_workspace_lane(1):
+        manager.get_simultaneous(((256,), torch.uint8))
+    active_ubatch = 1
+    (larger_peer,) = manager.get_simultaneous(((1024,), torch.uint8))
+    larger_peer.fill_(17)
+
+    manager.reserve_ubatch_workspaces(lane=0)
+    manager.reserve_ubatch_workspaces(lane=1)
+    manager.lock()
+
+    for ubatch, lane_sizes in enumerate(((512, 256), (1024, 256))):
+        active_ubatch = ubatch
+        for lane, capacity in enumerate(lane_sizes):
+            with workspace.use_workspace_lane(lane):
+                (buffer,) = manager.get_simultaneous(((capacity,), torch.uint8))
+                if ubatch == 1 and lane == 0:
+                    assert buffer.data_ptr() == larger_peer.data_ptr()
+                    assert torch.all(buffer == 17)
+                with pytest.raises(AssertionError, match="Workspace is locked"):
+                    manager.get_simultaneous(((capacity + 1,), torch.uint8))

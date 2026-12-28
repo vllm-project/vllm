@@ -9,6 +9,10 @@ import vllm.envs as envs
 from vllm.distributed.device_communicators.all_reduce_utils import (
     SYMM_MEM_ALL_REDUCE_MAX_SIZES,
 )
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -20,6 +24,37 @@ except ImportError:
     symm_mem_available = False
 
 logger = init_logger(__name__)
+
+
+def uses_nccl_symm_mem_backend(device: torch.device) -> bool:
+    """Whether this process selected PyTorch's NCCL symmetric-memory backend.
+
+    That backend rendezvouses through a group's NCCL communicator, so callers
+    must name an NCCL process group rather than a Gloo one.
+    """
+    if not symm_mem_available or device.type != "cuda":
+        return False
+    get_backend = getattr(torch_symm_mem, "get_backend", None)
+    return get_backend is not None and get_backend(device) == "NCCL"
+
+
+def select_nccl_symm_mem_backend() -> None:
+    """Select PyTorch's NCCL symmetric-memory backend for this process.
+
+    The backend is process-wide, so this must run before any symmetric memory
+    is allocated. vLLM's symmetric-memory users then rendezvous on the NCCL
+    device group (see `uses_nccl_symm_mem_backend`).
+    """
+    if not symm_mem_available:
+        raise RuntimeError("PyTorch symmetric memory is not available.")
+    try:
+        torch_symm_mem.set_backend("NCCL")
+    except RuntimeError as error:
+        raise RuntimeError(
+            "Cannot select PyTorch's NCCL symmetric-memory backend: another "
+            "backend is already in use in this process."
+        ) from error
+    logger.info_once("Using PyTorch's NCCL symmetric-memory backend.")
 
 
 class SymmMemCommunicator:
@@ -37,7 +72,10 @@ class SymmMemCommunicator:
         # add options for testing
         force_multimem: bool | None = None,
         max_size_override: int | None = None,
+        symm_mem_group: ProcessGroup | None = None,
     ):
+        """`group` is the CPU group; `symm_mem_group`, when given, is the
+        group to rendezvous on (the NCCL group under the NCCL backend)."""
         self.disabled = True
 
         if not symm_mem_available:
@@ -54,6 +92,7 @@ class SymmMemCommunicator:
         self.dtype = torch.bfloat16
         self.device = device
         self.group = group
+        self.symm_mem_group = symm_mem_group or group
         self.world_size = dist.get_world_size(self.group)
         capability = current_platform.get_device_capability()
         if capability is None:
@@ -77,6 +116,15 @@ class SymmMemCommunicator:
                 self.world_size,
             )
             return
+        if (
+            get_symmetric_memory_topology(self.group)
+            is SymmetricMemoryTopology.UNSUPPORTED
+        ):
+            logger.warning(
+                "SymmMemCommunicator: the multi-node group does not share an "
+                "NVLink fabric. Communicator is not available."
+            )
+            return
         # Use override max_size if provided, otherwise use default
         if max_size_override is not None:
             self.max_size = max_size_override
@@ -94,7 +142,9 @@ class SymmMemCommunicator:
                 device=self.device,
                 dtype=self.dtype,
             )
-            handle = torch_symm_mem.rendezvous(self.buffer, self.group.group_name)
+            handle = torch_symm_mem.rendezvous(
+                self.buffer, self.symm_mem_group.group_name
+            )
         except RuntimeError as e:
             logger.warning_once(
                 "SymmMemCommunicator: symmetric memory initialization failed: %s "
@@ -146,11 +196,68 @@ class SymmMemCommunicator:
 
         if use_multimem:
             torch.ops.symm_mem.multimem_all_reduce_(
-                self.buffer[: inp.numel()], "sum", self.group.group_name
+                self.buffer[: inp.numel()], "sum", self.symm_mem_group.group_name
             )
         else:
             torch.ops.symm_mem.two_shot_all_reduce_(
-                self.buffer[: inp.numel()], "sum", self.group.group_name
+                self.buffer[: inp.numel()], "sum", self.symm_mem_group.group_name
             )
         out.copy_(self.buffer[: inp.numel()].view(out.shape))
         return out
+
+
+class SymmMemAllGather:
+    """All-gather through a symmetric memory buffer with PyTorch's multimem kernel.
+
+    The collective is a single kernel that synchronizes the ranks on the buffer's
+    signal pads, so it can be captured where NCCL cannot: NCCL's default graph
+    mixing adds event record and wait nodes, which the body of a CUDA graph
+    conditional node may not hold. Creating one is collective over `group` and
+    needs multicast support.
+    """
+
+    def __init__(self, group: ProcessGroup, device: torch.device, max_bytes: int):
+        if not symm_mem_available:
+            raise RuntimeError("SymmMemAllGather needs PyTorch symmetric memory.")
+        self.group_name = group.group_name
+        self.world_size = dist.get_world_size(group)
+        self.max_bytes = max_bytes
+        self.buffer = torch_symm_mem.empty(max_bytes, dtype=torch.uint8, device=device)
+        handle = torch_symm_mem.rendezvous(self.buffer, self.group_name)
+        if handle.multicast_ptr == 0:
+            raise RuntimeError(
+                "SymmMemAllGather needs symmetric memory multicast, which this "
+                "platform does not support."
+            )
+
+    def all_gather(self, inp: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        """Every rank's `inp`, concatenated along `dim` in rank order."""
+        if dim < 0:
+            dim += inp.dim()
+        inp = inp.contiguous()
+        # The kernel's vector width (up to 16 bytes) follows the output's
+        # alignment, not the input's.
+        if inp.data_ptr() % 16 or inp.nbytes % 16:
+            raise RuntimeError(
+                "SymmMemAllGather: the input's address and size must be multiples "
+                "of 16 bytes."
+            )
+        nbytes = inp.nbytes * self.world_size
+        if nbytes > self.max_bytes:
+            raise RuntimeError(
+                f"SymmMemAllGather: gathering {nbytes} bytes exceeds its "
+                f"{self.max_bytes}-byte buffer."
+            )
+        gathered = (
+            self.buffer[:nbytes]
+            .view(inp.dtype)
+            .view(self.world_size * inp.shape[0], *inp.shape[1:])
+        )
+        torch.ops.symm_mem.multimem_all_gather_out(inp, self.group_name, gathered)
+        # Copy out of the buffer, which the next all-gather overwrites.
+        by_rank = gathered.view(self.world_size, *inp.shape).movedim(0, dim)
+        out = torch.empty(by_rank.shape, dtype=inp.dtype, device=inp.device)
+        out.copy_(by_rank)
+        return out.view(
+            *inp.shape[:dim], self.world_size * inp.shape[dim], *inp.shape[dim + 1 :]
+        )

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! MuseSpark1x Omni model spec: NaViT vision (image + video) and raw-waveform
-//! audio on the MuseSpark1x stack.
+//! Muse Spark Omni model spec: NaViT vision (image + video) and raw-waveform
+//! audio on the Muse Spark stack.
 //!
 //! Mirrors vLLM `models/muse_spark/common/processor.py`
-//! (`MuseSpark1xOmniMultiModalProcessor`):
+//! (`MuseSparkOmniMultiModalProcessor`):
 //!
 //! - Placeholders are the vocabulary tokens `<|patch|>`, `<|video|>`, `<|audio|>`;
 //!   structural/embedding token ids are resolved from the tokenizer vocabulary
@@ -32,13 +32,14 @@ use llm_multimodal::registry::{
     ModelMetadata, ModelProcessorSpec, ModelRegistryError, RegistryResult,
 };
 use llm_multimodal::{
-    AudioPreProcessor, EncoderFieldLayouts, FieldLayout, FrameSampling, Modality,
+    AudioPreProcessor, EncoderFieldLayouts, FieldLayout, FrameSampling, MediaItemInfo, Modality,
     ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, TokenId,
     VisionPreProcessor,
 };
 
 use self::audio::MuseSparkAudioProcessor;
 use self::processor::MuseSparkVisionProcessor;
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod audio;
 mod processor;
@@ -137,10 +138,31 @@ impl MuseSparkSpec {
             .collect())
     }
 
+    fn sample_fps(config: &PreProcessorConfig) -> f64 {
+        config
+            .get_extra::<f64>("fps")
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .unwrap_or(processor::DEFAULT_SAMPLING_FPS)
+    }
+
+    /// The time of sampled frame `frame` in the source video, or of an evenly
+    /// spaced frame when the source states no rate.
+    fn frame_seconds(media: Option<&MediaItemInfo>, frame: usize, sample_fps: f64) -> f64 {
+        media
+            .and_then(|item| item.video_sampling.as_ref())
+            .filter(|sampling| sampling.source_fps.is_finite() && sampling.source_fps > 0.0)
+            .and_then(|sampling| {
+                Some(*sampling.frame_indices.get(frame)? as f64 / sampling.source_fps)
+            })
+            .unwrap_or(frame as f64 / sample_fps)
+    }
+
     fn video_replacements(
         &self,
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        config: &PreProcessorConfig,
     ) -> RegistryResult<Vec<PromptReplacement>> {
         let vid_start = metadata.token_id(VID_START_TOKEN)?;
         let vid_end = metadata.token_id(VID_END_TOKEN)?;
@@ -149,18 +171,9 @@ impl MuseSparkSpec {
 
         let num_clips = Self::int_1d(preprocessed, "video_clip_num_clips")?;
         let patches_per_clip = Self::int_1d(preprocessed, "video_clip_patches_per_clip")?;
-        // Per-clip first-frame timestamps, matching the reference's
-        // `float(frames_indices[i]) / fps` rounding. The processor synthesizes
-        // them as `i / sampling_fps` on a uniform 2 fps grid, so all values
-        // are multiples of 0.5 and exactly representable in f32.
-        let clip_timestamps = match preprocessed.model_specific.get("video_clip_timestamps") {
-            Some(ModelSpecificValue::FloatVec(timestamps)) => timestamps,
-            _ => {
-                return Err(ModelRegistryError::MissingConfigField {
-                    field: "video_clip_timestamps".to_string(),
-                });
-            }
-        };
+        let frames_per_clip =
+            config.temporal_patch_size.unwrap_or(processor::DEFAULT_PATCH_TEMPORAL);
+        let sample_fps = Self::sample_fps(config);
 
         if num_clips.len() != patches_per_clip.len() {
             return Err(ModelRegistryError::MissingConfigField {
@@ -172,14 +185,10 @@ impl MuseSparkSpec {
         num_clips
             .iter()
             .zip(patches_per_clip)
-            .map(|(&clips, &patches)| {
+            .enumerate()
+            .map(|(item, (&clips, &patches))| {
                 let clips = usize::try_from(clips).unwrap_or(0);
                 let patches = usize::try_from(patches).unwrap_or(0);
-                if clip_timestamps.len() < clips {
-                    return Err(ModelRegistryError::MissingConfigField {
-                        field: "video_clip_timestamps".to_string(),
-                    });
-                }
 
                 // Per clip: timestamp text tokens followed by patches_per_clip
                 // <|video|> tokens, joined by <|vid_frame_separator|>:
@@ -187,10 +196,12 @@ impl MuseSparkSpec {
                 //   <|vid_frame_separator|> Time: X.XXs <|video|>*M ...
                 // <|vid_end|>
                 let mut tokens = vec![vid_start];
-                for (clip, &seconds) in clip_timestamps.iter().enumerate().take(clips) {
+                for clip in 0..clips {
                     if clip > 0 {
                         tokens.push(vid_separator);
                     }
+                    let seconds =
+                        Self::frame_seconds(media.get(item), clip * frames_per_clip, sample_fps);
                     // No trailing newline, matching training.
                     tokens.extend(Self::encode_text(metadata, &format!("Time: {seconds:.2}s")));
                     tokens.extend(std::iter::repeat_n(video, patches));
@@ -290,17 +301,12 @@ impl ModelProcessorSpec for MuseSparkSpec {
 
     /// The reference video processor's `fps`: clips arrive pre-sampled by the
     /// media connector at this rate.
-    fn default_video_sample_fps(&self) -> Option<f32> {
-        Some(processor::DEFAULT_SAMPLING_FPS as f32)
+    fn default_video_sample_fps(&self) -> Option<f64> {
+        Some(processor::DEFAULT_SAMPLING_FPS)
     }
 
-    fn default_video_sample_fps_with(&self, config: Option<&PreProcessorConfig>) -> Option<f32> {
-        Some(
-            config
-                .and_then(|config| config.get_extra::<f32>("fps"))
-                .filter(|fps| fps.is_finite() && *fps > 0.0)
-                .unwrap_or(processor::DEFAULT_SAMPLING_FPS as f32),
-        )
+    fn default_video_sample_fps_with(&self, config: &PreProcessorConfig) -> Option<f64> {
+        Some(Self::sample_fps(config))
     }
 
     /// The reference video processor's `sample_frames`: `trunc(duration x
@@ -313,14 +319,14 @@ impl ModelProcessorSpec for MuseSparkSpec {
         }
     }
 
-    fn video_frame_sampling_with(&self, config: Option<&PreProcessorConfig>) -> FrameSampling {
+    fn video_frame_sampling_with(&self, config: &PreProcessorConfig) -> FrameSampling {
         FrameSampling::TemporalGroups {
             frame_factor: config
-                .and_then(|config| config.temporal_patch_size)
+                .temporal_patch_size
                 .unwrap_or(processor::DEFAULT_PATCH_TEMPORAL)
                 .max(1),
             max_frames: config
-                .and_then(|config| config.get_extra::<usize>("num_frames"))
+                .get_extra::<usize>("num_frames")
                 .filter(|frames| *frames > 0)
                 .unwrap_or(processor::DEFAULT_NUM_FRAMES_PER_VIDEO),
         }
@@ -351,9 +357,26 @@ impl ModelProcessorSpec for MuseSparkSpec {
         preprocessed: &PreprocessedEncoderInputs,
         modality: Modality,
     ) -> RegistryResult<Vec<PromptReplacement>> {
+        self.prompt_replacements_with_media(
+            metadata,
+            preprocessed,
+            modality,
+            &[],
+            &PreProcessorConfig::default(),
+        )
+    }
+
+    fn prompt_replacements_with_media(
+        &self,
+        metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        modality: Modality,
+        media: &[MediaItemInfo],
+        config: &PreProcessorConfig,
+    ) -> RegistryResult<Vec<PromptReplacement>> {
         match modality {
             Modality::Image => self.image_replacements(metadata, preprocessed),
-            Modality::Video => self.video_replacements(metadata, preprocessed),
+            Modality::Video => self.video_replacements(metadata, preprocessed, media, config),
             Modality::Audio => self.audio_replacements(metadata, preprocessed),
             Modality::ImageEmbeds => Err(self.unsupported(modality)),
         }
@@ -413,7 +436,6 @@ impl ModelProcessorSpec for MuseSparkSpec {
                 "video_patch_counts",
                 "video_clip_num_clips",
                 "video_clip_patches_per_clip",
-                "video_clip_timestamps",
             ],
             Modality::Audio => &["audio_sample_counts", "audio_token_counts"],
             Modality::ImageEmbeds => &[],
@@ -426,11 +448,11 @@ impl ModelProcessorSpec for MuseSparkSpec {
 mod tests {
     use serde_json::json;
 
-    use super::super::{lookup_spec, test_helpers::*};
+    use super::super::test_helpers::*;
     use super::*;
     use llm_multimodal::{ImageSize, ModelSpecificValue};
 
-    // Token IDs from the Muse-Spark-1.2 checkpoint's `tokenizer_config.json`.
+    // Token IDs from the Muse Spark Open checkpoint's `tokenizer_config.json`.
     fn muse_spark_tokenizer() -> TestTokenizer {
         TestTokenizer::new(&[
             (AUDIO_TOKEN, 200038),
@@ -471,7 +493,7 @@ mod tests {
 
         let config = json!({"model_type": "unknown"});
         let id_metadata = ModelMetadata {
-            model_id: "example/Muse-Spark-1x-Omni",
+            model_id: "example/Muse-Spark-Omni",
             ..metadata(&tokenizer, &config)
         };
         let spec = lookup_spec(&id_metadata).unwrap();
@@ -551,8 +573,8 @@ mod tests {
         let metadata = metadata(&tokenizer, &config);
         let spec = lookup_spec(&metadata).unwrap();
 
-        // Two clips of 8 patches each, clip timestamps 0.0s and 1.0s
-        // (the test tokenizer encodes text to zero tokens).
+        // Two clips of 8 patches each (the test tokenizer encodes text to
+        // zero tokens).
         let mut preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(56, 112)], &[16]);
         preprocessed.model_specific.extend([
             (
@@ -562,10 +584,6 @@ mod tests {
             (
                 "video_clip_patches_per_clip".to_string(),
                 ModelSpecificValue::int_1d(vec![8]),
-            ),
-            (
-                "video_clip_timestamps".to_string(),
-                ModelSpecificValue::FloatVec(vec![0.0, 1.0]),
             ),
         ]);
 
@@ -579,6 +597,64 @@ mod tests {
         expected.extend(std::iter::repeat_n(200091, 8));
         expected.push(200083);
         assert_eq!(replacements[0].tokens, expected);
+    }
+
+    /// The checkpoint's processor stamps a clip with its first frame's time in
+    /// the source, not with a multiple of the sampling interval.
+    #[tokio::test]
+    async fn video_clips_are_stamped_with_their_source_time() {
+        use std::sync::Arc;
+
+        use llm_multimodal::{VideoClip, VideoSamplingInfo, VideoSource};
+        use vllm_engine_core_client::protocol::dtype::ModelDtype;
+
+        let info = crate::multimodal::tests::muse_spark_info();
+        let stamps = async |sampling| {
+            let clip = VideoClip::new_with_sample_fps(
+                vec![image::DynamicImage::new_rgb8(56, 56); 4],
+                bytes::Bytes::new(),
+                VideoSource::InlineBytes,
+                "<hash>".to_string(),
+                2.0,
+            )
+            .with_sampling(sampling);
+            let (replacement, _) = info
+                .preprocess_video_item(
+                    info.video.as_ref().unwrap(),
+                    Arc::new(clip),
+                    "<hash>".to_string(),
+                    ModelDtype::Float32,
+                )
+                .await
+                .unwrap();
+            let ids: Vec<u32> = replacement.tokens.iter().map(|&token| token as u32).collect();
+            let text = info.context.tokenizer().decode(&ids, false).unwrap();
+            text.replace(VIDEO_TOKEN, "")
+        };
+
+        // The four frames taken from 60 frames at 24 fps.
+        let sampling = VideoSamplingInfo {
+            source_fps: 24.0,
+            frame_indices: vec![0, 19, 39, 59],
+        };
+        expect_test::expect![
+            "<|vid_start|>Time: 0.00s<|vid_frame_separator|>Time: 1.62s<|vid_end|>"
+        ]
+        .assert_eq(&stamps(Some(sampling)).await);
+        // 27 / 120 is just above 0.225, but would round down as an f32.
+        let sampling = VideoSamplingInfo {
+            source_fps: 120.0,
+            frame_indices: vec![0, 13, 27, 40],
+        };
+        expect_test::expect![
+            "<|vid_start|>Time: 0.00s<|vid_frame_separator|>Time: 0.23s<|vid_end|>"
+        ]
+        .assert_eq(&stamps(Some(sampling)).await);
+        // A source without a rate: evenly spaced frames.
+        expect_test::expect![
+            "<|vid_start|>Time: 0.00s<|vid_frame_separator|>Time: 1.00s<|vid_end|>"
+        ]
+        .assert_eq(&stamps(None).await);
     }
 
     #[test]
@@ -600,7 +676,7 @@ mod tests {
         assert!(
             MuseSparkSpec
                 .keep_on_cpu_keys_for(Modality::Video)
-                .contains(&"video_clip_timestamps".to_string())
+                .contains(&"video_clip_num_clips".to_string())
         );
         assert_eq!(
             MuseSparkSpec.encoder_input_key_for(Modality::Image).as_deref(),
@@ -630,11 +706,11 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            MuseSparkSpec.default_video_sample_fps_with(Some(&config)),
+            MuseSparkSpec.default_video_sample_fps_with(&config),
             Some(1.0)
         );
         assert_eq!(
-            MuseSparkSpec.video_frame_sampling_with(Some(&config)),
+            MuseSparkSpec.video_frame_sampling_with(&config),
             FrameSampling::TemporalGroups {
                 frame_factor: 4,
                 max_frames: 64
