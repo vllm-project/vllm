@@ -208,6 +208,8 @@ class P2PSession:
             self._pending_registration is not None
             or self._client.has_active_loads
             or self._client.has_pending_results
+            or self._server.has_pending_fetches
+            or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
 
@@ -320,6 +322,10 @@ class P2PSession:
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
 
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
+
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
 
@@ -377,7 +383,7 @@ class P2PSession:
                 self.peer_id,
                 envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
             )
-            self._mark_dead("handshake timed out")
+            self._disconnect("handshake timed out")
 
         loads = self._client.collect_results()
         stores = self._server.collect_results()
@@ -653,8 +659,8 @@ class P2PSession:
 
     def _on_connect(self, msg: dict) -> None:
         # Validation failures here mean an incompatible or malicious peer.
-        # Mark the connection dead so the manager reaps the session;
-        # don't call add_remote_peer or send connect_ack.
+        # Disconnect so the manager reaps the session and the peer learns at
+        # once; don't call add_remote_peer or send connect_ack.
         if self._send_ready or self._pending_registration is not None:
             # Either the handshake completed (we hold the peer's ack) or a
             # registration for this peer is already in flight. A second
@@ -705,7 +711,7 @@ class P2PSession:
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
-            self._mark_dead(f"rejected peer connect: {exc}")
+            self._disconnect(f"rejected peer connect: {exc}")
             return
 
         # ConnectAckMsg is deferred to _poll_registration once the

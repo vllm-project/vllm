@@ -12,6 +12,7 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
+fs-err.workspace = true
 futures.workspace = true
 hf-hub.workspace = true
 image.workspace = true
