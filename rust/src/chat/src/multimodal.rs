@@ -169,7 +169,7 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
-    mm_encoder_max_patches_per_chunk: Option<usize>,
+    mm_encoder_max_input_size: Option<usize>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -843,13 +843,14 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
-            mm_encoder_max_patches_per_chunk: None,
+            mm_encoder_max_input_size: None,
         }))
     }
 
-    /// Configure the native patch budget for temporal video chunking.
-    pub fn with_mm_encoder_max_patches_per_chunk(mut self, max_patches: Option<usize>) -> Self {
-        self.mm_encoder_max_patches_per_chunk = max_patches;
+    /// Maximum pre-merge encoder input length per micro-batch
+    /// (e.g., raw ViT patches `T * H * W` or audio frames).
+    pub fn with_mm_encoder_max_input_size(mut self, max_input_size: Option<usize>) -> Self {
+        self.mm_encoder_max_input_size = max_input_size;
         self
     }
 

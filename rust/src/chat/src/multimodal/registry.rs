@@ -103,7 +103,7 @@ impl MultimodalRegistry {
     }
 
     /// Register how a model's preprocessed `modality` item splits into chunks
-    /// under `--mm-encoder-max-patches-per-chunk`.
+    /// under `--mm-encoder-max-input-size`.
     pub(crate) fn set_chunk_spec(
         &mut self,
         model_type: &str,

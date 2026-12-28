@@ -687,15 +687,13 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         return self._processor_pixel_budget(processor.video_processor, mm_kwargs)[1]
 
     def get_mm_max_tokens_per_chunk(
-        self, modality: str, max_patches_per_chunk: int
+        self, modality: str, max_input_size: int
     ) -> int | None:
         mm_config = self.ctx.get_mm_config()
         if modality != "video" or mm_config.is_multimodal_pruning_enabled():
             return None
         vision_config = self.get_hf_config().vision_config
-        max_chunk_tokens = max(
-            1, max_patches_per_chunk // vision_config.spatial_merge_size**2
-        )
+        max_chunk_tokens = max(1, max_input_size // vision_config.spatial_merge_size**2)
         video_limit = mm_config.limit_per_prompt.get("video")
         if video_limit and video_limit.width and video_limit.height:
             _, max_frame_tokens = self._get_vision_info(
@@ -707,7 +705,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             max_chunk_tokens = max(max_chunk_tokens, max_frame_tokens)
         return max_chunk_tokens
 
-    def get_mm_item_num_patches(
+    def get_encoder_input_size(
         self, modality: str, mm_item: MultiModalKwargsItem
     ) -> int | None:
         elem = mm_item.get(f"{modality}_grid_thw")

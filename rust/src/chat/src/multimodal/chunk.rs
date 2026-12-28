@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Native patch-budget multimodal chunking in the Rust multimodal processor.
+//! Native input-size-budgeted multimodal chunking in the Rust multimodal processor.
 
 use llm_multimodal::{ModelSpecificValue, PreprocessedEncoderInputs, PromptReplacement};
 
@@ -18,13 +18,13 @@ pub(crate) struct ChunkSpec {
 }
 
 /// Split one preprocessed multimodal item into K `(replacement, preprocessed, mm_hash)`
-/// chunks under `max_patches`, returning the single unsplit item when it fits.
+/// chunks under `max_input_size`, returning the single unsplit item when it fits.
 ///
 /// Chunk 0 keeps `mm_hash` so SHM cache lookup and FIFO eviction stay keyed on
 /// the parent media hash; subsequent chunks use `{mm_hash}@chunk={index}`.
 pub(super) fn chunk_preprocessed_item(
     spec: ChunkSpec,
-    max_patches: usize,
+    max_input_size: usize,
     embed_token_id: u32,
     replacement: PromptReplacement,
     preprocessed: PreprocessedEncoderInputs,
@@ -33,11 +33,11 @@ pub(super) fn chunk_preprocessed_item(
     let Some([num_units, height, width]) = read_grid_thw(&preprocessed, spec.grid_key) else {
         return Ok(vec![(replacement, preprocessed, mm_hash)]);
     };
-    let patches_per_unit = height * width;
-    if num_units <= 1 || patches_per_unit == 0 || max_patches == 0 {
+    let unit_size = height * width;
+    if num_units <= 1 || unit_size == 0 || max_input_size == 0 {
         return Ok(vec![(replacement, preprocessed, mm_hash)]);
     }
-    let units_per_chunk = (max_patches / patches_per_unit).max(1);
+    let units_per_chunk = (max_input_size / unit_size).max(1);
     if num_units <= units_per_chunk {
         return Ok(vec![(replacement, preprocessed, mm_hash)]);
     }
@@ -57,11 +57,11 @@ pub(super) fn chunk_preprocessed_item(
         .step_by(units_per_chunk)
         .map(|start| (start, (start + units_per_chunk).min(num_units)))
         .collect();
-    let patch_lengths: Vec<usize> =
-        spans.iter().map(|&(start, end)| (end - start) * patches_per_unit).collect();
+    let input_lengths: Vec<usize> =
+        spans.iter().map(|&(start, end)| (end - start) * unit_size).collect();
     let split_inputs = preprocessed
         .encoder_input
-        .split_axis0(&patch_lengths)
+        .split_axis0(&input_lengths)
         .map_err(|error| multimodal!("failed to split encoder input: {error}"))?;
 
     let mut chunks = Vec::with_capacity(spans.len());
@@ -225,8 +225,8 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_video_processor_emits_items_ranges_and_hits_shm_cache() {
-        let info = glm53_flash_info(glm53_flash_video_config())
-            .with_mm_encoder_max_patches_per_chunk(Some(32));
+        let info =
+            glm53_flash_info(glm53_flash_video_config()).with_mm_encoder_max_input_size(Some(32));
         let support = info.video.as_ref().unwrap();
         let placeholder = support.placeholder.clone();
         let marker_id = placeholder.marker_token_ids[0];

@@ -45,8 +45,10 @@ class EncoderRunner:
         device: torch.device,
         cudagraph_manager: "EncoderCudaGraphManager | None" = None,
         enable_timing: bool = False,
-        max_patches_per_chunk: int | None = None,
-        item_size_fn: Callable[[str, MultiModalKwargsItem], int | None] | None = None,
+        max_encoder_input_size: int | None = None,
+        get_encoder_input_size: (
+            Callable[[str, MultiModalKwargsItem], int | None] | None
+        ) = None,
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -57,8 +59,8 @@ class EncoderRunner:
         self.is_realtime = supports_realtime(model)
         self.cudagraph_manager = cudagraph_manager
         self.enable_timing = enable_timing
-        self.max_patches_per_chunk = max_patches_per_chunk
-        self.item_size_fn = item_size_fn
+        self.max_encoder_input_size = max_encoder_input_size
+        self.get_encoder_input_size = get_encoder_input_size
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
 
@@ -189,7 +191,7 @@ class EncoderRunner:
     def _get_max_items_per_batch(self) -> int | None:
         cg_manager = self.cudagraph_manager
         if (
-            self.max_patches_per_chunk is None
+            self.max_encoder_input_size is None
             or cg_manager is None
             or not cg_manager.is_captured()
         ):
@@ -209,8 +211,8 @@ class EncoderRunner:
             [mm_kwargs[i] for i in order],
             device=self.device,
             pin_memory=PIN_MEMORY,
-            max_tokens_per_batch=self.max_patches_per_chunk,
-            item_size_fn=self.item_size_fn,
+            max_size_per_batch=self.max_encoder_input_size,
+            get_item_size=self.get_encoder_input_size,
             max_items_per_batch=self._get_max_items_per_batch(),
         ):
             cg_manager = self.cudagraph_manager

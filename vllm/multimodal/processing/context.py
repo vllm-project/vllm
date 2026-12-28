@@ -885,20 +885,20 @@ class BaseProcessingInfo:
     def get_mm_max_tokens_per_chunk(
         self,
         modality: str,
-        max_patches_per_chunk: int,
+        max_input_size: int,
     ) -> int | None:
-        """Analytical upper bound on merged visual tokens per chunk for
-        `modality` when processor-level patch chunking is enabled, or `None`
-        if not chunked."""
+        """Analytical upper bound on merged output tokens per chunk for
+        `modality` when processor-level chunking is enabled, or `None` if not
+        chunked."""
         return None
 
-    def get_mm_item_num_patches(
+    def get_encoder_input_size(
         self,
         modality: str,
         mm_item: "MultiModalKwargsItem",
     ) -> int | None:
-        """Return the native ViT patch count of `mm_item` for encoder
-        micro-batching, or `None` to skip size-based splitting for it."""
+        """Return the pre-merge encoder input length of `mm_item` (e.g., raw
+        ViT patches `T * H * W`), or `None` to skip size-based splitting."""
         return None
 
     def get_dummy_seq_len(

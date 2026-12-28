@@ -65,8 +65,8 @@ impl HfChatBackend {
                 &registry.multimodal,
             )?
             .map(|info| {
-                info.with_mm_encoder_max_patches_per_chunk(
-                    options.mm_encoder_max_patches_per_chunk.map(std::num::NonZeroUsize::get),
+                info.with_mm_encoder_max_input_size(
+                    options.mm_encoder_max_input_size.map(std::num::NonZeroUsize::get),
                 )
             })
         };
@@ -356,7 +356,7 @@ mod tests {
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
-                mm_encoder_max_patches_per_chunk: None,
+                mm_encoder_max_input_size: None,
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,

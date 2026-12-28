@@ -92,7 +92,7 @@ impl MultimodalModelInfo {
     }
 
     /// Preprocess one video clip, emitting multiple `(replacement, item)` chunks
-    /// when a `ChunkSpec` and patch budget are configured.
+    /// when a `ChunkSpec` and encoder input size budget are configured.
     async fn preprocess_video_chunks(
         &self,
         support: &VisionModalitySupport,
@@ -101,10 +101,10 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
     ) -> Result<Vec<(PromptReplacement, PreparedItem)>> {
         let (replacement, preprocessed) = self.preprocess_video_raw(support, clip).await?;
-        let parts = match support.spec.chunk_spec.zip(self.mm_encoder_max_patches_per_chunk) {
-            Some((spec, max_patches)) => chunk_preprocessed_item(
+        let parts = match support.spec.chunk_spec.zip(self.mm_encoder_max_input_size) {
+            Some((spec, max_input_size)) => chunk_preprocessed_item(
                 spec,
-                max_patches,
+                max_input_size,
                 support.placeholder.embed_token_id,
                 replacement,
                 preprocessed,

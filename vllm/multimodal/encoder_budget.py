@@ -100,10 +100,7 @@ class MultiModalBudget:
             if (
                 envs.VLLM_USE_RUST_FRONTEND
                 and mm_config is not None
-                and (
-                    max_patches_per_chunk := mm_config.mm_encoder_max_patches_per_chunk
-                )
-                is not None
+                and (max_input_size := mm_config.mm_encoder_max_input_size) is not None
                 and scheduler_config.enable_chunked_prefill
             ):
                 all_mm_max_toks_per_item = dict(all_mm_max_toks_per_item)
@@ -111,7 +108,7 @@ class MultiModalBudget:
                     if (
                         max_tokens_per_chunk := (
                             processor.info.get_mm_max_tokens_per_chunk(
-                                modality, max_patches_per_chunk
+                                modality, max_input_size
                             )
                         )
                     ) is not None:
