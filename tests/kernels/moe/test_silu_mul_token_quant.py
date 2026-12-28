@@ -269,12 +269,14 @@ def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
 
 @cuda_only
 @pytest.mark.parametrize("rows", [8, 333])
-@pytest.mark.parametrize("hidden", [128, 768, 1536, 2048, 5000, 17408])
+@pytest.mark.parametrize(
+    "hidden", [128, 768, 1536, 2048, 4097, 5000, 8193, 17408]
+)
 def test_silu_mul_token_quant_bitwise_on_cuda(rows, hidden):
     """On CUDA the fused kernel divides with IEEE round-to-nearest like
     `silu_and_mul` and `dynamic_per_token_scaled_fp8_quant`, so it matches them bit
-    for bit, including signed zeros and the minimum scale. Widths above 4096
-    take the two-pass split path."""
+    for bit, including signed zeros and the minimum scale. Widths above 8192
+    take the two-pass split path; 8193 pins the split with a 1-element tail."""
     set_random_seed(0)
     x = _make_signed_zero_input(rows, hidden)
 
@@ -286,7 +288,7 @@ def test_silu_mul_token_quant_bitwise_on_cuda(rows, hidden):
 
 
 @cuda_only
-@pytest.mark.parametrize("hidden", [768, 1536, 5000])
+@pytest.mark.parametrize("hidden", [768, 1536, 5000, 8193])
 def test_silu_mul_token_quant_masked_bitwise_on_cuda(hidden):
     """Rows of local experts match the unfused path bit for bit, the rest of the
     output is left untouched."""

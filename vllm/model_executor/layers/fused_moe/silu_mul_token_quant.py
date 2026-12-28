@@ -149,9 +149,15 @@ def silu_mul_token_quant(
             num_experts = expert_map.numel()
         assert num_experts <= expert_map.numel()
     match_cuda = current_platform.is_cuda()
-    # Above this width a single block spills registers on CUDA (see SPLIT in
-    # the kernel). MoE widths and ROCm keep the single-block launch.
-    split = match_cuda and H > 4096
+    # On CUDA, a single block with 16 warps is fastest up to H=8192; above
+    # that register pressure makes it fall off, so split the row (see SPLIT
+    # in the kernel). ROCm keeps the single-block launch. Thresholds from
+    # sm_120 benchmarks by @pduy395 in #72036, confirmed on H100.
+    split = match_cuda and H > 8192
+    if match_cuda and H > 4096:
+        num_warps = 16
+    else:
+        num_warps = 4 if H <= 1024 else 8
     _silu_mul_token_quant_kernel[(rows,)](
         x,
         q,
@@ -168,6 +174,6 @@ def silu_mul_token_quant(
         MATCH_CUDA=match_cuda,
         SPLIT=split,
         BLOCK=4096 if split else triton.next_power_of_2(H),
-        num_warps=4 if H <= 1024 else 8,
+        num_warps=num_warps,
     )
     return q, scale
