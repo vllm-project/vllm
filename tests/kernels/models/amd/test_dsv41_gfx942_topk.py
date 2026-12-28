@@ -350,7 +350,7 @@ def test_failed_build_leaves_the_top_k_to_vllm(monkeypatch):
     def fail():
         raise RuntimeError("hipcc not found")
 
-    monkeypatch.setattr(topk, "enabled", lambda: True)
+    monkeypatch.setattr(topk, "on_gfx942", lambda: True)
     monkeypatch.setattr(topk, "_ext", None)
     monkeypatch.setattr(topk, "_build_failed", False)
     monkeypatch.setattr(topk, "_compile", fail)
