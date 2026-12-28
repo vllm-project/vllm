@@ -141,6 +141,14 @@ class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
         _set_deepseek_indexer_logits_dtype(vllm_config)
 
 
+class MiniCPMO5_5Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Keep media placeholders between the surrounding text parts.
+        if model_config.multimodal_config is not None:
+            model_config.multimodal_config.interleave_mm_strings = True
+
+
 class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -221,9 +229,9 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
 
         # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
-        # in most cases.
+        # in most cases. The ROCm implementation does not replicate the query.
         vllm_config.parallel_config.set_dcp_defaults(
-            comm_backend="a2a", q_replicate=True
+            comm_backend="a2a", q_replicate=not current_platform.is_rocm()
         )
 
 
@@ -2366,6 +2374,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,
     "LlamaNemotronVLModel": LlamaNemotronVLConfig,
+    "MiniCPMO5_5": MiniCPMO5_5Config,
     "MiniMaxM3SparseForCausalLM": MiniMaxM3SparseConfig,
     "Mamba2ForCausalLM": MambaModelConfig,
     "MiniMaxM3SparseForConditionalGeneration": (

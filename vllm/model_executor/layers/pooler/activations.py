@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -107,6 +108,12 @@ class PoolerIdentity(PoolerActivation):
 
 class PoolerNormalize(PoolerActivation):
     def forward_chunk(self, pooled_data: torch.Tensor) -> torch.Tensor:
+        if envs.VLLM_BATCH_INVARIANT:
+            # vector_norm's reduction order depends on the row count on GPUs;
+            # mean.dim is batch invariant under the flag.
+            x = pooled_data.float()
+            norm = (x.square().mean(dim=-1, keepdim=True) * x.shape[-1]).sqrt()
+            return (x / norm.clamp_min(1e-12)).to(pooled_data.dtype)
         return F.normalize(pooled_data, p=2, dim=-1)
 
 
