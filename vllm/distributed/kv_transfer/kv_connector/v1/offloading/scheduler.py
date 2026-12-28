@@ -604,6 +604,55 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     break
         return None if defer_lookup else boundary
 
+    def _chunked_local_lookup(
+        self,
+        req_status: RequestOffloadState,
+        scan: _GroupScan,
+        group_config: GroupOffloadConfig,
+        req_context: ReqContext,
+        *,
+        fetch_gap: Callable[[int], None],
+        probe: _LookupProbe,
+        results: dict[OffloadKey, LookupResult],
+    ) -> int | None:
+        """End index (in `scan.keys`) of the longest hit that loads something.
+
+        A hit reads the attention chunk it ends in from its start, and nothing
+        before it. So the attention chunks are checked one by one, the last one
+        first. Returns 0 on a miss, None if a lookup has not converged.
+        """
+        end_idx = len(scan.keys)
+        while end_idx:
+            end_tokens = min(
+                scan.max_hit_size_tokens,
+                group_config.tokens_per_chunk * (scan.start_chunk_idx + end_idx),
+            )
+            window = group_config.load_window_size_in_chunks(end_tokens)
+            assert window is not None
+            if not window:
+                # The hit ends on an attention chunk boundary and reads no chunk
+                # of this group. It is one only if another group loads something.
+                if self._loads_any_chunk(req_status, end_tokens):
+                    return end_idx
+                end_idx -= 1
+                continue
+            first_idx = max(end_idx - window, 0)
+            if any(key not in results for key in scan.keys[first_idx:end_idx]):
+                fetch_gap(end_tokens)
+            hit_end_idx = self._anchored_window_lookup(
+                scan.keys[:end_idx],
+                first_idx,
+                req_context,
+                probe=probe,
+                results=results,
+            )
+            if hit_end_idx is None or hit_end_idx > first_idx:
+                return hit_end_idx
+            # Nothing of this attention chunk is stored. An offload chunk can
+            # straddle two of them, so the next one may start inside the window.
+            end_idx = first_idx
+        return 0
+
     def _initial_max_hit_size_tokens(
         self, req_status: RequestOffloadState, max_num_new_tokens: int | None
     ) -> int:
@@ -1085,22 +1134,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         results=results,
                     )
                 elif issubclass(group_config.manager_cls, ChunkedLocalAttentionManager):
-                    # Every hit that ends in the same attention chunk reads it
-                    # from its start; one that ends before it reads none.
-                    window = group_config.load_window_size_in_chunks(
-                        min(max_hit_size_tokens, scan.end_chunk_idx * tokens_per_chunk)
-                    )
-                    assert window is not None
-                    num_hit_chunks = self._anchored_window_lookup(
-                        scan.keys,
-                        max(len(scan.keys) - window, 0),
+                    num_hit_chunks = self._chunked_local_lookup(
+                        req_status,
+                        scan,
+                        group_config,
                         req_context,
+                        fetch_gap=fetch_sliding_gap,
                         probe=probe,
                         results=results,
                     )
-                    # An offload chunk can straddle two attention chunks. A hit
-                    # that ends before it reads chunks this pass skipped.
-                    looked_up_sliding_window = True
                 else:
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
@@ -1933,6 +1975,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
                 start_chunk_idx = max(start_chunk_idx, num_chunks - window)
             yield group_config, group_state, start_chunk_idx
+
+    def _loads_any_chunk(
+        self, req_status: RequestOffloadState, num_cached_tokens: int
+    ) -> bool:
+        return any(
+            start_chunk_idx < cdiv(num_cached_tokens, group_config.tokens_per_chunk)
+            for group_config, _, start_chunk_idx in self._load_ranges(
+                req_status, num_cached_tokens
+            )
+        )
 
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int

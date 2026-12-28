@@ -458,10 +458,12 @@ def _chunked_local_groups() -> list[KVCacheGroup]:
 
 
 def _chunked_local_tier(
-    blocks_per_chunk: int = 1, num_cpu_chunks: int = 64
+    blocks_per_chunk: int = 1,
+    num_cpu_chunks: int = 64,
+    groups: list[KVCacheGroup] | None = None,
 ) -> tuple[CPUOffloadingManager, Callable[[], OffloadingConnectorScheduler]]:
-    """A CPU tier of num_cpu_chunks chunks for _chunked_local_groups(), and a
-    factory of schedulers that share it."""
+    """A CPU tier of num_cpu_chunks chunks for groups (_chunked_local_groups()
+    by default), and a factory of schedulers that share it."""
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -473,7 +475,9 @@ def _chunked_local_tier(
     )
     kv_config = as_single_stage(
         KVCacheConfig(
-            num_blocks=64, kv_cache_tensors=[], kv_cache_groups=_chunked_local_groups()
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups or _chunked_local_groups(),
         )
     )
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
@@ -627,6 +631,64 @@ def test_chunked_local_lookup_keeps_the_prefix_of_the_attention_chunk(
     _store_chunks(manager, (full, 0), (local[4:hole], 4), (local[hole + 1 :], hole + 1))
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (num_hit_tokens, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("with_dflash", [False, True])
+@pytest.mark.parametrize(
+    "blocks_per_chunk,num_tokens,num_stored,hit",
+    [
+        (1, 112, 3, (48, True)),
+        # A hit at 64 tokens ends with the attention chunk, so it reads nothing.
+        (1, 65, 4, (48, True)),
+        # A 48-token offload chunk is part of two attention chunks.
+        (3, 112, 1, (48, True)),
+        (3, 112, 0, (0, False)),
+    ],
+)
+def test_chunked_local_lookup_without_full_attention_skips_empty_loads(
+    blocks_per_chunk, num_tokens, num_stored, hit, with_dflash
+):
+    """No other group loads anything where a hit reads no chunked-local chunk,
+    so the lookup goes on to the attention chunk before it."""
+    groups = _chunked_local_groups()[1:]
+    if with_dflash:
+        attention = AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+        groups.append(
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(attention, sliding_window=16),
+            )
+        )
+    manager, new_scheduler = _chunked_local_tier(blocks_per_chunk, groups=groups)
+    scheduler = new_scheduler()
+    request = create_request(num_tokens=num_tokens, block_size=16)
+    scheduler.on_new_request(request)
+    hashes = request.block_hashes[blocks_per_chunk - 1 :: blocks_per_chunk]
+    local = [make_offload_key(h, 0) for h in hashes[:num_stored]]
+    if local:
+        _store_chunks(manager, (local, 0), tokens_per_chunk=16 * blocks_per_chunk)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == hit
+    if hit[1]:
+        committed = scheduler._req_status[request.request_id].load_sources
+        assert set(committed) == set(local[: hit[0] // (16 * blocks_per_chunk)])
+
+
+@pytest.mark.cpu_test
+def test_chunked_local_misses_ask_the_manager_in_batches():
+    """The lookup walks back over 14 missing attention chunks. It does not ask
+    the manager once for each."""
+    manager, new_scheduler = _chunked_local_tier(groups=_chunked_local_groups()[1:])
+    scheduler = new_scheduler()
+    request, local, _ = _chunked_local_request(scheduler, 960)
+    _store_chunks(manager, (local[:1], 0))
+
+    with patch.object(manager, "lookup", wraps=manager.lookup) as lookup:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
+    assert lookup.call_count <= 3
 
 
 @pytest.mark.cpu_test
