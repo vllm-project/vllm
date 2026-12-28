@@ -56,7 +56,7 @@ def server():
 
 @pytest_asyncio.fixture
 async def client(server):
-    async with server.get_async_client() as async_client:
+    async with server.get_async_client(timeout=30) as async_client:
         yield async_client
 
 
@@ -111,7 +111,6 @@ async def test_chat_role_and_echo_follow_continuation(
         f"/chat/completions{suffix}",
         body=body,
         cast_to=dict[str, Any],
-        options={"timeout": 30},
     )
     message = response["choices"][0]["message"]
     assert message["role"] == expected_role
