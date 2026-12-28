@@ -4794,6 +4794,39 @@ def test_generation_config_loading():
 
     assert model_config.get_diff_sampling_param() == override_generation_config
 
+    # `default_max_new_tokens` is the default, not the `max_new_tokens` cap.
+    model_config = ModelConfig(
+        model_id,
+        generation_config="vllm",
+        override_generation_config={
+            "default_max_new_tokens": 8,
+            "max_new_tokens": 64,
+        },
+    )
+    assert model_config.get_diff_sampling_param() == {"max_tokens": 8}
+
+
+@pytest.mark.parametrize(
+    "generation_config, value", [("vllm", 0), ("vllm", "8"), ("/a/folder", 8)]
+)
+def test_default_max_new_tokens_rejected(generation_config, value):
+    with pytest.raises(ValidationError, match="default_max_new_tokens"):
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config=generation_config,
+            override_generation_config={"default_max_new_tokens": value},
+        )
+
+
+def test_override_generation_config_warns_on_unsupported_keys():
+    with patch("vllm.config.model.logger.warning_once") as warning:
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config="vllm",
+            override_generation_config={"temperature": 0.5, "default_max_tokens": 8},
+        )
+    assert "default_max_tokens" in [c.args[1] for c in warning.mock_calls]
+
 
 @pytest.mark.parametrize(
     "pt_load_map_location",
