@@ -88,6 +88,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             FusedMoEModularMethod(self.base_layer._quant_method, moe_kernel)
         )
 
+    def set_lora_device(self, device: torch.device) -> None:
+        super().set_lora_device(device)
+        self.device = device
+
     @property
     def hidden_size(self) -> int:
         return self.moe_config.hidden_dim

@@ -596,6 +596,7 @@ class LoRAModelManager:
                     self.lora_config,
                     self.model.config,
                     is_token_level=isinstance(self.model.pooler, TokenPooler),
+                    device=self.device,
                 )
             else:
                 new_module = from_layer(
@@ -604,6 +605,7 @@ class LoRAModelManager:
                     self.lora_config,
                     packed_moduled_lst,
                     self.model.config,
+                    device=self.device,
                 )
             new_module = replace_submodule(self.model, module_name, new_module)
 
@@ -637,6 +639,7 @@ class LoRAModelManager:
                         self.lora_slots,
                         self.lora_config,
                         self.model.config,
+                        device=self.device,
                     ),
                 )
 

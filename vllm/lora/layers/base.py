@@ -14,6 +14,12 @@ if TYPE_CHECKING:
 
 
 class BaseLayerWithLoRA(nn.Module):
+    _lora_device: torch.device | None = None
+
+    def set_lora_device(self, device: torch.device) -> None:
+        """Select the execution device before allocating LoRA weights."""
+        self._lora_device = device
+
     def __getattr__(self, name):
         d = self.__dict__
         if name in d.get("_parameters", ()):

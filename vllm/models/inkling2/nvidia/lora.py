@@ -112,7 +112,7 @@ class Inkling2MoEWithLoRA(BaseLayerWithLoRA):
         self.max_loras = max_loras
         rank = lora_config.max_lora_rank
         hidden, inter = self.hidden_size, self.intermediate_size
-        device = self.base_layer.gate.weight.device
+        device = self._lora_device or self.base_layer.gate.weight.device
 
         def zeros(*shape: int) -> torch.Tensor:
             return torch.zeros(

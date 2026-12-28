@@ -94,6 +94,10 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         self.output_size: int
         self.n_slices: int
 
+    def set_lora_device(self, device: torch.device) -> None:
+        super().set_lora_device(device)
+        self.device = device
+
     def _init_lora_stream_context(self) -> None:
         if not self._enable_aux_cuda_stream:
             return
