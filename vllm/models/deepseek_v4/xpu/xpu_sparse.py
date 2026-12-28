@@ -205,7 +205,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             self._init_replicated_sp_shardq_weights(vllm_config, prefix)
             if self.indexer is not None:
                 self.indexer.k_cache.use_shardq = True
-                self.indexer.k_cache.use_sp_shardq = True
+                self.indexer.k_cache.use_q_proj_pcp = True
                 self.indexer._shardq_shard = None
 
     def _init_replicated_sp_shardq_weights(
@@ -588,7 +588,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 indices=combined_indices.unsqueeze(1),
                 sm_scale=self.scale,
                 d_v=q.shape[-1],
-                attn_sink=self.attn_sink,
+                attn_sink=self._local_attn_sink,
                 topk_length=combined_lens,
                 output=output[query_start:query_end],
             )
