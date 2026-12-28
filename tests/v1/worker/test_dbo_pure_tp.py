@@ -553,3 +553,80 @@ def test_non_tp_all_reduce_skips_dbo_tp_ep_comm(monkeypatch):
     x = torch.ones(2, 4)
     assert torch.equal(other_group._all_reduce_out_place(x), x + 1)
     assert not called
+
+
+def test_pynccl_bind_stream_propagates_registered_windows(monkeypatch):
+    from vllm.distributed.device_communicators import pynccl
+
+    registered: list[tuple[str, int, int]] = []
+
+    class FakeNccl:
+        def ncclCommWindowRegister(self, comm, ptr, size, flag):
+            registered.append((comm, int(ptr.value), size))
+            return (comm, int(ptr.value), size)
+
+    def make_comm(name):
+        comm = pynccl.PyNcclCommunicator.__new__(pynccl.PyNcclCommunicator)
+        comm.disabled = False
+        comm.device = torch.device("cpu")
+        comm.group = object()
+        comm.comm = name
+        comm.nccl = FakeNccl()
+        comm._stream_comms = {}
+        comm._registered_windows = []
+        return comm
+
+    parent = make_comm("main")
+    child = make_comm("stream")
+    monkeypatch.setattr(pynccl, "PyNcclCommunicator", lambda group, device: child)
+    monkeypatch.setattr(parent, "_stream_handle", lambda stream: 101)
+
+    parent.register_comm_window_raw(0x1000, 4096)
+    parent.bind_stream(object())  # type: ignore[arg-type]
+    parent.register_comm_window_raw(0x2000, 8192)
+
+    assert registered == [
+        ("main", 0x1000, 4096),
+        ("stream", 0x1000, 4096),
+        ("main", 0x2000, 8192),
+        ("stream", 0x2000, 8192),
+    ]
+
+
+def test_all_gather_batched_symm_mem_reuses_persistent_scratch():
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    events: list[str] = []
+    scratches: dict[str, torch.Tensor] = {}
+
+    class FakePyNccl:
+        def group_start(self):
+            events.append("start")
+
+        def all_gather(self, out, inp):
+            events.append(f"ag:{tuple(out.shape)}")
+            out.fill_(float(inp[0, 0].item()))
+
+        def group_end(self):
+            events.append("end")
+
+    comm = CudaCommunicator.__new__(CudaCommunicator)
+    comm.pynccl_comm = FakePyNccl()  # type: ignore[assignment]
+    comm.world_size = 2
+
+    def fake_scratch(role, shape, dtype, device):
+        buf = scratches.setdefault(role, torch.empty(shape, dtype=dtype, device=device))
+        return buf
+
+    comm._get_symm_scratch = fake_scratch  # type: ignore[method-assign]
+    outs = comm._all_gather_batched_symm_mem(
+        [torch.ones(2, 3), torch.full((2, 1), 2.0)]
+    )
+    assert events == ["start", "ag:(4, 3)", "ag:(4, 1)", "end"]
+    assert list(scratches) == ["ag_batch_out_0", "ag_batch_out_1"]
+    assert outs[0].data_ptr() != scratches["ag_batch_out_0"].data_ptr()
+    assert outs[1].data_ptr() != scratches["ag_batch_out_1"].data_ptr()
+    assert torch.equal(outs[0], torch.ones(4, 3))
+    assert torch.equal(outs[1], torch.full((4, 1), 2.0))
