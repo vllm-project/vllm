@@ -667,8 +667,11 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
+        num_speculative_steps=0,
+        num_bonus_tokens=1,
+        supports_skip_drafts=False,
         batches_to_profile=lambda sizes, **kwargs: [{"num_tokens": n} for n in sizes],
-        set_initial_cost_curves=curves.append,
+        set_initial_cost_curves=lambda timings, **kwargs: curves.append(timings),
     )
     total, cached = 16 << 30, [0]
 
@@ -1178,16 +1181,6 @@ def test_kv_block_zeroer_scope_target_only_serving_vs_draft_probe_cleanup(monkey
     runner._init_kv_zero_meta()
     assert len(captured) == 1
     assert captured[0][0] == [target_group]
-    serving_zeroer = runner.kv_block_zeroer
-
-    runner._finish_av_probe_cleanup(
-        state_plan=None,
-        has_mamba=False,
-        mamba_tensors=[],
-        touched_ranges={1: 3},
-        local_blocks=8,
-    )
+    runner._build_kv_block_zeroer(include_draft=True)
     assert len(captured) == 2
     assert captured[1][0] == [target_group, draft_group]
-    assert captured[1][1] == [0, 1, 2]
-    assert runner.kv_block_zeroer is serving_zeroer

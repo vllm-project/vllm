@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
 import torch
 
-import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
@@ -23,12 +22,27 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.spec_decode.av_profiler import plan_2d_profile_batches
+from vllm.v1.worker.gpu.spec_decode.cost_surface import (
+    CostSurface2D,
+    CtxWindows,
+    _update_kappa_ema,
+    _update_kappa_pair_ema,
+    build_cost_surface_2d,
+    build_cost_tables_from_curves,
+    median_curve,
+    select_ref_context_len,
+)
 
 logger = init_logger(__name__)
-_PROFILE_REPLAYS = 5
-# Profile each size at the configured context and at this fraction of it, so
-# the fit can separate the KV-read cost from the rest of the forward.
-_PROFILE_SHORT_CONTEXT_FRACTION = 8
+_LIVE_EMA_WARMUP_STEPS = 8
+_LIVE_TP_SYNC_INTERVAL = 64
+_SKIP_DRAFTS_HYSTERESIS = 1.02
+_SKIP_DRAFTS_ENTER_STREAK = 3
+_SKIP_DRAFTS_PROBE_INTERVAL = 32
+_SKIP_DRAFTS_PROBE_INTERVAL_MAX = 256
+
+_SkipDecisionTag = Literal["apply", "noop", "reset_idle", "reset_warmup"]
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -62,25 +76,21 @@ def _count_survival_at_least(
     return count
 
 
-@triton.jit(do_not_specialize=["num_reqs", "draft_budget"])
+@triton.jit(do_not_specialize=["num_reqs", "draft_budget", "tie_offset"])
 def _assign_draft_token_budget_kernel(
-    # [max_num_reqs, num_steps]
     confidence_probs_ptr,
     confidence_probs_stride,
-    # [num_reqs]
     idx_mapping_ptr,
-    # [num_reqs]
     capacities_ptr,
-    # [max_num_reqs * num_steps]
     survival_ptr,
     num_reqs,
     draft_budget,
+    tie_offset,
     NUM_STEPS: tl.constexpr,
     BLOCK_REQS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # Survival probabilities are non-negative, so their float bits order like
-    # the values; ineligible slots store -1 to rank below every real draft.
+    # Non-negative float bits order like values; ineligible slots store -1.
     for start in range(0, num_reqs, BLOCK_REQS):
         reqs = start + tl.arange(0, BLOCK_REQS)
         mask = reqs < num_reqs
@@ -101,10 +111,8 @@ def _assign_draft_token_budget_kernel(
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
     tl.debug_barrier()
 
-    # Binary search the largest threshold that still admits draft_budget slots.
     num_slots = num_reqs * NUM_STEPS
-    lo = 0
-    hi = 0x7F800000
+    lo, hi = 0, 0x7F800000
     while lo < hi:
         mid = lo + (hi - lo + 1) // 2
         if (
@@ -118,10 +126,10 @@ def _assign_draft_token_budget_kernel(
         survival_ptr, num_slots, lo + 1, BLOCK_SIZE
     )
 
-    # Admit every slot above the threshold and hand out ties in request order.
     for start in range(0, num_reqs, BLOCK_REQS):
-        reqs = start + tl.arange(0, BLOCK_REQS)
-        mask = reqs < num_reqs
+        pos = start + tl.arange(0, BLOCK_REQS)
+        mask = pos < num_reqs
+        reqs = (pos + tie_offset) % num_reqs
         num_above = tl.zeros([BLOCK_REQS], tl.int32)
         num_tied = tl.zeros([BLOCK_REQS], tl.int32)
         for step in tl.static_range(NUM_STEPS):
@@ -140,132 +148,56 @@ def assign_draft_token_budget(
     capacities: torch.Tensor,
     draft_budget: int,
     survival: torch.Tensor,
+    *,
+    tie_offset: int = 0,
 ) -> None:
-    """Admit the globally best `draft_budget` draft slots, in place.
-
-    Every (request, step) slot is scored by its survival probability, the running
-    product of that request's per-position confidences, and the highest scores win.
-    Survival only decreases along a request, so the winners are always a prefix of
-    each request's steps and only per-request counts are needed.
-
-    `capacities` enters holding each request's scheduled draft count (which bounds its
-    eligible slots) and leaves holding the admitted count. The caller only calls this
-    when `draft_budget < capacities.sum()`, so every winner is a real draft slot.
-    `survival` is int32 scratch with room for `num_reqs * num_steps` slots.
-    """
-    num_steps = confidence_probs.shape[1]
+    """Admit the globally best `draft_budget` draft slots by survival in place."""
+    num_reqs = int(idx_mapping.shape[0])
+    if num_reqs <= 0:
+        return
     _assign_draft_token_budget_kernel[(1,)](
         confidence_probs,
         confidence_probs.stride(0),
         idx_mapping,
         capacities,
         survival,
-        idx_mapping.shape[0],
+        num_reqs,
         draft_budget,
-        NUM_STEPS=num_steps,
+        int(tie_offset) % num_reqs,
+        NUM_STEPS=confidence_probs.shape[1],
         BLOCK_REQS=256,
         BLOCK_SIZE=1024,
         num_warps=8,
     )
 
 
-def fit_verify_cost_model(
-    samples: Iterable[StepTimingSample],
-) -> tuple[list[tuple[int, float]], float]:
-    """Fit `forward_ms ~ dense_ms[num_target_tokens] + kv_ms * num_kv_tokens`.
+@dataclass(slots=True)
+class _LiveTimingSlot:
+    """One non-blocking same-stream timing slot for online EMA calibration."""
 
-    Attention reads every request's KV, so a step's cost depends on the batch's
-    total KV as well as its token count. Fitting both keeps the per-token slope
-    from absorbing the KV that more profiled requests bring along, which a
-    larger draft budget does not.
+    verify_start: torch.Event
+    verify_end: torch.Event
+    draft_start: torch.Event
+    draft_end: torch.Event
+    pred_verify_ms: float = 0.0
+    pred_verify_base_ms: float = 0.0
+    pred_verify_ctx_ms: float = 0.0
+    pred_draft_ms: float = 0.0
+    pred_draft_base_ms: float = 0.0
+    pred_draft_ctx_ms: float = 0.0
+    skipped_drafts: bool = False
+    verify_recorded: bool = False
+    armed: bool = False
 
-    Returns:
-        The `(num_target_tokens, dense_ms)` curve and `kv_ms` per KV token.
-
-    """
-    by_size: defaultdict[int, defaultdict[int, list[float]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    for s in samples:
-        by_size[s.num_target_tokens][s.num_kv_tokens].append(s.forward_ms)
-    slopes = []
-    slope_of: dict[int, float] = {}
-    for size, by_kv in by_size.items():
-        if len(by_kv) < 2:
-            continue
-        lo, hi = min(by_kv), max(by_kv)
-        slope = (float(np.median(by_kv[hi])) - float(np.median(by_kv[lo]))) / (hi - lo)
-        slopes.append(slope)
-        slope_of[size] = max(slope, 0.0)
-    kv_ms = max(float(np.median(slopes)), 0.0) if slopes else 0.0
-    dense_curve = []
-    for size, by_kv in sorted(by_size.items()):
-        own = slope_of.get(size, kv_ms)
-        dense_ms = [ms - own * kv for kv, mss in by_kv.items() for ms in mss]
-        dense_curve.append((size, float(np.median(dense_ms))))
-    return dense_curve, kv_ms
-
-
-def build_cost_tables_from_curves(
-    draft_curve: list[tuple[int, float]],
-    verify_curve: list[tuple[int, float]],
-    max_num_reqs: int,
-    max_batch_tokens: int,
-    cudagraph_limit: int = 0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build cost tables: graph-padded below the capture limit, smooth above.
-
-    Args:
-        draft_curve: (size, cost) samples for the draft model.
-        verify_curve: (size, cost) samples for the verify model.
-        max_num_reqs: Largest request count to build a table for.
-        max_batch_tokens: Largest token count to build a table for.
-        cudagraph_limit: Largest cudagraph-captured size. At or below it,
-            execution pads up to the next captured size, so cost is a step
-            function. Above it there is no padding, so cost is continuous.
-
-    """
-
-    def build_table(limit: int, curve: list[tuple[int, float]]) -> np.ndarray:
-        xs, ys = np.asarray(curve, dtype=np.float64).T
-        ys = np.maximum.accumulate(ys)
-        values = np.arange(limit + 1)
-        # Execution pads to the next captured size, so cost is a step
-        # function of the padded size: smooth interpolation would invent
-        # marginal per-token costs that don't exist within a pad bucket.
-        idx = np.searchsorted(xs, values, side="left")
-        result = ys[np.minimum(idx, len(xs) - 1)]
-        # Past the capture limit nothing pads, so cost really is continuous in
-        # size; snapping to the next profiled point overestimates badly when
-        # the profiled points are far apart. Interpolate only between points
-        # that are themselves past the limit: crossing the limit loses
-        # cudagraphs entirely, which is a genuine discontinuity, so the first
-        # point above it must not be blended with the last one below.
-        if cudagraph_limit:
-            smooth = values > cudagraph_limit
-            above = xs > cudagraph_limit
-            if smooth.any() and above.any():
-                result[smooth] = np.interp(values[smooth], xs[above], ys[above])
-        if len(xs) > 1:
-            after = values > xs[-1]
-            slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
-            result[after] = ys[-1] + slope * (values[after] - xs[-1])
-        return result
-
-    draft_table = np.maximum(build_table(max_num_reqs, draft_curve), 0.0)
-    verify_table = np.maximum(build_table(max_batch_tokens, verify_curve), 1e-6)
-    return draft_table, verify_table
+    @classmethod
+    def create(cls, device: torch.device) -> "_LiveTimingSlot":
+        return cls(*(torch.Event(enable_timing=True, device=device) for _ in range(4)))
 
 
 class UndraftedConfidence:
-    """Per-slot, per-position confidence estimates for positions an early drafting
-    stop skipped: the running mean of the slot's confidences at that position over
-    the proposals that drafted it, shrunk towards the same mean over all slots."""
+    """Empirical-Bayes confidence estimates for positions skipped by early exit."""
 
-    # Pseudo-observations of the population mean each slot starts with.
     PRIOR_COUNT = 20.0
-    # Most observations kept per slot and position, and per position over all slots;
-    # older ones are scaled down so the means follow recent confidences.
     MAX_COUNT = 500.0
     MAX_POPULATION_COUNT = 10_000.0
 
@@ -278,8 +210,6 @@ class UndraftedConfidence:
     def update(
         self, confidences: np.ndarray, num_drafted: np.ndarray, slots: np.ndarray
     ) -> None:
-        """Folds in one proposal: for each of its slots, the confidences at the
-        positions it drafted. `confidences` and `num_drafted` are indexed by slot."""
         if len(slots) == 0:
             return
         drafted = np.arange(self.sums.shape[1]) < num_drafted[slots][:, None]
@@ -298,7 +228,6 @@ class UndraftedConfidence:
         self.counts[slot] = 0.0
 
     def mean(self, slots: np.ndarray) -> np.ndarray:
-        # A position no slot has drafted yet starts at 0.5.
         population = (self.population_sums + 0.5) / (self.population_counts + 1.0)
         return (self.sums[slots] + self.PRIOR_COUNT * population) / (
             self.counts[slots] + self.PRIOR_COUNT
@@ -306,8 +235,6 @@ class UndraftedConfidence:
 
 
 def _rescale_counts(sums: np.ndarray, counts: np.ndarray, limit: float) -> None:
-    """Scales entries with more than `limit` observations down to `limit`, keeping
-    their means."""
     over = counts > limit
     scale = limit / counts[over]
     sums[over] *= scale
@@ -317,26 +244,116 @@ def _rescale_counts(sums: np.ndarray, counts: np.ndarray, limit: float) -> None:
 def fill_undrafted(
     confidences: np.ndarray, num_drafted: np.ndarray, estimates: np.ndarray
 ) -> np.ndarray:
-    """`confidences` with each row's positions at or past its draft count replaced
-    by `estimates`."""
+    """Replace positions at or past `num_drafted` in `confidences` with `estimates`."""
     undrafted = np.arange(confidences.shape[1]) >= num_drafted[:, None]
     return np.where(undrafted, estimates, confidences)
 
 
-class AdmittedDraftCounts:
-    """Per-request admitted draft counts, in flight to the host."""
+def _non_draft_scheduled_tokens(input_batch: "InputBatch") -> np.ndarray:
+    drafts = getattr(input_batch, "num_draft_tokens_per_req", None)
+    if drafts is not None:
+        return input_batch.num_scheduled_tokens - drafts
+    return input_batch.num_scheduled_tokens
 
-    def __init__(self, cpu: torch.Tensor, event: torch.Event):
-        self._cpu = cpu
-        self._event = event
+
+def _select_optimal_budget(
+    num_sampling_reqs: int,
+    cum_gain: np.ndarray,
+    verify_ms: np.ndarray,
+    draft_ms: float,
+    *,
+    hurdle_rate: float = 0.0,
+) -> tuple[int, float]:
+    """Maximize whole-batch tokens/ms, or Dinkelbach net gain when `hurdle_rate > 0`."""
+    if hurdle_rate > 0.0:
+        marginal_ms = np.maximum(0.0, verify_ms - verify_ms[0])
+        idx = int(np.argmax((cum_gain - cum_gain[0]) - hurdle_rate * marginal_ms))
+        return idx, hurdle_rate
+    rates = (num_sampling_reqs + cum_gain) / (draft_ms + verify_ms)
+    idx = int(np.argmax(rates))
+    return idx, float(rates[idx])
+
+
+class _BatchDraftBudget(NamedTuple):
+    eligible_drafts: np.ndarray
+    num_non_draft_tokens: np.ndarray
+    draft_budget: int
+    raw_total_drafts: int
+    uniform_probe_one: bool = False
+    early_exit_budget: int = 0
+    draft_cum_gain: np.ndarray | None = None
+    num_sampling_requests: int = 0
+    ctx_lens_np: np.ndarray | None = None
+    is_mixed_prefill: bool = False
+    mixed_hurdle_rate: float = 0.0
+
+
+@dataclass(slots=True)
+class AdmittedDraftCounts:
+    """Per-request admitted draft counts, either already on host or in flight."""
+
+    _cpu: torch.Tensor | None = None
+    _event: torch.Event | None = None
+    _ready_np: np.ndarray | None = None
+
+    @classmethod
+    def from_cpu(cls, counts: np.ndarray) -> "AdmittedDraftCounts":
+        return cls(_ready_np=counts)
 
     def wait(self) -> np.ndarray:
+        if self._ready_np is not None:
+            return self._ready_np
+        assert self._cpu is not None and self._event is not None
         with gpu_sync_allowed():
             self._event.synchronize()
         return self._cpu.numpy()
 
 
 class AdaptiveVerificationManager:
+    def _init_runtime_state(
+        self, *, is_tp_rank_0: bool = True, supports_skip_drafts: bool = False
+    ) -> None:
+        """Initialize host-side runtime and online-calibration state."""
+        self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        self._cost_surface: CostSurface2D | None = None
+        self._cudagraph_limit = 0
+        self._capture_sizes: tuple[int, ...] = ()
+        self._batch_budget: _BatchDraftBudget | None = None
+        self.last_per_req_draft_ub: np.ndarray | None = None
+        self._is_tp_rank_0 = is_tp_rank_0
+        self.supports_skip_drafts = supports_skip_drafts
+        self._kappa_verify = self._kappa_ctx = 1.0
+        self._kappa_draft = self._kappa_draft_ctx = 1.0
+        self._live_step_count = self._live_sync_step = self._live_slot_idx = 0
+        self._live_slots: list[_LiveTimingSlot] = []
+        self._active_live_slot: _LiveTimingSlot | None = None
+        self._skipping_drafts = self._verify_probe_pending = False
+        self._consecutive_skipped_steps = self._consecutive_zero_verify_steps = 0
+        self._skip_enter_streak = self._skip_probe_warmup_steps = 0
+        self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
+        self._mean_survival_ema: np.ndarray | None = None
+        self._tie_step = 0
+        self._copy_events: list[torch.Event] = []
+        self._pending_resets: list[list[int]] = []
+        self._stale_synced: list[bool] = []
+        self._early_exit: DraftEarlyExit | None = None
+        self._early_exit_params_set_this_step = False
+        self._draft_stop_threshold = 0.0
+        self._undrafted: UndraftedConfidence | None = None
+        self._pure_decode_skip_hint: (
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                int,
+                int,
+                np.ndarray,
+                tuple[float, float, float, float],
+                float,
+                float,
+            ]
+            | None
+        ) = None
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -345,52 +362,38 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        supports_skip_drafts: bool = False,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
-
         self.num_bonus_tokens = num_bonus_tokens
-        # Rejection sampling verifies logits in one contiguous chunk; the
-        # chunked path indexes by scheduled (untrimmed) offsets and cannot
-        # address the compacted layout, so the budget must fit one chunk.
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
-        self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
-        # Verify cost per KV token read, on top of the verify cost table.
-        self.kv_cost_ms_per_token = 0.0
-        # Largest cudagraph-captured token count; above it nothing pads.
-        self._cudagraph_limit = 0
-        self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
+        self._init_runtime_state(
+            is_tp_rank_0=get_tp_group().rank_in_group == 0,
+            supports_skip_drafts=supports_skip_drafts,
+        )
+        if self._is_tp_rank_0:
+            num_live = max(3, max_concurrent_batches + 2)
+            self._live_slots = [_LiveTimingSlot.create(device) for _ in range(num_live)]
+
         max_num_reqs = req_states.max_num_reqs
-        # Current per-slot confidences
+        num_steps = self.num_speculative_steps
+        self._available_draft_slots = np.full(max_num_reqs, num_steps, dtype=np.int32)
         self._confidence_probs = torch.empty(
-            (max_num_reqs, self.num_speculative_steps),
-            dtype=torch.float32,
-            device=device,
+            (max_num_reqs, num_steps), dtype=torch.float32, device=device
         )
         self._batch_draft_capacity = torch.empty(
             max_num_reqs, dtype=torch.int32, device=device
         )
         self._draft_survival = torch.empty(
-            max_num_reqs * self.num_speculative_steps, dtype=torch.int32, device=device
+            max_num_reqs * num_steps, dtype=torch.int32, device=device
         )
         self._num_non_draft_tokens = torch.empty_like(query_start_loc[:-1])
         self._cu_num_logits = torch.empty_like(query_start_loc)
 
-        # With draft early exit (see enable_draft_early_exit): the drafter's
-        # state, which takes the stopping threshold and the draft budget each step
-        # and holds each slot's draft count; and per D2H slot, the draft counts and
-        # the slots of the proposal it holds.
-        self._early_exit: DraftEarlyExit | None = None
-        self._draft_stop_threshold = 0.0
-        self._stale_num_drafted: list[CpuGpuBuffer] = []
-        self._stale_slots: list[np.ndarray] = []
-        self._undrafted: UndraftedConfidence | None = None
-
-        # Batch-sharded sampling sizes its all-to-all from host counts, so it
-        # needs the admitted split on the host.
         self._copy_admitted_drafts_to_host = copy_admitted_drafts_to_host
         if copy_admitted_drafts_to_host:
             self._admitted_drafts_cpu = torch.empty(
@@ -398,23 +401,24 @@ class AdaptiveVerificationManager:
             )
             self._admitted_drafts_event = torch.Event(blocking=True, device=device)
 
-        # A ring of D2H slots, one per in-flight step, preserves stale inputs for
-        # budget selection; budgets read the oldest, so its copy rarely blocks.
-        num_slots = max(2, max_concurrent_batches)
+        num_slots = max(2, max_concurrent_batches + 1)
         self._stale_confidences = [
-            CpuGpuBuffer(
-                max_num_reqs,
-                self.num_speculative_steps,
-                dtype=torch.float32,
-                device=device,
-            )
+            CpuGpuBuffer(max_num_reqs, num_steps, dtype=torch.float32, device=device)
             for _ in range(num_slots)
         ]
         self._copy_events = [
             torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
-        # Per slot, rows of requests added since its last copy was issued.
-        self._pending_resets: list[list[int]] = [[] for _ in range(num_slots)]
+        self._pending_resets = [[] for _ in range(num_slots)]
+        self._stale_synced = [True] * num_slots
+        self._gpu_confidence_observed = np.zeros(max_num_reqs, dtype=np.bool_)
+        self._stale_observed = [
+            np.zeros(max_num_reqs, dtype=np.bool_) for _ in range(num_slots)
+        ]
+        self._gpu_valid_steps = np.full(max_num_reqs, num_steps, dtype=np.int32)
+        self._stale_valid_steps = [
+            np.full(max_num_reqs, num_steps, dtype=np.int32) for _ in range(num_slots)
+        ]
         self._stale_idx = 0
         for slot in self._stale_confidences:
             slot.np.fill(1.0)
@@ -428,12 +432,9 @@ class AdaptiveVerificationManager:
         )
 
     def enable_draft_early_exit(self, early_exit: "DraftEarlyExit") -> None:
-        """Serve a drafter that stops early: each step, hand it its stopping
-        threshold and the draft budget. Positions a slot did not draft, at or past
-        its count in `early_exit.num_drafted_per_req`, hold confidence 0, which
-        would hold budgets to the stale proposal's depth, so budgets estimate them
-        instead."""
+        """Wire early-exit stopping parameters and undrafted-slot imputation."""
         self._early_exit = early_exit
+        self._early_exit_params_set_this_step = False
         max_num_reqs = self.req_states.max_num_reqs
         self._stale_num_drafted = [
             CpuGpuBuffer(max_num_reqs, dtype=torch.int32, device=self.req_states.device)
@@ -446,106 +447,124 @@ class AdaptiveVerificationManager:
         ]
         self._undrafted = UndraftedConfidence(max_num_reqs, self.num_speculative_steps)
 
-    def add_request(self, req_idx: int) -> None:
-        self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
+    def _ensure_stale_synced(self, slot_idx: int) -> None:
+        """Lazily wait for an in-flight D2H confidence copy before read/reuse."""
+        if slot_idx >= len(self._stale_synced) or self._stale_synced[slot_idx]:
+            return
+        if not self._copy_events[slot_idx].query():
+            with gpu_sync_allowed():
+                self._copy_events[slot_idx].synchronize()
+        resets = self._pending_resets[slot_idx]
         if self._undrafted is not None:
-            self._stale_num_drafted[self._stale_idx].np[req_idx] = (
-                self.num_speculative_steps
-            )
+            slots = self._stale_slots[slot_idx]
+            if len(slots) > 0:
+                if resets:
+                    slots = slots[~np.isin(slots, resets)]
+                self._undrafted.update(
+                    self._stale_confidences[slot_idx].np,
+                    self._stale_num_drafted[slot_idx].np,
+                    slots,
+                )
+                self._stale_slots[slot_idx] = np.zeros(0, dtype=np.intp)
+        if resets:
+            self._stale_confidences[slot_idx].np[resets] = 1.0
+            if self._undrafted is not None:
+                self._stale_num_drafted[slot_idx].np[resets] = (
+                    self.num_speculative_steps
+                )
+            self._stale_observed[slot_idx][resets] = False
+            self._stale_valid_steps[slot_idx][resets] = self.num_speculative_steps
+            resets.clear()
+        self._stale_synced[slot_idx] = True
+
+    def add_request(self, req_idx: int) -> None:
+        self._pure_decode_skip_hint = None
+        self._gpu_confidence_observed[req_idx] = False
+        self._gpu_valid_steps[req_idx] = self.num_speculative_steps
+        if self._undrafted is not None:
             self._undrafted.reset(req_idx)
-        for i, resets in enumerate(self._pending_resets):
-            if i != self._stale_idx:
-                resets.append(req_idx)
+        for i, buf in enumerate(self._stale_confidences):
+            if i >= len(self._stale_synced) or self._stale_synced[i]:
+                buf.np[req_idx].fill(1.0)
+                if self._undrafted is not None:
+                    self._stale_num_drafted[i].np[req_idx] = self.num_speculative_steps
+                self._stale_observed[i][req_idx] = False
+                self._stale_valid_steps[i][req_idx] = self.num_speculative_steps
+            else:
+                self._pending_resets[i].append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
+        self._available_draft_slots[req_idx] = self.num_speculative_steps
+
+    def set_draft_availability(self, slots: np.ndarray, num_drafts: int) -> None:
+        """Record how many valid drafts were actually populated for `slots`."""
+        self._available_draft_slots[slots] = max(0, int(num_drafts))
 
     def batches_to_profile(
-        self,
-        capture_sizes: list[int],
-        *,
-        max_probe_reqs: int | None = None,
-        max_model_len: int | None = None,
-    ) -> Iterator[dict[str, int]]:
-        """Dummy-run kwargs whose step timings seed the cost tables."""
-        max_num_tokens = self.req_states.max_num_batched_tokens
-        req_cap = self.req_states.max_num_reqs
-        if max_probe_reqs is not None:
-            req_cap = max(1, min(req_cap, max_probe_reqs))
-        query_len = 1 + self.num_speculative_steps
-        if max_probe_reqs is not None and req_cap < self.req_states.max_num_reqs:
-            max_cg_tokens = min(req_cap * query_len, max_num_tokens)
-            cg_sizes = [s for s in capture_sizes if s <= max_cg_tokens]
-            if capture_sizes and (
-                not cg_sizes
-                or (cg_sizes[-1] < capture_sizes[-1] and max_cg_tokens > cg_sizes[-1])
-            ):
-                # Keep the largest token count that still fits `req_cap` decode
-                # requests within `query_len` so FULL decode graphs stay profiled
-                # even when `max_probe_reqs` is tighter than `capture_sizes`.
-                cg_sizes.append(min(max_cg_tokens, capture_sizes[-1]))
-        else:
-            cg_sizes = [s for s in capture_sizes if s <= max_num_tokens]
-        self._cudagraph_limit = cg_sizes[-1] if cg_sizes else 0
-        # Also profile beyond the capture limit (piecewise/eager) and warm JIT.
-        tail_sizes: set[int] = {
-            s for s in capture_sizes if self._cudagraph_limit < s <= max_num_tokens
-        }
-        size = capture_sizes[-1] if capture_sizes else 0
-        if size:
-            tail_sizes.add(min(size + size // 2, max_num_tokens))
-            while size < max_num_tokens:
-                size = min(size * 2, max_num_tokens)
-                tail_sizes.add(size)
-            tail_sizes -= set(cg_sizes)
-        # Fewest requests carrying num_tokens at two contexts separate KV cost.
-        long_ctx = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
-        if max_model_len is not None:
-            long_ctx = min(long_ctx, max(0, max_model_len - query_len))
-        short_ctx = long_ctx // _PROFILE_SHORT_CONTEXT_FRACTION
-        for num_tokens in cg_sizes + sorted(tail_sizes):
-            num_reqs = min(-(-num_tokens // query_len), req_cap, num_tokens)
-            if max_model_len is not None:
-                max_ctx = max(0, max_model_len - -(-num_tokens // num_reqs))
-                lo, hi = min(short_ctx, max_ctx), min(long_ctx, max_ctx)
-                contexts = (lo,) if lo == hi else (lo, hi)
-            else:
-                contexts = (short_ctx, long_ctx)
-            for context_len in contexts:
-                for _ in range(_PROFILE_REPLAYS):
-                    yield {
-                        "num_tokens": num_tokens,
-                        "num_reqs": num_reqs,
-                        "context_len": context_len,
-                    }
-
-    def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
-        def median_curve(
-            points: Iterable[tuple[int, float]],
-        ) -> list[tuple[int, float]]:
-            grouped: defaultdict[int, list[float]] = defaultdict(list)
-            for key, value in points:
-                grouped[key].append(value)
-            return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
-
-        # Draft curve: eager-target steps inflate drafter timings (the CPU is
-        # still launching kernels, opening gaps between the drafter's events),
-        # and request counts — unlike token counts — collide across execution
-        # modes, so only graph-replay samples may price the draft curve.
-        draft_curve = median_curve(
-            (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+        self, capture_sizes: list[int], **kwargs: Any
+    ) -> Iterator[dict[str, int | bool]]:
+        """Dummy-run kwargs whose step timings seed the 2D live cost surface."""
+        self._capture_sizes = tuple(capture_sizes)
+        self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        return plan_2d_profile_batches(
+            self.req_states,
+            self.num_speculative_steps,
+            self.num_bonus_tokens,
+            capture_sizes,
+            **kwargs,
         )
-        verify_curve, kv_cost_ms_per_token = fit_verify_cost_model(samples)
-        self.set_cost_curves(draft_curve, verify_curve, kv_cost_ms_per_token)
+
+    def set_initial_cost_curves(
+        self,
+        samples: list[StepTimingSample],
+        *,
+        ctx_windows: CtxWindows = (),
+        draft_ctx_windows: CtxWindows = (),
+    ) -> None:
+        draft_curve: list[tuple[int, float]] = []
+        verify_curve: list[tuple[int, float]] = []
+        if self._is_tp_rank_0:
+            verify_samples = [s for s in samples if not s.skip_drafts] or samples
+            ref_ctx = select_ref_context_len(verify_samples)
+            draft_curve = median_curve(
+                (s.num_reqs, s.drafter_ms)
+                for s in samples
+                if s.full_cudagraph and s.context_len == ref_ctx and not s.skip_drafts
+            ) or median_curve(
+                (s.num_reqs, s.drafter_ms)
+                for s in verify_samples
+                if s.context_len <= ref_ctx and not s.skip_drafts
+            )
+            verify_curve = median_curve(
+                (s.num_target_tokens, s.forward_ms)
+                for s in samples
+                if not s.skip_drafts
+                and (
+                    s.context_len == ref_ctx
+                    or (not s.full_cudagraph and s.context_len <= ref_ctx)
+                )
+            )
+        self.set_cost_curves(draft_curve, verify_curve)
+        if self.cost_tables is not None:
+            surface = None
+            if self._is_tp_rank_0:
+                surface = build_cost_surface_2d(
+                    samples,
+                    self.cost_tables[0],
+                    self.req_states.max_num_reqs,
+                    self._cudagraph_limit,
+                    ctx_windows=ctx_windows,
+                    draft_ctx_windows=draft_ctx_windows,
+                    capture_sizes=self._capture_sizes or None,
+                )
+            self._cost_surface = get_tp_group().broadcast_object(surface, src=0)
 
     def set_cost_curves(
         self,
         draft_curve: list[tuple[int, float]],
         verify_curve: list[tuple[int, float]],
-        kv_cost_ms_per_token: float = 0.0,
     ) -> None:
-        draft_curve, verify_curve, kv_cost_ms_per_token = (
-            get_tp_group().broadcast_object(
-                (draft_curve, verify_curve, kv_cost_ms_per_token), src=0
-            )
+        draft_curve, verify_curve = get_tp_group().broadcast_object(
+            (draft_curve, verify_curve), src=0
         )
         if not draft_curve or not verify_curve:
             raise RuntimeError(
@@ -553,6 +572,8 @@ class AdaptiveVerificationManager:
                 "`enable_adaptive_verification=false` in the speculative config to "
                 "verify a fixed number of drafts instead."
             )
+        self._cost_surface = None
+        self._pure_decode_skip_hint = None
         self.cost_tables = build_cost_tables_from_curves(
             draft_curve,
             verify_curve,
@@ -560,42 +581,521 @@ class AdaptiveVerificationManager:
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
-        self.kv_cost_ms_per_token = kv_cost_ms_per_token
-        logger.debug(
-            "DSpark cost tables: %s, verify cost per KV token: %.3g ms",
-            self.cost_tables,
-            kv_cost_ms_per_token,
+        logger.debug("DSpark cost tables: %s", self.cost_tables)
+
+    def _poll_live_timing_slot(self, slot: _LiveTimingSlot) -> None:
+        """Consume a completed timing slot without blocking the host."""
+        if not slot.armed:
+            return
+        ready = slot.draft_end.query()
+        slot.armed = slot.verify_recorded = False
+        if not ready:
+            return
+        actual_v = float(slot.verify_start.elapsed_time(slot.verify_end))
+        actual_d = float(slot.draft_start.elapsed_time(slot.draft_end))
+        self._live_step_count += 1
+        if self._live_step_count <= _LIVE_EMA_WARMUP_STEPS:
+            return
+        if slot.pred_verify_ctx_ms > 0.0:
+            self._kappa_verify, self._kappa_ctx = _update_kappa_pair_ema(
+                self._kappa_verify,
+                self._kappa_ctx,
+                actual_v,
+                slot.pred_verify_base_ms,
+                slot.pred_verify_ctx_ms,
+            )
+        else:
+            self._kappa_verify = _update_kappa_ema(
+                self._kappa_verify, actual_v, slot.pred_verify_ms
+            )
+        if not slot.skipped_drafts:
+            if slot.pred_draft_ctx_ms > 0.0:
+                self._kappa_draft, self._kappa_draft_ctx = _update_kappa_pair_ema(
+                    self._kappa_draft,
+                    self._kappa_draft_ctx,
+                    actual_d,
+                    slot.pred_draft_base_ms,
+                    slot.pred_draft_ctx_ms,
+                )
+            else:
+                self._kappa_draft = _update_kappa_ema(
+                    self._kappa_draft, actual_d, slot.pred_draft_ms
+                )
+
+    def abort_live_timing(self) -> None:
+        """Clear any uncompleted live-timing slot on non-eligible steps."""
+        self._active_live_slot = None
+
+    def record_live_verify_start(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        mean_context_len: float = 0.0,
+        skipped_drafts: bool = False,
+        *,
+        context_lens: np.ndarray | None = None,
+    ) -> None:
+        """Start non-blocking same-stream timing for a real target forward."""
+        if self.cost_tables is None or num_reqs <= 0 or num_tokens <= 0:
+            self._active_live_slot = None
+            return
+
+        # Lockstep counter incremented on all TP ranks before any event query.
+        self._live_sync_step += 1
+        slot = (
+            self._live_slots[self._live_slot_idx]
+            if self._is_tp_rank_0 and self._live_slots
+            else None
+        )
+        if slot is not None:
+            self._poll_live_timing_slot(slot)
+        if self._live_sync_step % _LIVE_TP_SYNC_INTERVAL == 0:
+            kv, kc, kd, kdc = get_tp_group().broadcast_object(
+                (
+                    self._kappa_verify,
+                    self._kappa_ctx,
+                    self._kappa_draft,
+                    self._kappa_draft_ctx,
+                ),
+                src=0,
+            )
+            self._kappa_verify, self._kappa_ctx = kv, kc
+            self._kappa_draft, self._kappa_draft_ctx = kd, kdc
+        if slot is None:
+            self._active_live_slot = None
+            return
+
+        if (surface := self._cost_surface) is not None:
+            base_arr, ctx_arr = surface.estimate_verify_components(
+                num_reqs, num_tokens, 0, mean_context_len, context_lens=context_lens
+            )
+            d_base, d_ctx, d_skip = surface.estimate_draft_components(
+                num_reqs, mean_context_len, context_lens=context_lens
+            )
+            v_base, v_ctx = float(base_arr[0]), float(ctx_arr[0])
+            draft_base = d_skip if skipped_drafts else d_base
+            draft_ctx = 0.0 if skipped_drafts else d_ctx
+        else:
+            v_arr, d_act, d_skip = self._estimate_step_costs(
+                num_reqs,
+                num_tokens,
+                0,
+                mean_context_len,
+                context_lens=context_lens,
+                apply_kappa=False,
+            )
+            v_base, v_ctx = float(v_arr[0]), 0.0
+            draft_base, draft_ctx = (d_skip if skipped_drafts else d_act), 0.0
+
+        slot.pred_verify_base_ms, slot.pred_verify_ctx_ms = v_base, v_ctx
+        slot.pred_verify_ms = v_base + v_ctx
+        slot.pred_draft_base_ms, slot.pred_draft_ctx_ms = draft_base, draft_ctx
+        slot.pred_draft_ms = draft_base + draft_ctx
+        slot.skipped_drafts = skipped_drafts
+        slot.verify_recorded = slot.armed = False
+        slot.verify_start.record()
+        self._active_live_slot = slot
+
+    def record_live_verify_end(self) -> None:
+        if (slot := self._active_live_slot) is not None:
+            slot.verify_end.record()
+            slot.verify_recorded = True
+
+    def record_live_draft_start(self) -> None:
+        if (slot := self._active_live_slot) is not None and slot.verify_recorded:
+            slot.draft_start.record()
+
+    def record_live_draft_end(self) -> None:
+        slot, self._active_live_slot = self._active_live_slot, None
+        if slot is not None and slot.verify_recorded:
+            slot.draft_end.record()
+            slot.armed = True
+            self._live_slot_idx = (self._live_slot_idx + 1) % len(self._live_slots)
+
+    def _estimate_step_costs(
+        self,
+        num_reqs: int,
+        num_non_draft_tokens: int,
+        max_draft_budget: int,
+        mean_context_len: float = 0.0,
+        *,
+        context_lens: np.ndarray | None = None,
+        apply_kappa: bool = True,
+        use_cudagraph: bool = True,
+    ) -> tuple[np.ndarray, float, float]:
+        """Return (verify_ms[0..max_draft_budget], draft_active_ms, draft_skip_ms)."""
+        kv = self._kappa_verify if apply_kappa else 1.0
+        kc = self._kappa_ctx if apply_kappa else 1.0
+        kd = self._kappa_draft if apply_kappa else 1.0
+        kdc = self._kappa_draft_ctx if apply_kappa else 1.0
+        if (surface := self._cost_surface) is not None:
+            verify_ms = surface.estimate_verify_ms(
+                num_reqs,
+                num_non_draft_tokens,
+                max_draft_budget,
+                mean_context_len,
+                kv,
+                kappa_ctx=kc,
+                context_lens=context_lens,
+                use_cudagraph=use_cudagraph,
+            )
+            d_act, d_skip = surface.estimate_draft_ms(
+                num_reqs,
+                mean_context_len,
+                kd,
+                kappa_draft_ctx=kdc,
+                context_lens=context_lens,
+            )
+            return verify_ms, d_act, d_skip
+        assert self.cost_tables is not None
+        draft_cost_ms, verify_cost_ms = self.cost_tables
+        req_idx = min(num_reqs, len(draft_cost_ms) - 1)
+        end = num_non_draft_tokens + max_draft_budget + 1
+        return (
+            verify_cost_ms[num_non_draft_tokens:end] * kv,
+            float(draft_cost_ms[req_idx]) * kd,
+            0.0,
         )
 
-    def record_confidences(
-        self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+    def _reset_skip_state(
+        self,
+        *,
+        warmup: bool = False,
+        reset_interval: bool = False,
+        verify_probe: bool = False,
     ) -> None:
-        """Publish this step's raw confidences for the ranking kernel and start
-        copying them to the CPU, where a later step's budget reads them."""
-        num_reqs = input_batch.num_reqs
-        ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
-        with gpu_sync_allowed():
-            self._copy_events[ready_idx].synchronize()
-        resets = self._pending_resets[ready_idx]
+        self._skipping_drafts = False
+        self._consecutive_skipped_steps = self._consecutive_zero_verify_steps = 0
+        self._skip_enter_streak = 0
+        if reset_interval:
+            self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
+        if warmup:
+            self._skip_probe_warmup_steps = max(1, len(self._stale_confidences))
+        if verify_probe:
+            self._verify_probe_pending = True
+
+    def _slot_valid_steps(self, slots: np.ndarray) -> np.ndarray:
+        return self._stale_valid_steps[self._stale_idx][slots]
+
+    def _max_draft_budget(self, num_reqs: int, total_drafts: int) -> int:
+        return min(
+            total_drafts,
+            max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
+        )
+
+    def _score_draft_survival(
+        self,
+        slots: np.ndarray,
+        row_caps: np.ndarray,
+        max_drafts: int,
+        *,
+        update_ema: bool,
+        obs_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Compute per-slot survival and return the top `max_drafts` scores."""
+        self._ensure_stale_synced(self._stale_idx)
+        confs = self._stale_confidences[self._stale_idx].np[slots]
         if self._undrafted is not None:
-            # A slot reset since that proposal now belongs to a new request.
-            slots = self._stale_slots[ready_idx]
-            slots = slots[~np.isin(slots, resets)]
-            self._undrafted.update(
-                self._stale_confidences[ready_idx].np,
-                self._stale_num_drafted[ready_idx].np,
-                slots,
+            confs = fill_undrafted(
+                confs,
+                self._stale_num_drafted[self._stale_idx].np[slots],
+                self._undrafted.mean(slots),
             )
-        if resets:
-            self._stale_confidences[ready_idx].np[resets] = 1.0
-            if self._undrafted is not None:
-                self._stale_num_drafted[ready_idx].np[resets] = (
-                    self.num_speculative_steps
+        confs = np.where(
+            np.isfinite(confs) & (confs > 0.0), np.minimum(confs, 1.0), 0.0
+        )
+        col_idx = np.arange(self.num_speculative_steps)[None, :]
+        row_mask = col_idx < row_caps[:, None]
+        valid_cols = col_idx < self._slot_valid_steps(slots)[:, None]
+        valid = row_mask & valid_cols
+        survival = np.cumprod(
+            np.where(valid_cols, confs, 0.0), axis=1, dtype=np.float32
+        )
+        num_active = int(np.count_nonzero(row_caps > 0))
+        if update_ema and len(slots) > 0 and valid.any():
+            col_counts = valid.sum(axis=0)
+            col_means = np.where(valid, survival, 0.0).sum(axis=0) / np.maximum(
+                col_counts, 1
+            )
+            ema = self._mean_survival_ema
+            self._mean_survival_ema = np.where(
+                col_counts > 0,
+                col_means if ema is None else 0.75 * ema + 0.25 * col_means,
+                1.0 if ema is None else ema,
+            ).astype(np.float32)
+        if self._mean_survival_ema is not None and (
+            num_active == 1 if update_ema else len(slots) == 1
+        ):
+            ema_mono = np.minimum.accumulate(self._mean_survival_ema)
+            survival = np.where(
+                valid_cols, 0.5 * survival + 0.5 * ema_mono[None, :], 0.0
+            )
+        if obs_mask is not None and not obs_mask.all() and obs_mask.any():
+            imputed = survival[obs_mask].mean(axis=0)
+            survival = survival.copy()
+            survival[~obs_mask] = np.where(valid_cols[~obs_mask], imputed, 0.0)
+        if max_drafts <= 0:
+            return np.empty(0, dtype=np.float32)
+        if num_active == 1:
+            return survival[int(np.flatnonzero(row_caps > 0)[0]), :max_drafts]
+        return np.sort(survival[row_mask])[::-1][:max_drafts]
+
+    def _refresh_unscheduled_early_exit(
+        self, input_batch: "InputBatch", *, skip: bool, num_spec_tokens: int
+    ) -> None:
+        assert self._early_exit is not None
+        eff_steps = (
+            0 if skip else min(self.num_speculative_steps, max(0, int(num_spec_tokens)))
+        )
+        if eff_steps <= 0 or input_batch.num_reqs <= 0:
+            self._early_exit.set_stop_params(0.0, 0)
+            return
+        if input_batch.has_prefill:
+            sampling_mask = (
+                input_batch.num_computed_tokens_np
+                + _non_draft_scheduled_tokens(input_batch)
+                >= input_batch.prefill_len_np
+            )
+            num_sampling_reqs = int(np.count_nonzero(sampling_mask))
+        else:
+            num_sampling_reqs = input_batch.num_reqs
+        self._early_exit.set_stop_params(0.0, num_sampling_reqs * eff_steps)
+
+    def on_step_start(
+        self,
+        input_batch: "InputBatch",
+        batch_desc: "BatchExecutionDescriptor",
+        dp_sync_state: "DPSyncState | None",
+        *,
+        scheduler_skip_drafts: bool,
+        num_spec_tokens_to_schedule: int,
+    ) -> bool:
+        """Decide DP=1 adaptive draft bypass and arm live verify timing."""
+        early_exit_updated = self._early_exit_params_set_this_step
+        self._early_exit_params_set_this_step = False
+        av_skip_drafts = (
+            dp_sync_state is None
+            and self.supports_skip_drafts
+            and not scheduler_skip_drafts
+            and not input_batch.has_prefill
+            and self.should_skip_next_drafts(
+                input_batch.num_reqs,
+                input_batch.idx_mapping_np,
+                input_batch.num_reqs,
+                max_steps_per_req=num_spec_tokens_to_schedule,
+            )
+        )
+        self._pure_decode_skip_hint = None
+        if self._early_exit is not None and not early_exit_updated:
+            self._refresh_unscheduled_early_exit(
+                input_batch,
+                skip=scheduler_skip_drafts or av_skip_drafts,
+                num_spec_tokens=num_spec_tokens_to_schedule,
+            )
+        if input_batch.has_prefill:
+            self.abort_live_timing()
+            return av_skip_drafts
+
+        live_num_tokens = (
+            max(input_batch.num_tokens, dp_sync_state.max_unpadded_tokens)
+            if dp_sync_state is not None
+            else input_batch.num_tokens
+        )
+        dp_ambiguous = dp_sync_state is not None and (
+            dp_sync_state.eager
+            or dp_sync_state.peer_skewed
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or (
+                self._cost_surface is not None
+                and self._cost_surface.has_active_token_cost_in_graph(
+                    batch_desc.num_tokens
                 )
-            resets.clear()
-        # The oldest step's copy has landed: budgets read it, this step
-        # overwrites the slot they were reading before.
-        self._stale_idx, write_idx = ready_idx, self._stale_idx
+                and batch_desc.num_tokens > dp_sync_state.max_unpadded_tokens
+            )
+        )
+        can_time = not dp_ambiguous and (
+            batch_desc.cg_mode == CUDAGraphMode.FULL
+            or (dp_sync_state is None and 0 < self._cudagraph_limit < live_num_tokens)
+        )
+        if can_time:
+            live_num_reqs = (
+                max(input_batch.num_reqs, dp_sync_state.num_reqs)
+                if dp_sync_state is not None
+                and batch_desc.cg_mode != CUDAGraphMode.NONE
+                else input_batch.num_reqs
+            )
+            skipped = (
+                dp_sync_state.skip_drafts
+                if dp_sync_state is not None
+                else (scheduler_skip_drafts or av_skip_drafts)
+            )
+            self.record_live_verify_start(
+                num_reqs=live_num_reqs,
+                num_tokens=live_num_tokens,
+                skipped_drafts=skipped,
+                context_lens=input_batch.num_computed_tokens_np,
+            )
+        else:
+            self.abort_live_timing()
+        return av_skip_drafts
+
+    def on_drafts_proposed(
+        self,
+        confidence_probs: torch.Tensor,
+        input_batch: "InputBatch",
+        num_spec_tokens: int,
+    ) -> None:
+        """Record draft availability and stage confidence probs after propose()."""
+        self.set_draft_availability(input_batch.idx_mapping_np, num_spec_tokens)
+        if num_spec_tokens > 0:
+            self.record_confidences(
+                confidence_probs, input_batch, num_written_steps=num_spec_tokens
+            )
+
+    def should_skip_next_drafts(
+        self,
+        num_reqs: int,
+        slots: np.ndarray,
+        num_sampling_requests: int,
+        *,
+        max_steps_per_req: int | None = None,
+    ) -> bool:
+        """Exact two-branch R0 vs R1* decision for whether to bypass next drafting."""
+        eff_steps = (
+            self.num_speculative_steps
+            if max_steps_per_req is None
+            else min(int(max_steps_per_req), self.num_speculative_steps)
+        )
+        if (
+            self.cost_tables is None
+            or self._cost_surface is None
+            or num_reqs <= 0
+            or num_sampling_requests <= 0
+            or eff_steps <= 0
+        ):
+            return False
+        if self._skip_probe_warmup_steps > 0:
+            self._skip_probe_warmup_steps -= 1
+            self._reset_skip_state()
+            return False
+
+        skipping, consec = self._skipping_drafts, self._consecutive_skipped_steps
+        if skipping and consec >= self._skip_probe_interval:
+            self._skip_probe_interval = min(
+                self._skip_probe_interval * 2, _SKIP_DRAFTS_PROBE_INTERVAL_MAX
+            )
+            self._reset_skip_state(warmup=True, verify_probe=True)
+            return False
+
+        decision = (
+            self._decide_skip_next_drafts_rank0(
+                num_reqs, slots, num_sampling_requests, eff_steps, skipping
+            )
+            if self._is_tp_rank_0
+            else None
+        )
+        synced = get_tp_group().broadcast_object(decision, src=0)
+        assert synced is not None
+        skip, tag = synced
+        if tag == "noop":
+            return False
+        if tag in ("reset_idle", "reset_warmup"):
+            self._reset_skip_state(
+                warmup=(tag == "reset_warmup"),
+                reset_interval=skipping,
+                verify_probe=skipping,
+            )
+            return False
+        if not skip and skipping:
+            self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
+        self._skipping_drafts = skip
+        self._consecutive_skipped_steps = consec + 1 if skip else 0
+        return skip
+
+    def _decide_skip_next_drafts_rank0(
+        self,
+        num_reqs: int,
+        slots: np.ndarray,
+        num_sampling_requests: int,
+        eff_steps: int,
+        skipping: bool,
+    ) -> tuple[bool, _SkipDecisionTag]:
+        """Rank-0 skip evaluation returning `(skip, tag)`."""
+        assert self._cost_surface is not None
+        hint, self._pure_decode_skip_hint = self._pure_decode_skip_hint, None
+        self._ensure_stale_synced(self._stale_idx)
+        slot_valid = np.minimum(self._slot_valid_steps(slots), eff_steps)
+        if int(slot_valid.max(initial=0)) <= 0:
+            return False, "noop"
+        obs_mask = self._stale_observed[self._stale_idx][slots]
+        num_obs = int(np.count_nonzero(obs_mask))
+        if num_obs * 2 < len(slots):
+            return False, ("reset_warmup" if skipping and num_obs > 0 else "reset_idle")
+
+        ctx_lens_np = self.req_states.num_computed_tokens_np[slots]
+        kappas = (
+            self._kappa_verify,
+            self._kappa_ctx,
+            self._kappa_draft,
+            self._kappa_draft_ctx,
+        )
+        if (
+            hint is not None
+            and num_obs == len(slots)
+            and num_reqs == len(slots)
+            and num_sampling_requests == len(slots)
+            and hint[2] == self._stale_idx
+            and hint[3] == id(self._cost_surface)
+            and hint[5] == kappas
+            and np.array_equal(slots, hint[0])
+            and np.array_equal(slot_valid, hint[1])
+            and np.array_equal(ctx_lens_np, hint[4])
+        ):
+            rate_active, rate_bypass = hint[6], hint[7]
+        else:
+            max_drafts = self._max_draft_budget(num_reqs, int(slot_valid.sum()))
+            scores = self._score_draft_survival(
+                slots, slot_valid, max_drafts, update_ema=False, obs_mask=obs_mask
+            )
+            verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
+                num_reqs, num_reqs, max_drafts, context_lens=ctx_lens_np
+            )
+            rate_bypass = float(num_sampling_requests) / max(
+                float(verify_ms[0]) + draft_skip_ms, 1e-6
+            )
+            rate_active = float(num_sampling_requests) / max(
+                float(verify_ms[0]) + draft_active_ms, 1e-6
+            )
+            if max_drafts > 0:
+                exp_acc = float(num_sampling_requests) + np.cumsum(
+                    scores, dtype=np.float64
+                )
+                denom = np.maximum(verify_ms[1:] + draft_active_ms, 1e-6)
+                rate_active = max(rate_active, float(np.max(exp_acc / denom)))
+
+        if skipping:
+            skip = rate_bypass > rate_active
+            self._skip_enter_streak = _SKIP_DRAFTS_ENTER_STREAK if skip else 0
+        elif rate_bypass > rate_active * _SKIP_DRAFTS_HYSTERESIS:
+            self._skip_enter_streak += 1
+            skip = self._skip_enter_streak >= _SKIP_DRAFTS_ENTER_STREAK
+        else:
+            self._skip_enter_streak, skip = 0, False
+        return skip, "apply"
+
+    def record_confidences(
+        self,
+        confidence_probs: torch.Tensor,
+        input_batch: "InputBatch",
+        *,
+        num_written_steps: int | None = None,
+    ) -> None:
+        """Publish this step's raw confidences and kick off async D2H copy."""
+        self._pure_decode_skip_hint = None
+        num_reqs = input_batch.num_reqs
+        write_idx = self._stale_idx
+        self._ensure_stale_synced(write_idx)
+        self._stale_idx = (write_idx + 1) % len(self._stale_confidences)
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
@@ -605,6 +1105,21 @@ class AdaptiveVerificationManager:
                 self._early_exit.num_drafted_per_req
             )
             self._stale_slots[write_idx] = input_batch.idx_mapping_np.copy()
+        written = (
+            self.num_speculative_steps
+            if num_written_steps is None
+            else max(0, min(int(num_written_steps), self.num_speculative_steps))
+        )
+        idx_np = input_batch.idx_mapping_np
+        self._gpu_valid_steps[idx_np] = written
+        self._stale_valid_steps[write_idx][:] = self._gpu_valid_steps
+        obs_idx = idx_np[
+            input_batch.num_computed_tokens_np
+            + _non_draft_scheduled_tokens(input_batch)
+            >= input_batch.prefill_len_np
+        ]
+        self._gpu_confidence_observed[obs_idx] = True
+        self._stale_observed[write_idx][:] = self._gpu_confidence_observed
 
         current_stream = torch.accelerator.current_stream(self.req_states.device)
         self._copy_stream.wait_stream(current_stream)
@@ -613,6 +1128,150 @@ class AdaptiveVerificationManager:
             if self._early_exit is not None:
                 self._stale_num_drafted[write_idx].copy_to_cpu()
             self._copy_events[write_idx].record()
+        self._stale_synced[write_idx] = False
+
+    def _price_draft_budget_rank0(
+        self,
+        slots: np.ndarray,
+        eligible_drafts: np.ndarray,
+        num_non_draft_tokens: np.ndarray,
+        ctx_lens_np: np.ndarray,
+        is_decode_req: np.ndarray,
+        sampling_mask: np.ndarray,
+        max_draft_budget: int,
+    ) -> tuple[np.ndarray, tuple[int, int, float, float]]:
+        """Score survival and select optimal draft and early-exit budgets."""
+        num_sampling_reqs = int(np.count_nonzero(sampling_mask))
+        scores = self._score_draft_survival(
+            slots, eligible_drafts, max_draft_budget, update_ema=True
+        )
+        draft_cum_gain = np.concatenate(([0.0], np.cumsum(scores, dtype=np.float64)))
+        mixed_non_decode_graph = bool(
+            np.any(~is_decode_req & ~((num_non_draft_tokens == 1) & (ctx_lens_np > 0)))
+        )
+        verify_ms, draft_active_ms, draft_skip_ms = self._estimate_step_costs(
+            len(slots),
+            int(num_non_draft_tokens.sum()),
+            max_draft_budget,
+            context_lens=ctx_lens_np,
+            use_cudagraph=not mixed_non_decode_graph,
+        )
+        if np.any(~is_decode_req) and max_draft_budget > 0 and num_sampling_reqs > 0:
+            self._pure_decode_skip_hint = None
+            dec_ctx = ctx_lens_np[sampling_mask] + np.maximum(
+                0, num_non_draft_tokens[sampling_mask] - 1
+            )
+            dec_verify_ms, dec_draft_ms, _ = self._estimate_step_costs(
+                num_sampling_reqs,
+                num_sampling_reqs,
+                max_draft_budget,
+                context_lens=dec_ctx,
+                use_cudagraph=True,
+            )
+            early_exit_budget, step_rate = _select_optimal_budget(
+                num_sampling_reqs, draft_cum_gain, dec_verify_ms, dec_draft_ms
+            )
+            draft_budget, _ = _select_optimal_budget(
+                num_sampling_reqs,
+                draft_cum_gain,
+                verify_ms,
+                0.0,
+                hurdle_rate=step_rate,
+            )
+            stop_thresh = float(dec_draft_ms / self.num_speculative_steps * step_rate)
+            return draft_cum_gain, (
+                draft_budget,
+                early_exit_budget,
+                stop_thresh,
+                step_rate,
+            )
+
+        draft_budget, step_rate = _select_optimal_budget(
+            num_sampling_reqs, draft_cum_gain, verify_ms, draft_active_ms
+        )
+        if (
+            self._cost_surface is not None
+            and not np.any(~is_decode_req)
+            and num_sampling_reqs == len(slots)
+            and int(num_non_draft_tokens.sum()) == len(slots)
+            and int(eligible_drafts.sum()) > 0
+        ):
+            rate_bypass = float(num_sampling_reqs) / max(
+                float(verify_ms[0]) + draft_skip_ms, 1e-6
+            )
+            self._pure_decode_skip_hint = (
+                slots.copy(),
+                eligible_drafts.copy(),
+                self._stale_idx,
+                id(self._cost_surface),
+                ctx_lens_np.copy(),
+                (
+                    self._kappa_verify,
+                    self._kappa_ctx,
+                    self._kappa_draft,
+                    self._kappa_draft_ctx,
+                ),
+                float(step_rate),
+                rate_bypass,
+            )
+        else:
+            self._pure_decode_skip_hint = None
+        if int(eligible_drafts.sum()) == 0 and num_sampling_reqs > 0:
+            early_exit_budget = num_sampling_reqs * self.num_speculative_steps
+            stop_thresh = 0.0
+        else:
+            early_exit_budget = draft_budget
+            stop_thresh = float(
+                draft_active_ms / self.num_speculative_steps * step_rate
+            )
+        return draft_cum_gain, (draft_budget, early_exit_budget, stop_thresh, 0.0)
+
+    def _resolve_budget_and_sync_tp(
+        self,
+        rank0_pricing: tuple[int, int, float, float] | None,
+        *,
+        max_draft_budget: int,
+        num_draft_reqs: int,
+    ) -> tuple[int, int, bool, float]:
+        """Apply probe/deadzone overrides on rank 0 and sync across TP."""
+        payload: tuple[int, int, float, bool, bool, float] | None = None
+        if self._is_tp_rank_0:
+            assert rank0_pricing is not None
+            db, eb, stop_thresh, hr = rank0_pricing
+            up = dp = False
+            if self._verify_probe_pending and max_draft_budget > 0:
+                if db == 0 and num_draft_reqs > 0:
+                    db, up = min(num_draft_reqs, max_draft_budget), True
+            elif (
+                max_draft_budget > 0
+                and db == 0
+                and not self._skipping_drafts
+                and self._consecutive_zero_verify_steps + 1 >= self._skip_probe_interval
+                and num_draft_reqs > 0
+            ):
+                db = min(num_draft_reqs, max_draft_budget)
+                up = dp = True
+            payload = (db, max(eb, db) if up else eb, stop_thresh, up, dp, hr)
+
+        if max_draft_budget > 0:
+            self._verify_probe_pending = False
+        synced = get_tp_group().broadcast_object(payload, src=0)
+        assert synced is not None
+        db, eb, self._draft_stop_threshold, up, dp, hr = synced
+        if dp:
+            self._consecutive_zero_verify_steps = 0
+            self._skip_probe_interval = min(
+                self._skip_probe_interval * 2, _SKIP_DRAFTS_PROBE_INTERVAL_MAX
+            )
+        elif up:
+            self._consecutive_zero_verify_steps = 0
+        elif max_draft_budget > 0 and db == 0:
+            self._consecutive_zero_verify_steps += 1
+        elif db > 0:
+            self._consecutive_zero_verify_steps = 0
+            if not self._skipping_drafts:
+                self._skip_probe_interval = _SKIP_DRAFTS_PROBE_INTERVAL
+        return db, eb, up, hr
 
     def get_num_tokens(
         self,
@@ -620,72 +1279,61 @@ class AdaptiveVerificationManager:
         scheduled_drafts: np.ndarray,
         slots: np.ndarray,
     ) -> int:
-        """Token count once the draft budget is trimmed to fit.
-
-        Stashes the chosen budget in `_batch_budget` for the compaction and
-        reallocation that follow in the same batch order.
-        """
+        """Token count once the draft budget is trimmed to fit."""
         assert self.cost_tables is not None
-        num_reqs = scheduled_tokens.shape[0]
-        num_non_draft_tokens = scheduled_tokens - scheduled_drafts
-        stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
-        if self._undrafted is not None:
-            stale_confidences = fill_undrafted(
-                stale_confidences,
-                self._stale_num_drafted[self._stale_idx].np[slots],
-                self._undrafted.mean(slots),
+        raw_scheduled_drafts = scheduled_drafts
+        num_non_draft_tokens = scheduled_tokens - raw_scheduled_drafts
+        ctx_lens_np = self.req_states.num_computed_tokens_np[slots]
+        prefill_lens_np = self.req_states.prefill_len.np[slots]
+        is_decode_req = ctx_lens_np >= prefill_lens_np
+        eligible_drafts = np.where(
+            is_decode_req,
+            np.minimum(raw_scheduled_drafts, self._available_draft_slots[slots]),
+            0,
+        )
+        max_draft_budget = self._max_draft_budget(
+            scheduled_tokens.shape[0], int(eligible_drafts.sum())
+        )
+        sampling_mask = ctx_lens_np + num_non_draft_tokens >= prefill_lens_np
+        num_sampling_reqs = int(np.count_nonzero(sampling_mask))
+
+        draft_cum_gain: np.ndarray | None = None
+        rank0_pricing: tuple[int, int, float, float] | None = None
+        if self._is_tp_rank_0:
+            draft_cum_gain, rank0_pricing = self._price_draft_budget_rank0(
+                slots,
+                eligible_drafts,
+                num_non_draft_tokens,
+                ctx_lens_np,
+                is_decode_req,
+                sampling_mask,
+                max_draft_budget,
             )
-        stale_confidences = np.where(
-            np.isfinite(stale_confidences) & (stale_confidences > 0.0),
-            np.minimum(stale_confidences, 1.0),
-            0.0,
+
+        draft_budget, early_exit_budget, uniform_probe_one, mixed_hurdle_rate = (
+            self._resolve_budget_and_sync_tp(
+                rank0_pricing,
+                max_draft_budget=max_draft_budget,
+                num_draft_reqs=int(np.count_nonzero(eligible_drafts > 0)),
+            )
         )
-        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
-        steps = np.arange(self.num_speculative_steps)
-        valid = steps[None, :] < scheduled_drafts[:, None]
-        scores = np.sort(survival_probability[valid])[::-1]
-        num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
-        max_draft_budget = min(
-            int(scheduled_drafts.sum()),
-            max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
+        is_mixed = bool(
+            np.any(~is_decode_req) and max_draft_budget > 0 and num_sampling_reqs > 0
         )
-        scores = scores[:max_draft_budget]
-        draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_kv_tokens = (
-            self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
+        self._batch_budget = _BatchDraftBudget(
+            eligible_drafts,
+            num_non_draft_tokens,
+            draft_budget,
+            int(raw_scheduled_drafts.sum()),
+            uniform_probe_one,
+            early_exit_budget,
+            draft_cum_gain,
+            num_sampling_reqs,
+            ctx_lens_np,
+            is_mixed,
+            mixed_hurdle_rate,
         )
-        num_sampling_requests = np.count_nonzero(
-            num_kv_tokens >= self.req_states.prefill_len.np[slots]
-        )
-        num_tokens_to_estimated_accepted_tokens = np.concatenate(
-            ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
-        )
-        costs = (
-            draft_cost_ms[num_reqs]
-            + self.kv_cost_ms_per_token * float(num_kv_tokens.sum())
-            + verify_cost_ms[
-                num_non_draft_tokens_total : num_non_draft_tokens_total
-                + max_draft_budget
-                + 1
-            ]
-        )
-        tokens_per_ms = num_tokens_to_estimated_accepted_tokens / costs
-        draft_budget = int(np.argmax(tokens_per_ms))
-        # For draft early exit: drafting one more position costs draft_cost_ms / k
-        # (drafting time taken as linear in positions); it pays off if it adds at
-        # least that much time's worth of tokens at this step's expected rate.
-        draft_stop_threshold = float(
-            draft_cost_ms[num_reqs]
-            / self.num_speculative_steps
-            * tokens_per_ms[draft_budget]
-        )
-        # Rank-local confidences must not select different TP execution sizes
-        # (nor, with draft early exit, different draft lengths).
-        draft_budget, self._draft_stop_threshold = get_tp_group().broadcast_object(
-            (draft_budget, draft_stop_threshold), src=0
-        )
-        self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
-        return num_non_draft_tokens_total + draft_budget
+        return int(num_non_draft_tokens.sum()) + draft_budget
 
     def refill_draft_budget(
         self,
@@ -706,17 +1354,75 @@ class AdaptiveVerificationManager:
             or num_tokens >= batch_desc.num_tokens
         ):
             return num_tokens
-        drafts, non_drafts, budget = batch_budget
-        num_non_draft_tokens = int(non_drafts.sum())
-        budget_limit = min(
+        drafts = batch_budget.eligible_drafts
+        budget = batch_budget.draft_budget
+        num_non_draft_tokens = int(batch_budget.num_non_draft_tokens.sum())
+        max_graph_budget = min(
             int(drafts.sum()),
-            self._max_total_logits - len(drafts) * self.num_bonus_tokens,
+            self._max_total_logits - drafts.shape[0] * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
-        if budget_limit > budget:
-            self._batch_budget = (drafts, non_drafts, budget_limit)
-            budget = budget_limit
+        if max_graph_budget <= budget:
+            return num_tokens
+        peer_active = dp_sync_state.max_unpadded_tokens
+        has_active_verify = bool(
+            self._cost_surface is not None
+            and self._cost_surface.has_active_token_cost_in_graph(batch_desc.num_tokens)
+            and peer_active > 0
+        )
+        free_budget = min(
+            max_graph_budget, max(budget, peer_active - num_non_draft_tokens)
+        )
+        if self._cost_surface is None or not has_active_verify:
+            new_budget = max_graph_budget
+        elif batch_budget.num_sampling_requests <= 0:
+            new_budget = free_budget
+        else:
+            new_budget = 0
+            if self._is_tp_rank_0:
+                if batch_budget.draft_cum_gain is None:
+                    new_budget = free_budget
+                else:
+                    v_ms, d_ms, _ = self._estimate_step_costs(
+                        drafts.shape[0],
+                        num_non_draft_tokens,
+                        max_graph_budget,
+                        context_lens=batch_budget.ctx_lens_np,
+                    )
+                    gains = batch_budget.draft_cum_gain[budget : max_graph_budget + 1]
+                    eff_v = np.maximum(v_ms[budget:], v_ms[free_budget])
+                    hr = (
+                        batch_budget.mixed_hurdle_rate
+                        if batch_budget.is_mixed_prefill
+                        else 0.0
+                    )
+                    n_samp = batch_budget.num_sampling_requests
+                    delta, _ = _select_optimal_budget(
+                        n_samp, gains, eff_v, d_ms, hurdle_rate=hr
+                    )
+                    new_budget = budget + delta
+            new_budget = get_tp_group().broadcast_object(new_budget, src=0)
+        if new_budget > budget:
+            self._batch_budget = batch_budget._replace(
+                draft_budget=new_budget,
+                uniform_probe_one=False,
+                early_exit_budget=max(batch_budget.early_exit_budget, new_budget),
+            )
+            budget = new_budget
         return num_non_draft_tokens + budget
+
+    def get_scheduled_tokens_upper_bound(self) -> np.ndarray:
+        """Tight per-request CPU upper bound on tokens executed after reallocation."""
+        batch_budget = self._batch_budget
+        assert batch_budget is not None
+        per_req_cap = (
+            min(1, batch_budget.draft_budget)
+            if batch_budget.uniform_probe_one
+            else batch_budget.draft_budget
+        )
+        return batch_budget.num_non_draft_tokens + np.minimum(
+            batch_budget.eligible_drafts, np.int32(per_req_cap)
+        )
 
     def compact_batch(
         self,
@@ -724,23 +1430,18 @@ class AdaptiveVerificationManager:
         num_scheduled_tokens: np.ndarray,
         cu_num_logits_np: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compact the CPU batch to the chosen draft budget.
-
-        Returns the compacted per-request token counts and the CPU cu_num_logits_np.
-        If the draft budget is 0, we can know cu_num_logits_np exactly, otherwise
-        its unchanged/an-upper-bound.
-        """
+        """Compact the CPU batch to the chosen draft budget."""
         batch_budget = self._batch_budget
         assert batch_budget is not None
-        _, _, draft_budget = batch_budget
+        eligible_drafts = batch_budget.eligible_drafts
+        draft_budget = batch_budget.draft_budget
         num_drafts = int(num_draft_tokens_per_req.sum())
-        if draft_budget == num_drafts:
+        eligible_total = int(eligible_drafts.sum())
+        if draft_budget == num_drafts and eligible_total == num_drafts:
             return num_scheduled_tokens, cu_num_logits_np
 
         num_non_draft_tokens = num_scheduled_tokens - num_draft_tokens_per_req
         if draft_budget == 0:
-            # The draft budget is 0, so we can know cu_num_logits_np exactly. This helps
-            # when we would exceed the sampler logit chunk size.
             num_reqs = num_scheduled_tokens.shape[0]
             cu_num_logits_np = (
                 np.arange(num_reqs + 1, dtype=cu_num_logits_np.dtype)
@@ -748,85 +1449,147 @@ class AdaptiveVerificationManager:
             )
             return num_non_draft_tokens, cu_num_logits_np
 
-        is_verification_request = num_draft_tokens_per_req > 0
-        num_verification_reqs = int(is_verification_request.sum())
-        # sort_batch_req_ids keeps verification requests at the front.
-        assert np.all(is_verification_request[:num_verification_reqs])
-        # for the CPU side buffer we distribute draft tokens evenly
+        # Keep raw cu_num_logits_np when draft_budget > 0 for BatchSharder.
+        if draft_budget >= eligible_total:
+            return num_non_draft_tokens + eligible_drafts, cu_num_logits_np
+
         draft_lens_cpu = np.zeros_like(num_non_draft_tokens)
-        draft_lens_cpu[:num_verification_reqs] = draft_budget // num_verification_reqs
-        draft_lens_cpu[: draft_budget % num_verification_reqs] += 1
+        remaining = draft_budget
+        active = np.flatnonzero(eligible_drafts > 0)
+        while remaining > 0:
+            caps = eligible_drafts[active] - draft_lens_cpu[active]
+            share = remaining // len(active)
+            if share > 0:
+                add = np.minimum(caps, share)
+                draft_lens_cpu[active] += add
+                remaining -= int(add.sum())
+                active = active[caps > add]
+            else:
+                draft_lens_cpu[active[:remaining]] += 1
+                remaining = 0
         return num_non_draft_tokens + draft_lens_cpu, cu_num_logits_np
 
+    def _stage_host_reallocation(
+        self, admitted_np: np.ndarray, num_non_draft_tokens: np.ndarray, num_tokens: int
+    ) -> None:
+        num_reqs = len(admitted_np)
+        cu_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
+        cu_logits_np[0] = 0
+        np.cumsum(admitted_np + self.num_bonus_tokens, out=cu_logits_np[1:])
+        async_tensor_h2d(cu_logits_np, out=self._cu_num_logits[: num_reqs + 1])
+
+        qsl_np = np.empty(self.query_start_loc.shape[0], dtype=np.int32)
+        qsl_np[0] = 0
+        np.cumsum(admitted_np + num_non_draft_tokens, out=qsl_np[1 : num_reqs + 1])
+        qsl_np[num_reqs + 1 :] = num_tokens
+        async_tensor_h2d(qsl_np, out=self.query_start_loc)
+
+    def _admit_host_drafts(
+        self, batch_budget: _BatchDraftBudget, num_reqs: int
+    ) -> np.ndarray:
+        eligible = batch_budget.eligible_drafts
+        budget = batch_budget.draft_budget
+        if budget == 0:
+            return np.zeros(num_reqs, dtype=np.int32)
+        if batch_budget.uniform_probe_one:
+            elig_idx = np.flatnonzero(eligible > 0)
+            if budget < len(elig_idx):
+                start = self._tie_step % len(elig_idx)
+                self._tie_step += 1
+                elig_idx = np.roll(elig_idx, -start)[:budget]
+            admitted = np.zeros(num_reqs, dtype=np.int32)
+            admitted[elig_idx] = 1
+            return admitted
+        if budget >= int(eligible.sum()):
+            return eligible
+        return np.minimum(eligible, budget)
+
     def reallocate_drafts(
-        self, idx_mapping: torch.Tensor
+        self,
+        idx_mapping: torch.Tensor,
+        *,
+        cu_num_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int, AdmittedDraftCounts | None]:
-        """The admitted draft counts are None unless copy_admitted_drafts_to_host
-        is set and the budget binds; otherwise the host counts are already exact.
-        """
+        """Rank and admit `draft_budget` slots on device or host."""
         batch_budget, self._batch_budget = self._batch_budget, None
         assert batch_budget is not None
-        scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
+        eligible_drafts = batch_budget.eligible_drafts
+        num_non_draft_tokens = batch_budget.num_non_draft_tokens
+        draft_budget = batch_budget.draft_budget
+        raw_total_drafts = batch_budget.raw_total_drafts
+        if self._early_exit is not None:
+            self._early_exit.set_stop_params(
+                self._draft_stop_threshold, batch_budget.early_exit_budget
+            )
+            self._early_exit_params_set_this_step = True
+        if (
+            cu_num_logits is not None
+            and draft_budget > 0
+            and draft_budget == raw_total_drafts
+        ):
+            self.last_per_req_draft_ub = eligible_drafts
+            return cu_num_logits, self.query_start_loc, draft_budget, None
+
         num_reqs = idx_mapping.shape[0]
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
-        if self._early_exit is not None:
-            # This step's propose reads them.
-            self._early_exit.set_stop_params(self._draft_stop_threshold, draft_budget)
-
-        # Rank draft slots by survival probability and admit the best prefix.
-        # capacities enters holding each request's valid draft count (the kernel
-        # uses it to bound eligible slots) and leaves holding the admitted count.
+        eligible_total = int(eligible_drafts.sum())
+        needs_gpu_ranking = (
+            not batch_budget.uniform_probe_one
+            and 0 < draft_budget < eligible_total
+            and int(np.count_nonzero(eligible_drafts > 0)) > 1
+        )
         capacities = self._batch_draft_capacity[:num_reqs]
-        if draft_budget == 0:
-            capacities.zero_()
+        if not needs_gpu_ranking:
+            admitted_np = self._admit_host_drafts(batch_budget, num_reqs)
+            self.last_per_req_draft_ub = admitted_np
+            self._stage_host_reallocation(admitted_np, num_non_draft_tokens, num_tokens)
         else:
-            async_tensor_h2d(scheduled_drafts, out=capacities)
-            if draft_budget < int(scheduled_drafts.sum()):
-                assign_draft_token_budget(
-                    self._confidence_probs,
-                    idx_mapping,
-                    capacities,
-                    draft_budget,
-                    self._draft_survival,
-                )
-                # Equal totals alone do not ensure identical request boundaries.
-                get_tp_group().broadcast(capacities, src=0)
+            self.last_per_req_draft_ub = np.minimum(eligible_drafts, draft_budget)
+            async_tensor_h2d(eligible_drafts, out=capacities)
+            tie_step = self._tie_step
+            self._tie_step = tie_step + 1
+            assign_draft_token_budget(
+                self._confidence_probs,
+                idx_mapping,
+                capacities,
+                draft_budget,
+                self._draft_survival,
+                tie_offset=tie_step % max(1, num_reqs),
+            )
+            get_tp_group().broadcast(capacities, src=0)
 
-        num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
-        async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
-        self._cu_num_logits[:1].zero_()
-        torch.cumsum(
-            capacities + self.num_bonus_tokens,
-            dim=0,
-            out=self._cu_num_logits[1 : num_reqs + 1],
-        )
-        self.query_start_loc[:1].zero_()
-        torch.cumsum(
-            capacities + num_non_draft_tokens_gpu,
-            dim=0,
-            out=self.query_start_loc[1 : num_reqs + 1],
-        )
-        self.query_start_loc[num_reqs + 1 :].fill_(num_tokens)
+            num_non_draft_gpu = self._num_non_draft_tokens[:num_reqs]
+            async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_gpu)
+            self._cu_num_logits[:1].zero_()
+            torch.cumsum(
+                capacities + self.num_bonus_tokens,
+                dim=0,
+                out=self._cu_num_logits[1 : num_reqs + 1],
+            )
+            self.query_start_loc[:1].zero_()
+            torch.cumsum(
+                capacities + num_non_draft_gpu,
+                dim=0,
+                out=self.query_start_loc[1 : num_reqs + 1],
+            )
+            self.query_start_loc[num_reqs + 1 :].fill_(num_tokens)
 
         admitted_drafts = None
-        if self._copy_admitted_drafts_to_host and (
-            0 < draft_budget < int(scheduled_drafts.sum())
-        ):
-            admitted_cpu = self._admitted_drafts_cpu[:num_reqs]
-            current_stream = torch.accelerator.current_stream(self.req_states.device)
-            self._copy_stream.wait_stream(current_stream)
-            with stream(self._copy_stream, current_stream):
-                admitted_cpu.copy_(capacities, non_blocking=True)
-                self._admitted_drafts_event.record()
-            admitted_drafts = AdmittedDraftCounts(
-                admitted_cpu, self._admitted_drafts_event
-            )
-        return (
-            self._cu_num_logits[: num_reqs + 1],
-            self.query_start_loc,
-            draft_budget,
-            admitted_drafts,
-        )
+        if self._copy_admitted_drafts_to_host and draft_budget > 0:
+            if needs_gpu_ranking:
+                admitted_cpu = self._admitted_drafts_cpu[:num_reqs]
+                cur_stream = torch.accelerator.current_stream(self.req_states.device)
+                self._copy_stream.wait_stream(cur_stream)
+                with stream(self._copy_stream, cur_stream):
+                    admitted_cpu.copy_(capacities, non_blocking=True)
+                    self._admitted_drafts_event.record()
+                admitted_drafts = AdmittedDraftCounts(
+                    admitted_cpu, self._admitted_drafts_event
+                )
+            elif draft_budget < raw_total_drafts:
+                admitted_drafts = AdmittedDraftCounts.from_cpu(admitted_np)
+        cu_out = self._cu_num_logits[: num_reqs + 1]
+        return cu_out, self.query_start_loc, draft_budget, admitted_drafts
 
 
 def maybe_create_adaptive_verification_manager(
@@ -845,8 +1608,6 @@ def maybe_create_adaptive_verification_manager(
     if not enable_adaptive_verification:
         return None
 
-    # The selector rejects unsupported backends, but models that
-    # hard-wire theirs (e.g. DeepSeek-V4) never go through it.
     backend = get_query_lens_mismatch_unsupported_backend(
         attn_groups, checked_layer_names=target_layer_names
     )
@@ -858,19 +1619,11 @@ def maybe_create_adaptive_verification_manager(
             "use a backend that does."
         )
 
-    # The runner's decode_query_len, the width varlen decode graphs capture.
     max_query_len = req_states.num_speculative_steps + num_bonus_tokens
-    unsupported: tuple[str | None, int | None] | None = (
-        get_varlen_cudagraph_unsupported_backend(
-            attn_groups,
-            vllm_config,
-            max_query_len,
-            checked_layer_names=target_layer_names,
-        )
+    unsupported = get_varlen_cudagraph_unsupported_backend(
+        attn_groups, vllm_config, max_query_len, checked_layer_names=target_layer_names
     )
     if unsupported is None and additional_attn_cg_support is not None:
-        # Groups built outside init_attn_backend report only their support
-        # level, and without a bound only ALWAYS replays varlen batches.
         additional_support, additional_backend = additional_attn_cg_support
         if additional_support != AttentionCGSupport.ALWAYS:
             unsupported = additional_backend, None
@@ -884,6 +1637,10 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    assert vllm_config.speculative_config is not None
+    supports_skip_drafts = (
+        vllm_config.speculative_config.speculator_config.supports_skip_drafts
+    )
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -891,4 +1648,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        supports_skip_drafts=supports_skip_drafts,
     )
