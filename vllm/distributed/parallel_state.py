@@ -1690,6 +1690,9 @@ def check_parallel_groups_used(
     pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
     if parallel_config._pcp_attention_auto:
         pcp.pop("attention", None)
+    if parallel_config._mamba_group_auto:
+        tp.pop("mamba", None)
+        pcp.pop("mamba", None)
     model_dcp = parallel_config.decode_context_parallel_size
     dcp_sizes = parallel_config.decode_context_parallel_group_sizes
     dcp = {name: size for name, size in dcp_sizes.items() if size != model_dcp}

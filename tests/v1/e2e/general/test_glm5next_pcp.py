@@ -9,20 +9,11 @@ import pytest
 from tests.models.utils import check_logprobs_close
 from tests.utils import multi_gpu_test
 from vllm.platforms import current_platform
+from vllm.v1.metrics.reader import Counter
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Kpool PCP requires CUDA")
-@pytest.mark.parametrize(
-    ("tp_size", "pcp_size", "graph_mode", "num_spec"),
-    [
-        (1, 8, "NONE", 0),
-        (2, 4, "FULL_AND_PIECEWISE", 3),
-    ],
-)
-@multi_gpu_test(num_gpus=8)
-def test_glm5next_pcp_matches_tp(
-    vllm_runner, tp_size: int, pcp_size: int, graph_mode: str, num_spec: int
-):
+@pytest.fixture(scope="module")
+def tp_reference(vllm_runner):
     model = os.getenv("GLM53_FLASH_MODEL", "zai-org/GLM-5.3-Flash")
     prompts = [
         "Question: Alice has 17 apples and buys 8 more. How many apples? Answer:",
@@ -56,9 +47,31 @@ def test_glm5next_pcp_matches_tp(
             )
             for prompt in prompts
         ]
+        batches = [prompts, prompts, prompts[:1]]
         references = [
-            baseline.generate_greedy_logprobs(prompts, 32, 5) for _ in range(2)
+            baseline.generate_greedy_logprobs(batch, 32, 5) for batch in batches
         ]
+    return model, options, batches, references
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Kpool PCP requires CUDA")
+@pytest.mark.parametrize(
+    ("tp_size", "pcp_size", "graph_mode", "num_spec"),
+    [
+        (1, 8, "NONE", 0),
+        (2, 4, "FULL_AND_PIECEWISE", 3),
+    ],
+)
+@multi_gpu_test(num_gpus=8)
+def test_glm5next_pcp_matches_tp(
+    vllm_runner,
+    tp_reference,
+    tp_size: int,
+    pcp_size: int,
+    graph_mode: str,
+    num_spec: int,
+):
+    model, options, batches, references = tp_reference
     speculative_config = (
         {"method": "mtp", "num_speculative_tokens": num_spec} if num_spec else None
     )
@@ -72,13 +85,21 @@ def test_glm5next_pcp_matches_tp(
             "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32],
         },
         speculative_config=speculative_config,
+        disable_log_stats=not num_spec,
         **options,
     ) as pcp:
-        for reference in references:
-            actual = pcp.generate_greedy_logprobs(prompts, 32, 5)
+        for batch, reference in zip(batches, references, strict=True):
+            actual = pcp.generate_greedy_logprobs(batch, 32, 5)
             check_logprobs_close(
                 outputs_0_lst=reference,
                 outputs_1_lst=actual,
                 name_0="TP8",
                 name_1=f"TP{tp_size}_PCP{pcp_size}",
+            )
+        if num_spec:
+            assert any(
+                isinstance(metric, Counter)
+                and metric.name == "vllm:spec_decode_num_accepted_tokens"
+                and metric.value > 0
+                for metric in pcp.llm.get_metrics()
             )

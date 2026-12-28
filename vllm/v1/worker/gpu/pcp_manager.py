@@ -116,6 +116,7 @@ class PCPManager:
             if max_num_local_reqs is not None and max_num_tokens is not None
             else None
         )
+        self._max_num_reqs = max_num_reqs
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
         self._causal_mapping = None
@@ -215,12 +216,16 @@ class PCPManager:
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
-        if speculative_config is not None and (
-            reason := speculative_config.speculator_config.pcp_unsupported_reason(
+        if speculative_config is not None:
+            if speculative_config.enable_adaptive_verification:
+                raise NotImplementedError(
+                    "MRV2 PCP does not support adaptive verification."
+                )
+            reason = speculative_config.speculator_config.pcp_unsupported_reason(
                 parallel_config
             )
-        ):
-            raise NotImplementedError(reason)
+            if reason:
+                raise NotImplementedError(reason)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         is_sparse_mla = hasattr(model_config.hf_text_config, "index_topk")
         if parallel_config.max_dcp_size > 1 and not is_sparse_mla:
@@ -346,16 +351,36 @@ class PCPManager:
         )
         return segments_by_rank, per_rank_num_tokens
 
-    def get_num_tokens_for_dispatch(
+    def get_batch_size_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
         is_prefilling: np.ndarray,
-    ) -> int:
-        """Return the largest real rank-local batch before graph padding."""
-        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
-        return max(
-            sum(segment.length for segment in segments) for segments in segments_by_rank
+    ) -> tuple[int, int]:
+        """Dispatch on local decode rows when causal state is staged separately."""
+        segments = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        num_reqs = len(num_scheduled_tokens)
+        if (
+            self._causal_mapping
+            and self.shard_decode_requests
+            and not is_prefilling.any()
+        ):
+            num_reqs = max(map(len, segments))
+        return num_reqs, max(sum(s.length for s in rank) for rank in segments)
+
+    def global_graph_size(self, num_reqs: int, num_tokens: int) -> tuple[int, int]:
+        """Global FULL decode capacity for a uniform rank-local graph."""
+        if self._causal_mapping is None or not self.shard_decode_requests:
+            return num_reqs, num_tokens
+        assert self._max_num_reqs is not None and self._max_num_tokens is not None
+        width, remainder = divmod(num_tokens, num_reqs)
+        assert width and not remainder
+        # Only complete requests can fit a uniform decode graph.
+        capacity = min(
+            num_reqs * self.pcp_world_size,
+            self._max_num_reqs,
+            self._max_num_tokens // width,
         )
+        return capacity, capacity * width
 
     @staticmethod
     def _resolve_num_reqs_after_padding(
@@ -652,6 +677,8 @@ class PCPManager:
         input_batch: InputBatch,
         batch_desc: "BatchExecutionDescriptor | None" = None,
         dp_sync_state: "DPSyncState | None" = None,
+        *,
+        global_graph_buffers: InputBuffers | None = None,
     ) -> tuple[InputBatch, "DPSyncState | None"]:
         """Shard fresh profile prefills and stage all other dummy batches in full.
 
@@ -678,11 +705,9 @@ class PCPManager:
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
+        global_batch = input_batch
         input_batch = replace(
             input_batch,
-            pcp=PCPBatchMetadata(
-                causal=self._causal_batch(input_batch, num_tokens, dummy=True)
-            ),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -692,6 +717,20 @@ class PCPManager:
                 input_batch.query_start_loc
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
+        )
+        if (
+            self._causal_mapping is not None
+            and global_graph_buffers is not None
+            and (batch_desc is None or batch_desc.cg_mode == CUDAGraphMode.FULL)
+        ):
+            # Stage local inputs first: the expanded dummy reuses the runner's buffers.
+            global_batch = InputBatch.make_dummy(
+                *self.global_graph_size(num_reqs, num_tokens),
+                global_graph_buffers,
+                max_query_len=input_batch.max_query_len,
+            )
+        input_batch.pcp = PCPBatchMetadata(
+            causal=self._causal_batch(global_batch, num_tokens, dummy=True)
         )
         return input_batch, dp_sync_state
 

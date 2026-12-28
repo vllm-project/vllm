@@ -993,7 +993,9 @@ def prepare_inputs_to_capture(
         num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
     )
     if pcp_manager is not None:
-        input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
+        input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(
+            input_batch, global_graph_buffers=input_buffers if full_cudagraph else None
+        )
         input_buffers = pcp_manager.input_buffers
 
     block_table_provider = pcp_manager or block_tables

@@ -101,6 +101,7 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     config.model_config.hf_text_config.index_topk = 1
     config.speculative_config = fake_speculative_config(
         DSparkSpeculatorConfig,
+        enable_adaptive_verification=False,
         draft_decode_context_parallel_size=dcp_size if draft_uses_mla else 1,
     )
     if draft_uses_mla and dcp_size == 2:
@@ -108,6 +109,15 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
             PCPManager.validate_config(config, supports_mm_inputs=False)
         return
     PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+def test_validate_config_rejects_adaptive_verification():
+    config = _make_config(CUDAGraphMode.NONE)
+    config.speculative_config = fake_speculative_config(
+        DSparkSpeculatorConfig, enable_adaptive_verification=True
+    )
+    with pytest.raises(NotImplementedError, match="adaptive verification"):
+        PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
 def test_sharded_decode_piecewise_graph_padding(monkeypatch):
@@ -209,7 +219,7 @@ def test_num_tokens_for_dispatch_uses_largest_pcp_rank(
         shard_decode_requests=True,
     )
 
-    actual = manager.get_num_tokens_for_dispatch(
+    _, actual = manager.get_batch_size_for_dispatch(
         np.asarray(num_scheduled_tokens, dtype=np.int32),
         np.asarray(is_prefilling, dtype=np.bool_),
     )
@@ -410,7 +420,7 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
             == getattr(manager.input_buffers, name).data_ptr()
         )
     if partitioned:
-        expected = manager.get_num_tokens_for_dispatch(
+        _, expected = manager.get_batch_size_for_dispatch(
             dummy.num_scheduled_tokens, np.ones(dummy.num_reqs, dtype=np.bool_)
         )
         assert batch.num_tokens_after_padding == expected

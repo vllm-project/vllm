@@ -302,9 +302,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.vllm_config.scheduler_config.max_num_seqs * (self.num_spec + 1)
         )
         if self.compilation_config.max_cudagraph_capture_size is not None:
+            capture_size = self.compilation_config.max_cudagraph_capture_size
+            parallel = vllm_config.parallel_config
+            if parallel.pcp_shard_decode_requests:
+                capture_size *= parallel.prefill_context_parallel_size
             self.decode_cudagraph_max_bs = min(
-                self.decode_cudagraph_max_bs,
-                self.compilation_config.max_cudagraph_capture_size,
+                self.decode_cudagraph_max_bs, capture_size
             )
 
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(

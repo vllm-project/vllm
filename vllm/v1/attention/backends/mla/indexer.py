@@ -2038,15 +2038,14 @@ class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         num_decodes = int(np.argmax(is_prefilling)) if has_prefill else len(seq_lens)
         starts = query_start_loc_np[: num_decodes + 1]
         width = int(np.diff(starts).max(initial=0))
-        # Varlen graphs need the live device boundaries on every replay.
         return KpoolPCPWrites(
             mapping,
             slots,
             positions,
             int(starts[-1]) if has_prefill else slots.numel(),
             query_start_loc[: num_decodes + 1],
-            self.decode_threshold if self.use_adaptive_verification else width,
-            not self.use_adaptive_verification and starts[-1] == num_decodes * width,
+            width,
+            int(starts[-1]) == num_decodes * width,
         )
 
 

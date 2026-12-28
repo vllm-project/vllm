@@ -1581,6 +1581,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> InputBatch:
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
+        num_reqs_padded = batch_desc.num_reqs or len(batch_req_state.req_ids)
+        if self.pcp_manager is not None:
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                num_reqs_padded, num_tokens_after_padding = (
+                    self.pcp_manager.global_graph_size(
+                        num_reqs_padded, batch_desc.num_tokens
+                    )
+                )
+            else:
+                num_reqs_padded = len(batch_req_state.req_ids)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
         is_padding[:num_tokens].fill_(False)
@@ -1644,8 +1654,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Get query_start_loc.
-        # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
-        num_reqs_padded = batch_desc.num_reqs or num_reqs
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -2011,7 +2019,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
+                num_reqs, num_toks = self.pcp_manager.get_batch_size_for_dispatch(
                     batch_req_state.num_scheduled_tokens,
                     batch_req_state.is_prefilling_np,
                 )
@@ -2142,7 +2150,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.pcp_manager is not None:
                 input_batch, dp_sync_state = (
                     self.pcp_manager.prepare_inputs_for_capture_or_profile(
-                        input_batch, batch_desc, dp_sync_state
+                        input_batch,
+                        batch_desc,
+                        dp_sync_state,
+                        global_graph_buffers=self.input_buffers,
                     )
                 )
             if skip_attn_for_dummy_run:

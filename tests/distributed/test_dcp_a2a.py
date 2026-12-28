@@ -733,9 +733,6 @@ def test_dcp_group_ranks_match_collective_order(
     rank's LSE in the DCP merge) disagrees with the all-gathered layout."""
     from types import SimpleNamespace
 
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed import parallel_state
-
     world_size = tp_size * pcp_size
     group_sizes = (tp_size, dcp_size) == (4, 2)
     config = SimpleNamespace(
@@ -752,10 +749,32 @@ def test_dcp_group_ranks_match_collective_order(
         ),
         engram_config=None,
     )
+    groups = _init_parallel_groups(monkeypatch, config)
+    dcp_groups = groups["dcp"]
+    assert all(len(ranks) == dcp_size for ranks in dcp_groups)
+    assert all(ranks == sorted(ranks) for ranks in dcp_groups)
+    assert sorted(r for ranks in dcp_groups for r in ranks) == list(range(world_size))
+    if pcp_size > 1 and dcp_size == pcp_size:
+        assert dcp_groups == groups["pcp"]
+    if group_sizes:
+        # Adjacent ranks hold the same query shard, and split each prefill.
+        assert groups["tp.q_proj"] == [[0, 2], [1, 3]]
+        assert groups["pcp.attention"] == [[0, 1], [2, 3]]
+
+
+def _init_parallel_groups(monkeypatch, config):
+    from types import SimpleNamespace
+
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
+
+    pc = config.parallel_config
+    world_size = pc.world_size
     for name in ("_TP", "_ETP", "_ENGRAM_DP", "_DCP", "_PCP", "_PP", "_DP"):
         monkeypatch.setattr(parallel_state, name, None)
     monkeypatch.setattr(parallel_state, "_EP", None)
     monkeypatch.setattr(parallel_state, "_EPLB", None)
+    monkeypatch.setattr(parallel_state, "_QUERIED_GROUPS", set())
     monkeypatch.setattr(parallel_state, "_TP_BY_GROUP", {})
     monkeypatch.setattr(parallel_state, "_PCP_BY_GROUP", {})
     monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
@@ -774,22 +793,39 @@ def test_dcp_group_ranks_match_collective_order(
     monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
     with set_current_vllm_config(config):
         parallel_state.initialize_model_parallel(
-            tensor_model_parallel_size=tp_size,
-            prefill_context_model_parallel_size=pcp_size,
-            decode_context_model_parallel_size=dcp_size,
+            tensor_model_parallel_size=pc.tensor_parallel_size,
+            prefill_context_model_parallel_size=pc.prefill_context_parallel_size,
+            decode_context_model_parallel_size=pc.decode_context_parallel_size,
             backend="gloo",
         )
 
-    dcp_groups = groups["dcp"]
-    assert all(len(ranks) == dcp_size for ranks in dcp_groups)
-    assert all(ranks == sorted(ranks) for ranks in dcp_groups)
-    assert sorted(r for ranks in dcp_groups for r in ranks) == list(range(world_size))
-    if pcp_size > 1 and dcp_size == pcp_size:
-        assert dcp_groups == groups["pcp"]
-    if group_sizes:
-        # Adjacent ranks hold the same query shard, and split each prefill.
-        assert groups["tp.q_proj"] == [[0, 2], [1, 3]]
-        assert groups["pcp.attention"] == [[0, 1], [2, 3]]
+    return groups
+
+
+@pytest.mark.parametrize("override", [None, "tp", "pcp"])
+def test_unused_mamba_parallel_group(monkeypatch, override):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.distributed.parallel_state import check_parallel_groups_used
+    from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+
+    config = create_test_vllm_config()
+    config.parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"mamba": 4} if override == "tp" else {},
+        prefill_context_parallel_group_sizes={"mamba": 1} if override == "pcp" else {},
+    )
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+    groups = _init_parallel_groups(monkeypatch, config)
+    assert groups["tp.mamba"] == [[0, 1, 2, 3]]
+    assert groups["pcp.mamba"] == [[0], [1], [2], [3]]
+    model = torch.nn.Identity()
+    if override is None:
+        check_parallel_groups_used(model, config.parallel_config)
+    else:
+        with pytest.raises(ValueError, match="No layer uses -tp.mamba 4"):
+            check_parallel_groups_used(model, config.parallel_config)
 
 
 if __name__ == "__main__":
