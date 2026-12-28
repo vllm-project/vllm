@@ -26,9 +26,9 @@ use tonic_health::pb::health_client::HealthClient;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
-    BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions,
+    AdmissionPermit, BoxGenerateOutputStream, Error, FinishReason, GenerateOutput,
+    GeneratePromptInfo, GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage,
+    Result, WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -171,6 +171,8 @@ impl Llm for GrpcLlm {
         &self,
         mut request: GenerateRequest,
         n: NonZeroU32,
+        // The worker admits the request under its own limits.
+        _permit: AdmissionPermit,
     ) -> Result<Vec<BoxGenerateOutputStream>> {
         if n.get() != 1 {
             return Err(Error::Unsupported { field: "n > 1" });

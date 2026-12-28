@@ -31,7 +31,7 @@ pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 pub use vllm_llm::FinishReason;
-use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm};
+use vllm_llm::{AdmissionPermit, BoxGenerateOutputStream, GenerateRequest, Llm};
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
@@ -305,22 +305,31 @@ impl TextLlm {
         self.processor.backend.model_vocab_size()
     }
 
-    /// Tokenize if needed, lower to a generate request, and stream
+    /// Tokenize if needed, lower to a generate request, admit it, and stream
     /// incrementally decoded text.
     pub async fn generate(&self, request: TextRequest) -> Result<impl TextOutputStream> {
-        let mut streams = self.generate_n(request, NonZeroU32::MIN).await?;
+        let prepared = self.prepare_recorded(request)?;
+        let permit = self.llm.admit(1)?;
+        let mut streams = self.generate_prepared_n(prepared, NonZeroU32::MIN, permit).await?;
         Ok(streams.pop().expect("one output stream per sample"))
     }
 
-    /// Tokenize and lower one request once, submit it as `n` parallel samples,
-    /// and stream each sample's incrementally decoded text, in index order.
+    /// Tokenize and lower one request once, submit it as `n` parallel samples
+    /// admitted by `permit`, and stream each sample's incrementally decoded
+    /// text, in index order.
     pub async fn generate_n(
         &self,
         request: TextRequest,
         n: NonZeroU32,
+        permit: AdmissionPermit,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
-        // Like Python's `render_completion`, record successful renders
-        // (tokenization).
+        let prepared = self.prepare_recorded(request)?;
+        self.generate_prepared_n(prepared, n, permit).await
+    }
+
+    /// Tokenize and lower `request`, recording the render duration of a
+    /// success like Python's `render_completion`.
+    fn prepare_recorded(&self, request: TextRequest) -> Result<PreparedTextRequest> {
         let render_start = Instant::now();
         let prepared = self.processor.prepare(request)?;
         METRICS.renderer.observe_request_render_duration(
@@ -328,11 +337,12 @@ impl TextLlm {
             RenderRequestType::Completion,
             render_start.elapsed(),
         );
-        self.generate_prepared_n(prepared, n).await
+        Ok(prepared)
     }
 
-    /// Submit one already prepared request as `n` parallel samples and stream
-    /// each sample's incrementally decoded text, in index order.
+    /// Submit one already prepared request as `n` parallel samples admitted
+    /// by `permit`, which holds exactly `n` slots from [`Llm::admit`], and
+    /// stream each sample's incrementally decoded text, in index order.
     pub async fn generate_prepared_n(
         &self,
         PreparedTextRequest {
@@ -340,6 +350,7 @@ impl TextLlm {
             generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
+        permit: AdmissionPermit,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
@@ -348,7 +359,7 @@ impl TextLlm {
             return Err(Error::GreedyParallelSampling { n: n.get() });
         }
 
-        let raw_streams = self.submit(generate_request, n).await?;
+        let raw_streams = self.submit(generate_request, n, permit).await?;
         let tokenizer = self.processor.tokenizer();
         Ok(raw_streams
             .into_iter()
@@ -369,6 +380,7 @@ impl TextLlm {
         &self,
         generate_request: GenerateRequest,
         n: NonZeroU32,
+        permit: AdmissionPermit,
     ) -> Result<Vec<BoxGenerateOutputStream>> {
         // The engine compiles grammars with its own tokenizer, which it skips
         // along with this frontend under `--skip-tokenizer-init`. A render-only
@@ -377,7 +389,7 @@ impl TextLlm {
             return Err(Error::TokenizerUnavailable);
         }
 
-        Ok(self.llm.generate_n(generate_request, n).await?)
+        Ok(self.llm.generate_n(generate_request, n, permit).await?)
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
