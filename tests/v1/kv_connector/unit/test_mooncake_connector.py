@@ -1020,6 +1020,13 @@ def test_scheduler_request_finished():
     assert "id-1" in scheduler_connector._reqs_need_send
     assert scheduler_connector._reqs_need_send["id-1"][1] == [[10, 11]]
 
+    # Case: Stopped (the one prefill token was a stop token, still send)
+    scheduler_connector._reqs_need_send.clear()
+    request.status = RequestStatus.FINISHED_STOPPED
+    delay_free, _ = scheduler_connector.request_finished(request, block_ids=([10, 11],))
+    assert delay_free is True
+    assert "id-1" in scheduler_connector._reqs_need_send
+
     # Case: Aborted (No need to transfer, free blocks immediately)
     scheduler_connector._reqs_need_send.clear()
     request.status = RequestStatus.FINISHED_ABORTED
