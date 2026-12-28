@@ -194,9 +194,10 @@ class KdaSplit:
 
     @cute.jit
     def __call__(self, *args):
+        *args, pdl = args
         grid = (self.cluster, self.heads, args[0].shape[0] // self.tokens)
         bound = dict(min_blocks_per_mp=self.occupancy) if self.occupancy else {}
-        launch(self.kernel, args, grid, 160, self.cluster, **bound)
+        launch(self.kernel, args, grid, 160, self.cluster, pdl=pdl, **bound)
 
     @cute.kernel
     def kernel(self, args):

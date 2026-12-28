@@ -23,6 +23,8 @@ pub struct CompletionChunk {
     pub choices: Vec<CompletionChoice>,
     pub usage: Option<ChunkUsage>,
     pub metrics: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub stream_error: StreamError,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +39,49 @@ pub struct ChatChunk {
     pub choices: Vec<ChatChoice>,
     pub usage: Option<ChunkUsage>,
     pub metrics: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub stream_error: StreamError,
+}
+
+/// The error fields of a streaming chunk. An error chunk is either nested
+/// (`{"error": {...}}`) or flat (`{"object": "error", ...}`).
+#[derive(Deserialize)]
+pub struct StreamError {
+    pub error: Option<serde_json::Value>,
+    pub object: Option<String>,
+}
+
+impl StreamError {
+    /// The error text if `chunk` is an error chunk.
+    pub fn message(&self, chunk: impl AsRef<str>) -> Option<String> {
+        match &self.error {
+            Some(e) if !e.is_null() => Some(e.to_string()),
+            _ if self.object.as_deref() == Some("error") => Some(chunk.as_ref().to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// Mark a finished stream as successful only if it produced output, ended
+/// with `[DONE]` and carried no error, as the Python client does. A stream
+/// that closes early can still deliver tokens and even a usage chunk.
+pub fn finish_stream(
+    output: &mut RequestFuncOutput,
+    stream_error: Option<String>,
+    first_token_received: bool,
+    saw_done: bool,
+) {
+    if let Some(error) = stream_error {
+        output.error = error;
+    } else if !first_token_received {
+        output.error = NO_VALID_CHUNK_ERROR.to_string();
+    } else if !saw_done {
+        output.error = "Stream ended without [DONE]. \
+                        This response will be marked as failed!"
+            .to_string();
+    } else {
+        output.success = true;
+    }
 }
 
 #[derive(Deserialize)]
