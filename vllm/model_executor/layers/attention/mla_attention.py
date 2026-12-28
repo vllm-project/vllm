@@ -1384,6 +1384,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         Separately planned prefills attend complete KV and need no DCP merge.
         """
         shardq: ShardQMetadata | None = getattr(metadata, "shardq", None)
+        if getattr(metadata, "dcp_gathered_context", None) and not self.use_shardq:
+            # An MTP layer gets the target's metadata, but its indexer writes
+            # top-k in batch order, not in ShardQ's compact order.
+            shardq = None
         dcp = self.dcp_manager
         use_fused_v_up_proj = (
             self.W_UV_dcp is not None
