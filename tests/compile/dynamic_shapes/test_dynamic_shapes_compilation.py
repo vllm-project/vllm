@@ -376,23 +376,15 @@ def test_unbacked_bare_decorator_shares_inferred_token_shape(
     torch.testing.assert_close(actual_key, expected_key, atol=1e-5, rtol=1e-5)
 
 
-def test_unbacked_inferred_token_shape_skips_mismatched_sizes(
+def test_unbacked_inferred_token_shape_keeps_sharded_intermediates_independent(
     monkeypatch: pytest.MonkeyPatch,
     disable_vllm_compile_cache,
 ):
-    """Token shape sharing must not equate a sharded intermediate tensor size."""
+    """A sharded intermediate tensor must not inherit the token shape ID."""
     monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
     monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "0")
     disable_envs_cache()
     device = current_platform.device_type
-    marked: dict[tuple[tuple[int, ...], int], str | None] = {}
-    mark_unbacked = torch._dynamo.decorators.mark_unbacked
-
-    def record_mark_unbacked(tensor, dim, **kwargs):
-        marked[(tuple(tensor.shape), dim)] = kwargs.get("shape_id")
-        return mark_unbacked(tensor, dim, **kwargs)
-
-    monkeypatch.setattr(torch._dynamo.decorators, "mark_unbacked", record_mark_unbacked)
 
     @support_torch_compile
     class Model(torch.nn.Module):
@@ -405,32 +397,33 @@ def test_unbacked_inferred_token_shape_skips_mismatched_sizes(
             positions: torch.Tensor,
             intermediate_tensors: IntermediateTensors,
         ) -> torch.Tensor:
-            return (
-                input_ids.float()
-                + positions.float()
-                + intermediate_tensors["hidden_states"].sum()
+            hidden_states = intermediate_tensors["hidden_states"]
+            return torch.cat(
+                (
+                    torch.zeros(input_ids.shape[0], device=device),
+                    torch.ones(positions.shape[-1], device=device),
+                    torch.full((hidden_states.shape[0],), 2.0, device=device),
+                )
             )
 
     vllm_config = _unbacked_compile_config()
-    input_ids = torch.arange(4, device=device)
-    positions = torch.zeros((3, 4), dtype=torch.long, device=device)
-    intermediate_tensors = IntermediateTensors(
-        {
-            "hidden_states": torch.ones((2, 8), device=device),
-            "residual": torch.zeros((2, 8), device=device),
-        }
-    )
-
     with set_current_vllm_config(vllm_config), set_forward_context({}, vllm_config):
         model = Model(vllm_config=vllm_config).to(device)
-        actual = model(input_ids, positions, intermediate_tensors)
-
-    expected = (
-        input_ids.float()
-        + positions.float()
-        + intermediate_tensors["hidden_states"].sum()
-    )
-    torch.testing.assert_close(actual, expected)
-    assert marked[((4,), 0)] == "b"
-    assert marked[((3, 4), 1)] == "b"
-    assert marked[((2, 8), 0)] is None
+        for num_tokens, num_intermediate in ((1, 1), (4, 2), (8, 4)):
+            input_ids = torch.arange(num_tokens, device=device)
+            positions = torch.zeros((3, num_tokens), dtype=torch.long, device=device)
+            intermediate_tensors = IntermediateTensors(
+                {
+                    "hidden_states": torch.ones((num_intermediate, 8), device=device),
+                    "residual": torch.zeros((num_intermediate, 8), device=device),
+                }
+            )
+            actual = model(input_ids, positions, intermediate_tensors)
+            expected = torch.cat(
+                (
+                    torch.zeros(num_tokens, device=device),
+                    torch.ones(num_tokens, device=device),
+                    torch.full((num_intermediate,), 2.0, device=device),
+                )
+            )
+            torch.testing.assert_close(actual, expected)

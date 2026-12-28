@@ -56,47 +56,11 @@ _TOKEN_ARG_DIMS = {
     "inputs_embeds": 0,
     "input_embeds": 0,
     "hidden_states": 0,
-    "intermediate_tensors": 0,
     "token_type_ids": 0,
     "positions": -1,
     "position_ids": -1,
 }
 _TOKEN_SHAPE_ID = "b"
-_INFERRED_TOKEN_SHAPE_ID = "__vllm_inferred_token__"
-
-
-def _inferred_token_size(
-    normalized_dims: dict[str, dict[int, str | None]],
-    arguments: dict[str, Any],
-) -> int | None:
-    for name in (
-        "positions",
-        "position_ids",
-        "input_ids",
-        "inputs_embeds",
-        "input_embeds",
-        "hidden_states",
-        "token_type_ids",
-        "intermediate_tensors",
-    ):
-        dims = normalized_dims.get(name)
-        arg = arguments.get(name)
-        if arg is None or not dims:
-            continue
-        dim = next(
-            (d for d, shape_id in dims.items() if shape_id == _INFERRED_TOKEN_SHAPE_ID),
-            None,
-        )
-        if dim is None:
-            continue
-        if isinstance(arg, IntermediateTensors):
-            tensors = list(arg.tensors.values())
-            if not tensors:
-                continue
-            arg = tensors[0]
-        if isinstance(arg, torch.Tensor):
-            return arg.size(arg.ndim + dim if dim < 0 else dim)
-    return None
 
 
 def ignore_torch_compile(cls: type[_T]) -> type[_T]:
@@ -202,8 +166,8 @@ def support_torch_compile(
         dynamic and share the shape_id `"b"` for decoder arguments such as
         `input_ids`, `inputs_embeds`, `positions`, and `hidden_states`.
         Other tensor arguments mark their first dimension as dynamic.
-        Inferred token dimensions share `"b"` only when their runtime sizes
-        match, so a sequence-parallel intermediate tensor stays independent.
+        `intermediate_tensors` stays independent because sequence-parallel
+        pipeline stages can shard it below the token count.
     - if the argument is annotated as `IntermediateTensors`, the first
         dimension of all the tensors in the intermediate tensors
         will be marked as dynamic.
@@ -270,9 +234,7 @@ def support_torch_compile(
                 ]:
                     token_dim = _TOKEN_ARG_DIMS.get(k)
                     inferred_dynamic_arg_dims[k] = (
-                        {token_dim: _INFERRED_TOKEN_SHAPE_ID}
-                        if token_dim is not None
-                        else 0
+                        {token_dim: _TOKEN_SHAPE_ID} if token_dim is not None else 0
                     )
 
             logger.debug(
@@ -490,18 +452,10 @@ def _support_torch_compile(
         mod: type[_T], ds_type: DynamicShapesType, *args: Any, **kwargs: Any
     ) -> None:
         def mark_dynamic(
-            arg: torch.Tensor,
-            dim_shape_pairs: list[tuple[int, str | None]],
-            token_size: int | None,
+            arg: torch.Tensor, dim_shape_pairs: list[tuple[int, str | None]]
         ) -> None:
             if ds_type == DynamicShapesType.UNBACKED:
                 for dim, shape_id in dim_shape_pairs:
-                    if shape_id == _INFERRED_TOKEN_SHAPE_ID:
-                        shape_id = (
-                            _TOKEN_SHAPE_ID
-                            if token_size is not None and arg.size(dim) == token_size
-                            else None
-                        )
                     if shape_id is not None:
                         torch._dynamo.decorators.mark_unbacked(
                             arg,
@@ -533,7 +487,6 @@ def _support_torch_compile(
             else:
                 normalized_dims[k] = {d: None for d in v}
 
-        token_size = _inferred_token_size(normalized_dims, bound_args.arguments)
         for k, dim_to_shape_id in normalized_dims.items():
             arg = bound_args.arguments.get(k)
 
@@ -545,14 +498,14 @@ def _support_torch_compile(
                         (arg.ndim + d if d < 0 else d, dim_to_shape_id.get(d))
                         for d in dims
                     ]
-                    mark_dynamic(arg, dim_shape_pairs, token_size)
+                    mark_dynamic(arg, dim_shape_pairs)
                 elif isinstance(arg, IntermediateTensors):
                     for tensor in arg.tensors.values():
                         dim_shape_pairs = [
                             (tensor.ndim + d if d < 0 else d, dim_to_shape_id.get(d))
                             for d in dims
                         ]
-                        mark_dynamic(tensor, dim_shape_pairs, token_size)
+                        mark_dynamic(tensor, dim_shape_pairs)
                 else:
                     raise ValueError(
                         f"Unsupported dynamic dimensions {dims} "
