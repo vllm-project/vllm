@@ -2966,10 +2966,11 @@ class DPEngineCoreProc(EngineCoreProc):
             # Publish request counts before and after GPU step to ensure freshness.
             self._maybe_publish_request_counts()
 
+            eep_progressed = False
             if self.eep_scaling_state is not None:
                 state = self.eep_scaling_state
                 if state.commit_requested or not state.is_ready_for_switch():
-                    state.progress()
+                    eep_progressed = state.progress()
                 if state.is_complete():
                     if state.worker_type == "removing":
                         raise SystemExit
@@ -2995,7 +2996,15 @@ class DPEngineCoreProc(EngineCoreProc):
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
             if not executed:
                 if not local_unfinished_reqs and not self.engines_running:
-                    # All engines are idle.
+                    # All engines are idle. Yield briefly when input queue
+                    # polling is non-blocking (e.g. while advancing Elastic EP
+                    # state) and neither progress nor queued input is pending.
+                    if (
+                        not self.process_input_queue_block
+                        and not eep_progressed
+                        and self.input_queue.empty()
+                    ):
+                        time.sleep(_INPUT_POLL_INTERVAL_S)
                     continue
 
                 # Execute a dummy pass when no ready requests ran, unless the

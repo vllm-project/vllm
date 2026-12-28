@@ -13,7 +13,7 @@ import pytest
 
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as engine_core
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
 
 ADD = EngineCoreRequestType.ADD
 ABORT = EngineCoreRequestType.ABORT
@@ -175,3 +175,59 @@ def test_stop_on_add_returns_at_first_add():
     assert not engine._handle_inputs_while_waiting(
         PollableFuture(ready_after=3), stop_on_add=True
     )
+
+
+@pytest.mark.parametrize(
+    ("block_input", "eep_progressed", "expect_sleep"),
+    [
+        pytest.param(False, False, True, id="nonblocking-idle-sleeps"),
+        pytest.param(False, True, False, id="eep-progress-skips-sleep"),
+        pytest.param(True, False, False, id="blocking-idle-skips-sleep"),
+    ],
+)
+def test_dp_engine_core_idle_nonblocking_loop_yields(
+    block_input: bool,
+    eep_progressed: bool,
+    expect_sleep: bool,
+):
+    """When DPEngineCoreProc is idle with non-blocking input polling (e.g.
+    waiting on async Elastic EP prepare/sync), the loop yields briefly instead
+    of busy-spinning at 100% CPU."""
+    core = object.__new__(DPEngineCoreProc)
+    core.enable_fault_tolerance = False
+    core.engines_running = False
+    core.process_input_queue_block = block_input
+    core.input_queue = queue.Queue()
+    core.aborts_queue = queue.Queue()
+    core._deferred_inputs = deque()
+    core.deferred_step = None
+    core.publish_dp_lb_stats = False
+    core.scheduler = mock.MagicMock()
+    core.scheduler.has_unfinished_requests.return_value = False
+    core.scheduler.has_requests.return_value = False
+    core.batch_queue = None
+
+    eep_state = mock.MagicMock()
+    eep_state.commit_requested = False
+    eep_state.is_ready_for_switch.return_value = False
+    eep_state.is_complete.return_value = False
+    eep_state.progress.return_value = eep_progressed
+    core.eep_scaling_state = None if block_input else eep_state
+
+    # Run 3 idle loop iterations, then stop.
+    iterations = iter([True, True, True, False])
+    core._handle_shutdown = lambda: next(iterations)
+    core._process_input_queue = lambda: None
+    core._process_engine_step = lambda: False
+
+    with (
+        mock.patch.object(engine_core.time, "sleep") as sleep_mock,
+        pytest.raises(SystemExit),
+    ):
+        core.run_busy_loop()
+
+    if expect_sleep:
+        assert sleep_mock.call_count == 3
+        sleep_mock.assert_called_with(engine_core._INPUT_POLL_INTERVAL_S)
+    else:
+        sleep_mock.assert_not_called()

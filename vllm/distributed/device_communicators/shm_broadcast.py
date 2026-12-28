@@ -141,7 +141,7 @@ class SpinCondition:
         is_reader: bool,
         context: zmq.Context,
         notify_address: str,
-        busy_loop_s: float = 1,
+        busy_loop_s: float | None = None,
     ):
         self.is_reader = is_reader
 
@@ -152,7 +152,9 @@ class SpinCondition:
             self.last_notify_poll = self.last_read
 
             # Time to keep busy-looping on the shm buffer before going idle
-            self.busy_loop_s = busy_loop_s
+            if busy_loop_s is None:
+                busy_loop_s = envs.VLLM_SHM_BUSY_LOOP_S
+            self.busy_loop_s = max(busy_loop_s, 0.0)
 
             # Readers subscribe to write notifications
             self.local_notify_socket: zmq.Socket = context.socket(SUB)
@@ -218,7 +220,7 @@ class SpinCondition:
         assert self.is_reader, "Only readers can wait"
 
         current_time = time.monotonic()
-        if current_time <= self.last_read + self.busy_loop_s:
+        if self.busy_loop_s > 0.0 and current_time <= self.last_read + self.busy_loop_s:
             sched_yield()
         else:
             events = dict(self.poller.poll(timeout=timeout_ms))
@@ -907,6 +909,8 @@ class MessageQueue:
 
         Iterations are kept minimal, since each holds the GIL until it yields. A
         remote reader instead sleeps briefly on its socket, without the GIL.
+        When `VLLM_SHM_POLL_SLEEP_US > 0`, a local reader spins for
+        `busy_loop_s` and then sleeps in bounded intervals up to `deadline`.
         """
         if self._is_remote_reader:
             self.remote_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
@@ -914,14 +918,35 @@ class MessageQueue:
         if self._pending_overflow:
             self.local_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
             return
+        poll_sleep_s = envs.VLLM_SHM_POLL_SLEEP_US * 1e-6
         read_flag_idx = self.local_reader_rank + 1
         monotonic = time.monotonic
         with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
-            while not pending and monotonic() < deadline:
+            if poll_sleep_s <= 0.0:
+                while not pending and monotonic() < deadline:
+                    memory_fence()
+                    if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
+                        return
+                    sched_yield()
+                return
+
+            busy_loop_s = (
+                self._spin_condition.busy_loop_s
+                if self._spin_condition is not None
+                else max(envs.VLLM_SHM_BUSY_LOOP_S, 0.0)
+            )
+            spin_end = monotonic() + busy_loop_s
+            while not pending and (now := monotonic()) < deadline:
                 memory_fence()
                 if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
                     return
-                sched_yield()
+                if now >= spin_end:
+                    remaining = deadline - now
+                    if remaining <= 0.0:
+                        return
+                    time.sleep(min(poll_sleep_s, remaining))
+                else:
+                    sched_yield()
 
     @contextmanager
     def acquire_read(
