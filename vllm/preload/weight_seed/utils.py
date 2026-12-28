@@ -41,6 +41,7 @@ def build_manifest(
 ) -> tuple[dict[str, Any], list[torch.UntypedStorage]]:
     """Describe `tensors` as views over their unique storages."""
     storages: list[torch.UntypedStorage] = []
+    pinned: list[bool] = []
     index_by_storage: dict[tuple[torch.device, int], int] = {}
     views: dict[str, dict[str, Any]] = {}
     for name, tensor in tensors.items():
@@ -50,6 +51,7 @@ def build_manifest(
         )
         if index == len(storages):
             storages.append(storage)
+            pinned.append(tensor.device.type == "cpu" and tensor.is_pinned())
         views[name] = {
             "storage": index,
             "offset": tensor.storage_offset(),
@@ -61,8 +63,12 @@ def build_manifest(
         }
     manifest = {
         "storages": [
-            {"nbytes": storage.nbytes(), "device": storage.device.type}
-            for storage in storages
+            {
+                "nbytes": storage.nbytes(),
+                "device": storage.device.type,
+                **({"pinned": True} if is_pinned else {}),
+            }
+            for storage, is_pinned in zip(storages, pinned, strict=True)
         ],
         "tensors": views,
     }
@@ -115,8 +121,14 @@ def rebuild_tensors(
 
 def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:
     """A fresh byte buffer for one manifest storage, on the source's device type."""
-    target = torch.device("cpu") if storage["device"] == "cpu" else device
-    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=target)
+    if storage["device"] == "cpu":
+        return torch.empty(
+            storage["nbytes"],
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=storage.get("pinned", False),
+        )
+    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=device)
 
 
 def seed_mismatches(

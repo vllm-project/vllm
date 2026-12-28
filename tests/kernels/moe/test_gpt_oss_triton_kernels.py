@@ -32,7 +32,10 @@ from triton_kernels.testing import assert_close
 
 from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a16_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
+    _GFX942_BATCH_TILES,
+    _GFX942_DECODE_TILES,
     _TK38_SCATTER_COMBINE,
+    _cdna4_block_m,
     _sm12x_block_m,
     masked_moe_sum,
     triton_kernel_moe_forward,
@@ -382,6 +385,63 @@ def test_equiv(num_token, a_dtype, w_dtype, tp, workspace_init):
 )
 def test_sm12x_block_m(num_rows, num_experts, expected):
     assert _sm12x_block_m(num_rows, num_experts) == expected
+
+
+# MI355X (gfx950) row counts measured against block_m 16/32/64/128: the 32-row tile
+# wins below 64 rows per expert, and next_pow2(rows per expert) wins above that.
+@pytest.mark.parametrize(
+    ("num_rows", "num_experts", "expected"),
+    [
+        (4, 32, 32),  # bs=1 decode
+        (512, 32, 32),  # 128 tokens top-4: 16 rows/expert
+        (2048, 32, 64),  # 64 rows/expert
+        (4096, 32, 128),
+        (16384, 32, 128),  # capped at 128
+        (512, 128, 32),  # 4 rows/expert
+        (2048, 128, 32),
+        (4096, 128, 32),
+        (8192, 128, 64),
+        (16384, 128, 128),
+    ],
+)
+def test_cdna4_block_m(num_rows, num_experts, expected):
+    assert _cdna4_block_m(num_rows, num_experts) == expected
+
+
+@pytest.mark.skipif(
+    get_triton_kernels_version() != "3.8", reason="tile constraints are 3.8-only"
+)
+@pytest.mark.parametrize(
+    ("cdna_version", "num_rows", "expected"),
+    [
+        (4, 16384, {"block_m": 128}),  # gfx950, prefill-sized
+        (4, 512, {"block_m": 32}),  # gfx950, decode-sized
+        (4, 2048, {"block_m": 64}),  # gfx950, 64 rows per expert
+        (3, 2048, _GFX942_BATCH_TILES),  # gfx942 keeps its two tiers
+        (3, 512, _GFX942_DECODE_TILES),
+        (2, 16384, None),  # CDNA2 stays unpinned
+        (0, 16384, None),  # not CDNA at all
+    ],
+)
+def test_constrain_cdna_tiles_sets_the_kernel_flags(
+    monkeypatch, cdna_version, num_rows, expected
+):
+    """The gate has to land in the opt-flag store the matmul reads, minted values."""
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.model_executor.layers.fused_moe.experts import (
+        gpt_oss_triton_kernels_moe as gpt_oss_moe,
+    )
+
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna_version)
+    opt_flags.reset_opt_flags_constraints()
+    gpt_oss_moe._constrain_cdna_tiles(num_rows, 32)
+    constraints = opt_flags._get_opt_flags_constraints()
+
+    if expected is None:
+        assert constraints == {}
+        return
+    for key, value in expected.items():
+        assert constraints[key] == value, (key, constraints)
 
 
 @pytest.mark.parametrize(
