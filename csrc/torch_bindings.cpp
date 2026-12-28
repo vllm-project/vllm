@@ -1317,4 +1317,4 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
            TORCH_BOX(&cp_gather_indexer_k_quant_cache));
 }
 
-REGISTER_EXTENSION(_C_stable_libtorch)
+REGISTER_EXTENSION(_C)
