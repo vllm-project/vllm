@@ -7019,6 +7019,80 @@ def test_mamba_align_siblings_hit_committed_boundary_in_one_step():
         assert new_blocks is not None, f"sibling {i} was deferred"
 
 
+def mamba_prompt_hits(
+    manager: type[MambaManager], status: RequestStatus, steps: int, length: int
+) -> tuple[int, int]:
+    init_none_hash(sha256)
+    config = _make_hybrid_kv_cache_config(512, 96, ["full", "mamba"])
+    config.kv_cache_groups[1].manager_config = manager.config(
+        enable_prefix_caching=True,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    cache = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=64,
+        retention_interval=0,
+    )
+    pool = cache.block_pool
+
+    def prefill(name, token):
+        req = make_request(name, [token] * length, 64, sha256)
+        for size in (512, length - 512):
+            assert cache.allocate_slots(req, size)
+            _, detached = cache.take_mamba_prefill_checkpoints()
+            pool.free_blocks(detached)
+            req.num_computed_tokens += size
+            cache.new_step_starts()
+        return req
+
+    active = prefill("active", 0)
+    active.append_output_token_ids(42)
+    assert cache.allocate_slots(active, 1)
+    active.num_computed_tokens += 1
+    cache.free(prefill("other", 1))
+    for token in range(4, steps):
+        cache.new_step_starts()
+        active.append_output_token_ids(token)
+        assert cache.allocate_slots(active, 1)
+        active.num_computed_tokens += 1
+
+    active.status = status
+    # Evict during decode or after completion, leaving two of the original free blocks.
+    reclaim = pool.get_num_free_blocks() - 2
+    if active.is_finished():
+        cache.free(active)
+    pressure = pool.get_new_blocks(reclaim)
+    if not active.is_finished():
+        cache.free(active)
+    cache.new_step_starts()
+
+    def hit(length):
+        reader = make_request("reader", [0] * length + [1], 64, sha256)
+        return cache.get_computed_blocks(reader)[1]
+
+    hits = hit(length), hit(length - 96)
+    cache.free_blocks(pressure)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+    return hits
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=pytest.fail.Exception,
+    reason="Revisit GDPStateManager refresh when core retains the prompt "
+    "(https://github.com/vllm-project/vllm/issues/61281)",
+)
+def test_mamba_keeps_prompt_during_decode():
+    exact, _ = mamba_prompt_hits(
+        MambaManager, RequestStatus.RUNNING, steps=16, length=751
+    )
+    if exact == 0:
+        pytest.fail("MambaManager lost the prompt checkpoint during decode")
+
+
 def test_mamba_shared_prefix_reuse_under_zero_retention():
     """Full cross-request Marconi flow: a partial shared prefix cached by the
     detecting request must stay reusable by a later request under

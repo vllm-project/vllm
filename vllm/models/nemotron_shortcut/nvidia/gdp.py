@@ -20,6 +20,7 @@ from itertools import accumulate
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
+from typing_extensions import override
 
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import MambaDType, MambaSSMDType
@@ -508,6 +509,7 @@ class GDPStateManager(MambaManager):
 
     _steps_since_refresh = 0
 
+    @override
     def _select_prefill_checkpoint(
         self,
         query_start: int,
@@ -537,10 +539,12 @@ class GDPStateManager(MambaManager):
             return page
         return exact
 
+    @override
     def new_step_starts(self) -> None:
         super().new_step_starts()
         self._steps_since_refresh = (self._steps_since_refresh + 1) % 16
 
+    @override
     def cache_blocks(
         self,
         request: Request,
@@ -555,6 +559,7 @@ class GDPStateManager(MambaManager):
         if self._steps_since_refresh == 0:
             self._refresh_prompt(request)
 
+    @override
     def cache_blocks_on_free(self, request: Request) -> None:
         if request.status in (
             RequestStatus.FINISHED_STOPPED,
@@ -581,18 +586,18 @@ class GDPStateManager(MambaManager):
         # A suffix edit may still match the last full block. Favor exact replay.
         full = round_down(replay, self.block_size)
         boundaries = (full, replay) if full != replay else (replay,)
+        group_ids = [self.kv_cache_group_id]
         for boundary in boundaries:
             idx = boundary // unit - 1
             if not 0 <= idx < len(request.block_hashes):
                 continue
-            blocks = pool.get_cached_block(
-                request.block_hashes[idx], [self.kv_cache_group_id]
-            )
-            if blocks:
-                (block,) = blocks
-                if block.ref_cnt == 0 and block.prev_free_block is not None:
-                    pool.free_block_queue.remove(block)
-                    pool.free_block_queue.append(block)
+            blocks = pool.get_cached_block(request.block_hashes[idx], group_ids)
+            if blocks is None:
+                continue
+            (block,) = blocks
+            if block.ref_cnt == 0:
+                pool.free_block_queue.remove(block)
+                pool.free_block_queue.append(block)
 
 
 class NemotronShortcutGDPMixer(nn.Module, MambaBase):
@@ -783,6 +788,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.cache_config.mamba_ssm_cache_dtype,
         )
 
+    @override
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         config = super().get_kv_cache_config(vllm_config)
         cache = vllm_config.cache_config
@@ -794,6 +800,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             or vllm_config.kv_transfer_config is not None
         ):
             return config
+        if config.manager_cls is not MambaManager:
+            raise RuntimeError(
+                f"Expected MambaManager, got {config.manager_cls.__name__}. "
+                "Revisit the Nemotron Shortcut checkpoint workaround for #61281."
+            )
         manager = replace(config.manager_config, manager_cls=GDPStateManager)
         return replace(config, manager_config=manager)
 
