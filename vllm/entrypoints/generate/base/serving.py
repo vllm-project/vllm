@@ -168,7 +168,6 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         """
         if self.engine_client.errored:
             raise self.engine_client.dead_error
-        self.engine_client.check_draining()
         self.engine_client.check_admission(n)
 
     def create_streaming_error_response(

@@ -12,7 +12,6 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
-from vllm.exceptions import RetryableRequestError
 from vllm.inputs import EngineInput, PromptType
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -80,10 +79,19 @@ class EngineClient(ABC):
         """KV-event publisher config of each engine, keyed by DP rank."""
         return {}
 
+    @property
+    def draining(self) -> bool:
+        """Whether shutdown has started. It cannot be undone."""
+        return self._draining
+
+    def start_draining(self) -> None:
+        self._draining = True
+
     def check_admission(  # noqa: B027
         self, n: int = 1, request_id: str | None = None
     ) -> None:
-        """Reject the request up front if it would exceed queue limits.
+        """Reject the request up front if the server is shutting down or it
+        would exceed queue limits.
 
         Called before a response is started so that overload rejections can
         carry an HTTP status, which is not possible once a streaming response
@@ -95,23 +103,9 @@ class EngineClient(ABC):
 
         Raises:
             GracefulHTTPError: If the request cannot be admitted.
+            RetryableRequestError: If the server is shutting down.
 
         """
-
-    @property
-    def draining(self) -> bool:
-        """Whether shutdown has started. It cannot be undone."""
-        return self._draining
-
-    def start_draining(self) -> None:
-        self._draining = True
-
-    def check_draining(self) -> None:
-        """Reject a new request with a 503, before its response is started."""
-        if self.draining:
-            raise RetryableRequestError(
-                "Server is shutting down. Please retry on another instance."
-            )
 
     @abstractmethod
     def generate(

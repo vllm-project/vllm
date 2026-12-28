@@ -1114,9 +1114,6 @@ class MockEngine:
     renderer: MagicMock = field(default_factory=MagicMock)
     errored: bool = False
 
-    def check_draining(self) -> None:
-        pass
-
     def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
         pass
 
