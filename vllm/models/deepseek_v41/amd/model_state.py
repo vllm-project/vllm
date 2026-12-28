@@ -78,6 +78,17 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             return self._zero_replay_start[:num_reqs]
         return super()._upload_replay_start(values, num_reqs)
 
+    def draft_context_rows(self) -> torch.Tensor | None:
+        # The replay layers compute the drafter's auxiliary hidden states (and
+        # the final ones) only for the replay batch's rows: each prefill's last
+        # `window` rows, all of a prompt's last `window` positions over its
+        # chunks. The drafter's sliding window is at most that window
+        # (`_decoder_replay_supported`), so it reads no context K/V of the others.
+        layers = self.decoder_replay_layers
+        if layers is None or layers.replay_batch is None:
+            return None
+        return layers.replay_batch.rows
+
     # -- mono step glue of the draft and the FULL graphs --------------------
     def full_graph_returns_outputs(self) -> bool:
         return step_glue_on() or super().full_graph_returns_outputs()
