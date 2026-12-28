@@ -278,6 +278,11 @@ class DFlash2Speculator(DFlashSpeculator):
         scores = self._score_candidates(
             candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
         )
+        tp_group = get_tp_group()
+        # Every head scores on each rank; average to break near ties alike.
+        if tp_group.world_size > 1:
+            scores = tp_group.all_reduce(scores)
+            scores.div_(tp_group.world_size)
         return candidate_ids, scores
 
     def _score_candidates(
@@ -290,12 +295,6 @@ class DFlash2Speculator(DFlashSpeculator):
         anchor_token_ids = self.input_buffers.input_ids[
             : num_reqs * self.num_query_per_req : self.num_query_per_req
         ]
-        scores = self.model.model.candidate_selector(
+        return self.model.model.candidate_selector(
             candidate_ids, unary_logits, hidden_states, anchor_token_ids
         )
-        tp_group = get_tp_group()
-        # Average to resolve rank-local near ties without scaling draft logits.
-        if tp_group.world_size > 1:
-            scores = tp_group.all_reduce(scores)
-            scores.div_(tp_group.world_size)
-        return scores

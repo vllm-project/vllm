@@ -340,9 +340,16 @@ def test_captured_context_anchor_rereads_fixed_inputs():
         assert not spec.anchor_hidden[1].any()
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("lilicorr", [False, True])
-def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lilicorr):
-    """Both heads share the walk, including a padded request and adaptive scores."""
+def test_candidate_generation_routes_scores_and_adaptive_inputs(
+    monkeypatch, lilicorr, tp_size
+):
+    """Both heads share the walk, including a padded request and adaptive scores.
+
+    With TP, both heads sample from scores averaged over ranks, so near ties
+    break the same way everywhere.
+    """
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
@@ -377,6 +384,16 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     candidates = torch.arange(24).view(6, 4)
     log_probs = candidates.float().log_softmax(-1)
     scores = torch.randn(3, 2, 4, 4)
+    peer_scores = torch.randn(3, 2, 4, 4)
+    expected_scores = (scores + peer_scores) / 2 if tp_size == 2 else scores
+    if tp_size == 2:
+        monkeypatch.setattr(
+            parallel_state,
+            "_TP",
+            SimpleNamespace(
+                rank_in_group=0, world_size=2, all_reduce=lambda x: x + peer_scores
+            ),
+        )
     scoring_inputs: list[torch.Tensor] = []
     sampling_inputs: list[Any] = []
     adaptive_inputs: list[torch.Tensor] = []
@@ -387,7 +404,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
 
     def sample(*args):
         sampling_inputs.extend(args)
-        spec.candidate_sampler.scores.copy_(scores[:, :, 0])
+        spec.candidate_sampler.scores.copy_(args[1][:, :, 0])
 
     spec.model = SimpleNamespace(
         compute_candidates=lambda h: (candidates, log_probs),
@@ -427,9 +444,11 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     else:
         torch.testing.assert_close(scoring_inputs[3], torch.tensor([0, 3, 6]))
     torch.testing.assert_close(sampling_inputs[0], expected_ids)
-    assert sampling_inputs[1] is scores
+    torch.testing.assert_close(sampling_inputs[1], expected_scores)
     assert sampling_inputs[4] is spec.sample_idx_mapping
-    torch.testing.assert_close(adaptive_inputs[0], scores[:, :, 0].flatten(0, 1))
+    torch.testing.assert_close(
+        adaptive_inputs[0], expected_scores[:, :, 0].flatten(0, 1)
+    )
     torch.testing.assert_close(adaptive_inputs[1], spec.sample_idx_mapping)
     torch.testing.assert_close(adaptive_inputs[2], spec.sample_col)
 
