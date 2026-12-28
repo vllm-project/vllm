@@ -295,7 +295,6 @@ class EplbModelState:
     """
 
     history_layers: tuple[int, ...] = ()
-    """Layers whose live samples must follow a single-replica permutation."""
 
     def _commit_eplb_maps_for_layers(
         self,
@@ -303,7 +302,6 @@ class EplbModelState:
         physical: torch.Tensor,
         inverse: torch.Tensor | None = None,
     ) -> None:
-        """Publish the forward map, remap live samples, then replace the inverse."""
         dst = self.physical_to_logical_map[layers]
         assert physical.shape == dst.shape
         if inverse is None and PIN_MEMORY and physical.is_cpu:
@@ -312,8 +310,7 @@ class EplbModelState:
             )
         dst.copy_(physical, non_blocking=True)
 
-        # The old inverse still identifies each expert's samples, including
-        # those recorded while the worker was transferring weights.
+        # Use the old inverse to carry samples recorded during transfer.
         changed = [i for i in self.history_layers if layers.start <= i < layers.stop]
         if changed:
             selected: slice | torch.Tensor
@@ -332,7 +329,6 @@ class EplbModelState:
             )
 
         if inverse is not None:
-            # Packed permutations already have a pinned inverse and one replica.
             self.logical_to_physical_map[layers, :, 0].copy_(inverse, non_blocking=True)
             return
 
@@ -349,7 +345,6 @@ class EplbModelState:
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
     ) -> None:
-        """Per-layer commit hook for async EPLB."""
         self._commit_eplb_maps_for_layers(
             slice(layer, layer + 1), new_physical_to_logical_map.unsqueeze(0)
         )
@@ -358,15 +353,13 @@ class EplbModelState:
         self,
         new_physical_to_logical_map: torch.Tensor,
     ) -> None:
-        """Commit all layers, resizing the active view after a synchronous reshard."""
-        physical = new_physical_to_logical_map
-        if physical.shape[1] != self.physical_to_logical_map.shape[1]:
-            dst = self.physical_to_logical_map_buffer[:, : physical.shape[1]]
-            assert dst.shape == physical.shape
+        src = new_physical_to_logical_map
+        dst = self.physical_to_logical_map
+        if src.shape[1] != dst.shape[1]:
+            dst = self.physical_to_logical_map_buffer[:, : src.shape[1]]
+            assert dst.shape == src.shape
             self.physical_to_logical_map = dst
-        self._commit_eplb_maps_for_layers(
-            slice(0, len(self.physical_to_logical_map)), physical
-        )
+        self._commit_eplb_maps_for_layers(slice(0, len(dst)), src)
 
     def _move_to_workspace(
         self,
@@ -461,8 +454,6 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
-        self._packed_restart_step = 0
-        """Earliest step to restart the interval after packing, or zero."""
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -944,34 +935,22 @@ class EplbState:
         self.expert_rearrangement_step += 1
 
         if self.is_async:
-            committed = False
-            for ms in self.model_states.values():
-                # All ranks must enter the readiness collective together.
-                if not ms.rebalanced or not self._all_ranks_result_ready(ms):
-                    continue
-                pending = ms.pending_result
-                assert pending is not None
-                if ms.num_committed_layers == 0 and (
-                    self._packed_restart_step
-                    or isinstance(pending.transfer_metadata, PackedTransfer)
+            # Run _move_to_workspace if all ranks have finished transferring the
+            # new weights to the intermediate buffer
+            for eplb_model_state in self.model_states.values():
+                # rebalanced must remain consistent amongst all ranks otherwise the
+                # all_reduce in _all_ranks_result_ready will hang
+                if eplb_model_state.rebalanced and self._all_ranks_result_ready(
+                    eplb_model_state
                 ):
-                    # Preserve one step per layer, serving models in series.
-                    first = max(
-                        self.expert_rearrangement_step, self._packed_restart_step + 1
-                    )
-                    self._packed_restart_step = first + ms.model.num_moe_layers - 1
-                ms._move_to_workspace(ep_rank=ep_group.rank())
-                committed = True
-            if (
-                (committed or self._packed_restart_step)
-                and self.expert_rearrangement_step >= self._packed_restart_step
-                and not self._async_rearrangement_in_progress()
-            ):
-                self.expert_rearrangement_step = self._packed_restart_step = 0
+                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
+                    if not self._async_rearrangement_in_progress():
+                        # Start the next interval after the final commit, allowing
+                        # the load window to fill under the new placement.
+                        self.expert_rearrangement_step = 0
 
         if (
             rebalance
-            and not self._packed_restart_step
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
@@ -1133,7 +1112,6 @@ class EplbState:
             or old.size(1) != ms.model.num_logical_experts
         ):
             return False
-        # Check both CPU snapshots once, independent of the placement policy.
         expected = torch.arange(old.size(1), device="cpu").expand_as(old)
         if not all(torch.equal(m.sort(1).values, expected) for m in (old, new)):
             return False
@@ -1386,7 +1364,6 @@ class EplbState:
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
-        self._packed_restart_step = 0
         worker = self.async_worker
         self.async_worker_stop.set()
         if self.policy_process is not None:
@@ -1422,7 +1399,6 @@ class EplbState:
         """
         if not self.is_async:
             return
-        self._packed_restart_step = 0
         for model_key, ms in self.model_states.items():
             needs_drain = ms.rebalanced
             if needs_drain:

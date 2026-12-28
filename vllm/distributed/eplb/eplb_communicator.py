@@ -61,7 +61,7 @@ class EplbCommunicator(ABC):
     ) -> None:
         """Set supports_packed if this backend can transfer multiple layers."""
 
-    def execute_packed(
+    def execute_packed_plan(
         self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
     ) -> None:
         raise NotImplementedError
@@ -977,10 +977,9 @@ class SymmMemEplbCommunicator(EplbCommunicator):
                     self.scatter[i] = compile_scatter(slots, width // 4)
         self.supports_packed = True
 
-    def execute_packed(
+    def execute_packed_plan(
         self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
     ) -> None:
-        """Land local cycles and peer rows before any rank starts its commit."""
         if not plan.packed_layers:
             return
         plan.copy_d2d = self._copy_d2d

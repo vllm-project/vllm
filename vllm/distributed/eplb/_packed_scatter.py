@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Vectorized copy-back for a small set of discontiguous expert rows."""
 
 from functools import cache
 

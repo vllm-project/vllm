@@ -16,11 +16,7 @@ from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import (
-    AsyncEplbLayerResult,
-    plan_packed_transfer,
-    transfer_layer,
-)
+from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -204,7 +200,6 @@ def _transfer_cycle(
                 and migration_batches_by_layer is None,
             )
 
-        # Coordinate one buffer transfer per forward pass across all ranks.
         while layer_idx < num_layers:
             # Preserve the rearrangement epoch and group so stale work joins
             # cancellation on its old group only while that group is current.
@@ -254,6 +249,8 @@ def _transfer_cycle(
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
             if pack_layers:
+                from .rebalance_execute import plan_packed_transfer
+
                 transfer_metadata = plan_packed_transfer(
                     physical_to_logical_map_cpu,
                     new_physical_to_logical_map,
@@ -261,7 +258,7 @@ def _transfer_cycle(
                     ep_rank,
                     model_state.expert_buffer[0].shape[0],
                 )
-                communicator.execute_packed(
+                communicator.execute_packed_plan(
                     transfer_metadata, model_state.model.expert_weights
                 )
                 layer_idx += len(transfer_metadata.physical_to_logical) - 1

@@ -37,7 +37,7 @@ from vllm.distributed.eplb.rebalance_execute import (
     PackedTransfer,
     TransferMetadata,
 )
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import GroupCoordinator, get_world_group
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
@@ -523,23 +523,16 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
 
 
 @pytest.mark.parametrize(
-    "layers, moved, commits, restart",
+    "layers, moved, commits",
     [
-        pytest.param([3, 5], [], {1: (0, 3), 2: (1, 5)}, 8, id="default-noop"),
-        pytest.param(
-            [5], [0, 1, 2, 4], {1: (0, 2), 10: (0, 5)}, 10, id="late-rotation"
-        ),
+        pytest.param([3, 5], [], {1: (0, 3), 2: (1, 5)}, id="default-noop"),
+        pytest.param([5], [0, 1, 2, 4], {1: (0, 2), 10: (0, 5)}, id="late-rotation"),
     ],
 )
-def test_packed_async_sliding_window(monkeypatch, layers, moved, commits, restart):
-    """Two three-cycles fit in one buffer. Control when each batch can land."""
+def test_packed_async_restart_after_last_commit(
+    dist_init, monkeypatch, layers, moved, commits
+):
     release = threading.Semaphore(0)
-
-    class LocalGroup:
-        cpu_group = device_group = dist.ProcessGroup(0, 1)
-
-        def cpu_all_reduce_(self, tensor):
-            pass
 
     class LocalPacked(TorchDistGlooStagedEplbCommunicator):
         def __init__(self, group, backend, weights, buffer, **kwargs):
@@ -549,7 +542,7 @@ def test_packed_async_sliding_window(monkeypatch, layers, moved, commits, restar
         def prepare_packed(self, expert_weights, *, num_nodes):
             self.supports_packed = num_nodes == 1
 
-        def execute_packed(self, plan, expert_weights):
+        def execute_packed_plan(self, plan, expert_weights):
             assert release.acquire(timeout=10)
             for layer, src, peer, row in plan.sends:
                 assert peer == 0
@@ -561,18 +554,13 @@ def test_packed_async_sliding_window(monkeypatch, layers, moved, commits, restar
             new[moved, :3] = new[moved, :3].roll(1, dims=1)
             return new
 
-    group = LocalGroup()
     monkeypatch.setattr(torch, "Event", torch.cpu.Event)
-    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
-    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
-    monkeypatch.setattr(async_worker, "get_eplb_group", lambda: group)
-    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
-    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
-    monkeypatch.setattr(dist, "all_reduce", lambda tensor, group: None)
+    ep_group = eplb_state_module.get_ep_group()
+    monkeypatch.setattr(ep_group, "device_group", ep_group.cpu_group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", get_world_group)
+    monkeypatch.setattr(async_worker, "get_eplb_group", get_world_group)
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", LocalPacked)
-    config = EPLBConfig(
-        window_size=13, step_interval=2, use_async=True, communicator="torch_gloo"
-    )
+    config = EPLBConfig(window_size=13, step_interval=2, communicator="torch_gloo")
     state = EplbState(ParallelConfig(eplb_config=config), torch.device("cpu"))
     initial = torch.tensor([2, 0, 3, 1, 5, 4])
     if moved:
@@ -586,13 +574,15 @@ def test_packed_async_sliding_window(monkeypatch, layers, moved, commits, restar
         state.update_mapping(model_config, initial.repeat(count, 1))
 
     models = list(state.model_states.values())
-    history = []
+    restart = max(commits)
+    steps = restart + config.step_interval + 1
+    history = torch.arange(steps * 30).view(steps, 5, 6)
     state.async_worker = threading.Thread(
         target=async_worker.transfer_run_periodically, args=(state, None)
     )
     state.async_worker.start()
     try:
-        for step in range(restart + 3):
+        for step, hits in enumerate(history):
             if step in commits:
                 index, end = commits[step]
                 ms = models[index]
@@ -603,22 +593,23 @@ def test_packed_async_sliding_window(monkeypatch, layers, moved, commits, restar
                     time.sleep(0.001)
                 assert isinstance(ms.pending_result.transfer_metadata, PackedTransfer)
                 assert ms.pending_result.layer_idx == end - 1
-            hits = torch.arange(30).reshape(5, 6) + 100 * step
-            history.append(hits)
             for ms in models:
                 ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
             state.step()
-            if step <= restart:
-                assert state.expert_rearrangement_step == step % restart
+            if step < restart:
+                assert state.expert_rearrangement_step == step
+            elif step < restart + config.step_interval:
+                assert state.expert_rearrangement_step == step - restart
+                assert not any(ms.rebalanced for ms in models)
 
+        assert all(ms.rebalanced for ms in models)
         assert state.expert_load_window_step == len(history) % config.window_size
-        expected = torch.stack(history[-config.window_size :]).sum(0)
+        expected = history[-config.window_size :].sum(0)
         for ms in models:
             target = initial.repeat(ms.model.num_moe_layers, 1)
             target[moved, :3] = torch.tensor([3, 2, 0])
-            assert torch.equal(
-                torch.stack([w[0] for w in ms.model.expert_weights]), target
-            )
+            weights = torch.stack([w[0] for w in ms.model.expert_weights])
+            assert torch.equal(weights, target)
             assert torch.equal(ms.physical_to_logical_map, target)
             assert torch.equal(ms.logical_to_physical_map[:, :, 0], target.argsort(1))
             assert torch.equal(ms.last_expert_load, expected[: len(target)])

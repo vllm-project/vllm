@@ -46,8 +46,6 @@ class TransferMetadata:
 
 @dataclass(slots=True)
 class PackedLayerCommit:
-    """Local workspace rows for a globally changed layer."""
-
     dst_rows: list[int]
     buf_rows: list[int]
     pointers: Sequence[int] = ()
@@ -132,8 +130,7 @@ def plan_packed_transfer(
             counts = np.bincount(dst // num_local, minlength=len(slots))
             if (counts + slots > num_local).any():
                 break
-            # Each rank derives the same compact buffer offsets in destination
-            # order. Stage local cycles just like peer pushes before any commit.
+            # All ranks assign buffer rows in the same destination order.
             src = np.argsort(old[end])[new[end, dst]]
             rows = []
             first = slots[rank]
@@ -160,10 +157,7 @@ class AsyncEplbLayerResult:
     layer_idx: int
     """Index of the last MoE layer covered by this transfer."""
     new_physical_to_logical_map: torch.Tensor
-    """
-    New physical→logical mapping for layer_idx, on CPU.
-    Shape: (num_physical_experts)
-    """
+    """CPU physical→logical mapping for the last layer."""
     transfer_metadata: TransferMetadata | PackedTransfer
     """Packed transfers include both maps for the entire batch."""
     consumed_event: CpuGpuEvent
