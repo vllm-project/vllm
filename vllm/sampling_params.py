@@ -448,7 +448,9 @@ class SamplingParams(
     (`ReasoningConfig.loop_break_*`). `None` (default) or `True` follows
     the server configuration, `False` opts this request out, and `"force"`
     or `"ramp"` picks the release in place of `loop_break_release`. No value
-    enables the feature on a server that has not configured it."""
+    enables the feature on a server that has not configured it, or for a
+    request whose `allowed_token_ids` or `bad_words` forbid a token of
+    `reasoning_end_str`."""
 
     repetition_detection: RepetitionDetectionParams | None = None
     """Parameters for detecting repetitive N-gram patterns in output tokens.

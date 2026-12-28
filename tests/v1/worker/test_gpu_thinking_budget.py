@@ -559,6 +559,70 @@ def test_v2_loop_break_per_request_opt_out():
     assert state.loop_break_fired[3].item() == -1
 
 
+def _params_with_bad_words(words: list[list[int]], **kwargs) -> SamplingParams:
+    """`SamplingParams` as they are once `bad_words` has been tokenized."""
+    params = SamplingParams(**kwargs)
+    params._bad_words_token_ids = words
+    return params
+
+
+# MockLoopBreakMultiTokenEndConfig forces [END_A, END_B].
+@pytest.mark.parametrize("release", [None, "force", "ramp"])
+@pytest.mark.parametrize(
+    ("allowed", "bad_words", "breaks"),
+    [
+        pytest.param(None, None, True, id="no-limits"),
+        pytest.param([7, 8, END_A, END_B], None, True, id="allowlist-covers-end"),
+        pytest.param([7, 8], None, False, id="allowlist-excludes-end"),
+        pytest.param([7, 8, END_A], None, False, id="allowlist-covers-half"),
+        pytest.param(None, [[7, 9]], True, id="unrelated-word"),
+        pytest.param(None, [[END_A, 9]], True, id="word-leaves-the-sequence"),
+        pytest.param(None, [[END_A, 7, END_B]], True, id="word-with-a-gap"),
+        pytest.param(None, [[END_A]], False, id="first-token"),
+        pytest.param(None, [[END_B]], False, id="last-token"),
+        pytest.param(None, [[7, 9], [END_A, END_B]], False, id="whole-sequence"),
+        pytest.param(None, [[8, END_A]], False, id="word-begins-before"),
+        pytest.param(None, [[8, END_A, END_B]], False, id="word-spans-from-before"),
+    ],
+)
+def test_v2_loop_break_respects_the_requests_token_limits(
+    release: str | None,
+    allowed: list[int] | None,
+    bad_words: list[list[int]] | None,
+    breaks: bool,
+):
+    """Forcing runs after the token masks, so a request that forbids the forced
+    sequence is left out of loop breaking instead."""
+    tokens = [1, START, *_filler(20), 7, 8, 7, 8, 7, 8]
+    params = _params_with_bad_words(
+        bad_words or [], allowed_token_ids=allowed, thinking_loop_break=release
+    )
+    _, state = _loop_break_state(
+        tokens, config=MockLoopBreakMultiTokenEndConfig(), params=params
+    )
+
+    logits = torch.zeros((1, VOCAB_SIZE), device=DEVICE)
+    out = _apply(state, logits, input_ids=[8], local_pos=[0])
+
+    assert bool(out[0, END_A] > 0) is breaks
+    assert state.loop_break_fired[3].item() == (1 if breaks else -1)
+
+
+def test_v2_token_limits_leave_the_thinking_budget_on():
+    """Only loop breaking gives way to the limits; a budget the request set
+    itself still forces the end."""
+    tokens = [1, START, *_filler(20), 7, 8, 7, 8, 7, 8]
+    _, state = _loop_break_state(
+        tokens, params=SamplingParams(allowed_token_ids=[7], thinking_token_budget=3)
+    )
+
+    logits = torch.zeros((1, VOCAB_SIZE), device=DEVICE)
+    out = _apply(state, logits, input_ids=[8], local_pos=[0])
+
+    assert out[0, END] == pytest.approx(1.0e9)
+    assert state.loop_break_fired[3].item() == -1
+
+
 def test_v2_loop_break_opt_in_cannot_enable_an_unconfigured_server():
     """`True` cannot turn on a feature the server has not configured."""
     tokens = [1, START, *_filler(20), 7, 8, 7, 8, 7, 8]

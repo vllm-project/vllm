@@ -461,3 +461,34 @@ async def test_thinking_loop_breaks_are_counted(loop_break_server):
             temperature=0.0,
         )
         assert _thinking_loop_breaks(loop_break_server) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_thinking_loop_break_respects_token_limits(loop_break_server):
+    """A request that forbids part of `reasoning_end_str` keeps its limits and
+    is left out of loop breaking; the same loop without limits is broken."""
+    letter = 57  # "Z"
+    async with loop_break_server.get_async_client() as client:
+
+        async def loop(**limits) -> tuple[set[int], float]:
+            before = _thinking_loop_breaks(loop_break_server)
+            completion = await client.completions.create(
+                model=MODEL_NAME,
+                prompt="<think>\n",
+                max_tokens=64,
+                temperature=0.0,
+                logit_bias={str(letter): 100},
+                extra_body={"return_token_ids": True, **limits},
+            )
+            breaks = _thinking_loop_breaks(loop_break_server) - before
+            return set(completion.choices[0].token_ids), breaks
+
+        tokens, breaks = await loop()
+        assert tokens > {letter}
+        assert breaks == 1
+
+        for limits in (
+            {"allowed_token_ids": [letter]},
+            {"bad_words": ["</think>"]},
+        ):
+            assert await loop(**limits) == ({letter}, 0), limits

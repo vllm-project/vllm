@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -14,6 +15,8 @@ from vllm.v1.worker.gpu.states import RequestState
 
 if TYPE_CHECKING:
     from vllm.config.reasoning import ReasoningConfig
+
+logger = init_logger(__name__)
 
 _INT32_MAX = np.iinfo(np.int32).max
 _COLD_SCAN_BLOCK = 1024
@@ -29,6 +32,24 @@ _LOOP_BREAK_ONLY_BUDGET = _INT32_MAX
 # detection kernel flips ARMED to 1 (fired) and back; only the host writes OFF.
 _LOOP_BREAK_OFF = -1
 _LOOP_BREAK_ARMED = 0
+
+
+def _forbids_tokens(sampling_params: SamplingParams, token_ids: list[int]) -> bool:
+    """Whether the request's `allowed_token_ids` or `bad_words` rule out
+    writing `token_ids`.
+
+    A bad word counts if it could end anywhere in `token_ids`, including one
+    that would begin in the text before it, which is not known yet.
+    """
+    allowed = sampling_params.allowed_token_ids
+    if allowed and not set(token_ids).issubset(allowed):
+        return True
+    for word in sampling_params.bad_words_token_ids or ():
+        for end in range(1, len(token_ids) + 1):
+            overlap = min(len(word), end)
+            if word[-overlap:] == token_ids[end - overlap : end]:
+                return True
+    return False
 
 
 class ThinkingBudgetState:
@@ -116,6 +137,7 @@ class ThinkingBudgetState:
             return
 
         self.loop_break_enabled = True
+        self.lb_end_token_ids = self.reasoning_end_token_ids.tolist()
         self.lb_min_pattern_size = min_pattern
         self.lb_max_pattern_size = max_pattern
         self.lb_min_count = min_count
@@ -168,11 +190,23 @@ class ThinkingBudgetState:
         the release. No value enables the feature on a server that has not
         configured it, because the detection parameters live in
         `ReasoningConfig`.
+
+        It is also off when the request forbids a token of
+        `reasoning_end_str`. Forcing runs after the token masks, and the
+        server turned the feature on, not the request, so the request's own
+        limits win.
         """
         if not self.loop_break_enabled:
             return None
         override = sampling_params.thinking_loop_break
         if override is False:
+            return None
+        if _forbids_tokens(sampling_params, self.lb_end_token_ids):
+            logger.warning_once(
+                "Reasoning loop breaking is off for requests whose "
+                "allowed_token_ids or bad_words forbid a token of "
+                "reasoning_end_str."
+            )
             return None
         release = override if isinstance(override, str) else self.lb_release
         return self.lb_ramp_max_tokens if release == "ramp" else 0
