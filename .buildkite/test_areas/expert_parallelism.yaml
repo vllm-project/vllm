@@ -9,6 +9,10 @@ steps:
   device: h200_18gb
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
+  - vllm/models/glm5next
+  - vllm/models/deepseek_v32/nvidia
+  - vllm/distributed/request_parallel.py
+  - tests/distributed/test_request_parallel.py
   - vllm/distributed/eplb
   - tests/distributed/test_eplb_algo.py
   - tests/distributed/test_eplb_migration_scheduler.py
@@ -18,6 +22,7 @@ steps:
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   commands:
+  - pytest -v -s tests/distributed/test_request_parallel.py
   - pytest -v -s tests/distributed/test_eplb_algo.py
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py

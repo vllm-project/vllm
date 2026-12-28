@@ -322,13 +322,33 @@ class GlmMoeDsaForCausalLM(DeepseekV32ForCausalLM):
             else None
         )
 
+    def get_model_state_cls(self):
+        from ..request_parallel import GlmDsaModelState
+
+        return GlmDsaModelState
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        request_plan=None,
     ) -> torch.Tensor | IntermediateTensors:
+        if request_plan is not None and request_plan.mla:
+            from ..request_parallel import run_mla_model
+
+            return run_mla_model(
+                self.model, input_ids, positions, inputs_embeds, request_plan
+            )
+        if request_plan is not None:
+            return self.model.forward_with_layout(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                request_plan=request_plan,
+            )
         model = self.model
         decode = self.specialized_decode
         if (

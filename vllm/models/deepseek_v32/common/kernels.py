@@ -46,6 +46,29 @@ def _rms_norm(x, w, eps, HIDDEN_SIZE: tl.constexpr):
 
 
 @triton.jit
+def _query_rms_norm_kernel(
+    x, stride, weight, eps, out, DIM: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < DIM
+    values = tl.load(x + row * stride + cols, mask=mask, other=0.0)
+    w = tl.load(weight + cols, mask=mask)
+    tl.store(out + row * DIM + cols, _rms_norm(values, w, eps, DIM), mask=mask)
+
+
+def query_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Match fused_norm_rope's Q rounding when the KV owner runs separately."""
+    rows, dim = x.shape
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    if rows:
+        _query_rms_norm_kernel[(rows,)](
+            x, x.stride(0), weight, eps, out, dim, triton.next_power_of_2(dim)
+        )
+    return out
+
+
+@triton.jit
 def _get_cos_sin(
     cos_sin_cache_ptr,
     cos_sin_cache_stride,
