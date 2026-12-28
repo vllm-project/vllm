@@ -11,6 +11,7 @@ from tests.config_utils import create_test_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     CacheConfig,
+    CompilationConfig,
     CUDAGraphMode,
     ParallelConfig,
     ParallelGroup,
@@ -18,10 +19,14 @@ from vllm.config import (
 )
 from vllm.config.parallel import GroupParallelConfig
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+from vllm.model_executor.models.config import (
+    Glm5NextModelConfig,
+    HybridAttentionMambaModelConfig,
+)
 from vllm.models.glm5next.common.kda import Glm5NextLinearAttentionBackend
 from vllm.models.glm5next.common.model import Glm5NextForCausalLM
 from vllm.models.glm5next.nvidia import sparse_indexer
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla import compressor_utils
 from vllm.v1.attention.backends.mla import indexer as mla_indexer
 from vllm.v1.attention.backends.mla.indexer import (
@@ -80,11 +85,26 @@ def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):
     assert state == (2, 16, 16)
 
 
+@pytest.mark.parametrize("mode", list(CUDAGraphMode))
+def test_glm5next_pcp_graph_modes(hybrid_config, mode):
+    hybrid_config.compilation_config.cudagraph_mode = mode
+    if mode.has_full_cudagraphs():
+        with pytest.raises(ValueError, match="GLM-5.3-Flash.*PCP.*PIECEWISE"):
+            Glm5NextModelConfig.verify_and_update_config(hybrid_config)
+    else:
+        Glm5NextModelConfig.verify_and_update_config(hybrid_config)
+        assert hybrid_config.compilation_config.cudagraph_mode == mode
+
+
+def test_glm5next_pcp_defaults_to_piecewise(hybrid_config):
+    hybrid_config.compilation_config = CompilationConfig()
+    Glm5NextModelConfig.verify_and_update_config(hybrid_config)
+    assert hybrid_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+
+
 @pytest.fixture
 def kda_state(hybrid_config, dist_init):
     device = torch.device("cpu")
-    hybrid_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    hybrid_config.compilation_config.max_cudagraph_capture_size = 2
     state = MambaHybridModelState(hybrid_config, torch.nn.Identity(), None, device)
     spec = MambaSpec(
         block_size=128,
@@ -136,7 +156,7 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, kda_state):
         assert torch.ops.vllm.pcp_causal_scatter(rows, 2, "kda").tolist() == [[0, 0]]
 
 
-def test_full_pcp_replays_more_causal_rows_than_local_queries(
+def test_piecewise_pcp_updates_only_live_global_rows(
     hybrid_config, kda_state, monkeypatch
 ):
     state, group, kv = kda_state
@@ -145,6 +165,12 @@ def test_full_pcp_replays_more_causal_rows_than_local_queries(
     monkeypatch.setattr(mla_indexer, "has_deep_gemm", lambda: False)
     spec = MLAAttentionSpec(
         block_size=8, num_kv_heads=1, head_size=1, dtype=torch.uint8, tokens_per_state=2
+    )
+    assert (
+        Glm5NextIndexerBackend.get_builder_cls().get_cudagraph_support(
+            hybrid_config, spec
+        )
+        == AttentionCGSupport.NEVER
     )
     index = AttentionGroup(Glm5NextIndexerBackend, ["index"], spec, 1)
     kv.kv_cache_groups.append(new_kv_cache_group(["index"], spec))
@@ -163,54 +189,33 @@ def test_full_pcp_replays_more_causal_rows_than_local_queries(
         needs_global_context=True,
     )
     buffers = InputBuffers(4, 8, device)
-    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, uniform_token_count=1)
-    dummy = InputBatch.make_dummy(2, 2, buffers, max_query_len=1)
-    captured, _ = manager.prepare_inputs_for_capture_or_profile(
-        dummy, global_graph_buffers=buffers
-    )
+    # Three requests share a four-token PIECEWISE graph on each rank.
+    desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 4, None)
+    batch = InputBatch.make_dummy(3, 4, buffers, uniform_token_count=1)
+    local = manager.partition_batch(batch, desc)
     local_tables = manager.get_dummy_block_tables(2)
-    local_slots = manager.get_dummy_slot_mappings(2)
+    local_slots = manager.get_dummy_slot_mappings(4)
+    local.pcp.global_context.block_tables[0][:, 0] = torch.tensor([4, 5, 6])
+    local.pcp.global_context.slot_mappings[1] = torch.tensor([8, 10, 12])
 
     def compress(out, slots, *args):
         out[: len(slots)].copy_(slots // 2)
 
     monkeypatch.setattr(compressor_utils, "_COMPRESSED_SLOT_MAPPING_KERNEL", compress)
-
-    def prepare(local, capture):
-        metadata = state.prepare_attn(
-            local,
-            desc.cg_mode,
-            local_tables,
-            local_slots,
-            [[group], [index]],
-            kv,
-            for_capture=capture,
-        )
-        kda, indexer = metadata["kda"], metadata["index"]
-        assert indexer.num_decode_tokens == 2
-        assert kda.num_actual_tokens == indexer.pcp_writes.num_decode_tokens == 4
-        return kda, indexer.pcp_writes
-
-    meta, writes = prepare(captured, True)
-    assert meta.non_spec_query_start_loc.tolist() == [0, 1, 2, 3, 4]
-    assert writes.slot_mapping.tolist() == [-1] * 4
-    # Three live requests share a two-row graph. The fourth row must stay empty.
-    reqs, tokens = manager.global_graph_size(2, 2)
-    assert manager.global_graph_size(4, 4) == (4, 4)
-    assert manager.global_graph_size(2, 8) == (2, 8)
-    batch = InputBatch.make_dummy(
-        3, tokens, buffers, uniform_token_count=1, num_reqs_after_padding=reqs
+    metadata = state.prepare_attn(
+        local,
+        desc.cg_mode,
+        local_tables,
+        local_slots,
+        [[group], [index]],
+        kv,
     )
-    assert manager.get_batch_size_for_dispatch(
-        batch.num_scheduled_tokens, batch.is_prefilling_np
-    ) == (2, 2)
-    local = manager.partition_batch(batch, desc)
-    local.pcp.global_context.block_tables[0][:3, 0] = torch.tensor([4, 5, 6])
-    local.pcp.global_context.slot_mappings[1, :3] = torch.tensor([8, 10, 12])
-    prepare(local, False)
-    assert meta.non_spec_query_start_loc.tolist() == [0, 1, 2, 3, 3]
-    assert meta.non_spec_state_indices_tensor.tolist() == [4, 5, 6, 0]
-    assert writes.slot_mapping.tolist() == [4, 5, 6, -1]
+    kda, indexer = metadata["kda"], metadata["index"]
+    assert indexer.num_decode_tokens == 2
+    assert kda.num_actual_tokens == indexer.pcp_writes.num_decode_tokens == 3
+    assert kda.non_spec_query_start_loc.tolist() == [0, 1, 2, 3]
+    assert kda.non_spec_state_indices_tensor.tolist() == [4, 5, 6]
+    assert indexer.pcp_writes.slot_mapping.tolist() == [4, 5, 6]
 
 
 def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, dist_init, monkeypatch):

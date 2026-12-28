@@ -122,7 +122,6 @@ def _clamp_work_kv_end(
     seq_lens,
     query_start_loc,
     req_id_per_token,
-    num_live_rows,
     row_ids,
     num_works_idx,
     q_indptr_off,
@@ -139,13 +138,11 @@ def _clamp_work_kv_end(
     row = tl.load(int_ws + q_indptr_off + works, mask=mask, other=0)
     if row_ids is not None:
         row = tl.load(row_ids + row, mask=mask, other=0)
-    live = mask & (row < num_live_rows)
-    req = tl.load(req_id_per_token + row, mask=live, other=0)
-    seq_len = tl.load(seq_lens + req, mask=live, other=0)
-    query_end = tl.load(query_start_loc + req + 1, mask=live, other=0)
+    req = tl.load(req_id_per_token + row, mask=mask, other=0)
+    seq_len = tl.load(seq_lens + req, mask=mask, other=0)
+    query_end = tl.load(query_start_loc + req + 1, mask=mask, other=0)
     ctx = seq_len - query_end + row + 1
     valid = tl.where(ctx <= TOPK, ctx, TOPK + ctx % KPOOL)
-    valid = tl.where(live, valid, 0)
     start = tl.load(int_ws + kv_start_off + works, mask=mask, other=0)
     end = tl.load(saved_kv_end + works, mask=mask, other=0)
     tl.store(
@@ -493,7 +490,6 @@ class _SM90State:
             cam.seq_lens,
             cam.query_start_loc,
             req_id_per_token,
-            int(cam.query_start_loc_cpu[cam.num_reqs]),
             row_ids,
             *self._plan_offsets,
             TOPK=self.index_topk,
@@ -670,13 +666,6 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         # Plan outside any CUDA graph capture; captured runs read the
         # refreshed buffers.
         num_rows, kv_lens, exact = self._kv_lens_host(common_attn_metadata)
-        if common_attn_metadata.pcp_partitioned:
-            # FULL replay can have fewer queries than the captured plan, even
-            # zero on an idle decode rank. Clear the unused plan rows.
-            padded = common_attn_metadata.num_actual_tokens
-            if padded > num_rows:
-                kv_lens = torch.nn.functional.pad(kv_lens, (0, padded - num_rows))
-                num_rows = padded
         # MHA prefills are removed from q before forward_mqa. Plan only the
         # decode prefix in that case.
         if (

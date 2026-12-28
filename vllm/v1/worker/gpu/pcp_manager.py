@@ -120,14 +120,13 @@ class PCPManager:
             if max_num_local_reqs is not None and max_num_tokens is not None
             else None
         )
-        self._max_num_reqs = max_num_reqs
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
         self._needs_global_context = needs_global_context
         self._restore_idx_buffer = self._gather_idx_buffer = None
         if needs_global_context:
             assert max_num_tokens is not None
-            # Graphs retain views of the same indices used for partitioning
+            # PIECEWISE graphs retain views of the same indices used for partitioning
             # and sampling. Both permutations cover the padded all-gather.
             self._restore_idx_buffer = torch.empty(
                 max_num_tokens * pcp_world_size, dtype=torch.long, device=device
@@ -358,36 +357,16 @@ class PCPManager:
         )
         return segments_by_rank, per_rank_num_tokens
 
-    def get_batch_size_for_dispatch(
+    def get_num_tokens_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
         is_prefilling: np.ndarray,
-    ) -> tuple[int, int]:
-        """Dispatch on local decode rows when global context is available."""
-        segments = self._partition_queries(num_scheduled_tokens, is_prefilling)
-        num_reqs = len(num_scheduled_tokens)
-        if (
-            self._needs_global_context
-            and self.shard_decode_requests
-            and not is_prefilling.any()
-        ):
-            num_reqs = max(map(len, segments))
-        return num_reqs, max(sum(s.length for s in rank) for rank in segments)
-
-    def global_graph_size(self, num_reqs: int, num_tokens: int) -> tuple[int, int]:
-        """Global FULL decode capacity for a uniform rank-local graph."""
-        if not self._needs_global_context or not self.shard_decode_requests:
-            return num_reqs, num_tokens
-        assert self._max_num_reqs is not None and self._max_num_tokens is not None
-        width, remainder = divmod(num_tokens, num_reqs)
-        assert width and not remainder
-        # Only complete requests can fit a uniform decode graph.
-        capacity = min(
-            num_reqs * self.pcp_world_size,
-            self._max_num_reqs,
-            self._max_num_tokens // width,
+    ) -> int:
+        """Return the largest real rank-local batch before graph padding."""
+        segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
+        return max(
+            sum(segment.length for segment in segments) for segments in segments_by_rank
         )
-        return capacity, capacity * width
 
     @staticmethod
     def _resolve_num_reqs_after_padding(
@@ -441,11 +420,8 @@ class PCPManager:
             PCPTokenMapping(
                 restore, local, self.input_buffers.is_padding[:local_tokens]
             ),
-            tuple(
-                t[: batch.num_reqs_after_padding]
-                for t in self._block_tables.input_block_tables
-            ),
-            self._global_batch_slot_mappings[:, : batch.num_tokens_after_padding],
+            tuple(t[: batch.num_reqs] for t in self._block_tables.input_block_tables),
+            self._global_batch_slot_mappings[:, : batch.num_tokens],
         )
 
     def partition_batch(
@@ -667,11 +643,6 @@ class PCPManager:
             max_seq_len_np=None,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
-            max_query_len=(
-                batch_desc.max_query_len or batch_desc.uniform_token_count
-                if batch_desc.cg_mode == CUDAGraphMode.FULL
-                else input_batch.max_query_len
-            ),
             prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
@@ -689,8 +660,6 @@ class PCPManager:
         input_batch: InputBatch,
         batch_desc: "BatchExecutionDescriptor | None" = None,
         dp_sync_state: "DPSyncState | None" = None,
-        *,
-        global_graph_buffers: InputBuffers | None = None,
     ) -> tuple[InputBatch, "DPSyncState | None"]:
         """Shard fresh profile prefills and stage all other dummy batches in full.
 
@@ -717,9 +686,13 @@ class PCPManager:
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
-        global_batch = input_batch
         input_batch = replace(
             input_batch,
+            pcp=PCPBatchMetadata(
+                global_context=self._build_global_context(
+                    input_batch, num_tokens, dummy=True
+                )
+            ),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -729,22 +702,6 @@ class PCPManager:
                 input_batch.query_start_loc
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
-        )
-        if (
-            self._needs_global_context
-            and global_graph_buffers is not None
-            and (batch_desc is None or batch_desc.cg_mode == CUDAGraphMode.FULL)
-        ):
-            # Stage local inputs first: the expanded dummy reuses the runner's buffers.
-            global_batch = InputBatch.make_dummy(
-                *self.global_graph_size(num_reqs, num_tokens),
-                global_graph_buffers,
-                max_query_len=input_batch.max_query_len,
-            )
-        input_batch.pcp = PCPBatchMetadata(
-            global_context=self._build_global_context(
-                global_batch, num_tokens, dummy=True
-            )
         )
         return input_batch, dp_sync_state
 
@@ -780,9 +737,7 @@ class PCPManager:
         )
         if self._needs_global_context:
             batch = self.global_batch
-            self._block_tables.gather_block_tables(
-                batch.idx_mapping, batch.num_reqs_after_padding
-            )
+            self._block_tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
         slot_mappings = self.prepare_slot_mappings()
         return block_tables, slot_mappings
 

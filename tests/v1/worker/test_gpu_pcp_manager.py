@@ -221,7 +221,7 @@ def test_num_tokens_for_dispatch_uses_largest_pcp_rank(
         shard_decode_requests=True,
     )
 
-    _, actual = manager.get_batch_size_for_dispatch(
+    actual = manager.get_num_tokens_for_dispatch(
         np.asarray(num_scheduled_tokens, dtype=np.int32),
         np.asarray(is_prefilling, dtype=np.bool_),
     )
@@ -423,7 +423,7 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
             == getattr(manager.input_buffers, name).data_ptr()
         )
     if partitioned:
-        _, expected = manager.get_batch_size_for_dispatch(
+        expected = manager.get_num_tokens_for_dispatch(
             dummy.num_scheduled_tokens, np.ones(dummy.num_reqs, dtype=np.bool_)
         )
         assert batch.num_tokens_after_padding == expected

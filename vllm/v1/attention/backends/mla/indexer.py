@@ -1778,11 +1778,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             max_decode_len = int(decode_lens_cpu.max().item())
             min_decode_len = int(decode_lens_cpu.min().item())
-            next_n = 1 + self.num_speculative_tokens
-            if max_decode_len == 0 and common_attn_metadata.pcp_partitioned:
-                # An idle rank still replays the captured decode width.
-                max_decode_len = common_attn_metadata.max_query_len
             write_is_uniform = min_decode_len == max_decode_len
+            next_n = 1 + self.num_speculative_tokens
             if self.use_adaptive_verification:
                 # Varlen FULL graphs are captured by distributing the graph's
                 # token bucket over as many one-token dummy requests as
@@ -2011,6 +2008,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     causal_pcp_writes = True
 
+    @classmethod
+    def get_cudagraph_support(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> AttentionCGSupport:
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            return AttentionCGSupport.NEVER
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
     def build_pcp_writes(
         self,
         mapping: PCPTokenMapping,
@@ -2042,7 +2047,7 @@ class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             mapping,
             slots,
             positions,
-            int(starts[-1]) if has_prefill else slots.numel(),
+            int(starts[-1]),
             query_start_loc[: num_decodes + 1],
             width,
             int(starts[-1]) == num_decodes * width,

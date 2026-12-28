@@ -739,12 +739,6 @@ class ModelCudaGraphManager(CudaGraphManager):
             model_config.supports_multimodal_inputs or model_config.enable_prompt_embeds
         )
 
-        # Stage the causal batch in the runner's buffers and capture the
-        # model forward against the same rank-local buffers used at replay.
-        global_input_buffers = input_buffers
-        if pcp_manager is not None:
-            input_buffers = pcp_manager.input_buffers
-
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
@@ -874,7 +868,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 num_reqs,
                 num_tokens,
                 model_state,
-                global_input_buffers,
+                input_buffers,
                 block_tables,
                 attn_groups,
                 kv_cache_config,
@@ -993,10 +987,7 @@ def prepare_inputs_to_capture(
         num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
     )
     if pcp_manager is not None:
-        input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(
-            input_batch, global_graph_buffers=input_buffers if full_cudagraph else None
-        )
-        input_buffers = pcp_manager.input_buffers
+        input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
 
     block_table_provider = pcp_manager or block_tables
     input_block_tables = block_table_provider.get_dummy_block_tables(num_reqs)

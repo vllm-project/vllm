@@ -276,11 +276,6 @@ class MambaHybridModelState(DefaultModelState):
             local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
             global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
             writes = {}
-            num_tokens = (
-                batch.num_tokens_after_padding
-                if cudagraph_mode == CUDAGraphMode.FULL
-                else batch.num_tokens
-            )
             for i, groups in enumerate(attn_groups):
                 for group in groups:
                     if (
@@ -298,7 +293,7 @@ class MambaHybridModelState(DefaultModelState):
                         # reuses the group's kernel-block buffer.
                         writes[group.layer_names[0]] = builder.build_pcp_writes(
                             global_ctx.mapping,
-                            global_ctx.slot_mappings[i, :num_tokens],
+                            global_ctx.slot_mappings[i],
                             group.map_to_kernel_block_table(global_ctx.block_tables[i]),
                             batch.query_start_loc,
                             batch.query_start_loc_np,
@@ -320,7 +315,7 @@ class MambaHybridModelState(DefaultModelState):
             input_batch = batch
             attn_groups = global_groups
             block_tables = global_ctx.block_tables
-            slot_mappings = global_ctx.slot_mappings[:, :num_tokens]
+            slot_mappings = global_ctx.slot_mappings
 
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding

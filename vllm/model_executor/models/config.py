@@ -231,7 +231,20 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config import CUDAGraphMode
+        from vllm.config.vllm import OptimizationLevel
         from vllm.platforms import current_platform
+
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            compilation = vllm_config.compilation_config
+            if config_utils.is_runtime_default(compilation.cudagraph_mode):
+                if vllm_config.optimization_level > OptimizationLevel.O0:
+                    compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+            elif compilation.cudagraph_mode.has_full_cudagraphs():
+                raise ValueError(
+                    "GLM-5.3-Flash with PCP does not support full CUDA graphs. "
+                    "Use -cc.cudagraph_mode=PIECEWISE or --enforce-eager."
+                )
 
         cache_config = vllm_config.cache_config
         if (

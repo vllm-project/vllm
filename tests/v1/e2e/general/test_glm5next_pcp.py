@@ -59,7 +59,7 @@ def tp_reference(vllm_runner):
     ("tp_size", "pcp_size", "graph_mode", "num_spec"),
     [
         (1, 8, "NONE", 0),
-        (2, 4, "FULL_AND_PIECEWISE", 3),
+        (2, 4, "PIECEWISE", 3),
     ],
 )
 @multi_gpu_test(num_gpus=8)
