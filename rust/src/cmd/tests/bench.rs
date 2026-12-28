@@ -7,6 +7,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::process::{Command, Output};
 
+use expect_test::{Expect, expect};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::spawn_blocking;
@@ -160,4 +161,67 @@ fn both_command_lines_run_the_offline_benchmark() {
             "{stderr}"
         );
     }
+}
+
+/// Run `vllm-rs bench check-serve` on `args`, with every log enabled, and
+/// compare its stdout.
+fn check_serve(args: &[&str], expected: &Expect) {
+    let program = [env!("CARGO_BIN_EXE_vllm-rs"), "bench", "check-serve"];
+    let output = command(&program, args).env("RUST_LOG", "trace").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    expected.assert_eq(std::str::from_utf8(&output.stdout).unwrap());
+}
+
+#[test]
+fn check_serve_accepts_supported_arguments() {
+    let supported = expect![[r#"
+        {"supported":true}
+    "#]];
+    let cases: [&[&str]; 5] = [
+        &[],
+        // Nothing listens on this port, and the file does not exist.
+        &[
+            "--base-url=http://127.0.0.1:1",
+            "--model",
+            "no/such-model",
+            "--dataset-name=sharegpt",
+            "--dataset-path=/missing.json",
+        ],
+        &["--header", "a=b", "c=d", "--request-rate", "inf"],
+        COMPARE_MISSING_FILES,
+        &["--help"],
+    ];
+    for args in cases {
+        check_serve(args, &supported);
+    }
+}
+
+#[test]
+fn check_serve_reports_unknown_flag() {
+    check_serve(
+        &["--model=m", "--plot-timeline"],
+        &expect![[r#"
+        {"supported":false,"reason":"unexpected argument '--plot-timeline' found"}
+    "#]],
+    );
+}
+
+#[test]
+fn check_serve_reports_unknown_value() {
+    check_serve(
+        &["--backend", "openai-audio"],
+        &expect![[r#"
+        {"supported":false,"reason":"invalid value 'openai-audio' for '--backend <BACKEND>' [possible values: vllm, openai, openai-chat, openai-responses, openai-embeddings, openai-embeddings-chat, vllm-pooling, vllm-rerank]"}
+    "#]],
+    );
+}
+
+#[test]
+fn check_serve_reports_invalid_configuration() {
+    check_serve(
+        &["--temperature=0", "--backend=vllm-pooling"],
+        &expect![[r#"
+        {"supported":false,"reason":"Configuration error: Sampling parameters are only supported by openai-compatible backends."}
+    "#]],
+    );
 }

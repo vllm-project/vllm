@@ -25,6 +25,7 @@ mod command;
 #[cfg(feature = "frontend")]
 mod frontend;
 mod process;
+mod verdict;
 
 use std::env;
 use std::ffi::OsStr;
