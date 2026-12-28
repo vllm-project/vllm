@@ -44,6 +44,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import dp_max_tokens
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v41.amd.akr_routes import (
     MAX_ROWS,
     ROUTES,
@@ -210,7 +211,11 @@ def post_load(model, draft: bool) -> None:
             routed_and_shared = {}
     for experts in layers:
         w = routed_and_shared.get(id(experts))
-        experts.akr = FusedEp8(ctx, _weights(experts) if w is None else w.routed(), w)
+        refill_derived(
+            experts,
+            "akr",
+            FusedEp8(ctx, _weights(experts) if w is None else w.routed(), w),
+        )
     # with the shared expert, the warm-up also covers the routed-only calls
     w = first.akr.routed_and_shared
     ctx.warm_up(first.akr.routed if w is None else w)

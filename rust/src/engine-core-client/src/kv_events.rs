@@ -16,10 +16,10 @@ use tracing::warn;
 use zeromq::prelude::{Socket, SocketRecv};
 use zeromq::{SocketOptions, SubSocket};
 
-use crate::error::{Error, Result, bail_unexpected_kv_event_message};
+use crate::error::{Error, IntoSocket as _, Result, bail_unexpected_kv_event_message};
 use crate::protocol::handshake::KvEventsConfig;
 use crate::protocol::kv_events::KvEventBatch;
-use crate::transport::ConnectedEngine;
+use crate::transport::{ConnectedEngine, NamedSocketExt as _};
 
 /// How long connecting to the publisher may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -168,8 +168,10 @@ impl KvEventSubscriber {
         let mut options = SocketOptions::default();
         options.connect_timeout(CONNECT_TIMEOUT);
         let mut events = SubSocket::with_options(options);
-        events.connect(endpoint).await?;
-        events.subscribe(topic).await?;
+        events.connect_named("KV event", endpoint).await?;
+        events.subscribe(topic).await.into_socket_with(|| {
+            format!("failed to subscribe to KV event topic {topic:?} at {endpoint}")
+        })?;
         Ok(Self { events })
     }
 

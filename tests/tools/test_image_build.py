@@ -20,9 +20,13 @@ case "$1 $2" in
   "buildx bake")
     [[ " $* " == *" --print "* ]] && exit 0
     for arg in "$@"; do
+      # Older buildx clients have no `bake --allow`.
+      [[ $arg == --allow || $arg == --allow=* ]] && exit 1
       if [[ $arg == kernel-symbol-map.output=* ]]; then
+        [[ $arg == kernel-symbol-map.output=type=local,dest=* ]] || exit 1
         out=${arg##*dest=}
-        mkdir -p "$out"
+        # Newer buildx prompts for a local dest that does not exist yet.
+        [[ -d $out ]] || exit 1
         [[ $EMPTY_MAP == 1 ]] || echo map > "$out/kernel_symbol_map.json.gz"
       fi
     done
@@ -134,8 +138,22 @@ def test_kernel_map_bakes_once_and_uploads_only_if_present(tmp_path, cached, emp
     )
     assert status == 0
     bake, *uploads = calls
-    allowed = bake.split("--allow fs.write=")[1].split()[0]
-    dest = bake.split("kernel-symbol-map.output=type=local,dest=")[1].split()[0]
-    assert Path(dest).is_relative_to(allowed)
     assert ("test-ci" in bake.split()) is not cached
     assert uploads == ([] if empty else ["upload kernel_symbol_map.json.gz"])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_kernel_map_skipped_for_arm64_image(tmp_path, cached):
+    status, calls = run_image_build(
+        tmp_path,
+        "R/repo:c1-arm64",
+        MANIFEST_STATUS="0" if cached else "1",
+        VLLM_KERNEL_SYMBOL_MAP="1",
+    )
+    assert status == 0
+    bakes = [call for call in calls if call.startswith("bake")]
+    # Uncached: one image bake and no map target. Cached: nothing to bake.
+    assert len(bakes) == (0 if cached else 1)
+    assert all("test-ci-arm64" in bake.split() for bake in bakes)
+    assert not any("kernel-symbol-map" in call for call in calls)
+    assert not any(call.startswith("upload") for call in calls)
