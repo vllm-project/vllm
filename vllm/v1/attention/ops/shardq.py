@@ -73,6 +73,13 @@ class ShardQMetadata:
     gathered_context: "DcpShardQContext | None" = None
 
 
+def get_shardq_settings(layers: list[object]) -> tuple[bool, bool]:
+    """Any layer can enable ShardQ, but all must agree on local Q projection."""
+    use_shardq = any(getattr(layer, "use_shardq", False) for layer in layers)
+    use_q_proj_pcp = all(getattr(layer, "use_q_proj_pcp", False) for layer in layers)
+    return use_shardq, use_q_proj_pcp
+
+
 def can_use_q_proj_pcp(
     q_proj_pcp: bool,
     common_attn_metadata: CommonAttentionMetadata,
