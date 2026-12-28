@@ -30,6 +30,8 @@ Use the same connector name on **both** sides: the two protocols are not
 interchangeable, and a mixed pair fails the request instead of transferring bytes
 neither side can interpret.
 
+See the [MooncakeConnector Compatibility Matrix](mooncake_connector_compatibility.md) for supported features and which settings must match between P and D.
+
 ### Prefiller Node (192.168.0.2)
 
 ```bash
@@ -147,7 +149,7 @@ only PCP rank 0 serves outgoing transfers. Layerwise mode requires the fixed
 - Set DCP to 1. PCP requires complete cache replicas.
 - Match P/D logical and kernel block sizes, dtype, cache layouts, and cache semantics. Recurrent/ring states also require equal TP sizes. Chunked-local attention is unsupported.
 
-For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
+For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](disagg_encoder.md#ecmooncakeconnector).
 
 ### Pull mode
 

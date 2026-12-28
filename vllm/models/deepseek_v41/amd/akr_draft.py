@@ -12,6 +12,7 @@ main_proj: the draft's MXFP8 input projection of the concatenated target
 import torch
 
 from vllm.model_executor.amd_kernels_routes import covered
+from vllm.model_executor.utils import refill_derived
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
     decode_rows,
@@ -56,15 +57,26 @@ def post_load(model, draft: bool) -> None:
     if draft:
         if ROUTES.on("main_proj"):
             inner = model.model
-            inner.akr_main_proj = prepared("main_proj", mxfp8_linear(inner.main_proj))
+            refill_derived(
+                inner,
+                "akr_main_proj",
+                prepared("main_proj", mxfp8_linear(inner.main_proj)),
+            )
             if inner.akr_main_proj is None:
                 ROUTES.fail("main_proj", "main_proj is not an MXFP8 linear")
         return
     head = getattr(model, "lm_head", None)
     if not ROUTES.on("lm_head") or head is None:
         return
-    w = head.weight
+    w = getattr(head, "base_layer", head).weight
     if w.dtype == torch.bfloat16 and w.is_cuda and head.tp_size == 1:
-        head.akr_lm_head = prepared("lm_head", prepare_bf16_gemm(w.data, shuffle=False))
+        refill_derived(
+            head,
+            "akr_lm_head",
+            prepared(
+                "lm_head",
+                prepare_bf16_gemm(w.data, shuffle=False),
+            ),
+        )
     if getattr(head, "akr_lm_head", None) is None:
         ROUTES.fail("lm_head", "lm_head is not one rank's bf16 weight")

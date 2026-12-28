@@ -117,13 +117,19 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         self._intellect4_tokenizer = HfBackedIntellect4Tokenizer(self.get_tokenizer())
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # The agent turn is implicit and needs no generation prompt.
+        return False
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
-        if kwargs.get("continue_final_message"):
+        kwargs = params.chat_template_kwargs
+        if params.continue_final_message:
             raise VLLMValidationError(
                 "INTELLECT-4 renderer does not support continue_final_message"
             )
