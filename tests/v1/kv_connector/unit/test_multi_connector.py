@@ -2680,17 +2680,31 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
 
 
 class TestMultiConnectorGetFinishedCount:
-    @staticmethod
-    def _multi(child_counts: list[int | None], world_size: int) -> MultiConnector:
+    class _AlphaConnector:
+        def __init__(self, count: int | None) -> None:
+            self._count = count
+
+        def get_finished_count(self) -> int | None:
+            return self._count
+
+    class _BetaConnector:
+        def __init__(self, count: int | None) -> None:
+            self._count = count
+
+        def get_finished_count(self) -> int | None:
+            return self._count
+
+    @classmethod
+    def _multi(cls, child_counts: list[int | None], world_size: int) -> MultiConnector:
         from types import SimpleNamespace
 
+        stub_classes = (cls._AlphaConnector, cls._BetaConnector)
         multi = object.__new__(MultiConnector)
         multi._vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(world_size=world_size)
         )
         multi._connectors = [
-            SimpleNamespace(get_finished_count=lambda count=c: count)
-            for c in child_counts
+            stub_classes[i % len(stub_classes)](c) for i, c in enumerate(child_counts)
         ]
         return multi
 
@@ -2715,10 +2729,10 @@ class TestMultiConnectorGetFinishedCount:
     @pytest.mark.parametrize(
         ("child_counts", "world_size", "expected_details"),
         [
-            ([None, 2], 8, "SimpleNamespace=8, SimpleNamespace=2"),
-            ([0, 2], 8, "SimpleNamespace=8, SimpleNamespace=2"),
-            ([2, 4], 8, "SimpleNamespace=2, SimpleNamespace=4"),
-            ([None, 2], 4, "SimpleNamespace=4, SimpleNamespace=2"),
+            ([None, 2], 8, r"_AlphaConnector=8, _BetaConnector=2; world size 8"),
+            ([0, 2], 8, r"_AlphaConnector=8, _BetaConnector=2; world size 8"),
+            ([2, 4], 8, r"_AlphaConnector=2, _BetaConnector=4; world size 8"),
+            ([None, 2], 4, r"_AlphaConnector=4, _BetaConnector=2; world size 4"),
         ],
     )
     def test_disagreement_raises(
