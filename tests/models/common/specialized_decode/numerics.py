@@ -19,10 +19,9 @@ slack, which is what
 `test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` exists to
 catch (see `bounds` for where the numbers are empirical). Routing is an
 equality rather than a tolerance, because one flipped expert of a
-top-6-of-384 moves a
-DeepSeek-V4.1 token by about 0.17, roughly 200x any roundoff bound; rows
-are excused only where the declared score bounds leave the choice
-undetermined, and the excused count is itself asserted.
+top-6-of-384 moves a DeepSeek-V4.1 token by about 0.17, roughly 200x any
+roundoff bound; rows are excused only where the declared score bounds leave
+the choice undetermined, and the excused count is itself asserted.
 
 A model subclasses `DecodeNumerics`, names the package it covers, and
 overrides the `spec` fixture. A decode that needs more than one GPU cannot
@@ -318,11 +317,11 @@ def _assert_declares_width(
     class declares would otherwise be tested at widths it never sees in
     production, and silently not at the ones it does.
 
-    The whole sweep, not only the width in hand. Membership alone is blind in
-    one direction: a class declaring a subset of what the spec merges to passes
-    at every id it collects, while the widths only the spec names are never run
-    and nothing reports it. The class is what pytest parametrizes, so a width
-    missing from the class is a width missing from CI.
+    The whole sweep, not only the width in hand: a class declaring a subset of
+    what the spec merges to passes at every id it collects, while the widths
+    only the spec names are never run and nothing reports it. The class is what
+    pytest parametrizes, so a width missing from the class is a width missing
+    from CI.
 
     Compared only where the class declares a sweep at all: the base is
     instantiated bare by the harness's own self-tests, which hold a spec

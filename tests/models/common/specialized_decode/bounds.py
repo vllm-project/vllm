@@ -295,8 +295,7 @@ def nearer(x: Bounded, round_to: Callable[[torch.Tensor], torch.Tensor]) -> Boun
     denominator every element shares, could be emulated at all.
 
     This is `Bounded.stored` generalized to a value that already carries error,
-    and takes the same `round_to` rule from `reference`. `rounded` is the
-    counterpart that charges the step instead; prefer this one wherever the
+    and takes the same `round_to` rule from `reference`. Prefer it wherever the
     reference can follow the kernel onto the grid, and `rounded` only where it
     cannot."""
     value = round_to(x.value)

@@ -20,12 +20,12 @@ Roundings that are not replayed are emulated instead (`bounds.nearer`).
 
 **The routing is read, not inferred.** `route_view` hands back the experts the
 kernel picked, because one flipped pick of a top-6-of-384 moves a token further
-than any roundoff. Two caps, separate on purpose: `max_undetermined` is 0.0,
-how often a near-tie excusal was *used*, and `max_overlapping` is 2, how many
-rows of a width may have the top-6 boundary inside the bound *at all*. Only the
-second holds the declared scores down from above, since a bound too wide
-excuses nothing and only makes `Routing.admissible` easier. Measured maximum is
-1 a width (3 rows of 642 over the sweep), so 2 leaves a row of headroom.
+than any roundoff. Two caps, separate on purpose: `max_undetermined` is how
+often a near-tie excusal was *used*, and `max_overlapping` is how many rows of
+a width may have the top-6 boundary inside the bound *at all*. Only the second
+holds the declared scores down from above, since a bound too wide excuses
+nothing and only makes `Routing.admissible` easier. Both carry their measured
+numbers where they are declared.
 
 **The MoE output is not declared, and cannot be.** `out` is two FP8 GEMVs with
 an FP8 requantization between them, whose step (an E4M3 ulp, 12% relative) is
@@ -36,12 +36,8 @@ the second GEMV amplifies that by `sum |m||w| / |sum m w|`, about 7x at K=2304,
 for a bound 4.7x the answer it bounds. That 4.7 is a ceiling measured at width
 2 assuming a perfect expert operand, so it is a property of the arithmetic
 rather than of how hard this file tries. Reported to RFC #68016 rather than
-papered over with a tolerance.
-
-No other check here reaches the expert path, so `out` is still held to what can
-be asserted without a tolerance: finite, and no all-zero token row
-(`test_the_moe_output_is_live`), which an all-NaN expert path or a combine that
-never ran would fail.
+papered over with a tolerance, and `test_the_moe_output_is_live` holds `out` to
+what can be asserted without one.
 
 Deliberate limits, each with its reason:
 
@@ -110,17 +106,12 @@ EXPERTS, TOPK = 384, 6
 MXFP8_GROUP = 32  # the MX block an E8M0 scale code covers
 
 # ----------------------------------------------------------------- depth
-# The one reduction in this file that is *bounded* rather than replayed. A
-# `depth=` counts the dependent fp32 adds the reduction performs, and the
-# default `bounds.dot` would charge is the whole K, which here is 5120 and far
-# past the point where the bound exceeds the answer. Overstating a depth is
-# safe, it only buys the kernel slack that
-# `test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` then has to
-# catch; understating one fails loudly.
-#
-# `bounds.mfma_accumulation_bound` names this one itself: DeepSeek-V4.1's router
-# sums 5120 products as 4 parts of 8 waves of 5 butterfly steps, a longest
-# dependent chain of 47 adds rather than 5121.
+# The one reduction in this file that is *bounded* rather than replayed.
+# `bounds.mfma_accumulation_bound` says what a depth counts and works this
+# number out as its own example. Overstating one is safe, it only buys the
+# kernel slack that
+# `test_the_declared_bound_can_tell_the_answer_from_a_wrong_one` has to catch;
+# understating one fails loudly.
 ROUTER_DEPTH = 47
 
 # ------------------------------------------------- the seam's own shape
@@ -508,11 +499,9 @@ def _seam(inputs: FFNInputs) -> tuple[B.Bounded, B.Bounded]:
     parts = [p.double() for p in inputs.part]
     # `common/ops.sum_partials`: fp32, rank order 0 .. tp - 1, then bf16. Every
     # operand is a bf16 the kernel receives bit for bit, so each partial sum is
-    # emulated (`bounds.emulated_rounding`) rather than charged and `pend` ends
-    # up carrying no error at all, tie-break of the bf16 store included.
-    # Charging instead would cost a sixth of the elements a whole bf16 step,
-    # since a sum of four bf16s lands on a bf16 tie that often, and the RMSNorm
-    # below would spread that over every element.
+    # emulated rather than charged and `pend` ends up carrying no error at all,
+    # tie-break of the bf16 store included. What charging would have cost here,
+    # and why, is `bounds.nearer`.
     pend = B.Bounded.exact(parts[0])
     for rank in range(1, inputs.tp):
         pend = B.emulated_rounding(
@@ -689,11 +678,10 @@ class DSV41MonoFFN:
         all-reduce all execute, and `route` reads the picks the same launch
         made.
 
-        The buffers are the runner's own, prefilled with NaN rather than left
-        as the `torch.empty` the runner would hand itself. An element the
-        kernel never writes is then a NaN, which `assert_finite` and
-        `test_the_moe_output_is_live` both reject, where recycled memory from
-        an earlier width could have read as finite and nonzero and passed."""
+        The buffers are the runner's own, prefilled with NaN rather than the
+        `torch.empty` it would hand itself: an element the kernel never writes
+        is then a NaN, which `assert_finite` and `test_the_moe_output_is_live`
+        reject, where recycled memory reads as finite and nonzero and passes."""
         if inputs.width not in self._ran:
             outs = self.layer._outs(inputs.width, inputs.residual)
             for buffer in outs:
