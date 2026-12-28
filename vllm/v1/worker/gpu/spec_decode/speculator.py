@@ -4,7 +4,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import torch
@@ -86,6 +86,9 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    # Replicated samplers whose decisions can differ across tensor-parallel
+    # ranks can opt in to sharing rank zero's decisions.
+    requires_tp_rank_sync: ClassVar[bool] = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None

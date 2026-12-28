@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A tiny Cosmos4 vision-language checkpoint directory for tests.
+"""Tiny Cosmos4 vision-language and DSpec checkpoint directories for tests.
 
 No Cosmos4 checkpoint is public yet, so the tests build a local one: a small
 ``cosmos4`` config with the vision tower and the audio branch, and the
 tokenizer and processor settings of Qwen3-VL (which Cosmos4 uses) with the three
-audio tokens and an audio branch in the chat template added. It holds no
+audio tokens and an audio branch in the chat template added. The VLM holds no
 weights: the tests need the configuration and the processor only, or initialize
-the model themselves.
+the model themselves. DSpec tests use a separate local text model and
+seeded draft weights.
 """
 
 import json
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
+import torch
+from safetensors.torch import save_file
 from transformers import AutoTokenizer
+
+from vllm.transformers_utils.repo_utils import hf_api
 
 QWEN3_VL = "Qwen/Qwen3-VL-2B-Instruct"
 AUDIO_TOKENS = ["<audio_start>", "<audio_pad>", "<audio_end>"]
@@ -30,11 +34,66 @@ _AUDIO_BRANCH = (
 )
 
 
+def write_dspec_configs(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a small dense Cosmos4 target and an anchor-sampling DSpec export."""
+    common = dict(
+        vocab_size=256,
+        hidden_size=HIDDEN_SIZE,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=512,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+        dtype="bfloat16",
+    )
+    target = tmp_path / "target"
+    target.mkdir()
+    target_config = dict(
+        common,
+        architectures=["Cosmos4ForCausalLM"],
+        model_type="cosmos4_text",
+        mlp_only_layers=[0, 1],
+        full_attention_interval=1,
+        use_attention_sinks=False,
+    )
+    (target / "config.json").write_text(json.dumps(target_config))
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    draft_config = dict(
+        common,
+        architectures=["Qwen3DSparkConvModel"],
+        model_type="qwen3",
+        num_target_layers=target_config["num_hidden_layers"],
+        draft_vocab_size=target_config["vocab_size"],
+        block_size=8,
+        sample_from_anchor=True,
+        markov_rank=16,
+        markov_skip_first_slot=True,
+        enable_confidence_head=True,
+        confidence_head_with_markov=True,
+        dflash_config=dict(
+            block_size=8,
+            markov_rank=16,
+            target_layer_ids=[0, 1],
+            conv_kernel_size=2,
+            conv_group_size=16,
+            mask_token_id=255,
+            markov_hidden_mlp=32,
+        ),
+    )
+    (draft / "config.json").write_text(json.dumps(draft_config))
+    return target, draft
+
+
 def make_cosmos4_vlm_checkpoint(path: Path, *, audio: bool = True) -> Path:
     """Write the config, tokenizer and processor files of a tiny Cosmos4 VLM."""
     source = Path(
-        snapshot_download(
-            QWEN3_VL,
+        hf_api().snapshot_download(
+            repo_id=QWEN3_VL,
             allow_patterns=[
                 "preprocessor_config.json",
                 "video_preprocessor_config.json",
@@ -123,3 +182,60 @@ def make_cosmos4_vlm_checkpoint(path: Path, *, audio: bool = True) -> Path:
         }
     (path / "config.json").write_text(json.dumps(config, indent=1))
     return path
+
+
+def write_dspec_weights(draft_dir: Path) -> dict[str, torch.Tensor]:
+    """Write a seeded BF16 export with separate QKV and gate/up projections."""
+    config = json.loads((draft_dir / "config.json").read_text())
+    conv = config["dflash_config"]
+    hidden = config["hidden_size"]
+    intermediate = config["intermediate_size"]
+    head_dim = config["head_dim"]
+    q = config["num_attention_heads"] * head_dim
+    kv = config["num_key_value_heads"] * head_dim
+    rank = config["markov_rank"]
+    taps = conv["conv_kernel_size"]
+    groups = hidden // conv["conv_group_size"]
+    rng = torch.Generator().manual_seed(42)
+
+    def weight(*shape: int) -> torch.Tensor:
+        return (0.02 * torch.randn(*shape, generator=rng)).bfloat16()
+
+    weights = {
+        "fc.weight": weight(hidden, hidden * len(conv["target_layer_ids"])),
+        "hidden_norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "markov_head.markov_w1.weight": weight(config["vocab_size"], rank),
+        "markov_head.markov_w2.weight": weight(config["vocab_size"], rank),
+        "confidence_head.proj.weight": weight(1, hidden + rank).float(),
+        "confidence_head.proj.bias": torch.zeros(1),
+    }
+    if width := conv.get("markov_hidden_mlp"):
+        weights["markov_hidden_mlp.state.weight"] = weight(width, hidden)
+        weights["markov_hidden_mlp.token.weight"] = weight(width, rank)
+        weights["markov_hidden_mlp.out.weight"] = weight(rank, width)
+    for i in range(config["num_hidden_layers"]):
+        prefix = f"layers.{i}."
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            weights[prefix + name + ".weight"] = torch.ones(
+                hidden, dtype=torch.bfloat16
+            )
+        for name in ("attention_conv", "mlp_conv"):
+            base = weight(2, taps, hidden)
+            base[:, 0] += 1
+            weights[prefix + name + ".base_kernel"] = base
+            weights[prefix + name + ".kernel_projection.weight"] = weight(
+                2 * taps * groups, hidden
+            )
+        for name in ("q_norm", "k_norm"):
+            weights[prefix + f"self_attn.{name}.weight"] = torch.ones(
+                head_dim, dtype=torch.bfloat16
+            )
+        for name, size in (("q", q), ("k", kv), ("v", kv)):
+            weights[prefix + f"self_attn.{name}_proj.weight"] = weight(size, hidden)
+        weights[prefix + "self_attn.o_proj.weight"] = weight(hidden, q)
+        for name in ("gate", "up"):
+            weights[prefix + f"mlp.{name}_proj.weight"] = weight(intermediate, hidden)
+        weights[prefix + "mlp.down_proj.weight"] = weight(hidden, intermediate)
+    save_file(weights, draft_dir / "model.safetensors", metadata={"format": "pt"})
+    return weights

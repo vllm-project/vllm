@@ -770,6 +770,7 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.minimax_m3.common.dspark",
         "MiniMaxM3DSparkForCausalLM",
     ),
+    "Qwen3DSparkConvModel": ("qwen3_dspark_conv", "Qwen3DSparkConvForCausalLM"),
     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
     "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
