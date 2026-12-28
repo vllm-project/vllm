@@ -1254,10 +1254,10 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
         def close(self):
             pass
 
-        def discover_shards(self, address):
+        def discover_shards(self, address, *, timeout_s=None):
             return [address]
 
-        def request(self, address, data):
+        def request(self, address, data, *, timeout_s=None):
             if data["op"] == "reserve":
                 if outcome == "reservation-race":
                     assert allow_failure.wait(5)

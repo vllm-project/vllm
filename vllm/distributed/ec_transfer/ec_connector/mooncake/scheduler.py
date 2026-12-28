@@ -306,6 +306,9 @@ class ECMooncakeScheduler:
             try:
                 if not isinstance(data, dict):
                     raise TypeError("EC readiness event must be an object")
+                if data.get("failed"):
+                    self._accept_failed_event(data)
+                    continue
                 if not data.get("ready"):
                     continue
                 self._accept_ready_event(data)
@@ -315,6 +318,24 @@ class ECMooncakeScheduler:
                 logger.warning(
                     "Discarding a malformed EC readiness event.", exc_info=True
                 )
+
+    def _accept_failed_event(self, data: dict[str, Any]) -> None:
+        transfer_id = str(data["transfer_id"])
+        raw_mm_hash = data.get("mm_hash")
+        mm_hash = "" if raw_mm_hash is None else str(raw_mm_hash)
+        if not self._transfers.observe_failed(
+            transfer_id, time.monotonic(), mm_hash=mm_hash
+        ):
+            return
+        self._forget_shard_readiness(transfer_id)
+        error = data.get("error") or "consumer rejected or producer abandoned push"
+        logger.warning(
+            "EC Mooncake push failed for mm_hash=%s (transfer_id=%s): %s; "
+            "failing waiting requests with a retryable error.",
+            mm_hash or "<unknown>",
+            transfer_id,
+            error,
+        )
 
     def _accept_ready_event(self, data: dict[str, Any]) -> None:
         transfer_id = str(data["transfer_id"])
@@ -438,6 +459,13 @@ class ECMooncakeScheduler:
             return set()
         return {key for key, hit in zip(expected, exists, strict=True) if hit}
 
+    def _is_outbound_push(self, request: Any) -> bool:
+        if not self._is_producer:
+            return False
+        params = getattr(request, "ec_transfer_params", None)
+        consumer_zmq = params.get("consumer_zmq") if isinstance(params, dict) else None
+        return isinstance(consumer_zmq, str) and consumer_zmq != ""
+
     def on_new_request(self, request: Any) -> None:
         if self._is_producer:
             return
@@ -461,6 +489,7 @@ class ECMooncakeScheduler:
         )
 
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
+        outbound_push = self._is_outbound_push(request)
         if self._is_producer:
             for index, media_index in self._media_indices(request):
                 feature = request.mm_features[index]
@@ -496,7 +525,11 @@ class ECMooncakeScheduler:
                 continue
             self._needed_by.setdefault(mm_hash, set()).add(request.request_id)
             self._needs.setdefault(request.request_id, set()).add(mm_hash)
-            transfer_id = self._request_transfer_id(request, index, media_index)
+            transfer_id = (
+                None
+                if outbound_push
+                else self._request_transfer_id(request, index, media_index)
+            )
             if transfer_id is not None:
                 self._transfers.touch_available(
                     transfer_id, now + _RESERVATION_TTL_SECONDS
@@ -523,8 +556,8 @@ class ECMooncakeScheduler:
             if record is not None:
                 self._scheduler_pending_work = True
                 all_ready = False
-            elif getattr(request, "ec_transfer_params", None):
-                # Only requests with EC params expect a push.
+            elif not outbound_push and getattr(request, "ec_transfer_params", None):
+                # Only requests with inbound EC params expect a push.
                 waiting_id = transfer_id or f"{request.request_id}:{index}"
                 self._note_awaiting_push(mm_hash, waiting_id, request.request_id, now)
                 all_ready = False
@@ -627,7 +660,11 @@ class ECMooncakeScheduler:
         return evictable
 
     def update_state_after_free(self, request: Any, index: int) -> None:
-        if not self._is_consumer or not getattr(request, "ec_transfer_params", None):
+        if (
+            not self._is_consumer
+            or self._is_outbound_push(request)
+            or not getattr(request, "ec_transfer_params", None)
+        ):
             return
         feature = request.mm_features[index]
         if feature.modality == "prompt_embeds":
@@ -735,7 +772,11 @@ class ECMooncakeScheduler:
         if self._store_loading is not None:
             self._store_loading.request_finished(request.request_id)
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
-        if self._is_consumer and getattr(request, "ec_transfer_params", None):
+        if (
+            self._is_consumer
+            and not self._is_outbound_push(request)
+            and getattr(request, "ec_transfer_params", None)
+        ):
             for index, media_index in self._media_indices(request):
                 transfer_id = self._request_transfer_id(request, index, media_index)
                 if transfer_id is None:

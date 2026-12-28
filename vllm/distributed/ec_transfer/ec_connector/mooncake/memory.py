@@ -76,6 +76,10 @@ class ContiguousAllocator:
         self.tensor: torch.Tensor | None = None
         self._disabled = False
 
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
     def prepare(self, device: torch.device, transfer: MooncakeTransfer) -> None:
         if self.tensor is not None or self._disabled:
             return
@@ -432,6 +436,10 @@ class ConsumerMemoryPool:
         self.lock = threading.RLock()
 
     @property
+    def capacity(self) -> int:
+        return self._allocator.capacity
+
+    @property
     def tensor(self) -> torch.Tensor | None:
         return self._allocator.tensor
 
@@ -527,6 +535,15 @@ class ConsumerMemoryPool:
                 or allocation.tensor.dtype != dtype
             ):
                 raise ValueError("conflicting cached tensor for mm_hash")
+            return self._residents.acquire(mm_hash)
+
+    def acquire_resident_lease(
+        self, mm_hash: str, tensor: torch.Tensor
+    ) -> ResidentLease[MemoryAllocation] | None:
+        with self.lock:
+            allocation = self._residents.get(mm_hash)
+            if allocation is None or allocation.tensor is not tensor:
+                return None
             return self._residents.acquire(mm_hash)
 
     def take_resident(
