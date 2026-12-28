@@ -361,9 +361,10 @@ struct TemplateMessage<'a> {
     // top-level request tools.
     tools: Option<Vec<TemplateTool>>,
     // Reasoning-capable HF templates are inconsistent on the exact field name,
-    // so expose both variants for compatibility.
+    // so expose their aliases for compatibility.
     reasoning: Option<String>,
     reasoning_content: Option<String>,
+    thinking: Option<String>,
     // Function-call-capable templates commonly expect assistant tool calls
     // under this OpenAI-compatible field name.
     tool_calls: Option<Vec<TemplateToolCall>>,
@@ -462,6 +463,7 @@ fn to_template_message<'a>(
             tools: None,
             reasoning: None,
             reasoning_content: None,
+            thinking: None,
             tool_calls: None,
             tool_call_id: None,
         },
@@ -471,6 +473,7 @@ fn to_template_message<'a>(
             tools: None,
             reasoning: None,
             reasoning_content: None,
+            thinking: None,
             tool_calls: None,
             tool_call_id: None,
         },
@@ -497,6 +500,7 @@ fn to_template_message<'a>(
                 tools: Some(to_template_tools(tools)),
                 reasoning: None,
                 reasoning_content: None,
+                thinking: None,
                 tool_calls: None,
                 tool_call_id: None,
             }
@@ -507,6 +511,7 @@ fn to_template_message<'a>(
             tools: None,
             reasoning: None,
             reasoning_content: None,
+            thinking: None,
             tool_calls: None,
             tool_call_id: None,
         },
@@ -530,7 +535,8 @@ fn to_template_message<'a>(
                 content,
                 tools: None,
                 reasoning: reasoning.clone(),
-                reasoning_content: reasoning,
+                reasoning_content: reasoning.clone(),
+                thinking: reasoning,
                 tool_calls,
                 tool_call_id: None,
             }
@@ -551,6 +557,7 @@ fn to_template_message<'a>(
             tools: None,
             reasoning: None,
             reasoning_content: None,
+            thinking: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.clone()),
         },
@@ -560,6 +567,7 @@ fn to_template_message<'a>(
             tools: None,
             reasoning: None,
             reasoning_content: None,
+            thinking: None,
             tool_calls: None,
             tool_call_id: None,
         },
@@ -1900,12 +1908,46 @@ mod tests {
         ])]);
 
         let rendered = render(
-            Some("{{ messages[0].reasoning_content }}|{{ messages[0].content }}"),
+            Some("{{ messages[0].reasoning }}|{{ messages[0].reasoning_content }}|{{ messages[0].thinking }}|{{ messages[0].content }}"),
             &request,
         )
         .unwrap();
 
-        assert_eq!(rendered, "inner|outer");
+        assert_eq!(rendered, "inner|inner|inner|outer");
+    }
+
+    #[test]
+    fn chat_template_omits_empty_and_absent_reasoning_aliases() {
+        let request = sample_request(vec![
+            ChatMessage::system("policy"),
+            ChatMessage::user("question"),
+            ChatMessage::assistant_text("answer"),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: String::new(),
+                },
+                AssistantContentBlock::Text {
+                    text: "another answer".to_string(),
+                    phase: None,
+                },
+            ]),
+            ChatMessage::tool_response("result", "call_1"),
+            ChatMessage::custom("root", "metadata"),
+        ]);
+        let rendered = render(
+            Some(concat!(
+                "{%- for m in messages %}{{ m.role }}:",
+                "{% if m.reasoning is defined or m.reasoning_content is defined or m.thinking is defined %}",
+                "present{% else %}absent{% endif %};{%- endfor %}",
+            )),
+            &request,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered,
+            "system:absent;user:absent;assistant:absent;assistant:absent;tool:absent;root:absent;"
+        );
     }
 
     #[test]

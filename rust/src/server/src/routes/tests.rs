@@ -3850,6 +3850,78 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
     }
 }
 
+/// Templates reading thinking must receive replayed reasoning regardless of
+/// which accepted input alias the client used, including earlier tool calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_preserves_thinking_alias_for_tool_history() {
+    let backend = hf_chat_backend(concat!(
+        "{% for m in messages %}{{ m.role }}:{{ m.content }}",
+        "{% if m.thinking is defined %}<think>{{ m.thinking }}</think>{% endif %}",
+        "{% for call in m.tool_calls %}[{{ call.id }}:{{ call.function.name }}]{% endfor %}",
+        "{% if m.tool_call_id %}[{{ m.tool_call_id }}]{% endif %};{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(256))
+    }));
+    for (fields, expected_thinking) in [
+        (json!({"reasoning": "", "thinking": "ignored"}), ""),
+        (json!({"reasoning": null}), ""),
+        (json!({}), ""),
+        (
+            json!({"reasoning": "prior thought"}),
+            "<think>prior thought</think>",
+        ),
+        (
+            json!({"reasoning_content": "prior thought"}),
+            "<think>prior thought</think>",
+        ),
+        (
+            json!({"thinking": "prior thought"}),
+            "<think>prior thought</think>",
+        ),
+        (
+            json!({"reasoning": "canonical", "reasoning_content": "legacy", "thinking": "old"}),
+            "<think>canonical</think>",
+        ),
+        (
+            json!({"reasoning": null, "reasoning_content": "legacy", "thinking": "old"}),
+            "<think>legacy</think>",
+        ),
+        (
+            json!({"reasoning": null, "reasoning_content": null, "thinking": "old"}),
+            "<think>old</think>",
+        ),
+    ] {
+        let mut body = json!({
+            "model": "render-model",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null,
+                    "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+                {"role": "assistant", "content": null,
+                    "tool_calls": [{"id": "call_2", "type": "function",
+                        "function": {"name": "get_forecast", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_2", "content": "rain"}
+            ],
+        });
+        body["messages"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (status, result) = post_json(&mut app, "/v1/chat/completions/render", body).await;
+        assert_eq!(status, StatusCode::OK, "{fields}: {result}");
+        let expected = format!(
+            "user:weather?;assistant:{expected_thinking}[call_1:get_weather];tool:sunny[call_1];assistant:[call_2:get_forecast];tool:rain[call_2];"
+        );
+        assert_eq!(result["token_ids"], json!(token_ids(&expected)), "{fields}");
+    }
+}
+
 /// Python renders an empty user turn, so the render route must accept empty
 /// message content instead of rejecting it.
 #[tokio::test]
