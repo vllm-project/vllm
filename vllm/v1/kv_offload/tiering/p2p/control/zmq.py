@@ -309,7 +309,7 @@ class ZmqTransport(ControlTransport):
                     replies_to=routing_id.nonce,
                 )
             except zmq.ZMQError as exc:
-                logger.warning(
+                logger.debug(
                     "ZmqTransport %s: failed to accept INBOUND connection from %s: %s",
                     self._local_id,
                     peer_id,
