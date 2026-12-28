@@ -142,12 +142,15 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             ),
             dtype=torch.int32,
         )
+
         self.engram_hash.prepare_hashes_with_output(
             input_ids,
             lookback_token_ids,
             self.engram_metadata_layer,
             hashes,
         )
+        if self.engram_prefetch_stream is not None:
+            self.prepare_engram_lookups(hashes, hidden.dtype)
         hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)
@@ -181,6 +184,7 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
 
 
 class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsMRoPE):
+    model: HYV4FlashModel
     model_cls = HYV4FlashModel
     supports_lora = False  # type: ignore[assignment]
     requires_raw_input_tokens = True
@@ -208,5 +212,8 @@ class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsM
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_platform()
+        parallel = vllm_config.parallel_config
+        if parallel.enable_eplb:
+            vllm_config.model_config.hf_text_config.verify_parallel_config(parallel)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)

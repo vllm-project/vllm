@@ -125,6 +125,7 @@ def _fused_norm_rope_kernel(
     # Q RMS norm
     q_c_ptr,
     q_c_stride,
+    q_num_tokens,
     q_rms_norm_w_ptr,
     q_rms_eps,
     q_c_out_ptr,
@@ -224,6 +225,9 @@ def _fused_norm_rope_kernel(
         return
 
     if pid == 2:
+        # SP keeps Q local while the gathered K rows fill the complete cache.
+        if tok_idx >= q_num_tokens:
+            return
         # Q RMS norm. Runs for every row: under DCP a negative slot only
         # means another rank owns this token's KV slot, but the query is
         # still needed on every rank (queries are not sharded), so the
@@ -237,19 +241,13 @@ def _fused_norm_rope_kernel(
         tl.store(q_c_out_ptr + tok_idx * q_c_out_stride + q_block, q_c, mask=q_mask)
         return
 
-    if slot_mapping_ptr is None:
-        if kv_out_ptr is None and kpe_out_ptr is None and index_k_out_ptr is None:
-            return
-    elif tl.load(slot_mapping_ptr + tok_idx) < 0 and (
-        pid != 1 or (kv_out_ptr is None and kpe_out_ptr is None)
-    ):
-        # Padding, or (under DCP) a token whose KV slot another rank owns.
-        # Dense prefill still consumes the materialized normalized/rotated K
-        # rows on every rank, so pid 1 must produce them even when this rank
-        # must not write the owner-local cache slot.
-        return
-
     if pid == 1:
+        slot_idx = (
+            tl.load(slot_mapping_ptr + tok_idx) if slot_mapping_ptr is not None else -1
+        )
+        # Dense prefill needs K on every rank, even for remote cache slots.
+        if kv_out_ptr is None and kpe_out_ptr is None and slot_idx < 0:
+            return
         # KV RMS Norm + KV RoPE + MLA concat_and_cache.
         # Merged so the normed kv_c and RoPE'd k_pe can be written
         # to the MLA KV cache directly without a separate kernel.
@@ -295,7 +293,6 @@ def _fused_norm_rope_kernel(
             if mla_cache_entry_stride == 0:
                 return
 
-            slot_idx = tl.load(slot_mapping_ptr + tok_idx)
             if slot_idx < 0:
                 return
             mla_block_size = MLA_CACHE_BLOCK_SIZE
@@ -410,6 +407,12 @@ def _fused_norm_rope_kernel(
         if not HAS_INDEXER:
             # Shared layer: no indexer K to process.
             return
+        if indexer_cache_ptr is not None:
+            slot_idx = tl.load(indexer_slot_mapping_ptr + tok_idx)
+            if slot_idx < 0:
+                return
+        elif index_k_out_ptr is None:
+            return
         # Fused: Index K LayerNorm + RoPE + FP8 quant + cache write.
         # Eliminates the separate indexer_k_quant_and_cache kernel launch.
 
@@ -494,8 +497,7 @@ def _fused_norm_rope_kernel(
             )
 
         # PCP inserts index K after gathering; other paths write it directly.
-        if indexer_cache_ptr is not None and indexer_slot_mapping_ptr is not None:
-            slot_idx = tl.load(indexer_slot_mapping_ptr + tok_idx)
+        if indexer_cache_ptr is not None:
             _fp8_quant_and_cache_write(
                 result,
                 index_k_mask,
@@ -672,6 +674,7 @@ def fused_norm_rope(
         # Q RMS norm
         q_c,
         q_c.stride(0),
+        q_c.shape[0],
         q_rms_norm_w,
         q_rms_eps,
         q_c_out,
@@ -718,7 +721,7 @@ def fused_norm_rope(
         _INDEXER_CACHE_BLOCK_TILE,
         idx_cache_head_tile,
         idx_cache_mx_scale,
-        # MLA KV cache (uses same slot_mapping)
+        # MLA KV cache
         mla_kv_cache,
         mla_block_stride,
         mla_entry_stride,
@@ -1128,66 +1131,3 @@ def fused_q(
         num_warps=1,
     )
     return index_q_fp8, index_weights_out, mqa_q
-
-
-@triton.jit
-def _fused_eh_norm_kernel(
-    pos_ptr,
-    embeds_ptr,
-    embeds_stride,
-    prev_ptr,
-    prev_stride,
-    enorm_w_ptr,
-    hnorm_w_ptr,
-    eps,
-    out_ptr,
-    out_stride,
-    H: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """MTP input fusion: zero embeds at position 0, RMSNorm(embeds) with enorm
-    and RMSNorm(prev_hidden) with hnorm, written side-by-side into `out`
-    ([N, 2H]) ready for the eh_proj GEMM. Replaces where + 2x RMSNorm + cat."""
-    tok = tl.program_id(0)
-    off = tl.arange(0, BLOCK)
-    mask = off < H
-
-    pos = tl.load(pos_ptr + tok)
-    e = tl.load(embeds_ptr + tok * embeds_stride + off, mask=mask, other=0.0)
-    e = tl.where(pos == 0, 0.0, e.to(tl.float32))
-    ew = tl.load(enorm_w_ptr + off, mask=mask)
-    e_normed = _rms_norm(e, ew, eps, H)
-    tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
-
-    p = tl.load(prev_ptr + tok * prev_stride + off, mask=mask, other=0.0)
-    hw = tl.load(hnorm_w_ptr + off, mask=mask)
-    p_normed = _rms_norm(p, hw, eps, H)
-    tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
-
-
-def fused_eh_norm(
-    positions: torch.Tensor,
-    inputs_embeds: torch.Tensor,
-    previous_hidden: torch.Tensor,
-    enorm_w: torch.Tensor,
-    hnorm_w: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    """Returns cat([enorm(masked embeds), hnorm(prev_hidden)]) -> [N, 2H]."""
-    n, h = inputs_embeds.shape
-    out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
-    _fused_eh_norm_kernel[(n,)](
-        positions,
-        inputs_embeds,
-        inputs_embeds.stride(0),
-        previous_hidden,
-        previous_hidden.stride(0),
-        enorm_w,
-        hnorm_w,
-        eps,
-        out,
-        out.stride(0),
-        h,
-        triton.next_power_of_2(h),
-    )
-    return out

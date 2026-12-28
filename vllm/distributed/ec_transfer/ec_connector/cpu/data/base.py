@@ -5,6 +5,17 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
+from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
+
+
+class PartialTransferError(RuntimeError):
+    """Raised by post_read() when transfer submission failed after one or more
+    RDMA descriptors may already be in flight for `handle`."""
+
+    def __init__(self, message: str, handle: Any) -> None:
+        super().__init__(message)
+        self.handle = handle
+
 
 class DataTransport(ABC):
     """Interface wrapping the NIXL data-plane for EC block transfers.
@@ -24,7 +35,11 @@ class DataTransport(ABC):
 
     @abstractmethod
     def get_mem_descriptor(self) -> bytes:
-        """Return the msgpack-encoded block descriptor list for this agent."""
+        """Return the bytes that a peer's add_remote_peer needs to address our blocks.
+
+        The encoding is transport-specific and is sent with every grant, so it
+        should not grow with the number of blocks.
+        """
 
     @abstractmethod
     def add_remote_peer(self, metadata: bytes, mem_descriptor: bytes) -> str:
@@ -37,6 +52,10 @@ class DataTransport(ABC):
     def remove_remote_peer(self, agent_name: str) -> None:
         """Deregister a previously registered remote peer and release its handle."""
 
+    def can_submit_read(self, peer: PeerAddr) -> bool:
+        """Return whether the transport can accept a new READ from peer."""
+        return True
+
     @abstractmethod
     def post_read(
         self,
@@ -44,10 +63,15 @@ class DataTransport(ABC):
         agent_name: str,
         remote_indices: list[int],
         notif_msg: bytes,
+        deadline: float | None = None,
+        *,
+        peer_addr: PeerAddr | None = None,
     ) -> Any:
         """Issue a consumer-initiated READ using the stored dlist for agent_name.
 
-        Returns a transfer handle for use with check_xfer_state / release_xfer_handle.
+        Returns a transfer handle for use with check_xfer_state / release_xfer_handle,
+        or None if *deadline* (monotonic seconds) was reached before submitting
+        the transfer.
         """
 
     @abstractmethod
@@ -62,6 +86,26 @@ class DataTransport(ABC):
     def release_xfer_handle(self, handle: Any) -> None:
         """Release a transfer handle returned by post_read."""
 
+    def xfer_in_flight(self, handle: Any) -> bool:
+        """True while a transfer passed to release_xfer_handle() may still
+        write into local memory.
+
+        The caller must not reuse the transfer's local blocks until this is
+        False. Transports whose release_xfer_handle() ends the transfer keep
+        this default.
+        """
+        return False
+
     @abstractmethod
     def deregister(self) -> None:
         """Deregister all memory and tear down the NIXL agent."""
+
+    def region_in_use(self) -> bool:
+        """True if, after deregister(), a transfer the transport could not
+        cancel may still write into its registered memory.
+
+        The owner of that memory must then keep it mapped until the process
+        exits. Transports whose deregister() leaves nothing in flight keep
+        this default.
+        """
+        return False

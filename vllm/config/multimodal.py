@@ -384,6 +384,8 @@ class MultiModalConfig:
     """
     Move the do_normalize computation in the mm preprocessing to before the ViT, 
     and let the device do it, so that CPU computation can be saved.
+    When enabled, image and video pixels passed as NumPy arrays or tensors must
+    be `uint8`.
     """
     mm_processor_cache_gb: float = Field(default=4, ge=0)
     """The size (in GiB) of the multi-modal processor cache, which is used to
@@ -451,6 +453,11 @@ class MultiModalConfig:
     """Safety margin multiplied onto scales when auto-saving. A value > 1
     leaves headroom so that inputs with larger activations than the
     calibration set do not overflow FP8 range. Default 1.5."""
+    mm_encoder_fp8_scale_save_every_wrap: bool = False
+    """With `mm_encoder_fp8_scale_save_path`, rewrite the scale file every
+    time the amax history wraps instead of only the first time, so the file
+    ends with the scales of the last window (e.g. the images of an evaluation
+    that follows warm-up traffic)."""
     interleave_mm_strings: bool = False
     """Enable fully interleaved support for multimodal prompts, while using
     --chat-template-content-format=string."""
@@ -567,6 +574,14 @@ class MultiModalConfig:
             raise ValueError(
                 "'mm_encoder_fp8_scale_save_path' cannot be used with "
                 "'mm_encoder_fp8_scale_path' (saving requires dynamic scaling)."
+            )
+        if (
+            self.mm_encoder_fp8_scale_save_every_wrap
+            and self.mm_encoder_fp8_scale_save_path is None
+        ):
+            raise ValueError(
+                "'mm_encoder_fp8_scale_save_every_wrap' requires "
+                "'mm_encoder_fp8_scale_save_path'."
             )
 
         # Validate file paths exist.
@@ -775,6 +790,17 @@ class MultiModalConfig:
                         key,
                     )
                 merged[key] = False
+            images_kwargs = merged.get("images_kwargs")
+            for key in ("image_mean", "image_std", "rescale_factor"):
+                if key in merged or (
+                    isinstance(images_kwargs, Mapping) and key in images_kwargs
+                ):
+                    logger.warning_once(
+                        "mm_device_do_normalize is enabled; ignoring "
+                        "mm_processor_kwargs[%r] (device-side normalization "
+                        "uses the model's processor config).",
+                        key,
+                    )
         return merged
 
     def use_gpu_video_backend(self) -> bool:

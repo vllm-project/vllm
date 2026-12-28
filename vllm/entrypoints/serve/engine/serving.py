@@ -87,9 +87,7 @@ class BaseServing:
         )
 
     def _is_model_supported(self, model_name: str | None) -> bool:
-        if not model_name:
-            return True
-        if envs.VLLM_SKIP_MODEL_NAME_VALIDATION:
+        if not model_name or self.models.skip_model_name_validation:
             return True
         return self.models.is_base_model(model_name)
 
@@ -143,6 +141,21 @@ class BaseServing:
             return req_id
 
         return random_uuid() if default is None else default
+
+    @staticmethod
+    def _get_data_parallel_rank(raw_request: Request | None) -> int | None:
+        """Pulls the data parallel rank from a header, if provided."""
+        if raw_request is None:
+            return None
+
+        rank_str = raw_request.headers.get("X-data-parallel-rank")
+        if rank_str is None:
+            return None
+
+        try:
+            return int(rank_str)
+        except ValueError:
+            return None
 
     def _get_message_types(self, request: AnyRequest | AnyPoolingRequest) -> set[str]:
         """Retrieve the set of types from message content dicts up

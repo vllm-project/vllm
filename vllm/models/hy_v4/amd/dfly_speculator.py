@@ -8,6 +8,6 @@ from .attention import HYV4MLAAttention
 from .dfly import HYV4DFlyForCausalLM
 
 
-class HYV4DFlySpeculator(_HYV4DFlySpeculator):
+class HYV4DFlySpeculator(_HYV4DFlySpeculator):  # unref: ignore[unused-class]
     draft_model_cls = HYV4DFlyForCausalLM  # type: ignore[assignment]
     attention_cls = HYV4MLAAttention
