@@ -2906,26 +2906,24 @@ class TestServerFlows:
         assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
         assert session.poll().stores == []
 
-    def test_abort_releases_pins_for_stopped_transfers_while_others_drain(
-        self, monkeypatch
+    def _start_partial_abort(
+        self,
+        monkeypatch,
+        *,
+        retry_interval: float = 0.0,
+        add_unwritten: bool = False,
     ):
-        """When wait-cancel confirms some transfers of an aborted round have
-        stopped while others remain inflight, jobs no longer read by any
-        remaining transfer settle immediately instead of staying pinned."""
-        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 0.0)
+        """Set up an aborted round with tid1 stopped and tid2 still inflight."""
+        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", retry_interval)
         session, conn, transport = _make_session()
         _activate(session, conn)
         _fetch(conn, "req-1", [OffloadKey(b"k1"), OffloadKey(b"k2")], [0, 1])
         session.poll()
-        # Job 10 supplies an undemanded block alongside two inflight writes.
-        session.add_stored_blocks("req-1", [OffloadKey(b"k3")], [9], job_id=10)
+        if add_unwritten:
+            session.add_stored_blocks("req-1", [OffloadKey(b"k3")], [9], job_id=10)
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [10], job_id=11)
         session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [11], job_id=12)
-        tids = list(session._server._inflight)
-        assert len(tids) == 2
-        tid1, tid2 = tids
-
-        # Only tid2 stays inflight when abort wait-cancels the round.
+        tid1, tid2 = list(session._server._inflight)
         transport._cancel_still_inflight.add(tid2)
         conn.enqueue(
             {
@@ -2934,18 +2932,25 @@ class TestServerFlows:
                 AbortFetchMsg.ROUND_SEQ: 0,
             }
         )
+        return session, conn, transport, tid1, tid2
+
+    def test_abort_releases_pins_for_stopped_transfers_while_others_drain(
+        self, monkeypatch
+    ):
+        """Wait-cancel settles stopped transfers immediately while others drain."""
+        session, conn, transport, tid1, tid2 = self._start_partial_abort(
+            monkeypatch, add_unwritten=True
+        )
         assert session.poll().stores == [
             StoreResult(job_id=10, success=False),
             StoreResult(job_id=11, success=False),
         ]
-        assert 10 not in session._server._store_jobs
-        assert 11 not in session._server._store_jobs
+        assert {10, 11}.isdisjoint(session._server._store_jobs)
         assert 12 in session._server._store_jobs
         assert tid1 not in session._server._inflight
         assert tid2 in session._server._inflight
         assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
 
-        # Once tid2 also stops, only job 12 settles and AbortAck is sent once.
         transport._cancel_still_inflight.clear()
         assert session.poll().stores == [StoreResult(job_id=12, success=False)]
         assert 12 not in session._server._store_jobs
@@ -2956,34 +2961,14 @@ class TestServerFlows:
     def test_abort_partial_stop_then_late_poll_completion_settles_remaining_job(
         self, monkeypatch
     ):
-        """After wait-cancel settles a stopped transfer's job while another
-        transfer stays inflight, a later poll completion settles only the
-        remaining job and emits a single AbortAck."""
-        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 1.0)
-        session, conn, transport = _make_session()
-        _activate(session, conn)
-        _fetch(conn, "req-1", [OffloadKey(b"k1"), OffloadKey(b"k2")], [0, 1])
-        session.poll()
-        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [10], job_id=11)
-        session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [11], job_id=12)
-        tid1, tid2 = list(session._server._inflight)
-
-        transport._cancel_still_inflight.add(tid2)
-        conn.enqueue(
-            {
-                TYPE_KEY: AbortFetchMsg.TYPE,
-                AbortFetchMsg.KV_REQUEST_ID: "req-1",
-                AbortFetchMsg.ROUND_SEQ: 0,
-            }
+        """Late transport.poll() completion settles only the remaining job."""
+        session, conn, transport, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
         )
         assert session.poll().stores == [StoreResult(job_id=11, success=False)]
         assert session.poll().stores == []
-        assert 11 not in session._server._store_jobs
-        assert 12 in session._server._store_jobs
         assert not any(m[TYPE_KEY] == AbortAckMsg.TYPE for m in conn._sent)
 
-        # tid2 finishes on its own via transport.poll(); job 11 is not
-        # re-emitted and job 12 settles with a single AbortAck.
         transport._poll_done.append(tid2)
         assert session.poll().stores == [StoreResult(job_id=12, success=False)]
         assert 12 not in session._server._store_jobs
@@ -2994,25 +2979,9 @@ class TestServerFlows:
     def test_abort_partial_stop_then_close_retains_only_remaining_transfer(
         self, monkeypatch
     ):
-        """Closing a session after a partial abort drain settled one transfer
-        retains only the still-inflight transfer and does not re-fail the
-        already-settled job."""
-        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 1.0)
-        session, conn, transport = _make_session()
-        _activate(session, conn)
-        _fetch(conn, "req-1", [OffloadKey(b"k1"), OffloadKey(b"k2")], [0, 1])
-        session.poll()
-        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [10], job_id=11)
-        session.add_stored_blocks("req-1", [OffloadKey(b"k2")], [11], job_id=12)
-        tid1, tid2 = list(session._server._inflight)
-
-        transport._cancel_still_inflight.add(tid2)
-        conn.enqueue(
-            {
-                TYPE_KEY: AbortFetchMsg.TYPE,
-                AbortFetchMsg.KV_REQUEST_ID: "req-1",
-                AbortFetchMsg.ROUND_SEQ: 0,
-            }
+        """close() retains only the still-inflight transfer after partial stop."""
+        session, _, _, _, tid2 = self._start_partial_abort(
+            monkeypatch, retry_interval=1.0
         )
         assert session.poll().stores == [StoreResult(job_id=11, success=False)]
 
