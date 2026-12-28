@@ -369,22 +369,66 @@ fn raw_part_from_proto(
     }
 }
 
-fn validate_media_uri(
+/// Check that `value` is a URI with one of `allowed_schemes`.
+///
+/// A `data:` URI is checked by its header alone: its payload can run to
+/// megabytes, and [`Url::parse`] would copy and percent-encode all of it only
+/// to report the scheme.
+pub(crate) fn validate_media_uri(
     index: usize,
     field: &str,
     value: &str,
     allowed_schemes: &[&str],
 ) -> Result<(), Status> {
-    let uri = Url::parse(value).map_err(|_| {
-        Status::invalid_argument(format!("media[{index}].{field} is not a valid URI"))
-    })?;
-    if !allowed_schemes.contains(&uri.scheme()) {
+    let data_uri = data_uri_body(value);
+    let parsed;
+    let scheme = match data_uri {
+        Some(_) => "data",
+        None => {
+            parsed = Url::parse(value).map_err(|_| {
+                Status::invalid_argument(format!("media[{index}].{field} is not a valid URI"))
+            })?;
+            parsed.scheme()
+        }
+    };
+    if !allowed_schemes.contains(&scheme) {
         return Err(Status::invalid_argument(format!(
             "media[{index}].{field} must use the {} scheme",
             allowed_schemes.join(" or ")
         )));
     }
+    // RFC 2397: `data:[<mediatype>][;base64],<data>`. The media loader reads
+    // the payload after the first comma and refuses a URI without one.
+    if data_uri.is_some_and(|body| !body.contains(',')) {
+        return Err(Status::invalid_argument(format!(
+            "media[{index}].{field} is not a valid data URI: missing ',' before the payload"
+        )));
+    }
     Ok(())
+}
+
+/// The text after the scheme of a `data:` URI (scheme matched without regard
+/// to case, as [`Url::parse`] does), or `None` for any other input.
+///
+/// An authority form (`data://...`) is left to [`Url::parse`], whose host
+/// check may refuse it; no data URI is written that way. [`Url::parse`] skips
+/// ASCII tab, CR, and LF before and between the slashes, so this check does
+/// too.
+fn data_uri_body(value: &str) -> Option<&str> {
+    value
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .map(|_| &value[5..])
+        .filter(|body| !has_url_authority_prefix(body))
+}
+
+fn has_url_authority_prefix(body: &str) -> bool {
+    let mut chars = body
+        .as_bytes()
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\t' | b'\n' | b'\r'));
+    chars.next() == Some(b'/') && chars.next() == Some(b'/')
 }
 
 #[cfg(test)]
@@ -432,6 +476,163 @@ mod tests {
                 tonic::Code::InvalidArgument
             );
         }
+    }
+
+    /// The check before data URIs skipped [`Url::parse`].
+    fn validate_media_uri_by_full_parse(
+        index: usize,
+        field: &str,
+        value: &str,
+        allowed_schemes: &[&str],
+    ) -> Result<(), Status> {
+        let uri = Url::parse(value).map_err(|_| {
+            Status::invalid_argument(format!("media[{index}].{field} is not a valid URI"))
+        })?;
+        if !allowed_schemes.contains(&uri.scheme()) {
+            return Err(Status::invalid_argument(format!(
+                "media[{index}].{field} must use the {} scheme",
+                allowed_schemes.join(" or ")
+            )));
+        }
+        Ok(())
+    }
+
+    const MEDIA_URI_CASES: &[(&str, &str)] = &[
+        ("data_uri", "data:image/png;base64,iVBORw0KGgo="),
+        ("data_uri", "DATA:image/png;base64,iVBORw0KGgo="),
+        ("data_uri", "Data:image/png;BASE64,iVBORw0KGgo="),
+        ("data_uri", "data:,"),
+        ("data_uri", "data:image/png;charset=x;base64,AAAA"),
+        ("data_uri", "data:image/png;name=a b.png;base64,AAAA"),
+        ("data_uri", "data:image/png;base64,AA AA\t%zz\u{e9}"),
+        ("data_uri", "data:/image/png;base64,AAAA"),
+        ("data_uri", " data:image/png;base64,AAAA"),
+        ("data_uri", "data://media.example/a.png"),
+        ("data_uri", "data:\t//media.example/a.png"),
+        ("data_uri", "data:/\n/media.example/a.png"),
+        ("data_uri", "data:\r/\t/media.example/a.png"),
+        ("data_uri", "data://a b,AAAA"),
+        ("data_uri", "data:\t//a b,AAAA"),
+        ("data_uri", "data:/\n/a b,AAAA"),
+        ("data_uri", "data:"),
+        ("data_uri", "data:image/png;base64"),
+        ("data_uri", "DATA:image/png;base64AAAA"),
+        ("data_uri", "dat:image/png;base64,AAAA"),
+        ("data_uri", "datum:image/png;base64,AAAA"),
+        ("data_uri", "https://media.example/a.png"),
+        ("data_uri", "image/png;base64,AAAA"),
+        ("data_uri", ""),
+        ("url", "https://media.example/a.png"),
+        ("url", "HTTP://media.example/a.png"),
+        ("url", "http://[::1"),
+        ("url", "https://media.example:99999/a.png"),
+        ("url", "file:///tmp/a.png"),
+        ("url", "data:image/png;base64,AAAA"),
+        ("url", "data:image/png;base64"),
+        ("url", "media.example/a.png"),
+    ];
+
+    fn check_media_uri(
+        check: fn(usize, &str, &str, &[&str]) -> Result<(), Status>,
+        field: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let schemes: &[&str] = match field {
+            "url" => &["http", "https"],
+            _ => &["data"],
+        };
+        check(0, field, value, schemes).map_err(|error| {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            error.message().to_owned()
+        })
+    }
+
+    #[test]
+    fn media_uri_checks_scheme_and_data_uri_header() {
+        let results = MEDIA_URI_CASES
+            .iter()
+            .map(|&(field, value)| {
+                let result = check_media_uri(validate_media_uri, field, value);
+                format!(
+                    "{field} {value:?}: {}\n",
+                    result.err().as_deref().unwrap_or("ok")
+                )
+            })
+            .collect::<String>();
+        expect_test::expect![[r#"
+            data_uri "data:image/png;base64,iVBORw0KGgo=": ok
+            data_uri "DATA:image/png;base64,iVBORw0KGgo=": ok
+            data_uri "Data:image/png;BASE64,iVBORw0KGgo=": ok
+            data_uri "data:,": ok
+            data_uri "data:image/png;charset=x;base64,AAAA": ok
+            data_uri "data:image/png;name=a b.png;base64,AAAA": ok
+            data_uri "data:image/png;base64,AA AA\t%zzé": ok
+            data_uri "data:/image/png;base64,AAAA": ok
+            data_uri " data:image/png;base64,AAAA": ok
+            data_uri "data://media.example/a.png": ok
+            data_uri "data:\t//media.example/a.png": ok
+            data_uri "data:/\n/media.example/a.png": ok
+            data_uri "data:\r/\t/media.example/a.png": ok
+            data_uri "data://a b,AAAA": media[0].data_uri is not a valid URI
+            data_uri "data:\t//a b,AAAA": media[0].data_uri is not a valid URI
+            data_uri "data:/\n/a b,AAAA": media[0].data_uri is not a valid URI
+            data_uri "data:": media[0].data_uri is not a valid data URI: missing ',' before the payload
+            data_uri "data:image/png;base64": media[0].data_uri is not a valid data URI: missing ',' before the payload
+            data_uri "DATA:image/png;base64AAAA": media[0].data_uri is not a valid data URI: missing ',' before the payload
+            data_uri "dat:image/png;base64,AAAA": media[0].data_uri must use the data scheme
+            data_uri "datum:image/png;base64,AAAA": media[0].data_uri must use the data scheme
+            data_uri "https://media.example/a.png": media[0].data_uri must use the data scheme
+            data_uri "image/png;base64,AAAA": media[0].data_uri is not a valid URI
+            data_uri "": media[0].data_uri is not a valid URI
+            url "https://media.example/a.png": ok
+            url "HTTP://media.example/a.png": ok
+            url "http://[::1": media[0].url is not a valid URI
+            url "https://media.example:99999/a.png": media[0].url is not a valid URI
+            url "file:///tmp/a.png": media[0].url must use the http or https scheme
+            url "data:image/png;base64,AAAA": media[0].url must use the http or https scheme
+            url "data:image/png;base64": media[0].url must use the http or https scheme
+            url "media.example/a.png": media[0].url is not a valid URI
+        "#]].assert_eq(&results);
+    }
+
+    /// Only a `data:` URI without the comma before its payload changes
+    /// outcome; every other input keeps the full parse's result and message.
+    #[test]
+    fn media_uri_check_matches_full_parse_except_missing_data_comma() {
+        let missing_data_comma = [
+            "data:",
+            "data:image/png;base64",
+            "DATA:image/png;base64AAAA",
+        ];
+        for &(field, value) in MEDIA_URI_CASES {
+            let header_check = check_media_uri(validate_media_uri, field, value);
+            let full_parse = check_media_uri(validate_media_uri_by_full_parse, field, value);
+            if field == "data_uri" && missing_data_comma.contains(&value) {
+                assert_eq!(full_parse, Ok(()), "{value:?}");
+                assert!(header_check.is_err(), "{value:?}");
+            } else {
+                assert_eq!(header_check, full_parse, "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_data_uri_is_checked_without_reading_the_payload() {
+        let uri = format!("data:image/png;base64,{}", "A".repeat(MAX_INLINE_MM_BYTES));
+        validate_media_uri(0, "data_uri", &uri, &["data"]).unwrap();
+
+        let media = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::DataUri(uri.clone())),
+            ..Default::default()
+        };
+        let RawMedia::Unexpanded(parts) = from_proto(vec![media], None).unwrap().raw else {
+            panic!("a raw data URI should be unexpanded");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [MediaContentPart::ImageUrl { url, .. }] if **url == uri
+        ));
     }
 
     fn video(source: pb::media_item::Source) -> pb::MediaItem {
