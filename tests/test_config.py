@@ -2218,6 +2218,72 @@ def test_data_parallel_rpc_port_has_fixed_default():
     assert ParallelConfig().data_parallel_rpc_port == 29550
 
 
+def test_ray_dp1_preserves_explicit_master_ip(monkeypatch):
+    """Ray DP size 1 must keep a constructor-provided master IP."""
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+    config = ParallelConfig(
+        data_parallel_size=1,
+        data_parallel_backend="ray",
+        data_parallel_master_ip="10.0.0.8",
+    )
+    assert config.data_parallel_master_ip == "10.0.0.8"
+
+
+def test_ray_dp1_default_master_ip_when_unset(monkeypatch):
+    """Direct Ray DP size 1 construction without an IP stays on the default."""
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+    config = ParallelConfig(data_parallel_size=1, data_parallel_backend="ray")
+    assert config.data_parallel_master_ip == ParallelConfig.data_parallel_master_ip
+    assert config.data_parallel_master_ip == "127.0.0.1"
+
+
+def test_ray_dp1_uses_env_master_ip_when_not_provided(monkeypatch):
+    monkeypatch.setenv("VLLM_DP_MASTER_IP", "10.9.8.7")
+    config = ParallelConfig(data_parallel_size=1, data_parallel_backend="ray")
+    assert config.data_parallel_master_ip == "10.9.8.7"
+
+
+def test_ray_dp1_explicit_master_ip_wins_over_env(monkeypatch):
+    monkeypatch.setenv("VLLM_DP_MASTER_IP", "10.9.8.7")
+    config = ParallelConfig(
+        data_parallel_size=1,
+        data_parallel_backend="ray",
+        data_parallel_master_ip="10.0.0.8",
+    )
+    assert config.data_parallel_master_ip == "10.0.0.8"
+
+
+def test_ray_dp1_preserves_explicit_master_port(monkeypatch):
+    monkeypatch.delenv("VLLM_DP_MASTER_PORT", raising=False)
+    config = ParallelConfig(
+        data_parallel_size=1,
+        data_parallel_backend="ray",
+        data_parallel_master_ip="10.0.0.8",
+        data_parallel_master_port=12345,
+    )
+    assert config.data_parallel_master_port == 12345
+
+
+def test_mp_dp1_still_reads_master_ip_from_env(monkeypatch):
+    monkeypatch.setenv("VLLM_DP_MASTER_IP", "10.9.8.7")
+    config = ParallelConfig(
+        data_parallel_size=1,
+        data_parallel_backend="mp",
+        data_parallel_master_ip="10.0.0.8",
+    )
+    assert config.data_parallel_master_ip == "10.9.8.7"
+
+
+def test_ray_dp_size_gt_one_preserves_master_ip(monkeypatch):
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+    config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_backend="ray",
+        data_parallel_master_ip="10.0.0.8",
+    )
+    assert config.data_parallel_master_ip == "10.0.0.8"
+
+
 def test_all2all_backend_has_portable_default():
     assert ParallelConfig().all2all_backend == "allgather_reducescatter"
 

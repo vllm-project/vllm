@@ -784,6 +784,51 @@ def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
     )
 
 
+_RAY_DP_HOST_IP = "10.0.0.8"
+
+
+def test_ray_dp_size_one_keeps_resolved_host_ip(monkeypatch):
+    """Ray DP with default size 1 must keep the host IP EngineArgs resolved.
+
+    `ParallelConfig` previously replaced that address with
+    `VLLM_DP_MASTER_IP` (`127.0.0.1`). Ray advertises the node as
+    `node:<host_ip>`, so placement then failed looking up `127.0.0.1`.
+    """
+    monkeypatch.setattr("vllm.engine.arg_utils.get_ip", lambda: _RAY_DP_HOST_IP)
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+
+    config = EngineArgs(
+        model="facebook/opt-125m",
+        data_parallel_backend="ray",
+    ).create_engine_config()
+
+    assert config.parallel_config.data_parallel_size == 1
+    assert config.parallel_config.data_parallel_master_ip == _RAY_DP_HOST_IP
+
+
+def test_ray_dp_size_one_keeps_explicit_data_parallel_address(monkeypatch):
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+
+    config = EngineArgs(
+        model="facebook/opt-125m",
+        data_parallel_backend="ray",
+        data_parallel_address="10.1.2.3",
+    ).create_engine_config()
+
+    assert config.parallel_config.data_parallel_master_ip == "10.1.2.3"
+
+
+def test_mp_dp_size_one_keeps_loopback_master_ip(monkeypatch):
+    monkeypatch.delenv("VLLM_DP_MASTER_IP", raising=False)
+
+    config = EngineArgs(
+        model="facebook/opt-125m",
+        data_parallel_backend="mp",
+    ).create_engine_config()
+
+    assert config.parallel_config.data_parallel_master_ip == "127.0.0.1"
+
+
 def test_prefix_cache_default():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args([])

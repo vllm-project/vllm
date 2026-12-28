@@ -1497,8 +1497,24 @@ class ParallelConfig:
             self.data_parallel_size = envs.VLLM_DP_SIZE
             self.data_parallel_rank = envs.VLLM_DP_RANK
             self.data_parallel_rank_local = envs.VLLM_DP_RANK_LOCAL
-            self.data_parallel_master_ip = envs.VLLM_DP_MASTER_IP
-            self.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
+            # Ray DP placement looks up `node:<master_ip>`. With size 1,
+            # EngineArgs still resolves a host IP (or the user passes
+            # `--data-parallel-address`). Keep a provided endpoint instead of
+            # replacing it with the SPMD loopback defaults.
+            preserve_ray_master_ip = (
+                self.data_parallel_backend == "ray"
+                and self.data_parallel_master_ip
+                != ParallelConfig.data_parallel_master_ip
+            )
+            preserve_ray_master_port = (
+                self.data_parallel_backend == "ray"
+                and self.data_parallel_master_port
+                != ParallelConfig.data_parallel_master_port
+            )
+            if not preserve_ray_master_ip:
+                self.data_parallel_master_ip = envs.VLLM_DP_MASTER_IP
+            if not preserve_ray_master_port:
+                self.data_parallel_master_port = envs.VLLM_DP_MASTER_PORT
 
             if self.data_parallel_size > 1 and self.is_moe_model is False:
                 raise ValueError(
