@@ -61,7 +61,7 @@ def _plan_replayssm_decode_kernel(
     # In-page trackers have page-sized strides: index in 64 bits.
     ring_pos_rows = ring_pos + slots.to(tl.int64) * ring_pos_stride
     pos = tl.load(ring_pos_rows, mask=valid, other=0)
-    pos = tl.minimum(pos, buffer_len - 1)
+    pos = tl.maximum(tl.minimum(pos, buffer_len - 1), 0)
     flush = pos == buffer_len - 1
     if align_block_size > 0:
         # Standard decode rows carry one token: num_computed = seq_len - 1.
