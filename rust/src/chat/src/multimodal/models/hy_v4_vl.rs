@@ -970,6 +970,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30, 42],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1024,6 +1025,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![6, 18, 30],
             }),
+            ..Default::default()
         }];
 
         let replacements = Hy4VLSpec
@@ -1080,6 +1082,7 @@ mod tests {
                     source_fps: 24.0,
                     frame_indices: vec![0, 12],
                 }),
+                ..Default::default()
             },
             MediaItemInfo::default(),
         ];
@@ -1164,6 +1167,7 @@ mod tests {
         ] {
             let media = [MediaItemInfo {
                 video_sampling: Some(sampling),
+                ..Default::default()
             }];
             let replacements = Hy4VLSpec
                 .prompt_replacements_with_media(

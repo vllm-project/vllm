@@ -560,7 +560,7 @@ def test_opaque_fallback_places_page_whole():
 def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     config = MagicMock()
     config.parallel_config.tensor_parallel_size = tp
-    config.parallel_config.decode_context_parallel_size = dcp
+    config.parallel_config.max_dcp_size = dcp
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.cp_kv_cache_interleave_size = interleave
     config.parallel_config.world_size = pp * tp * pcp

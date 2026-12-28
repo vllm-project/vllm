@@ -55,7 +55,11 @@ async def render_content_parts(
     media_io_kwargs = merge_media_io_kwargs(
         mm_config.media_io_kwargs if mm_config else None, media_io_kwargs
     )
-    tracker = AsyncMultiModalItemTracker(model_config, media_io_kwargs=media_io_kwargs)
+    tracker = AsyncMultiModalItemTracker(
+        model_config,
+        media_io_kwargs=media_io_kwargs,
+        mm_processor=renderer.mm_processor,
+    )
     mm_parser = tracker.create_parser(mm_processor_kwargs=mm_processor_kwargs)
     for part in content_parts:
         ptype = part.get("type", "")

@@ -361,7 +361,7 @@ fn render_assistant(
     let mut text_parts: Vec<&str> = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
