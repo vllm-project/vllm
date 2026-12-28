@@ -364,7 +364,7 @@ steps:
   commands:
   - export NCCL_CUMEM_HOST_ENABLE=0 || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj || true
-  - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer.py -deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[ray]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_sparse_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[http]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_from_multiple_sources[unpacked]" || true
+  - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer.py --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[ray]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_sparse_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[http]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_from_multiple_sources[unpacked]" || true
 - label: ':nvidia: (H200 MIG 18GB) [Nightly] Packed Tensor'
   key: distributed-packed-tensor-h200-18gb
   device: intel_gpu_k8s
