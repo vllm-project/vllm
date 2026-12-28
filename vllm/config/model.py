@@ -21,6 +21,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
     MultiModalConfig,
 )
+from vllm.config.parallel import ParallelGroup
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
@@ -1743,9 +1744,12 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
+            # With replicated queries, a DCP group's ranks share all their heads.
+            and q_tp == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(

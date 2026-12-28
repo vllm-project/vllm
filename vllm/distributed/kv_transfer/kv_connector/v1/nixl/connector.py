@@ -20,6 +20,7 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
+    reject_mixed_dcp_sizes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
@@ -115,6 +116,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "kv_role='kv_consumer' for decode instances. "
             )
 
+        reject_mixed_dcp_sizes(vllm_config)
         parallel_config = vllm_config.parallel_config
         pcp_size = parallel_config.prefill_context_parallel_size
         kv_role = vllm_config.kv_transfer_config.kv_role
