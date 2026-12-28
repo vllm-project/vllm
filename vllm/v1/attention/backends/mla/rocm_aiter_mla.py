@@ -647,8 +647,7 @@ def _aiter_native_fp8_cprr(
     if decode_num_heads != 96 or not is_quantized_kv_cache(kv_cache_dtype):
         return False
     try:
-        from aiter import dtypes
-        from aiter.ops.attention import get_mla_decode_shape_support
+        from aiter import dtypes, get_mla_decode_shape_support
     except ImportError:
         return False
     for qlen in range(_MIN_CPRR_QLEN, max_qlen + 1):

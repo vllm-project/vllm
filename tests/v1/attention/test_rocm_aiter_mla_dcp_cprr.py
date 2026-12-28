@@ -116,7 +116,7 @@ def test_route_needs_gfx950(monkeypatch):
 DCP = 8
 
 
-def _build(monkeypatch, gathered_heads, segmented_supported=True):
+def _build(monkeypatch, gathered_heads, segmented_supported=True, planner=None):
     """Run the real builder __init__ on CPU at TP8/DCP8 with speculative decoding.
 
     Stubs only what needs a GPU, AITER, or a DCP group, so the route decision
@@ -166,9 +166,8 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
             get_mla_metadata_info_v1=lambda *args, **kwargs: tuple(
                 (1, torch.int32) for _ in range(6)
             ),
-            get_mla_decode_shape_support=lambda *args, **kwargs: SimpleNamespace(
-                native=False, supported=None
-            ),
+            get_mla_decode_shape_support=planner
+            or (lambda *args, **kwargs: SimpleNamespace(native=False, supported=None)),
         ),
     )
     config = SimpleNamespace(
@@ -192,8 +191,8 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
 
 
 def test_selects_cprr_for_k3_gathered_heads(on_gfx950, monkeypatch):
-    """K3 at TP8/DCP8 gathers 96 heads; without AITER's shape planner the
-    builder must take cprr padded to 128."""
+    """K3 at TP8/DCP8 gathers 96 heads; unless AITER's planner reports 96
+    native, the builder must take cprr padded to 128."""
     builder = _build(monkeypatch, gathered_heads=96)
     assert builder._asm_dcp_verify
     assert builder._asm_dcp_verify_heads == 128
@@ -201,10 +200,10 @@ def test_selects_cprr_for_k3_gathered_heads(on_gfx950, monkeypatch):
 
 
 def _fake_shape_support(monkeypatch, native_max_qlen=6, supported=True):
-    """AITER's planner as v0.1.27 answers for 96 fp8 heads; returns asked qlens."""
-    asked = []
+    """AITER's planner as v0.1.27+ answers for 96 fp8 heads, and the qlens asked."""
+    asked: list[int] = []
 
-    def get_mla_decode_shape_support(num_heads, qlen, q_dtype, kv_dtype, **kwargs):
+    def planner(num_heads, qlen, q_dtype, kv_dtype, **kwargs):
         assert (num_heads, q_dtype, kv_dtype) == (96, "fp8", "fp8")
         assert kwargs == dict(return_lse=True, cp_world_size=DCP, cp_round_robin=True)
         asked.append(qlen)
@@ -212,28 +211,27 @@ def _fake_shape_support(monkeypatch, native_max_qlen=6, supported=True):
 
     monkeypatch.setitem(
         sys.modules,
-        "aiter.ops.attention",
-        SimpleNamespace(get_mla_decode_shape_support=get_mla_decode_shape_support),
+        "aiter",
+        SimpleNamespace(
+            dtypes=SimpleNamespace(fp8="fp8"), get_mla_decode_shape_support=planner
+        ),
     )
-    monkeypatch.setitem(
-        sys.modules, "aiter", SimpleNamespace(dtypes=SimpleNamespace(fp8="fp8"))
-    )
-    return asked
+    return planner, asked
 
 
 @pytest.mark.parametrize("supported", [True, None], ids=["asm", "opus"])
 def test_selects_native_96_when_aiter_reports_it(on_gfx950, monkeypatch, supported):
     """The fp8 cprr kernel runs 96 heads unpadded where AITER plans it native,
     which skips the 96 -> 128 query pad and a quarter of the kernel's heads."""
-    _fake_shape_support(monkeypatch, supported=supported)
-    builder = _build(monkeypatch, gathered_heads=96)
+    planner, _ = _fake_shape_support(monkeypatch, supported=supported)
+    builder = _build(monkeypatch, gathered_heads=96, planner=planner)
     assert builder._asm_dcp_verify
     assert builder._asm_dcp_verify_heads == 96
     assert builder._num_attention_heads == 96
 
 
 def test_native_96_asks_every_cprr_qlen(monkeypatch):
-    asked = _fake_shape_support(monkeypatch)
+    _, asked = _fake_shape_support(monkeypatch)
     assert rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 6, DCP)
     assert asked == list(range(MIN_QLEN, 7))
 
@@ -259,8 +257,9 @@ def test_native_96_keeps_padding_otherwise(
 def test_native_96_needs_aiter_shape_planner(monkeypatch):
     """Builds before get_mla_decode_shape_support keep padding: some of them
     reject 96-head metadata on the OPUS route."""
-    _fake_shape_support(monkeypatch)
-    monkeypatch.setitem(sys.modules, "aiter.ops.attention", None)
+    monkeypatch.setitem(
+        sys.modules, "aiter", SimpleNamespace(dtypes=SimpleNamespace(fp8="fp8"))
+    )
     assert not rocm_aiter_mla._aiter_native_fp8_cprr(96, "fp8", 5, DCP)
 
 
