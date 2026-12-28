@@ -14,7 +14,10 @@ from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilde
 from vllm.v1.attention.backends.triton_attn_diffkv import (
     TritonAttentionDiffKVMetadataBuilder,
 )
-from vllm.v1.attention.backends.triton_attn_tuning import get_split_kv_segments
+from vllm.v1.attention.backends.triton_attn_tuning import (
+    Device,
+    get_split_kv_segments,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
@@ -282,9 +285,9 @@ def _rdna_builder(
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: None)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1201", lambda: arch == "gfx1201")
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1100", lambda: arch == "gfx1100")
-    monkeypatch.setattr(current_platform, "num_compute_units", lambda device_id=0: 64)
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.triton_attn.tuned_device", lambda: Device(arch, 64)
+    )
     speculative_config = None
     if num_speculative_tokens is not None:
         speculative_config = SimpleNamespace(

@@ -433,13 +433,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.batch_kind = kind
             attn_metadata.num_single_token_reqs = num_single_token_reqs
         if self.split_kv_decode:
-            segments = None
-            if max_query_len == 1:
-                attn_metadata.seq_threshold_3D = self.seq_threshold_3D_decode
-                segments = self._split_kv_segments("decode", seq_lens.shape[0])
-            elif max_query_len <= self.max_query_len_3d:
-                attn_metadata.seq_threshold_3D = self.seq_threshold_3D_spec_decode
-                segments = self._split_kv_segments("spec_decode", seq_lens.shape[0])
+            num_seqs, segments = seq_lens.shape[0], None
+            if max_query_len <= self.max_query_len_3d:
+                kind, threshold = "decode", self.seq_threshold_3D_decode
+                if max_query_len > 1:
+                    kind, threshold = "spec_decode", self.seq_threshold_3D_spec_decode
+                attn_metadata.seq_threshold_3D = threshold
+                # Larger batches run 2D, and the scratch is not sized for them.
+                if num_seqs <= threshold:
+                    segments = self._split_kv_segments(kind, num_seqs)
             if segments is not None:
                 self._view_scratch(attn_metadata, segments)
             else:

@@ -45,8 +45,6 @@ float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
 MAX_3D_QUERY_LEN = 8
 
-TUNED_DEVICE = tuned_device()
-
 
 @triton.jit
 def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
@@ -1386,7 +1384,8 @@ def unified_attention(
     # Batch-invariant mode keeps the default launch: one that depends on the batch can
     # change the output.
     launch_extra: dict[str, Any] = {}
-    if TUNED_DEVICE is not None and not is_batch_invariant:
+    device = None if is_batch_invariant else tuned_device()
+    if device is not None:
         if layer_shape is None:
             layer_shape = LayerShape(
                 head_size=head_size,
@@ -1406,7 +1405,7 @@ def unified_attention(
                 ),
             )
         launch = get_launch(
-            TUNED_DEVICE,
+            device,
             layer_shape,
             BatchShape(
                 q_dtype=q.dtype,

@@ -4,6 +4,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -24,6 +25,7 @@ class Device:
     num_compute_units: int
 
 
+@lru_cache(maxsize=1)
 def tuned_device() -> Device | None:
     """This GPU, or None if it has no tuning."""
     if not current_platform.is_rocm():
