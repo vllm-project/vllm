@@ -369,6 +369,64 @@ def test_mamba_chunk_scan_cont_batch(d_head, n_heads, seq_len_chunk_size_cases, 
                 exhausted[i] = False
 
 
+@pytest.mark.parametrize("chunk_size", [128, 256])
+def test_mamba_chunk_scan_strong_decay(chunk_size):
+    """Strong decay must not erase later small steps in the same chunk, including
+    those of the next sequence in the batch."""
+    torch.manual_seed(0)
+    n_heads, d_head = 4, 16
+    seqlens = (100, 156)
+    total = sum(seqlens)
+    device = "cuda"
+
+    A = -torch.full((n_heads,), 1e5, device=device)
+    # decay per step is dt * A: -0.02 for weak steps, -6e5 for strong ones
+    dt = torch.full((total, n_heads), 2e-7, device=device)
+    dt[:64] = 6.0
+    X = torch.randn(total, n_heads, d_head, device=device)
+    B = torch.randn(total, n_heads, d_head, device=device)
+    C = torch.randn(total, n_heads, d_head, device=device) / d_head**0.5
+
+    # step-by-step reference in float64
+    ref = torch.empty(total, n_heads, d_head, dtype=torch.float64, device=device)
+    decay = torch.exp(dt.double() * A.double())
+    start = 0
+    for length in seqlens:
+        state = torch.zeros(n_heads, d_head, d_head, dtype=torch.float64, device=device)
+        for t in range(start, start + length):
+            state *= decay[t, :, None, None]
+            state += (dt[t, :, None] * X[t]).double()[:, :, None] * B[t, :, None, :]
+            ref[t] = torch.einsum("hpn,hn->hp", state, C[t].double())
+        start += length
+
+    cu_seqlens = torch.tensor([0, seqlens[0], total], dtype=torch.int32, device=device)
+    Y = torch.empty_like(X)
+    cu_chunk_seqlens, last_chunk_indices, seq_idx_chunks = (
+        compute_varlen_chunk_metadata(cu_seqlens, chunk_size)
+    )
+    mamba_chunk_scan_combined_varlen(
+        X,
+        dt,
+        A,
+        B,
+        C,
+        chunk_size,
+        cu_seqlens=cu_seqlens,
+        cu_chunk_seqlens=cu_chunk_seqlens,
+        last_chunk_indices=last_chunk_indices,
+        seq_idx=seq_idx_chunks,
+        out=Y,
+        D=None,
+    )
+
+    start = 0
+    for length in seqlens:
+        expected = ref[start : start + length]
+        error = (Y[start : start + length].double() - expected).norm()
+        assert error / expected.norm() < 1e-2
+        start += length
+
+
 @pytest.mark.parametrize("chunk_size", [8, 256])
 @pytest.mark.parametrize(
     "seqlens",
