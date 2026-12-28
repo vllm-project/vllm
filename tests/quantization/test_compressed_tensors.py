@@ -465,7 +465,10 @@ def test_compressed_tensors_w8a16_fp8_rocm_kernel(
                 index = torch.arange(m, device=x.device) * (k - 1) // (m - 1)
                 prompt.scatter_(1, index[:, None], 1)
                 y = scheme.apply_weights(layer, prompt)
-                assert torch.equal(y, ref_weight[:, index].t().to(dtype))
+                # At a BF16 midpoint either nearest neighbor has the same error.
+                ref = ref_weight[:, index].t()
+                nearest = ref.to(dtype).float()
+                assert torch.equal((y.float() - ref).abs(), (nearest - ref).abs())
         if scalar:
             torch.library.opcheck(
                 torch.ops.vllm.rdna3_fp8_w8a16,
