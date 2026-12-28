@@ -13,28 +13,28 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-import vllm.distributed.ec_transfer.ec_connector.cpu.data.moriio as moriio_mod
-from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+import vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.moriio as moriio_mod
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
     DataTransport,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.data.moriio import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.moriio import (
     MoRIIODataTransport,
     _merge_segments,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
     XferAck,
     XferStatus,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
     ConsumerXfer,
     XferState,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import (
     deserialize_mem_descriptor,
     serialize_region_layout,
 )
 
-_NIXL_PATH = "vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl"
+_NIXL_PATH = "vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl"
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ def _make_nixl_mock(prep_side_effect=None) -> MagicMock:
 
 
 def _make_transport(nixl_mock=None, base_ptr=0, num_blocks=4, block_size=64):
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
         NixlDataTransport,
     )
 
@@ -106,7 +106,7 @@ def test_nixl_data_transport_unwinds_registration_if_init_fails():
     __init__ propagates, so the caller never gets a transport to deregister.
     """
     nixl = _make_nixl_mock(prep_side_effect=RuntimeError("no dlist"))
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
         NixlDataTransport,
     )
 
@@ -121,7 +121,7 @@ def test_nixl_data_transport_unwinds_registration_if_init_fails():
 
 
 def test_nixl_data_transport_raises_if_nixl_unavailable():
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
         NixlDataTransport,
     )
 
@@ -306,7 +306,7 @@ def test_re_adding_peer_cancels_deferred_removal():
 
 
 def test_nixl_agent_names_are_unique_when_engine_id_is_reused():
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
         NixlDataTransport,
     )
 
@@ -364,8 +364,8 @@ def test_post_read_transfer_failure_parks_partial_handle_and_deregister_defers()
     target blocks, peer metadata, and registered memory stay protected.
     Separately, deregister() must defer deregister_memory() while any tracked
     unparked READ still reports 'PROC'."""
-    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+    import vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl as nixl_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
         PartialTransferError,
     )
 
@@ -479,7 +479,7 @@ def test_add_remote_peer_rolls_back_failed_descriptor_preparation():
 
 
 def test_failed_post_only_suspends_its_own_peer_until_released():
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
         PartialTransferError,
     )
 
@@ -520,7 +520,7 @@ def test_post_read_skips_transfer_and_retries_if_lease_expires_during_prep(monke
     mark the attempt retryable."""
     import msgspec
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
         PRODUCER_PIN_LEASE_S,
         ConsumerSession,
     )
@@ -624,7 +624,7 @@ def test_nixl_in_flight_release_defers_until_terminal_and_quarantines():
     call NIXL's release (protecting NIXL <= 1.5.2/UCX where releasing an active
     handle can silently succeed while RDMA keeps writing), and must keep target
     blocks quarantined until NIXL reaches a confirmed terminal state."""
-    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
         _CONSUMER_QUARANTINE_TIMEOUT_S,
     )
 
@@ -774,8 +774,8 @@ def test_nixl_partial_post_remote_disconnect_stays_quarantined():
     sendXferRange() may have submitted an earlier READ without issuing an
     endpoint flush and cached REMOTE_DISCONNECT on the handle. Polling and
     shutdown must fail closed without independent completion evidence."""
-    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+    import vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl as nixl_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
         PartialTransferError,
     )
 
@@ -841,13 +841,13 @@ def test_nixl_unrelated_exception_quoting_remote_disconnect_fails_closed():
 
 
 def test_nixl_deregister_keeps_region_and_mmap_alive_when_in_flight():
-    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
     import vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region as esr_mod
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
-        NixlDataTransport,
-    )
+    import vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl as nixl_mod
     from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
         ECSharedRegion,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl import (
+        NixlDataTransport,
     )
 
     nixl = _make_nixl_mock()
@@ -1292,12 +1292,14 @@ def test_scheduler_builds_moriio_transport_from_extra_config(fake_mori, monkeypa
     """ec_transport=moriio must reach the scheduler's data plane."""
     import uuid
 
-    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
     from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
     from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
         ECSharedRegion,
     )
     from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
+        scheduler as sched_mod,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
         ECCPUScheduler,
     )
 
@@ -1325,9 +1327,11 @@ def test_scheduler_builds_moriio_transport_from_extra_config(fake_mori, monkeypa
 
 
 def _moriio_scheduler(monkeypatch, region):
-    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
     from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
     from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
+        scheduler as sched_mod,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
         ECCPUScheduler,
     )
 
@@ -1364,11 +1368,11 @@ def test_scheduler_shutdown_unmaps_region_once_reads_settle(fake_mori, monkeypat
 def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeypatch):
     """A READ still in flight at shutdown must not lose its transport, status
     or destination memory when the scheduler lets go of them."""
-    from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
         XferAck,
         XferStatus,
     )
-    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
         ConsumerSession,
     )
 

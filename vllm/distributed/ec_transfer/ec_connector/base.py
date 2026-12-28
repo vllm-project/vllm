@@ -168,19 +168,6 @@ class ECConnectorBase(ABC):
         assert self._connector_metadata is not None
         return self._connector_metadata
 
-    def register_caches(
-        self,
-        ec_caches: dict[str, torch.Tensor],
-    ):
-        """Initialize with the EC caches.
-
-        Args:
-            ec_caches: dictionary of encoder cache
-
-        """
-        # TODO: Implement this later for P2P feature
-        return
-
     @abstractmethod
     def start_load_caches(
         self, encoder_cache: dict[str, torch.Tensor], **kwargs

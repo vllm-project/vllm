@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import msgspec
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
     EC_CONNECTOR_VERSION,
     XferAck,
     XferReq,

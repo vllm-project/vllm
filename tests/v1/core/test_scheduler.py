@@ -35,11 +35,11 @@ from vllm.distributed.ec_transfer import (
     get_ec_transfer,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnector,
     ECExampleConnectorMetadata,
@@ -10166,7 +10166,7 @@ def test_ec_cpu_pending_save_defers_encoder_input(
                 monkeypatch.setattr(torch, "Event", Mock(return_value=event))
                 monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
                 monkeypatch.setattr(
-                    "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
+                    "vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker.swap_blocks_batch",
                     Mock(),
                 )
                 model = config.model_config
@@ -10260,7 +10260,9 @@ def test_ec_producer_republishes_runner_hit_after_cpu_eviction(ec_role):
 
 
 def _make_ec_publication_scheduler(monkeypatch, cpu_blocks):
-    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
+        ECCPUScheduler,
+    )
 
     monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "127.0.0.1")
     monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_PORT", "0")

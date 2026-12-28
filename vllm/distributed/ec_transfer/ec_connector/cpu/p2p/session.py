@@ -34,16 +34,16 @@ from typing import Any
 
 import msgspec
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.control.zmq import (
     ZmqClientConnection,
     ZmqClientTransport,
     ZmqServerTransport,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
     DataTransport,
     PartialTransferError,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
     EC_CONNECTOR_VERSION,
     EXPECTED_NACKS,
     RETRYABLE_NACKS,
@@ -51,10 +51,10 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
     XferReq,
     XferStatus,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import PeerAddr
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)

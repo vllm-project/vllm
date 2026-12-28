@@ -15,10 +15,10 @@ import pytest
 import torch
 
 from vllm.config import ParallelConfig
-from vllm.distributed.ec_transfer.ec_connector.cpu import common
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
     _wait_for_file_size,
+    create_ec_shared_region,
 )
 from vllm.platforms import current_platform
 from vllm.utils import host_memory
@@ -117,7 +117,7 @@ def test_dense_dp_engines_get_distinct_regions():
             cfg.model_config.dtype = torch.float16
             cfg.model_config.get_inputs_embeds_size.return_value = 8
             cfg.ec_transfer_config.ec_connector_extra_config = {"ec_cpu_bytes": 64}
-            regions.append(common.create_ec_shared_region(cfg))
+            regions.append(create_ec_shared_region(cfg))
 
         assert all(r._is_creator for r in regions)
         assert regions[0]._mmap_path != regions[1]._mmap_path

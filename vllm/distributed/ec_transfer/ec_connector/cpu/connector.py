@@ -21,7 +21,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorWorkerMetadata,
     ECLookupResult,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
     ECCPUConnectorMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
@@ -63,14 +63,14 @@ class ECCPUConnector(ECConnectorBase):
     def _make_worker(self, vllm_config: "VllmConfig"):
         # Deferred import: the worker module touches torch/CUDA at import time
         # via the region, so keep that cost off the scheduler path.
-        from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
+        from vllm.distributed.ec_transfer.ec_connector.cpu.worker.worker import (
             ECCPUWorker,
         )
 
         return ECCPUWorker(vllm_config)
 
     def _make_scheduler(self, vllm_config: "VllmConfig"):
-        from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
+        from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
             ECCPUScheduler,
         )
 

@@ -3723,7 +3723,7 @@
         "lineCount": 1
       }
     ],
-    "vllm/distributed/ec_transfer/ec_connector/cpu/data/moriio.py": [
+    "vllm/distributed/ec_transfer/ec_connector/cpu/p2p/data/moriio.py": [
       {
         "rule": "missing-union-attribute",
         "startColumn": 22,

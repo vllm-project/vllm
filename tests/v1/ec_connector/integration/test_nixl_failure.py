@@ -23,7 +23,7 @@ from examples.disaggregated.disaggregated_encoder.disagg_epd_proxy import (
     rewrite_for_decode,
 )
 from tests.utils import RemoteOpenAIServer
-from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
     XferAck,
     XferReq,
     XferStatus,

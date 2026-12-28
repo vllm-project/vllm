@@ -117,7 +117,7 @@ def test_set_collect_stats_forwards_to_scheduler_and_worker(monkeypatch):
 
 
 def test_bind_connector_metadata_propagates_collect_stats_to_worker(monkeypatch):
-    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
         ECCPUConnectorMetadata,
     )
 

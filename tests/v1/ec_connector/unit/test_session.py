@@ -8,15 +8,12 @@ from unittest.mock import MagicMock
 import msgspec
 import pytest
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.protocol import (
     XferAck,
     XferReq,
     XferStatus,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
-    EmbeddingCache,
-)
-from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.session import (
     _CONSUMER_QUARANTINE_TIMEOUT_S,
     PRODUCER_PIN_LEASE_S,
     ConsumerSession,
@@ -24,6 +21,9 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
     ProducerSession,
     ProducerXfer,
     XferState,
+)
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
+    EmbeddingCache,
 )
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -1289,7 +1289,7 @@ def test_consumer_session_quarantines_partial_read():
     """A partial READ must quarantine blocks until the handle settles."""
     import msgspec
 
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
         PartialTransferError,
     )
 

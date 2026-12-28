@@ -13,10 +13,10 @@ from dataclasses import dataclass, field
 import zmq
 from zmq.utils.monitor import recv_monitor_message
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.control.base import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.control.base import (
     ControlConnection,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import PeerAddr
 from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
 

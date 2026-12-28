@@ -16,10 +16,10 @@ import msgspec
 import torch
 import zmq
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.base import (
     DataTransport,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import (
     PeerAddr,
     build_block_descs,
     deserialize_mem_descriptor,

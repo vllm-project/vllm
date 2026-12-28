@@ -3,20 +3,11 @@
 """Shared types for the ECCPUConnector scheduler and worker delegates."""
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
-
-import torch
 
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorWorkerMetadata,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
-    ECSharedRegion,
-)
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
 
 
 @dataclass
@@ -71,33 +62,3 @@ class ECCPUWorkerMetadata(ECConnectorWorkerMetadata):
         self.completed_saves.extend(other.completed_saves)
         self.completed_loads.extend(other.completed_loads)
         return self
-
-
-def create_ec_shared_region(vllm_config: "VllmConfig") -> ECSharedRegion:
-    """Build the EC mmap region from `vllm_config`.
-
-    Both `ECCPUScheduler` and `ECCPUWorker` call this to get the same
-    shared region (same engine_id, same block_size_bytes).
-    """
-    ec_config = vllm_config.ec_transfer_config
-    assert ec_config is not None, "ec_transfer_config required to build region"
-
-    dp_index = vllm_config.parallel_config.data_parallel_index
-    engine_id = f"{vllm_config.instance_id}_dp{dp_index}"
-
-    dtype = vllm_config.model_config.dtype
-    hidden_dim = vllm_config.model_config.get_inputs_embeds_size()
-    element_size = torch.empty(0, dtype=dtype).element_size()
-    block_size_bytes = hidden_dim * element_size
-
-    cpu_bytes = ec_config.ec_connector_extra_config.get("ec_cpu_bytes")
-    if not cpu_bytes:
-        raise ValueError("ec_cpu_bytes must be specified in ec_connector_extra_config")
-    cpu_bytes = int(cpu_bytes)
-    num_blocks = cpu_bytes // block_size_bytes
-
-    return ECSharedRegion(
-        engine_id=engine_id,
-        num_blocks=num_blocks,
-        block_size_bytes=block_size_bytes,
-    )

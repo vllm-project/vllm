@@ -6,7 +6,7 @@ import msgspec
 import numpy as np
 import pytest
 
-from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.utils import (
     build_block_descs,
     build_block_descs_array,
     deserialize_mem_descriptor,

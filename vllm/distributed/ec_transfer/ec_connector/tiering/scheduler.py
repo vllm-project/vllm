@@ -16,12 +16,12 @@ from vllm.config.utils import (
     hash_factors,
     normalize_value,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.metadata import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import ECCPUConnectorStats
-from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
     ECCPUScheduler,
 )
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (

@@ -5,14 +5,16 @@ from pathlib import Path
 
 import pytest
 
-import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler as sched_mod
 import vllm.distributed.nixl_utils as nixl_utils
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
-from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.scheduler import (
+    ECCPUScheduler,
+)
 from vllm.distributed.nixl_utils import NixlWrapper
 from vllm.utils.network_utils import get_open_port
 
@@ -73,7 +75,7 @@ def test_string_false_in_extra_config_leaves_nixl_off(monkeypatch):
 def test_p2p_switch_and_its_former_name(monkeypatch, extra, enabled):
     """`ec_enable_p2p` turns P2P on; `ec_enable_nixl` is its former name."""
     # Import before patching to avoid caching the missing-NIXL values.
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data import nixl  # noqa: F401
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data import nixl  # noqa: F401
 
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: _region())
     # Without NIXL, a scheduler with P2P on fails to build its data transport.
@@ -94,7 +96,7 @@ def test_p2p_switch_and_its_former_name(monkeypatch, extra, enabled):
 def test_missing_nixl_releases_shared_region(monkeypatch):
     """A failed constructor leaves no scheduler for the caller to shut down."""
     # Import before patching to avoid caching the missing-NIXL values.
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data import nixl  # noqa: F401
+    from vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data import nixl  # noqa: F401
 
     region = _region()
     monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
@@ -116,8 +118,8 @@ def test_missing_nixl_releases_shared_region(monkeypatch):
 
 @pytest.mark.cpu_test
 def test_control_transport_failure_releases_nixl_and_shared_region(monkeypatch):
-    import vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq as zmq_mod
-    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as data_mod
+    import vllm.distributed.ec_transfer.ec_connector.cpu.p2p.control.zmq as zmq_mod
+    import vllm.distributed.ec_transfer.ec_connector.cpu.p2p.data.nixl as data_mod
 
     class RegisteredData:
         registered = True

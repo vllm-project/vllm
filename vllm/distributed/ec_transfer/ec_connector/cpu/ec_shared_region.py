@@ -11,6 +11,7 @@ import mmap
 import os
 import time
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -22,6 +23,9 @@ from vllm.utils.host_memory import (
     register_host_range,
     unregister_host_range,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
@@ -217,3 +221,33 @@ class ECSharedRegion:
             except Exception:
                 logger.warning("Failed to close fd %s", self._fd, exc_info=True)
             self._fd = None
+
+
+def create_ec_shared_region(vllm_config: "VllmConfig") -> ECSharedRegion:
+    """Build the EC mmap region from `vllm_config`.
+
+    Both `ECCPUScheduler` and `ECCPUWorker` call this to get the same
+    shared region (same engine_id, same block_size_bytes).
+    """
+    ec_config = vllm_config.ec_transfer_config
+    assert ec_config is not None, "ec_transfer_config required to build region"
+
+    dp_index = vllm_config.parallel_config.data_parallel_index
+    engine_id = f"{vllm_config.instance_id}_dp{dp_index}"
+
+    dtype = vllm_config.model_config.dtype
+    hidden_dim = vllm_config.model_config.get_inputs_embeds_size()
+    element_size = torch.empty(0, dtype=dtype).element_size()
+    block_size_bytes = hidden_dim * element_size
+
+    cpu_bytes = ec_config.ec_connector_extra_config.get("ec_cpu_bytes")
+    if not cpu_bytes:
+        raise ValueError("ec_cpu_bytes must be specified in ec_connector_extra_config")
+    cpu_bytes = int(cpu_bytes)
+    num_blocks = cpu_bytes // block_size_bytes
+
+    return ECSharedRegion(
+        engine_id=engine_id,
+        num_blocks=num_blocks,
+        block_size_bytes=block_size_bytes,
+    )
