@@ -53,6 +53,7 @@ def test_connector_without_divergent_hit_support_uses_common_lookup():
             supports_divergent_local_hybrid_hits=False,
         ),
         kv_cache_manager=manager,
+        prefix_replay_tokens=0,
     )
 
     result = Scheduler._get_local_prefix_cache_hit(scheduler, MagicMock())
@@ -75,6 +76,7 @@ def test_capable_connector_uses_divergent_partial_hit_lookup():
             supports_divergent_local_hybrid_hits=True,
         ),
         kv_cache_manager=manager,
+        prefix_replay_tokens=0,
     )
 
     result = Scheduler._get_local_prefix_cache_hit(scheduler, MagicMock())

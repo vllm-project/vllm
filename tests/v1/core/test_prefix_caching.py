@@ -671,7 +671,11 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
         config, KVConnectorRole.SCHEDULER, as_single_stage(manager.kv_cache_config)
     )
     connector.bind_kv_cache_manager(manager)
-    scheduler = SimpleNamespace(connector=connector, kv_cache_manager=manager)
+    scheduler = SimpleNamespace(
+        connector=connector,
+        kv_cache_manager=manager,
+        prefix_replay_tokens=0,
+    )
     resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
     connector.on_new_request(resumed)
 
