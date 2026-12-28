@@ -92,9 +92,8 @@ class IncrementalDetokenizer:
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         return ""
 
-    def add_prompt_tokens(self, prompt_token_ids: list[int]) -> None:
-        """Decode the prompt of a later streaming-input chunk, so the output
-        tokens that follow it are decoded after it. Its text is not output."""
+    def restart_after_prompt(self, prompt_token_ids: list[int]) -> None:
+        """Decode the next output tokens as a continuation of this prompt."""
 
     @classmethod
     def from_new_request(
@@ -218,8 +217,28 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
     def decode_next(self, next_token_id: int) -> str:
         raise NotImplementedError
 
-    def add_prompt_tokens(self, prompt_token_ids: list[int]) -> None:
-        for token_id in prompt_token_ids:
+    def _reset_decode_state(self) -> None:
+        raise NotImplementedError
+
+    def _decode_token(self, token_id: int) -> str:
+        raise NotImplementedError
+
+    def restart_after_prompt(self, prompt_token_ids: list[int]) -> None:
+        # Skip tokens without text, which `DecodeStream` would re-decode at every
+        # step. Start the tail at a token that is not inside a character.
+        tail: list[int] = []
+        for token_id in reversed(prompt_token_ids):
+            if text := self._decode_token(token_id):
+                tail.append(token_id)
+                if (
+                    len(tail) >= INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+                    and "\ufffd" not in text
+                ):
+                    break
+
+        # Step rather than seed, so output can complete a character cut by the prompt.
+        self._reset_decode_state()
+        for token_id in reversed(tail):
             self.decode_next(token_id)
 
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
@@ -298,6 +317,16 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         return token or ""
 
+    def _reset_decode_state(self) -> None:
+        self.stream = tokenizers.decoders.DecodeStream(
+            skip_special_tokens=self.skip_special_tokens
+        )
+
+    def _decode_token(self, token_id: int) -> str:
+        return self.tokenizer.decode(
+            [token_id], skip_special_tokens=self.skip_special_tokens
+        )
+
     def _protected_step(self, next_token_id: int) -> str | None:
         try:
             token = self.stream.step(self.tokenizer, next_token_id)
@@ -318,9 +347,7 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
                 " for request %s, resetting decode stream.",
                 self.request_id,
             )
-            self.stream = tokenizers.decoders.DecodeStream(
-                skip_special_tokens=self.skip_special_tokens
-            )
+            self._reset_decode_state()
             token = self.stream.step(self.tokenizer, next_token_id)
         return token
 
@@ -385,6 +412,18 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
         self.read_offset = read_offset
 
         return decoded_text
+
+    def _reset_decode_state(self) -> None:
+        self.tokens = untracked_list()
+        self.prefix_offset = 0
+        self.read_offset = 0
+
+    def _decode_token(self, token_id: int) -> str:
+        if not 0 <= token_id < len(self.tokenizer):
+            return ""
+        return self.tokenizer.decode(
+            [token_id], skip_special_tokens=self.skip_special_tokens
+        )
 
 
 def check_stop_strings(

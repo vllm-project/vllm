@@ -257,6 +257,7 @@ class RequestState:
         # Output tokens before this offset belong to earlier input chunks.
         self.streaming_output_start = 0
         self._previous_prompt: tuple[str | None, list[int] | None, int] | None = None
+        self._restart_detokenizer = False
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
@@ -284,23 +285,14 @@ class RequestState:
                 *(update.prompt_token_ids or ()),
             ]
         )
+        # Re-sending the dropped token (as Voxtral realtime does) leaves the
+        # context as the detokenizer already has it.
+        self._restart_detokenizer = update.prompt_token_ids != output_token_ids[-1:]
         self.streaming_output_start = len(output_token_ids)
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
         self.is_prefilling = True
-        detokenizer = self.detokenizer
-        if detokenizer is not None and (prompt_token_ids := update.prompt_token_ids):
-            # Decode the next chunk's output after its prompt. The scheduler
-            # drops the last sampled token from the context, so skip it when
-            # the prompt re-sends it (as Voxtral realtime does): the
-            # detokenizer has already decoded it.
-            if (
-                detokenizer.num_output_tokens()
-                and prompt_token_ids[0] == detokenizer.token_ids[-1]
-            ):
-                prompt_token_ids = prompt_token_ids[1:]
-            detokenizer.add_prompt_tokens(prompt_token_ids)
 
     def observe_prefill(self, output: EngineCoreOutput) -> None:
         if self._previous_prompt is not None:
@@ -310,6 +302,9 @@ class RequestState:
                     self._previous_prompt
                 )
                 self.prompt_len = len(self.prompt_token_ids or ())
+            elif self._restart_detokenizer:
+                assert self.detokenizer is not None
+                self.detokenizer.restart_after_prompt(self.prompt_token_ids or [])
             self._previous_prompt = None
 
         stats = output.prefill_stats

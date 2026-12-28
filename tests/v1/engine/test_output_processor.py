@@ -1930,13 +1930,23 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     assert output.outputs[0].finish_reason == str(finish_reason)
 
 
-@pytest.mark.parametrize("resend_last_token", [False, True])
-def test_streaming_input_chunk_text_follows_its_prompt(resend_last_token: bool):
-    """A chunk that hits max_tokens partway through a character ends on a
-    byte token the scheduler then drops from the context. The next chunk's
-    text is decoded after its own prompt, so it must not start with U+FFFD.
-    A prompt that re-sends the dropped token (as Voxtral realtime does) still
-    completes that character."""
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("dropped_chunk", [False, True])
+@pytest.mark.parametrize("next_prompt", ["text", "special", "resend"])
+def test_streaming_input_chunk_text_follows_its_prompt(
+    next_prompt: str,
+    dropped_chunk: bool,
+    fast: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """After a chunk that ends partway through a character, the next chunk's
+    text must not start with U+FFFD, unless its prompt re-sends the dropped token
+    (as Voxtral realtime does), which completes the character. A chunk dropped by
+    the scheduler in between has no effect."""
+    if not fast:
+        monkeypatch.setattr(
+            "vllm.v1.engine.detokenizer.uses_fast_detokenizer", lambda _: False
+        )
     tokenizer = AutoTokenizer.from_pretrained("facebook/opt-125m")
 
     def encode(text: str) -> list[int]:
@@ -1947,47 +1957,37 @@ def test_streaming_input_chunk_text_follows_its_prompt(resend_last_token: bool):
 
     processor = OutputProcessor(tokenizer, collect_stats=False)
     queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id="stream-req")
-    processor.add_request(
-        _make_streaming_input_request("stream-req", encode("Hi"), detokenize=True),
-        None,
-        queue=queue,
-    )
-    processor.process_outputs(
-        [
-            EngineCoreOutput(
-                request_id="stream-req",
-                new_token_ids=encode(" a") + emoji_ids[:1],
-                finish_reason=FinishReason.LENGTH,
-            )
-        ]
-    )
-    output = queue.get_nowait()
-    assert isinstance(output, RequestOutput)
-    assert output.outputs[0].text == " a"
 
-    if resend_last_token:
-        prompt_ids, new_token_ids, expected_text = emoji_ids[:1], emoji_ids[1:], "😀"
-    else:
-        prompt_ids, new_token_ids, expected_text = (
-            encode(" there"),
-            encode(" ok"),
-            " ok",
+    def run_chunk(prompt_ids: list[int], new_token_ids: list[int]) -> str:
+        processor.add_request(
+            _make_streaming_input_request("stream-req", prompt_ids, detokenize=True),
+            None,
+            queue=queue,
         )
-    processor.add_request(
-        _make_streaming_input_request("stream-req", prompt_ids, detokenize=True), None
-    )
-    processor.process_outputs(
-        [
-            EngineCoreOutput(
-                request_id="stream-req",
-                new_token_ids=new_token_ids,
-                finish_reason=FinishReason.LENGTH,
-            )
-        ]
-    )
-    output = queue.get_nowait()
-    assert isinstance(output, RequestOutput)
-    assert output.outputs[0].text == expected_text
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+        output = queue.get_nowait()
+        assert isinstance(output, RequestOutput)
+        return output.outputs[0].text
+
+    assert run_chunk(encode("Hi"), encode(" a") + emoji_ids[:1]) == " a"
+    if dropped_chunk:
+        assert run_chunk(encode(" dropped"), []) == ""
+
+    if next_prompt == "resend":
+        assert run_chunk(emoji_ids[:1], emoji_ids[1:]) == "😀"
+    else:
+        prompt_ids = (
+            encode(" there") if next_prompt == "text" else [tokenizer.eos_token_id] * 4
+        )
+        assert run_chunk(prompt_ids, encode(" ok")) == " ok"
 
 
 @pytest.mark.parametrize("runner", ["generate", "pooling"])
