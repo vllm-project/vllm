@@ -6,7 +6,7 @@ from __future__ import annotations
 import functools
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -16,10 +16,8 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
     TieringOffloadingMetrics,
+    TransferJob,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
 
 TierLabel = tuple[str]
 PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
@@ -27,7 +25,7 @@ PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
 
 class _JobMetadataLike(Protocol):
     @property
-    def transfer_job(self) -> TieringTransferJob: ...
+    def transfer_job(self) -> TransferJob: ...
 
     @property
     def tier_idx(self) -> int: ...

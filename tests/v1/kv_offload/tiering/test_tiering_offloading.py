@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
+from functools import partial
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config, positions_for
+from tests.v1.kv_offload.tiering.fs.utils import run_in_background
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -5244,16 +5246,15 @@ class TestTieringOffloadingManagerWithFsTier:
         manager.on_schedule_end(ctx)  # flush pending lookups to thread pool
         for tier in fs_tiers:
             pool = tier._pool
-            with pool._idle:
-                if pool._idle.wait_for(lambda: pool._inflight_jobs == 0, timeout=5):  # noqa: B023
-                    continue
-            # Teardown must not join a worker that failed to finish.
-            self.exit_on_failure = True
-            pool.shutdown(wait=False)
-            pytest.fail(
-                f"FS tier {tier.file_mapper.base_path} still had "
-                f" in-flight jobs after 5s"
-            )
+            try:
+                run_in_background(pool.wait_idle).result(timeout=5)
+            except TimeoutError:
+                self.exit_on_failure = True
+                run_in_background(partial(pool.shutdown, wait=False))
+                pytest.fail(
+                    f"FS tier {tier.file_mapper.base_path} still had in-flight jobs "
+                    "after 5s"
+                )
 
     @staticmethod
     def _write_keys_to_fs(fs_tier: FileSystemTierManager, keys) -> None:
@@ -5270,28 +5271,18 @@ class TestTieringOffloadingManagerWithFsTier:
     def _gate_fs_load_materialization(
         fs_tier, monkeypatch
     ) -> Generator[tuple[threading.Event, threading.Event]]:
-        """Hold back every task of the fs tier's next load job: each task
-        waits on the gate before running, so the job is in flight
-        (wait_idle() blocks on it) while load_task has not reached
-        materialize() yet. The second event is set once a worker has entered
-        a gated task. The gate opens on exit or when the first event is set."""
+        """Hold back load materialization"""
         load_gate = threading.Event()
         worker_entered = threading.Event()
-        real_enqueue_load = fs_tier._pool.enqueue_load
+        real_materialize = fs_tier._materialize_under_lock
 
-        def gated_enqueue_load(job_id, n_tasks, tasks):
-            def with_gate(task):
-                def run() -> None:
-                    worker_entered.set()
-                    load_gate.wait()
-                    task()
-
-                return run
-
-            real_enqueue_load(job_id, n_tasks, [with_gate(t) for t in tasks])
+        def gated_materialize(transfer_job):
+            worker_entered.set()
+            load_gate.wait()
+            return real_materialize(transfer_job)
 
         with monkeypatch.context() as patcher:
-            patcher.setattr(fs_tier._pool, "enqueue_load", gated_enqueue_load)
+            patcher.setattr(fs_tier, "_materialize_under_lock", gated_materialize)
             try:
                 yield load_gate, worker_entered
             finally:

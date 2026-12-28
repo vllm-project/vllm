@@ -189,9 +189,6 @@ class TieringTransferJob(TransferJob):
             assert len(chunk_ids) == len(keys), "Mismatch between chunk IDs and keys"
             self._keys_chunks = (keys, chunk_ids)
 
-    def is_materialized(self) -> bool:
-        return self._keys_chunks is not None
-
     def maybe_cancel(self) -> bool:
         """Cancel if not already materialized. Cancellation denies job
         materialization. Run under manager lock.
@@ -201,6 +198,11 @@ class TieringTransferJob(TransferJob):
         self._is_cancelled = True
         return True
 
+    @property
+    def is_cancelled(self) -> bool:
+        return self._is_cancelled
+
+    @override
     def materialize(self) -> bool:
         if not self.is_promotion:
             # Store and serve jobs materialize at construction
@@ -220,9 +222,9 @@ class TieringTransferJob(TransferJob):
         self._keys_chunks = alloc
         return True
 
-    @property
-    def is_cancelled(self) -> bool:
-        return self._is_cancelled
+    @override
+    def is_materialized(self) -> bool:
+        return self._keys_chunks is not None
 
     @property
     def is_pending_alloc(self) -> bool:
@@ -234,12 +236,14 @@ class TieringTransferJob(TransferJob):
         )
 
     @property
+    @override
     def keys(self) -> Collection[OffloadKey]:
         if self._keys_chunks is None:
             raise ValueError("TransferJob not materialized; call materialize() first")
         return self._keys_chunks[0]
 
     @property
+    @override
     def chunk_ids(self) -> np.ndarray:
         if self._keys_chunks is None:
             raise ValueError("TransferJob not materialized; call materialize() first")
