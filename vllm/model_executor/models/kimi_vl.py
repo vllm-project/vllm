@@ -44,7 +44,8 @@
 
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from functools import cached_property
+from itertools import count
 from typing import Annotated, Any, Literal
 
 import torch
@@ -72,6 +73,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import (
     ImageEmbeddingItems,
     ImageProcessorItems,
+    ImageSize,
     MultiModalDataItems,
 )
 from vllm.multimodal.processing import (
@@ -89,12 +91,56 @@ from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
 from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 from .vision import is_vit_use_data_parallel, run_dp_sharded_mrope_vision_model
 
+_DEFAULT_DUMMY_SIZE = ImageSize(1024, 1024)
+# The HF image processor rejects grids with 512 or more patches on either axis.
+_MAX_PATCHES_PER_SIDE = 511
 
-# For dummy input only
-@dataclass
-class MaxImageTokenMeta:
-    width: int = 1024
-    height: int = 1024
+
+def _find_resized_image_size(
+    min_width: int,
+    min_height: int,
+    max_width: int,
+    max_height: int,
+    patch: int,
+    limit: int,
+) -> ImageSize | None:
+    """Find an input whose resized dimensions fit the requested pixel ranges."""
+    for transpose in (False, True):
+        if transpose:
+            min_width, min_height = min_height, min_width
+            max_width, max_height = max_height, max_width
+
+        # Treat height as the shorter axis in patches. At each height patch
+        # count, the largest resized area occurs when both counts are equal.
+        for height_patches in count(1):
+            largest_height = (height_patches + 1) * patch - 1
+            if min_height * min_width * height_patches**2 > limit * largest_height**2:
+                break
+
+            # More width patches increase the resized width and decrease the
+            # resized height. Bound the count by the height needed and the
+            # width supported by the positional embeddings.
+            width_patches = min(
+                limit * largest_height**2 // (height_patches * min_height**2),
+                ((max_width + 1) ** 2 * height_patches - 1) // (limit * patch**2),
+            )
+            area = height_patches * width_patches
+            if width_patches < height_patches or area <= limit:
+                continue
+
+            scale = math.sqrt(limit / area)
+            height = max(height_patches * patch, math.ceil(min_height / scale))
+            width = max(width_patches * patch, math.ceil(min_width / scale))
+            if (
+                height <= largest_height
+                and width < (width_patches + 1) * patch
+                and min_height <= int(height * scale) <= max_height
+                and min_width <= int(width * scale) <= max_width
+            ):
+                return (
+                    ImageSize(height, width) if transpose else ImageSize(width, height)
+                )
+    return None
 
 
 class KimiVLMultiModalProjector(nn.Module):
@@ -165,6 +211,42 @@ class KimiVLProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None}
 
+    @cached_property
+    def largest_image_size(self) -> ImageSize:
+        processor = self.get_hf_processor().image_processor
+        if not processor.pad_input:
+            return _DEFAULT_DUMMY_SIZE
+
+        patch = processor.patch_size
+        patch_limit = processor.in_token_limit
+        kernel_height, kernel_width = processor.merge_kernel_size
+        max_rows = _MAX_PATCHES_PER_SIDE // kernel_height
+        max_cols = _MAX_PATCHES_PER_SIDE // kernel_width
+        merge_height = kernel_height * patch
+        merge_width = kernel_width * patch
+        max_height, max_width = max_rows * merge_height, max_cols * merge_width
+
+        # Resize counts only complete patches. Each resized side can therefore
+        # exceed its share of the patch budget by at most patch - 1 pixels.
+        candidates = []
+        for rows in range(1, max_rows + 1):
+            height = (rows - 1) * merge_height + 1
+            for cols in range(1, max_cols + 1):
+                width = (cols - 1) * merge_width + 1
+                patch_area = max(0, height - patch + 1) * max(0, width - patch + 1)
+                if patch_area <= patch_limit * patch**2:
+                    candidates.append((rows * cols, width, height))
+
+        for _, width, height in sorted(candidates, reverse=True):
+            if (width // patch) * (height // patch) <= patch_limit:
+                return ImageSize(width, height)
+            size = _find_resized_image_size(
+                width, height, max_width, max_height, patch, patch_limit
+            )
+            if size is not None:
+                return size
+        return _DEFAULT_DUMMY_SIZE
+
     def get_num_image_tokens(
         self,
         *,
@@ -222,12 +304,18 @@ class KimiVLDummyInputsBuilder(BaseDummyInputsBuilder[KimiVLProcessingInfo]):
         mm_counts: Mapping[str, int],
         mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
+        num_images = mm_counts.get("image", 0)
+        overrides = mm_options.get("image")
+        size = _DEFAULT_DUMMY_SIZE
+        # Preserve the existing canvas for explicit profiling dimensions.
+        if num_images and not (overrides and (overrides.width or overrides.height)):
+            size = self.info.largest_image_size
         return {
             "image": self._get_dummy_images(
-                width=MaxImageTokenMeta.width,
-                height=MaxImageTokenMeta.height,
-                num_images=mm_counts.get("image", 0),
-                overrides=mm_options.get("image"),
+                width=size.width,
+                height=size.height,
+                num_images=num_images,
+                overrides=overrides,
             )
         }
 
