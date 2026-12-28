@@ -40,8 +40,17 @@ from vllm.v1.request import Request, RequestStatus
 logger = init_logger(__name__)
 
 
+class BlockAllocation(NamedTuple):
+    request_id: str
+    num_tokens: int
+    new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    total_computed_tokens: int
+    num_local_computed_tokens: int
+    num_tokens_main_model: int
+
+
 _FinishReservation = Callable[[bool], None]
-_ReserveBlocks = Callable[[Request, bool, int], _FinishReservation | None]
+_ReserveBlocks = Callable[[BlockAllocation, bool, int], _FinishReservation | None]
 
 
 @dataclass
@@ -756,12 +765,11 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            full_slot_tokens = min(
-                full_num_tokens + num_decode_step_tokens, self.max_model_len
-            )
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
-                num_tokens=full_slot_tokens,
+                num_tokens=min(
+                    full_num_tokens + num_decode_step_tokens, self.max_model_len
+                ),
                 new_computed_blocks=new_computed_block_list,
                 num_encoder_tokens=num_encoder_tokens,
                 total_computed_tokens=total_computed_tokens,
@@ -833,12 +841,20 @@ class KVCacheManager:
 
         finish = None
         if self.reserve_block_capacity is not None:
-            reserve_end = full_slot_tokens if full_sequence_must_fit else 0
-            if num_external_computed_tokens and not full_sequence_must_fit:
-                reserve_end = min(
-                    total_computed_tokens + num_decode_step_tokens, self.max_model_len
-                )
-            finish = self.reserve_block_capacity(request, deficit > 0, reserve_end)
+            end = full_num_tokens if full_sequence_must_fit else total_computed_tokens
+            reserve_end = 0
+            if full_sequence_must_fit or num_external_computed_tokens:
+                reserve_end = min(end + num_decode_step_tokens, self.max_model_len)
+            allocation = BlockAllocation(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+            )
+            finish = self.reserve_block_capacity(allocation, deficit > 0, reserve_end)
             if finish is None:
                 return None
         new_blocks = None

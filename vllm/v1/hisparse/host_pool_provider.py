@@ -4,6 +4,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from enum import Enum, auto
 from itertools import islice
 from math import isfinite
@@ -15,7 +16,6 @@ import numpy as np
 import torch
 
 from vllm.config.kv_transfer import get_hisparse_host_pool_config
-from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
-logger = init_logger(__name__)
 _DEFAULT_CALL_TIMEOUT_S = 0.010
 
 
@@ -34,6 +33,20 @@ class HostPoolReservation(Enum):
     MAPPED = auto()
     NO_CAPACITY = auto()
     RETRY = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class PartialReservation:
+    """Worker-confirmed subset of a batch limited by physical capacity."""
+
+    mapped_block_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BusyBlocks:
+    """IDs in this attempt that cannot yet be rebound safely."""
+
+    block_ids: tuple[int, ...]
 
 
 class HostPoolFailure(Enum):
@@ -47,8 +60,8 @@ class SchedulerHostPoolProvider(Protocol):
 
     Scope bindings to (engine incarnation, logical ID, generation).
     Never share a session across engine restarts, including after a crash.
-    Each scheduler call must finish by its absolute local monotonic deadline,
-    including internal retries. Reject initialization if this cannot be met.
+    Reserve and abort must finish by their local monotonic deadlines,
+    including retries. Reject initialization if this cannot be met.
     The provider owns physical accounting, rollback and late RPC reconciliation.
     A crashed session must remain isolated until the backend can prove that
     its mappings have no outstanding users. The scheduler endpoint may supply
@@ -60,8 +73,18 @@ class SchedulerHostPoolProvider(Protocol):
 
     def reserve_blocks(
         self, block_ids: tuple[int, ...], generation: int, deadline: float
-    ) -> HostPoolReservation:
-        """Map atomically, including worker acknowledgement across processes."""
+    ) -> HostPoolReservation | PartialReservation | BusyBlocks:
+        """Return MAPPED once the worker can access every requested layer.
+
+        If local accounting rules out a grant, return NO_CAPACITY without
+        an RPC. Handle the matching abort locally when no allocation was
+        made and no late grant is possible.
+
+        On capacity pressure, return NO_CAPACITY or a nonempty strict subset
+        of confirmed IDs. No omitted ID may become mapped later. Return
+        BusyBlocks for known conflicts with an earlier generation or RETRY
+        to defer the whole attempt without identifying individual IDs.
+        """
         ...
 
     def abort_reservation(
@@ -70,10 +93,13 @@ class SchedulerHostPoolProvider(Protocol):
         """Cancel even late grants for this attempt. Quarantine possibly live pages."""
         ...
 
-    def release_blocks(
-        self, block_bindings: tuple[tuple[int, int], ...], *, deadline: float
-    ) -> None:
-        """Acknowledge all pairs idempotently or raise TimeoutError if uncertain."""
+    def release_blocks(self, block_bindings: tuple[tuple[int, int], ...]) -> None:
+        """Accept all (block ID, generation) pairs locally or raise.
+
+        IDs can be reserved again immediately. The provider owns reclamation
+        and retries, even while the engine is idle. A late release must never
+        affect a newer mapping. Do not wait for remote cleanup here.
+        """
         ...
 
     def close(self) -> None:
@@ -201,13 +227,9 @@ class ProviderHostBlockPool(SharedEventQueueBlockPool):
         self._closed = False
         self._generation = randbits(62)
         self._session_failed = False
-        self._under_memory_pressure = False
-        # Insertion order lets a retry find idle mappings without scanning free slots.
+        # Find idle mappings in eviction order without scanning unmapped slots.
         self._idle_cached: dict[int, None] = {}
         self._block_generations: dict[int, int] = {}
-        self._pending_releases: list[tuple[int, int]] = []
-        self._retry_releases: tuple[tuple[int, int], ...] = ()
-        self.num_quarantined_blocks = 0
 
     def close(self) -> None:
         if not self._closed:
@@ -227,49 +249,60 @@ class ProviderHostBlockPool(SharedEventQueueBlockPool):
         num_blocks_needed = max(0, num_blocks_to_reserve - len(reserved_blocks))
         if not (num_blocks_needed or num_blocks_to_allocate or new_computed_blocks):
             return None
-        skip = {b.block_id for b in new_computed_blocks if not b.ref_cnt}
-        # On a retry, recycle local LRU victims before asking the external
-        # pool for more pages. Never reorder the queue on a failed grant.
-        victims: list[KVCacheBlock] = []
-        if self._under_memory_pressure and num_blocks_needed:
-            for i in self._idle_cached:
-                if i not in skip:
-                    victims.append(self.blocks[i])
-                    skip.add(i)
-                    if len(victims) == num_blocks_needed:
-                        break
-        # Victims already have mappings.
-        remaining = num_blocks_needed - len(victims)
+        free_blocks = self.get_num_free_blocks()
+        if num_blocks_needed > free_blocks:
+            return HostPoolFailure.LOCAL_SLOT_LIMIT
+        skip: set[int] = {
+            b.block_id
+            for b in new_computed_blocks
+            if b.pool is self._weak_self and b.prev_free_block is not None
+        }
+        if num_blocks_needed > free_blocks - len(skip):
+            return HostPoolFailure.LOCAL_SLOT_LIMIT
         candidates = (
             b.block_id
             for b in self.free_block_queue.iter_blocks_after(None)
             if b.block_id not in skip
         )
-        block_ids = tuple(islice(candidates, remaining))
-        if len(block_ids) != remaining:
-            return HostPoolFailure.LOCAL_SLOT_LIMIT
-        new_block_ids = tuple(i for i in block_ids if i not in self._block_generations)
-        if new_block_ids and (failure := self._map_blocks(new_block_ids)) is not None:
-            return failure
+        block_ids = tuple(islice(candidates, num_blocks_needed))
+
+        unmapped = tuple(i for i in block_ids if i not in self._block_generations)
+        mapped = self._map_blocks(unmapped)
+        victims = []
+        if mapped is not None and len(mapped) < len(unmapped):
+            # Neither prefix hits nor cached blocks already in the plan are spare.
+            skip.update(block_ids)
+            idle = (i for i in self._idle_cached if i not in skip)
+            victims = list(islice(idle, len(unmapped) - len(mapped)))
+            if not mapped and 0 < len(victims) < len(unmapped):
+                # An all-or-nothing provider can try the smaller batch once.
+                mapped = self._map_blocks(unmapped[: -len(victims)])
+
+        if mapped is None:
+            return HostPoolFailure.RETRY
+        if len(mapped) + len(victims) < len(unmapped):
+            if mapped:
+                self._abort(may_be_live=False)
+            return HostPoolFailure.SHARED_CAPACITY
 
         try:
-            if new_block_ids:
-                self._block_generations.update(
-                    dict.fromkeys(new_block_ids, self._generation)
-                )
-            if num_blocks_needed:
-                self._under_memory_pressure = False
             if victims:
-                for block in victims:
+                # A grant can have holes. Reorder only after the whole request fits.
+                omitted = set(unmapped).difference(mapped)
+                selected = [self.blocks[i] for i in block_ids if i not in omitted]
+                selected.extend(self.blocks[i] for i in victims)
+                for block in selected:
                     self.free_block_queue.remove(block)
-                self.free_block_queue.prepend_n(victims)
+                self.free_block_queue.prepend_n(selected)
+            if mapped:
+                self._block_generations.update(dict.fromkeys(mapped, self._generation))
             if reserved_blocks and num_blocks_to_allocate:
                 # Return just the current chunk to the front of the queue.
                 super().free_blocks(reserved_blocks[-num_blocks_to_allocate:])
                 del reserved_blocks[-num_blocks_to_allocate:]
-            return new_block_ids
+            return mapped
         except BaseException:
-            self.abort_allocation(new_block_ids)
+            self.abort_allocation(mapped)
             raise
 
     def abort_allocation(self, new_block_ids: tuple[int, ...] | None) -> None:
@@ -293,28 +326,55 @@ class ProviderHostBlockPool(SharedEventQueueBlockPool):
             self._session_failed = True
             raise
 
-    def _map_blocks(self, block_ids: tuple[int, ...]) -> HostPoolFailure | None:
+    def _map_blocks(self, block_ids: tuple[int, ...]) -> tuple[int, ...] | None:
+        """Return confirmed IDs, () on capacity refusal, or None to retry."""
+        if not block_ids:
+            return ()
         self._generation += 1
         deadline = monotonic() + self._timeout
         try:
             result = self.provider.reserve_blocks(block_ids, self._generation, deadline)
+            if monotonic() > deadline:
+                result = HostPoolReservation.RETRY
+            if result is HostPoolReservation.MAPPED:
+                return block_ids
+            if isinstance(result, (PartialReservation, BusyBlocks)):
+                ids = (
+                    result.mapped_block_ids
+                    if isinstance(result, PartialReservation)
+                    else result.block_ids
+                )
+                if (
+                    not isinstance(ids, tuple)
+                    or not ids
+                    or (
+                        isinstance(result, PartialReservation)
+                        and len(ids) == len(block_ids)
+                    )
+                    or any(type(i) is not int for i in ids)
+                    or len(set(ids).intersection(block_ids)) != len(ids)
+                ):
+                    raise ValueError("Invalid partial or busy host block IDs")
+                if isinstance(result, PartialReservation):
+                    return ids
         except TimeoutError:
             result = HostPoolReservation.RETRY
         except BaseException:
             self._abort(may_be_live=False)
             raise
 
-        if monotonic() > deadline:
-            result = HostPoolReservation.RETRY
-        if result is HostPoolReservation.MAPPED:
-            return None
-
         self._abort(may_be_live=False)
+        if isinstance(result, BusyBlocks):
+            # A busy ID must yield even to an idle cached mapping.
+            queue = self.free_block_queue
+            for i in result.block_ids:
+                queue.remove(self.blocks[i])
+                queue.append(self.blocks[i])
+            return None
         if result is HostPoolReservation.RETRY:
-            return HostPoolFailure.RETRY
+            return None
         if result is HostPoolReservation.NO_CAPACITY:
-            self._under_memory_pressure = True
-            return HostPoolFailure.SHARED_CAPACITY
+            return ()
         raise RuntimeError(f"Invalid host pool reservation response: {result!r}")
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
@@ -332,84 +392,49 @@ class ProviderHostBlockPool(SharedEventQueueBlockPool):
         for block in blocks:
             self._idle_cached.pop(block.block_id, None)
 
-    def _retire_block(self, block: KVCacheBlock) -> None:
-        i = block.block_id
-        if block.is_null or block.ref_cnt or i not in self._block_generations:
+    def _release_unused_mappings(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Hand off retired mappings without changing the native free queue."""
+        if self._closed or self._session_failed:
             return
-        if block.block_hash is not None:
-            self._idle_cached[i] = None
-        else:
+
+        bindings = []
+        for block in blocks:
+            i = block.block_id
+            # Native free_blocks forwards foreign blocks with overlapping IDs.
+            if (
+                block.ref_cnt
+                or i not in self._block_generations
+                or block is not self.blocks[i]
+            ):
+                continue
+            if block.block_hash is not None:
+                self._idle_cached[i] = None
+                continue
             self._idle_cached.pop(i, None)
-            self.free_block_queue.remove(block)
-            self._pending_releases.append((i, self._block_generations.pop(i)))
+            bindings.append((i, self._block_generations.pop(i)))
+
+        if not bindings:
+            return
+        try:
+            self.provider.release_blocks(tuple(bindings))
+        except BaseException:
+            # Logical IDs are already free. Do not admit another generation.
+            self._session_failed = True
+            raise
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         blocks = list(ordered_blocks)
         super().free_blocks(blocks)
-        for block in blocks:
-            self._retire_block(block)
+        self._release_unused_mappings(blocks)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         super().evict_blocks(block_ids)
-        for block_id in block_ids:
-            self._retire_block(self.blocks[block_id])
-
-    def _get_num_used_blocks(self) -> int:
-        # Retired slots have no references but cannot rejoin the free queue yet.
-        return super()._get_num_used_blocks() - (
-            len(self._pending_releases)
-            + len(self._retry_releases)
-            + self.num_quarantined_blocks
-        )
+        self._release_unused_mappings(self.blocks[i] for i in block_ids)
 
     def reset_prefix_cache(self) -> bool:
         if not super().reset_prefix_cache():
             return False
-        for block_id in list(self._block_generations):
-            self._retire_block(self.blocks[block_id])
-        return True
-
-    def has_pending_block_frees(self) -> bool:
-        return not (self._closed or self._session_failed) and bool(
-            self._pending_releases or self._retry_releases
+        self._release_unused_mappings(
+            self.blocks[i] for i in list(self._block_generations)
         )
-
-    def _reclaim_budget(self) -> int:
-        if not self._idle_cached or self._closed or self._session_failed:
-            return 0
-        budget = getattr(self.provider, "reclaim_budget", 0)
-        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
-            raise ValueError("Host pool reclaim_budget must be a nonnegative integer")
-        return min(budget, len(self._idle_cached))
-
-    def has_pending_work(self) -> bool:
-        return self.has_pending_block_frees()
-
-    def flush_releases(self) -> None:
-        """Release one batch of unreferenced slots, including on idle steps."""
-        if not self.has_pending_block_frees():
-            return
-        bindings = self._retry_releases
-        if not bindings:
-            bindings = tuple(self._pending_releases)
-            self._pending_releases.clear()
-        try:
-            self.provider.release_blocks(bindings, deadline=monotonic() + self._timeout)
-        except TimeoutError:
-            if not self._retry_releases:
-                # A lost reply must be retried with exactly the original generations.
-                self._retry_releases = bindings
-                logger.warning(
-                    "HiSparse release timed out, retrying %d blocks", len(bindings)
-                )
-                return
-            self.num_quarantined_blocks += len(bindings)
-            logger.error(
-                "HiSparse release timed out twice, quarantined %d blocks", len(bindings)
-            )
-        except BaseException:
-            self._session_failed = True
-            raise
-        else:
-            self.free_block_queue.prepend_n([self.blocks[i] for i, _ in bindings])
-        self._retry_releases = ()
+        return True

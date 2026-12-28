@@ -189,8 +189,6 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
-        if (pool := self.coordinator.provider_block_pool) is not None:
-            pool.flush_releases()
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
