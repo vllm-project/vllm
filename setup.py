@@ -1558,9 +1558,8 @@ if _is_cuda() or _is_hip():
     # copying the relevant .py files from the source repository.
     ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
 
-if not _is_xpu():
-    ext_modules.append(CMakeExtension(name="vllm.spinloop"))
-    ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
+ext_modules.append(CMakeExtension(name="vllm.spinloop"))
+ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
 
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))

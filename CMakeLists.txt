@@ -112,7 +112,10 @@ endif()
 # so there is no need to do this explicitly with check_language/enable_language,
 # etc.
 #
-find_package(Torch REQUIRED)
+# XPU only builds NO_TORCH extensions; Torch's XPU CMake config needs SYCL.
+if (NOT VLLM_TARGET_DEVICE STREQUAL "xpu")
+  find_package(Torch REQUIRED)
+endif()
 
 #
 # spinloop extension (pure CXX; must stay above the non-CUDA device branch so
