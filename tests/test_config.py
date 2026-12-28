@@ -2839,6 +2839,35 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
     assert config.parallel_config.all2all_backend == "passthrough"
 
 
+def test_draft_moe_backend_leaving_moe_ep_uses_allgather_reducescatter(hgx_host):
+    """A draft on a regular MoE backend cannot use the MoE-EP target's
+    `passthrough`, so it gets AG/RS while the target keeps `passthrough`."""
+    model_config = ModelConfig(_MOE_MODEL)
+    parallel_config = _parallel_config(
+        enable_expert_parallel=True, data_parallel_size=8, data_parallel_size_local=8
+    )
+    speculative_config = SpeculativeConfig(
+        method="draft_model",
+        model=_MOE_MODEL,
+        num_speculative_tokens=1,
+        moe_backend="triton",
+        target_model_config=model_config,
+        target_parallel_config=parallel_config,
+    )
+    config = VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        kernel_config=KernelConfig(moe_backend="flashinfer_moe_ep_cutedsl"),
+        speculative_config=speculative_config,
+    )
+
+    draft_config = speculative_config.apply_draft_overrides(config)
+
+    assert draft_config.kernel_config.moe_backend == "triton"
+    assert draft_config.parallel_config.all2all_backend == "allgather_reducescatter"
+    assert config.parallel_config.all2all_backend == "passthrough"
+
+
 def test_all2all_timeout_rejected_by_unsupported_backend():
     """A backend without a configurable GPU timeout must reject the flag."""
     with pytest.raises(
@@ -4793,6 +4822,39 @@ def test_generation_config_loading():
     )
 
     assert model_config.get_diff_sampling_param() == override_generation_config
+
+    # `default_max_new_tokens` is the default, not the `max_new_tokens` cap.
+    model_config = ModelConfig(
+        model_id,
+        generation_config="vllm",
+        override_generation_config={
+            "default_max_new_tokens": 8,
+            "max_new_tokens": 64,
+        },
+    )
+    assert model_config.get_diff_sampling_param() == {"max_tokens": 8}
+
+
+@pytest.mark.parametrize(
+    "generation_config, value", [("vllm", 0), ("vllm", "8"), ("/a/folder", 8)]
+)
+def test_default_max_new_tokens_rejected(generation_config, value):
+    with pytest.raises(ValidationError, match="default_max_new_tokens"):
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config=generation_config,
+            override_generation_config={"default_max_new_tokens": value},
+        )
+
+
+def test_override_generation_config_warns_on_unsupported_keys():
+    with patch("vllm.config.model.logger.warning_once") as warning:
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config="vllm",
+            override_generation_config={"temperature": 0.5, "default_max_tokens": 8},
+        )
+    assert "default_max_tokens" in [c.args[1] for c in warning.mock_calls]
 
 
 @pytest.mark.parametrize(
