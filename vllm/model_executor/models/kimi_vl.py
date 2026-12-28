@@ -44,7 +44,6 @@
 
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 import torch
@@ -72,6 +71,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.parse import (
     ImageEmbeddingItems,
     ImageProcessorItems,
+    ImageSize,
     MultiModalDataItems,
 )
 from vllm.multimodal.processing import (
@@ -83,18 +83,15 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_vl import KimiVLConfig, MoonViTConfig
+from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
 
 from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 from .vision import is_vit_use_data_parallel, run_dp_sharded_mrope_vision_model
 
-
-# For dummy input only
-@dataclass
-class MaxImageTokenMeta:
-    width: int = 1024
-    height: int = 1024
+# MoonViT's 512 x 512 rotary embeddings and the processor's strict side limit.
+_MAX_POS_EMB_PATCHES = 512
 
 
 class KimiVLMultiModalProjector(nn.Module):
@@ -158,6 +155,25 @@ class KimiVLImagePixelInputs(TensorSchema):
 KimiVLImageInputs = KimiVLImagePixelInputs
 
 
+def _get_kimi_vl_image_grid_and_tokens(
+    width: int,
+    height: int,
+    patch_size: int,
+    kernel_height: int,
+    kernel_width: int,
+    in_token_limit: int,
+) -> tuple[int, int, int]:
+    """Return the merged token count and padded patch grid dimensions."""
+    patches = (width // patch_size) * (height // patch_size)
+    if patches > in_token_limit:
+        scale = math.sqrt(in_token_limit / patches)
+        width, height = int(width * scale), int(height * scale)
+
+    rows = cdiv(height, kernel_height * patch_size)
+    cols = cdiv(width, kernel_width * patch_size)
+    return rows * cols, rows * kernel_height, cols * kernel_width
+
+
 class KimiVLProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self):
         return self.ctx.get_hf_config(KimiVLConfig)
@@ -171,36 +187,66 @@ class KimiVLProcessingInfo(BaseProcessingInfo):
         image_width: int,
         image_height: int,
     ) -> int:
-        hf_processor = self.get_hf_processor()
-        patch_size = hf_processor.image_processor.patch_size
-        kernel_size = hf_processor.image_processor.merge_kernel_size
-        in_token_limit = hf_processor.image_processor.in_token_limit
+        processor = self.get_hf_processor().image_processor
+        kernel = processor.merge_kernel_size
         height = image_height
         width = image_width
         assert isinstance(height, int), f"height must be int, current height {height}"
         assert isinstance(width, int), f"width must be int, current width {width}"
-        assert kernel_size is not None, "kernel_size must be specified"
+        assert kernel is not None, "kernel_size must be specified"
+        return _get_kimi_vl_image_grid_and_tokens(
+            width, height, processor.patch_size, *kernel, processor.in_token_limit
+        )[0]
 
-        if (width // patch_size) * (height // patch_size) > in_token_limit:
-            scale = math.sqrt(
-                in_token_limit / ((width // patch_size) * (height // patch_size))
-            )
-            new_w, new_h = int(width * scale), int(height * scale)
-            width, height = new_w, new_h
+    def get_image_size_with_most_features(self) -> ImageSize:
+        processor = self.get_hf_processor().image_processor
+        patch = processor.patch_size
+        limit = processor.in_token_limit
+        kernel = processor.merge_kernel_size
+        assert kernel is not None, "kernel_size must be specified"
+        kh, kw = kernel
+        max_p = _MAX_POS_EMB_PATCHES - 1
+        best_tokens = 0
+        best_size = ImageSize(width=patch, height=patch)
 
-        kernel_height, kernel_width = kernel_size
+        # Search with the shorter side first. Only asymmetric kernels need
+        # both orientations. Within a floored patch bucket the scale is fixed,
+        # so its largest pixel dimensions maximize the padded grid.
+        orientations = [(kh, kw)]
+        if kh != kw:
+            orientations.append((kw, kh))
+        for short, long in orientations:
+            max_unscaled_width = max_p // long * long - 1
+            for ph in range(1, max_p + 1):
+                # Before rounding, the scaled patch area is at most limit.
+                # Each side gains <1 fractional patch plus <1 merge block.
+                # Bound the extra area using the largest remaining aspect ratio.
+                max_area = (
+                    limit
+                    + (short + 1) * math.sqrt(limit * max_p / ph)
+                    + (long + 1) * math.sqrt(limit)
+                    + (short + 1) * (long + 1)
+                )
+                if max_area <= best_tokens * kh * kw:
+                    break
 
-        pad_height = (
-            kernel_height * patch_size - height % (kernel_height * patch_size)
-        ) % (kernel_height * patch_size)
-        pad_width = (
-            kernel_width * patch_size - width % (kernel_width * patch_size)
-        ) % (kernel_width * patch_size)
+                height = (ph + 1) * patch - 1
+                # Smaller unscaled widths cannot improve the token count.
+                start = min(limit // ph, max_unscaled_width)
+                for pw in range(max(ph, start), max_p + 1):
+                    width = (pw + 1) * patch - 1
+                    tokens, grid_h, grid_w = _get_kimi_vl_image_grid_and_tokens(
+                        width, height, patch, short, long, limit
+                    )
+                    if tokens > best_tokens and max(grid_h, grid_w) <= max_p:
+                        best_tokens = tokens
+                        best_size = (
+                            ImageSize(width=width, height=height)
+                            if short == kh
+                            else ImageSize(width=height, height=width)
+                        )
 
-        # Calculate new dimensions after padding and patching
-        token_height = (height + pad_height) // (kernel_size[0] * patch_size)
-        token_width = (width + pad_width) // (kernel_size[1] * patch_size)
-        return int(token_height * token_width)
+        return best_size
 
     @property
     def image_token_id(self) -> int:
@@ -222,10 +268,11 @@ class KimiVLDummyInputsBuilder(BaseDummyInputsBuilder[KimiVLProcessingInfo]):
         mm_counts: Mapping[str, int],
         mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
+        target_width, target_height = self.info.get_image_size_with_most_features()
         return {
             "image": self._get_dummy_images(
-                width=MaxImageTokenMeta.width,
-                height=MaxImageTokenMeta.height,
+                width=target_width,
+                height=target_height,
                 num_images=mm_counts.get("image", 0),
                 overrides=mm_options.get("image"),
             )
