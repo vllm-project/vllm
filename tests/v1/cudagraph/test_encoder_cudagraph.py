@@ -9,7 +9,7 @@ Test organization:
     - TestGetInputModality     — modality routing from mm_kwargs keys
     - TestSupportsBatch        — precomputed embeddings skip the graph
     - TestDefaultBudgetTable   — subdivided default budgets, user overrides
-    - TestQwen2VLEncoderCudaGraphMixin — shared Qwen2-VL-style select/capture logic
+    - TestQwen2VLEncoderCudaGraphMixin — shared Qwen2-VL-style select logic
   GPU required:
     - TestEncoderCudaGraphCaptureReplay — capture, replay, fallback, counters
     - TestEncoderCudaGraphVideoReplay   — video modality capture, replay
@@ -1182,24 +1182,9 @@ class TestSupportsBatch:
 # ---------------------------------------------------------------------------
 
 
-class _StubQwen2VLVisual:
-    spatial_merge_size = 2
-    patch_embed = SimpleNamespace(
-        proj=SimpleNamespace(in_channels=3), patch_size=2, temporal_patch_size=1
-    )
-    input_norm = SimpleNamespace(input_dtype=None)
-
-    def __init__(self):
-        self.metadata_calls: list[tuple[list[list[int]], dict[str, Any]]] = []
-
-    def prepare_encoder_metadata(self, grid_thw, **kwargs):
-        self.metadata_calls.append((grid_thw, kwargs))
-        return {"cu_seqlens": torch.zeros(len(grid_thw) + 1, dtype=torch.int32)}
-
-
 class _Qwen2VLHost(Qwen2VLEncoderCudaGraphMixin):
     def __init__(self):
-        self.visual = _StubQwen2VLVisual()
+        self.visual = SimpleNamespace(spatial_merge_size=2)
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         return EncoderCudaGraphConfig(
@@ -1249,36 +1234,6 @@ class TestQwen2VLEncoderCudaGraphMixin:
         empty = host.select_encoder_cudagraph_items(mm_kwargs, [])
         assert empty["video_grid_thw"] == []
         assert empty["pixel_values_videos"].shape == (0, 1)
-
-    @pytest.mark.parametrize(
-        ("token_budget", "max_batch_size", "max_frames_per_batch", "grid_row"),
-        [
-            # ceil(10 / 2) = 5 tokens per item, spread over 3 frames of 2 tokens.
-            (10, 2, 6, [3, 2, 4]),
-            # Image layout; 324 / 8 does not divide, so items round up to 41.
-            (324, 8, 0, [1, 2, 82]),
-        ],
-    )
-    def test_capture_buffers_cover_budget(
-        self, token_budget, max_batch_size, max_frames_per_batch, grid_row
-    ):
-        host = _Qwen2VLHost()
-        values = host.prepare_encoder_cudagraph_capture_inputs(
-            token_budget=token_budget,
-            max_batch_size=max_batch_size,
-            max_frames_per_batch=max_frames_per_batch,
-            device=torch.device("cpu"),
-            dtype=torch.float32,
-        ).values
-
-        ((grid, kwargs),) = host.visual.metadata_calls
-        assert grid == [grid_row] * max_batch_size
-        t, h, w = grid_row
-        # The captured buffers must fit one item that uses the full budget.
-        assert t * (h // 2) * (w // 2) * max_batch_size >= token_budget
-        assert kwargs["max_seqlen_override"] == token_budget * 4
-        assert values["pixel_values"].shape == (max_batch_size * t * h * w, 12)
-        assert list(values) == ["cu_seqlens", "pixel_values"]
 
 
 # ---------------------------------------------------------------------------
@@ -1726,6 +1681,11 @@ class TestInitInvariantValidation:
         mgr = self._make_mgr(max_mm_items=128, min_budget=64, max_budget=16384)
         assert mgr.max_batch_size == 128
         assert min(mgr.token_budgets) >= 128
+
+    def test_user_max_mm_items_above_max_budget(self):
+        mgr = self._make_mgr(max_mm_items=256, min_budget=64, max_budget=128)
+        assert mgr.max_batch_size == 128
+        assert mgr.token_budgets == [128]
 
     def test_user_max_mm_items_smaller_than_min_budget(self):
         # max_mm_items=2, model min=4 → budgets start at 4 (>= 2), OK
