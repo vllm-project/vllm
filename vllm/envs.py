@@ -2768,6 +2768,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_USE_RUST_FRONTEND",
         "VLLM_USE_RUST_BENCH",
         "VLLM_RUST_FRONTEND_PATH",
+        "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
