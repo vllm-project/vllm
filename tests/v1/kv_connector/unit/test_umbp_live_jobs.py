@@ -4,13 +4,13 @@
 still waiting for a transfer thread, from the worker through the interval
 payload to the Prometheus gauges."""
 
-import re
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import regex as re
 from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
 from tests.v1.kv_connector.umbp_test_utils import _WorkerHandle
