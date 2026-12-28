@@ -41,6 +41,7 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -75,6 +76,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    MambaSpec,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -474,6 +476,12 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
+        self.align_gdn_prefill_chunks = not self.need_mamba_block_aligned_split and any(
+            isinstance(spec, MambaSpec)
+            and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            for group in kv_cache_config.kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+        )
         mamba_params = [
             group.manager_config.params
             for group in kv_cache_config.kv_cache_groups
@@ -806,13 +814,12 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = end - num_computed_tokens
         elif (
             remaining > 0
-            and self.has_mamba_layers
-            and not self.need_mamba_block_aligned_split
+            and self.align_gdn_prefill_chunks
             and not request.has_encoder_inputs
             and num_new_tokens > 64
         ):
-            # Prefer complete FLA tiles only if the current budget can still
-            # finish the prompt in the same number of steps.
+            # Prefer complete FLA tiles if the same budget in later steps
+            # would still finish the prompt in the same number of steps.
             tail = num_new_tokens % 64
             if cdiv(remaining + tail, num_new_tokens) == cdiv(
                 remaining, num_new_tokens
