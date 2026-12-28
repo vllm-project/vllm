@@ -688,7 +688,7 @@ When stats collection is enabled (the default; disabled with `--disable-log-stat
 | `vllm:ec_mooncake_push_failures_total` | Counter | Producer | Failed producer push items (conflicting, reservation, write, or completion failures). |
 | `vllm:ec_mooncake_load_bytes_total` | Counter | Consumer | Total bytes loaded into encoder cache by consumer workers (including local resident reuses). |
 | `vllm:ec_mooncake_load_failures_total` | Counter | Consumer | Failed consumer cache loads across receiving ranks. |
-| `vllm:ec_mooncake_expired_transfers_total` | Counter | Scheduler | Transfers expired on the scheduler before consumption. |
+| `vllm:ec_mooncake_expired_transfers_total` | Counter | Scheduler | Transfers timed out by scheduler expiration (both unconsumed `AVAILABLE -> EXPIRED` and timed-out `LOADING -> UNAVAILABLE` transitions). |
 | `vllm:ec_mooncake_unavailable_requests_total` | Counter | Scheduler | Requests marked unavailable due to transfer failures or timeouts. |
 
 ### Troubleshoot Mooncake transfers

@@ -35,6 +35,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     ECMooncakeScheduler,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
+    SchedulerTransferState,
+    SchedulerTransferTable,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     ECMooncakeWorker,
 )
@@ -587,3 +591,27 @@ def test_partial_fanout_write_failure_reports_failed_push_and_zero_bytes():
     assert final_snap is not None
     assert final_snap.reduce() == {ECMooncakeMetricName.PUSH_FAILURES: 1}
     assert worker.get_ec_connector_stats() is None
+
+
+def test_scheduler_expire_counts_loading_to_unavailable_timeout():
+    scheduler = _make_minimal_scheduler()
+    table = SchedulerTransferTable(1024, 60.0)
+    spec = ECMooncakeLoadSpec("h_load", 64, (2, 8), "float32", "t_load")
+    table.observe_ready(spec, deadline=100.0)
+    record = table.begin_load("h_load", "t_load", request_id="req_load", deadline=0.0)
+    assert record is not None
+    assert record.state is SchedulerTransferState.LOADING
+
+    scheduler._transfers = table
+    scheduler._expire_transfers()
+
+    assert record.state is SchedulerTransferState.UNAVAILABLE
+    assert scheduler.take_unavailable_requests() == {"req_load"}
+
+    stats = scheduler.get_ec_connector_stats()
+    assert stats is not None
+    assert stats.reduce() == {
+        ECMooncakeMetricName.EXPIRED_TRANSFERS: 1,
+        ECMooncakeMetricName.UNAVAILABLE_REQUESTS: 1,
+    }
+    assert scheduler.get_ec_connector_stats() is None

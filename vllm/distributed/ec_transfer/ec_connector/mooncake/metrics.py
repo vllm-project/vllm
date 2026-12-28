@@ -66,7 +66,9 @@ _COUNTER_METRICS: dict[str, str] = {
         "Failed Mooncake EC consumer cache loads across receiving ranks."
     ),
     ECMooncakeMetricName.EXPIRED_TRANSFERS: (
-        "Mooncake EC transfers expired on the scheduler before consumption."
+        "Mooncake EC transfers timed out by scheduler expiration (both "
+        "unconsumed AVAILABLE -> EXPIRED and timed-out LOADING -> UNAVAILABLE "
+        "transitions)."
     ),
     ECMooncakeMetricName.UNAVAILABLE_REQUESTS: (
         "Requests marked unavailable due to Mooncake EC transfer failures or timeouts."
@@ -210,12 +212,19 @@ class ECMooncakeConnectorStats(ECConnectorStats):
             return snapshot
 
     def aggregate(self, other: ECConnectorStats) -> ECConnectorStats:
-        if other.is_empty():
-            return self
+        """Merge another stats container after taking a consistent snapshot."""
         assert isinstance(other, ECMooncakeConnectorStats)
+        with other._lock:
+            if not other._values:
+                return self
+            other_types = dict(other._types)
+            other_values = {
+                key: list(value) if isinstance(value, list) else value
+                for key, value in other._values.items()
+            }
         with self._lock:
-            for key, other_value in other._values.items():
-                type_str = other._types[key]
+            for key, other_value in other_values.items():
+                type_str = other_types[key]
                 self._types.setdefault(key, type_str)
                 if type_str == _MetricType.HISTOGRAM:
                     assert isinstance(other_value, list)
