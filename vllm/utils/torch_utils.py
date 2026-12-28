@@ -348,10 +348,16 @@ def set_default_torch_num_threads(num_threads: int | None = None):
 
     global _torch_num_threads_saved
     with _torch_num_threads_lock:
-        if not _torch_num_threads_active:
-            _torch_num_threads_saved = torch.get_num_threads()
+        target = (
+            min(num_threads, min(_torch_num_threads_active))
+            if _torch_num_threads_active
+            else num_threads
+        )
+        saved = torch.get_num_threads() if not _torch_num_threads_active else None
+        torch.set_num_threads(target)
+        if saved is not None:
+            _torch_num_threads_saved = saved
         _torch_num_threads_active.append(num_threads)
-        torch.set_num_threads(min(_torch_num_threads_active))
 
     try:
         yield
