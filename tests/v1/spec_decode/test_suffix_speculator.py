@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kernel-level tests for the Model Runner V2 suffix decoding speculator."""
 
+from array import array
 from types import SimpleNamespace
 
 import numpy as np
@@ -208,7 +209,7 @@ def _admit(spec, slot, cache_salt=None, lora_request=None):
             mm_features=[],
             sampling_params=None,
             pooling_params=None,
-            block_ids=([],),
+            packed_block_ids=(array("i"),),
             num_computed_tokens=0,
             lora_request=lora_request,
             prefill_token_ids=[1],
@@ -219,6 +220,7 @@ def _admit(spec, slot, cache_salt=None, lora_request=None):
 
 _LORA_A = LoRARequest("a", 1, "/adapters/a")
 _LORA_B = LoRARequest("b", 2, "/adapters/b")
+_LORA_A_V2 = LoRARequest("a", 1, "/adapters/a", lora_version="2")
 _SALT_A_LORA_A = {"cache_salt": "a", "lora_request": _LORA_A}
 
 
@@ -232,6 +234,7 @@ _SALT_A_LORA_A = {"cache_salt": "a", "lora_request": _LORA_A}
         ({}, {"cache_salt": "a"}, False),
         ({"lora_request": _LORA_A}, {"lora_request": _LORA_A}, True),
         ({"lora_request": _LORA_A}, {"lora_request": _LORA_B}, False),
+        ({"lora_request": _LORA_A}, {"lora_request": _LORA_A_V2}, False),
         ({"lora_request": _LORA_A}, {}, False),
         (_SALT_A_LORA_A, _SALT_A_LORA_A, True),
         (_SALT_A_LORA_A, {"cache_salt": "a", "lora_request": _LORA_B}, False),

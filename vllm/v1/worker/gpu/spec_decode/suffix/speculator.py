@@ -535,7 +535,7 @@ def _request_namespace(new_req_data: NewRequestData) -> int:
     salt = new_req_data.cache_salt or None
     if lora is None and salt is None:
         return 0
-    key = (salt, lora.lora_name, lora.lora_path) if lora else (salt, None, None)
+    key = (salt, lora and (lora.lora_name, lora.lora_path, lora.lora_version))
     digest = hashlib.blake2b(repr(key).encode(), digest_size=8).digest()
     return int.from_bytes(digest, "little", signed=True) or 1
 
