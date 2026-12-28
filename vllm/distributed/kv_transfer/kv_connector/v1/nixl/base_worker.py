@@ -64,6 +64,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.topology_warning import (
+    query_same_host_gpu_p2p,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     _NIXL_SUPPORTED_DEVICE,
     _is_ssm_spec,
@@ -767,6 +770,7 @@ class NixlBaseConnectorWorker:
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
             dict
         )
+        self._warned_no_gpu_p2p_peers: set[tuple[str, str, str]] = set()
         # Failed reads need a local metadata probe; invalid peers wait for drain.
         self._failed_remote_engines: set[EngineId] = set()
         # Failed reads that NIXL reported as a lost connection. Their metadata
@@ -1708,6 +1712,63 @@ class NixlBaseConnectorWorker:
         if self._has_agent:
             self._register_with_nixl()
 
+    def _get_local_gpu_uuid_for_topology(self) -> str | None:
+        """Return a best-effort local GPU UUID for topology diagnostics."""
+        if (
+            self.use_host_buffer
+            or self.nixl_memory_type != "VRAM"
+            or not current_platform.is_cuda()
+        ):
+            return None
+
+        try:
+            return current_platform.get_device_uuid(self.device_id)
+        except Exception:
+            logger.debug(
+                "Failed to query local GPU UUID for NIXL topology diagnostics.",
+                exc_info=True,
+            )
+            return None
+
+    def _warn_about_missing_gpu_p2p(
+        self, nixl_agent_meta: NixlAgentMetadata
+    ) -> None:
+        """Warn when an identifiable same-host VRAM peer lacks GPU P2P access."""
+        if self.use_host_buffer or self.nixl_memory_type != "VRAM":
+            return
+
+        remote_uuid = nixl_agent_meta.device_uuid
+        local_uuid = self._get_local_gpu_uuid_for_topology()
+        if not local_uuid or not remote_uuid:
+            return
+
+        operation = "write" if self._TRANSFER_MODE == "push" else "read"
+        warning_key = (local_uuid, remote_uuid, operation)
+        if warning_key in self._warned_no_gpu_p2p_peers:
+            return
+
+        p2p_available = query_same_host_gpu_p2p(
+            local_uuid,
+            remote_uuid,
+            operation,
+        )
+        if p2p_available is not False:
+            return
+
+        self._warned_no_gpu_p2p_peers.add(warning_key)
+        logger.warning(
+            "NIXL %s transfer between local GPU %s and remote GPU %s "
+            "(engine_id=%s) does not have NVML P2P %s capability. If both "
+            "GPUs are on the same host, UCX may use a slower host/TCP "
+            "emulation path. Consider setting kv_buffer_device=\"cpu\" or "
+            "checking UCX_PROTO_INFO=y and the NIXL/UCX transport logs.",
+            self._TRANSFER_MODE,
+            self.device_id,
+            nixl_agent_meta.device_id,
+            nixl_agent_meta.engine_id,
+            operation,
+        )
+
     def _register_with_nixl(self) -> None:
         """Register the KV regions with the agent and build the handshake payload."""
         for mem_type, ranges in self._registration_ranges.items():
@@ -1720,6 +1781,7 @@ class NixlBaseConnectorWorker:
             engine_id=self.engine_id,
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),
             device_id=self.device_id,
+            device_uuid=self._get_local_gpu_uuid_for_topology(),
             kv_caches_base_addr=self.kv_caches_base_addr[self.engine_id][self.tp_rank],
             num_blocks=self.num_blocks,
             block_lens=self.block_len_per_layer,
@@ -2175,6 +2237,7 @@ class NixlBaseConnectorWorker:
         validate_remote_agent_handshake(
             self, nixl_agent_meta, remote_tp_size, remote_dcp_size
         )
+        self._warn_about_missing_gpu_p2p(nixl_agent_meta)
 
         # The byte ranges of each block moved with each remote rank, per the
         # specs. block_size_ratio > 1 moves each local token block as that
