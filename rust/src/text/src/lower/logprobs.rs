@@ -13,6 +13,8 @@ use crate::backend::SamplingLimits;
 
 #[derive(Debug, Error)]
 pub enum LogprobsError {
+    #[error("prompt logprobs are disabled by --max-prompt-logprobs=0")]
+    PromptLogprobsDisabled,
     #[error("{parameter} must be non-negative or -1, got {value}")]
     InvalidCount { parameter: &'static str, value: i32 },
     #[error(
@@ -67,6 +69,7 @@ impl LogprobsError {
             Self::InvalidCount { parameter, .. } | Self::TooManyCount { parameter, .. } => {
                 parameter
             }
+            Self::PromptLogprobsDisabled => "prompt_logprobs",
             Self::TooManyTokenIds { .. } | Self::TokenIdsMismatch { .. } => "logprob_token_ids",
             Self::EmptyPromptLogprobTokenIds
             | Self::PromptLogprobTokenIdsOutOfVocab { .. }
@@ -116,10 +119,19 @@ pub(super) fn validate_logprobs(
         normalize_logprobs_count(sampling_limits.max_logprobs, vocab_size, "max_logprobs")?;
 
     validate_logprobs_count(logprobs, max_logprobs, vocab_size, "logprobs")?;
-    validate_logprobs_count(prompt_logprobs, max_logprobs, vocab_size, "prompt_logprobs")?;
+    if sampling_limits.max_prompt_logprobs == Some(0) && prompt_logprobs.is_some() {
+        return Err(LogprobsError::PromptLogprobsDisabled);
+    }
+    let prompt_cap = match sampling_limits.max_prompt_logprobs {
+        Some(cap) => {
+            normalize_logprobs_count(cap, vocab_size, "max_prompt_logprobs")?.min(vocab_size)
+        }
+        None => max_logprobs,
+    };
+    validate_logprobs_count(prompt_logprobs, prompt_cap, vocab_size, "prompt_logprobs")?;
     validate_logprobs_count(
         prompt_logprob_token_ids.map(|rows| rows.iter().map(Vec::len).max().unwrap_or(0) as i32),
-        max_logprobs,
+        prompt_cap,
         vocab_size,
         "prompt_logprob_token_ids",
     )?;
