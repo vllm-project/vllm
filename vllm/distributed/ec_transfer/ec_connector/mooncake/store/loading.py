@@ -152,7 +152,7 @@ class StoreLoadWorker(ECAsyncLoadWorker):
             return None
         return _StoreLoad(spec, torch.device(device))
 
-    def load(self, load: _StoreLoad) -> bool:
+    def load(self, load: _StoreLoad, device: torch.device | str) -> bool:
         spec = load.spec
         try:
             return self._client.read_tensor_into_buffer(
@@ -163,7 +163,9 @@ class StoreLoadWorker(ECAsyncLoadWorker):
         except (EmbeddingStoreOperationError, OSError):
             return False
 
-    def get_output(self, load: _StoreLoad) -> tuple[str, torch.Tensor] | None:
+    def poll_load(
+        self, load: _StoreLoad, result: bool
+    ) -> tuple[str, torch.Tensor] | None:
         spec = load.spec
         if load.copy is None:
             load.copy = self._client.copy_tensor_from_buffer(
@@ -176,6 +178,6 @@ class StoreLoadWorker(ECAsyncLoadWorker):
             return None
         return spec.identifier, load.copy.tensor
 
-    def drain_load(self, load: _StoreLoad) -> None:
+    def drain_load(self, load: _StoreLoad, result: bool) -> None:
         if load.copy is not None:
             self._client.copy_completed(load.copy, wait=True)

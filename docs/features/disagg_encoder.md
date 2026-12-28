@@ -885,32 +885,54 @@ Uncertain I/O must retain its resources rather than report a safe failure.
 On the worker, subclass `ECAsyncLoadWorker` from the same module. It owns the
 thread pool, deduplicates pending load IDs, and publishes only usable outputs.
 Each connector owns its transfer stages; CPU staging and a separate device copy
-are not required. Implement four hooks:
+are not required. Only `load(task, device)` is required:
 
-* `prepare_load(spec, device)` prepares connector-owned task state on the calling
-  thread, such as a direct GPU destination or staging resources. Return `None`
-  for a safe rejection before dispatch.
-* `load(task)` runs on a background thread. Return `False` for a safely completed
-  failure, or `True` to begin output polling. Returning `True` alone does not
-  establish that device writes are complete.
-* `get_output(task)` advances connector-specific stages on the calling thread
-  without waiting. Return `None` while pending, `False` for safe failure, or
-  `(identifier, tensor)` when the final tensor is safe for the model to use.
-  This may check a direct device transfer or initiate and check a staged copy.
-* `drain_load(task)` waits for already-issued transfers to stop before task state
-  is released during reset or shutdown. It need not start unissued stages.
+- `load(task, device)` runs on a background thread. Return `(identifier, tensor)`
+  when the tensor is safe for the model to use, or `False` for safe failure.
+  It may instead return connector-owned progress data when overriding
+  `poll_load()`. The connector owns device and stream context for its operations.
+- Optionally override `prepare_load(spec, device)` to prepare task state on the
+  calling thread, or return `None` for a safe rejection before dispatch. By
+  default, it passes `spec` through unchanged.
+- Optionally override `poll_load(task, result)` to advance unfinished transfers on
+  the calling thread without waiting. Return `None` while pending, `False` for
+  safe failure, or `(identifier, tensor)` when usable. By default, it returns the
+  background result unchanged; a loader returning a final output pair needs no hook.
+- Optionally override `drain_load(task, result)` when transfers may remain active
+  after background work ends. Reset and shutdown wait for the background work
+  first, then call this hook. Its default is a no-op. The hook must wait for
+  already-issued transfers to stop before their task state can be released.
+
+For example, a connector whose read function returns a usable tensor or `None`
+for a safe miss needs only the loading operation:
+
+```python
+class ReadyTensorLoader(ECAsyncLoadWorker):
+    def __init__(self, read_tensor):
+        super().__init__()
+        self._read_tensor = read_tensor
+
+    def load(self, load, device):
+        tensor = self._read_tensor(load, device)
+        return False if tensor is None else (load, tensor)
+```
+
+Here `read_tensor` is supplied by the connector and must return only after its
+transfers are complete. Native asynchronous transfers need custom polling and
+draining instead.
 
 Pass admitted load metadata to `submit()`, then call `progress()` on subsequent
 worker steps with the local encoder cache and an optional output callback. It
 returns a failure map and completed-load IDs for the connector's worker metadata;
-all reported results are terminal. The target device is captured by
-`prepare_load()`, not supplied again during progress. Uncertain I/O errors must
+all reported results are terminal. The device supplied to `submit()` is passed
+to preparation and background loading, not supplied again during progress.
+Uncertain I/O errors must
 propagate while retaining affected resources. Reset requires paused dispatch;
 the public worker waits for background work and then calls `drain_load()`.
 The connector owns metadata transport and native client lifetime.
 
 Mooncake's `StoreLoadWorker` reads into its registered CPU buffer in `load()`.
-Its `get_output()` initiates H2D once and returns a tensor only after event
+Its `poll_load()` initiates H2D once and returns a tensor only after event
 completion. A connector reading directly into GPU memory can prepare that
 destination before dispatch and return it after confirming transfer completion,
 without implementing a separate copy hook.

@@ -873,20 +873,11 @@ def test_default_load_selection_defers_existence_checks_to_worker():
     caller = threading.get_ident()
 
     class MemoryWorker(ECAsyncLoadWorker):
-        def prepare_load(self, spec, device):
-            return spec
-
-        def load(self, load):
+        def load(self, load, device):
             reads.append((load, threading.get_ident()))
             entered.set()
             assert finish.wait(5)
-            return load in values
-
-        def get_output(self, load):
-            return load, values[load]
-
-        def drain_load(self, load):
-            return None
+            return (load, values[load].to(device)) if load in values else False
 
     worker = MemoryWorker()
     cache = {}
@@ -924,6 +915,9 @@ def test_default_load_selection_defers_existence_checks_to_worker():
         manager.free(owner)
         manager.free(peer)
         assert manager.num_freeable_slots == 4
+        worker.submit("reset", "a", "cpu")
+        worker.reset()
+        assert worker.progress(cache) == ({}, set())
     finally:
         finish.set()
         worker.shutdown()

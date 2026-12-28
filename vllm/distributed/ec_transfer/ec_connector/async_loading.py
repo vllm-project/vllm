@@ -43,7 +43,7 @@ class ECAsyncLoadScheduler:
         self._reserve: EncoderCacheReservation | None = None
 
     def select_loads(self, identifiers: list[str]) -> set[str]:
-        """Select attempts without I/O; override to filter before reservation."""
+        """Select all candidates by default; override to filter before reservation."""
         return set(identifiers)
 
     def bind_encoder_cache_query(
@@ -179,24 +179,26 @@ class ECAsyncLoadWorker(ABC):
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix=thread_name_prefix
         )
-        self._loads: dict[str, tuple[Any, Future[bool]]] = {}
+        self._loads: dict[str, tuple[Any, Future[Any]]] = {}
         self._closed = False
 
-    @abstractmethod
     def prepare_load(self, spec: Any, device: torch.device | str) -> Any:
-        """Prepare connector-owned state or return None for safe rejection."""
+        """Use the input as task state; override to prepare or safely reject it."""
+        return spec
 
     @abstractmethod
-    def load(self, load: Any) -> bool:
-        """Execute background work; True allows polling, False is safe failure."""
+    def load(self, load: Any, device: torch.device | str) -> Any:
+        """Return (identifier, usable tensor), False, or data for custom polling."""
 
-    @abstractmethod
-    def get_output(self, load: Any) -> tuple[str, torch.Tensor] | Literal[False] | None:
-        """Advance without waiting: return usable output, safe failure, or pending."""
+    def poll_load(
+        self, load: Any, result: Any
+    ) -> tuple[str, torch.Tensor] | Literal[False] | None:
+        """Use the background result; override to advance unfinished transfers."""
+        return result
 
-    @abstractmethod
-    def drain_load(self, load: Any) -> None:
-        """Wait for issued transfers to stop at a paused dispatch boundary."""
+    def drain_load(self, load: Any, result: Any) -> None:
+        """Override to wait for transfers still active after background work ends."""
+        return None
 
     def submit(self, load_id: str, spec: Any, device: torch.device | str) -> None:
         if self._closed:
@@ -205,11 +207,11 @@ class ECAsyncLoadWorker(ABC):
             return
         load = self.prepare_load(spec, device)
         if load is None:
-            rejected: Future[bool] = Future()
+            rejected: Future[Any] = Future()
             rejected.set_result(False)
             self._loads[load_id] = None, rejected
             return
-        self._loads[load_id] = load, self._executor.submit(self.load, load)
+        self._loads[load_id] = load, self._executor.submit(self.load, load, device)
 
     def progress(
         self,
@@ -222,9 +224,8 @@ class ECAsyncLoadWorker(ABC):
         for load_id, (load, future) in tuple(self._loads.items()):
             if not future.done():
                 continue
-            output = (
-                self.get_output(load) if future.result() and load is not None else False
-            )
+            result = future.result()
+            output = self.poll_load(load, result) if result is not False else False
             if output is None:
                 continue
             if output is False:
@@ -242,9 +243,9 @@ class ECAsyncLoadWorker(ABC):
         """Drain connector transfers before clearing task state."""
         for _, future in self._loads.values():
             future.result()
-        for load, _ in self._loads.values():
+        for load, future in self._loads.values():
             if load is not None:
-                self.drain_load(load)
+                self.drain_load(load, future.result())
         self._loads.clear()
 
     def shutdown(self) -> None:

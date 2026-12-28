@@ -125,7 +125,7 @@ def test_async_worker_publishes_only_final_outputs(direct):
                 task.output = targets[spec] = torch.empty_like(value, device=device)
             return task
 
-        def load(self, load):
+        def load(self, load, device):
             reads.append((load.spec, threading.get_ident()))
             entered.set()
             assert finish.wait(5)
@@ -137,7 +137,7 @@ def test_async_worker_publishes_only_final_outputs(direct):
                 load.source = value.clone()
             return True
 
-        def get_output(self, load):
+        def poll_load(self, load, result):
             assert threading.get_ident() == caller
             if load.output is None:
                 copies.append(load.spec)
@@ -151,7 +151,7 @@ def test_async_worker_publishes_only_final_outputs(direct):
                 return False
             return load.spec, load.output
 
-        def drain_load(self, load):
+        def drain_load(self, load, result):
             if load.output is not None:
                 drains.append(load.output)
                 assert copied.wait(5)
