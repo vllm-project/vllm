@@ -148,6 +148,32 @@ def test_single_frame_audio_keeps_engine_usable(vllm_runner) -> None:
 
 
 @pytest.mark.core_model
+def test_audio_dtype_differs_from_checkpoint(vllm_runner) -> None:
+    """Audio works when `dtype` is not the BF16 of the checkpoint's config."""
+    prompt = "<bos><|turn>user\n<|audio|>Transcribe this audio.<turn|>\n<|turn>model\n"
+    audio = AudioAsset("mary_had_lamb").audio_and_sample_rate
+
+    outputs = {}
+    for dtype in ("bfloat16", "float16"):
+        with vllm_runner(
+            MODELS["Gemma4ForConditionalGeneration"],
+            dtype=dtype,
+            enforce_eager=True,
+            limit_mm_per_prompt={"image": 0, "video": 0, "audio": 1},
+        ) as vllm_model:
+            outputs[dtype] = vllm_model.generate_greedy_logprobs(
+                [prompt], max_tokens=32, num_logprobs=5, audios=[[audio]]
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=outputs["bfloat16"],
+        outputs_1_lst=outputs["float16"],
+        name_0="bfloat16",
+        name_1="float16",
+    )
+
+
+@pytest.mark.core_model
 def test_ragged_audio_with_different_adapters(
     vllm_runner, ragged_clips, tmp_path, monkeypatch
 ) -> None:

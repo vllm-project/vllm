@@ -12,6 +12,10 @@ from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.model_executor.layers.sparse_attn_indexer import (
+    _gather_workspace_shapes,
+    kv_cache_as_quant_view,
+)
 from vllm.models.glm5next.amd.ops import kpool_compress as kpool_ops
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -20,8 +24,6 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
     _gather_decode_tokens_by_request,
-    _gather_workspace_shapes,
-    kv_cache_as_quant_view,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import (
@@ -460,6 +462,8 @@ def sparse_attn_indexer_kpool(
                     topk_indices_buffer[
                         chunk.token_start : chunk.token_end, : expanded.shape[-1]
                     ] = expanded
+            # Free this chunk's logits before the next chunk allocates its own.
+            del logits
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode

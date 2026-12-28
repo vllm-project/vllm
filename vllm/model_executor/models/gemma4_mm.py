@@ -1398,7 +1398,6 @@ class Gemma4VisionRMSNorm(RMSNorm):
                 weight is None or (weight.device == x.device and weight.is_contiguous())
             )
             and not envs.VLLM_BATCH_INVARIANT
-            and not torch.compiler.is_compiling()
         ):
             impl = ir.ops.rms_norm.impls.get("vllm_c")
             if (
@@ -1763,12 +1762,6 @@ class Gemma4ForConditionalGeneration(
 ):
     supports_encoder_tp_data = True
     is_3d_moe_weight: ClassVar[bool] = True
-    # Gemma4 clamps mm_prefix bidirectional ranges to the sliding window
-    # in-kernel (HF's (causal OR blockwise) AND sliding_window). The model
-    # runner reads this to keep image bidirectional ranges that exceed the
-    # window instead of dropping them (which would make image attention
-    # causal-only for images larger than the sliding window).
-    mm_prefix_clamp_sliding_window: bool = True
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
 
@@ -1849,7 +1842,9 @@ class Gemma4ForConditionalGeneration(
                 config.audio_config, quant_config
             )
             with self._mark_tower_model(vllm_config, "audio"):
-                self.audio_tower = AutoModel.from_config(config=config.audio_config)
+                self.audio_tower = AutoModel.from_config(
+                    config=config.audio_config, dtype=self.model_dtype
+                )
                 if self._enable_mm_lora:
                     for layer in self.audio_tower.layers:
                         layer.self_attn = _Gemma4AudioAttentionWithLoRA(

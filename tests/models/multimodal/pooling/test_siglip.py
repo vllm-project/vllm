@@ -27,6 +27,7 @@ MODELS = [
     "google/siglip2-base-patch16-224",
     # Different image embedding dim than text_config.hidden_size
     "google/siglip2-giant-opt-patch16-384",
+    "google/siglip2-base-patch16-naflex",
 ]
 
 
@@ -119,13 +120,9 @@ def _run_test(
         )
 
 
-@pytest.mark.parametrize(
-    ("model", "mm_device_do_normalize"),
-    [(model, normalize) for model in MODELS for normalize in (True, False)]
-    # NaFlex patches are normalized by the HF processor.
-    + [("google/siglip2-base-patch16-naflex", False)],
-)
+@pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
 def test_models(
     hf_runner,
     vllm_runner,

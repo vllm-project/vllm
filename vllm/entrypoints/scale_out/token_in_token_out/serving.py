@@ -686,7 +686,9 @@ class ServingTokens(GenerateBaseServing):
                 request.media_io_kwargs,
             )
             tracker = AsyncMultiModalItemTracker(
-                self.model_config, media_io_kwargs=media_io_kwargs
+                self.model_config,
+                media_io_kwargs=media_io_kwargs,
+                mm_processor=self.online_renderer.renderer.mm_processor,
             )
             mm_parser = tracker.create_parser(
                 mm_processor_kwargs=request.mm_processor_kwargs
@@ -1112,7 +1114,7 @@ class ServingTokens(GenerateBaseServing):
         output_token_ids: list[list[int]] | None = (
             [[] for _ in range(sampling_params.n)]
             if processors is not None
-            and self.online_derenderer.include_reasoning_tokens_details
+            and self.online_renderer.include_reasoning_tokens_details
             else None
         )
         last_res: RequestOutput | None = None

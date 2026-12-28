@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 from mistral_common.protocol.instruct.chunk import ImageChunk
-from mistral_common.tokens.tokenizers.multimodal import ImageEncoder
+from mistral_common.tokens.tokenizers.image import ImageEncoder
 from PIL import Image
 from transformers import BatchFeature, ImageProcessingMixin, ProcessorMixin, TensorType
 from transformers.image_transforms import to_pil_image
@@ -13,7 +13,7 @@ from vllm.tokenizers.mistral import MistralTokenizer
 
 class MistralCommonImageProcessor(ImageProcessingMixin):
     """Provide a HF-compatible interface for
-    `mistral_common.tokens.tokenizers.multimodal.ImageEncoder`.
+    `mistral_common.tokens.tokenizers.image.ImageEncoder`.
     """
 
     def __init__(self, mm_encoder: ImageEncoder) -> None:
