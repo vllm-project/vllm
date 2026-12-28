@@ -64,6 +64,7 @@ impl HfChatBackend {
                 &options.media_access,
                 &registry.multimodal,
             )?
+            .map(|info| info.with_hasher_algorithm(options.mm_hasher_algorithm))
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
@@ -350,6 +351,7 @@ mod tests {
                 trust_request_chat_template: false,
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
+                mm_hasher_algorithm: Default::default(),
                 mm_processor_kwargs: HashMap::new(),
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
