@@ -1475,10 +1475,10 @@ def test_hisparse_async_admission_fits_beside_inflight_import(tmp_path):
     block."""
     scheduler, manager = _make_hisparse_scheduler(tmp_path, 8, HISPARSE_BLOCK_SIZE)
     inflight = _add_hisparse_request(scheduler, "inflight", 3)
-    assert inflight in scheduler._inflight_prefills
+    assert inflight in scheduler._hisparse_parked_loads
 
     request = _add_hisparse_request(scheduler, "waiting", 4)
-    assert request in scheduler._inflight_prefills
+    assert request in scheduler._hisparse_parked_loads
     assert manager.get_blocks(request.request_id).blocks[0]
 
 
@@ -1492,7 +1492,7 @@ def test_hisparse_import_reservation_released(release, second_pages, tmp_path):
     """
     scheduler, manager = _make_hisparse_scheduler(tmp_path, 8, HISPARSE_BLOCK_SIZE)
     first = _add_hisparse_request(scheduler, "first", 3)
-    assert first in scheduler._inflight_prefills
+    assert first in scheduler._hisparse_parked_loads
     if release == "free":
         # What abort and preemption run; the mock connector cannot finish a
         # request over several cache groups.
@@ -1502,7 +1502,8 @@ def test_hisparse_import_reservation_released(release, second_pages, tmp_path):
         assert scheduler.schedule().num_scheduled_tokens[first.request_id] > 0
 
     second = _add_hisparse_request(scheduler, "second", second_pages, offset=1000)
-    assert second in scheduler._inflight_prefills
+    assert second in scheduler._hisparse_parked_loads
+    assert not scheduler._prefill_reservations
 
 
 @pytest.mark.parametrize(
@@ -1535,7 +1536,7 @@ def test_hisparse_admitted_async_loads_can_finish_with_nothing_running(
     )
     _add_hisparse_request(scheduler, "first", first_pages)
     _add_hisparse_request(scheduler, "second", 3, offset=1000)
-    admitted = {r.request_id for r in scheduler._inflight_prefills}
+    admitted = {r.request_id for r in scheduler._hisparse_parked_loads}
     assert admitted == {"first"}
 
     scheduler.finished_recving_kv_req_ids.update(admitted)
