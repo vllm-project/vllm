@@ -327,7 +327,6 @@ def _gdn_fs_model_case(tmp_path, tp, source_tp):
         max_model_len=4096,
         max_num_seqs=1,
         max_num_batched_tokens=1024,
-        num_gpu_blocks_override=32,
         gpu_memory_utilization=0.25,
         block_size=1024,
         prefix_match_unit=16,

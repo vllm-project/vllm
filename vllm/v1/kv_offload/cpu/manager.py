@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
@@ -62,9 +63,6 @@ class _RequestCacheAccess:
 
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
-    # Keys another request was still writing when this request offered them.
-    # Drains and retains treat them as part of this request's prefix.
-    offered_pending_keys: set[OffloadKey] = field(default_factory=set)
     # End-token positions of the seen keys that came with one.
     positions: dict[OffloadKey, int] = field(default_factory=dict)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
@@ -131,6 +129,9 @@ class CPUOffloadingManager(OffloadingManager):
         self._request_accesses: dict[str, _RequestCacheAccess] = {}
         # Recently finished req_ids, oldest first.
         self._finished_req_ids: OrderedDict[str, None] = OrderedDict()
+        # Ready chunks each request's commit_hits holds until its load, by
+        # req_id. Only a request that holds a pin has an entry.
+        self._commit_pins: dict[str, set[OffloadKey]] = {}
         self._chunk_stats = OffloadingConnectorStats()
 
         self._retention = RetentionLeases(self._policy)
@@ -367,13 +368,39 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
-        # No pins yet: a present key is committable, even while still pending.
-        if not keys or any(
-            self.lookup(key, req_context) is LookupResult.MISS for key in keys
-        ):
+    ) -> CommittedHits | None:
+        keys = list(dict.fromkeys(keys))
+        results = [self.lookup(key, req_context) for key in keys]
+        pins = self._commit_pins.pop(req_context.req_id, set())
+        if not keys or LookupResult.MISS in results:
+            # A refused set holds nothing: the request prefills instead.
+            self._drop_refs(pins)
             return None
-        return dict.fromkeys(keys, CacheHitSource.HOST)
+        # A key the re-commit dropped needs no protection.
+        self._drop_refs(pins.difference(keys))
+        pins.intersection_update(keys)
+        # A pending chunk is not evictable before its store lands.
+        to_pin = [
+            key
+            for key, result in zip(keys, results)
+            if result is LookupResult.HIT and key not in pins
+        ]
+        if to_pin:
+            # A pin is not a request access; prepare_load records that.
+            self._prepare_load(to_pin, {}, req_context, record_access=False)
+            pins.update(to_pin)
+        if pins:
+            self._commit_pins[req_context.req_id] = pins
+        return CommittedHits(
+            dict.fromkeys(keys, CacheHitSource.HOST),
+            readable=all(result is LookupResult.HIT for result in results),
+        )
+
+    def _release_commit_pins(self, req_id: str) -> None:
+        """Release every chunk the request's commit holds."""
+        pins = self._commit_pins.pop(req_id, None)
+        if pins:
+            self._drop_refs(pins)
 
     @override
     def prepare_load(
@@ -382,9 +409,12 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
-        return self._prepare_load(
+        spec = self._prepare_load(
             keys, key_positions(keys, positions), req_context, record_access=True
         )
+        # The load holds its own references now, so the commit's can go.
+        self._release_commit_pins(req_context.req_id)
+        return spec
 
     def _prepare_load(
         self,
@@ -416,6 +446,11 @@ class CPUOffloadingManager(OffloadingManager):
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
+        self._drop_refs(keys)
+
+    def _drop_refs(self, keys: Iterable[OffloadKey]) -> None:
+        """Drop one reference per chunk; a chunk left with none is evictable,
+        or removed if it was invalidated."""
         removed_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
@@ -473,6 +508,7 @@ class CPUOffloadingManager(OffloadingManager):
         # aged out; the threshold applies only to new store candidates.
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
+        pending_existing_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None:
@@ -482,7 +518,7 @@ class CPUOffloadingManager(OffloadingManager):
             elif chunk.is_ready:
                 ready_existing_keys.append(key)
             else:
-                state.offered_pending_keys.add(key)
+                pending_existing_keys.append(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -504,7 +540,7 @@ class CPUOffloadingManager(OffloadingManager):
             state.store_miss_keys.update(new_store_misses)
 
         recorded_keys = set(keys_to_store)
-        recorded_keys.update(ready_existing_keys)
+        recorded_keys.update(ready_existing_keys, pending_existing_keys)
         # Record once before any allocation-related early return. Store
         # candidates are classified as insertions only after allocation succeeds.
         self._record_request_cache_access(
@@ -528,7 +564,7 @@ class CPUOffloadingManager(OffloadingManager):
             # A drain extends the request's prefix: inserted, reused, or pending
             # when offered. Evicting that prefix would make the stored suffix
             # unreachable.
-            protected |= state.seen_keys | state.offered_pending_keys
+            protected |= state.seen_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
@@ -693,28 +729,28 @@ class CPUOffloadingManager(OffloadingManager):
 
         if stored_keys and self.events is not None:
             self.events.append(
-                OffloadingEvent(
-                    keys=stored_keys,
-                    medium=self.medium,
-                    removed=False,
+                OffloadingEvent.stored(
+                    stored_keys,
+                    stored_positions,
+                    req_context,
+                    self.medium,
                     removal_expected=True,
-                    req_id=req_context.req_id,
-                    positions=stored_positions,
                 )
             )
         return removed_keys
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        # A commit that never reached prepare_load (an abort, say) is released
+        # here.
+        self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
             self._retention.on_request_finished(req_context, ())
             return
         stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
-        keys = (state.seen_keys | state.offered_pending_keys) - (
-            stored_chunks or {}
-        ).keys()
+        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(req_context, keys)
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
@@ -744,16 +780,16 @@ class CPUOffloadingManager(OffloadingManager):
         # One head-to-tail order across groups needs every position.
         if len(positions) == len(keys):
             keys.sort(key=positions.__getitem__)
-        self._policy.on_request_finished(
-            keys,
-            state.inserted_keys - state.reused_keys,
-            state.reused_keys,
-            req_context,
-        )
+        self._policy.on_request_finished(keys, state.reused_keys, req_context)
         return state
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        # Only a live plan keeps its pins: a request waiting for device blocks
+        # must not hold the cache, and its next commit re-pins what is left.
+        live = context.live_plan_req_ids
+        for req_id in [req_id for req_id in self._commit_pins if req_id not in live]:
+            self._release_commit_pins(req_id)
         self._retention.sweep_expired()
         return False
 
@@ -776,6 +812,7 @@ class CPUOffloadingManager(OffloadingManager):
             if state.counted_keys or state.stored_chunks is not None
         }
         self._finished_req_ids.clear()
+        self._commit_pins.clear()
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0

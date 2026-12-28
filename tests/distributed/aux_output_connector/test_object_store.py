@@ -1767,6 +1767,141 @@ def test_aux_output_metrics_counters():
     writer.close()
 
 
+def test_aux_object_writer_flush_sync_mr_pipeline_and_markers():
+    """`AuxObjectWriter.flush` waits for sync puts, Stage-2 MR sends, and drop
+    markers, raises `TimeoutError` on expiry, and returns cleanly after `close`."""
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class _GatedStore(DictObjectStore):
+        def put_batch(self, keys: list[str], values: list[bytes]) -> None:
+            entered.set()
+            assert gate.wait(timeout=5.0)
+            super().put_batch(keys, values)
+
+    store = _GatedStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    try:
+        # Idle flush returns immediately.
+        writer.flush(timeout_s=1.0)
+
+        data = np.arange(8, dtype=np.int32).reshape(4, 2)
+        tids = np.arange(4, dtype=np.int32)
+        writer.put(
+            [("job/g/b0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            writer.flush(timeout_s=0.05)
+        gate.set()
+        writer.flush(timeout_s=5.0)
+        assert "job/g/b0" in store.objects
+    finally:
+        gate.set()
+        writer.close()
+
+    # Stage-2 MR pipeline: flush must wait for `_sender_thread` RDMA send.
+    mr_gate = threading.Event()
+    mr_entered = threading.Event()
+    backing, mr_store = _make_fake_mr_store(mr_put=True)
+    orig_mr_put = mr_store.put_batch_from_mr
+
+    def _gated_mr_put(keys, ptrs, sizes):
+        mr_entered.set()
+        assert mr_gate.wait(timeout=5.0)
+        return orig_mr_put(keys, ptrs, sizes)
+
+    mr_store.put_batch_from_mr = _gated_mr_put
+    mr_writer = AuxObjectWriter(mr_store, timeout_s=5.0)
+    try:
+        mr_writer.put(
+            [("job/g/mr0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert mr_entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            mr_writer.flush(timeout_s=0.05)
+        mr_gate.set()
+        mr_writer.flush(timeout_s=5.0)
+        assert "job/g/mr0" in backing.objects
+    finally:
+        mr_gate.set()
+        mr_writer.close()
+
+    # Drop-marker settlement: flush must wait until failed-write marker lands.
+    mk_gate = threading.Event()
+    mk_entered = threading.Event()
+
+    class _MarkerGatedStore(DictObjectStore):
+        def put_batch(self, keys: list[str], values: list[bytes]) -> None:
+            if any(k.endswith(".dropped") for k in keys):
+                mk_entered.set()
+                assert mk_gate.wait(timeout=5.0)
+                super().put_batch(keys, values)
+                return
+            raise RuntimeError("injected write failure")
+
+    mk_store = _MarkerGatedStore()
+    mk_writer = AuxObjectWriter(mk_store, timeout_s=5.0)
+    try:
+        mk_writer.put(
+            [("job/g/m0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert mk_entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            mk_writer.flush(timeout_s=0.05)
+        mk_gate.set()
+        mk_writer.flush(timeout_s=5.0)
+        assert "job/g/m0.dropped" in mk_store.objects
+    finally:
+        mk_gate.set()
+        mk_writer.close()
+
+    # Flushing an already-closed writer returns immediately without blocking.
+    mk_writer.flush(timeout_s=1.0)
+
+
+def test_worker_flush_aux_output_and_connector_delegation():
+    """`WorkerBase.flush_aux_output` applies metadata then drains pending writes,
+    and `ObjectAuxOutputWorkerConnector.flush` delegates to `AuxObjectWriter.flush`."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.aux_output_connector.worker import (
+        ObjectAuxOutputWorkerConnector,
+    )
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    events: list[tuple] = []
+
+    class _FakeConnector:
+        def begin_step(self, meta) -> None:
+            events.append(("begin_step", meta))
+
+        def flush(self, timeout_s: float | None = None) -> None:
+            events.append(("flush", timeout_s))
+
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(aux_output_connector=_FakeConnector())
+    )
+    WorkerBase.flush_aux_output(worker, "meta0")  # type: ignore[arg-type]
+    assert events == [("begin_step", "meta0"), ("flush", None)]
+
+    worker_none = SimpleNamespace(
+        model_runner=SimpleNamespace(aux_output_connector=None)
+    )
+    WorkerBase.flush_aux_output(worker_none, "meta0")  # type: ignore[arg-type]
+
+    # ObjectAuxOutputWorkerConnector.flush forwards to its AuxObjectWriter.
+    flushed: list[float | None] = []
+    conn = object.__new__(ObjectAuxOutputWorkerConnector)
+    conn._writer = SimpleNamespace(  # type: ignore[assignment]
+        flush=lambda timeout_s=None: flushed.append(timeout_s)
+    )
+    conn.flush(timeout_s=2.5)
+    assert flushed == [2.5]
+    conn._writer = None
+    conn.flush()
+
+
 def test_read_aux_fields_single_pass_cp_out_and_validation():
     import torch
 

@@ -4,15 +4,18 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
     async_tensor_h2d,
+    aux_stream,
     available_cpu_count,
     common_broadcastable_dtype,
     current_stream,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
+    new_unpooled_stream,
     set_default_torch_dtype,
     set_random_seed,
     set_torch_threads_for_runtime,
@@ -251,6 +254,29 @@ def test_async_tensor_h2d_staging(device):
         async_tensor_h2d([1, 2, 3], device=device, dtype=torch.int32),
         torch.tensor([1, 2, 3], dtype=torch.int32, device=device),
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_new_unpooled_stream_is_not_a_pooled_stream() -> None:
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    streams = [new_unpooled_stream(device) for _ in range(40)]
+    assert all(stream.device == device for stream in streams)
+    handles = {stream.native_handle for stream in streams}
+    assert len(handles) == len(streams)
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert not handles & pooled
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_aux_stream_is_not_a_pooled_stream(monkeypatch) -> None:
+    """The graph_capture() stream comes from torch's pool: if it were the aux
+    stream, work forked to aux_stream() would run on the capture stream."""
+    monkeypatch.setattr("vllm.utils.torch_utils._aux_stream", None)
+    stream = aux_stream()
+    assert stream is not None
+    assert aux_stream() is stream
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert stream.native_handle not in pooled
 
 
 def test_set_random_seed_differs_per_data_parallel_index():

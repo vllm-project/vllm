@@ -138,11 +138,10 @@ class _HeapLRUReference(CachePolicy):
     def on_request_finished(
         self,
         keys: Sequence[OffloadKey],
-        insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        del insertion_only_keys, reused_keys
+        del reused_keys
         self._request_ranks.pop(req_context.req_id, None)
         self._update_recency(reversed(keys))
 
@@ -334,7 +333,7 @@ def test_lru_eviction_matches_heap_reference(seed: int):
         elif kind < 0.76:
             ordered = sorted(request_keys, key=positions.__getitem__)
             for p in policies:
-                p.on_request_finished(ordered, set(), set(), ctx)
+                p.on_request_finished(ordered, set(), ctx)
         elif kind < 0.94:
             n = rng.randrange(0, 8)
             protected = set(rng.sample(keyspace, rng.randrange(0, 12)))
@@ -375,7 +374,7 @@ def test_lru_finished_request_ranks_are_appended_to_the_tail():
     # Tails precede heads within the running request: out of tail order.
     assert len(index.sorted_ranks) == len(keys) - 1
 
-    policy.on_request_finished(keys, set(), set(), ctx)
+    policy.on_request_finished(keys, set(), ctx)
 
     assert list(index.tail) == list(reversed(keys))
     assert not index.sorted_ranks
@@ -391,7 +390,7 @@ def test_lru_running_request_chunks_are_evicted_by_provisional_rank():
     finished = ReqContext(req_id="finished")
     finished_key = _key(50)
     policy.insert(finished_key, _ready_chunk(50), None, finished)
-    policy.on_request_finished([finished_key], set(), set(), finished)
+    policy.on_request_finished([finished_key], set(), finished)
     # More chunks of the running request complete after that: they are not
     # newer than the finished chunk, so they go to the sorted part.
     for i, key in enumerate(running_keys[1:], start=1):
@@ -417,7 +416,7 @@ def test_lru_failed_eviction_keeps_the_index_unchanged():
     keys = [_key(i) for i in range(6)]
     for i, key in enumerate(keys):
         policy.insert(key, _ready_chunk(i), (i + 1) * 16, running)
-    policy.on_request_finished(keys[:3], set(), set(), running)
+    policy.on_request_finished(keys[:3], set(), running)
     before = (list(index.tail.items()), list(index.sorted_entries))
 
     assert policy.evict(4, set(keys[:3])) is None

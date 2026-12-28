@@ -52,6 +52,7 @@ from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
     rocm_mxfp4_indexer_warmup,
 )
 from vllm.model_executor.warmup.triton_autotune import triton_autotune
+from vllm.model_executor.warmup.triton_moe_warmup import triton_moe_warmup
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
@@ -344,6 +345,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        triton_moe_warmup(worker)
         if current_platform.is_rocm():
             rocm_mxfp4_indexer_warmup(worker)
 

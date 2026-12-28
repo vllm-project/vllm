@@ -77,7 +77,6 @@ class _ExternalFIFOPolicy(CachePolicy):
     def on_request_finished(
         self,
         keys: Sequence[OffloadKey],
-        insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:

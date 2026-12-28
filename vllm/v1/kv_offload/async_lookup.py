@@ -19,8 +19,8 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the manager lock, so the accesses stay serialized.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
-  per step) and read by the background thread (get).  queue.Queue is
-  thread-safe.
+  per step) and read by the background thread (get).  reset() also empties
+  it under the manager lock.  queue.SimpleQueue is thread-safe.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
@@ -284,6 +284,11 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+        while True:
+            try:
+                self._lookup_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""

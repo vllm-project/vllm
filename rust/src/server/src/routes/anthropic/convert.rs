@@ -8,7 +8,7 @@ use thiserror_ext::AsReport as _;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, ChatContent,
     ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue,
-    GenerationPromptMode, ResolvedToolContext, SamplingParams,
+    GenerationPromptMode, OperatorRole, ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
@@ -120,7 +120,7 @@ pub(super) fn prepare_chat_request(
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
-        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty()))
+        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text, .. } if !text.is_empty()))
             && !content.has_tool_calls());
     Ok(ChatRequest {
         request_id: request_context.request_id,
@@ -154,6 +154,7 @@ pub(super) fn prepare_chat_request(
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,
+        label_commentary: false,
     })
 }
 
@@ -205,21 +206,27 @@ fn apply_tool_additions(
     }
 
     let mut request_tools = Vec::new();
+    let mut message_tools = vec![Vec::new(); messages.len()];
     for (message_index, tool) in declared.into_iter().flatten() {
-        let Some(message_index) = message_index else {
-            request_tools.push(tool);
-            continue;
-        };
-        let ChatMessage::Developer { tools, .. } = &mut messages[message_index] else {
-            unreachable!("only system messages add tools");
-        };
-        tools.get_or_insert_default().push(tool);
+        match message_index {
+            Some(message_index) => message_tools[message_index].push(tool),
+            None => request_tools.push(tool),
+        }
     }
-    // A message without text is empty once its additions changed nothing or
+    // A system message that adds tools declares them, with its text. A
+    // message without text is empty once its additions changed nothing or
     // moved to a later message.
-    messages.retain(|message| {
-        !matches!(message, ChatMessage::Developer { content, tools: None } if content.is_empty())
-    });
+    *messages = std::mem::take(messages)
+        .into_iter()
+        .zip(message_tools)
+        .filter_map(|(message, tools)| match message {
+            ChatMessage::Developer { content } if !tools.is_empty() => Some(
+                ChatMessage::tool_declaration_with_text(tools, OperatorRole::Developer, content),
+            ),
+            ChatMessage::Developer { content } if content.is_empty() => None,
+            message => Some(message),
+        })
+        .collect();
     Ok(request_tools)
 }
 
@@ -281,7 +288,7 @@ fn append_message(
                     parts_to_content(parts)
                 }
             };
-            messages.push(ChatMessage::developer(content, None));
+            messages.push(ChatMessage::developer(content));
         }
         InputMessage::Assistant { content } => messages.push(match content {
             AssistantContent::Text(text) => ChatMessage::assistant_text(text),
@@ -290,7 +297,7 @@ fn append_message(
                     .into_iter()
                     .filter_map(|block| match block {
                         AssistantInputBlock::Text { text } => {
-                            Some(AssistantContentBlock::Text { text })
+                            Some(AssistantContentBlock::Text { text, phase: None })
                         }
                         AssistantInputBlock::Thinking { thinking, .. } => {
                             Some(AssistantContentBlock::Reasoning { text: thinking })

@@ -78,6 +78,24 @@ Set the config path via environment variable:
 export MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json
 ```
 
+Optionally override individual JSON settings at launch:
+
+```bash
+export MOONCAKE_MASTER=10.0.0.1:50051
+export MOONCAKE_GLOBAL_SEGMENT_SIZE=80GB
+```
+
+- `MOONCAKE_MASTER` overrides `master_server_address`.
+- `MOONCAKE_GLOBAL_SEGMENT_SIZE` overrides `global_segment_size`. It accepts bytes
+  (for example, `8589934592`) or `B`, `KB`, `MB`, and `GB` units, using powers of 1024.
+  The effective value must remain positive in `embedded` mode and zero in
+  `standalone-store` mode.
+
+When an override is unset, the JSON value or its existing default is used. These
+settings are read when loading the configuration. They also apply to the Store
+client used by `ECMooncakeConnector` with
+[`cross_encoder_cache`](cross_encoder_cache.md) enabled.
+
 ## Usage
 
 ### Single-Node KV Cache Offloading
@@ -246,6 +264,11 @@ Cache groups marked `prefix_cacheable=False` are excluded from shared-layout
 validation, Store transfers, and prefix lookup. Unsupported layouts in participating
 groups use the rank-local fallback.
 
+For backends such as vLLM-Ascend that return multiple tensors per layer,
+use rank-local Store with the same component order and layout on all ranks.
+Leave `store_tp_size` unset and `enable_store_tp_lcm` disabled. Use a distinct
+`cache_prefix` for deployments with incompatible layouts.
+
 When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
 
 #### Sharing MLA cache across PCP and DCP layouts
@@ -408,6 +431,8 @@ Strict isolation requires a Mooncake master started with `--enable_multi_tenants
 | Variable | Description | Default |
 | --- | --- | --- |
 | `MOONCAKE_CONFIG_PATH` | Path to Mooncake JSON config file | (required) |
+| `MOONCAKE_MASTER` | Override `master_server_address` in the JSON config | JSON value; empty string if absent |
+| `MOONCAKE_GLOBAL_SEGMENT_SIZE` | Override `global_segment_size` in the JSON config; accepts bytes or `B`, `KB`, `MB`, `GB` units | JSON value; 4 GiB if absent |
 | `VLLM_MOONCAKE_BOOTSTRAP_PORT` | Bootstrap port for MooncakeConnector P2P transfer (disagg mode only) | 8998 |
 | `MOONCAKE_PREFERRED_SEGMENT` | Pin this rank's replicas to a specific owner segment (`host:port`); used in `standalone-store` mode | — |
 | `MOONCAKE_REQUESTER_LOCAL_HOSTNAME` | Override the hostname the vLLM rank registers with Mooncake as a requester. Defaults to the rank's resolved IP. | — |

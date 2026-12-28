@@ -762,6 +762,23 @@ def test_mistral5_moe_tactics_are_shared_by_board_variants(
         assert (tactics.load_tactics(name) is not None) == ("B300" in device_name)
 
 
+def test_moe_tactic_tables_leave_out_hanging_tactics():
+    """In FlashInfer < 0.7.8 their FC1 can wait forever (flashinfer#10950)."""
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_tactics as tactics,
+    )
+
+    hanging = [
+        (path.name, bucket)
+        for path in tactics.CONFIGS_DIR.glob("*.json")
+        for bucket, (route_tile, (_, cluster, _), _, k_steps, _) in (
+            tactics.load_tactics(path.name).items()
+        )
+        if route_tile == 16 and cluster == (2, 1) and k_steps[0] == 4
+    ]
+    assert not hanging
+
+
 @pytest.mark.parametrize("max_seq_len", [335872, 1048576])
 def test_mistral5_max_position_embeddings_from_max_seq_len(max_seq_len: int):
     """Real Mistral 5 params.json has `max_seq_len` but no `max_position_embeddings`;

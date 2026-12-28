@@ -14,7 +14,10 @@ from transformers import AutoTokenizer
 
 from tests.quantization.utils import is_quant_method_supported
 from vllm import LLM, SamplingParams
-from vllm.model_executor.kernels.linear import HummingHadamardNvFp4LinearKernel
+from vllm.model_executor.kernels.linear import (
+    HummingHadamardNvFp4LinearKernel,
+    NvFp4LinearLayerConfig,
+)
 
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsW4A4Fp4,
@@ -28,6 +31,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.transform.scheme
 from vllm.model_executor.layers.quantization.compressed_tensors.transform.schemes.linear_humming_nvfp4 import (  # noqa: E501
     HummingNvFP4HadamardLinearMethod,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.platforms import current_platform
 
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
@@ -244,7 +248,12 @@ def test_hadamard_fp4_routing(
         "_get_linear_backend",
         lambda quantization: linear_backend,
     )
-    scheme = Mock(spec=CompressedTensorsW4A4Fp4, use_a16=use_a16)
+    config = NvFp4LinearLayerConfig(
+        activation_quant_key=None if use_a16 else kNvfp4Dynamic
+    )
+    scheme = Mock(
+        spec=CompressedTensorsW4A4Fp4, use_a16=use_a16, kernel=Mock(config=config)
+    )
     method = CompressedTensorsLinearTransformMethod.from_schemes(
         Mock(), scheme, {0: input_tfm}, output_tfms
     )

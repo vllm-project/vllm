@@ -125,14 +125,14 @@ def gdn_mapping(
         raise ValueError("Unsupported GDN canonical state geometry")
     payload = sum(geometry.component_bytes)
     if (
-        raw.dtype != torch.int8
+        raw.dtype not in (torch.int8, torch.uint8)
         or tuple(raw.shape) != (num_blocks, 1, 1, payload)
         or raw.stride(0) != spec.page_size_bytes
         or raw.stride(-1) != 1
         or raw.storage_offset() % 4
         or not 0 <= rank < tp_size
     ):
-        raise ValueError("Unsupported GDN raw page shape, stride or alignment")
+        raise ValueError("Unsupported GDN raw page dtype, shape, stride or alignment")
     runs = []
     local = canonical = 0
     for size in geometry.component_bytes:

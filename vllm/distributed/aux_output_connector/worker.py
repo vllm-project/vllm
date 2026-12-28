@@ -483,6 +483,9 @@ class AuxOutputWorkerConnector(ABC):
         """Keys of the objects the writer dropped since the last call."""
         return None
 
+    def flush(self, timeout_s: float | None = None) -> None:  # noqa: B027
+        """Wait for all queued auxiliary-output writes to finish."""
+
     def begin_step(self, metadata: AuxOutputConnectorMetadata | None) -> None:
         """Apply one scheduler step's request and block-hash updates.
 
@@ -879,6 +882,12 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         """Keys of the objects the writer dropped since the last call."""
         writer = self._writer
         return (writer.take_dropped() or None) if writer is not None else None
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait for all queued asynchronous object-store writes to complete."""
+        writer = self._writer
+        if writer is not None:
+            writer.flush(timeout_s=timeout_s)
 
     def _flush_deferred_put(
         self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]

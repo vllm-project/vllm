@@ -364,52 +364,16 @@ def test_irecv_tensor_dict_send_allgather_postprocess_binds_keys(
     torch.testing.assert_close(td["b"], torch.ones(4, dtype=torch.int32))
 
 
-@pytest.mark.parametrize("aliased", [False, True])
-def test_cuda_communicator_checkpoints_flashinfer_workspaces(
-    monkeypatch: pytest.MonkeyPatch,
-    aliased: bool,
-) -> None:
-    group = object()
-    normal_workspace = Mock()
-    quant_workspace = normal_workspace if aliased else Mock()
-    unique_workspaces = (
-        [normal_workspace] if aliased else [normal_workspace, quant_workspace]
-    )
-
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", normal_workspace)
-    monkeypatch.setattr(
-        flashinfer_all_reduce, "_fi_ar_quant_workspace", quant_workspace
-    )
-    monkeypatch.setattr(
-        flashinfer_all_reduce,
-        "_fi_ar_workspace_groups",
-        {id(workspace): group for workspace in unique_workspaces},
-    )
-    monkeypatch.setattr(
-        flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
-    )
-
-    communicator = CudaCommunicator.__new__(CudaCommunicator)
-    communicator.cpu_group = group
-    communicator.fi_ar_comm = None
-    communicator.all2all_manager = None
-    communicator.checkpoint_prepare()
-    communicator.checkpoint_restore()
-
-    for workspace in unique_workspaces:
-        workspace.checkpoint_prepare.assert_called_once_with()
-        workspace.checkpoint_restore.assert_called_once_with(group)
-
-
 def _fi_ar_communicator(
-    monkeypatch: pytest.MonkeyPatch, group: object, normal: Mock, quant: Mock
+    monkeypatch: pytest.MonkeyPatch, group: object, *workspaces: Mock
 ) -> CudaCommunicator:
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", normal)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", quant)
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "_fi_ar_workspaces", dict(enumerate(workspaces))
+    )
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_fi_ar_workspace_groups",
-        {id(normal): group, id(quant): group},
+        {id(workspace): group for workspace in workspaces},
     )
     monkeypatch.setattr(
         flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
@@ -446,6 +410,21 @@ def test_cuda_communicator_suspend_detaches_flashinfer_workspaces(
     assert isinstance(pynccl_comm, Mock)
     pynccl_comm.suspend.assert_called_once_with()
     pynccl_comm.resume.assert_called_once_with()
+
+
+def test_cuda_communicator_checkpoints_flashinfer_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = object()
+    workspaces = (Mock(), Mock())
+    communicator = _fi_ar_communicator(monkeypatch, group, *workspaces)
+    communicator.fi_ar_comm = None
+    communicator.checkpoint_prepare()
+    communicator.checkpoint_restore()
+
+    for workspace in workspaces:
+        workspace.checkpoint_prepare.assert_called_once_with()
+        workspace.checkpoint_restore.assert_called_once_with(group)
 
 
 def test_cuda_communicator_checkpoint_rejects_symm_mem_workspace(
@@ -586,21 +565,14 @@ def test_create_workspace_joins_collective_vote_when_local_probe_raises(
     fake_comm.create_allreduce_fusion_workspace.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "getter_name", ["get_fi_ar_workspace", "get_fi_ar_quant_workspace"]
-)
 def test_flashinfer_workspace_failure_does_not_repeat_mnnvl_vote(
     monkeypatch: pytest.MonkeyPatch,
-    getter_name: str,
 ) -> None:
-    # The public getters latch failures, keeping probes out of the per-layer path.
+    # The public getter latches failures, keeping probes out of the per-layer path.
     fake_comm, vote = _patch_fi_ar_module(
         monkeypatch, node_count=2, fabric_supported=lambda device: False
     )
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace_failed", False)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace_failed", False)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspaces", {})
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_resolve_fi_ar_backend",
@@ -609,7 +581,7 @@ def test_flashinfer_workspace_failure_does_not_repeat_mnnvl_vote(
     monkeypatch.setattr(
         flashinfer_all_reduce, "_get_tuned_standalone_max_size", Mock(return_value=None)
     )
-    get_workspace = getattr(flashinfer_all_reduce, getter_name)
+    get_workspace = flashinfer_all_reduce.get_fi_ar_workspace
     args = (4, 0, 128, 64, torch.bfloat16, object())
 
     assert get_workspace(*args) is None
@@ -667,8 +639,7 @@ def test_flashinfer_standalone_workspace_size(
     monkeypatch.setattr(
         flashinfer_all_reduce.envs, "VLLM_ALLREDUCE_USE_FLASHINFER", enabled
     )
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspaces", {})
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_resolve_fi_ar_backend",
@@ -721,9 +692,7 @@ def test_flashinfer_workspace_failure_is_not_retried(
 ) -> None:
     """Creation is collective; retrying it per all-reduce desyncs ranks."""
     create_workspace = Mock(return_value=None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
-    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace_failed", False)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspaces", {})
     monkeypatch.setattr(
         flashinfer_all_reduce,
         "_resolve_fi_ar_backend",

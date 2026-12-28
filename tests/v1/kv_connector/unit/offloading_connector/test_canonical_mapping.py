@@ -87,7 +87,8 @@ def test_gdn_rejects_incompatible_components(damage):
 @pytest.mark.parametrize("consumer_tp", [1, 2, 4])
 @pytest.mark.parametrize("conv_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("padding", [0, 32])
-def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding):
+@pytest.mark.parametrize("raw_dtype", [torch.int8, torch.uint8])
+def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding, raw_dtype):
     """An independent projection/head oracle catches rank-major GDN corruption."""
     # Global Q/K widths 16, V width 32; temporal has eight (V=4,K=2) heads.
     sizes = (96, 96, 192, 256)
@@ -128,7 +129,7 @@ def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding):
         raw = backing.as_strided(
             (NUM_BLOCKS, 1, 1, local_bytes), (physical_page, 7, 5, 1), storage_offset=32
         )
-        mapping = gdn_mapping(spec, raw, NUM_BLOCKS, tp, rank)
+        mapping = gdn_mapping(spec, raw.view(raw_dtype), NUM_BLOCKS, tp, rank)
         assert mapping.parallelism_agnostic
         return backing, raw.squeeze((1, 2)), mapping, physical_page
 

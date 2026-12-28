@@ -138,7 +138,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
-    VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
+    VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine", "mori_io"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -1206,12 +1206,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Queue size for fastsafetensors ParallelLoader pipelined weight
     # loading. Peak load-time VRAM is roughly
-    # model_weights + (1 + queue_size) * shard_size.
+    # model_weights + (2 + queue_size) * chunk_size, where a chunk is a
+    # shard, or part of one for shards over 5 GiB.
     # Default 0 preserves the non-pipelined memory footprint so this
     # change does not shrink the loadable-model envelope. Set to 1
     # (or higher) to overlap producing the next shard's device buffer
     # with the consumer copying the current shard into model params,
-    # at the cost of `queue_size` extra shard-sized buffers resident
+    # at the cost of `queue_size` extra chunk-sized buffers resident
     # at peak during loading.
     "VLLM_FASTSAFETENSORS_QUEUE_SIZE": lambda: int(
         os.getenv("VLLM_FASTSAFETENSORS_QUEUE_SIZE", "0")
@@ -1316,10 +1317,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
     # one multi-node NVLink domain with an IMEX channel. It fails startup
-    # without. "auto" uses copy engines when every rank can, and NCCL otherwise;
-    # on ROCm it keeps NCCL.
+    # without. "mori_io" (ROCm, needs MoRI) writes them into receive slots
+    # pre-registered on the next stage with MoRI-IO: over xGMI on one node, over
+    # RDMA across nodes, for any PP size. "auto" uses copy engines when every
+    # rank can, and NCCL otherwise; on ROCm it keeps NCCL.
     "VLLM_PP_TRANSPORT": env_with_choices(
-        "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine"]
+        "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine", "mori_io"]
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel

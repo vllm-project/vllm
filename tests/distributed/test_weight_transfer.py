@@ -2243,7 +2243,7 @@ def _packed_ipc_engine(monkeypatch, bufs: list[torch.Tensor]):
 
     monkeypatch.setattr(packed_mod, "rebuild_cuda_tensor", lambda *a: bufs[a[0]])
     monkeypatch.setattr(reload_mod, "start_reload", lambda model: None)
-    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args: None)
+    monkeypatch.setattr(reload_mod, "finish_reload", lambda *args, **kwargs: None)
     model = MagicMock(spec=torch.nn.Module)
     model.load_weights = MagicMock()
     engine = IPCWeightTransferEngine(

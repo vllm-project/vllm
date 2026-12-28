@@ -156,6 +156,8 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Mistral5ForCausalLM",
         "Mistral5ForConditionalGeneration",
         "Mistral5MTP",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Step5ForCausalLM",
@@ -195,6 +197,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
+                    "MuseGlimmerForCausalLM",
+                    "MuseGlimmerForConditionalGeneration",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
