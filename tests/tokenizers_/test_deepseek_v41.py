@@ -228,6 +228,62 @@ def test_mid_system_gets_its_own_marker_and_generation_header():
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"thinking": False},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>You are helpful."
+                "<｜Assistant｜></think>"
+            ),
+        ),
+        (
+            {"thinking": True, "reasoning_effort": "low"},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+                "You are helpful.<｜Assistant｜><think>"
+            ),
+        ),
+        (
+            {"thinking": False, "add_generation_prompt": False},
+            "<｜begin▁of▁sentence｜><｜System｜>You are helpful.",
+        ),
+    ],
+)
+def test_system_only_request_generation_header(kwargs, expected):
+    assert render([{"role": "system", "content": "You are helpful."}], **kwargs) == (
+        expected
+    )
+
+
+def test_leading_system_before_assistant_gets_assistant_header():
+    messages = [
+        {"role": "system", "content": "policy"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert render(messages, thinking=False, add_generation_prompt=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+    )
+    assert render(messages, thinking=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜Assistant｜></think>"
+    )
+    assert render(
+        [*messages, {"role": "user", "content": "question"}],
+        thinking=True,
+    ) == (
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 "
+        "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        "policy<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜User｜>question<｜Assistant｜><think>"
+    )
+
+
 @pytest.fixture
 def renderer(tmp_path: Path):
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
@@ -389,9 +445,6 @@ def render_with_media(request, monkeypatch):
         get_placeholder_str=lambda *args: "<｜deepseek_image｜>"
     )
     monkeypatch.setattr(
-        BaseMultiModalItemTracker, "mm_processor", property(lambda self: processor)
-    )
-    monkeypatch.setattr(
         BaseMultiModalItemTracker, "model_cls", property(lambda self: model_cls)
     )
     cls = RENDERER_REGISTRY.load_renderer_cls("deepseek_v41")
@@ -405,6 +458,7 @@ def render_with_media(request, monkeypatch):
         hf_config=SimpleNamespace(),
     )
     renderer.tokenizer = _TOK
+    renderer.mm_processor = cast(Any, processor)
     renderer._apply_chat_template_async = make_async(renderer._apply_chat_template)
 
     def run(messages, **kwargs):
