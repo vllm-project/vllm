@@ -40,7 +40,6 @@ class ECAsyncLoadScheduler:
         self._entries: dict[str, ECAsyncLoad] = {}
         self._tried: dict[str, set[str]] = {}
         self._query: Callable[[Request, int], int | None] = lambda request, i: None
-        self._reserve: EncoderCacheReservation | None = None
 
     def select_loads(self, identifiers: list[str]) -> set[str]:
         """Select all candidates by default; override to filter before reservation."""
@@ -51,14 +50,13 @@ class ECAsyncLoadScheduler:
     ) -> None:
         self._query = query
 
-    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
-        self._reserve = reserve
-
     def prepare(
         self,
         request: Request,
         input_ids: list[int],
         blocked_input_id: int | None = None,
+        *,
+        reserve: EncoderCacheReservation,
     ) -> bool:
         if any(request.request_id in entry.waiters for entry in self._entries.values()):
             return False
@@ -99,12 +97,8 @@ class ECAsyncLoadScheduler:
             new.add(key)
         if new or shared:
             selected = new | shared
-            releases = (
-                self._reserve(
-                    request, [i for key, i in inputs.items() if key in selected]
-                )
-                if self._reserve is not None
-                else None
+            releases = reserve(
+                request, [i for key, i in inputs.items() if key in selected]
             )
             if releases is None:
                 for key in new:

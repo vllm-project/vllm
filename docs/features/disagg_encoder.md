@@ -871,10 +871,16 @@ terminal result returns. A safe miss releases the reservation and permits local
 encoding on a subsequent scheduling step; the request does not retry that load.
 Scheduler-side rejection can continue with local encoding in the same pass.
 
-The Base implementation binds the EncoderCacheManager's query and reservation
-callbacks and prepares only core-selected inputs. The coordinator deduplicates
-loads, tracks shared waiters, and keeps failed loads from being retried within
-the same request. A blocked input can join an existing load, but cannot start one.
+The Base implementation stores the EncoderCacheManager's reservation callback.
+Scheduler-side connectors can call `reserve_encoder_cache(request, input_ids)`
+without using the shared async loader. It returns completion callbacks, or `None`
+if reservations are unavailable or capacity is insufficient. Report `True` only
+when the GPU output is usable, or `False` after a failed transfer safely stops.
+The Base implementation binds the cache query and passes its reservation method
+to the coordinator's `prepare(..., reserve=...)` for core-selected inputs.
+The coordinator deduplicates loads, tracks shared waiters, and keeps failed loads
+from being retried within the same request. A blocked input can join an existing
+load, but cannot start one.
 
 Use `take_loads()` to build backend worker metadata, or specialize dispatch when
 staging space is limited. Feed terminal results to `complete()`: `True` means the

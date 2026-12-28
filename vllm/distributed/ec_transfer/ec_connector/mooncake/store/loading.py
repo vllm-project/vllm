@@ -26,6 +26,7 @@ from .store_client import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.ec_transfer.ec_connector.base import EncoderCacheReservation
     from vllm.v1.request import Request
 
 
@@ -50,6 +51,8 @@ class StoreLoadScheduler(ECAsyncLoadScheduler):
         request: Request,
         input_ids: list[int],
         blocked_input_id: int | None = None,
+        *,
+        reserve: EncoderCacheReservation,
     ) -> bool:
         if blocked_input_id is not None and (
             request.mm_features[blocked_input_id].identifier in self._entries
@@ -66,7 +69,7 @@ class StoreLoadScheduler(ECAsyncLoadScheduler):
                     raise ValueError("Conflicting encoder output specifications")
                 self._specs[key] = spec
                 selected.append(i)
-            return super().prepare(request, selected)
+            return super().prepare(request, selected, reserve=reserve)
         finally:
             self._specs = {
                 key: spec for key, spec in self._specs.items() if key in self._entries

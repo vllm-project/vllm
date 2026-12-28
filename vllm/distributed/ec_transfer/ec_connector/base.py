@@ -99,6 +99,7 @@ class ECConnectorWorkerMetadata(ABC):
 class ECConnectorBase(ABC):
     def __init__(self, vllm_config: "VllmConfig", role: ECConnectorRole):
         self._connector_metadata: ECConnectorMetadata | None = None
+        self._encoder_cache_reservation: EncoderCacheReservation | None = None
         self._vllm_config = vllm_config
         self._role = role
         if vllm_config.ec_transfer_config is not None:
@@ -298,9 +299,18 @@ class ECConnectorBase(ABC):
             loads.bind_encoder_cache_query(query)
 
     def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
-        """Bind Manager-owned load admission and completion callbacks."""
-        if (loads := self.get_async_load_scheduler()) is not None:
-            loads.bind_encoder_cache_reservation(reserve)
+        """Provide the Manager's encoder-cache reservation callback."""
+        self._encoder_cache_reservation = reserve
+
+    def reserve_encoder_cache(
+        self, request: "Request", input_ids: list[int]
+    ) -> dict[str, Callable[[bool], None]] | None:
+        """Reserve load capacity; settle callbacks with readiness or safe failure.
+
+        Return None if reservations are unavailable or capacity is insufficient.
+        """
+        reserve = self._encoder_cache_reservation
+        return reserve(request, input_ids) if reserve is not None else None
 
     def get_async_load_scheduler(self) -> "ECAsyncLoadScheduler | None":
         """Opt into shared async loading; report completion through this object.
@@ -394,7 +404,9 @@ class ECConnectorBase(ABC):
         A blocked input may join an existing load but must not start a new one.
         """
         loads = self.get_async_load_scheduler()
-        return loads is None or loads.prepare(request, input_ids, blocked_input_id)
+        return loads is None or loads.prepare(
+            request, input_ids, blocked_input_id, reserve=self.reserve_encoder_cache
+        )
 
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int

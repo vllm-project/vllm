@@ -843,6 +843,47 @@ def test_late_load_completion_does_not_restore_cancelled_request(reset):
     assert manager.num_freeable_slots == 4
 
 
+def test_connector_reserves_cache_without_async_loader(tmp_path):
+    """Custom loading can reserve capacity and roll back through the Base API."""
+    from tests.config_utils import create_test_vllm_config
+    from tests.v1.core.utils import create_requests
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import (
+        ECExampleConnector,
+    )
+
+    config = create_test_vllm_config(
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        )
+    )
+    connector = ECExampleConnector(config, ECConnectorRole.SCHEDULER)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 2)]],
+    )
+    manager = EncoderCacheManager(2)
+    connector.bind_encoder_cache_reservation(manager.reserve_loads)
+    assert connector.get_async_load_scheduler() is None
+    callbacks = connector.reserve_encoder_cache(request, [0])
+    assert callbacks is not None and manager.num_free_slots == 0
+    assert manager.get_cached_num_encoder_embeds(request, 0) is None
+    assert connector.reserve_encoder_cache(request, [1]) is None
+    callbacks["a"](False)
+    assert manager.num_free_slots == manager.num_freeable_slots == 2
+    callbacks = connector.reserve_encoder_cache(request, [1])
+    assert callbacks is not None
+    callbacks["b"](True)
+    assert manager.get_cached_num_encoder_embeds(request, 1) == 2
+    manager.free(request)
+    assert manager.num_freeable_slots == 2
+
+
 def test_default_load_selection_defers_existence_checks_to_worker():
     """Worker-confirmed hits/misses share reservations and do not retry misses."""
     import threading
@@ -866,7 +907,6 @@ def test_default_load_selection_defers_existence_checks_to_worker():
     manager = EncoderCacheManager(4)
     coordinator = ECAsyncLoadScheduler()
     coordinator.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    coordinator.bind_encoder_cache_reservation(manager.reserve_loads)
     values = {"a": torch.arange(4).reshape(2, 2)}
     entered, finish = threading.Event(), threading.Event()
     reads = []
@@ -882,8 +922,10 @@ def test_default_load_selection_defers_existence_checks_to_worker():
     worker = MemoryWorker()
     cache = {}
     try:
-        assert not coordinator.prepare(owner, [0, 1])
-        assert not coordinator.prepare(peer, [], blocked_input_id=0)
+        assert not coordinator.prepare(owner, [0, 1], reserve=manager.reserve_loads)
+        assert not coordinator.prepare(
+            peer, [], blocked_input_id=0, reserve=manager.reserve_loads
+        )
         assert not reads and manager.num_free_slots == 0
         assert manager.get_cached_num_encoder_embeds(owner, 0) is None
         jobs = coordinator.take_loads()
@@ -910,7 +952,7 @@ def test_default_load_selection_defers_existence_checks_to_worker():
         assert set(cache) == {"a"} and torch.equal(cache["a"], values["a"])
         assert manager.num_free_slots == 2
         assert manager.get_cached_num_encoder_embeds(peer, 0) == 2
-        assert coordinator.prepare(owner, [0, 1])
+        assert coordinator.prepare(owner, [0, 1], reserve=manager.reserve_loads)
         assert not coordinator.take_loads()
         manager.free(owner)
         manager.free(peer)
@@ -946,7 +988,7 @@ def generic_async_connector(tmp_path):
             self.queries = []
             self.eligible = set()
 
-        def prepare(self, request, input_ids, blocked_input_id=None):
+        def prepare(self, request, input_ids, blocked_input_id=None, *, reserve):
             self.eligible = {
                 feature.identifier
                 for i, feature in enumerate(request.mm_features)
@@ -955,7 +997,7 @@ def generic_async_connector(tmp_path):
             selected = [
                 i for i in input_ids if request.mm_features[i].modality != "video"
             ]
-            return super().prepare(request, selected, blocked_input_id)
+            return super().prepare(request, selected, blocked_input_id, reserve=reserve)
 
         def select_loads(self, identifiers):
             self.queries.append(set(identifiers))
