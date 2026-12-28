@@ -1375,6 +1375,16 @@ class Platform:
         return 0
 
     @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        """Whether this platform supports non-gated MoE activations."""
+        return cls._enum in (
+            PlatformEnum.CUDA,
+            PlatformEnum.ROCM,
+            PlatformEnum.XPU,
+            PlatformEnum.CPU,
+        )
+
+    @classmethod
     def supports_eplb(cls) -> bool:
         """Whether this platform can run expert parallel load balancing."""
         return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
