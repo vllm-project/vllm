@@ -15,7 +15,6 @@ from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_t
 from vllm.lora.utils import get_captured_lora_counts
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 
 if HAS_TRITON:
@@ -30,6 +29,7 @@ if HAS_TRITON:
 from vllm import _custom_ops as ops
 
 from .punica_base import PunicaWrapperBase
+from .utils import map_lora_ids
 
 
 @final
@@ -89,11 +89,16 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
-        # TODO avoid gpu<->cpu sync here
-        with gpu_sync_allowed():
-            # Prepare cuda kernel metadata tensors
+        if (
+            self.device.type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        ):
             self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
             self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+        else:
+            lora_indices, prompt_mapping = map_lora_ids(mapping, lora_index_to_id)
+            self.token_mapping_meta.prepare_tensors_from_cpu(lora_indices)
+            self.prompt_mapping_meta.prepare_tensors_from_cpu(prompt_mapping)
 
     def add_shrink(
         self,

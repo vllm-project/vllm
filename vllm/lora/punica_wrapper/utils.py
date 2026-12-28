@@ -49,6 +49,25 @@ def compute_meta(
 
 
 # TODO see if this can be vectorized
+def map_lora_ids(
+    mapping: "LoRAMapping",
+    lora_index_to_id: list[int | None],
+) -> tuple[list[int], list[int]]:
+    """Map raw LoRA IDs in ``mapping`` to slot indices (``-1`` for no LoRA)."""
+    lora_id_to_index = {
+        lora_id: index
+        for index, lora_id in enumerate(lora_index_to_id)
+        if lora_id is not None
+    }
+    lora_indices = [
+        lora_id_to_index[x] if x > 0 else -1 for x in mapping.index_mapping
+    ]
+    prompt_mapping = [
+        lora_id_to_index[x] if x > 0 else -1 for x in mapping.prompt_mapping
+    ]
+    return lora_indices, prompt_mapping
+
+
 def convert_mapping(
     mapping: "LoRAMapping",
     lora_index_to_id: list[int | None],
