@@ -80,6 +80,7 @@ class TransferJobStatus:
     # Offload keys this job covers, in prefix order; passed to
     # manager.complete_*().
     keys: tuple[OffloadKey, ...]
+    positions: tuple[int, ...]
     is_store: bool
     # Unlike an async load, store jobs may be created next to it.
     is_sync_load: bool = False
