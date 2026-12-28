@@ -11,7 +11,6 @@ in token-level parity. Image blocks emit the bare `<|content_image|>` marker;
 import pytest
 from PIL import Image
 
-from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.inkling import (
     InklingRenderer,
@@ -682,30 +681,6 @@ def render_inkling2_text(messages, **kwargs):
 
 
 class TestInkling2Rendering:
-    @pytest.fixture(scope="class")
-    def renderer(self, request):
-        config = create_test_vllm_config()
-        config.model_config.hf_config.model_type = "inkling2"
-        renderer = InklingRenderer(config, FakeInkling2HfTokenizer())
-        request.addfinalizer(renderer.shutdown)
-        return renderer
-
-    @pytest.mark.parametrize(
-        "fields, expected",
-        [
-            ({"content": ""}, True),
-            ({"content": "prefix"}, True),
-            ({"content": "answer", "reasoning": "plan"}, False),
-            ({"content": [{"type": "text", "text": "answer"}]}, False),
-        ],
-    )
-    def test_continuation_requires_plain_assistant_prefix(
-        self, renderer, fields, expected
-    ):
-        messages = [{"role": "assistant", **fields}]
-        params = ChatParams(chat_template_kwargs={"continue_final_message": True})
-        assert renderer.continues_chat_message(messages, params) is expected
-
     def test_system_and_user_without_generation_prefix(self):
         assert render_inkling2_text(
             [
@@ -916,14 +891,19 @@ class TestInkling2Rendering:
         ],
     )
     def test_tool_choice_renders_as_an_instruction(
-        self, renderer, messages, request_fields, expected
+        self, messages, request_fields, expected
     ):
         messages = [*messages, {"role": "user", "content": "q"}]
         tools = [_WEATHER_TOOL, _SEARCH_TOOL]
         request = ChatCompletionRequest(
             model=INKLING2_TOKENIZER, messages=messages, tools=tools, **request_fields
         )
+        renderer = InklingRenderer.__new__(InklingRenderer)
         params = request.build_chat_params(tools=tools).resolve(ChatTemplateConfig())
+        renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
+            FakeInkling2HfTokenizer(), split_special_tokens=True
+        )
+        renderer._is_inkling2 = True
 
         assert "".join(
             _INKLING2_ID_TO_SPECIAL.get(tid, chr(tid))

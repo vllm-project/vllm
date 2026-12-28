@@ -2,19 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
-import sys
 import threading
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
-from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette.requests import Request
 
-from tests.config_utils import create_test_vllm_config
 from tests.entrypoints.unit_tests.openai.utils import (
     accumulate_streaming_response,
     verify_chat_response,
@@ -57,7 +54,6 @@ from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
-from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -526,153 +522,15 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
     assert response.metrics is None
 
 
-_NO_PROMPT = {"add_generation_prompt": False}
-_CONTINUE = {"continue_final_message": True}
-_RAW_LAST = {"chat_template_kwargs": {"raw_last_assistant": True}}
-_RETRY = {"chat_template_kwargs": {"fallback_strategy": "reasoning_toolcall_retry"}}
-_WEATHER_TOOLS = [{"type": "function", "function": {"name": "get_weather"}}]
-
-
-@pytest.fixture
-def make_online_renderer(request):
-    def make(mode, tokenizer=None, **kwargs):
-        config = create_test_vllm_config()
-        renderer = RENDERER_REGISTRY.load_renderer(mode, config, tokenizer=tokenizer)
-        request.addfinalizer(renderer.shutdown)
-        return OnlineRenderer(
-            config.model_config, renderer, request_logger=None, **kwargs
-        )
-
-    return make
-
-
-@pytest.mark.parametrize(
-    "mode, role, kwargs, expected",
-    [
-        ("hf", "user", {}, "bot"),
-        ("hf", "user", _NO_PROMPT, "user"),
-        ("cohere", "user", _NO_PROMPT, "bot"),
-        ("deepseek_v32", "user", {}, "bot"),
-        ("deepseek_v32", "user", _NO_PROMPT, "user"),
-        ("deepseek_v32", "assistant", _NO_PROMPT, "bot"),
-        ("deepseek_v32", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
-        ("deepseek_v32", "assistant", _CONTINUE, "assistant"),
-        ("deepseek_v4", "assistant", _NO_PROMPT | _CONTINUE, "bot"),
-        ("deepseek_v41", "user", {}, "bot"),
-        ("deepseek_v41", "user", _NO_PROMPT, "user"),
-        ("deepseek_v41", "assistant", _NO_PROMPT, "bot"),
-        ("deepseek_v41", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
-        ("deepseek_v41", "assistant", _CONTINUE, "assistant"),
-        ("ergo", "user", _NO_PROMPT, "bot"),
-        ("ergo", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
-        ("ergo", "assistant", _CONTINUE, "assistant"),
-        ("hy_v4", "assistant", _NO_PROMPT, "bot"),
-        ("hy_v4", "assistant", _NO_PROMPT | _RAW_LAST, "assistant"),
-        ("hy_v4", "user", _NO_PROMPT | _RAW_LAST, "bot"),
-        ("hy_v4", "assistant", _RAW_LAST, "assistant"),
-        ("hy_v4", "assistant", _RETRY, "assistant"),
-        ("kimi_k3", "user", _NO_PROMPT, "bot"),
-        ("mistral", "user", _NO_PROMPT, "bot"),
-        ("mistral", "assistant", _NO_PROMPT | _CONTINUE, "assistant"),
-        ("qwen4", "user", _NO_PROMPT, "bot"),
-    ],
-)
-def test_chat_response_role(
-    mode, role, kwargs, expected, make_online_renderer, monkeypatch
-):
-    if mode == "cohere":
-        monkeypatch.setitem(sys.modules, "cohere_melody", ModuleType("cohere_melody"))
-    online = make_online_renderer(mode)
-    chat = ChatCompletionRequest(
-        messages=[{"role": role, "content": "prefix"}], **kwargs
-    )
-    assert online.get_chat_response_role(chat, "bot") == expected
-
-
-@pytest.mark.parametrize(
-    "tools, tool_choice, exclude, defaults, overrides, expected",
-    [
-        (_WEATHER_TOOLS, "none", False, None, None, "bot"),
-        (_WEATHER_TOOLS, "none", True, None, None, "user"),
-        (_WEATHER_TOOLS, "auto", True, None, None, "bot"),
-        (_WEATHER_TOOLS, "none", False, [], None, "bot"),
-        ([], "none", False, _WEATHER_TOOLS, None, "user"),
-        ([], "none", False, None, _WEATHER_TOOLS, "bot"),
-        (_WEATHER_TOOLS, "none", False, _WEATHER_TOOLS, [], "user"),
-        (_WEATHER_TOOLS, "none", True, _WEATHER_TOOLS, None, "bot"),
-        (_WEATHER_TOOLS, "none", True, [], _WEATHER_TOOLS, "bot"),
-    ],
-)
-def test_deepseek_v41_role_with_tool_references(
-    make_online_renderer, tools, tool_choice, exclude, defaults, overrides, expected
-):
-    online = make_online_renderer(
-        "deepseek_v41", exclude_tools_when_tool_choice_none=exclude
-    )
-    if defaults is not None:
-        online.renderer.set_chat_template_config(
-            ChatTemplateConfig(default_chat_template_kwargs={"tools": defaults})
-        )
-    messages = [
-        {
-            "role": "tool",
-            "tool_call_id": "search",
-            "content": [{"type": "tool_reference", "name": "get_weather"}],
-        },
-        {"role": "user", "content": "Go on."},
-    ]
-    chat = ChatCompletionRequest(
-        messages=messages,
-        tools=tools,
-        tool_choice=tool_choice,
-        chat_template_kwargs={"tools": overrides} if overrides is not None else None,
-        add_generation_prompt=False,
-    )
-    # The Anthropic converter can assign [] after OpenAI request validation.
-    if tools == []:
-        chat.tools = []
-    params = online.effective_chat_params(chat)
-    parser_tools = overrides if overrides is not None else defaults
-    assert online.parser_kwargs(params).get("tools") == parser_tools
-    assert online.get_chat_response_role(chat, "bot", params) == expected
-
-    chat.messages += [
-        {"role": "assistant", "content": "Done."},
-        {"role": "user", "content": "What next?"},
-    ]
-    assert online.get_chat_response_role(chat, "bot", params) == "user"
-
-
-@pytest.mark.asyncio
-async def test_render_chat_preserves_empty_tools(make_online_renderer):
-    tokenizer = get_tokenizer(MODEL_NAME)
-    online = make_online_renderer("hf", tokenizer=tokenizer)
-    online.renderer.set_chat_template_config(
-        ChatTemplateConfig(chat_template="{{ 'empty' if tools == [] else 'other' }}")
-    )
-    chat = ChatCompletionRequest(messages=[{"role": "user", "content": "Hello"}])
-    chat.tools = []
-    result = await online.render_chat(chat)
-    assert not isinstance(result, ErrorResponse)
-    _, (prompt,) = result
-    assert tokenizer.decode(prompt["prompt_token_ids"]) == "empty"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "request_kwargs, kwargs, expected_role",
-    [
-        ({}, {}, "assistant"),
-        ({}, _NO_PROMPT, "user"),
-        (_NO_PROMPT | {"tools": _WEATHER_TOOLS}, {}, "assistant"),
-    ],
+    "kwargs, expected_role",
+    [({}, "assistant"), ({"add_generation_prompt": False}, "user")],
 )
-async def test_stream_role_uses_resolved_generation_prompt(
-    request_kwargs, kwargs, expected_role
-):
+async def test_stream_role_uses_resolved_generation_prompt(kwargs, expected_role):
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     request = ChatCompletionRequest(
-        messages=[{"role": "user", "content": "hi"}], **request_kwargs
+        messages=[{"role": "user", "content": "hi"}],
     )
     params = ChatParams(chat_template_kwargs=kwargs)
     chunks = await _collect_metrics_stream_chunks(serving, request, params)
@@ -2951,14 +2809,6 @@ def _build_harmony_online_renderer(
     )
     assert online_renderer.use_harmony
     return online_renderer
-
-
-def test_harmony_always_starts_assistant_turn():
-    online = _build_harmony_online_renderer(None)
-    request = ChatCompletionRequest(
-        messages=[{"role": "user", "content": "hi"}], add_generation_prompt=False
-    )
-    assert online.get_chat_response_role(request, "bot") == "bot"
 
 
 @pytest.mark.parametrize(

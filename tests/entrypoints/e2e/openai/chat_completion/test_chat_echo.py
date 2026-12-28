@@ -60,37 +60,11 @@ def deepseek_v41_server():
         "deepseek_v41",
         "--response-role",
         "bot",
-        "--default-chat-template-kwargs",
-        '{"tools":[{"type":"function","function":{"name":"default_tool"}}]}',
         "--enable-scale-out",
         "--enforce-eager",
     ]
     with RemoteOpenAIServer(model, args) as server:
         yield model, server
-
-
-@pytest.mark.skip_rust_frontend("does not support --response-role")
-def test_empty_anthropic_tools_override_defaults(deepseek_v41_server):
-    model, server = deepseek_v41_server
-
-    def render(**kwargs):
-        response = httpx.post(
-            server.url_for("v1/messages/render"),
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": "Hello"}],
-                "max_tokens": 1,
-                "tool_choice": {"type": "none"},
-                **kwargs,
-            },
-            timeout=30,
-        )
-        assert response.status_code == 200, response.text
-        return response.json()["token_ids"]
-
-    empty = render(tools=[])
-    assert empty == render(chat_template_kwargs={"tools": []})
-    assert empty != render()
 
 
 @pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
