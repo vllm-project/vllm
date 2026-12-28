@@ -85,10 +85,14 @@ class ECTieringScheduler(ECCPUScheduler):
                 self._primary,
                 filesystem,
                 namespace_digest,
+                encoder_weight_version=fs_config.encoder_weight_version,
             )
-            if fs_config.initial_weight_version is not None:
+            version = (
+                fs_config.initial_weight_version or fs_config.encoder_weight_version
+            )
+            if version is not None:
                 self.select_weight_version = self._tiering_manager.select_weight_version
-                self.select_weight_version(fs_config.initial_weight_version)
+                self.select_weight_version(version)
             self._filesystem = filesystem
         except Exception:
             if filesystem is not None:

@@ -24,6 +24,7 @@ _SUPPORTED_FS_KEYS = {
     "backpressure",
     "fsync",
     "initial_weight_version",
+    "encoder_weight_version",
 }
 
 _SUPPORTED_BACKPRESSURE_KEYS = {
@@ -132,6 +133,7 @@ class ECFileSystemTierConfig:
     backpressure: ECFileSystemBackpressureConfig
     fsync: bool
     initial_weight_version: str | None = None
+    encoder_weight_version: str | None = None
 
 
 def _parse_filesystem_tier(raw_tier: object) -> ECFileSystemTierConfig:
@@ -161,11 +163,21 @@ def _parse_filesystem_tier(raw_tier: object) -> ECFileSystemTierConfig:
         )
 
     version = raw_tier.get("initial_weight_version")
-    if version is not None and (not isinstance(version, str) or not version.strip()):
-        raise ValueError("initial_weight_version must be a non-empty string")
+    encoder_version = raw_tier.get("encoder_weight_version")
+    for name, value in (
+        ("initial_weight_version", version),
+        ("encoder_weight_version", encoder_version),
+    ):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{name} must be a non-empty string")
+    if version is not None and encoder_version is not None:
+        raise ValueError(
+            "initial_weight_version and encoder_weight_version are mutually exclusive"
+        )
 
     return ECFileSystemTierConfig(
         initial_weight_version=version,
+        encoder_weight_version=encoder_version,
         root_dir=root_dir,
         capacity_bytes=_get_positive_int(raw_tier, "capacity_bytes"),
         n_read_threads=_get_positive_int(

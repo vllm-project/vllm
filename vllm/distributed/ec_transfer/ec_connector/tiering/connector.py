@@ -27,8 +27,8 @@ class ECTieringConnector(ECCPUConnector):
 
     After an encoder cache reset, the engine uses its own filesystem keys
     until shutdown or the next explicit version selection when opted in. A restart
-    uses the configured initial_weight_version or the original shared namespace.
-    Use a different root_dir when restarting with different weights under
+    uses the configured model or frozen encoder version. Without versioning,
+    use a different root_dir when restarting with different weights under
     the same model identity.
     """
 

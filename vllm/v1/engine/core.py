@@ -1279,29 +1279,54 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        # Direct RPC clients can finish without a subsequent version update.
+        if isinstance(method, str) and method in (
+            "start_weight_update",
+            "finish_weight_update",
+        ):
+            self._prepare_encoder_cache_update(None)
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def set_weight_version(self, weight_version: str) -> None:
+    def _prepare_encoder_cache_update(
+        self, weight_version: str | None
+    ) -> Callable[[str], None] | None:
         connector = self.scheduler.get_ec_connector()
-        if connector is not None and connector.select_weight_version is not None:
-            if not isinstance(weight_version, str) or not weight_version.strip():
-                raise ValueError("weight_version must be a non-empty string")
-            # Request counts include requests retained by a pause. Empty batches
-            # may still be queued for connector cleanup after generation finishes.
-            if (
-                any(self.scheduler.get_request_counts())
-                or self.deferred_step is not None
-                or any(
-                    output.total_num_scheduled_tokens
-                    for _, output, _ in self.batch_queue or ()
-                )
-            ):
-                raise RuntimeError(
-                    "Changing the encoder cache weight version requires all requests "
-                    "to finish or be aborted first"
-                )
-            self.reset_encoder_cache()
-            connector.select_weight_version(weight_version)
+        if connector is None or connector.select_weight_version is None:
+            return None
+        if weight_version is not None and (
+            not isinstance(weight_version, str) or not weight_version.strip()
+        ):
+            raise ValueError("weight_version must be a non-empty string")
+        # Request counts include requests retained by a pause. Empty batches
+        # may still be queued for connector cleanup after generation finishes.
+        if (
+            any(self.scheduler.get_request_counts())
+            or self.deferred_step is not None
+            or any(
+                output.total_num_scheduled_tokens
+                for _, output, _ in self.batch_queue or ()
+            )
+        ):
+            raise RuntimeError(
+                "Changing the encoder cache weight version requires all requests "
+                "to finish or be aborted first"
+            )
+        self.reset_encoder_cache()
+        return connector.select_weight_version
+
+    def finish_weight_update(self, weight_version: str | None) -> None:
+        # Keep the cache private if workers fail or no version is supplied.
+        select = self._prepare_encoder_cache_update(weight_version)
+        self.model_executor.collective_rpc("finish_weight_update")
+        if weight_version is not None:
+            if select is not None:
+                select(weight_version)
+            self._weight_version = weight_version
+
+    def set_weight_version(self, weight_version: str) -> None:
+        select = self._prepare_encoder_cache_update(weight_version)
+        if select is not None:
+            select(weight_version)
         self._weight_version = weight_version
 
     def get_weight_version(self) -> str:

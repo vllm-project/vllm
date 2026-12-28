@@ -950,7 +950,10 @@ def _wait_for_admission(scheduler, request):
         time.sleep(0.001)
 
 
-def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler):
+@pytest.mark.parametrize("frozen", [False, True])
+def test_weight_version_reuses_files_across_restart_and_reset(
+    indexed_scheduler, frozen
+):
     from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
         ECTieringScheduler,
     )
@@ -959,7 +962,8 @@ def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler)
     assert indexed_scheduler.select_weight_version is None
     indexed_scheduler.shutdown()
     tier = config.ec_transfer_config.ec_connector_extra_config["secondary_tiers"][0]
-    tier["initial_weight_version"] = "run-a/41"
+    key = "encoder_weight_version" if frozen else "initial_weight_version"
+    tier[key] = "run-a/42" if frozen else "run-a/41"
     writer = ECTieringScheduler(config)
     writer.reset()
     assert writer.select_weight_version is not None
@@ -975,7 +979,7 @@ def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler)
     writer._tiering_manager.poll()
     writer.shutdown()
 
-    tier["initial_weight_version"] = "run-a/42"
+    tier[key] = "run-a/42"
     reader = ECTieringScheduler(config)
 
     def check(expected_hit):
@@ -995,12 +999,25 @@ def test_weight_version_reuses_files_across_restart_and_reset(indexed_scheduler)
         reader.reset()
         assert reader.select_weight_version is not None
         reader.select_weight_version("run-b/42")
-        check(False)
+        check(frozen)
         reader.reset()
         reader.select_weight_version("run-a/42")
         check(True)
     finally:
         reader.shutdown()
+
+    if frozen:
+        for field, version in (
+            ("encoder_weight_version", "different"),
+            ("initial_weight_version", "run-a/42"),
+        ):
+            tier.pop(key, None)
+            tier[field] = version
+            reader = ECTieringScheduler(config)
+            try:
+                check(False)
+            finally:
+                reader.shutdown()
 
 
 @pytest.mark.parametrize("pending", [False, True], ids=["stored", "write-in-flight"])

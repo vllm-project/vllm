@@ -100,9 +100,11 @@ class ECTieringManager:
         primary: _PrimaryTier,
         secondary: _SecondaryTier,
         namespace_digest: str,
+        encoder_weight_version: str | None = None,
     ) -> None:
         self._primary = primary
         self._secondary = secondary
+        self._encoder_weight_version = encoder_weight_version
         self._base_namespace_digest = namespace_digest
         self._namespace_digest = namespace_digest
         self._descriptors: dict[str, _StoreDescriptor] = {}
@@ -191,12 +193,12 @@ class ECTieringManager:
 
     def select_weight_version(self, weight_version: str) -> None:
         """Derive keys from the original configuration, independent of update order."""
-        self._namespace_digest = hash_factors(
-            {
-                "namespace": self._base_namespace_digest,
-                "weight_version": weight_version,
-            }
-        )
+        factors = {"namespace": self._base_namespace_digest}
+        if self._encoder_weight_version is None:
+            factors["weight_version"] = weight_version
+        else:
+            factors["encoder_weight_version"] = self._encoder_weight_version
+        self._namespace_digest = hash_factors(factors)
 
     def reset(self) -> None:
         """Stop promoting encodings from before a weight update.

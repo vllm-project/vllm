@@ -252,6 +252,15 @@ sharing without changing the reported model version. Only enable this
 when each ID identifies immutable weights across all engines and restarts
 using the directory. A step number alone can collide across training runs.
 
+If training changes only the language model, you can set
+`encoder_weight_version` **instead of** `initial_weight_version`. Use an immutable
+ID for the entire frozen embedding path, including the encoder and projector.
+For example, with `encoder_weight_version="vision-a/3"`, committing model
+versions `run-a/41` and `run-a/42` selects the same filesystem entries. The
+model version still advances. Restart with a new encoder ID before changing
+any part of that path. vLLM does not verify the loaded tensors against the ID.
+The two modes use separate keys even for identical IDs.
+
 Before changing weights on a serving engine, pause with `mode="wait"` to drain
 requests or `mode="abort"` to abort them. After loading the next checkpoint,
 call `finish_weight_update(weight_version="run-a/42")` before resuming.
@@ -261,9 +270,12 @@ contain a non-whitespace character. Cache selection requires an idle engine,
 including after `mode="keep"` if it retained requests. `update_weight_version()`
 does not load weights. Only select a version that matches the loaded weights.
 
-If you omit the version, `finish_weight_update()` leaves cache selection
-unchanged. Use `pause_generation(clear_cache=True)` or explicitly call
-`reset_encoder_cache()` while paused to prevent stale hits.
+For either mode, `finish_weight_update` checks for outstanding work and
+clears the local encoder cache before asking workers to finish. It selects
+shared files only after worker success with an explicit version. Omitting
+the version keeps the cache private and leaves the reported version unchanged.
+If a worker fails, keep generation paused and recover the weights before
+selecting a version. The operation does not roll back tensor updates.
 
 A manual reset switches this engine to private keys. Other engines can still
 read the previous files. Selecting the same checkpoint ID again can restore
