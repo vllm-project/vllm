@@ -160,7 +160,7 @@ class SdsaIndexerBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        return replace(SdsaIndexerSpec.from_spec(spec), max_tp_shards=1)
+        return SdsaIndexerSpec.from_spec(spec)
 
 
 @dataclass

@@ -1307,11 +1307,8 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [backend.SdsaAttentionBackend, backend.SdsaIndexerBackend]
-)
-def test_caches_are_replicated_across_tp(backend_cls):
-    spec = backend_cls.customize_spec(
+def test_core_cache_is_replicated_across_tp():
+    spec = backend.SdsaAttentionBackend.customize_spec(
         AttentionSpec(
             block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.uint8
         )
