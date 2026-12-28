@@ -351,10 +351,13 @@ def check_layerwise_layout_kept(model: torch.nn.Module) -> None:
     """Check the cold-start metadata without entering layerwise reload."""
     from .layerwise import LAYERWISE_INFO
     from .meta import SKIP_TENSORS
+    from .types import WeightReloadValidator
 
     if reason := _module_refusal(model):
         raise RuntimeError(f"sparse load plan: unsupported {reason}")
     for prefix, layer in model.named_modules():
+        if isinstance(layer, WeightReloadValidator):
+            layer.validate_weight_reload()
         info = LAYERWISE_INFO.get(layer)
         if info is None:
             if layer is model or next(loadable_tensors(layer), None) is not None:
@@ -363,15 +366,18 @@ def check_layerwise_layout_kept(model: torch.nn.Module) -> None:
                 )
             continue
         params, buffers = info.restore_metadata
-        for name, _ in layer.named_parameters(recurse=False, remove_duplicate=False):
-            if name not in params and name not in SKIP_TENSORS:
-                raise RuntimeError(
-                    "sparse plan: missing layerwise reload metadata "
-                    f"for {prefix}.{name}"
-                )
-        for tensors in (params, buffers):
-            for name, before in tensors.items():
-                live = getattr(layer, name, None)
+        for registry, recorded, skipped in (
+            (layer._parameters, params, SKIP_TENSORS),
+            (layer._buffers, buffers, SKIP_TENSORS | layer._non_persistent_buffers_set),
+        ):
+            for name, tensor in registry.items():
+                if tensor is not None and name not in recorded and name not in skipped:
+                    raise RuntimeError(
+                        "sparse plan: missing layerwise reload metadata "
+                        f"for {prefix}.{name}"
+                    )
+            for name, before in recorded.items():
+                live = registry.get(name)
                 if (
                     not isinstance(live, torch.Tensor)
                     or _layout(live) != _layout(before)

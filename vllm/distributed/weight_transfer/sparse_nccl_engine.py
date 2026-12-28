@@ -257,9 +257,9 @@ class SparseNCCLWeightTransferEngine(
             except Exception as e:
                 self._plan_metadata = self._plan_manifest = None
                 e.add_note(
-                    "Sparse NCCL weight transfer: load planning failed; "
-                    "later updates fall back to load_checkpoint_weight_patches; "
-                    "re-init the engine to retry planning"
+                    "Sparse NCCL: planning disabled on this worker until re-init. "
+                    "Other workers may still have active updates. Restore a known "
+                    "model state before resuming service."
                 )
                 raise
 

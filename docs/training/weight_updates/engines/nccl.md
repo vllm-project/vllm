@@ -327,11 +327,13 @@ Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 Mi
 Pass `use_load_plan=True` with checkpoint `metadata` on `SparseNCCLTrainerInitInfo` to trace the loader once at the first update. Each rank still receives and validates the entire batch.
 
 - With direct reload, the plan scatters entries into live rank-local storage.
-- With layerwise reload (for example, `VLLM_RELOAD_MODE=layerwise`) and compatible cold-start metadata, the plan drops unneeded names and keeps only indices inside this rank's checkpoint slices before calling the native loader. A retained tensor still needs full-shape NaN staging. Untraceable names pass through in full.
+- With layerwise reload (for example, `VLLM_RELOAD_MODE=layerwise`) and compatible cold-start metadata, the plan drops unneeded names and keeps only indices inside this rank's checkpoint slices before calling the native loader. A retained tensor still needs full-shape NaN staging. On a complete trace, individual fallback names pass through in full. If tracing stops on a value read or a failed meta operation, or the loader leaves the input iterator unfinished, this rank uses unfiltered native loading for the entire plan.
 
 Filtering helps most when entire tensors can be skipped. If every tensor has updates on every rank, compacting the indices can add time and temporary memory.
 
-Both paths require stable ownership, no EPLB and the layout constraints in the warning above. Layerwise filtering also excludes elastic EP, LoRA, weight offloading and loaders that can start from preprocessed weights (`ipc_cache` and `model_share`). A failed trace raises an error.
+Both paths require stable ownership, no EPLB and the layout constraints in the warning above. Layerwise filtering also excludes elastic EP, LoRA, weight offloading and loaders that can start from preprocessed weights (`ipc_cache` and `model_share`). The manifest checks names, shapes and dtypes. Reinitialize the engine with fresh metadata before updating after a change in ownership, layout or loader behavior.
+
+If plan construction raises, the failing worker clears its planning state. Other workers may already have started an update. Reinitializing the transfer engine does not reset worker sessions or undo writes. Restart affected workers as needed and restore a known-good model state before resuming service.
 
 [`rlhf_sparse_nccl.py`](../../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
 

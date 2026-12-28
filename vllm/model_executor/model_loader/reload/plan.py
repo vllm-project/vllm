@@ -155,6 +155,7 @@ def plan_loads(
     t0 = time.perf_counter()
     targets = Targets(model)
     entries = _trace_entries(model, metadata, targets)
+    assert entries is not None  # Direct plans resume after a stopped name.
     dests = {
         name: tuple((w.src, _dest(targets, w, e.dtype)) for w in e.writes)
         for name, e in entries.items()
@@ -167,7 +168,7 @@ def plan_loads(
 
 def _trace_entries(
     model: torch.nn.Module, metadata: "Iterable[ParamMeta]", targets: Targets
-) -> dict[str, Entry]:
+) -> dict[str, Entry] | None:
     metas: dict[str, ParamMeta] = {}
     for meta in metadata:
         if meta.name in metas:
@@ -184,6 +185,8 @@ def _trace_entries(
     finally:
         if loaded is not None:
             model._loaded_params = loaded
+    if traced is None:
+        return None
     if traced.lonely:
         lonely = traced.lonely
         raise RuntimeError(
@@ -264,7 +267,12 @@ class SparseFilterPlan:
         check_sparse_plannable(model, allow_layerwise=True)
         targets = Targets(model, layerwise=not reloads_directly(model))
         entries = _trace_entries(model, metadata, targets)
-        self.boxes = {name: e.boxes for name, e in entries.items()}
+        self.boxes = {name: e.boxes for name, e in (entries or {}).items()}
+        if entries is None:
+            logger.warning(
+                "Incomplete layerwise trace, using unfiltered native sparse loading"
+            )
+            return
         logger.info(
             "Sparse load plan: filtering patches before native loading "
             "(%d of %d names unneeded on this rank)",
@@ -276,7 +284,9 @@ class SparseFilterPlan:
         self, model: torch.nn.Module, patches: Iterable[CheckpointWeightPatch]
     ) -> None:
         """Use the native loader for both batch validation and installation."""
-        load_checkpoint_weight_patches(model, patches, sparse_filter=self._filter)
+        load_checkpoint_weight_patches(
+            model, patches, sparse_filter=self._filter if self.boxes else None
+        )
 
     def _filter(
         self, patches: list[CheckpointWeightPatch]

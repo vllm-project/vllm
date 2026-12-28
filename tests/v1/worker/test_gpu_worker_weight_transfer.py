@@ -117,6 +117,90 @@ class _StagingEngine(_RecordingEngine):
         self.staged.append(update_info)
 
 
+def test_sparse_nccl_layerwise_plan_failure_is_local(monkeypatch):
+    """A peer can have started its session when another worker fails to trace."""
+    from unittest.mock import Mock
+
+    import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse
+    from vllm.config.weight_transfer import WeightTransferConfig
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    class Model(nn.Module):
+        def __init__(self, fail):
+            super().__init__()
+            self.fail = fail
+            self.names = []
+
+        def load_weights(self, weights):
+            self.names.extend(n for n, _ in weights)
+            if self.fail:
+                raise ValueError("loader failed")
+
+    monkeypatch.setattr(sparse, "worker_init_process_group", lambda *_: Mock())
+    init = dict(
+        master_address="127.0.0.1",
+        master_port=12345,
+        rank_offset=1,
+        world_size=3,
+        use_load_plan=True,
+        metadata=[("old", "float32", [1])],
+    )
+
+    def make_worker(model):
+        worker = _make_worker(None)
+        record_metadata_for_reloading(model)
+        worker.weight_transfer_engine = sparse.SparseNCCLWeightTransferEngine(
+            WeightTransferConfig(backend="sparse_nccl"),
+            worker.vllm_config,
+            worker.device,
+            model,
+        )
+        worker.init_weight_transfer_engine(init)
+        return worker
+
+    peer = make_worker(Model(False))
+    model = Model(True)
+    failed = make_worker(model)
+    peer.start_weight_update()
+    with pytest.raises(RuntimeError, match="tracing load_weights failed"):
+        failed.start_weight_update()
+    assert peer.has_incomplete_weight_update()
+    assert failed.has_incomplete_weight_update()
+    with pytest.raises(RuntimeError, match="already active"):
+        peer.start_weight_update()
+    with pytest.raises(RuntimeError, match="without a matching"):
+        failed.finish_weight_update()
+
+    # Only the failed engine disabled planning. Re-init supplies a new manifest.
+    model.fail = False
+    failed.start_weight_update()
+    assert model.names == ["old"]
+    failed.finish_weight_update()
+    failed.init_weight_transfer_engine(dict(init, metadata=[("new", "float32", [1])]))
+    for _ in range(2):
+        failed.start_weight_update()
+        failed.finish_weight_update()
+    assert model.names == ["old", "new"]
+    failed.init_weight_transfer_engine(init)
+    failed.start_weight_update()
+    assert model.names == ["old", "new", "old"]
+    with pytest.raises(ValueError, match="not declared"):
+        failed.update_weights(
+            dict(
+                names=["new"],
+                dtype_names=["float32"],
+                shapes=[[1]],
+                num_updates_list=[1],
+                wire_batch_bytes=8,
+            )
+        )
+    assert failed.has_incomplete_weight_update()
+    assert peer.has_incomplete_weight_update()
+    peer.finish_weight_update()
+    peer.shutdown_weight_transfer_engine()
+    failed.shutdown_weight_transfer_engine()
+
+
 def test_start_waits_for_staging_and_drops_a_failed_stage():
     engine = _StagingEngine()
     worker = _make_worker(engine)

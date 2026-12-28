@@ -586,6 +586,60 @@ def test_sparse_nccl_layerwise_plan_validates_remote_patches(
     engine.shutdown()
 
 
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("elastic", "elastic EP"),
+        ("eplb", "EPLB"),
+        ("lora", "LoRA"),
+        ("quant", "quantization"),
+        ("offload", "offloading"),
+        ("ipc_cache", "pre-processed"),
+        ("model_share", "pre-processed"),
+    ],
+)
+def test_sparse_nccl_layerwise_plan_refuses_config(
+    monkeypatch, default_vllm_config, case, reason
+):
+    import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse
+    from vllm.config.lora import LoRAConfig
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    cfg = default_vllm_config
+    if case == "elastic":
+        cfg.parallel_config.enable_elastic_ep = True
+    elif case == "eplb":
+        cfg.parallel_config.enable_eplb = True
+    elif case == "lora":
+        cfg.lora_config = LoRAConfig()
+    elif case == "quant":
+        cfg.quant_config = Fp8Config()
+    elif case == "offload":
+        cfg.offload_config.uva.cpu_offload_gb = 1
+    else:
+        cfg.load_config.load_format = case
+    group = Mock()
+    monkeypatch.setattr(sparse, "worker_init_process_group", lambda *_: group)
+    model = torch.nn.Linear(2, 2, bias=False)
+    record_metadata_for_reloading(model)
+    engine = SparseNCCLWeightTransferEngine(
+        WeightTransferConfig(backend="sparse_nccl"), cfg, torch.device("cpu"), model
+    )
+    info = NCCLWeightTransferInitInfo(
+        master_address="127.0.0.1",
+        master_port=12345,
+        rank_offset=1,
+        world_size=2,
+        use_load_plan=True,
+        metadata=[("weight", "float32", [2, 2])],
+    )
+    with pytest.raises(RuntimeError, match=reason):
+        engine.init_transfer_engine(info)
+    assert engine.model_update_group is None
+    group.destroy.assert_called_once()
+
+
 def test_nccl_update_must_match_the_load_plan_manifest():
     manifest = build_manifest(
         [ParamMeta("w", torch.float32, (4,)), ParamMeta("v", torch.float32, (4,))]

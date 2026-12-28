@@ -57,6 +57,7 @@ class Targets:
     tests; `by_name` looks it up."""
 
     def __init__(self, model: torch.nn.Module, *, layerwise: bool = False):
+        self.layerwise = layerwise
         self.by_storage: dict[int, Target] = {}
         self.by_name: dict[tuple[str, str], Target] = {}
         for name, t in loadable_tensors(model):
@@ -125,6 +126,7 @@ class _PlanSink:
     # reads ahead (as AutoWeightsLoader's groupby does) makes this the next
     # name; it is used only to blame a destination read that no copy_ preceded.
     current: str | None = None
+    exhausted: bool = False
     # Set when the bake ends: a trace a loader kept on the module must not be
     # used again (by a later load_weights), or its writes would go nowhere.
     closed: bool = False
@@ -329,6 +331,7 @@ def _bake(
             sink.current = name
             shape = torch.Size(meta.shape)
             yield name, TraceTensor.checkpoint(name, shape, meta.dtype, sink)
+        sink.exhausted = True
 
     start = 0
     try:
@@ -338,6 +341,8 @@ def _bake(
                     model.load_weights(weights(names[start:]))
                     break
                 except _BakeStopped as stop:
+                    if targets.layerwise:
+                        break  # Earlier names may still be buffered.
                     # Resume after the name that stopped (not after the last
                     # name yielded: a loader may have read ahead).
                     at = names.index(stop.name)
@@ -362,13 +367,16 @@ class Traced:
 
 def trace_loads(
     model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
-) -> Traced:
+) -> Traced | None:
     """Bake all names (see `_bake`). A name that stopped the loader falls
-    back; what it recorded before stopping is dropped."""
+    back. A layerwise filter needs an uninterrupted pass over all names."""
     try:
         sink = _bake(model, metas, targets)
     except Exception as e:
         raise RuntimeError(f"load plan: tracing load_weights failed: {e!r}") from e
+    # A loader may buffer and reorder names, or catch the stop itself.
+    if targets.layerwise and (sink.stops or not sink.exhausted):
+        return None
     reasons = dict(sink.stops)
     for name in reasons:
         sink.copies.pop(name, None)
