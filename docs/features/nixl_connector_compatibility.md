@@ -80,7 +80,8 @@ TP2 D is rejected, while TP2 P → TP1 D is accepted.
 Models with circular buffers require matching P/D block sizes
 and ring capacities. If the defaults differ, set the same `--block-size` on
 both instances. For Qwen3.8-Flash-Next, the ring capacity also depends on
-`num_speculative_tokens`.
+`num_speculative_tokens`. For Step5, it also depends on `--tensor-parallel-size`,
+so P and D may need the same TP size.
 
 ## Configuration Notes
 

@@ -1099,6 +1099,17 @@ class NixlBaseConnectorWorker:
             self.block_size = kernel_block_size
             self.num_blocks *= self._physical_blocks_per_logical_kv_block
 
+    def _validate_push_tp(self, remote_tp_size: int, notif_agents_only: bool) -> None:
+        if self._TRANSFER_MODE != "push" or not self._is_csa_linear or self.use_mla:
+            return
+        assert self.transfer_topo is not None
+        # D handshakes for notifications only, to register with P; P does it in
+        # full, to write to D.
+        tp_sizes = (self.transfer_topo.tp_size, remote_tp_size)
+        validate_csa_linear_push_tp(
+            *(reversed(tp_sizes) if notif_agents_only else tp_sizes)
+        )
+
     def _nixl_handshake(
         self,
         host: str,
@@ -1111,13 +1122,7 @@ class NixlBaseConnectorWorker:
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
         assert self.transfer_topo is not None
-        if self._TRANSFER_MODE == "push" and self._is_csa_linear and not self.use_mla:
-            # D handshakes for notifications only, to register with P; P does
-            # it in full, to write to D.
-            tp_sizes = (self.world_size, remote_tp_size)
-            validate_csa_linear_push_tp(
-                *(reversed(tp_sizes) if notif_agents_only else tp_sizes)
-            )
+        self._validate_push_tp(remote_tp_size, notif_agents_only)
 
         # the first time we connect to a remote agent.
         # be careful, the handshake happens in a background thread.
@@ -1416,6 +1421,15 @@ class NixlBaseConnectorWorker:
             stacklevel=2,
         )
 
+    def _record_failed_handshake(self, engine_id: EngineId, error: Exception) -> None:
+        self._log_failure(
+            failure_type="handshake_setup_failed",
+            req_id=None,
+            error=error,
+            remote_engine_id=engine_id,
+        )
+        self.xfer_stats.record_failed_handshake()
+
     def _ensure_handshake(
         self,
         engine_id: EngineId,
@@ -1431,11 +1445,21 @@ class NixlBaseConnectorWorker:
         Returns the `Future` if a handshake is pending (or was just
         started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
-        returned future.
+        returned future, which has already failed if the TP sizes do not
+        support this push direction.
         Failures to handshake are logged and the request is marked as failed.
         """
         self._evict_stale_engines()
+        fut: Future[tuple[dict[tuple[int, int], str], float]] | None
         with self._handshake_lock:
+            try:
+                # A handshake for the other direction does not cover this one.
+                self._validate_push_tp(tp_size, notif_agents_only)
+            except NotImplementedError as e:
+                self._record_failed_handshake(engine_id, e)
+                fut = Future()
+                fut.set_exception(e)
+                return fut
             if engine_id in self._remote_agents:
                 return None
             fut = self._handshake_futures.get(engine_id)
@@ -1470,14 +1494,8 @@ class NixlBaseConnectorWorker:
                         self._engine_last_active[eid] = time.perf_counter()
                         self._track_remote_engine_replacement(eid, host, port)
                     except Exception as e:
-                        self._log_failure(
-                            failure_type="handshake_setup_failed",
-                            req_id=None,
-                            error=e,
-                            remote_engine_id=eid,
-                        )
                         # Count once per handshake, regardless of waiting requests.
-                        self.xfer_stats.record_failed_handshake()
+                        self._record_failed_handshake(eid, e)
 
             fut.add_done_callback(done_callback)
             return fut

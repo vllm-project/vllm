@@ -324,8 +324,11 @@ class KVChecksumScheduler:
                 continue
             params = request.kv_transfer_params
             if params and params.get("do_remote_decode"):
+                # `num_tokens` can include draft padding past the prompt.
                 blocks = self._blocks(
-                    self._kv_cache_manager.get_blocks(req_id), 0, num_tokens
+                    self._kv_cache_manager.get_blocks(req_id),
+                    0,
+                    request.num_prompt_tokens,
                 )
                 # A new prefill (after a preemption) replaces an earlier one.
                 self._sends[req_id] = _Pending(blocks)
@@ -594,6 +597,21 @@ class KVChecksumScheduler:
         sent_num_tokens = expected.num_tokens
         params = group.manager_config.params
         if isinstance(params, CircularBufferManager.Params):
+            # D checks the rows P sent. They miss rows D loaded if P sent fewer
+            # tokens, or if D's open group is in an earlier turn than P's last.
+            if (ratio := params.compress_ratio) is not None and (
+                sent_num_tokens < num_tokens
+                or (
+                    sent_block_size % ratio == 0
+                    and num_tokens % ratio != 0
+                    and num_tokens < sent_start * sent_block_size
+                )
+            ):
+                raise _Unverified(
+                    "producer checksums do not cover all loaded blocks",
+                    f"group {group_id}: ring after {sent_num_tokens} tokens on "
+                    f"the producer, {num_tokens} on the consumer",
+                )
             num_tokens = pending.blocks.ring_num_tokens[group_id]
             _, sent_num_tokens = _ring_span(params, sent_block_size, sent_num_tokens)
         sent_first, sent_sums = _chunk_sums(

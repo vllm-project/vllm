@@ -1795,7 +1795,12 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         compress_ratio: int | None = None
         """Tokens per compression group, if state row `position % block_size`
         of the ring holds one token. None if the spec's rows are not the ring's
-        (e.g. Step5 declares its page with the main KV block size)."""
+        (e.g. Step5 declares its page with the main KV block size).
+
+        If it divides `block_size`, KV checksums cover rows
+        `0..(num_tokens - 1) % block_size`, the last turn. Prefill may write only
+        the end of that range (GLM5Next, DeepSeek V4.1 with PCP); the leftovers
+        before it are still checksummed."""
 
     zeroes_new_blocks: ClassVar[bool] = False
 

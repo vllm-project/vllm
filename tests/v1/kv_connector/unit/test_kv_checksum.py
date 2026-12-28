@@ -800,9 +800,13 @@ def _load_ring(
     p_prefix: int = 0,
     d_prefix: int = 0,
     flip_byte: int | None = None,
+    p_padding: int = 0,
+    late: bool = False,
 ) -> tuple[dict[int, list[int]], list[str]]:
     """Checksum a ring page on P after `sent` tokens and on D once `loaded`
-    tokens are there, with one byte of D's page changed. Returns D's
+    tokens are there, with one byte of D's page changed. P's step also has
+    `p_padding` draft placeholders. If `late`, P's checksums arrive with the
+    load, as in push mode, instead of with the request. Returns D's
     mismatching block positions per group and why it could not compare."""
     spec = p_layer.spec
     assert spec.page_size_bytes == d_layer.spec.page_size_bytes
@@ -831,7 +835,8 @@ def _load_ring(
         get_finished_reason=lambda: FinishReason.LENGTH,
     )
 
-    output = SimpleNamespace(num_scheduled_tokens={"req": sent - p_prefix})
+    num_scheduled = sent - p_prefix + p_padding
+    output = SimpleNamespace(num_scheduled_tokens={"req": num_scheduled})
     producer.on_scheduled(output, {"req": request})
     worker = _worker(configs[0], {_RING_NAME: _cache(page)})
     record = _send_record(worker, output.kv_checksum_scheduled.reqs_to_send["req"])
@@ -841,11 +846,16 @@ def _load_ring(
 
     if flip_byte is not None:
         page[3].view(-1)[flip_byte] ^= 1
+    received = {}
+    if late:
+        del params["kv_checksums"]
+        received = {"req": producer._to_send["req"]}
     request.kv_transfer_params = {"do_remote_prefill": True, **params}
     consumer.add_recv(request, loaded, loaded - d_prefix)
     worker = _worker(configs[1], {_RING_NAME: _cache(page)})
     worker.bind(KVChecksumScheduled(reqs_to_recv=consumer._reqs_to_recv))
     record = _finish(worker.post_forward(_results("req"), set()))
+    record.received = received
     consumer.update_from_output(KVConnectorOutput(kv_checksums=[record]))
     mismatches, unverified = consumer._compare(consumer._recvs["req"])
     return mismatches, [e.reason for e in unverified]
@@ -886,10 +896,11 @@ def test_qsa_ring_open_group_spans_two_turns(row):
 
 
 @_NEEDS_TRITON
-@pytest.mark.parametrize("row", [None, 0, 4, 5, 6, 7])
-@pytest.mark.parametrize("p_prefix", [0, 1664])
-@pytest.mark.parametrize("d_prefix", [0, 1664])
-@pytest.mark.parametrize("loaded", [1669, 1668])
+@pytest.mark.parametrize("row", [None, 0, 4, 5, 7])
+@pytest.mark.parametrize(
+    ("loaded", "d_prefix", "p_prefix"),
+    [(1669, 0, 0), (1669, 0, 1664), (1669, 1664, 0), (1668, 1664, 1664)],
+)
 def test_qsa_ring_after_prefix_hits(loaded, d_prefix, p_prefix, row):
     """After 1669 tokens the last turn wrote rows 0 to 4. The other rows are
     not read again, and can differ on the P rank D did not load from. A deeper
@@ -907,6 +918,48 @@ def test_qsa_ring_after_prefix_hits(loaded, d_prefix, p_prefix, row):
         flip_byte=flip_byte,
     )
     assert result == ({0: [208]} if row in (0, 4) else {}, [])
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("row", [None, 0, 1])
+@pytest.mark.parametrize("late", [False, True])
+def test_qsa_ring_ignores_draft_padding(late, row):
+    """A prefix hit leaves P one prompt token, padded with three draft
+    placeholders. Only row 0 of the last turn holds a prompt token."""
+    layer = _qsa_ring(compress_ratio=4, num_spec=3, block_size=128)
+    flip_byte = None if row is None else row * CELL_BYTES
+    result = _load_ring(
+        layer,
+        layer,
+        1665,
+        1665,
+        p_prefix=1664,
+        p_padding=3,
+        late=late,
+        flip_byte=flip_byte,
+    )
+    assert result == ({0: [208]} if row == 0 else {}, [])
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize(
+    ("sent", "loaded", "compress_ratio", "covered"),
+    [
+        # D's open group is in rows 4 to 6 of the turn before P's last one.
+        (1665, 1663, 4, False),
+        # D has no open group, so it reads nothing from the ring.
+        (1665, 1664, 4, True),
+        # P sent fewer rows than D loaded.
+        (5, 7, 3, False),
+    ],
+)
+def test_ring_checksums_must_cover_the_rows_d_reads(
+    sent, loaded, compress_ratio, covered
+):
+    layer = _qsa_ring(compress_ratio, num_spec=2, block_size=48)
+    assert layer.spec.block_size == 8
+    reasons = [] if covered else ["producer checksums do not cover all loaded blocks"]
+    assert _load_ring(layer, layer, sent, loaded) == ({}, reasons)
 
 
 _LOGICAL = _logical_kv(heads=2)

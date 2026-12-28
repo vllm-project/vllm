@@ -13,9 +13,11 @@ mid-decode (silent corruption of an unrelated request).
 
 import bisect
 import contextlib
+import ctypes
 import dataclasses
 import math
 from collections import defaultdict
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
@@ -1948,6 +1950,7 @@ def _make_csa_linear_ple_worker(
     engine_id: str = "local-engine",
     block_size: int = 4,
     ring_size: int = 2,
+    ring_head_size: int = 32,
     ssm_heads: int = 2,
     worker_cls: type[bw.NixlBaseConnectorWorker] = NixlPullConnectorWorker,
 ):
@@ -1993,7 +1996,7 @@ def _make_csa_linear_ple_worker(
         f"compressor_state.{index}": AttentionSpec(
             block_size=ring_size,
             num_kv_heads=1,
-            head_size=32,
+            head_size=ring_head_size,
             dtype=torch.float16,
         )
         for index in range(2)
@@ -2253,22 +2256,110 @@ def test_csa_linear_handshakes_across_the_kv_head_boundary(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(("p_tp", "d_tp"), [(1, 2), (2, 1), (1, 4), (4, 1)])
+def test_csa_linear_pull_moves_every_byte_across_tp(p_tp, d_tp):
+    """Copying the planned byte ranges gives each D rank its shard of every
+    layer: 2 main KV heads (replicated at TP 4), the replicated pages and the
+    sharded Mamba state."""
+
+    def make(engine_id, tp_size):
+        return [
+            _make_csa_linear_ple_worker(
+                total_kv_heads=2,
+                ssm_heads=4,
+                tp_size=tp_size,
+                tp_rank=rank,
+                engine_id=engine_id,
+            )
+            for rank in range(tp_size)
+        ]
+
+    def block_views(worker, name):
+        """The `[1, H, N, C]` byte views of the layer's first block."""
+        cache = worker.device_kv_caches[name][:1].view(torch.uint8)
+        return worker._layer_specs[name].slice_for_tp_transfer(cache)
+
+    def shard(content, view, rank, tp_size):
+        """The rank's heads; ranks beyond one shard each hold copies."""
+        shards = content.split(view.shape[1], dim=1)
+        return shards[rank * len(shards) // tp_size]
+
+    producers, consumers = make("producer", p_tp), make("consumer", d_tp)
+    metadata = [
+        msgspec.msgpack.decode(
+            producer.xfer_handshake_metadata.agent_metadata_bytes,
+            type=NixlAgentMetadata,
+        )
+        for producer in producers
+    ]
+    for d_rank, consumer in enumerate(consumers):
+        for p_rank in consumer.transfer_topo.handshake_target_ranks(p_tp, 1):
+            consumer.add_remote_agent(metadata[p_rank], p_rank, p_tp)
+        stage = consumer._remote_stages["producer"][0]
+        moved = set()
+        for local, ranges_by_rank in zip(pair_locals(stage.pairs), stage.byte_ranges):
+            # Regions overlay each other, so check one at a time.
+            (name,) = consumer.region_members[local]
+            moved.add(name)
+            contents = {}
+            for p_rank, producer in enumerate(producers):
+                for component, view in block_views(producer, name).items():
+                    if component not in contents:
+                        heads = view.shape[1]
+                        if name.startswith("main_kv"):
+                            heads = 2
+                        elif name == "mamba.sharded":
+                            heads *= p_tp
+                        shape = (1, heads, *view.shape[2:])
+                        contents[component] = torch.randint(
+                            1, 256, shape, dtype=torch.uint8
+                        )
+                    view.copy_(shard(contents[component], view, p_rank, p_tp))
+            page = consumer.device_kv_caches[name][0]
+            page.zero_()
+            for p_rank, ranges in ranges_by_rank.items():
+                source = producers[p_rank].device_kv_caches[name][0]
+                for local_offset, remote_offset, num_bytes in ranges:
+                    ctypes.memmove(
+                        page.data_ptr() + local_offset,
+                        source.data_ptr() + remote_offset,
+                        num_bytes,
+                    )
+            for component, view in block_views(consumer, name).items():
+                expected = shard(contents[component], view, d_rank, d_tp)
+                assert torch.equal(view, expected), (d_rank, name, component)
+        assert moved == set(consumer._layer_specs)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     ("p_block", "d_block", "p_ring", "d_ring", "error"),
     [
-        (4, 8, 2, 2, "identical P/D block sizes"),
-        (8, 4, 2, 2, "identical P/D block sizes"),
-        (8, 8, 4, 8, "identical P/D ring capacities"),
-        (8, 8, 8, 4, "identical P/D ring capacities"),
+        (4, 8, (2, 32), (2, 32), "identical P/D block sizes"),
+        (8, 4, (2, 32), (2, 32), "identical P/D block sizes"),
+        (8, 8, (4, 32), (8, 32), "identical P/D ring capacities"),
+        (8, 8, (8, 32), (4, 32), "identical P/D ring capacities"),
+        # Step5's ring has as many rows as a main KV block has tokens at any
+        # TP size; its page shrinks with TP through the row size.
+        (8, 8, (8, 32), (8, 16), "identical P/D ring capacities"),
     ],
 )
 def test_csa_linear_rejects_incompatible_sizes(p_block, d_block, p_ring, d_ring, error):
-    """Reject mismatched token blocks or ring capacities before registering P."""
-    producer = _make_csa_linear_ple_worker(
-        total_kv_heads=2, engine_id="producer", block_size=p_block, ring_size=p_ring
-    )
-    consumer = _make_csa_linear_ple_worker(
-        total_kv_heads=2, tp_size=2, block_size=d_block, ring_size=d_ring
+    """Reject mismatched token blocks or ring capacities before registering P.
+    A ring is `(rows, head size)`."""
+    producer, consumer = (
+        _make_csa_linear_ple_worker(
+            total_kv_heads=2,
+            engine_id=engine_id,
+            tp_size=tp_size,
+            block_size=block_size,
+            ring_size=ring[0],
+            ring_head_size=ring[1],
+        )
+        for engine_id, tp_size, block_size, ring in (
+            ("producer", 1, p_block, p_ring),
+            ("consumer", 2, d_block, d_ring),
+        )
     )
     metadata = msgspec.msgpack.decode(
         producer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
@@ -2298,11 +2389,20 @@ def _make_push_worker(engine_id: str, tp_size: int, tp_rank: int = 0, kv_heads=2
 @pytest.mark.parametrize(
     ("p_tp", "d_tp", "kv_heads"), [(1, 2, 2), (1, 2, 4), (2, 4, 2)]
 )
-def test_csa_linear_push_rejects_decode_tp_above_prefill_tp(p_tp, d_tp, kv_heads):
+@pytest.mark.parametrize("handshake", [None, "done", "pending"])
+def test_csa_linear_push_rejects_decode_tp_above_prefill_tp(
+    p_tp, d_tp, kv_heads, handshake
+):
     """Several D ranks would register with one P rank under the same transfer
-    id. D fails the request before registering; P rejects the way back."""
+    id. D fails the request before registering; P rejects the way back. With
+    `kv_both`, a handshake for pushes the other way does not allow this one."""
     decoder = _make_push_worker("decoder", d_tp, kv_heads=kv_heads)
     prefiller = _make_push_worker("prefiller", p_tp, kv_heads=kv_heads)
+    for worker, peer in ((decoder, "prefiller"), (prefiller, "decoder")):
+        if handshake == "done":
+            worker._remote_agents[peer] = {(0, 0): "remote-agent"}
+        elif handshake == "pending":
+            worker._handshake_futures[peer] = Future()
     try:
         with patch.object(decoder.nixl_wrapper, "send_notif") as send_notif:
             # Nothing listens on the port: the check comes before any traffic.
@@ -2326,7 +2426,8 @@ def test_csa_linear_push_rejects_decode_tp_above_prefill_tp(p_tp, d_tp, kv_heads
         with pytest.raises(NotImplementedError, match="does not support CSA-linear"):
             future.result(timeout=4)
         for worker in (decoder, prefiller):
-            assert not worker._remote_agents
+            assert len(worker.xfer_stats.data["num_failed_handshakes"]) == 1
+            assert bool(worker._remote_agents) == (handshake == "done")
             assert not worker.nixl_wrapper.remote_agents
     finally:
         decoder.shutdown()
@@ -2912,8 +3013,6 @@ def _tag(page, *key):
 
 def _run_recorded_copies(nixl):
     """Run every recorded READ as memcpy: remote desc bytes -> local desc."""
-    import ctypes
-
     for op, local_handle, local_ids, remote_handle, remote_ids in nixl.xfers:
         assert op == "READ" and len(local_ids) == len(remote_ids)
         for local_id, remote_id in zip(local_ids, remote_ids):

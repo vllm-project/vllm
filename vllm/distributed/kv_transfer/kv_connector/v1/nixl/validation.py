@@ -86,7 +86,8 @@ def validate_circular_buffer_sizes(
             f"Local: {worker.block_size}, remote: {agent_metadata.block_size}."
         )
 
-    # Draft depth can change the ring capacity, hence the slot of each token.
+    # Draft depth or TP can change the ring capacity, hence each token's slot. A
+    # spec whose rows are not the ring's (Step5) shows it in the row size.
     groups = worker.kv_cache_config.transfer_groups
     group_by_layer = worker.kv_cache_config.transfer_group_index_by_layer
     for name in chain.from_iterable(agent_metadata.region_members):
@@ -101,11 +102,12 @@ def validate_circular_buffer_sizes(
             if component not in remote:
                 raise ValueError(f"The remote advertised no view of {name!r}.")
             _, shape, _ = remote[component]
-            local_rows, remote_rows = view.shape[_LAYER_DIM_N], shape[_LAYER_DIM_N]
-            if local_rows != remote_rows:
+            local_ring = tuple(view.shape[_LAYER_DIM_N:])
+            remote_ring = tuple(shape[_LAYER_DIM_N:])
+            if local_ring != remote_ring:
                 raise NotImplementedError(
                     f"NIXL requires identical P/D ring capacities for {name!r}. "
-                    f"Local: {local_rows}, remote: {remote_rows}."
+                    f"Local (rows, row bytes): {local_ring}, remote: {remote_ring}."
                 )
 
 
