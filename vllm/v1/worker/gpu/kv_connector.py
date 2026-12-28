@@ -418,13 +418,7 @@ class ActiveKVConnector(KVConnector):
             # checksums, which follow this step's GPU work, by no earlier one.
             # Later results must not overtake them.
             first_taker = self._held_results[-1][0] if self._held_results else 0
-            # Grouped reads are synchronous even without a new external hit.
-            invalid = results.invalid_block_ids
-            if (
-                self._has_sync_loads
-                or kv_checksums is not None
-                or (invalid and isinstance(next(iter(invalid)), tuple))
-            ):
+            if self._has_sync_loads or kv_checksums is not None:
                 first_taker = self._last_taker
             if self._held_results and self._held_results[-1][0] == first_taker:
                 _, held, held_checksums = self._held_results[-1]
