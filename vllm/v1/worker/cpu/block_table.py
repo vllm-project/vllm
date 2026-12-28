@@ -56,9 +56,16 @@ def _resolve_nytro_artifact(base_dir: Path, filename: object) -> Path:
 def _load_nytro_mask():
     """Optionally load a SHA-256-verified Nytro C11 sliding-window mask kernel.
 
+    Controlled by the ``VLLM_CPU_NYTRO_MASK_DIR`` environment variable (unset
+    by default, which disables native dispatch and keeps the PyTorch masking
+    path unchanged). When set, it must point to a directory containing a
+    ``nytro.native_lib.v1`` manifest and matching ``.pyvir``, ``.pyrcert``, and
+    shared library artifacts whose SHA-256 digests are verified before loading.
+
     Prefers the dynamic-shape ``mask_dyn`` kernel (handles any
     ``(num_reqs, num_blocks)`` shape) and falls back to the fixed ``128 x 256``
-    ``mask`` kernel if only that manifest is present.
+    ``mask`` kernel if only that manifest is present. On any validation or load
+    error, logs a warning, caches ``None``, and falls back to PyTorch.
     """
     global _NYTRO_MASK_FN, _NYTRO_MASK_IS_DYN, _NYTRO_MASK_LOADED
     raw_dir = os.environ.get("VLLM_CPU_NYTRO_MASK_DIR", "").strip()
