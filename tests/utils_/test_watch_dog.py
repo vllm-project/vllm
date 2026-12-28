@@ -375,24 +375,6 @@ def test_dump_stack_finds_main_thread_among_200_threads(tmp_path):
     assert len(all_tids) >= 2, "expected at least the main thread plus a worker"
 
 
-def test_start_watch_dog_dump_only_when_timeout_monitoring_disabled(tmp_path):
-    config = WatchdogConfig(
-        enable=False, dump_dir=str(tmp_path), dump_on_termination=True
-    )
-    with patch("faulthandler.enable") as enable:
-        start_watch_dog("engine_0", config, MagicMock())
-    wd = get_watch_dog()
-    assert isinstance(wd, ThreadedWatchDog)
-    assert wd.thread is None
-    enable.assert_called_once_with(all_threads=True)
-    assert wd.main_thread_id == threading.get_ident()
-    wd.handle_failure("SIGTERM")
-    dump_file = tmp_path / f"VLLM_STACK_DUMP_for_engine_0_{os.getpid()}.log"
-    assert os.path.exists(dump_file)
-    with open(dump_file) as f:
-        assert "due to SIGTERM" in f.read()
-
-
 @pytest.mark.parametrize("enable", [False, True])
 @pytest.mark.parametrize("dump_on_termination", [False, True])
 @pytest.mark.parametrize("has_dump_dir", [False, True])
