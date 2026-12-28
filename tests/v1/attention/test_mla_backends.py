@@ -485,10 +485,10 @@ def _kimi_decode_query_inputs(num_tokens: int):
     return q_nope.transpose(0, 1), q_pe, w_uk.permute(1, 2, 0)
 
 
-def _unfused_padded_decode_query(q_nope, w_uk_t, q_pe, scale):
-    """The padded fp8 query MLAAttention builds without the fused AITER kernel:
+def _unfused_decode_query(q_nope, w_uk_t, q_pe, scale, padded=True):
+    """The fp8 query MLAAttention builds without the fused AITER kernel:
     torch.bmm into a token-major buffer, _DecodeConcatQuantFP8, then
-    get_mla_padded_q."""
+    get_mla_padded_q for the asm decode (Gluon decode reads it unpadded)."""
     from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAHelper
 
     num_heads, num_tokens, _ = q_nope.shape
@@ -498,9 +498,8 @@ def _unfused_padded_decode_query(q_nope, w_uk_t, q_pe, scale):
         concat_quant = _DecodeConcatQuantFP8(
             static=True, group_shape=GroupShape.PER_TENSOR, compile_native=True
         )
-    return AiterMLAHelper.get_mla_padded_q(
-        num_heads, concat_quant.forward_native(ql_nope, q_pe, scale)
-    )
+    ref = concat_quant.forward_native(ql_nope, q_pe, scale)
+    return AiterMLAHelper.get_mla_padded_q(num_heads, ref) if padded else ref
 
 
 def _assert_fused_decode_query_close(out, ref):
@@ -597,10 +596,12 @@ def test_mla_v_up_proj_follows_tuned_aiter_triton_bf16_bmm(
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="AITER is ROCm-only")
 @pytest.mark.parametrize("num_tokens", [1, 64, 300])
 @pytest.mark.parametrize("q_scale", [1.0, 0.37])
-def test_aiter_fused_decode_query_matches_unfused_ops(num_tokens, q_scale):
+@pytest.mark.parametrize("padded", [True, False])
+def test_aiter_fused_decode_query_matches_unfused_ops(num_tokens, q_scale, padded):
     """The fused AITER decode query (Kimi-K2 at TP8: 8 heads, L=512, P=128) is
-    the padded fp8 query MLAAttention builds otherwise: torch.bmm into a
-    token-major buffer, _DecodeConcatQuantFP8, then get_mla_padded_q."""
+    the fp8 query MLAAttention builds otherwise: torch.bmm into a token-major
+    buffer, _DecodeConcatQuantFP8, then get_mla_padded_q for the asm decode
+    (Gluon decode reads it unpadded)."""
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
     from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAHelper
 
@@ -616,9 +617,12 @@ def test_aiter_fused_decode_query_matches_unfused_ops(num_tokens, q_scale):
     set_random_seed(0)
     q_nope, q_pe, w_uk_t = _kimi_decode_query_inputs(num_tokens)
     scale = torch.tensor(q_scale, dtype=torch.float32, device="cuda")
-    padded_heads = AiterMLAHelper.get_actual_mla_num_heads(q_nope.shape[0])
+    num_heads = q_nope.shape[0]
+    padded_heads = (
+        AiterMLAHelper.get_actual_mla_num_heads(num_heads) if padded else num_heads
+    )
 
-    ref = _unfused_padded_decode_query(q_nope, w_uk_t, q_pe, scale)
+    ref = _unfused_decode_query(q_nope, w_uk_t, q_pe, scale, padded)
     out = rocm_aiter_ops.fused_bf16_bmm_cat_quant_pad_mla(
         q_nope, w_uk_t, q_pe, scale, padded_heads
     )
@@ -689,7 +693,7 @@ def test_aiter_fused_rope_kv_cache_decode_query_matches_unfused_ops(
         "fp8",
         k_scale_t,
     )
-    ref = _unfused_padded_decode_query(q_nope, w_uk_t, ref_q_pe, q_scale)
+    ref = _unfused_decode_query(q_nope, w_uk_t, ref_q_pe, q_scale)
     out = rocm_aiter_ops.fused_bf16_bmm_rope_cat_quant_pad_cache_mla(
         q_nope,
         w_uk_t,
@@ -726,7 +730,7 @@ def _deferrable_mla_layer(num_padded_heads: int | None) -> MLAAttention:
     layer.is_aiter_fused_rope_kv_cache_decode_query_enabled = True
     layer.kv_b_proj = torch.nn.Module()
     layer.impl = SimpleNamespace(
-        decode_query_padded_num_heads=lambda attn_metadata: num_padded_heads
+        decode_query_num_heads=lambda attn_metadata: num_padded_heads
     )
     return layer
 
@@ -805,16 +809,17 @@ def test_defer_rope_kv_cache_update_hands_off_only_what_forward_impl_takes(
         (8, 32, None, 32),
         (32, 48, None, None),
         (8, 16, "dcp_segmented", None),
-        (8, 16, "gluon_decode", None),
+        (8, 16, "gluon_decode", 8),
     ],
 )
-def test_aiter_decode_query_padded_num_heads_matches_forward_mqa(
+def test_aiter_decode_query_num_heads_matches_forward_mqa(
     num_heads, padded_num_heads, variant, expected
 ):
     """The fused decode query is built with this head count, so it must be the
-    count AiterMLAImpl._forward_mqa pads to (decode.padded_num_heads, else the
-    next multiple of 16), or None when _forward_mqa reads the unpadded query or
-    tiles heads instead of repeating them."""
+    count AiterMLAImpl._forward_mqa reads: the one the asm decode pads to
+    (decode.padded_num_heads, else the next multiple of 16), the real one for
+    Gluon decode, or None when _forward_mqa takes the query as is or tiles
+    heads instead of repeating them."""
     rocm_aiter_mla = pytest.importorskip(
         "vllm.v1.attention.backends.mla.rocm_aiter_mla"
     )
@@ -829,9 +834,7 @@ def test_aiter_decode_query_padded_num_heads_matches_forward_mqa(
         padded_num_heads=padded_num_heads,
     )
 
-    assert impl.decode_query_padded_num_heads(SimpleNamespace(decode=decode)) == (
-        expected
-    )
+    assert impl.decode_query_num_heads(SimpleNamespace(decode=decode)) == expected
 
 
 # Validate parameter combinations during collection, before GPU fixtures run.
@@ -2195,6 +2198,18 @@ def run_attention_backend(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
         )
+        decode = getattr(attn_metadata, "decode", None)
+        if (
+            backend == AttentionBackendEnum.ROCM_AITER_MLA
+            and decode is not None
+            and decode.use_gluon_decode
+        ):
+            # Gluon decode takes the split rebalance and, on an fp8 cache, the
+            # fp8 query, so the comparison below checks both.
+            assert decode.gluon_kv_split_info is not None
+            assert impl.supports_quant_query_input or not is_quantized_kv_cache(
+                kv_cache_dtype
+            )
 
         # Create output buffer
         num_tokens = query.shape[0]

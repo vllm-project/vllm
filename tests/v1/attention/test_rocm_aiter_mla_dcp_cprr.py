@@ -180,7 +180,8 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
         scheduler_config=SimpleNamespace(max_num_seqs=2),
         cache_config=SimpleNamespace(cache_dtype="fp8_e4m3", num_gpu_blocks=None),
         compilation_config=SimpleNamespace(
-            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False)
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
+            static_forward_context={},
         ),
     )
     return rocm_aiter_mla.AiterMLAMetadataBuilder(
