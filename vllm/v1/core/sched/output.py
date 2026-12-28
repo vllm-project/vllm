@@ -75,6 +75,16 @@ class NewRequestData:
         cached_encoder_input_ids: set[int] | None = None,
         prompt_tail_window: int = 0,
     ) -> "NewRequestData":
+        """Build `NewRequestData` from a scheduled `Request`.
+
+        When `prompt_tail_window > 0`, leading already-computed prompt tokens
+        before `num_computed_tokens - prompt_tail_window` may be omitted and
+        recorded in `prompt_token_ids_offset`. Callers must only pass a
+        non-zero `prompt_tail_window` when no full-prompt token readers are
+        active (e.g., ngram/suffix speculators, engine-level default
+        watermarking, custom logits processors, full-prompt KV connectors, or
+        `recompute_kv_load_failures` rollback).
+        """
         prompt_embeds = request.prompt_embeds
         is_token_ids = request.prompt_is_token_ids
         offset = 0
@@ -86,9 +96,11 @@ class NewRequestData:
         token_offset = 0
         if (
             prompt_tail_window > 0
+            and not uses_mrope
             and prompt_token_ids is not None
             and request.sampling_params is not None
-            and len(prefill_token_ids) == len(prompt_token_ids)
+            and request.pooling_params is None
+            and prefill_token_ids is prompt_token_ids
             and not request.replay_start
             and prompt_embeds is None
             and is_token_ids is None
@@ -97,6 +109,9 @@ class NewRequestData:
             and request.sampling_params.presence_penalty == 0.0
             and request.sampling_params.repetition_penalty == 1.0
             and request.sampling_params.prompt_logprobs is None
+            and getattr(request.sampling_params, "prompt_logprob_token_ids", None)
+            is None
+            and getattr(request.sampling_params, "watermarking", None) is not True
             and getattr(request.sampling_params, "thinking_token_budget", None) is None
         ):
             candidate = min(

@@ -85,6 +85,7 @@ class CPURequestState:
         all_token_ids: list[int],
         num_computed_tokens: int,
         max_tokens: int,
+        token_ids_offset: int = 0,
     ) -> None:
         assert len(self.free_indices) > 0, "No free indices"
         req_idx = self.free_indices.pop()
@@ -93,15 +94,16 @@ class CPURequestState:
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len_np[req_idx] = prompt_len
-        prefill_len = len(all_token_ids)
+        prefill_len = token_ids_offset + len(all_token_ids)
         assert prefill_len >= prompt_len, (
             f"prefill_len {prefill_len} < prompt_len {prompt_len}"
         )
         self.prefill_len_np[req_idx] = prefill_len
         self.total_len[req_idx] = prefill_len
-        self.all_token_ids[req_idx, :prefill_len] = token_ids_to_tensor(
-            all_token_ids, dtype=torch.int32
-        )
+        if all_token_ids:
+            self.all_token_ids[req_idx, token_ids_offset:prefill_len] = (
+                token_ids_to_tensor(all_token_ids, dtype=torch.int32)
+            )
         self.num_computed_prefill_tokens[req_idx] = num_computed_tokens
         self.num_computed_tokens_np[req_idx] = num_computed_tokens
 
