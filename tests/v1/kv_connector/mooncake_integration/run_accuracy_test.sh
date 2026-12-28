@@ -25,6 +25,9 @@ if [[ -n "$VLLM_SERVE_EXTRA_ARGS" ]]; then
   echo "vLLM serve extra args: $VLLM_SERVE_EXTRA_ARGS"
 fi
 
+# Let the proxy expire idle HTTP connections before the P/D servers close them.
+export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=${VLLM_HTTP_TIMEOUT_KEEP_ALIVE:-30}
+
 # Mooncake discovers peers via its bootstrap server, so no side-channel
 # or layout env vars are needed.
 
