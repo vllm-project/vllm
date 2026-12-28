@@ -1412,9 +1412,14 @@ def _safetensors_files_iterator(
                     unflatten_tensor_state_dict(state_dict, metadata)
                 )
             yield from unflattened_state_dict.items()
-        elif not should_prefetch or _rank_reads_whole_tensors():
+        elif safetensors_load_strategy != "lazy" and (
+            not should_prefetch or _rank_reads_whole_tensors()
+        ):
             # Without prefetch, faulting cold pages of the mapping is slower
             # than reading whole tensors even when the rank keeps only slices.
+            # Explicit "lazy" keeps the mapping: a model that holds the
+            # weights it is given then shares the page cache across ranks
+            # instead of holding a private copy each.
             yield from _read_safetensors_file(
                 st_file, local_expert_ids, safetensors_prefetch_num_threads
             )

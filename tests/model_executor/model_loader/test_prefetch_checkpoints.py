@@ -125,7 +125,7 @@ def test_read_matches_safe_open(tmp_path):
     }
     path = str(tmp_path / "model.safetensors")
     save_file(tensors, path)
-    loaded = dict(weight_utils.safetensors_weights_iterator([path], False, "lazy", {0}))
+    loaded = dict(weight_utils.safetensors_weights_iterator([path], False, None, {0}))
     expected = {
         k: v for k, v in load_file(path).items() if not should_skip_weight(k, {0})
     }
@@ -137,7 +137,12 @@ def test_read_matches_safe_open(tmp_path):
 
 @pytest.mark.parametrize(
     "strategy,whole,reads",
-    [("prefetch", True, True), ("prefetch", False, False), ("lazy", False, True)],
+    [
+        ("prefetch", True, True),
+        ("prefetch", False, False),
+        (None, False, True),
+        ("lazy", True, False),
+    ],
 )
 def test_read_whole_tensors_when_the_rank_uses_them(
     monkeypatch, tmp_path, strategy, whole, reads
@@ -157,6 +162,7 @@ def test_read_whole_tensors_when_the_rank_uses_them(
     dict(weight_utils.safetensors_weights_iterator([path], False, strategy))
     # Under TP/PP with prefetch, the loader copies its slices from the cached
     # mapping; without prefetch, reading whole tensors beats cold faults.
+    # Explicit lazy always keeps the mapping.
     assert bool(calls) == reads
 
 
