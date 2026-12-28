@@ -9,11 +9,19 @@ import pytest
 from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
 from mistral_common.protocol.instruct.messages import AssistantMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
-from transformers import Glm4vConfig, Qwen2_5_VLConfig, Qwen2VLConfig, Qwen3VLConfig
+from transformers import (
+    Glm4vConfig,
+    Kimi_K25Config,
+    Qwen2_5_VLConfig,
+    Qwen2VLConfig,
+    Qwen3VLConfig,
+)
 
 from vllm.multimodal.video import sample_frames_from_video
 from vllm.platforms import current_platform
 from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
+from vllm.transformers_utils.configs.kimi_vl import KimiVLConfig
 
 from ....config_utils import create_test_vllm_config
 from ....conftest import IMAGE_ASSETS, VIDEO_ASSETS
@@ -2754,5 +2762,62 @@ def test_capture_matches_budget(
         },
         max_batch_size,
         max_frames_per_batch,
+    ).values
+    assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("config_cls", [KimiVLConfig, Kimi_K25Config, KimiK3Config])
+@pytest.mark.parametrize(
+    ("token_budget", "max_batch_size", "grid_hw"),
+    [
+        (160, 64, (20, 32)),
+        # More rows than items, so the replay has to pad cu_seqlens.
+        (5120, 1, (128, 160)),
+    ],
+)
+def test_kimi_capture_matches_budget(
+    dist_init, config_cls, token_budget, max_batch_size, grid_hw
+):
+    """Capture holds exactly the budget, and an image that fills it replays."""
+    import torch
+
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    prefix = "vt_" if config_cls is KimiK3Config else ""
+    config = config_cls(
+        architectures=[
+            {
+                KimiVLConfig: "KimiVLForConditionalGeneration",
+                Kimi_K25Config: "KimiK25ForConditionalGeneration",
+                KimiK3Config: "KimiK3ForConditionalGeneration",
+            }[config_cls]
+        ],
+        text_config=dict(hidden_size=64, num_hidden_layers=0),
+        vision_config={
+            f"{prefix}hidden_size": 64,
+            f"{prefix}intermediate_size": 64,
+            f"{prefix}num_hidden_layers": 1,
+            f"{prefix}num_attention_heads": 2,
+        },
+    )
+    device = torch.device(current_platform.device_type)
+    model = initialize_model(create_test_vllm_config(config)).to(device)
+    captured = model.prepare_encoder_cudagraph_capture_inputs(
+        token_budget, max_batch_size, 0, device, torch.float32
+    ).values
+    assert captured["pixel_values"].shape == (token_budget * 4, 3, 14, 14)
+    # Baked into the graph, so it must cover one item using the full budget.
+    assert captured["max_seqlen"] == token_budget * 4
+
+    replay = model.prepare_encoder_cudagraph_replay_buffers(
+        {
+            "pixel_values": torch.zeros_like(captured["pixel_values"]),
+            "image_grid_hws": [grid_hw],
+            "grid_thws": torch.tensor([[1, *grid_hw]]),
+        },
+        max_batch_size,
+        0,
     ).values
     assert not EncoderCudaGraphManager._replay_exceeds_capture(captured, replay)

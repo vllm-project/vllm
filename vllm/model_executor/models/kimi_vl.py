@@ -57,6 +57,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     SupportsMultiModal,
@@ -449,22 +450,13 @@ class KimiVLForConditionalGeneration(
         )
 
         kh, kw = self.config.vision_config.merge_kernel_size
-        # Ceil so the buffer fits the worst case of one item using the full
-        # budget. Floor under-allocates when budget is not a multiple of
-        # max_batch_size.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-
-        # Shape the synthetic grid so neither dimension exceeds Rope2DPosEmb's
-        # precomputed range. Pack as wide a row as fits, then add rows.
-        rope = self.vision_tower.encoder.rope_2d
-        max_wo = rope.max_width // kw
-        wo = min(per_mm_item_output, max_wo)
-        ho = (per_mm_item_output + wo - 1) // wo
-        assert ho * kh <= rope.max_height, (
-            f"per_mm_item_output={per_mm_item_output} exceeds RoPE grid capacity "
-            f"(max {(rope.max_height // kh) * (rope.max_width // kw)} tokens)"
+        grid_thws = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            kh,
+            self.vision_tower.encoder.rope_2d.max_width,
         )
-        grid_hws_list = [(ho * kh, wo * kw) for _ in range(max_batch_size)]
+        grid_hws_list = [(h, w) for _, h, w in grid_thws]
 
         patch_size: int | tuple[int, int] = self.config.vision_config.patch_size
         if isinstance(patch_size, int):
