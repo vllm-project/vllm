@@ -659,6 +659,8 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             stalled_since = None
             try:
+                if self._tier_poll_stop.is_set():
+                    return
                 self.poll_tiers()
                 failing_since = None
                 failures = 0
