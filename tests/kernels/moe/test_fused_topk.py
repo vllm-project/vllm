@@ -9,7 +9,9 @@ import pytest
 import torch
 
 import vllm._custom_ops as ops
+from vllm.forward_context import DPMetadata, ForwardContext, override_forward_context
 from vllm.model_executor.layers.fused_moe.router import fused_topk_bias_router
+from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
@@ -18,6 +20,34 @@ from vllm.model_executor.layers.fused_moe.router.muse_spark_routing import (
     muse_spark_routing,
 )
 from vllm.platforms import current_platform
+
+
+@pytest.mark.parametrize(
+    "tokens,real,sp_size", [(17, 17, 2), (16, 14, 2), (5, 3, 4), (1, 1, 4)]
+)
+def test_sp_router_padding(monkeypatch, tokens, real, sp_size):
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    mask = torch.arange(tokens) >= real
+    metadata = DPMetadata(torch.tensor([tokens, tokens]))
+    ctx = ForwardContext({}, {}, {}, dp_metadata=metadata, is_padding=mask)
+    rows = (tokens + sp_size - 1) // sp_size
+    with override_forward_context(ctx):
+        for rank in range(sp_size):
+            monkeypatch.setattr(
+                "vllm.distributed.get_tensor_model_parallel_rank",
+                lambda rank=rank: rank,
+            )
+            with metadata.sp_local_sizes(sp_size):
+                expected = torch.arange(rows) + rows * rank >= real
+                assert torch.equal(get_moe_padding_mask(rows), expected)
+                assert get_moe_padding_mask(tokens + 1) is None
+        assert torch.equal(get_moe_padding_mask(tokens), mask)
+        with metadata.sp_local_sizes(sp_size):
+            monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+            assert get_moe_padding_mask(rows) is None
+            monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+            ctx.is_padding = None
+            assert get_moe_padding_mask(rows) is None
 
 
 def torch_topk(
