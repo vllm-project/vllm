@@ -124,7 +124,7 @@ class InterpolatedPosEmbed(PluggableLayer):
             if weight.ndim == 4
             else (1, tgt[0] * tgt[1] + self.num_prefix_tokens, weight.size(-1))
         )
-        if not torch.compiler.is_compiling() and self._buffer.device == weight.device:
+        if self._buffer.device == weight.device:
             weight_id = (weight.data_ptr(), weight._version, weight.dtype)
             if (
                 self._weight_id == weight_id

@@ -3,38 +3,50 @@
 """Unit tests for MooncakeConnector HMA (Hybrid Memory Architecture) support.
 
 Covers sliding-window clipping, multi-group metadata shape, multi-group
-send trimming, and group-count invariant checking in _build_transfer_params.
+send trimming, and group counts when planning transfers.
 """
 
 import asyncio
 import ctypes
 from unittest.mock import AsyncMock, patch
 
+import msgspec
 import pytest
 import torch
 
 from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    resolve_connector_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     KVConnectorRole,
     MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
-    MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
     PullReqMeta,
     SendBlockMeta,
     TransferRegion,
+    TransferRequest,
+    plan_transfer_descriptors,
 )
+from vllm.v1.hisparse import runtime as hisparse_runtime
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend
+from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayout,
+    KVCacheTensor,
+    KVCacheViews,
 )
 
 from .offloading_connector.utils import make_kv_cache_group
 from .test_mooncake_connector import (
-    FakeMooncakeWrapper,
+    _allocate_kv_caches,
     _make_packed_mla_kv_cache_config,
+    _test_plan,
     _xfer_meta,
     mooncake_register_worker,
     patch_worker_dependencies,
@@ -42,7 +54,6 @@ from .test_mooncake_connector import (
 from .utils import (
     create_request,
     create_vllm_config,
-    kv_cache_views,
     make_kv_cache_config,
     maybe_update_block_size,
 )
@@ -75,7 +86,9 @@ def test_sw_sizes(swa_enabled, expected_blocks_per_sw):
         block_size=block_size, swa_enabled=swa_enabled, sw_size=2048
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -108,7 +121,9 @@ def test_is_hma_required(swa_enabled, disable_hma, expected_is_hma):
         block_size=block_size, swa_enabled=swa_enabled
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -134,7 +149,9 @@ def test_get_sw_clipped_blocks():
         block_size=block_size, swa_enabled=True, sw_size=128
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -167,7 +184,9 @@ def test_get_sw_clipped_blocks_noop_no_hma():
     # FA only → _is_hma_required = False
     kv_cache_config = make_kv_cache_config(block_size=block_size, swa_enabled=False)
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -227,189 +246,32 @@ def test_metadata_hma_block_ids():
     assert stored_blocks[1] == sw_blocks
 
 
-# ---------------------------------------------------------------------------
-#  test_build_transfer_params_multi_group_trimming
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
-async def test_build_transfer_params_multi_group_trimming(monkeypatch):
-    """_build_transfer_params trims per-group blocks when local > remote."""
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    block_size = maybe_update_block_size(16)
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector", kv_role="kv_producer", block_size=block_size
+def test_multi_group_trimming():
+    """Full and sliding attention take separate suffixes of the producer blocks."""
+    layers = [
+        TransferRegion("full", 0, 256, 256),
+        TransferRegion("sliding", 0x10000, 256, 256, 1),
+    ]
+    request = TransferRequest(
+        "d", [[10, 11, 12, 13], [20, 21, 22]], [[30, 31], [40, 41]]
     )
-    kv_cache_config = make_kv_cache_config(block_size=block_size, swa_enabled=True)
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config, KVConnectorRole.WORKER, kv_cache_config
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-
-        block_len = 4096
-        # Call _build_transfer_params directly (avoids send_kv_to_decode
-        # async event loop complexity).
-        transfer_id = "xfer-hma-trim"
-        send_meta = SendBlockMeta(
-            p_req_id="p-trim",
-            transfer_id=transfer_id,
-            # FA: 4 blocks, SW: 3 blocks (producer has more)
-            local_block_ids=[[10, 11, 12, 13], [20, 21, 22]],
-            ready=asyncio.Event(),
-        )
-
-        xfer_meta = MooncakeXferMetadata(
-            remote_hostname="consumer-host",
-            remote_port=54321,
-            remote_tp_size=1,
-            remote_tp_rank=0,
-            req_blocks={
-                "d-trim": (
-                    transfer_id,
-                    # FA: 2 blocks, SW: 2 blocks (consumer needs fewer)
-                    [[30, 31], [40, 41]],
-                )
-            },
-            kv_caches_base_addr=[0x2000],
-            block_lens=[block_len],
-            kv_block_lens=[block_len],
-        )
-
-        local_regions = [
-            TransferRegion(
-                layer_name="model.layers.0.self_attn",
-                layer_index=0,
-                base_addr=0x1000,
-                block_len=block_len,
-                kv_block_len=block_len,
-            ),
-        ]
-        remote_regions = [
-            TransferRegion(
-                layer_name="model.layers.0.self_attn",
-                layer_index=0,
-                base_addr=0x2000,
-                block_len=block_len,
-                kv_block_len=block_len,
-            ),
-        ]
-
-        ready_reqs = [("d-trim", send_meta)]
-        (
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-            err_reqs,
-            err_msg,
-        ) = await worker._build_transfer_params(
-            ready_reqs, xfer_meta, local_regions, remote_regions
-        )
-
-        # No errors
-        assert err_reqs == []
-        assert err_msg is None
-        # After trimming: FA [10..13] → last 2 → [12,13]; SW [20..22] → last 2 → [21,22]
-        # Flattened: [12,13,21,22] = 4 blocks → coalesced into some transfers
-        assert len(src_ptrs) > 0
-        assert len(dst_ptrs) == len(src_ptrs)
-        assert len(lengths) == len(src_ptrs)
-
-        worker.shutdown()
-
-
-# ---------------------------------------------------------------------------
-#  test_build_transfer_params_group_count_mismatch
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
-async def test_build_transfer_params_group_count_mismatch(monkeypatch):
-    """_build_transfer_params reports an error when group counts differ."""
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    block_size = maybe_update_block_size(16)
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector", kv_role="kv_producer", block_size=block_size
+    src, dst, sizes, errors, msg = plan_transfer_descriptors(
+        [request], _test_plan(layers, layers, (1, 1))
     )
-    kv_cache_config = make_kv_cache_config(block_size=block_size, swa_enabled=True)
+    assert not errors and msg is None
+    assert src.tolist() == [12 * 256, 0x10000 + 21 * 256]
+    assert dst.tolist() == [30 * 256, 0x10000 + 40 * 256]
+    assert sizes.tolist() == [512, 512]
 
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config, KVConnectorRole.WORKER, kv_cache_config
-        )
-        worker = connector.connector_worker
-        assert worker is not None
 
-        block_len = 4096
-        transfer_id = "xfer-mismatch"
-        send_meta = SendBlockMeta(
-            p_req_id="p-mismatch",
-            transfer_id=transfer_id,
-            # Producer has 2 groups
-            local_block_ids=[[10, 11], [20, 21]],
-            ready=asyncio.Event(),
-        )
-
-        # Consumer has only 1 group — group count mismatch
-        xfer_meta = MooncakeXferMetadata(
-            remote_hostname="consumer-host",
-            remote_port=54321,
-            remote_tp_size=1,
-            remote_tp_rank=0,
-            req_blocks={
-                "d-mismatch": (transfer_id, [[30, 31]]),
-            },
-            kv_caches_base_addr=[0x2000],
-            block_lens=[block_len],
-            kv_block_lens=[block_len],
-        )
-
-        local_regions = [
-            TransferRegion(
-                layer_name="model.layers.0.self_attn",
-                layer_index=0,
-                base_addr=0x1000,
-                block_len=block_len,
-                kv_block_len=block_len,
-            ),
-        ]
-        remote_regions = [
-            TransferRegion(
-                layer_name="model.layers.0.self_attn",
-                layer_index=0,
-                base_addr=0x2000,
-                block_len=block_len,
-                kv_block_len=block_len,
-            ),
-        ]
-
-        ready_reqs = [("d-mismatch", send_meta)]
-        (
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-            err_reqs,
-            err_msg,
-        ) = await worker._build_transfer_params(
-            ready_reqs, xfer_meta, local_regions, remote_regions
-        )
-
-        # Mismatched req is reported via err_reqs/err_msg with no transfers built.
-        assert err_reqs == ["d-mismatch"]
-        assert err_msg == "KV group count mismatch"
-        assert src_ptrs.size == 0
-        assert dst_ptrs.size == 0
-        assert lengths.size == 0
-
-        worker.shutdown()
+def test_group_count_mismatch():
+    layers = [TransferRegion("full", 0, 256, 256)]
+    request = TransferRequest("d", [[10, 11], [20, 21]], [[30, 31]])
+    src, dst, sizes, errors, msg = plan_transfer_descriptors(
+        [request], _test_plan(layers, layers, (1, 1))
+    )
+    assert errors == ["d"] and msg == "KV group count mismatch"
+    assert src.size == dst.size == sizes.size == 0
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +291,9 @@ def test_request_finished_with_hma_groups():
         block_size=block_size, swa_enabled=True, sw_size=128
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -625,16 +489,85 @@ def _hisparse_decoder_config(tp_size: int, nnodes: int = 1):
     return config
 
 
+def _layer_pages(kv_caches: KVCacheViews, name: str, num_blocks: int) -> torch.Tensor:
+    """`name`'s pages as `[num_blocks, page bytes]`."""
+    (span,) = kv_caches.memory.layer_spans[name]
+    return kv_caches.memory.span_view(span, num_blocks).view(torch.uint8)
+
+
+def _hisparse_decoder_caches(
+    page: int, shared: bool, gpu_pad: int = 0
+) -> tuple[KVCacheConfig, KVCacheViews, torch.Tensor, torch.Tensor]:
+    """A decoder's two MLA groups: the first in the HiSparse host pool, the
+    second on the device, starting `gpu_pad // 2` bytes into the allocation with
+    a block stride `gpu_pad` bytes longer than one page. Returns the host pool
+    as `[8, page]` and the raw device buffer as uint8 bytes."""
+    config = _make_packed_mla_kv_cache_config(8, num_groups=2)
+    config.kv_cache_groups[0].host_resident = True
+    config.hisparse_host_num_blocks = 8
+    (source,), (indexer,) = (g.layer_names for g in config.kv_cache_groups)
+    offset = gpu_pad // 2
+    block = page + gpu_pad
+    config.kv_cache_tensors = [
+        KVCacheTensor(
+            size=8 * page,
+            layers=[source],
+            layer_stride=8 * page,
+            block_stride=page,
+            host_resident=True,
+        ),
+        KVCacheTensor(
+            size=offset + 8 * block,
+            layers=[indexer],
+            layer_stride=8 * block,
+            block_stride=block,
+            offset=offset,
+        ),
+    ]
+    host_pool = hisparse_runtime.HiSparseHostPool(create_vllm_config(), config)
+    # Only pinning the host pool needs a GPU; Mooncake registers where it is.
+    with (
+        patch.object(
+            hisparse_runtime,
+            "get_hisparse_backend",
+            return_value=CUDAHiSparseBackend(),
+        ),
+        patch.object(hisparse_runtime, "pin_tensor"),
+    ):
+        kv_caches = allocate_hisparse_kv_caches(
+            config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [g.block_size for g in config.kv_cache_groups],
+            host_pool,
+        )
+    config.hisparse_shared_host_pool = shared
+    device, host = kv_caches.memory.base_tensors
+    return (
+        config,
+        kv_caches,
+        host.view(torch.uint8).view(8, page),
+        device.view(torch.uint8),
+    )
+
+
 @pytest.fixture
 def hisparse_producer(request):
     packed, tp, rank = request.param
-    cache_config = _make_packed_mla_kv_cache_config(8)
-    names = cache_config.kv_cache_groups[0].layer_names
-    page = cache_config.kv_cache_groups[0].kv_cache_specs[names[0]].page_size_bytes
-    backing = torch.arange(16, dtype=torch.uint8).repeat_interleave(page).view(8, -1)
-    caches = dict(zip(names, backing.split(page, dim=1)))
-    if not packed:
-        caches = {name: cache.contiguous() for name, cache in caches.items()}
+    cache_config, kv_caches = _allocate_kv_caches(
+        _make_packed_mla_kv_cache_config(8).kv_cache_groups,
+        8,
+        layout=KVCacheLayout.BLNHC if packed else KVCacheLayout.LBNHC,
+    )
+    # Layer i's page of block b holds 2 * b + i.
+    caches = {}
+    for i, name in enumerate(kv_caches):
+        pages = _layer_pages(kv_caches, name, 8)
+        pages.copy_(
+            (torch.arange(8, dtype=torch.uint8) * 2 + i)[:, None].expand_as(pages)
+        )
+        caches[name] = pages
+    page = pages.shape[1]
     config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role="kv_producer",
@@ -643,7 +576,7 @@ def hisparse_producer(request):
     with mooncake_register_worker(
         cache_config, vllm_config=config, tp_size=tp, tp_rank=rank
     ) as (worker, _):
-        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, caches))
+        worker.register_kv_caches(kv_caches)
         yield worker, caches, page
 
 
@@ -663,21 +596,21 @@ def test_hisparse_import_copies_uncached_pages(
     producer, caches, page = hisparse_producer
     decoder_config = _hisparse_decoder_config(decoder_tp, decoder_nnodes)
     ranks_per_node = decoder_tp // decoder_nnodes
-    config = _make_packed_mla_kv_cache_config(8, num_groups=2)
-    config.kv_cache_groups[0].host_resident = True
-    config.hisparse_host_num_blocks = 8
-    config.hisparse_shared_host_pool = shared
+    config, kv_caches, host, gpu = _hisparse_decoder_caches(page, shared, gpu_pad=64)
+    (device_reg,) = kv_caches.memory.registration_tensors[0]
+    (host_reg,) = kv_caches.memory.registration_tensors[1]
+    assert host_reg.nbytes < host.untyped_storage().nbytes()
     source, indexer = caches.values()
     for rank in producer.transfer_topo.handshake_target_ranks(decoder_tp):
-        host = torch.full((8, page), 0xCC, dtype=torch.uint8)
-        gpu = torch.full((8, page + 64), 0xCC, dtype=torch.uint8)
+        host.fill_(0xCC)
+        gpu.fill_(0xCC)
         host_owner = rank % ranks_per_node == 0 or not shared
         sends_bytes = producer.tp_rank == rank * producer.tp_size // decoder_tp
         expected_host, expected_gpu = host.clone(), gpu.clone()
         if sends_bytes:
             if host_owner:
                 expected_host[[6, 5]] = source[[2, 1]]
-            expected_gpu[[7, 2, 6], 32 : 32 + page] = indexer[[3, 2, 1]]
+            expected_gpu[32:].view(8, page + 64)[[7, 2, 6], :page] = indexer[[3, 2, 1]]
         pull = _make_pull_meta("d", [[6, 5], [7, 2, 6]])
         send = SendBlockMeta("p", pull.transfer_id, [[4, 3, 2, 1]], asyncio.Event())
         with mooncake_register_worker(
@@ -686,19 +619,16 @@ def test_hisparse_import_copies_uncached_pages(
             assert producer.tp_rank in decoder.transfer_topo.handshake_target_ranks(
                 producer.tp_size
             )
-            decoder.register_kv_caches(
-                kv_cache_views(
-                    decoder.kv_cache_config,
-                    dict(zip(caches, (host, gpu[:, 32 : 32 + page]))),
-                )
-            )
+            decoder.register_kv_caches(kv_caches)
             meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
-            assert (host.data_ptr() in reg.call_args.args[0]) == host_owner
+            expected_regs = [(device_reg.data_ptr(), device_reg.nbytes)]
+            if host_owner:
+                expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
+            assert set(zip(*reg.call_args.args)) == set(expected_regs)
         assert pull.local_block_ids == [[6, 5], [7, 2, 6]]
-        local, remote, error = producer._prepare_transfer_regions(meta)
-        assert error is None
-        sources, destinations, lengths, errors, message = asyncio.run(
-            producer._build_transfer_params([("d", send)], meta, local, remote)
+        plan = producer._prepare_push_plan(meta)
+        sources, destinations, lengths, errors, message = producer._plan_writes(
+            [("d", send)], meta, plan
         )
         assert errors == [] and message is None
         for src, dst, length in zip(sources, destinations, lengths):
@@ -720,10 +650,10 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
 ):
     """Empty suffixes acknowledge every peer and release P without touching D."""
     producer, caches, page = hisparse_producer
-    config = _make_packed_mla_kv_cache_config(8, num_groups=2)
-    config.kv_cache_groups[0].host_resident = True
-    config.hisparse_host_num_blocks = 8
-    config.hisparse_shared_host_pool = shared
+    config, kv_caches, host, gpu = _hisparse_decoder_caches(page, shared)
+    (device_reg,) = kv_caches.memory.registration_tensors[0]
+    (host_reg,) = kv_caches.memory.registration_tensors[1]
+    assert host_reg.nbytes < host.untyped_storage().nbytes()
     announcement = MooncakeConnectorMetadata()
     announcement.add_new_req("p", [], {"transfer_id": "tx-1"}, False)
     await producer.record_send_reqs(announcement)
@@ -734,8 +664,8 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
     sock = AsyncMock()
     with patch.object(producer.transfer_backend, "transfer_sync_arrays") as write:
         for index, rank in enumerate(ranks):
-            host = torch.full((8, page), 0xCC, dtype=torch.uint8)
-            gpu = torch.full((8, page), 0xDD, dtype=torch.uint8)
+            host.fill_(0xCC)
+            gpu.fill_(0xDD)
             pull = _make_pull_meta("d", [[], []])
             pull.pull_tasks_count = 1
             with mooncake_register_worker(
@@ -744,14 +674,11 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
                 tp_size=4,
                 tp_rank=rank,
             ) as (decoder, reg):
-                decoder.register_kv_caches(
-                    kv_cache_views(
-                        decoder.kv_cache_config, dict(zip(caches, (host, gpu)))
-                    )
-                )
-                assert (host.data_ptr() in reg.call_args.args[0]) == (
-                    rank == 0 or not shared
-                )
+                decoder.register_kv_caches(kv_caches)
+                expected_regs = [(device_reg.data_ptr(), device_reg.nbytes)]
+                if rank == 0 or not shared:
+                    expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
+                assert set(zip(*reg.call_args.args)) == set(expected_regs)
                 meta = decoder._build_pull_metadata({"d": pull}, include_layout=True)
                 await producer.send_kv_to_decode(b"decoder", sock, meta)
                 response = producer._xfer_resp_decoder.decode(
@@ -777,15 +704,23 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
 @_hisparse_producer_cases
 def test_hisparse_import_rejects_incompatible_layout(hisparse_producer):
     """An incompatible indexer payload must reject the entire peer layout."""
-    producer, caches, page = hisparse_producer
+    producer, _, page = hisparse_producer
     targets = torch.zeros((2, 8, page + 1), dtype=torch.uint8)
     regions = [
-        TransferRegion(name, i, targets[i].data_ptr(), page + 1, page + i, i)
-        for i, name in enumerate(caches)
+        msgspec.structs.replace(
+            region,
+            base_addr=targets[i].data_ptr(),
+            block_stride=page + 1,
+            page_size=page + i,
+            group_index=i,
+        )
+        for i, region in enumerate(producer.registered_regions)
     ]
-    meta = _xfer_meta(regions, {"d": ("x", [[5, 6], [7]])}, remote_tp_size=2)
-    local, remote, error = producer._prepare_transfer_regions(meta)
-    assert local == remote == []
+    meta = _xfer_meta(regions, {"d": ("x", [[5, 6], [7]])})
+    meta.remote_tp_size = 2
+    with pytest.raises(ValueError) as exc:
+        producer._prepare_push_plan(meta)
+    error = str(exc.value)
     assert error == (
         "Region-mapped source and destination payloads differ "
         f"for layer {regions[1].layer_name}: source={page}, destination={page + 1}"

@@ -67,7 +67,14 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams, filter_unset_kwargs, merge_kwargs
+from .params import (
+    ChatParams,
+    RawChatParams,
+    TokenizeParams,
+    filter_unset_kwargs,
+    merge_kwargs,
+    recursively_merge_kwargs,
+)
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -510,6 +517,15 @@ class BaseRenderer(ABC, Generic[_T]):
         self._join_mm_warmup()
         self._resources.close()
 
+    @cached_property
+    def pooling_postprocessing_executor(self) -> Executor:
+        # Preprocessing can keep using its workers after the caller times out.
+        pool_workers = self.model_config.renderer_num_workers
+        assert pool_workers is not None
+        executor = ThreadPoolExecutor(max_workers=pool_workers)
+        self._resources.callback(executor.shutdown, wait=False)
+        return executor
+
     def get_bos_token_id(self) -> int | None:
         if self.tokenizer is None:
             logger.warning_once(
@@ -622,7 +638,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
     def resolve_chat_params(
         self,
-        chat_params: ChatParams,
+        chat_params: RawChatParams,
         *,
         template_config: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
@@ -630,38 +646,47 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> ChatParams:
         """Filter unset request kwargs, resolve reasoning effort, and apply defaults."""
         config = template_config or self.chat_template_config
-        # Entrypoints pass request kwargs through. The renderer filters out
-        # None and "auto" before merging defaults. Even without defaults,
-        # drop these keys so templates and parsers see the same kwargs.
-        chat_params = replace(
-            chat_params,
-            chat_template_kwargs=filter_unset_kwargs(chat_params.chat_template_kwargs),
-        )
+        template = chat_params.chat_template
+        content_format = chat_params.chat_template_content_format
         effort = chat_params.reasoning_effort
+        template_defaults = None
         if config is not None:
+            template = template or config.chat_template
+            content_format = config.resolve_content_format(content_format)
             effort = config.resolve_reasoning_effort(effort)
-        if effort is not None:
-            kwargs = merge_kwargs(
-                chat_params.chat_template_kwargs, {"reasoning_effort": effort}
-            )
-            kwargs.setdefault("enable_thinking", effort != "none")
-            chat_params = replace(
-                chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
-            )
-        defaults = None
-        if config is not None:
-            defaults = config.default_chat_template_kwargs
-            chat_params = replace(
-                chat_params,
-                chat_template=chat_params.chat_template or config.chat_template,
-                chat_template_content_format=config.resolve_content_format(
-                    chat_params.chat_template_content_format
-                ),
-            )
+            template_defaults = config.default_chat_template_kwargs
         if template_kwargs:
-            defaults = merge_kwargs(defaults, template_kwargs)
-        return chat_params.with_defaults(
-            defaults, default_mm_processor_kwargs=mm_processor_kwargs
+            template_defaults = merge_kwargs(template_defaults, template_kwargs)
+
+        # Drop unset values even without defaults so templates and parsers agree.
+        kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
+        if effort is not None:
+            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
+            kwargs.setdefault("enable_thinking", effort != "none")
+        if template_defaults:
+            kwargs = template_defaults | kwargs
+
+        resolved_mm_kwargs = chat_params.mm_processor_kwargs
+        if mm_processor_kwargs:
+            resolved_mm_kwargs = recursively_merge_kwargs(
+                mm_processor_kwargs, resolved_mm_kwargs
+            )
+
+        return ChatParams(
+            chat_template=template,
+            chat_template_content_format=content_format,
+            chat_template_kwargs=kwargs,
+            media_io_kwargs=(
+                merge_media_io_kwargs(
+                    self._get_default_media_io_kwargs(), chat_params.media_io_kwargs
+                )
+                if chat_params.media_io_kwargs
+                else None
+            ),
+            mm_processor_kwargs=resolved_mm_kwargs,
+            tool_choice=chat_params.tool_choice,
+            parallel_tool_calls=chat_params.parallel_tool_calls,
+            response_format=chat_params.response_format,
         )
 
     def validate_chat_template(

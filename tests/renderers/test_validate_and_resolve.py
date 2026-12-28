@@ -9,10 +9,11 @@ import pytest
 from transformers import GPT2Config
 
 from vllm.config import ModelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
 # ============================================================================
@@ -60,15 +61,15 @@ def _make_chat_params(
     chat_template_content_format: str = "auto",
     chat_template_kwargs: dict | None = None,
     reasoning_effort: str | None = None,
+    media_io_kwargs: dict | None = None,
     mm_processor_kwargs: dict | None = None,
-) -> ChatParams:
-    return ChatParams(
+) -> RawChatParams:
+    return RawChatParams(
         chat_template=chat_template,
         chat_template_content_format=chat_template_content_format,  # type: ignore[arg-type]
-        chat_template_kwargs=(
-            chat_template_kwargs if chat_template_kwargs is not None else {}
-        ),
+        chat_template_kwargs=chat_template_kwargs,
         reasoning_effort=reasoning_effort,
+        media_io_kwargs=media_io_kwargs,
         mm_processor_kwargs=mm_processor_kwargs,
     )
 
@@ -100,7 +101,7 @@ def _call_validate_request_mm_kwargs(
 
 
 def _call_resolve(
-    renderer: HfRenderer, chat_params: ChatParams, **kwargs
+    renderer: HfRenderer, chat_params: RawChatParams, **kwargs
 ) -> ChatParams:
     return renderer.resolve_chat_params(chat_params, **kwargs)
 
@@ -359,13 +360,67 @@ class TestValidateRequestChatTemplateKwargsServerOwned:
 # ============================================================================
 
 
-class TestResolveChatParamsReasoningEffortCleanup:
-    """`reasoning_effort` is folded into kwargs and cleared afterwards."""
+class TestResolveChatParamsMediaIOKwargs:
+    """Filter startup-only video options regardless of other defaults."""
 
-    def test_top_level_field_cleared(self, make_renderer) -> None:
+    def test_configured_gpu_backend_survives_request(self, make_renderer) -> None:
         renderer = make_renderer()
-        resolved = _call_resolve(renderer, _make_chat_params(reasoning_effort="high"))
-        assert resolved.reasoning_effort is None
+        renderer.model_config.multimodal_config = MultiModalConfig(
+            media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 2}}
+        )
+        request = _make_chat_params(
+            media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 4}}
+        )
+        resolved = _call_resolve(renderer, request)
+        assert resolved.media_io_kwargs == {
+            "video": {"backend": "deepstream", "pool_size": 2}
+        }
+
+    @pytest.mark.parametrize("media_io_kwargs", [None, {}])
+    def test_empty_media_io_kwargs_resolve_to_none(
+        self, make_renderer, media_io_kwargs
+    ) -> None:
+        request = _make_chat_params(media_io_kwargs=media_io_kwargs)
+        assert _call_resolve(make_renderer(), request).media_io_kwargs is None
+
+    @pytest.mark.parametrize(
+        "defaults",
+        [
+            {},
+            {"template_kwargs": {"tools": []}},
+            {"mm_processor_kwargs": {"crop": True}},
+        ],
+        ids=["none", "template", "processor"],
+    )
+    def test_video_request_drops_only_startup_options(
+        self, make_renderer, defaults
+    ) -> None:
+        request = _make_chat_params(
+            media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}}
+        )
+        resolved = _call_resolve(make_renderer(), request, **defaults)
+
+        assert resolved.media_io_kwargs == {"video": {"num_frames": 8}}
+        assert request.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
+
+
+class TestResolveChatParamsReasoningEffort:
+    """Top-level effort takes precedence and is resolved into template kwargs."""
+
+    @pytest.mark.parametrize(("effort", "expected"), [(None, "low"), ("high", "high")])
+    def test_top_level_effort_overrides_template_effort_when_set(
+        self, make_renderer, effort: str | None, expected: str
+    ) -> None:
+        request = _make_chat_params(
+            reasoning_effort=effort,
+            chat_template_kwargs={"reasoning_effort": "low"},
+        )
+        resolved = _call_resolve(make_renderer(), request)
+
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert kwargs["reasoning_effort"] == expected
+        assert not hasattr(resolved, "reasoning_effort")
+        assert request.reasoning_effort == effort
 
 
 class TestResolveChatParamsTemplate:
@@ -429,6 +484,33 @@ class TestResolveChatParamsContentFormat:
 
 class TestResolveChatParamsTemplateKwargs:
     """Request kwargs override resolver kwargs and config defaults when set."""
+
+    def test_implicit_flags_do_not_change_template_kwargs(self, make_renderer) -> None:
+        request = RawChatParams(chat_template_kwargs=None)
+        resolved = _call_resolve(make_renderer(), request)
+
+        assert isinstance(resolved, ChatParams)
+        assert resolved.chat_template_kwargs == {}
+        assert resolved.add_generation_prompt is True
+        assert resolved.continue_final_message is False
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert "add_generation_prompt" not in kwargs
+        assert "continue_final_message" not in kwargs
+
+    def test_flags_use_merged_kwargs(self, make_renderer) -> None:
+        defaults = {"add_generation_prompt": True, "continue_final_message": True}
+        config = _make_config(default_chat_template_kwargs=defaults)
+        renderer = make_renderer(chat_template_config=config)
+        overrides = {"add_generation_prompt": False, "continue_final_message": None}
+        request = RawChatParams(chat_template_kwargs=overrides)
+        resolved = _call_resolve(renderer, request)
+
+        assert resolved.add_generation_prompt is False
+        assert resolved.continue_final_message is True
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert kwargs["add_generation_prompt"] is False
+        assert kwargs["continue_final_message"] is True
+        assert overrides["continue_final_message"] is None
 
     def test_template_kwargs_merged_into_defaults(self, make_renderer) -> None:
         renderer = make_renderer(
@@ -505,7 +587,7 @@ class TestResolveChatParamsTemplateKwargs:
 
 
 class TestResolveChatParamsMMProcessorKwargs:
-    """`mm_processor_kwargs` is forwarded to `ChatParams.with_defaults`."""
+    """Request overrides and processor defaults are merged recursively."""
 
     def test_mm_processor_kwargs_forwarded_when_unset(self, make_renderer) -> None:
         renderer = make_renderer()
@@ -518,8 +600,7 @@ class TestResolveChatParamsMMProcessorKwargs:
         renderer = make_renderer()
         resolved = _call_resolve(
             renderer,
-            _make_chat_params(mm_processor_kwargs={"bar": 2}),
-            mm_processor_kwargs={"foo": 1},
+            _make_chat_params(mm_processor_kwargs={"image": {"size": 2}}),
+            mm_processor_kwargs={"image": {"size": 1, "crop": True}},
         )
-        assert resolved.mm_processor_kwargs is not None
-        assert resolved.mm_processor_kwargs.get("bar") == 2
+        assert resolved.mm_processor_kwargs == {"image": {"size": 2, "crop": True}}

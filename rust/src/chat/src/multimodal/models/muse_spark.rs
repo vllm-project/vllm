@@ -39,6 +39,7 @@ use llm_multimodal::{
 
 use self::audio::MuseSparkAudioProcessor;
 use self::processor::MuseSparkVisionProcessor;
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod audio;
 mod processor;

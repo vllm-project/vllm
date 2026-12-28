@@ -62,7 +62,9 @@ def test_expert_weight_names_cover_modelopt_nvfp4(
 def _verify_input_scales(experts: list[int], use_global_sf: bool) -> None:
     """Expert parallel with this rank owning experts 0 and 1 of 4."""
     moe = SimpleNamespace(
-        expert_map_manager=SimpleNamespace(expert_map=torch.tensor([0, 1, -1, -1])),
+        expert_map_manager=SimpleNamespace(
+            expert_map=torch.tensor([0, 1, -1, -1]), global_num_experts=4
+        ),
         quant_method=SimpleNamespace(use_global_sf=use_global_sf),
     )
     model = SimpleNamespace(

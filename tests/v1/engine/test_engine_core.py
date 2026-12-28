@@ -830,7 +830,9 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     )
     core.engine_index = 0
     core.output_queue = MagicMock()
-    core.model_executor = MagicMock(failure_callback=None, is_failed=False)
+    core.model_executor = MagicMock(
+        failure_callback=None, is_failed=False, is_sleeping=False
+    )
     core.scheduler = MagicMock()
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
@@ -858,20 +860,22 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
 
 
 @pytest.mark.parametrize(
-    "request_wave,engines_running,pause_state,announces",
+    "request_wave,engines_running,pause_state,cleanup,announces",
     [
-        pytest.param(3, False, PauseState.UNPAUSED, True, id="current-wave"),
-        pytest.param(2, False, PauseState.UNPAUSED, True, id="stale-wave"),
-        pytest.param(4, False, PauseState.UNPAUSED, True, id="newer-wave"),
-        pytest.param(3, True, PauseState.UNPAUSED, False, id="running"),
-        pytest.param(3, False, PauseState.PAUSED_ALL, False, id="paused"),
+        pytest.param(3, False, PauseState.UNPAUSED, False, True, id="current-wave"),
+        pytest.param(2, False, PauseState.UNPAUSED, False, True, id="stale-wave"),
+        pytest.param(4, False, PauseState.UNPAUSED, False, True, id="newer-wave"),
+        pytest.param(3, True, PauseState.UNPAUSED, False, False, id="running"),
+        pytest.param(3, False, PauseState.PAUSED_ALL, False, False, id="paused"),
+        pytest.param(3, False, PauseState.UNPAUSED, True, False, id="kv-cleanup"),
     ],
 )
 def test_idle_dp_rank_announces_wave_for_new_work(
-    request_wave, engines_running, pause_state, announces
+    request_wave, engines_running, pause_state, cleanup, announces
 ):
     """An idle rank handed work announces the wave itself, since only engines
-    start waves; a paused rank waits for resume."""
+    start waves; a paused rank waits for resume, and a KV cleanup marker needs
+    no wave."""
     core = object.__new__(DPEngineCoreProc)
     core.has_coordinator = True
     core.current_wave = 3
@@ -880,10 +884,10 @@ def test_idle_dp_rank_announces_wave_for_new_work(
     core.output_queue = MagicMock()
 
     with patch.object(EngineCore, "add_request"):
-        core.add_request(MagicMock(), request_wave)
+        core.add_request(MagicMock(abort_immediately=cleanup), request_wave)
 
+    assert core.engines_running == (engines_running or announces)
     if announces:
-        assert core.engines_running
         _, outputs = core.output_queue.put_nowait.call_args.args[0]
         assert outputs.start_wave == max(request_wave, 3)
     else:
@@ -936,14 +940,18 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
         pytest.param("abort", False, "new", False, id="sleep-or-elastic-ep"),
         pytest.param("abort", True, "cleanup", False, id="kv-cleanup-marker"),
         pytest.param("abort", True, "session", False, id="open-session-input"),
+        pytest.param("shutdown", False, "new", True, id="shutdown"),
+        pytest.param("shutdown", False, "pd", True, id="shutdown-pd-request"),
+        pytest.param("shutdown", False, "cleanup", False, id="shutdown-kv-cleanup"),
+        pytest.param("shutdown", False, "session", False, id="shutdown-open-session"),
     ],
 )
-def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected):
+def test_pause_or_shutdown_rejects_new_requests(mode, user_pause, kind, rejected):
     """`pause_generation` rejects new requests with a retryable error until
     resume, even across a later internal pause; `keep` and internal pauses
-    (sleep, elastic EP) queue them. KV cleanup markers and inputs to an open
-    streaming session are not new work, and a rejected P/D request still reaches
-    the connector as a cleanup marker."""
+    (sleep, elastic EP) queue them. A draining engine rejects them too. KV
+    cleanup markers and inputs to an open streaming session are not new work,
+    and a rejected P/D request still reaches the connector as a cleanup marker."""
     core, scheduler = _pausable_engine_core_proc()
     core.shutdown_state = EngineShutdownState.RUNNING
     core.reject_new_requests = False
@@ -957,10 +965,15 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
         kv_transfer_params={"do_remote_prefill": True} if kind == "pd" else None,
     )
 
-    pause = core.pause_generation if user_pause else core.pause_scheduler
-    pause(mode=mode, clear_cache=False)
-    # An internal pause on top (e.g. sleep) leaves the policy alone.
-    core.pause_scheduler(mode="abort", clear_cache=False)
+    if mode == "shutdown":
+        code = "engine_shutting_down"
+        core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    else:
+        code = "engine_paused"
+        pause = core.pause_generation if user_pause else core.pause_scheduler
+        pause(mode=mode, clear_cache=False)
+        # An internal pause on top (e.g. sleep) leaves the policy alone.
+        core.pause_scheduler(mode="abort", clear_cache=False)
     core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))
 
     if rejected:
@@ -968,7 +981,7 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
             call.args for call in core._send_finish_outputs_to_client.call_args_list
         ]
         assert (req_ids, client_index, reason) == (["r"], 1, FinishReason.ERROR)
-        assert error.code == "engine_paused" and error.retryable
+        assert error.code == code and error.retryable
     else:
         core._send_finish_outputs_to_client.assert_not_called()
     if rejected and kind != "pd":
@@ -977,6 +990,8 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
         assert request.abort_immediately == (kind in ("cleanup", "pd"))
         core.add_request.assert_called_once()
 
+    if mode == "shutdown":
+        return
     core.resume_scheduler()
     core.add_request.reset_mock()
     core._handle_client_request(EngineCoreRequestType.ADD, (request, 0))

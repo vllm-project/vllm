@@ -224,7 +224,7 @@ This interval comes from Qwen4-35B-A3B with MTP (`num_speculative_tokens=3`) on 
 
 * **Batch:** `decode` steps hold no prefill and can replay a FULL decode graph. `prefill` steps hold at least one prompt chunk, so only the prefill graphs fit them.
 * **Mode:** the graph mode the step replayed. `NONE` means it ran eagerly.
-* **Avg tokens** and **Max tokens:** the scheduled tokens, before padding. At query length `q`, a decode step of `n` requests holds `n * q` tokens.
+* **Avg tokens** and **Max tokens:** the tokens the target model ran, before padding, speculative tokens included. At query length `q`, a decode step of `n` requests holds `n * q` tokens.
 * **Padding:** the share of a graph's tokens that are padding, spent on rows that do no work.
 
 The configured limits are those of [Cudagraph Capture](torch_compile.md#cudagraph-capture). What to look at:
@@ -235,6 +235,23 @@ The configured limits are those of [Cudagraph Capture](torch_compile.md#cudagrap
 * **High padding** means the captured sizes are coarse around the batch sizes the workload hits. Explicit `prefill_cudagraph_capture_token_sizes` or `decode_cudagraph_capture_request_sizes` can fit them better.
 
 Any change to capture sizes moves graph memory and startup time, so compare the `Graph capturing finished in ... secs, took ... GiB` line and the KV cache size before and after. With `VLLM_LOGGING_LEVEL=DEBUG`, each interval also logs the step count for every padded size. The `LLM` class disables stats logging by default; pass `disable_log_stats=False` together with `cudagraph_metrics=True`.
+
+The server also exports the same steps on `/metrics` whenever stats logging is enabled, without `--cudagraph-metrics`, labeled by `runtime_mode` and `batch` as in the summary. Like the summary, they cover the target model's forward only, not drafter or encoder graphs:
+
+* `vllm:cudagraph_step_tokens` (histogram): unpadded tokens per step. `_count` counts steps and `_sum` their tokens; the buckets show how many steps exceeded a capture limit.
+* `vllm:cudagraph_padding_tokens_total` (counter): padding tokens added to fit steps to the captured sizes, or to the largest data-parallel rank's step.
+
+Being cumulative, they map onto benchmark phases after the fact: scrape them before and after each run, or query the time range of each run. For example, the share of eager steps, and the eager steps over a run with more tokens than `max_prefill_cudagraph_capture_tokens=2048`:
+
+```promql
+sum(rate(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[1m]))
+  / sum(rate(vllm:cudagraph_step_tokens_count[1m]))
+
+sum(increase(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[$range]))
+  - sum(increase(vllm:cudagraph_step_tokens_bucket{runtime_mode="NONE", le="2048.0"}[$range]))
+```
+
+The `le` value must be a bucket boundary. For a limit that is not one, such as 1536, add it with `--custom-histogram-buckets` (family `iteration_tokens`, which also sets the buckets of `vllm:iteration_tokens_total`).
 
 ## About the Performance
 

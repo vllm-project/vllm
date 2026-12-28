@@ -11,7 +11,7 @@ from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -815,9 +815,9 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         tokenizer = self.tokenizer
 
         chat_params = self.renderer.resolve_chat_params(
-            ChatParams(
+            RawChatParams(
                 chat_template_content_format=chat_template_content_format or "auto",
-                chat_template_kwargs=chat_template_kwargs or {},
+                chat_template_kwargs=chat_template_kwargs,
             ),
             template_config=self.chat_template_config,
         )
@@ -1092,7 +1092,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
             instruction = request_kwargs["instruction"]
         else:
             instruction = self.renderer.resolve_chat_params(
-                ChatParams(), template_config=self.chat_template_config
+                RawChatParams(), template_config=self.chat_template_config
             ).chat_template_kwargs.get("instruction")
 
         if len(queries) == 1:
