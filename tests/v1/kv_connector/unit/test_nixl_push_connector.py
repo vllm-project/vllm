@@ -2517,6 +2517,7 @@ class TestFarPush:
         assert set(meta.reqs_to_send) == {req.request_id}
         assert not meta.push_finished_blocks and not meta.push_armed_blocks
 
+
 class TestPushShutdown:
     """Drive the real writer and handshake executor with a two-rank fake peer."""
 

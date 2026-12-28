@@ -352,16 +352,30 @@ registered for the next shutdown attempt.
 
 ## Failure handling
 
-* **D-side handshake failure** — D queues the request in
-  `_failed_recv_reqs` for the next `get_transfer_results` call.
-* **D-side `PUSH_REG` notification failure** — if `send_notif` raises, D
-  records the failure and keeps the receive pending. Earlier registrations
-  may still trigger WRITEs into the same blocks.
-* **P-side handshake failure** — P logs the failure and skips the WRITE.
-  P reclaims the blocks when the lease expires.
-* **P-side WRITE submission failure** — P records the failure. If submission
-  raises during shutdown, NIXL may already have accepted the WRITE, so P
-  polls the handle before releasing it.
+* **D-side handshake failure (P→D handshake before sending PUSH_REG)** —
+  the future's done-callback calls ``_handle_failed_transfer(rid, None)``,
+  which marks D's pre-allocated blocks invalid and enqueues onto
+  ``_failed_recv_reqs`` so the next ``get_finished`` reports the
+  request as a failed recv. Same recv-side accounting as pull mode.
+* **D-side ``send_notif`` failure when shipping the PUSH_REG to P** —
+  identical handling: ``_handle_failed_transfer`` marks the recv as
+  failed.
+* **P-side handshake failure (P→D handshake before a WRITE)** — the
+  future's done-callback logs ``push_handshake_failed`` and drops the
+  request without re-queuing. It deliberately does *not* call
+  ``_handle_failed_transfer`` (there is no ``_recving_metadata`` entry to
+  invalidate on the producer side, same reasoning as the WRITE-submission
+  failure below). P's blocks are reclaimed by the ``_kv_lease_duration``
+  lease and D's stale registration by its watchdog.
+* **P-side WRITE submission failure** — the WRITE handle (if any) is
+  released and ``xfer_stats.record_failed_transfer()`` bumps the
+  failure counter. We deliberately do not call
+  ``_handle_failed_transfer`` here: ``req_id`` on the P side has no
+  entry in ``_recving_metadata`` (P is not the receiver), so the
+  helper would put a P-local request id into ``_failed_recv_reqs``
+  and trip the assertion in the base worker's ``get_finished``. The
+  outbound WRITE is dropped on the floor; D's lease watchdog handles
+  the missing completion.
 
 ## Summary
 
