@@ -545,7 +545,8 @@ class SpeculativeConfig:
     (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the Muse
     Spark DSpark drafter's own heads on ROCm and the single_forward and
     double_forward draft heads. Takes an lm_head spec, or "fp8" for
-    `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
+    `fp8_per_channel`, "nvfp4" for `nvfp4_weight_only`, or "int8" for
+    `int8_per_channel_static`;
     `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
@@ -859,6 +860,9 @@ class SpeculativeConfig:
         ):
             # Ripple's DFlash2 drafter is the one with NoPE layers.
             hf_config.update({"architectures": ["DFlash2RicursiveDraftModel"]})
+            return hf_config
+        if initial_architecture == "LingV3ForCausalLMDSparkMLA":
+            # A standalone Ling draft can share its model_type with an MTP target.
             return hf_config
         if initial_architecture == "Gemma4DSparkModel":
             # Normalize the Gemma4 DSpark draft's config keys to DSpark's.
@@ -1848,6 +1852,9 @@ class SpeculativeConfig:
         """
         enable_ep = target_parallel_config.enable_expert_parallel
         if draft_model_config is not None:
+            # TODO: Support scaling the target and MoE draft together with Elastic EP.
+            if draft_model_config.is_moe and target_parallel_config.enable_elastic_ep:
+                raise ValueError("Elastic EP does not support MoE draft models.")
             enable_ep = enable_ep and draft_model_config.is_moe
 
         draft_parallel_config = ParallelConfig(
@@ -2032,6 +2039,12 @@ class SpeculativeConfig:
             if (value := getattr(self, src)) is not None:
                 sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
                 vllm_config = replace(vllm_config, **{config_name: sub_config})
+        # Per-layer KV cache dtypes index target layers, not draft layers.
+        if vllm_config.cache_config.kv_cache_dtype_per_layer:
+            cache_config = replace(
+                vllm_config.cache_config, kv_cache_dtype_per_layer={}
+            )
+            vllm_config = replace(vllm_config, cache_config=cache_config)
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")
@@ -2060,7 +2073,9 @@ class SpeculativeConfig:
         if not isinstance(value, str):
             return value
         aliases = {"fp8": "fp8_per_channel", "nvfp4": "nvfp4_weight_only"}
-        return QuantizationConfigArgs(lm_head=aliases.get(value, value)).lm_head
+        return QuantizationConfigArgs(
+            draft_lm_head=aliases.get(value, value)
+        ).draft_lm_head
 
     @field_validator("attention_backend", mode="before")
     @classmethod
