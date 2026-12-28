@@ -20,6 +20,8 @@ from vllm.config.kernel import (
     validate_flashinfer_moe_ep_model,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import config as fused_moe_config
 from vllm.model_executor.layers.fused_moe import flashinfer_moe_ep as fi_ep
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -71,6 +73,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
@@ -612,3 +615,56 @@ def test_megakernel_moe_backend_binds_the_all2all_backend():
     untouched = SimpleNamespace(all2all_backend="deepep_low_latency")
     bind_passthrough_all2all_backend("flashinfer_trtllm", untouched)
     assert untouched.all2all_backend == "deepep_low_latency"
+
+
+def test_mxfp4_layer_startup_binds_megakernel_buffers_on_blackwell(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    """Post-load setup hands the stored MXFP4 experts to the megakernel, then
+    points all four layer parameters at its buffers.
+
+    Real FusedMoE layer, fake megakernel adapter (it needs GPUs and NVSHMEM).
+    """
+    default_vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+    default_vllm_config.parallel_config.enable_expert_parallel = True
+    bind_passthrough_all2all_backend(
+        FLASHINFER_MOE_EP_CUTEDSL, default_vllm_config.parallel_config
+    )
+    monkeypatch.setattr(fused_moe_config, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
+    names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    kernel_weights = tuple(torch.empty(1, dtype=torch.uint8) for _ in names)
+    received = []
+
+    class FakeFlashInferMoeEp:
+        def __init__(self, moe_config, weights, *args, **kwargs):
+            tensors = (weights.w13, weights.w13_scale, weights.w2, weights.w2_scale)
+            received.extend(None if t is None else t.data_ptr() for t in tensors)
+
+        def warmup(self):
+            pass
+
+        def kernel_weights(self):
+            return kernel_weights
+
+    monkeypatch.setattr(fi_experts, "FlashInferMoeEp", FakeFlashInferMoeEp)
+
+    with torch.device("cpu"):
+        layer = FusedMoEFactory(
+            num_experts=2,
+            top_k=1,
+            hidden_size=32,
+            intermediate_size=32,
+            params_dtype=torch.bfloat16,
+            quant_config=Mxfp4Config(),
+            tp_size=2,
+            dp_size=1,
+            pcp_size=1,
+            prefix="model.layers.0.mlp.experts",
+        ).routed_experts
+        stored = [getattr(layer, name).data_ptr() for name in names]
+        layer.quant_method.process_weights_after_loading(layer)
+
+    assert received == stored
+    for name, tensor in zip(names, kernel_weights):
+        assert getattr(layer, name).data_ptr() == tensor.data_ptr()
