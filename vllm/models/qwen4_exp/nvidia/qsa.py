@@ -544,7 +544,6 @@ def supports_qsa_fused_gather(vllm_config: VllmConfig) -> bool:
     if (
         not parallel_config.enable_hc_sp
         or parallel_config.data_parallel_size != 1
-        or parallel_config.enable_expert_parallel
         or parallel_config.use_ubatching
         or vllm_config.lora_config is not None
     ):
