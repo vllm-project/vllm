@@ -319,14 +319,14 @@ def _verify_step5_dsa_kv_transfer_compatibility(vllm_config: VllmConfig) -> None
         children = config.kv_connector_extra_config["connectors"]
         configs = [KVTransferConfig(**child) for child in children]
     if not all(
-        c.kv_connector == "MooncakeStoreConnector"
+        c.kv_connector in ("MooncakeStoreConnector", "LMCacheMPConnector")
         or (c.kv_connector == "NixlConnector" and c.kv_buffer_device == "cuda")
         for c in configs
     ):
         raise ValueError(
             "Step5 DSA sparse summaries are only transferred by "
-            "MooncakeStoreConnector, or by NixlConnector with CUDA buffers, "
-            "directly or under a MultiConnector."
+            "MooncakeStoreConnector, LMCacheMPConnector, or NixlConnector "
+            "with CUDA buffers, directly or under a MultiConnector."
         )
 
 
@@ -2096,6 +2096,7 @@ class Step5Model(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
                 config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -2203,26 +2204,22 @@ class Step5Model(nn.Module):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        # Quantized expert wrappers insert base_layer into parameter names.
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
         # Packed 3D format: .moe.gate_proj.weight [num_experts, out, in]. Each
         # entry is a substring of its scale names (weight_scale_inv, ...), so
         # it maps those too.
         expert_params_mapping = [
             (
-                f".moe.experts.routed_experts.{base_layer}w13_weight",
+                ".moe.experts.routed_experts.w13_weight",
                 ".moe.gate_proj.weight",
                 "w1",
             ),
             (
-                f".moe.experts.routed_experts.{base_layer}w13_weight",
+                ".moe.experts.routed_experts.w13_weight",
                 ".moe.up_proj.weight",
                 "w3",
             ),
             (
-                f".moe.experts.routed_experts.{base_layer}w2_weight",
+                ".moe.experts.routed_experts.w2_weight",
                 ".moe.down_proj.weight",
                 "w2",
             ),

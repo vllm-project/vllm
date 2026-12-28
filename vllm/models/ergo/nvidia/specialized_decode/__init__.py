@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo specialized decode: a decode executor over the stock backbone for one
-request verifying `1 + num_speculative_tokens` tokens (9 with the released
-DSpark draft), enabled by
-`additional_config={"decode_backend": "latency_specialized"}`."""
+"""Ergo specialized decode: a decode executor over the stock backbone for
+uniform decode steps, every request verifying `1 + num_speculative_tokens`
+tokens (9 with the released DSpark draft), enabled by
+`additional_config={"decode_backend": "latency_specialized"}`. A captured
+decode graph runs specialized when every kernel takes its rows."""
 
 from dataclasses import dataclass
 
@@ -20,8 +21,6 @@ ERGO_CONFIG = {
     "num_dense_blocks": 1,
 }
 TP_SIZES = (8,)
-# Rows every executor buffer and mailbox is sized for.
-MAX_TOKENS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +28,8 @@ class DecodeConfig:
     tp: int
     # Tokens per request in a step (1 + draft tokens).
     q: int
+    # Rows of the uniform decode graphs the runner captures (requests * q).
+    rows: tuple[int, ...]
 
 
 def decode_backend(vllm_config) -> str:
@@ -56,9 +57,29 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         from .drafter import register
 
         register()
+    from vllm.config.compilation import (
+        decode_cudagraph_capture_max_tokens,
+        decode_cudagraph_capture_shapes,
+    )
+
+    q = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+    compilation = vllm_config.compilation_config
+    # The uniform decode graphs the runner captures, from its own helper.
+    shapes = decode_cudagraph_capture_shapes(
+        compilation.decode_cudagraph_capture_request_sizes or (),
+        vllm_config.get_decode_cudagraph_query_lens(q),
+        decode_cudagraph_capture_max_tokens(compilation),
+    )
+    rows = tuple(n * q for n, query_len in shapes if query_len == q)
+    from .qkv_front import MAX_ROWS
+
+    if not any(b <= MAX_ROWS for b in rows):
+        raise ValueError(
+            f"Ergo specialized decode needs a captured decode graph of at most "
+            f"{MAX_ROWS} rows (requests * {q} tokens); captured rows: {rows}"
+        )
     return DecodeConfig(
-        tp=vllm_config.parallel_config.tensor_parallel_size,
-        q=1 + (spec.num_speculative_tokens if spec is not None else 0),
+        tp=vllm_config.parallel_config.tensor_parallel_size, q=q, rows=rows
     )
 
 
@@ -74,7 +95,6 @@ def unsupported(vllm_config) -> str | None:
     compilation = vllm_config.compilation_config
     graphs = compilation.cudagraph_mode
     tp = parallel.tensor_parallel_size
-    q = 1 + (spec.num_speculative_tokens if spec is not None else 0)
     checks = (
         (not current_platform.is_device_capability_family(100), "this GPU (SM100/103)"),
         (
@@ -105,7 +125,6 @@ def unsupported(vllm_config) -> str | None:
             graphs is not None and graphs.decode_mode() == CUDAGraphMode.PIECEWISE,
             "PIECEWISE decode CUDA graphs",
         ),
-        (q > MAX_TOKENS, f"more than {MAX_TOKENS - 1} speculative tokens"),
         (
             spec is not None and spec.enable_adaptive_verification,
             "adaptive verification",

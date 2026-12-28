@@ -12,3 +12,9 @@ class ErgoModelState(DefaultModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         if model.specialized_decode_config is not None:
             model.build_specialized_decode()
+
+    def initialize_kv_cache(self, kv_cache_config, block_tables):
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        decode = self.model.specialized_decode
+        if decode is not None:
+            decode.prepare_kv()

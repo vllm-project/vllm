@@ -726,6 +726,8 @@ impl TextLlm {
             spec_decode_metrics: None,
             weight_versions: Default::default(),
             routed_experts: Default::default(),
+            aux_objects: None,
+            remaining_prefill_tokens: None,
             timestamps: Default::default(),
         };
         let decode_options = TextDecodeOptions {

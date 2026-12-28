@@ -268,15 +268,15 @@ class DecodeBenchConnectorScheduler:
             _get_startup_fill_group_ids(kv_cache_config) if self.startup_fill else set()
         )
         # Groups that opted out of external KV transfer (e.g. the HiSparse
-        # hot/resident tiers) are ephemeral per-request replicas rebuilt from
-        # their transferable source group after a connector load; there is
+        # hot/device tiers) are ephemeral per-request replicas rebuilt from
+        # their transferable host group after a connector load; there is
         # nothing for this connector to fill in them.
         self._non_transfer_group_ids = {
             group_idx
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if not group.enable_kv_transfer
         }
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_sizes = tuple(
             resolve_dcp_kv_block_size(group, dcp_world_size)
