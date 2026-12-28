@@ -19,6 +19,7 @@ from typing_extensions import runtime_checkable
 
 from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import _layout_from_name
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
@@ -1145,21 +1146,21 @@ def create_fast_prefill_custom_backend(
     return attn_backend
 
 
+@functools.cache
+def causal_conv1d_block_ms() -> tuple[int, ...]:
+    """BLOCK_M values `causal_conv1d_fn` may launch with on this device."""
+    is_sm103 = current_platform.is_cuda() and current_platform.is_device_capability(103)
+    return (8, 32) if is_sm103 else (8,)
+
+
 def compute_causal_conv1d_metadata(
     query_start_loc_p_cpu: torch.Tensor, *, device: torch.device
 ) -> tuple[dict[int, dict[str, Any]], torch.Tensor, torch.Tensor]:
     # Needed for causal_conv1d. Use the CPU query_start_loc to avoid DtoH sync.
     assert query_start_loc_p_cpu.device.type == "cpu"
     seqlens = query_start_loc_p_cpu.diff()
-    from vllm.platforms import current_platform
-
     nums_dict: dict[int, dict[str, Any]] = {}
-    block_m_values = (
-        [8, 32]
-        if current_platform.is_cuda() and current_platform.is_device_capability(103)
-        else [8]
-    )
-    for BLOCK_M in block_m_values:  # cover all BLOCK_M values
+    for BLOCK_M in causal_conv1d_block_ms():
         nums = -(-seqlens // BLOCK_M)
         nums_dict[BLOCK_M] = {}
         nums_dict[BLOCK_M]["nums"] = nums

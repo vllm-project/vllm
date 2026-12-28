@@ -10,7 +10,11 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
+    PAD_SLOT_ID,
+    causal_conv1d_block_ms,
+)
 
 
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
@@ -610,8 +614,7 @@ def causal_conv1d_fn(
     # On SM103, BLOCK_M=32 with 2 warps / 3 stages speeds up large prefills once
     # the grid has enough CTAs to saturate the GPU (>= 6144 CTAs).
     use_sm103_large_tile = (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability(103)
+        32 in causal_conv1d_block_ms()
         and triton.cdiv(cu_seqlen, 32) * triton.cdiv(dim, 256) >= 6144
         and (metadata is None or metadata.nums_dict is None or 32 in metadata.nums_dict)
     )
