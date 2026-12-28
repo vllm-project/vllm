@@ -234,6 +234,38 @@ def test_gqa_draft_under_mla_target_reads_its_heads(
     assert draft_ranges == [(0, expected_head * head_bytes, head_bytes)]
 
 
+def _dcp_unsharded_draft_worker(
+    tp_rank: int, tp_size: int, dcp_size: int
+) -> NixlConnectorWorker:
+    """A GQA draft at DCP 1 under an MLA target at `dcp_size`: every DCP rank
+    holds the draft's blocks whole, its heads sharded by TP."""
+    layers = {"model.layers.0.self_attn": None, "draft_model.layers.0": 8}
+    worker = _worker(tp_rank, tp_size, layers, dcp_size=dcp_size)
+    draft = worker._layer_specs["draft_model.layers.0"]
+    worker._layer_specs["draft_model.layers.0"] = replace(draft, dcp_sharded=False)
+    return worker
+
+
+@pytest.mark.parametrize("dcp_size,remote_dcp_size", [(2, 4), (4, 2), (1, 8)])
+def test_dcp_unsharded_draft_reads_its_heads_from_one_rank(dcp_size, remote_dcp_size):
+    """A cache DCP does not shard pairs by TP rank whatever the DCP sizes: a
+    rank reads its draft heads from the remote rank holding them, not from
+    every rank of a DCP group into the same bytes."""
+    for tp_rank in range(8):
+        worker = _dcp_unsharded_draft_worker(tp_rank, 8, dcp_size)
+        _map(worker, 8, remote_dcp_size)
+        _, draft_ranges = remote_stage(worker, _ENGINE).byte_ranges
+        assert draft_ranges == {tp_rank: [(0, 0, worker.block_len_per_layer[1])]}
+
+
+def test_dcp_unsharded_draft_beyond_the_handshake_is_refused():
+    """With other TP sizes, the rank holding a draft head may not be one the
+    DCP layout handshakes with."""
+    worker = _dcp_unsharded_draft_worker(0, 4, dcp_size=2)
+    with pytest.raises(NotImplementedError, match="does not handshake with"):
+        _map(worker, 8, remote_dcp_size=4)
+
+
 @pytest.mark.parametrize(
     "tp_rank,tp_size,remote_tp_size,dcp_size,remote_dcp_size,expected_ranks",
     [

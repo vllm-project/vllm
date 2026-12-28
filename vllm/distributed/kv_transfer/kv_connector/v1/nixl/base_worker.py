@@ -317,6 +317,7 @@ class NixlBaseConnectorWorker:
             name: deserialize_layer_meta_tensors(views)
             for name, views in nixl_agent_meta.layer_meta_tensors.items()
         }
+        handshaked = topo.handshake_target_ranks(remote_tp_size, remote_dcp_size)
         all_ranges = []
         for local, group in regions:
             # A region's layers view the same blocks: any one stands for all.
@@ -359,11 +360,11 @@ class NixlBaseConnectorWorker:
 
             # TP: pair our shards with those of the remote. DCP shares out a
             # request's blocks among ranks that hold the same shards, so a
-            # sender's ranks count by DCP group. It leaves recurrent state
-            # alone.
+            # sender's ranks count by DCP group. It leaves recurrent state and
+            # the caches every DCP rank holds whole (`dcp_sharded`) alone.
             dcp_size, remote_dcp = (
                 (topo.dcp_size, remote_dcp_size)
-                if isinstance(spec, AttentionSpec)
+                if isinstance(spec, AttentionSpec) and spec.dcp_sharded
                 else (1, 1)
             )
             if not receiving and dcp_size != remote_dcp:
@@ -391,6 +392,12 @@ class NixlBaseConnectorWorker:
                 if rank // remote_group_size in pairs_by_group
                 and topo.shares_blocks(rank, remote_dcp)
             }
+            if missing := set(pairs_by_rank) - set(handshaked):
+                raise NotImplementedError(
+                    f"{name!r} moves with remote ranks {sorted(missing)}, which "
+                    "this rank does not handshake with: use the same TP size on "
+                    "both sides."
+                )
 
             # Bytes: the runs of each pair that are contiguous on both sides,
             # in the order of ours. A block the two sides hold with the same
