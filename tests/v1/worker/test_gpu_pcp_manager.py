@@ -49,7 +49,9 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     )
 
 
-def _make_capture_manager(block_table: torch.Tensor, *, has_mamba=False):
+def _make_capture_manager(
+    block_table: torch.Tensor, *, pcp_rank=0, needs_global_context=False
+):
     block_tables = SimpleNamespace(
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
@@ -58,13 +60,13 @@ def _make_capture_manager(block_table: torch.Tensor, *, has_mamba=False):
     )
     manager = PCPManager(
         pcp_world_size=2,
-        pcp_rank=0,
+        pcp_rank=pcp_rank,
         device=torch.device("cpu"),
         shard_decode_requests=False,
         max_num_reqs=4,
         max_num_tokens=8,
         block_tables=block_tables,
-        has_mamba=has_mamba,
+        needs_global_context=needs_global_context,
     )
     return manager, block_tables
 
@@ -327,29 +329,30 @@ def test_capture_uses_pcp_persistent_inputs():
         assert actual.data_ptr() == getattr(manager.input_buffers, name).data_ptr()
 
 
-def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(
-    monkeypatch, dist_init
-):
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pcp_rank):
     manager, _ = _make_capture_manager(
-        torch.ones((4, 2), dtype=torch.int32), has_mamba=True
+        torch.ones((4, 2), dtype=torch.int32),
+        pcp_rank=pcp_rank,
+        needs_global_context=True,
     )
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)
     captured, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
-    mapping = captured.pcp.causal.mapping
+    mapping = captured.pcp.global_context.mapping
 
     batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
     batch.input_ids.copy_(torch.arange(7))
     local = manager.partition_batch(batch, _profile_desc(batch))
-    assert local.input_ids.tolist() == [0, 1, 6, 0]
-    rank_rows = torch.cat(
-        (local.input_ids, torch.arange(2, 6, dtype=local.input_ids.dtype))
-    )
-    # Read through the views retained at capture after the next partition.
-    causal = mapping.gather(rank_rows[:, None])
+    rank_rows = torch.tensor([[0, 1, 6, 0], [2, 3, 4, 5]])
+    assert local.input_ids.tolist() == rank_rows[pcp_rank].tolist()
+    # The captured views share the sampling and partition indices on replay.
+    assert mapping.restore_indices.data_ptr() == manager._hidden_restore_idx.data_ptr()
+    assert mapping.local_indices.data_ptr() == manager._local_gather_idx.data_ptr()
+    causal = mapping.gather(rank_rows.reshape(-1, 1))
     assert causal[:7, 0].tolist() == list(range(7))
-    assert mapping.scatter(causal + 10)[:, 0].tolist() == [10, 11, 16, 0]
+    expected = [10, 11, 16, 0] if pcp_rank == 0 else [12, 13, 14, 15]
+    assert mapping.scatter(causal + 10)[:, 0].tolist() == expected
 
 
 def _profile_desc(batch: InputBatch) -> BatchExecutionDescriptor:

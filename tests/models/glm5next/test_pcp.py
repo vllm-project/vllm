@@ -35,7 +35,11 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata, PCPCausalBatch, PCPManager
+from vllm.v1.worker.gpu.pcp_manager import (
+    PCPBatchMetadata,
+    PCPGlobalContext,
+    PCPManager,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -108,7 +112,7 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, kda_state):
         torch.tensor([0, 0]), torch.tensor([0]), torch.tensor([True])
     )
     local.pcp = PCPBatchMetadata(
-        causal=PCPCausalBatch(
+        global_context=PCPGlobalContext(
             batch,
             mapping,
             (torch.tensor([[8]], dtype=torch.int32),),
@@ -156,7 +160,7 @@ def test_full_pcp_replays_more_causal_rows_than_local_queries(
         max_num_reqs=4,
         max_num_tokens=8,
         block_tables=tables,
-        has_mamba=True,
+        needs_global_context=True,
     )
     buffers = InputBuffers(4, 8, device)
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, uniform_token_count=1)
@@ -201,8 +205,8 @@ def test_full_pcp_replays_more_causal_rows_than_local_queries(
         batch.num_scheduled_tokens, batch.is_prefilling_np
     ) == (2, 2)
     local = manager.partition_batch(batch, desc)
-    local.pcp.causal.block_tables[0][:3, 0] = torch.tensor([4, 5, 6])
-    local.pcp.causal.slot_mappings[1, :3] = torch.tensor([8, 10, 12])
+    local.pcp.global_context.block_tables[0][:3, 0] = torch.tensor([4, 5, 6])
+    local.pcp.global_context.slot_mappings[1, :3] = torch.tensor([8, 10, 12])
     prepare(local, False)
     assert meta.non_spec_query_start_loc.tolist() == [0, 1, 2, 3, 3]
     assert meta.non_spec_state_indices_tensor.tolist() == [4, 5, 6, 0]

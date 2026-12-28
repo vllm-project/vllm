@@ -205,8 +205,8 @@ class MambaHybridModelState(DefaultModelState):
         """
         if not self.prefix_caching:
             return
-        if input_batch.pcp is not None and input_batch.pcp.causal is not None:
-            input_batch = input_batch.pcp.causal.batch
+        if input_batch.pcp is not None and input_batch.pcp.global_context is not None:
+            input_batch = input_batch.pcp.global_context.batch
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
             return
@@ -263,8 +263,8 @@ class MambaHybridModelState(DefaultModelState):
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
-        causal = input_batch.pcp.causal if input_batch.pcp else None
-        batch = causal.batch if causal else input_batch
+        global_ctx = input_batch.pcp.global_context if input_batch.pcp else None
+        batch = global_ctx.batch if global_ctx else input_batch
         is_prefilling_np = batch.is_prefilling_np
         if batch.prefill_runs_as_decode_np is not None:
             # A prompt tail the scheduler padded with placeholder drafts must run
@@ -272,9 +272,9 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling_np = is_prefilling_np & ~batch.prefill_runs_as_decode_np
 
         local_metadata = {}
-        if causal is not None:
+        if global_ctx is not None:
             local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
-            causal_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+            global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
             writes = {}
             num_tokens = (
                 batch.num_tokens_after_padding
@@ -287,7 +287,7 @@ class MambaHybridModelState(DefaultModelState):
                         isinstance(group.kv_cache_spec, MambaSpec)
                         or group.backend is KpoolTailBackend
                     ):
-                        causal_groups[i].append(group)
+                        global_groups[i].append(group)
                         continue
                     local_groups[i].append(group)
                     if group.metadata_builders and isinstance(
@@ -297,9 +297,9 @@ class MambaHybridModelState(DefaultModelState):
                         # Consume the global table before local query planning
                         # reuses the group's kernel-block buffer.
                         writes[group.layer_names[0]] = builder.build_pcp_writes(
-                            causal.mapping,
-                            causal.slot_mappings[i, :num_tokens],
-                            group.map_to_kernel_block_table(causal.block_tables[i]),
+                            global_ctx.mapping,
+                            global_ctx.slot_mappings[i, :num_tokens],
+                            group.map_to_kernel_block_table(global_ctx.block_tables[i]),
                             batch.query_start_loc,
                             batch.query_start_loc_np,
                             batch.seq_lens,
@@ -318,9 +318,9 @@ class MambaHybridModelState(DefaultModelState):
             for name, write in writes.items():
                 local_metadata[name].pcp_writes = write
             input_batch = batch
-            attn_groups = causal_groups
-            block_tables = causal.block_tables
-            slot_mappings = causal.slot_mappings[:, :num_tokens]
+            attn_groups = global_groups
+            block_tables = global_ctx.block_tables
+            slot_mappings = global_ctx.slot_mappings[:, :num_tokens]
 
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
@@ -430,10 +430,10 @@ class MambaHybridModelState(DefaultModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             pcp_partitioned=input_batch.pcp is not None,
         )
-        if causal is not None:
+        if global_ctx is not None:
             for metadata in attn_metadata.values():
                 if isinstance(metadata, GDNAttentionMetadata):
-                    metadata.pcp = causal.mapping
+                    metadata.pcp = global_ctx.mapping
             attn_metadata.update(local_metadata)
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

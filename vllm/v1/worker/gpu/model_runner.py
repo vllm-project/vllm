@@ -1819,12 +1819,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.num_reqs_after_padding
         )
         if valid_state_slots:
-            causal = input_batch.pcp.causal if input_batch.pcp else None
-            num_reqs = causal.batch.num_reqs if causal else input_batch.num_reqs
+            global_ctx = input_batch.pcp.global_context if input_batch.pcp else None
+            num_reqs = global_ctx.batch.num_reqs if global_ctx else input_batch.num_reqs
             state_slots = torch.arange(
                 1, num_reqs + 1, dtype=torch.int32, device=self.device
             )
-            for block_table in causal.block_tables if causal else block_tables:
+            for block_table in global_ctx.block_tables if global_ctx else block_tables:
                 block_table[:num_reqs, 0].copy_(state_slots)
         slot_mappings = block_table_provider.get_dummy_slot_mappings(
             input_batch.num_tokens_after_padding
