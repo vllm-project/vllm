@@ -24,7 +24,11 @@ def _observe_prefill(worker):
         handle.remove()
 
     handle = model.layers[0].register_forward_pre_hook(record_rows, with_kwargs=True)
-    return model.use_residual_sequence_parallel, model.residual_sp_fusion.ag_gemm
+    return (
+        model.use_residual_sequence_parallel,
+        model.residual_sp_fusion.ag_gemm,
+        model.residual_sp_fusion.gemm_rs,
+    )
 
 
 @pytest.mark.skipif(
@@ -69,11 +73,13 @@ def test_cuda_tp_sp_generation(
             # On TP2, padding 2047 tokens gives the first 1024-token shards.
             for num_tokens in (2046, 2047):
                 states = llm.collective_rpc(_observe_prefill)
-                _, ag_gemm = states[0]
-                assert states == [(min_tokens == "1", ag_gemm)] * 2
+                _, ag_gemm, gemm_rs = states[0]
+                assert states == [(min_tokens == "1", ag_gemm, gemm_rs)] * 2
                 llm.generate_greedy([[123] * num_tokens], max_tokens=1)
                 rows = llm.collective_rpc(lambda worker: worker.prefill_rows)
-                expected_local = 1024 if ag_gemm and num_tokens == 2047 else num_tokens
+                expected_local = (
+                    1024 if ag_gemm and gemm_rs and num_tokens == 2047 else num_tokens
+                )
                 assert rows == [(expected_local, num_tokens)] * 2
             outputs.append(
                 llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)

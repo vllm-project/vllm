@@ -101,7 +101,9 @@ class ResidualSPModelMixin:
     def _is_residual_sp_active(self, num_tokens: int) -> bool:
         """Decide whether this forward runs residual SP."""
         active = is_sequence_parallel_active(
-            self.use_residual_sequence_parallel and self.residual_sp_fusion.ag_gemm,
+            self.use_residual_sequence_parallel
+            and self.residual_sp_fusion.ag_gemm
+            and self.residual_sp_fusion.gemm_rs,
             num_tokens,
             self.residual_sp_min_tokens,
         )
