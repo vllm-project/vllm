@@ -26,10 +26,7 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import regex as re
-from jsonschema import SchemaError, ValidationError
-from jsonschema.validators import validator_for
-from referencing import Registry
-from referencing.exceptions import Unresolvable
+from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.parser.engine.events import EventType, SemanticEvent
@@ -93,6 +90,30 @@ def _unique_json_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError("Duplicate JSON member")
         result[key] = value
     return result
+
+
+def _simple_member_schema(schema: dict, properties: dict) -> bool:
+    # Only allow flat schemas with inexpensive constraints. Never evaluate
+    # request-supplied patterns, references or arithmetic during recovery.
+    common = {"type", "title", "description", "default"}
+    if schema.keys() - common - {"properties", "required", "additionalProperties"}:
+        return False
+    if not isinstance(schema.get("additionalProperties", True), bool):
+        return False
+    for field in properties.values():
+        if not isinstance(field, dict):
+            return False
+        if field.get("type") == "array":
+            if field.keys() - common - {"items", "minItems", "maxItems"}:
+                return False
+            field = field.get("items")
+            if not isinstance(field, dict):
+                return False
+        if field.get("type") not in ("string", "number", "integer", "boolean", "null"):
+            return False
+        if field.keys() - common - {"minLength", "maxLength"}:
+            return False
+    return True
 
 
 @functools.cache
@@ -390,30 +411,26 @@ class MuseParser(ParserEngine):
         if not isinstance(parameter, dict) or parameter.get("type") != "array":
             return None
         try:
-            recovered = json.loads(
-                "{" + json.dumps(key) + ":" + raw + "}",
-                object_pairs_hook=_unique_json_members,
-            )
+            decoder = json.JSONDecoder(object_pairs_hook=_unique_json_members)
+            members = "{" + json.dumps(key) + ":" + raw
+            try:
+                recovered = decoder.decode(members + "}")
+            except json.JSONDecodeError:
+                recovered = decoder.decode(members)
             if len(recovered) < 2 or not recovered.keys() <= properties.keys():
                 return None
             json.dumps(recovered, allow_nan=False)
-            validator = (
-                validator_for(schema, default=None)
-                if "$schema" in schema
-                else validator_for(schema)
-            )
-            if validator is None:
+            if not _simple_member_schema(schema, properties):
                 return None
-            validator.check_schema(schema)
-            # An empty registry never retrieves external schema references.
-            validator(schema, registry=Registry()).validate(recovered)
+            Draft202012Validator.check_schema(schema)
+            Draft202012Validator(schema).validate(recovered)
             return recovered
         except (
+            ArithmeticError,
             ValueError,
             TypeError,
             RecursionError,
             SchemaError,
             ValidationError,
-            Unresolvable,
         ):
             return None

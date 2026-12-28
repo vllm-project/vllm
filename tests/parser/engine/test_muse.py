@@ -114,7 +114,8 @@ def _write_tool() -> dict:
 
 @MODES
 @pytest.mark.parametrize("kind", ["chat", "function", "namespace"])
-def test_json_members_in_single_array_parameter(chunk, kind):
+@pytest.mark.parametrize("ending", ["", "\n", "}", "}\n"])
+def test_json_members_in_single_array_parameter(chunk, kind, ending):
     tool = _write_tool()
     name = "write"
     if kind == "chat":
@@ -136,7 +137,7 @@ def test_json_members_in_single_array_parameter(chunk, kind):
             ]
         request = ResponsesRequest(model="muse", input="hi", tools=tools)
     text = '{ "a": 1.50, "b": 1e3, "quote": "a,b" }\n'
-    fragment = '["a.json"], "text": ' + json.dumps(text)
+    fragment = '["a.json"], "text": ' + json.dumps(text) + ending
     raw = _call(name, paths=fragment) + EOT
     tokens = _tokens(raw)
     parser_cls = ParserManager.get_parser(
@@ -185,7 +186,11 @@ def test_json_members_in_single_array_parameter(chunk, kind):
         '["a.json"], "text": Infinity',
         '["a.json"], "text": 1e999',
         '["a.json"], "text": "unfinished',
-        '["a.json"], "text": "ok"}',
+        '["a.json"], "text": "ok"}}',
+        '["a.json"], "text": "ok"} trailing',
+        '["a.json"], "text": "ok"} {"text": "another object"}',
+        '["a.json"], "text": "ok", "text": "duplicate"}',
+        '["a.json"], "text": "ok", "unknown": true}',
         '["a.json"], "text": "ok",',
         '["a.json"], "text": ' + json.dumps("x" * 129),
     ],
@@ -218,6 +223,43 @@ def test_json_members_require_unambiguous_array_schema(chunk, schema_case):
 
 
 @MODES
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        {"pattern": "^ok$"},
+        {"anyOf": [{"pattern": "^ok$"}]},
+    ],
+)
+def test_json_members_skip_unsupported_constraints(chunk, constraint):
+    tool = _write_tool()
+    tool["function"]["parameters"]["properties"]["text"].update(constraint)
+    fragment = '["a.json"], "text": "ok"'
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
+
+
+@MODES
+def test_json_members_skip_array_item_patterns(chunk):
+    tool = _write_tool()
+    tool["function"]["parameters"]["properties"]["paths"]["items"]["pattern"] = "^a"
+    fragment = '["a.json"], "text": "ok"'
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
+
+
+@MODES
+def test_json_members_skip_numeric_division(chunk):
+    tool = _write_tool()
+    tool["function"]["parameters"]["properties"]["text"] = {
+        "type": "number",
+        "multipleOf": 0.5,
+    }
+    fragment = '["a.json"], "text": ' + str(10**400)
+    raw = _call("write", paths=fragment) + EOT
+    assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
+
+
+@MODES
 def test_json_members_do_not_override_other_atem_parameters(chunk):
     fragment = '["a.json"], "text": "embedded"'
     raw = _call("write", paths=fragment, text="explicit") + EOT
@@ -237,10 +279,11 @@ def test_valid_array_and_separate_parameters_are_unchanged(chunk):
 
 @MODES
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999"])
-def test_recovered_numeric_members_must_be_finite(chunk, value):
+@pytest.mark.parametrize("ending", ["", "}"])
+def test_recovered_numeric_members_must_be_finite(chunk, value, ending):
     tool = _write_tool()
     tool["function"]["parameters"]["properties"]["text"] = {"type": "number"}
-    fragment = '["a.json"], "text": ' + value
+    fragment = '["a.json"], "text": ' + value + ending
     raw = _call("write", paths=fragment) + EOT
     assert _parse(raw, chunk, [tool])[2] == [("write", {"paths": fragment})]
 

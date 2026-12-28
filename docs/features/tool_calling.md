@@ -701,12 +701,14 @@ special tokens are preserved for parsing and removed from surfaced content.
 
 The Python `muse` parser can recover a single array parameter whose ATEM body
 contains a complete JSON member sequence, for example
-`["a.json"], "text": "hello"`. Recovery requires an explicit array schema,
-unique declared field names, finite JSON values, and validation against the
-complete tool schema without fetching external references. String parameters,
-multiple ATEM parameters, and ambiguous or invalid fragments retain their
-existing behavior. This tolerance does not enforce schema compliance for all
-model output; clients should still validate tool arguments before execution.
+`["a.json"], "text": "hello"`, with or without the outer object's closing `}`.
+Recovery requires unique declared fields and finite JSON values that satisfy
+a flat object schema with scalar fields or arrays of scalars. Supported
+constraints include required fields, boolean `additionalProperties`, string
+lengths, and array sizes. Schemas with patterns, references, `multipleOf`,
+or other unsupported keywords keep the original behavior, as do ambiguous
+fragments and calls with multiple ATEM parameters. Clients should still
+validate tool arguments before execution.
 
 The Rust frontend also provides a Muse unified parser under `muse` and
 `musespark`, and selects it automatically for Muse Spark model names.
