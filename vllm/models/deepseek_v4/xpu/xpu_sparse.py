@@ -588,7 +588,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 indices=combined_indices.unsqueeze(1),
                 sm_scale=self.scale,
                 d_v=q.shape[-1],
-                attn_sink=self.attn_sink,
+                attn_sink=self._local_attn_sink,
                 topk_length=combined_lens,
                 output=output[query_start:query_end],
             )
