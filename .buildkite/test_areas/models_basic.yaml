@@ -265,17 +265,11 @@ steps:
   device: h100
   source_file_dependencies:
   - vllm/model_executor/models/dory2.py
-  - vllm/model_executor/models/nemotron_h.py
-  - vllm/model_executor/kernels/linear/mxfp8/marlin.py
-  - vllm/model_executor/kernels/linear/nvfp4/marlin.py
   - vllm/transformers_utils/configs/dory2.py
-  - vllm/model_executor/layers/mamba/
+  - vllm/model_executor/layers/mamba/gdn/gated_delta_product.py
+  - vllm/model_executor/layers/mamba/ops/gated_delta_product.py
+  - vllm/model_executor/layers/mamba/ops/gdp_chunk_prefill.py
   - tests/models/test_dory2.py
-  - vllm/v1/engine/core.py
-  - vllm/v1/engine/input_processor.py
-  - vllm/v1/worker/gpu/cudagraph_utils.py
-  - vllm/v1/worker/gpu/model_states/interface.py
-  - vllm/v1/attention/backends/gdn_attn.py
   commands:
     - pytest -v -s tests/models/test_dory2.py -m "not slow_test"
 
