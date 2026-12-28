@@ -7268,7 +7268,10 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
+@pytest.mark.parametrize("under_pressure", [False, True])
+def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(
+    async_scheduling, under_pressure
+):
     """A resumed prefill over [0, 95) runs in one pass with prompt=50. Under
     retention_interval=0, neither the skipped block-0 end (64) nor the
     transient resumed position (80) may be cached; only the reusable prompt
@@ -7318,6 +7321,22 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     else:
         finish(resumed_prefill)
         schedule(1)
+
+    probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
+    if under_pressure:
+        _, retained = manager.take_mamba_prefill_checkpoints()
+        manager.free_blocks(retained)
+        assert manager.get_computed_blocks(probe)[1] == 48
+        for token in range(1, 65):
+            finish(1)
+            schedule(1)
+            other = make_request(str(token), [token] * 32, hash_block_size, sha256)
+            assert manager.allocate_slots(other, 32)
+            manager.free(other)
+        if manager.get_computed_blocks(probe)[1]:
+            pytest.fail("Mamba retains the prompt. Revisit GDPStateManager (#61281).")
+        pytest.xfail("#61281: the prompt was evicted during decode")
+
     manager.free(req)
 
     # The state at 64 was never computed and the one at 80 is transient, so
@@ -7325,7 +7344,6 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     # exported into a detached block.
     assert manager.block_pool.get_cached_block(req.block_hashes[3], [1]) is None
     assert manager.block_pool.get_cached_block(req.block_hashes[4], [1]) is None
-    probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
     _, num_hit_tokens, _ = manager.get_computed_blocks(probe)
     assert num_hit_tokens == 48
 
@@ -7735,42 +7753,6 @@ def _run_mamba_finished_request(
     request.status = RequestStatus.FINISHED_STOPPED
     manager.free(request)
     return hit
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason="If this passes, revisit GDPStateManager._refresh_prompt "
-    "(https://github.com/vllm-project/vllm/issues/61281)",
-)
-def test_mamba_keeps_prompt_during_decode():
-    config = _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"])
-    _replace_group(
-        config, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=4
-    )
-    cache = make_kv_cache_manager(
-        config, max_model_len=128, hash_block_size=4, retention_interval=0
-    )
-    prompt = list(range(21))
-    active = make_request(
-        "active", prompt, 4, sha256, sampling_params=SamplingParams(max_tokens=64)
-    )
-    active.status = RequestStatus.RUNNING
-    assert cache.allocate_slots(active, len(prompt))
-    active.num_computed_tokens = len(prompt)
-    cache.new_step_starts()
-
-    replay = make_request("replay", prompt, 4, sha256)
-    assert cache.get_computed_blocks(replay)[1] > 0
-    for token in range(48):
-        other = make_request(str(token), [token] * 16, 4, sha256)
-        _run_mamba_finished_request(cache, other, [16])
-        active.append_output_token_ids(token)
-        assert cache.allocate_slots(active, 1)
-        active.num_computed_tokens += 1
-
-    if not cache.get_computed_blocks(replay)[1]:
-        pytest.fail("The active prompt was evicted during decode")
 
 
 def test_mamba_deprioritize_superseded_state():
