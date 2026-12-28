@@ -607,8 +607,11 @@ def test_compare_group_handles_huge_producer_block_size(sent_value, expected_bad
         ([10, 20, 30, 40, 50], 0, 4, 16, 25, (0, [100])),
         # Leading unaligned blocks are skipped; trailing partial chunk included.
         ([1, 2, 3, 4, 5], 2, 4, 16, 28, (1, [12])),
-        # Offset past len(values) returns empty without slicing overflow.
+        # Offset past len(values) returns empty without padding or reshaping.
         ([7], 1, 4, 4 * (1 << 50), 8, (1, [])),
+        # No complete chunk and no padding needed. Avoid reshaping
+        # an empty array with an excessively large dimension.
+        ([7], 0, 4, 4 * (1 << 60), 16, (0, [])),
         # Huge chunk_size with partial tail allocates O(len(values)).
         ([11, 22], 0, 4, 4 * (1 << 50), 7, (0, [33])),
         # uint64 modular wraparound across blocks in a chunk and in a tail.
