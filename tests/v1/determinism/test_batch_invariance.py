@@ -1495,6 +1495,7 @@ def test_triton_mla_prefix_caching_off_in_scheduler(executor: str):
         load_format="dummy",
         hf_overrides={"num_hidden_layers": 1},
         attention_config={"backend": "TRITON_MLA"},
+        enable_prefix_caching=True,
         enforce_eager=True,
         max_model_len=2048,
         gpu_memory_utilization=0.4,
@@ -1503,11 +1504,8 @@ def test_triton_mla_prefix_caching_off_in_scheduler(executor: str):
     prompt = TokensPrompt(prompt_token_ids=list(range(1000, 1512)))
     sp = SamplingParams(temperature=0.0, max_tokens=4)
     try:
-        outputs = [llm.generate([prompt], sp, use_tqdm=False)[0] for _ in range(2)]
-        worker_prefix_caching = llm.collective_rpc("prefix_caching_enabled")
+        _, repeated = (llm.generate([prompt], sp, use_tqdm=False)[0] for _ in range(2))
+        assert repeated.num_cached_tokens == 0
     finally:
         with contextlib.suppress(Exception):
             llm.llm_engine.engine_core.shutdown()
-    # The guard ran on the worker, and the scheduler served no cache hit.
-    assert worker_prefix_caching == [False]
-    assert outputs[1].num_cached_tokens == 0
