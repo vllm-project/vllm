@@ -8,15 +8,20 @@ from collections.abc import Callable, Iterable
 from typing import ClassVar, cast
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
@@ -27,6 +32,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -35,6 +41,12 @@ from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
+)
+from vllm.models.common.ops.sequence_parallel import (
+    _has_fused_all_gather_matmul,
+    can_sp_all_gather_matmul,
+    sp_all_gather,
+    sp_all_gather_matmul,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
@@ -527,6 +539,34 @@ class Qwen4ExpQSAImpl(
         )
 
 
+def supports_qsa_fused_gather(vllm_config: VllmConfig) -> bool:
+    parallel_config = vllm_config.parallel_config
+    if (
+        not parallel_config.enable_hc_sp
+        or parallel_config.data_parallel_size != 1
+        or parallel_config.enable_expert_parallel
+        or parallel_config.use_ubatching
+        or vllm_config.lora_config is not None
+    ):
+        return False
+
+    tp_group = get_tp_group()
+    symm_mem = getattr(tp_group.device_communicator, "symm_mem_comm", None)
+    supported = torch.tensor(
+        symm_mem is not None
+        and not symm_mem.disabled
+        and _has_fused_all_gather_matmul(),
+        device="cpu",
+        dtype=torch.int32,
+    )
+    # Agree at initialization so all ranks take the same collective.
+    dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=tp_group.cpu_group)
+    return bool(supported.item()) and (
+        get_symmetric_memory_topology(tp_group.cpu_group)
+        is SymmetricMemoryTopology.INTRA_NODE
+    )
+
+
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
 
@@ -542,6 +582,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        gather_input: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         cache_config = vllm_config.cache_config
@@ -574,6 +615,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError("Qwen4Exp QSA requires causal decoder attention")
 
         self.config = config
+        self.gather_input = gather_input
         self.hidden_size = int(config.hidden_size)
         tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = int(config.num_attention_heads)
@@ -946,14 +988,28 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self.gather_input
+            and self.fuse_indexer_projection
+            and isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            and not torch.compiler.is_compiling()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and can_sp_all_gather_matmul(hidden_states, self.qkv_proj.weight)
+        ):
+            qkv = sp_all_gather_matmul(hidden_states, self.qkv_proj.weight)[
+                : positions.shape[-1]
+            ]
+        else:
+            if self.gather_input:
+                hidden_states = sp_all_gather(hidden_states)[: positions.shape[-1]]
+            qkv, _ = self.qkv_proj(hidden_states)
         if self.fuse_indexer_projection:
             qkv, projected_qk = qkv.split(
                 [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
             )
         else:
             projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
-        num_tokens = hidden_states.shape[0]
+        num_tokens = qkv.shape[0]
         if not self.use_fused_qsa_prepare:
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
             assert gate is not None
