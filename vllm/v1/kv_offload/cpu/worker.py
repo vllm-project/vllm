@@ -411,8 +411,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     """Handles transfers for a single direction, either CPU->device or
     device->CPU.
     Transfers are guaranteed to be executed in order of their submission.
-    Each transfer uses a unique stream, and its stream will start
-    executing only after the streams of previous transfers have finished.
     """
 
     def __init__(
@@ -654,7 +652,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """Make the compute stream wait for this handler's newest job.
 
-        Every transfer waits for the previous one on the same stream (see
+        Every transfer waits for the previous one in this handler (see
         `transfer_async`), so the newest job in job_ids implies the end of
         the rest. A backend that runs transfers out of submission order
         cannot rely on this.

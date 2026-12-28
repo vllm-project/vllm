@@ -430,6 +430,7 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
         spec_name="TieringOffloadingSpec",
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        extra_config={"num_copy_streams": 2},
         rank=3,
         world_size=4,
         local_world_size=2,
@@ -470,6 +471,7 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
     assert endpoint_calls[0]["mmap_region"] is region
     assert endpoint_calls[0]["kv_caches"] is kv_caches
+    assert endpoint_calls[0]["num_copy_streams"] == 2
     assert worker_calls[0]["endpoint"] is endpoint
 
 
@@ -794,11 +796,18 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch, worker_fails):
     assert worker_calls[0]["endpoint"] is endpoint
 
 
-def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypatch):
+@pytest.mark.parametrize(
+    "extra_config,expected", [({}, 0), ({"num_copy_streams": 4}, 4)]
+)
+def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(
+    monkeypatch, extra_config, expected
+):
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
     _install_runtime(monkeypatch, shared_region=False)
-    spec = _create_spec(worker_kv_bytes_per_block=4096, world_size=4)
+    spec = _create_spec(
+        worker_kv_bytes_per_block=4096, world_size=4, extra_config=extra_config
+    )
     assert isinstance(spec, CPUOffloadingSpec)
 
     region_calls: list[dict[str, Any]] = []
@@ -825,6 +834,7 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypat
 
     spec.create_worker(MagicMock())
 
+    assert endpoint_calls[0]["num_copy_streams"] == expected
     # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
     assert region_calls == []
     assert endpoint_calls[0]["mmap_region"] is None
@@ -1131,8 +1141,16 @@ def test_cpu_spec_rejects_out_of_range_default_retention_ttl(ttl_s):
 
 
 @pytest.mark.parametrize("spec_cls", [CPUOffloadingSpec, TieringOffloadingSpec])
-def test_default_retention_ttl_is_an_accepted_extra_config_key(spec_cls):
-    assert "default_retention_ttl_s" in spec_cls.get_extra_config_keys({})
+def test_cpu_extra_config_keys(spec_cls):
+    keys = spec_cls.get_extra_config_keys({})
+    assert "default_retention_ttl_s" in keys
+    assert "num_copy_streams" in keys
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, "2", None])
+def test_cpu_spec_rejects_invalid_num_copy_streams(value):
+    with pytest.raises(ValueError, match="num_copy_streams"):
+        _create_spec(extra_config={"num_copy_streams": value})
 
 
 def test_duplicate_registration_raises():

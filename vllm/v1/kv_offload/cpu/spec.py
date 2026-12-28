@@ -78,6 +78,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         "default_retention_ttl_s",
         "eviction_policy",
         "max_tracker_size",
+        "num_copy_streams",
         "store_threshold",
     }
 
@@ -203,6 +204,12 @@ class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
+        self.num_copy_streams = self.extra_config.get("num_copy_streams", 0)
+        if type(self.num_copy_streams) is not int or self.num_copy_streams < 0:
+            raise ValueError(
+                "num_copy_streams must be a non-negative integer, "
+                f"got {self.num_copy_streams!r}"
+            )
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
@@ -424,6 +431,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
+            num_copy_streams=self.num_copy_streams,
             runtime=runtime,
         )
         try:

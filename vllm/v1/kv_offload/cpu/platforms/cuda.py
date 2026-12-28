@@ -202,10 +202,12 @@ class CudaRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        num_copy_streams: int = 0,
     ) -> CopyEngine:
         return CopyEngineFactory.create(
             "torch",
             config=TorchEngineConfig(
+                num_copy_streams=num_copy_streams,
                 device_module=torch.cuda,
                 copy_fn=self._select_copy_fn(
                     device_to_cpu, host_memory_is_pinned, page_sizes
