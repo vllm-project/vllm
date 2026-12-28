@@ -48,6 +48,30 @@ PRIORITY_MAX = 2**31 - 1
 _CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
 _MAX_CACHE_SALT_LENGTH = 128
 
+# The before-validator sets the wire contract for JSON requests.
+CacheSalt: TypeAlias = Annotated[
+    str,
+    Field(
+        json_schema_extra={
+            "minLength": 1,
+            "maxLength": _MAX_CACHE_SALT_LENGTH,
+            "pattern": r"^[^@/\\\x00]+$",
+        },
+    ),
+]
+# Keep the existing field bounds on models that also accept non-dict
+# Python mappings, which do not go through the dict-only pre-validator.
+CacheSaltWithFieldBounds: TypeAlias = Annotated[
+    CacheSalt, Field(min_length=1, max_length=1024)
+]
+CACHE_SALT_DESCRIPTION = (
+    "Where prefix caching is supported, isolate the prefix cache using a "
+    "private, unpredictable salt. For example, encode 32 random bytes as "
+    "43 unpadded URL-safe Base64 characters. The salt must contain 1 to "
+    f"{_MAX_CACHE_SALT_LENGTH} characters and cannot include '@', '/', "
+    "a backslash or NUL."
+)
+
 
 def validate_cache_salt(cache_salt: object) -> None:
     """Validate cache salts before they reach downstream cache backends."""

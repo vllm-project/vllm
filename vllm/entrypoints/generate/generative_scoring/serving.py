@@ -17,7 +17,11 @@ from fastapi import Request
 from pydantic import Field, model_validator
 
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
+    CacheSalt,
+    validate_cache_salt,
+)
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import (
@@ -88,16 +92,9 @@ class GenerativeScoringRequest(OpenAIBaseModel):
         default=True,
         description="Whether to add special tokens when tokenizing.",
     )
-    cache_salt: str | None = Field(
+    cache_salt: CacheSalt | None = Field(
         default=None,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
     priority: int = Field(
         default=0,

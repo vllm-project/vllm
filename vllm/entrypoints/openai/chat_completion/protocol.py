@@ -22,10 +22,12 @@ from pydantic import (
 import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
     PRIORITY_MAX,
     PRIORITY_MIN,
     AnyResponseFormat,
     BadWordsParam,
+    CacheSaltWithFieldBounds,
     DeltaMessage,
     FunctionCall,
     FunctionDefinition,
@@ -537,18 +539,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
-    cache_salt: str | None = Field(
+    cache_salt: CacheSaltWithFieldBounds | None = Field(
         default=None,
-        min_length=1,
-        max_length=1024,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
 
     kv_transfer_params: dict[str, Any] | None = Field(

@@ -113,6 +113,12 @@ completion = client.chat.completions.create(
 )
 ```
 
+For [prefix-cache salting](../../usage/security.md#cache-salting), pass
+`cache_salt` in `extra_body` or as a top-level JSON field. Omit it or send
+`null` to use the default unsalted behavior. A salt must contain 1 to 128
+characters and must exclude `@`, `/`, `\` and NUL. Use URL-safe Base64
+when encoding random bytes, since standard Base64 can contain `/`.
+
 ## Extra HTTP Headers
 
 The `X-Request-Id` HTTP request header can be enabled with

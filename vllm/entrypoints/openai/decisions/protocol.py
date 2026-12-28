@@ -6,7 +6,11 @@ from typing import Annotated, Any, Literal
 
 from pydantic import ConfigDict, Field, StrictBool, StrictStr, model_validator
 
-from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+from vllm.entrypoints.generate.base.protocol import (
+    CACHE_SALT_DESCRIPTION,
+    CacheSaltWithFieldBounds,
+    validate_cache_salt,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 
 ShortText = Annotated[StrictStr, Field(max_length=1048576)]
@@ -104,18 +108,9 @@ class DecisionRequest(DecisionModel):
         default=None,
         description="vLLM extension: options of the model's read strategy.",
     )
-    cache_salt: str | None = Field(
+    cache_salt: CacheSaltWithFieldBounds | None = Field(
         default=None,
-        min_length=1,
-        max_length=1024,
-        description=(
-            "If specified, the prefix cache will be salted with the provided "
-            "string to prevent an attacker to guess prompts in multi-user "
-            "environments. The salt should be random, protected from "
-            "access by 3rd parties, and long enough to be "
-            "unpredictable (e.g., 43 characters base64-encoded, corresponding "
-            "to 256 bit)."
-        ),
+        description=CACHE_SALT_DESCRIPTION,
     )
 
     @model_validator(mode="before")
