@@ -530,3 +530,142 @@ def test_latent_moe_matches_reference(
     # emulation, so bound the relative error; dropping the clamp costs ~50%.
     error = (out.float() - expected).norm() / expected.norm()
     assert float(error) < 0.05, float(error)
+
+
+# --------------------------------------------------------------------------
+# MLA Q/KV preparation (amd/attention.py)
+# --------------------------------------------------------------------------
+
+# Sliding-window and sparse layers rotate with different thetas.
+_LAYER_THETAS = {"sliding_attention": 10000, "indexed_attention": 10000000}
+
+
+@pytest.fixture
+def attention_vllm_config(tmp_path):
+    """The current `VllmConfig` of a tiny HY4 Flash checkpoint with one
+    sliding-window and one sparse layer."""
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    config = HYV4FlashConfig(
+        hidden_size=256,
+        num_hidden_layers=len(_LAYER_THETAS),
+        num_attention_heads=4,
+        swa_num_attention_heads=8,
+        q_lora_rank=128,
+        kv_lora_rank=512,
+        qk_nope_head_dim=32,
+        qk_rope_head_dim=_ROPE_DIM,
+        v_head_dim=32,
+        layer_types=list(_LAYER_THETAS),
+        rope_parameters={
+            kind: {**_ROPE, "rope_theta": theta}
+            for kind, theta in _LAYER_THETAS.items()
+        },
+    )
+    config.architectures = ["HYV4FlashForCausalLM"]
+    config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        )
+    )
+    with set_current_vllm_config(vllm_config):
+        yield vllm_config
+
+
+def _mrope_reference(x, positions, theta):
+    """Interleaved RoPE of `x` `[tokens, heads, 64]` in fp32. Three-axis
+    positions give each frequency lane the axis of the interleaved
+    `[12, 10, 10]` sections."""
+    half = _ROPE_DIM // 2
+    inverse = theta ** (-torch.arange(half, device=x.device).float() / half)
+    if positions.ndim == 1:
+        angle = positions.float()[:, None] * inverse
+    else:
+        planes = positions.float()[:, :, None] * inverse
+        lanes = torch.arange(half, device=x.device)
+        angle = torch.where((lanes % 3 == 1) & (lanes < 30), planes[1], planes[0])
+        angle = torch.where((lanes % 3 == 2) & (lanes < 30), planes[2], angle)
+    cos, sin = angle.cos()[:, None], angle.sin()[:, None]
+    x1, x2 = x[..., 0::2].float(), x[..., 1::2].float()
+    return torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1).flatten(-2)
+
+
+def _prepared_qkv(layer, positions, hidden, monkeypatch):
+    """What `layer` hands its indexer and MLA backend for `hidden`."""
+    prepared = {}
+
+    def capture(hidden_states, q_c, positions, q, kv_c, k_pe, out):
+        prepared.update(
+            q_c=q_c.clone(), q=q.clone(), kv_c=kv_c.clone(), k_pe=k_pe.clone()
+        )
+        out.zero_()
+
+    monkeypatch.setattr(layer, "_indexer_and_attn", capture)
+    layer(positions, hidden)
+    return prepared
+
+
+@requires_rocm_gfx950
+@pytest.mark.parametrize("three_axis", [False, True], ids=["text", "mrope"])
+@pytest.mark.parametrize("num_tokens", [1, 37])
+def test_attention_prepares_normed_rotated_qkv(
+    num_tokens,
+    three_axis,
+    dist_init,
+    attention_vllm_config,
+    workspace_init,
+    monkeypatch,
+):
+    """`HYV4FlashAttention` hands the indexer and the MLA backend RMS-normed
+    `q_c`/`kv_c`, and `q`/`k_pe` rotated with its own layer type's theta, for
+    text positions and for three-axis M-RoPE positions read from the
+    per-forward token rows of each rotary module."""
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4.common.mrope import set_token_rope
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty(
+        (num_tokens, config.index_topk), dtype=torch.int32, device=DEVICE
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layers = [
+            HYV4FlashAttention(
+                vllm_config, config, index, buffer, f"model.layers.{index}.self_attn"
+            )
+            for index in range(len(_LAYER_THETAS))
+        ]
+    assert layers[0].rotary_emb is not layers[1].rotary_emb
+    positions = _coordinates(
+        torch.arange(num_tokens, device=DEVICE) * 7 + 5, three_axis
+    )
+    hidden = torch.randn(num_tokens, config.hidden_size, device=DEVICE).bfloat16()
+    for layer in layers:
+        for name in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+            weight = getattr(layer, name).weight
+            weight.data.copy_(torch.randn_like(weight) * 0.5 * weight.shape[1] ** -0.5)
+        for norm in (layer.q_a_layernorm, layer.kv_a_layernorm):
+            norm.weight.data.copy_(1 + 0.1 * torch.randn_like(norm.weight))
+        # As the model does once per forward, before any layer runs.
+        set_token_rope(layer.rotary_emb, positions, hidden)
+
+    eps = config.rms_norm_eps
+    close = dict(rtol=2e-2, atol=2e-2)
+    for layer, theta in zip(layers, _LAYER_THETAS.values(), strict=True):
+        prepared = _prepared_qkv(layer, positions, hidden, monkeypatch)
+        nope = layer.qk_nope_head_dim
+        kv = layer.kv_a_proj_with_mqa(hidden)[0]
+        q_c = _rms(layer.q_a_proj(hidden)[0], layer.q_a_layernorm.weight, eps)
+        kv_c = _rms(kv[:, :512], layer.kv_a_layernorm.weight, eps)
+        q = layer.q_b_proj(prepared["q_c"])[0]
+        q = q.view(num_tokens, layer.num_local_heads, layer.qk_head_dim)
+        q_pe = _mrope_reference(q[..., nope:], positions, theta)
+        k_pe = _mrope_reference(kv[:, None, 512:], positions, theta)
+        torch.testing.assert_close(prepared["q_c"].float(), q_c, **close)
+        torch.testing.assert_close(prepared["kv_c"].float(), kv_c, **close)
+        torch.testing.assert_close(prepared["q"][..., :nope], q[..., :nope])
+        torch.testing.assert_close(prepared["q"][..., nope:].float(), q_pe, **close)
+        torch.testing.assert_close(prepared["k_pe"].float(), k_pe, **close)
