@@ -140,7 +140,7 @@ def _mla_reasons(p: str, w, need) -> list[str]:
     # auto-selection can still pick another backend (``runtime.m1_reasons``)
     if (backend := a.attn_backend.get_name()) != "ROCM_AITER_MLA":
         reasons.append(f"{p}: MLA backend {backend}, needs ROCM_AITER_MLA")
-    if w.rotary_emb is not None or w.indexer is not None or w.dcp_q_replicate:
+    if w.rotary_emb is not None or w.indexer is not None or a.dcp_q_replicate:
         reasons.append(f"{p}: needs NoPE, dense, unreplicated-query MLA")
     w_qkv, w_g = qkv_gate_weights(w)
     if w_g is None:

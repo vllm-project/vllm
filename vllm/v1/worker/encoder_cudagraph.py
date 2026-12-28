@@ -31,6 +31,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphPaddingLogic,
     EncoderItemSpec,
 )
+from vllm.v1.worker.utils import clone_shared_storage_outputs
 
 logger = init_logger(__name__)
 
@@ -151,10 +152,11 @@ class EncoderCudaGraphManager:
                 )
 
             if user_max_vision_items > 0:
-                # User provided max_vision_items only; adjust auto-inferred
-                # budgets so min(budgets) >= max_batch_size.
-                self.max_batch_size = user_max_vision_items
-                effective_min = max(min_budget, user_max_vision_items)
+                # User provided max_vision_items only; cap it at the largest
+                # budget and adjust auto-inferred budgets so min(budgets) >=
+                # max_batch_size.
+                self.max_batch_size = min(user_max_vision_items, max_budget)
+                effective_min = max(min_budget, self.max_batch_size)
                 self.token_budgets = self._generate_budgets(
                     effective_min,
                     max_budget,
@@ -722,16 +724,7 @@ class EncoderCudaGraphManager:
         )
         outputs = [outputs_by_orig_idx[i] for i in range(num_items)]
         if eager_fast_path:
-            # Do not retain a whole batch for one cached item.
-            copy_indices = [
-                i
-                for i, output in enumerate(outputs)
-                if output.untyped_storage().nbytes() > output.nbytes
-            ]
-            if copy_indices:
-                copied = torch._foreach_clone([outputs[i] for i in copy_indices])
-                for i, output in zip(copy_indices, copied):
-                    outputs[i] = output
+            outputs = clone_shared_storage_outputs(outputs)
         return outputs
 
     def _dp_shard(
