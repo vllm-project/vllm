@@ -1972,9 +1972,7 @@ class Worker(WorkerBase):
             self._end_weight_update(refresh=False)
 
         draft_model = self.get_draft_model() if is_draft else None
-        # Let modules that cannot be reloaded reject the update before the engine
-        # or the draft retargeting changes any state (the same helper reload_weights()
-        # uses on the in-place path).
+        # Reject unsupported models before retargeting or starting the engine.
         update_model = draft_model if is_draft else self.get_model()
         if update_model is not None:
             validate_weight_reload(update_model)
