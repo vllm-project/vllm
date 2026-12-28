@@ -97,6 +97,37 @@ async def test_closed_assistant_keeps_response_role():
                 assert not (message["content"] or "").startswith(prefix)
 
 
+@pytest.mark.skip_rust_frontend("does not support --response-role")
+@pytest.mark.asyncio
+async def test_stream_echo_with_default_generation_prompt():
+    """DeepSeek V4.1 keeps the prefix open when only continuation is requested."""
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    args = [
+        "--tokenizer-mode",
+        "deepseek_v41",
+        "--response-role",
+        "bot",
+        "--enforce-eager",
+    ]
+    prefix = "The answer is "
+    with RemoteOpenAIServer(model, args) as server:
+        async with server.get_async_client() as client:
+            stream = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "user", "content": "Count."},
+                    {"role": "assistant", "content": prefix},
+                ],
+                extra_body={"continue_final_message": True, "echo": True},
+                temperature=0,
+                max_tokens=1,
+                stream=True,
+            )
+            deltas = [chunk.choices[0].delta async for chunk in stream if chunk.choices]
+            assert deltas[0].role == "assistant"
+            assert "".join(delta.content or "" for delta in deltas).startswith(prefix)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "test_case",

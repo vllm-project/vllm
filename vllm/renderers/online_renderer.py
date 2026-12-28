@@ -283,8 +283,6 @@ class OnlineRenderer:
             return response_role
         if chat_params is None:
             chat_params = self.effective_chat_params(request)
-        if chat_params.add_generation_prompt:
-            return response_role
         if self.renderer.continues_chat_message(request.messages, chat_params):
             return request.messages[-1]["role"]
         return response_role
