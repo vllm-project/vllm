@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -25,7 +25,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.control import (
     ConsumerControlServer,
+    ConsumerPoolFullError,
     ControlClient,
+    ControlRequestError,
     make_cancel_request,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
@@ -69,14 +71,28 @@ _MAX_CANCELLED_TRANSFER_IDS = 1 << 16
 _CANCEL_ATTEMPTS = 2
 _TRANSFER_WORKERS = 4
 _CONTROL_WORKERS = 8
+_CLEANUP_WORKERS = 4
+_MAX_OUTSTANDING_RESERVE_CLEANUPS = 64
+_READY_CLEANUP_TIMEOUT_S = 0.2
 
 
 class _FanoutError(RuntimeError):
     """Retain shard outcomes after every started task settles."""
 
-    def __init__(self, error: BaseException, results: list[Any | None]) -> None:
-        self.results = results
+    def __init__(
+        self,
+        error: BaseException,
+        results: Sequence[Any | None],
+        *,
+        retryable_shards: list[str] | None = None,
+    ) -> None:
+        self.results: list[Any | None] = list(results)
+        self.retryable_shards = list(retryable_shards or ())
         super().__init__(str(error))
+
+
+class _RetryablePoolFullError(_FanoutError):
+    """Reservation failed solely because a consumer pool is transiently full."""
 
 
 class ECMooncakeWorker:
@@ -130,6 +146,7 @@ class ECMooncakeWorker:
             self._transfer,
         )
         self._control_client = ControlClient(config.control_timeout_ms)
+        self._reserve_retry_timeout_s = config.reserve_retry_timeout_s
         self._shutdown_drain_timeout_s = config.control_timeout_ms / 1000
         self._io_executor = ThreadPoolExecutor(
             max_workers=_TRANSFER_WORKERS,
@@ -138,6 +155,13 @@ class ECMooncakeWorker:
         self._control_executor = ThreadPoolExecutor(
             max_workers=_CONTROL_WORKERS,
             thread_name_prefix="ec-mooncake-control",
+        )
+        self._cleanup_executor = ThreadPoolExecutor(
+            max_workers=_CLEANUP_WORKERS,
+            thread_name_prefix="ec-mooncake-cleanup",
+        )
+        self._cleanup_slots = threading.BoundedSemaphore(
+            _MAX_OUTSTANDING_RESERVE_CLEANUPS
         )
         self._shard_pool: ThreadPoolExecutor | None = None
         self._shard_pool_lock = threading.Lock()
@@ -159,10 +183,37 @@ class ECMooncakeWorker:
     def _dispatch_pushes(self) -> None:
         pending_event = False
         while not self._dispatch_stop.is_set():
-            self._push_ready.wait(timeout=0.001 if pending_event else None)
+            retry_in = self._producer_pushes.next_retry_delay(time.monotonic())
+            wait_s: float | None = 0.001 if pending_event else None
+            if retry_in is not None:
+                wait_s = retry_in if wait_s is None else min(wait_s, retry_in)
+            self._push_ready.wait(timeout=wait_s)
             self._push_ready.clear()
             if self._dispatch_stop.is_set():
                 break
+            due, expired = self._producer_pushes.take_due_retries(time.monotonic())
+            if expired:
+                try:
+                    future = self._control_executor.submit(
+                        self._fail_expired_retries, expired
+                    )
+                except RuntimeError:
+                    self._fail_expired_retries(expired)
+                else:
+                    future.add_done_callback(
+                        partial(self._reservation_batch_done, expired)
+                    )
+            for records in due.values():
+                try:
+                    future = self._control_executor.submit(self._reserve_batch, records)
+                except RuntimeError as exc:
+                    for record in records:
+                        self._release_preserved_reservations(record)
+                    self._producer_pushes.finish_reservations(
+                        [(record, exc) for record in records]
+                    )
+                    continue
+                future.add_done_callback(partial(self._reservation_batch_done, records))
             if self._collecting_sources:
                 pending_event = False
                 continue
@@ -235,7 +286,7 @@ class ECMooncakeWorker:
             self._reservations.expire,
             peer_ports=[base_port + rank for rank in range(self._shard_count)],
             device=consumer_pool.device,
-            drain_ready=self._reservations.drain_ready,
+            drain_events=self._reservations.drain_events,
         )
         try:
             self._control_server.start()
@@ -257,12 +308,18 @@ class ECMooncakeWorker:
         if expected_nbytes != nbytes:
             raise ValueError("shape and dtype do not match nbytes")
 
+        if nbytes > self._consumer_memory.capacity:
+            raise RuntimeError(
+                f"EC tensor ({nbytes} bytes) exceeds consumer buffer pool "
+                f"capacity ({self._consumer_memory.capacity} bytes)"
+            )
+
         self._reservations.expire()
         reservation, should_write = self._reservations.reserve(
             transfer_id, mm_hash, nbytes, shape, dtype_name, dtype
         )
         if reservation is None:
-            raise RuntimeError("EC consumer buffer pool is full")
+            raise ConsumerPoolFullError("EC consumer buffer pool is full")
         if reservation.state in {
             ConsumerReservationState.CANCEL_PENDING,
             ConsumerReservationState.CANCELLED,
@@ -311,7 +368,13 @@ class ECMooncakeWorker:
                 )
             return self._shard_pool
 
-    def _reserve_one(self, addr: str, spec: ECMooncakePushSpec) -> dict[str, Any]:
+    def _reserve_one(
+        self,
+        addr: str,
+        spec: ECMooncakePushSpec,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         result = self._control_client.request(
             addr,
             {
@@ -322,8 +385,11 @@ class ECMooncakeWorker:
                 "shape": list(spec.shape),
                 "dtype": spec.dtype,
             },
+            timeout_s=timeout_s,
         )
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or not isinstance(
+            result.get("reservation_id"), str
+        ):
             raise RuntimeError("Invalid EC reservation response")
         result["_received_at"] = time.monotonic()
         result["addr"] = addr
@@ -375,6 +441,7 @@ class ECMooncakeWorker:
         *,
         refresh: bool = False,
         record: ProducerPushRecord | None = None,
+        deadline: float | None = None,
     ) -> None:
         reservations = [
             shard for shard in reservations if not shard.get("cancelled", False)
@@ -388,6 +455,7 @@ class ECMooncakeWorker:
                 raise RuntimeError(
                     "EC reservation is missing a confirmed shard address"
                 )
+            timeout_s = None if deadline is None else deadline - time.monotonic()
             result = self._control_client.request(
                 addr,
                 make_cancel_request(
@@ -396,6 +464,7 @@ class ECMooncakeWorker:
                     abandon=True,
                     refresh=refresh,
                 ),
+                timeout_s=timeout_s,
             )
             if not isinstance(result, dict) or not result.get("cancelled"):
                 raise RuntimeError(
@@ -409,36 +478,100 @@ class ECMooncakeWorker:
 
         self._run_fanout([partial(cancel, shard) for shard in reservations], track)
 
+    def _submit_background_cancel(
+        self,
+        spec: ECMooncakePushSpec,
+        reservations: list[dict[str, Any]],
+    ) -> bool:
+        """Transfer one pre-acquired cleanup slot to a background task."""
+        pending = [shard for shard in reservations if not shard.get("cancelled", False)]
+        if not pending or self._shutdown:
+            return False
+        try:
+            future = self._cleanup_executor.submit(
+                self._background_cancel_reservations, spec, pending
+            )
+        except RuntimeError:
+            return False
+        for shard in pending:
+            shard["cancelled"] = True
+        future.add_done_callback(lambda _: self._cleanup_slots.release())
+        return True
+
+    def _background_cancel_reservations(
+        self, spec: ECMooncakePushSpec, reservations: list[dict[str, Any]]
+    ) -> None:
+        # Release confirmed buffers before trying endpoints whose reserve
+        # outcome is unknown and may still be unresponsive.
+        for shard in sorted(
+            reservations, key=lambda shard: not shard["reservation_id"]
+        ):
+            if self._shutdown:
+                return
+            self._background_cancel(spec, shard["addr"], shard["reservation_id"])
+
+    def _background_cancel(
+        self,
+        spec: ECMooncakePushSpec,
+        addr: str,
+        reservation_id: str,
+    ) -> None:
+        for _ in range(_CANCEL_ATTEMPTS):
+            if self._shutdown:
+                return
+            try:
+                result = self._control_client.request(
+                    addr,
+                    make_cancel_request(
+                        spec.transfer_id,
+                        reservation_id,
+                        abandon=True,
+                    ),
+                )
+                if isinstance(result, dict) and result.get("cancelled"):
+                    return
+            except Exception:
+                pass
+        if not self._shutdown:
+            logger.warning(
+                "Best-effort EC reservation cleanup failed for transfer_id=%s shard=%s",
+                spec.transfer_id,
+                addr,
+            )
+
     def _retry_cancel_reservations(
         self,
         spec: ECMooncakePushSpec,
         reservations: list[dict[str, Any]],
         *,
+        refresh: bool = False,
         record: ProducerPushRecord | None = None,
+        deadline: float | None = None,
     ) -> None:
         pending = [shard for shard in reservations if not shard.get("cancelled", False)]
+        if not pending:
+            return
         error: _FanoutError | None = None
         for _ in range(_CANCEL_ATTEMPTS):
             try:
-                self._cancel_reservations(spec, pending, record=record)
+                self._cancel_reservations(
+                    spec, pending, refresh=refresh, record=record, deadline=deadline
+                )
             except _FanoutError as exc:
                 error = exc
-                pending = [
-                    shard
-                    for index, shard in enumerate(pending)
-                    if exc.results[index] is None
-                ]
+                next_pending: list[dict[str, Any]] = []
+                for index, shard in enumerate(pending):
+                    if exc.results[index] is None:
+                        next_pending.append(shard)
+                    else:
+                        shard["cancelled"] = True
+                pending = next_pending
                 continue
+            for shard in pending:
+                shard["cancelled"] = True
             return
         assert error is not None
         raise error
-
-    def _reserve_remote(self, spec: ECMooncakePushSpec) -> list[dict[str, Any]]:
-        """Reserve a destination on every shard of the consumer."""
-        result = self._reserve_remote_many([spec])[0]
-        if isinstance(result, Exception):
-            raise result
-        return result
 
     def _refresh_remote_reservations(
         self,
@@ -464,7 +597,17 @@ class ECMooncakeWorker:
             except _FanoutError as cleanup_error:
                 raise exc from cleanup_error
             raise
-        return self._reserve_remote(spec)
+        preserved = {
+            str(shard["addr"]): dict(shard)
+            for shard in reservations
+            if (shard.get("ready", False) or shard.get("cached", False))
+            and not shard.get("cancelled", False)
+            and shard.get("addr")
+        }
+        result = self._reserve_remote_many([spec], preserved=[preserved])[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     @staticmethod
     def _validate_push_source(push: ProducerPushRecord) -> None:
@@ -514,24 +657,214 @@ class ECMooncakeWorker:
             for mm_hash in loaded:
                 self._bind_push_source(encoder_cache[mm_hash], mm_hash)
 
+    def _notify_failed_reserve(
+        self,
+        spec: ECMooncakePushSpec,
+        error: str,
+        target_addrs: list[str] | None = None,
+    ) -> None:
+        addrs = list(target_addrs or ())
+        if not addrs:
+            discovered = self._control_client.discover_shards(spec.consumer_zmq)
+            if discovered:
+                addrs = [discovered[0]]
+        for addr in addrs:
+            try:
+                self._control_client.request(
+                    addr,
+                    {
+                        "op": "fail",
+                        "transfer_id": spec.transfer_id,
+                        "mm_hash": spec.mm_hash,
+                        "error": error,
+                    },
+                )
+                return
+            except Exception:
+                logger.debug(
+                    "Failed to send EC fail-fast notice to %s for transfer_id=%s",
+                    addr,
+                    spec.transfer_id,
+                    exc_info=True,
+                )
+
+    def _release_preserved_reservations(
+        self,
+        record: ProducerPushRecord,
+        reservations: Sequence[Any | None] | None = None,
+    ) -> None:
+        """Cancel any preserved READY shard reservations so resident leases release."""
+        if reservations is not None:
+            candidates = [
+                shard
+                for shard in reservations
+                if isinstance(shard, dict)
+                and shard.get("ready", False)
+                and not shard.get("cancelled", False)
+            ]
+        else:
+            candidates = [
+                shard
+                for shard in record.preserved_reservations.values()
+                if not shard.get("cancelled", False)
+            ]
+        record.preserved_reservations.clear()
+        if not candidates:
+            return
+        try:
+            self._retry_cancel_reservations(
+                record.spec,
+                candidates,
+                deadline=time.monotonic() + _READY_CLEANUP_TIMEOUT_S,
+            )
+            for shard in candidates:
+                shard["cancelled"] = True
+        except Exception:
+            if self._cleanup_slots.acquire(blocking=False):
+                if self._submit_background_cancel(record.spec, candidates):
+                    return
+                self._cleanup_slots.release()
+            # READY allocations can be reclaimed on expiry without a writer.
+            logger.warning(
+                "Preserved READY EC reservations will expire for transfer_id=%s",
+                record.spec.transfer_id,
+            )
+
+    def _fail_expired_retries(self, records: list[ProducerPushRecord]) -> None:
+        """Fail retries whose budget already expired without issuing reserve RPCs."""
+        settled: list[tuple[ProducerPushRecord, list[dict[str, Any]] | Exception]] = []
+        for record in records:
+            if record.reservation_future.done():
+                self._release_preserved_reservations(record)
+                continue
+            preserved = [
+                dict(shard) for shard in record.preserved_reservations.values()
+            ]
+            retryable_shards = list(record.retryable_shards)
+            cause = record.last_retry_error or RuntimeError(
+                "EC consumer buffer pool is full (retry budget expired)"
+            )
+            record.last_retry_error = None
+            record.retryable_shards.clear()
+            self._release_preserved_reservations(record, preserved)
+            if retryable_shards:
+                self._notify_failed_reserve(record.spec, str(cause), retryable_shards)
+            error = _RetryablePoolFullError(cause, preserved)
+            settled.append((record, error))
+        if settled:
+            self._producer_pushes.finish_reservations(settled)
+
     def _reserve_batch(self, records: list[ProducerPushRecord]) -> None:
         """Resolve independent item futures with one reserve RPC per shard."""
-        if len(records) == 1:
-            record = records[0]
-            try:
-                record.reservation_future.set_result(self._reserve_remote(record.spec))
-            except Exception as exc:
-                record.reservation_future.set_exception(exc)
+        active, expired, skipped = self._producer_pushes.begin_retry_batch(
+            records, time.monotonic()
+        )
+        skipped_unsettled: list[
+            tuple[ProducerPushRecord, list[dict[str, Any]] | Exception]
+        ] = []
+        for record in skipped:
+            self._release_preserved_reservations(record)
+            if not record.reservation_future.done():
+                skipped_unsettled.append((record, []))
+        if skipped_unsettled:
+            self._producer_pushes.finish_reservations(skipped_unsettled)
+        if expired:
+            self._fail_expired_retries(expired)
+        if not active:
             return
-        outcomes = self._reserve_remote_many([record.spec for record in records])
-        self._producer_pushes.finish_reservations(list(zip(records, outcomes)))
+
+        retry_deadlines = [
+            record.retry_deadline for record in active if record.retry_deadline > 0.0
+        ]
+        batch_deadline = min(retry_deadlines) if retry_deadlines else None
+        preserved = [dict(record.preserved_reservations) for record in active]
+        try:
+            outcomes = self._reserve_remote_many(
+                [record.spec for record in active],
+                preserved=preserved,
+                deadline=batch_deadline,
+            )
+        except Exception as exc:
+            for record in active:
+                retryable_shards = list(record.retryable_shards)
+                record.last_retry_error = None
+                record.retryable_shards.clear()
+                self._release_preserved_reservations(record)
+                if retryable_shards:
+                    self._notify_failed_reserve(record.spec, str(exc), retryable_shards)
+            self._producer_pushes.finish_reservations(
+                [(record, exc) for record in active]
+            )
+            return
+
+        settled: list[tuple[ProducerPushRecord, list[dict[str, Any]] | Exception]] = []
+        now = time.monotonic()
+        for record, outcome in zip(active, outcomes):
+            if isinstance(outcome, _RetryablePoolFullError):
+                ready_shards = {
+                    str(shard["addr"]): dict(shard)
+                    for shard in outcome.results
+                    if isinstance(shard, dict)
+                    and shard.get("ready", False)
+                    and not shard.get("cancelled", False)
+                }
+                if not self._shutdown and self._producer_pushes.schedule_retry(
+                    record,
+                    now,
+                    self._reserve_retry_timeout_s,
+                    error=outcome,
+                    retryable_shards=outcome.retryable_shards,
+                    preserved_reservations=ready_shards,
+                ):
+                    continue
+                self._release_preserved_reservations(record, outcome.results)
+                record.last_retry_error = None
+                record.retryable_shards.clear()
+                if outcome.retryable_shards:
+                    self._notify_failed_reserve(
+                        record.spec, str(outcome), outcome.retryable_shards
+                    )
+                    outcome.retryable_shards.clear()
+                settled.append((record, outcome))
+                continue
+
+            if isinstance(outcome, Exception):
+                if isinstance(outcome, _FanoutError):
+                    self._release_preserved_reservations(record, outcome.results)
+                    if outcome.retryable_shards:
+                        self._notify_failed_reserve(
+                            record.spec, str(outcome), outcome.retryable_shards
+                        )
+                        outcome.retryable_shards.clear()
+                else:
+                    self._release_preserved_reservations(record)
+                record.last_retry_error = None
+                record.retryable_shards.clear()
+            else:
+                record.preserved_reservations.clear()
+                record.last_retry_error = None
+                record.retryable_shards.clear()
+            settled.append((record, outcome))
+        if settled:
+            self._producer_pushes.finish_reservations(settled)
 
     def _reserve_remote_many(
-        self, specs: list[ECMooncakePushSpec]
+        self,
+        specs: list[ECMooncakePushSpec],
+        *,
+        preserved: list[dict[str, dict[str, Any]]] | None = None,
+        deadline: float | None = None,
     ) -> list[list[dict[str, Any]] | Exception]:
+        preserved_by_spec = preserved if preserved is not None else [{} for _ in specs]
+
         shards = None
         for _ in range(_CANCEL_ATTEMPTS):
-            shards = self._control_client.discover_shards(specs[0].consumer_zmq)
+            timeout_s = None if deadline is None else deadline - time.monotonic()
+            if timeout_s is not None and timeout_s <= 0.0:
+                raise TimeoutError("EC reservation retry budget expired")
+            shards = self._control_client.discover_shards(
+                specs[0].consumer_zmq, timeout_s=timeout_s
+            )
             if shards is not None:
                 break
         if shards is None:
@@ -539,62 +872,274 @@ class ECMooncakeWorker:
                 f"Could not discover every EC consumer shard at {specs[0].consumer_zmq}"
             )
 
-        def reserve(addr: str) -> list[dict[str, Any]]:
-            if len(specs) == 1:
-                return [{"ok": True, "result": self._reserve_one(addr, specs[0])}]
+        # Admit each embedding only if its cleanup can be queued, even if
+        # every receiving shard times out. One slot covers its entire fanout.
+        outcomes: list[list[dict[str, Any]] | Exception] = []
+        rejection = "EC reservation cleanup capacity exhausted"
+        while (start := len(outcomes)) < len(specs):
+            if deadline is not None and time.monotonic() >= deadline:
+                rejection = "EC reservation retry budget expired"
+                break
+            end = start
+            while end < len(specs) and self._cleanup_slots.acquire(blocking=False):
+                end += 1
+            if start == end:
+                break
+
+            unassigned = end - start
+            try:
+                batch = specs[start:end]
+                batch_outcomes, cleanups = self._reserve_admitted(
+                    shards, batch, preserved_by_spec[start:end], deadline
+                )
+                for spec, reservations in zip(batch, cleanups):
+                    if self._submit_background_cancel(spec, reservations):
+                        unassigned -= 1
+                outcomes.extend(batch_outcomes)
+            finally:
+                if unassigned:
+                    self._cleanup_slots.release(unassigned)
+
+        for preserved_map in preserved_by_spec[len(outcomes) :]:
+            outcomes.append(
+                _FanoutError(
+                    RuntimeError(rejection),
+                    list(preserved_map.values()),
+                    retryable_shards=[
+                        addr for addr in shards if addr not in preserved_map
+                    ],
+                )
+            )
+        return outcomes
+
+    def _reserve_admitted(
+        self,
+        shards: list[str],
+        specs: list[ECMooncakePushSpec],
+        preserved_by_spec: list[dict[str, dict[str, Any]]],
+        deadline: float | None,
+    ) -> tuple[list[list[dict[str, Any]] | Exception], list[list[dict[str, Any]]]]:
+        def remaining_timeout() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        now = time.monotonic()
+        fresh_preserved_by_spec = [
+            {
+                addr: entry
+                for addr, entry in preserved_map.items()
+                if not entry.get("cancelled", False)
+                and (
+                    now - float(entry.get("_received_at", 0.0))
+                    < _RESERVATION_REFRESH_SECONDS
+                )
+            }
+            for preserved_map in preserved_by_spec
+        ]
+
+        shard_set = set(shards)
+        active_shards: list[tuple[str, list[int]]] = []
+        for addr in shards:
+            needed = [
+                index
+                for index in range(len(specs))
+                if addr not in fresh_preserved_by_spec[index]
+            ]
+            if needed:
+                active_shards.append((addr, needed))
+
+        def reserve(addr: str, needed: list[int]) -> dict[int, dict[str, Any]]:
+            timeout_s = remaining_timeout()
+            if len(needed) == 1:
+                index = needed[0]
+                try:
+                    return {
+                        index: {
+                            "ok": True,
+                            "result": self._reserve_one(
+                                addr, specs[index], timeout_s=timeout_s
+                            ),
+                        }
+                    }
+                except ControlRequestError as exc:
+                    return {
+                        index: {
+                            "ok": False,
+                            "error": str(exc),
+                            "retryable": exc.retryable,
+                        }
+                    }
             response = self._control_client.request(
                 addr,
                 {
                     "op": "reserve_batch",
                     "items": [
                         {
-                            "transfer_id": spec.transfer_id,
-                            "mm_hash": spec.mm_hash,
-                            "nbytes": spec.nbytes,
-                            "shape": list(spec.shape),
-                            "dtype": spec.dtype,
+                            "transfer_id": specs[index].transfer_id,
+                            "mm_hash": specs[index].mm_hash,
+                            "nbytes": specs[index].nbytes,
+                            "shape": list(specs[index].shape),
+                            "dtype": specs[index].dtype,
                         }
-                        for spec in specs
+                        for index in needed
                     ],
                 },
+                timeout_s=timeout_s,
             )
             items = response["items"]
-            if len(items) != len(specs):
+            if len(items) != len(needed):
                 raise RuntimeError("Malformed EC reservation batch response")
-            for item in items:
+            received_at = time.monotonic()
+            mapped: dict[int, dict[str, Any]] = {}
+            for index, item in zip(needed, items):
                 if item.get("ok"):
-                    item["result"]["_received_at"] = time.monotonic()
-            return items
+                    result = item["result"]
+                    if not isinstance(result.get("reservation_id"), str):
+                        raise RuntimeError("Invalid EC reservation response")
+                    result["_received_at"] = received_at
+                elif not isinstance(item.get("error"), str):
+                    raise RuntimeError("Invalid EC reservation rejection")
+                mapped[index] = item
+            return mapped
 
         fanout_error = None
-        results: list[Any]
-        try:
-            results = self._run_fanout([partial(reserve, addr) for addr in shards])
-        except _FanoutError as exc:
-            results = exc.results
-            fanout_error = exc
+        results_by_addr: dict[str, dict[int, dict[str, Any]] | None] = {}
+        if active_shards:
+            raw_results: list[Any]
+            try:
+                raw_results = self._run_fanout(
+                    [partial(reserve, addr, needed) for addr, needed in active_shards]
+                )
+            except _FanoutError as exc:
+                raw_results = exc.results
+                fanout_error = exc
+            for (addr, _), shard_items in zip(active_shards, raw_results):
+                results_by_addr[addr] = shard_items
+
         outcomes: list[list[dict[str, Any]] | Exception] = []
+        background_cleanups: list[list[dict[str, Any]]] = [[] for _ in specs]
+        pending_cleanups: list[
+            tuple[
+                int,
+                ECMooncakePushSpec,
+                list[dict[str, Any]],
+                Exception,
+                bool,
+                list[str],
+            ]
+        ] = []
         for index, spec in enumerate(specs):
             reservations: list[dict[str, Any]] = []
             error = None
-            for addr, items in zip(shards, results):
+            all_retryable = True
+            retryable_shards: list[str] = []
+            preserved_map = preserved_by_spec[index]
+            fresh_preserved_map = fresh_preserved_by_spec[index]
+            stale_preserved = [
+                dict(entry)
+                for addr, entry in preserved_map.items()
+                if addr not in shard_set and not entry.get("cancelled", False)
+            ]
+            background_cleanups[index].extend(stale_preserved)
+            for addr in shards:
+                if addr in fresh_preserved_map:
+                    reservations.append(dict(fresh_preserved_map[addr]))
+                    continue
+                items = results_by_addr.get(addr)
                 item = items[index] if items is not None else {}
                 if item.get("ok"):
                     reservations.append({**item["result"], "addr": addr})
                 else:
                     error = fanout_error or RuntimeError(item["error"])
-                    reservations.append({"addr": addr, "reservation_id": ""})
+                    if items is not None and item.get("retryable", False):
+                        retryable_shards.append(addr)
+                    else:
+                        all_retryable = False
+                    entry: dict[str, Any] = {"addr": addr, "reservation_id": ""}
+                    if items is not None:
+                        # The shard explicitly rejected the reservation, so no
+                        # destination was allocated there and sending a
+                        # wildcard cancel could terminate an active transfer
+                        # sharing the same transfer_id.
+                        entry["cancelled"] = True
+                    reservations.append(entry)
             if error is None:
                 outcomes.append(reservations)
             else:
-                failure = _FanoutError(error, list(reservations))
+                error_cls = _RetryablePoolFullError if all_retryable else _FanoutError
+                outcomes.append(
+                    error_cls(
+                        error,
+                        list(reservations),
+                        retryable_shards=retryable_shards,
+                    )
+                )
+                pending_cleanups.append(
+                    (
+                        index,
+                        spec,
+                        reservations,
+                        error,
+                        all_retryable,
+                        retryable_shards,
+                    )
+                )
+
+        # Clean up follower (write=False) reservations before writer
+        # (write=True) reservations within the batch: same-batch followers
+        # detach cleanly via refresh=True without spurious failed events, while
+        # any external follower still attached to a writer properly receives a
+        # fail-fast event when that writer expires.
+        pending_cleanups.sort(
+            key=lambda entry: any(
+                shard.get("write", False) and not shard.get("cancelled", False)
+                for shard in entry[2]
+            )
+        )
+
+        # A retry requires confirmed rollback of its non-READY reservations.
+        # Bound that rollback by the retry budget. Terminal failures can hand
+        # off every shard immediately, including ones that returned an ID.
+        cleanup_deadline = time.monotonic() + self._reserve_retry_timeout_s
+        if deadline is not None:
+            cleanup_deadline = min(cleanup_deadline, deadline)
+
+        for (
+            index,
+            spec,
+            reservations,
+            error,
+            all_retryable,
+            retryable_shards,
+        ) in pending_cleanups:
+            if all_retryable and cleanup_deadline > time.monotonic():
+                to_refresh = [
+                    shard for shard in reservations if not shard.get("ready", False)
+                ]
                 try:
-                    self._retry_cancel_reservations(spec, reservations)
+                    self._retry_cancel_reservations(
+                        spec, to_refresh, refresh=True, deadline=cleanup_deadline
+                    )
+                    continue
                 except Exception as cleanup_error:
+                    failure = _FanoutError(
+                        error, reservations, retryable_shards=retryable_shards
+                    )
                     failure.__cause__ = cleanup_error
-                    logger.exception("Failed to release partial EC reservation batch")
-                outcomes.append(failure)
-        return outcomes
+                    outcomes[index] = failure
+                    logger.warning(
+                        "Could not roll back partial EC reservations for retry",
+                        exc_info=True,
+                    )
+            elif all_retryable:
+                outcomes[index] = _FanoutError(
+                    error, reservations, retryable_shards=retryable_shards
+                )
+
+            background_cleanups[index].extend(reservations)
+
+        return outcomes, background_cleanups
 
     @staticmethod
     def _reservation_batch_done(
@@ -767,6 +1312,11 @@ class ECMooncakeWorker:
                 [push.spec.mm_hash for push in pushes],
             )
             self._producer_pushes.settle_all(pushes)
+            if isinstance(exc, _FanoutError) and exc.retryable_shards:
+                for push in pushes:
+                    self._notify_failed_reserve(
+                        push.spec, str(exc), exc.retryable_shards
+                    )
             self._abandon_pushes(pushes)
         finally:
             if failure is not None:
@@ -986,14 +1536,22 @@ class ECMooncakeWorker:
                 self._cancel_orphaned_reservation,
             )
         self._control_executor.shutdown(wait=True)
+        aborted = self._producer_pushes.abort_retries(
+            RuntimeError("EC Mooncake worker is shutting down")
+        )
+        for record in aborted:
+            self._release_preserved_reservations(record)
         self._producer_pushes.submit_batches(
             self._io_executor, self._push_batch, wait=True
         )
         self._io_executor.shutdown(wait=True)
         if self._shard_pool is not None:
             self._shard_pool.shutdown(wait=True)
-        # Every producer-side thread that could hold a control socket is stopped.
+        # Close the control client before joining best-effort background
+        # cleanups so any cancel blocked on an unresponsive shard wakes up
+        # immediately instead of stalling shutdown for full control timeouts.
         self._control_client.close()
+        self._cleanup_executor.shutdown(wait=True)
         drained = True
         if self._control_server is not None:
             drained = self._reservations.wait_for_writers(

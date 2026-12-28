@@ -287,6 +287,9 @@ class ECMooncakeScheduler:
             try:
                 if not isinstance(data, dict):
                     raise TypeError("EC readiness event must be an object")
+                if data.get("failed"):
+                    self._accept_failed_event(data)
+                    continue
                 if not data.get("ready"):
                     continue
                 self._accept_ready_event(data)
@@ -296,6 +299,24 @@ class ECMooncakeScheduler:
                 logger.warning(
                     "Discarding a malformed EC readiness event.", exc_info=True
                 )
+
+    def _accept_failed_event(self, data: dict[str, Any]) -> None:
+        transfer_id = str(data["transfer_id"])
+        raw_mm_hash = data.get("mm_hash")
+        mm_hash = "" if raw_mm_hash is None else str(raw_mm_hash)
+        if not self._transfers.observe_failed(
+            transfer_id, time.monotonic(), mm_hash=mm_hash
+        ):
+            return
+        self._forget_shard_readiness(transfer_id)
+        error = data.get("error") or "consumer rejected or producer abandoned push"
+        logger.warning(
+            "EC Mooncake push failed for mm_hash=%s (transfer_id=%s): %s; "
+            "failing waiting requests with a retryable error.",
+            mm_hash or "<unknown>",
+            transfer_id,
+            error,
+        )
 
     def _accept_ready_event(self, data: dict[str, Any]) -> None:
         transfer_id = str(data["transfer_id"])

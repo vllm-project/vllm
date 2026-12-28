@@ -74,6 +74,10 @@ class ContiguousAllocator:
         self.tensor: torch.Tensor | None = None
         self._disabled = False
 
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
     def prepare(self, device: torch.device, transfer: MooncakeTransfer) -> None:
         if self.tensor is not None or self._disabled:
             return
@@ -357,6 +361,10 @@ class ConsumerMemoryPool:
         self._pending_frees: list[tuple[torch.Event, MemoryAllocation]] = []
         self._reclaimed: set[str] = set()
         self.lock = threading.RLock()
+
+    @property
+    def capacity(self) -> int:
+        return self._allocator.capacity
 
     @property
     def tensor(self) -> torch.Tensor | None:
