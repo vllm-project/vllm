@@ -177,6 +177,10 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Optional callback invoked immediately before `get_new_blocks` would
+        # evict a cached prefix block. Returning True consumes it for the rest
+        # of the step; returning False re-arms it for later allocations.
+        self.before_cached_eviction: Callable[[int], bool] | None = None
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -716,6 +720,16 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        if (
+            self.before_cached_eviction is not None
+            and num_blocks > 0
+            and self.get_num_uncached_free_blocks(num_blocks) < num_blocks
+        ):
+            callback = self.before_cached_eviction
+            self.before_cached_eviction = None
+            if not callback(num_blocks):
+                self.before_cached_eviction = callback
+
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
@@ -832,6 +846,26 @@ class BlockPool:
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
+
+    def protect_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> int:
+        """Refresh free cached blocks owned by this pool to the MRU tail in
+        O(1) per block without mutating reference counts or emitting events."""
+        if not self.enable_caching:
+            return 0
+        moved: list[KVCacheBlock] = []
+        for block in ordered_blocks:
+            if (
+                not block.is_null
+                and block.pool is self._weak_self
+                and block.ref_cnt == 0
+                and block.block_hash is not None
+                and block.prev_free_block is not None
+            ):
+                self.free_block_queue.remove(block)
+                moved.append(block)
+        if moved:
+            self.free_block_queue.append_n(moved)
+        return len(moved)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""

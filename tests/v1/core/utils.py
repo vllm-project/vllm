@@ -98,6 +98,7 @@ def create_scheduler(
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
     cache_aware_admission_threshold: float = 0.5,
+    waiting_queue_eviction_protect_window: int = 0,
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
@@ -176,6 +177,7 @@ def create_scheduler(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=enable_prefix_caching,
+        waiting_queue_eviction_protect_window=waiting_queue_eviction_protect_window,
     )
     kv_transfer_config = None
     if isinstance(use_kv_connector, MockKVConfig):

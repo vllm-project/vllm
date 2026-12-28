@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
     KVCacheBlockCopy,
+    get_block_hash,
     trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1001,6 +1002,113 @@ class KVCacheManager:
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+
+    def protect_waiting_prefix(self, request: Request) -> int:
+        """Refresh free cached prefix blocks needed by a waiting request to the
+        MRU tail of the free queue.
+
+        Performs a read-only prefix lookup (no refcount mutations or cache
+        events) and refreshes hit blocks in tail-first eviction order so
+        shallower prefix roots sit furthest from eviction.
+        """
+        if not self.prefix_cache_lookup_enabled(request):
+            return 0
+        max_len = request.get_max_cache_hit_length(None)
+        computed, _, _ = self.coordinator.find_longest_cache_hit(
+            request.block_hashes, max_len, request.num_tokens
+        )
+        if not any(computed):
+            return 0
+        ordered = self.coordinator.order_blocks_for_free(computed)
+        return self.block_pool.protect_blocks(ordered)
+
+    def protect_waiting_prefixes(self, requests: Iterable[Request]) -> int:
+        """Refresh free cached prefix blocks for `requests` in priority order.
+
+        Deduplicates equivalent prefix lookups in forward scheduling order
+        (retaining the earliest representative so higher-priority requests keep
+        stronger protection), then refreshes those representatives in reverse
+        order so the earliest waiting request sits furthest from eviction.
+        """
+        if not self.enable_caching or not self.block_pool.cached_block_hash_to_block:
+            return 0
+        hash_block_size = self.block_pool.hash_block_size
+        unique: dict[tuple[BlockHash, int, int, int], Request] = {}
+        for request in requests:
+            if not self.prefix_cache_lookup_enabled(request):
+                continue
+            max_len = request.get_max_cache_hit_length(None)
+            n = min(len(request.block_hashes), max_len // hash_block_size)
+            if n <= 0:
+                continue
+            key = (request.block_hashes[n - 1], n, max_len, request.num_tokens)
+            unique.setdefault(key, request)
+        moved = 0
+        for request in reversed(unique.values()):
+            moved += self.protect_waiting_prefix(request)
+        return moved
+
+    def _has_waiting_victim_overlap(
+        self,
+        num_blocks: int,
+        requests: Sequence[Request],
+    ) -> bool:
+        """Conservatively test whether any cached block among the next
+        `num_blocks` eviction victims could be referenced by `requests`."""
+        if not self.enable_caching:
+            return False
+        hash_block_size = self.block_pool.hash_block_size
+        candidates: list[tuple[int, BlockHash]] = []
+        for info in self.iter_free_block_hashes(num_blocks):
+            if info.block_hash is None:
+                continue
+            if (
+                info.secondary_hashes
+                or info.num_tokens is None
+                or info.num_tokens <= 0
+                or info.num_tokens % hash_block_size != 0
+            ):
+                return True
+            candidates.append(
+                (
+                    info.num_tokens // hash_block_size - 1,
+                    get_block_hash(info.block_hash),
+                )
+            )
+        if not candidates:
+            return False
+
+        for request in requests:
+            hashes = request.block_hashes
+            num_hashes = len(hashes)
+            for index, victim_hash in candidates:
+                if (
+                    index < num_hashes
+                    and hashes[index] == victim_hash
+                    and self.prefix_cache_lookup_enabled(request)
+                    and (index + 1) * hash_block_size
+                    <= request.get_max_cache_hit_length(None)
+                ):
+                    return True
+        return False
+
+    def protect_waiting_prefixes_for_eviction(
+        self,
+        num_blocks: int,
+        requests: Sequence[Request],
+    ) -> bool:
+        """Refresh waiting prefixes if the next `num_blocks` eviction victims
+        may overlap `requests`. Returns True iff protection ran."""
+        if (
+            not requests
+            or not self.enable_caching
+            or not self.block_pool.cached_block_hash_to_block
+        ):
+            return False
+        if not self._has_waiting_victim_overlap(num_blocks, requests):
+            return False
+        self.protect_waiting_prefixes(requests)
+        return True
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""

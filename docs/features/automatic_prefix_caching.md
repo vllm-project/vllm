@@ -12,6 +12,24 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Waiting-queue eviction protection
+
+When automatic prefix caching is enabled, allocations can evict cached prefix blocks that queued requests could reuse shortly afterward.
+
+Set `--waiting-queue-eviction-protect-window N` to preferentially retain cached prefixes needed by the first `N` requests in the waiting queue. The default is `0`, which disables protection.
+
+```bash
+vllm serve Qwen/Qwen3-8B \
+    --enable-prefix-caching \
+    --waiting-queue-eviction-protect-window 32
+```
+
+Protection supports FCFS and priority scheduling. It preserves the configured admission policy and does not pin blocks or reserve KV-cache capacity. Protected blocks remain available for eviction when needed. The window limits how many entries are inspected in the waiting queue. Requests that are currently ineligible for protection can still occupy positions in that window.
+
+This option can benefit overloaded multi-turn workloads where requests repeatedly lose cached prefixes while waiting. Choose the window based on observed queue depth and prefix reuse. Larger windows can increase scheduler CPU overhead, particularly with long, distinct prefixes or frequent eviction conflicts.
+
+Benchmark representative workloads with protection disabled and enabled, comparing prefix reuse, time to first token, throughput and inter-token latency.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
