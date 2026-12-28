@@ -268,13 +268,13 @@ kv_hints = KvHintsEnvelope(
 
 | Action | Payload | Effect |
 | --- | --- | --- |
-| `cpu.retain` | `lease_id`, optional `ttl_s` | When the request finishes, the CPU chunks it stored or reused join the lease, which expires `ttl_s` seconds later. A retain on a live lease adds the request's chunks and can extend the expiry, never shorten it. |
+| `cpu.retain` | `lease_id`, optional `ttl_s` | When the request finishes, all its complete chunks join the lease, which expires `ttl_s` seconds later. A chunk that the CPU tier does not hold at that time is retained when it is stored. A retain on a live lease adds the request's chunks and can extend the expiry, never shorten it. |
 | `cpu.release` | `lease_id` | Ends the lease when the request arrives, and cancels the retains of that lease that other unfinished requests carry. |
 | `cpu.invalidate` | `lease_id`, or `scope: "request"` | With `lease_id`, ends the lease like `cpu.release` and drops its chunks from the CPU tier. With `scope: "request"`, drops the chunks the request stores when it finishes. Either way a chunk that another live lease retains stays, and a chunk in use is dropped once its transfers finish. |
 
 - `lease_id` is a string of 1 to 256 characters. Without one, `cpu.retain` and `cpu.release` use the request's `session_id`, and are skipped when the request has none; `cpu.invalidate` needs it or `scope`.
 - `ttl_s` is a positive number of seconds, capped at 3600. When it is omitted or `null`, the lease gets `default_retention_ttl_s` from `kv_connector_extra_config` (300 by default).
-- `cpu.retain` covers only chunks that the tier holds when the request finishes. With a `store_threshold` of 2 or more, the tier does not store a chunk the first time a request brings it, so a retain on a session's first turn covers none of its new chunks: send `cpu.retain` with every turn.
+- `cpu.retain` never makes the tier store a chunk. With a `store_threshold` of 2 or more, the tier does not store a chunk the first time a request brings it, so the new chunks of a session's first turn are retained only from the next turn on, if it comes before the lease ends.
 - A lease ends when its TTL passes, on `cpu.release` or `cpu.invalidate`, or when the CPU cache is reset. The tier tracks up to 64,000 leases; a `cpu.retain` that would start another one is dropped.
 - An envelope whose `protocol_version` is not `0.1` is skipped, and so is a `cpu.*` action of another type, or one whose `action_version` major is not `1`, whose `action_id` repeats an earlier one in the envelope, or whose `lease_id`, `scope` or `ttl_s` is invalid. `vllm:kv_offload_hint_actions` counts each action by outcome (see [KV hint action metrics](#kv-hint-action-metrics)).
 
@@ -310,8 +310,8 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 
 | Outcome | Meaning |
 | --- | --- |
-| `applied` | The action covered the key: a retain's lease holds it, or an invalidate drops it now or once its transfers finish. |
-| `not_cached` | The chunk is absent or already invalidated. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
+| `applied` | The action covered the key: a retain's lease retains its chunk, or an invalidate drops it now or once its transfers finish. |
+| `not_cached` | The chunk is absent or already invalidated. A retain's lease still holds an absent chunk, and retains it if it is stored in time. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
 

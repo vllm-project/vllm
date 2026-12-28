@@ -1380,7 +1380,11 @@ class TestTieringOffloadingManager:
         """The manager forwards a report, and storing or committing the keys
         does not repeat it."""
         calls = []
-        tiers = (self.secondary_tier1, self.secondary_tier2)
+        tiers = (
+            self.manager.primary_tier,
+            self.secondary_tier1,
+            self.secondary_tier2,
+        )
         for tier in tiers:
             monkeypatch.setattr(
                 tier,

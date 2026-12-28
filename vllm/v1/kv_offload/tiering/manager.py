@@ -2101,6 +2101,7 @@ class TieringOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
+        self.primary_tier.on_request_keys(keys, positions, req_context)
         for tier in self.secondary_tiers:
             tier.on_request_keys(keys, positions, req_context)
 

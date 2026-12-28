@@ -756,19 +756,30 @@ class CPUOffloadingManager(OffloadingManager):
         return removed_keys
 
     @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        self._retention.on_request_keys(req_context, keys)
+
+    @override
     def on_request_finished(self, req_context: ReqContext) -> None:
         # A commit that never reached prepare_load (an abort, say) is released
         # here.
         self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
-            self._retention.on_request_finished(req_context, ())
+            self._retention.on_request_finished(req_context, frozenset())
             return
         stored_chunks = state.stored_chunks
-        # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
-        outcomes = self._retention.on_request_finished(req_context, keys)
+        outcomes = self._retention.on_request_finished(
+            req_context,
+            state.seen_keys,
+            dropped_keys=None if stored_chunks is None else stored_chunks.keys(),
+        )
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
         if stored_chunks:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
