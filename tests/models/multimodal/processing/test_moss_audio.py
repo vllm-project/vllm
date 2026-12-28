@@ -149,22 +149,11 @@ class _FakeAudioEncoder:
 
 
 def _patch_tensor_parallel_for_linear_layers(monkeypatch, tp_size=1, tp_rank=0):
-    import vllm.model_executor.layers.linear as linear_layers
-    import vllm.model_executor.models.moss_audio as moss_audio_module
-    import vllm.model_executor.parameter as parameter_module
-
-    for module in (moss_audio_module, linear_layers, parameter_module):
-        monkeypatch.setattr(
-            module, "get_tensor_model_parallel_world_size", lambda: tp_size
-        )
     monkeypatch.setattr(
-        linear_layers, "get_tensor_model_parallel_rank", lambda: tp_rank
-    )
-    monkeypatch.setattr(
-        parameter_module, "get_tensor_model_parallel_rank", lambda: tp_rank
-    )
-    monkeypatch.setattr(
-        linear_layers, "tensor_model_parallel_all_reduce", lambda tensor: tensor
+        "vllm.distributed.parallel_state._TP",
+        SimpleNamespace(
+            world_size=tp_size, rank_in_group=tp_rank, all_reduce=lambda tensor: tensor
+        ),
     )
 
 

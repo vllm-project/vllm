@@ -985,8 +985,8 @@ def test_kda_online_loading_releases_sources_and_zeros_padding(
     from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     monkeypatch.setattr(
-        "vllm.distributed.parallel_state.get_tp_group",
-        lambda: SimpleNamespace(world_size=8, rank_in_group=tp_rank),
+        "vllm.distributed.parallel_state._TP",
+        SimpleNamespace(world_size=8, rank_in_group=tp_rank),
     )
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.float32)
     config = KimiLinearConfig(

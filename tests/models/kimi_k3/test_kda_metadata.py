@@ -1060,15 +1060,11 @@ def test_cudagraph_capture_batch_stays_decode_only():
     reason="Kimi-K3 NVIDIA KDA layer runs on CUDA and XPU",
 )
 def test_recoverssm_layer_keeps_records_outside_kv_cache(
-    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+    dist_init, default_vllm_config
 ):
     """A RecoverSSM KDA layer stores the stock conv and SSM state in its Mamba
     pages and its verify records in a buffer with one row per schedulable
     request."""
-    monkeypatch.setattr(
-        "vllm.distributed.parallel_state.get_tp_group",
-        lambda: SimpleNamespace(world_size=1, rank_in_group=0),
-    )
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
     default_vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
     default_vllm_config.scheduler_config.max_num_seqs = 5

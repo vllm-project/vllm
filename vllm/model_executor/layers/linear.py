@@ -15,10 +15,10 @@ from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     get_tp_group_override,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -1742,17 +1742,9 @@ class RowParallelLinear(LinearBase):
         disable_tp: bool = False,
         parallel_group: ParallelGroup | None = None,
     ):
-        tp = None if disable_tp else get_tp_group_override(parallel_group)
-        self.tp_size = (
-            1
-            if disable_tp
-            else (tp.world_size if tp else get_tensor_model_parallel_world_size())
-        )
-        self.tp_rank = (
-            0
-            if disable_tp
-            else (tp.rank_in_group if tp else get_tensor_model_parallel_rank())
-        )
+        tp = None if disable_tp else get_tp_group(parallel_group)
+        self.tp_size = tp.world_size if tp is not None else 1
+        self.tp_rank = tp.rank_in_group if tp is not None else 0
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1866,11 +1858,8 @@ class RowParallelLinear(LinearBase):
         output_parallel = apply_flattened(apply, input_parallel)
 
         if self.reduce_results and self.tp_size > 1:
-            output = (
-                self.tp_group.all_reduce(output_parallel)
-                if self.tp_group is not None
-                else tensor_model_parallel_all_reduce(output_parallel)
-            )
+            assert self.tp_group is not None
+            output = self.tp_group.all_reduce(output_parallel)
         else:
             output = output_parallel
 

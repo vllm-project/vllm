@@ -17,8 +17,6 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
-from vllm.model_executor import parameter
-from vllm.model_executor.layers import linear
 from vllm.models.glm5next.common import model as glm_model
 
 HIDDEN, INTERMEDIATE, TP_SIZE = 8, 16, 2
@@ -36,13 +34,11 @@ def _fake_tensor_parallel_world(monkeypatch) -> None:
     def _forbidden_all_reduce(*args, **kwargs):
         raise AssertionError("tensor-parallel all-reduce on a sequence-parallel shard")
 
-    for module in (linear, parameter):
-        monkeypatch.setattr(
-            module, "get_tensor_model_parallel_world_size", lambda: TP_SIZE
-        )
-        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
     monkeypatch.setattr(
-        linear, "tensor_model_parallel_all_reduce", _forbidden_all_reduce
+        "vllm.distributed.parallel_state._TP",
+        SimpleNamespace(
+            world_size=TP_SIZE, rank_in_group=1, all_reduce=_forbidden_all_reduce
+        ),
     )
 
 
@@ -61,7 +57,10 @@ def _assert_runs_locally_on_shard(mlp: glm_model.Glm5NextMLP) -> None:
     for param in mlp.parameters():
         param.data.normal_()
     shard = torch.randn(3, HIDDEN, device=device)
-    torch.testing.assert_close(mlp(shard), _reference_mlp(mlp, shard))
+    expected = _reference_mlp(mlp, shard)
+    for proj in (mlp.gate_up_proj, mlp.down_proj):
+        proj.quant_method.process_weights_after_loading(proj)
+    torch.testing.assert_close(mlp(shard), expected)
 
 
 def test_dense_mlp_runs_locally_on_the_sequence_parallel_shard(

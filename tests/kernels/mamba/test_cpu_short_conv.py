@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -18,31 +17,8 @@ if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
 
 
-@pytest.fixture(autouse=True)
-def mock_dist():
-    with (
-        patch(
-            "vllm.model_executor.layers.linear.get_tensor_model_parallel_rank",
-            return_value=0,
-        ),
-        patch(
-            "vllm.model_executor.layers.linear.get_tensor_model_parallel_world_size",
-            return_value=1,
-        ),
-        patch(
-            "vllm.distributed.parallel_state.model_parallel_is_initialized",
-            return_value=True,
-        ),
-        patch(
-            "vllm.distributed.parallel_state.get_tp_group",
-            return_value=MagicMock(rank_in_group=0),
-        ),
-    ):
-        yield
-
-
 @pytest.fixture
-def vllm_config():
+def vllm_config(dist_init):
     # ShortConv only needs compilation_config from the current vLLM config, so a
     # minimal config (model_config=None) avoids mocking ModelConfig and the
     # associated VllmConfig validation churn.

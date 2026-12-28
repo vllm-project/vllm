@@ -1769,13 +1769,12 @@ def test_merged_linear_is_sharded_only_if_its_consumer_is(
     made rowwise, or if the plan shards what consumes it. Otherwise its consumer may
     not expect a sharded input, e.g. if the trace stops before it, so it is
     replicated."""
-    from vllm.model_executor import parameter
-    from vllm.model_executor.layers import linear
     from vllm.model_executor.layers.linear import ColumnParallelLinear
 
-    for mod in (linear, parameter):
-        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
-        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state._TP",
+        SimpleNamespace(world_size=2, rank_in_group=0),
+    )
     module = cls()
     fuser = get_fuser(module, fuser_cls)
     assert fuser is not None

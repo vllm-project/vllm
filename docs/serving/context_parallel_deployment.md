@@ -157,7 +157,9 @@ Each group inherits the settings it shares with its parent. An explicit size on 
 
 `-pcp.attention` splits the model's TP ranks, so `tp.attention × pcp.attention = tp`. Setting either one also sets the other.
 
-With model-wide PCP, hybrid models run recurrent layers on the complete query in causal order. Their heads are split across all TP × PCP ranks in each pipeline stage. For GLM-5.3-Flash, `-tp 2 -pcp 4` therefore defaults to `-tp.mamba 8 -pcp.mamba 1`. Explicit sizes must match this layout. Kpool supports this mode on CUDA with DCP disabled.
+In supported hybrid models, Mamba and linear attention layers use tensor parallelism (TP) instead of context parallelism (CP). Each rank processes the full query in causal order for its share of the heads.
+
+When `PCP > 1` and neither Mamba flag is set, vLLM automatically sets `tp.mamba = TP × PCP` and `pcp.mamba = 1`. If you set either flag, vLLM fills in the other and rejects any size that differs from this layout. For example, with GLM-5.3-Flash and `-tp 2 -pcp 4`, the only valid sizes are `-tp.mamba 8 -pcp.mamba 1`. Kpool supports this mode on CUDA with DCP disabled.
 
 Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override, or logs a warning with pipeline parallelism. A backend that cannot split a step by token, or gains nothing from it, ignores `-pcp.attention`.
 

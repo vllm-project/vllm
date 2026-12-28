@@ -36,9 +36,11 @@ from vllm.config.load import (
     LoadConfig,
 )
 from vllm.distributed import (
+    GroupCoordinator,
     get_node_count,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     get_world_group,
     in_single_pp_stage,
     model_parallel_is_initialized,
@@ -1689,15 +1691,14 @@ def make_attention_sink(
 
 
 def sharded_weight_loader(
-    shard_axis: int, *, tp_rank: int | None = None
+    shard_axis: int, *, tp_group: GroupCoordinator | None = None
 ) -> LoaderFunction:
     """Create a weight loader that shards the weights along the given axis"""
 
     def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        rank = get_tensor_model_parallel_rank() if tp_rank is None else tp_rank
-
+        tp = tp_group or get_tp_group()
         shard_size = param.data.shape[shard_axis]
-        start_idx = rank * shard_size
+        start_idx = tp.rank_in_group * shard_size
         loaded_weight = loaded_weight.narrow(shard_axis, start_idx, shard_size)
 
         return default_weight_loader(param, loaded_weight)

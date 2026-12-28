@@ -510,7 +510,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
-        if tp := get_tp_group_override(self.parallel_group):
+        tp = get_tp_group_override(self.parallel_group)
+        if tp is not None:
             self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
             self.pcp_size = (
                 get_pcp_group().world_size
@@ -571,7 +572,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         set_weight_attrs(
             self.dt_bias,
-            {"weight_loader": sharded_weight_loader(0, tp_rank=self.tp_rank)},
+            {"weight_loader": sharded_weight_loader(0, tp_group=tp)},
         )
 
         self.conv1d = _fused_qkv_conv1d(
@@ -585,7 +586,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(
             torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32)
         )
-        a_log_loader = sharded_weight_loader(2, tp_rank=self.tp_rank)
+        a_log_loader = sharded_weight_loader(2, tp_group=tp)
 
         self.g_b_proj = ColumnParallelLinear(
             self.head_dim,
