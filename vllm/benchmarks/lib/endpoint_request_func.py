@@ -36,11 +36,12 @@ class StreamedResponseHandler:
         chunk_str = self._decoder.decode(chunk_bytes)
         self.buffer += chunk_str
 
+        # Split once so a read with many events doesn't copy the remaining
+        # buffer after every separator. The last part may be incomplete.
+        parts = self.buffer.split("\n\n")
+        self.buffer = parts.pop()
         messages = []
-
-        # Split by double newlines (SSE message separator)
-        while "\n\n" in self.buffer:
-            message, self.buffer = self.buffer.split("\n\n", 1)
+        for message in parts:
             message = message.strip()
             if message:
                 messages.append(message)
