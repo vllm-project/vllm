@@ -3834,7 +3834,7 @@ class Scheduler(SchedulerInterface):
             return True
         if self.connector is None:
             return False
-        if self._paused_with_kv_cache:
+        if self._pause_state != PauseState.UNPAUSED and not self._drain_kv_loads:
             # KV held for a remote read may outlive the pause.
             return any(
                 r.is_finished()
@@ -3877,10 +3877,6 @@ class Scheduler(SchedulerInterface):
             )
             for r in self.running
         )
-
-    @property
-    def _paused_with_kv_cache(self) -> bool:
-        return self._pause_state != PauseState.UNPAUSED and not self._drain_kv_loads
 
     def should_schedule(self) -> bool:
         return self._idle_step is None and self.has_requests()
