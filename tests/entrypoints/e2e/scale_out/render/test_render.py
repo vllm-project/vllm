@@ -793,42 +793,58 @@ async def test_messages_render_error_invalid_model(client):
     assert "error" in data
 
 
+async def _render_gemma4_tool(client, properties, defs):
+    template = Path(__file__).parents[5] / "examples/tool_chat_template_gemma4.jinja"
+    params = {"type": "object", "properties": properties, "$defs": defs}
+    response = await client.post(
+        "/v1/chat/completions/render",
+        json={
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "Ship"}],
+            "chat_template": template.read_text(),
+            "tool_choice": "none",
+            "tools": [
+                {"type": "function", "function": {"name": "ship", "parameters": params}}
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["token_ids"]
+
+
 @pytest.mark.asyncio
 async def test_gemma4_render_local_tool_refs(client):
-    template = Path(__file__).parents[5] / "examples/tool_chat_template_gemma4.jinja"
     address = {
         "type": "object",
         "properties": {"zip": {"type": "string"}},
         "required": ["zip"],
     }
 
-    async def render(schema):
-        params = {
-            "$defs": {"Address": address},
-            "type": "object",
-            "properties": {"from": schema, "to": {"type": "array", "items": schema}},
-        }
-        response = await client.post(
-            "/v1/chat/completions/render",
-            json={
-                "model": MODEL_NAME,
-                "messages": [{"role": "user", "content": "Ship"}],
-                "chat_template": template.read_text(),
-                "tool_choice": "none",
-                "tools": [
-                    {
-                        "type": "function",
-                        "function": {"name": "ship", "parameters": params},
-                    }
-                ],
-            },
-        )
-        assert response.status_code == 200, response.text
-        return response.json()["token_ids"]
+    def properties(schema):
+        return {"from": schema, "to": {"type": "array", "items": schema}}
 
-    expected = await render(address)
+    defs = {"Address": address}
+    expected = await _render_gemma4_tool(client, properties(address), defs)
     assert "zip" in get_tokenizer(MODEL_NAME).decode(expected)
-    assert await render({"$ref": "#/$defs/Address"}) == expected
+    refs = properties({"$ref": "#/$defs/Address"})
+    assert await _render_gemma4_tool(client, refs, defs) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", ["https://example.invalid/schema", "file:///schema"])
+async def test_gemma4_render_external_tool_refs(client, uri):
+    address = {"$ref": f"{uri}#/$defs/Address"}
+    defs = {"Address": {"type": "string"}}
+    ids = await _render_gemma4_tool(client, {"address": address}, defs)
+    assert 'address:{type:<|"|><|"|>}' in get_tokenizer(MODEL_NAME).decode(ids)
+
+
+@pytest.mark.asyncio
+async def test_gemma4_render_recursive_tool_ref(client):
+    ref = {"$ref": "#/$defs/Node"}
+    node = {"type": "object", "properties": {"child": ref}}
+    ids = await _render_gemma4_tool(client, {"root": ref}, {"Node": node})
+    assert get_tokenizer(MODEL_NAME).decode(ids).count("child:") == 1
 
 
 @pytest.mark.asyncio
