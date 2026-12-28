@@ -1018,6 +1018,33 @@ def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int, caplog_
     assert f"`{layer_type}` layers as full attention" in caplog_vllm.text
 
 
+def test_gate_merged_with_the_queries_is_no_head(dist_init, default_vllm_config):
+    """MiniCPM5 merges a gate with its queries, so `-tp.q_proj` can't use that layer."""
+    attn, kwargs = nn.Module(), {}
+    attn.qkv_proj = QKVParallelLinear(64, 16, 4 + 4, 2, bias=False)
+    arch_config = SimpleNamespace(head_size=16, total_num_attention_heads=4)
+    model = SimpleNamespace(
+        text_config=SimpleNamespace(),
+        model_config=SimpleNamespace(
+            model_arch_config=[arch_config],
+            get_num_attention_heads=lambda *_: 2,
+            get_num_kv_heads=lambda *_: 1,
+        ),
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
+        tp_group=SimpleNamespace(world_size=2),
+        attention_fusers={
+            0: ("attn", SimpleNamespace(scale=lambda _: 1.0, sinks=lambda _: None))
+        },
+        get_submodule=lambda _: attn,
+        _get_attn_cls=lambda: kwargs.update,
+        _pp_indices=lambda: (0, 1),
+    )
+    Base._create_attention_instances(model)
+    assert "num_output_heads" not in kwargs
+
+
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
 def test_attention_scale_is_the_declared_one(model_type: str):
     """The scale comes off the module, not from the `head_size**-0.5` default.
