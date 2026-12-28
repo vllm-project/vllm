@@ -286,6 +286,23 @@ curl -X POST http://localhost:8000/v1/load_lora_adapter \
 }'
 ```
 
+Prefix-cache keys include the adapter name and path, not its weights. When new weights are loaded under the same name and path, also set `lora_version` to a new value, such as the training step, so that later requests do not reuse KV computed with the old weights. With `enable_tower_connector_lora`, this also applies to cached multimodal encoder outputs:
+
+```bash
+curl -X POST http://localhost:8000/v1/load_lora_adapter \
+-H "Content-Type: application/json" \
+-d '{
+    "lora_name": "my-adapter",
+    "lora_path": "/path/to/adapter",
+    "load_inplace": true,
+    "lora_version": "step-42"
+}'
+```
+
+Generation requests still select the adapter by name only. Offline, set `lora_version` on the `LoRARequest` passed to both `add_lora` and later generation requests.
+
+Finish or abort the adapter's in-flight requests before replacing its weights: `lora_version` does not recompute their KV. The SageMaker `/adapters` endpoint does not support `lora_version`.
+
 ## New format for `--lora-modules`
 
 In the previous version, users would provide LoRA modules via the following format, either as a key-value pair or in JSON format. For example:
