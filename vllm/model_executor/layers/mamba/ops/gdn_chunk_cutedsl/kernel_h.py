@@ -182,10 +182,13 @@ class Sm100ChunkHKernel:
         h0_mbar = smem.allocate_array(Int64, 1)
         taddr = smem.allocate(Int32, 4)
 
-        wh_tmem = 0
-        vk_tmem = wh_tmem + BT
-        h_tmem_base = vk_tmem + K_dim
-        v_tmem_base = h_tmem_base + K_dim // 2
+        TMEM_ALLOC_BAR = 3
+        TMEM_COLS = 512
+
+        wh_tmem_off = 0
+        vk_tmem_off = wh_tmem_off + BT
+        h_tmem_off = vk_tmem_off + K_dim
+        v_tmem_off = h_tmem_off + K_dim // 2
 
         if warp_id == 0:
             with cute.arch.elect_one():
@@ -270,7 +273,14 @@ class Sm100ChunkHKernel:
 
         elif warp_id == 8:
             # MMA warp
-            _tcgen05.alloc(taddr)
+            _tcgen05.alloc(taddr, TMEM_COLS)
+            cute.arch.relinquish_tmem_alloc_permit()
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            wh_tmem = tmem_base + wh_tmem_off
+            vk_tmem = tmem_base + vk_tmem_off
+            h_tmem_base = tmem_base + h_tmem_off
+            v_tmem_base = tmem_base + v_tmem_off
             stage_id = 0
             parity = 0
 
@@ -352,8 +362,16 @@ class Sm100ChunkHKernel:
                 if stage_id == 0:
                     parity ^= 1
 
+            # Wait for H and V warps to finish all TMEM accesses before freeing.
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            _tcgen05.dealloc(tmem_base, TMEM_COLS)
+
         elif warp_id >= 4:
             # H warps
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            vk_tmem = tmem_base + vk_tmem_off
+            h_tmem_base = tmem_base + h_tmem_off
             tid_ = tid % 128
             warp_id_ = warp_id % 4
             chunk_offset = chunk_offsets[seq_id]
@@ -490,6 +508,7 @@ class Sm100ChunkHKernel:
                     for j in cutlass.range(32, vectorize=True):
                         h_f32[j] *= h_scale
                     _tcgen05.st(warp_id_ * 32, vk_tmem + i * 32, "32x32b", 32, h_f32)
+                _tcgen05.wait_ld()
                 _tcgen05.wait_st()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(vk_in_mbar + stage_id)
@@ -526,18 +545,22 @@ class Sm100ChunkHKernel:
                     sH0_dst = cute.local_tile(sH0[tid_, None], (32,), (i,))
                     cute.copy(cp_16B, h_bf16, sH0_dst)
 
-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
+            _tcgen05.wait_ld()
+            fence_before_tma_store()
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
 
             if warp_id_ == 0:
                 ht_dst = HT_tma.tma_tensor[seq_id, head_id, None, None]
                 simple_tma_copy(HT_tma.atom, sH0, ht_dst)
                 with cute.arch.elect_one():
                     cute.arch.cp_async_bulk_commit_group()
-            if warp_id_ == 1:
-                _tcgen05.dealloc()
 
         else:
             # V warps
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
+            tmem_base = taddr[0]
+            wh_tmem = tmem_base + wh_tmem_off
+            v_tmem_base = tmem_base + v_tmem_off
             stage_id = 0
             parity = 0
 
@@ -643,6 +666,7 @@ class Sm100ChunkHKernel:
                     _tcgen05.st(
                         warp_id * 32 + 16, tcol, "16x128b", 1, v_scaled_bf16[None, 1]
                     )
+                _tcgen05.wait_ld()
                 _tcgen05.wait_st()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(vk_in_mbar + stage_id)
@@ -659,6 +683,8 @@ class Sm100ChunkHKernel:
                 stage_id = (stage_id + 1) % num_stages
                 if stage_id == 0:
                     parity ^= 1
+
+            cute.arch.barrier(barrier_id=TMEM_ALLOC_BAR, number_of_threads=9 * 32)
 
     @cache
     @staticmethod

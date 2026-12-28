@@ -1287,6 +1287,7 @@ class MockMLAAttentionLayer(MLAAttention):
     def __init__(
         self,
         impl: MLAAttentionImpl,
+        kv_cache_dtype: str,
         num_heads: int,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
@@ -1299,6 +1300,7 @@ class MockMLAAttentionLayer(MLAAttention):
     ):
         torch.nn.Module.__init__(self)
         self.impl = impl
+        self.kv_cache_dtype = kv_cache_dtype
         self.num_heads = num_heads
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -1508,6 +1510,7 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
     with set_current_vllm_config(default_vllm_config):
         layer = MockMLAAttentionLayer(
             impl=impl,
+            kv_cache_dtype=impl.kv_cache_dtype,
             num_heads=num_heads,
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,
@@ -2138,6 +2141,7 @@ def run_attention_backend(
         # Create mock MLA layer
         mock_layer = MockMLAAttentionLayer(
             impl=impl,
+            kv_cache_dtype=kv_cache_dtype,
             num_heads=num_heads,
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,

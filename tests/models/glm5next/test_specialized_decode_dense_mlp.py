@@ -21,6 +21,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True, params=[4, 8], ids=["tp4", "tp8"])
+def _shard(request, monkeypatch):
+    monkeypatch.setattr(request.module, "INTER", 12288 // request.param)
+
+
 def _dequant(w, e):
     s = (e.double() - 127).exp2()
     return w.double() * s.repeat_interleave(128, 0).repeat_interleave(128, 1)
@@ -69,6 +74,7 @@ def _run(tokens, ue8m0):
     dense = DenseMlp(
         w13, _packed(e13, 2 * INTER), w2, _packed(e2, HIDDEN), LIMIT, ue8m0
     )
+    assert dense.supports(tokens)
     x = torch.randn(tokens, HIDDEN, generator=g, device="cuda").bfloat16()
     x[:, :128] = 0  # an all-zero group takes the 1e-10 amax floor
     return dense(x), (x, w13, e13, w2, e2, ue8m0)
