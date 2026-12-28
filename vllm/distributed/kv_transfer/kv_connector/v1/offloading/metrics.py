@@ -27,8 +27,8 @@ logger = init_logger(__name__)
 
 KV_OFFLOAD_CONFIG_INFO = "vllm:kv_offload_config_info"
 
-# Top-level key of the config info in the serialized stats dict. Absent until
-# set_info() is called.
+# Top-level key of the config info in the serialized stats dict. Absent from a
+# payload that carries no info.
 INFO_KEY = "info"
 
 _INFO_METRIC_HELP = (
@@ -217,8 +217,9 @@ class OffloadingConnectorStats(OffloadingStats, KVConnectorStats):
         stats for the last time interval.
         """
         return_dict: dict[str, int | float] = {}
-        for key, label_value_map in self._values.items():
-            type_str = self._types.get(key)
+        types, values = self.metric_sections()
+        for key, label_value_map in values.items():
+            type_str = types.get(key)
             if type_str is None:
                 raise AssertionError(f"Unknown offloading stats key: {key}")
             for labelvalues, value in label_value_map.items():

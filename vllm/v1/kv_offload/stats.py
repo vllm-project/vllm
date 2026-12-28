@@ -15,7 +15,10 @@ class MetricType:
 
 
 class StatsKey:
-    """Top-level keys in the serialized stats dict."""
+    """Top-level keys in the serialized stats dict.
+
+    The offloading connector adds its own top-level `info` key.
+    """
 
     # Maps metric name -> MetricType value
     TYPES = "types"
@@ -64,7 +67,7 @@ class OffloadingStats:
     def _values(self) -> dict[str, Any]:
         return self.data[StatsKey.DATA]
 
-    def metric_sections(self) -> tuple[dict[str, Any], ...]:
+    def metric_sections(self) -> tuple[dict[str, str], dict[str, Any]]:
         """Return the type section and the value section, in that order.
 
         A manager that accesses its own metrics walks these sections. Each one
