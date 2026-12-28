@@ -14,7 +14,6 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.amd import (
     model as _qwen4_exp_model,  # noqa: F401
 )
-from vllm.models.qwen4_exp.amd import ple_layer as ple_layer_module
 from vllm.models.qwen4_exp.amd import qsa_indexer
 from vllm.models.qwen4_exp.amd.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.amd.ops.qsa_prepare import (
@@ -28,6 +27,7 @@ from vllm.models.qwen4_exp.amd.qsa_indexer import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
 
 pytestmark = pytest.mark.skipif(
@@ -39,29 +39,6 @@ requires_qsa_kernels = pytest.mark.skipif(
     not HAS_TRITON,
     reason="AMD QSA kernels require Triton",
 )
-
-
-def test_ple_ngram_embedding_custom_op_uses_resident_weight(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    layer_name = "model.layers.0.ple"
-    layer = ple_layer_module.Qwen4ExpPLELayer.__new__(ple_layer_module.Qwen4ExpPLELayer)
-    torch.nn.Module.__init__(layer)
-    layer.ple_embedding = torch.nn.Module()
-    layer.ple_embedding.ngram_embedding = torch.nn.Embedding(8, 3)
-    context = SimpleNamespace(no_compile_layers={layer_name: layer})
-    monkeypatch.setattr(ple_layer_module, "get_forward_context", lambda: context)
-
-    ngram_ids = torch.tensor([[0, 1], [2, 3]])
-    output = torch.empty(2, 6)
-    ple_layer_module.qwen4_exp_amd_ple_ngram_embedding(
-        ngram_ids,
-        output,
-        layer_name,
-    )
-
-    expected = layer.ple_embedding.ngram_embedding(ngram_ids).flatten(-2)
-    torch.testing.assert_close(output, expected)
 
 
 def _qsa_sparse_paged_attention_reference(
@@ -764,31 +741,74 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
         assert not top_block_selected(actual[0])
 
 
+@pytest.mark.parametrize(
+    "cdna_version,num_cus,base_programs,expected",
+    [
+        # MI350P: one (block_n, splits, warps) per program band.
+        (4, 128, 15, None),
+        (4, 128, 16, (128, 16, 2)),
+        (4, 128, 24, (32, 16, 4)),
+        (4, 128, 47, (64, 16, 1)),
+        (4, 128, 64, (64, 8, 1)),
+        (4, 128, 383, (32, 4, 1)),
+        (4, 128, 384, (128, 1, 1)),
+        (4, 128, 544, None),
+        (4, 128, 768, (128, 2, 1)),
+        (4, 128, 1 << 20, (128, 1, 1)),
+        (4, 80, 64, (64, 8, 1)),
+        # MI355X and gfx942 keep the shared FP8 rule.
+        (4, 256, 64, None),
+        (3, 128, 64, None),
+        (3, 304, 64, None),
+    ],
+)
+def test_qsa_fp8_few_cus_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    cdna_version: int,
+    num_cus: int,
+    base_programs: int,
+    expected: tuple[int, int, int] | None,
+) -> None:
+    monkeypatch.setattr(qsa_ops, "num_compute_units", lambda: num_cus)
+    assert qsa_ops._fp8_few_cus_profile(base_programs, cdna_version) == expected
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize("cdna_version", [3, 4])
-@pytest.mark.parametrize("kv_dtype", ["bf16", "fp16", "fp8"])
+# FP8 on 128-CU CDNA4 takes the MI350P launch table, at 256 CUs the shared rule.
 @pytest.mark.parametrize(
-    "num_rows,num_query_heads,num_kv_heads,page_size",
+    "kv_dtype,num_cus", [("bf16", 256), ("fp16", 256), ("fp8", 128), ("fp8", 256)]
+)
+@pytest.mark.parametrize(
+    "num_rows,num_query_heads,num_kv_heads,page_size,first_chunk",
     [
         # Ids give programs (rows x KV heads). BF16 on CDNA3/4 pads the head
         # group to 16 rows. From 32 programs it takes its splits from the
         # program count (on CDNA4, up to 128 programs use more splits and
         # four warps), and from 2048 programs one split writes the output
-        # directly. FP8 keeps the shared profiles; past 512 programs it uses
-        # one warp.
-        pytest.param(1, 24, 2, 1792, id="tp1_p2"),
-        pytest.param(257, 24, 2, 1792, id="tp1_p514"),
-        pytest.param(16, 12, 1, 1792, id="tp2_p16"),
-        pytest.param(513, 12, 1, 1792, id="tp2_p513"),
-        pytest.param(8, 6, 1, 1024, id="tp4_p8"),
-        pytest.param(32, 6, 1, 1024, id="tp4_p32"),
-        pytest.param(128, 6, 1, 1024, id="tp4_p128"),
-        pytest.param(129, 6, 1, 1024, id="tp4_p129"),
-        pytest.param(257, 6, 1, 1024, id="tp4_p257"),
-        pytest.param(513, 6, 1, 1024, id="tp4_p513"),
-        pytest.param(2048, 6, 1, 1024, id="tp4_p2048"),
-        pytest.param(1, 3, 1, 1024, id="tp8_p1"),
-        pytest.param(513, 3, 1, 1024, id="tp8_p513"),
+        # directly. FP8 pads the same way and runs FP8 dots: 32-wide tiles
+        # under 32 programs, then 64-wide on CDNA3, and on CDNA4 32-wide up
+        # to 128 programs and 64-wide past them. CDNA3 widens K/V instead for
+        # a full head group under 32 programs (tp1_p2, tp2_p16).
+        pytest.param(1, 24, 2, 1792, False, id="tp1_p2"),
+        pytest.param(257, 24, 2, 1792, False, id="tp1_p514"),
+        pytest.param(16, 12, 1, 1792, False, id="tp2_p16"),
+        pytest.param(513, 12, 1, 1792, False, id="tp2_p513"),
+        pytest.param(8, 6, 1, 1024, False, id="tp4_p8"),
+        pytest.param(32, 6, 1, 1024, False, id="tp4_p32"),
+        pytest.param(128, 6, 1, 1024, False, id="tp4_p128"),
+        pytest.param(129, 6, 1, 1024, False, id="tp4_p129"),
+        pytest.param(257, 6, 1, 1024, False, id="tp4_p257"),
+        pytest.param(513, 6, 1, 1024, False, id="tp4_p513"),
+        pytest.param(2048, 6, 1, 1024, False, id="tp4_p2048"),
+        pytest.param(1, 3, 1, 1024, False, id="tp8_p1"),
+        pytest.param(513, 3, 1, 1024, False, id="tp8_p513"),
+        # A first prefill chunk: positions start at 0, so a row selects fewer
+        # tokens than the selection width and -1 pads the rest. The kernel
+        # stops at the last valid index, in split-K and in one-split launches.
+        pytest.param(8, 16, 2, 1792, True, id="tp1_p16_first_chunk"),
+        pytest.param(300, 16, 2, 1792, True, id="tp1_p600_first_chunk"),
+        pytest.param(2100, 8, 1, 1024, True, id="tp2_p2100_first_chunk"),
     ],
 )
 def test_qsa_sparse_paged_attention_matches_reference(
@@ -798,10 +818,14 @@ def test_qsa_sparse_paged_attention_matches_reference(
     num_query_heads: int,
     num_kv_heads: int,
     page_size: int,
+    first_chunk: bool,
     kv_dtype: str,
+    num_cus: int,
+    query_gain: float = 1.0,
 ) -> None:
     # Every CDNA version's launch profile runs on any ROCm GPU.
     monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(qsa_ops, "num_compute_units", lambda: num_cus)
     torch.manual_seed(2)
     head_dim = 256
     num_requests = 2
@@ -812,7 +836,9 @@ def test_qsa_sparse_paged_attention_matches_reference(
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
     dtype = torch.float16 if kv_dtype == "fp16" else torch.bfloat16
-    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
+    q = (
+        torch.randn(num_rows, num_query_heads, head_dim, device="cuda") * query_gain
+    ).to(dtype)
     kv_cache = torch.randn(
         num_cache_blocks,
         page_size,
@@ -821,6 +847,7 @@ def test_qsa_sparse_paged_attention_matches_reference(
         device="cuda",
         dtype=dtype,
     )
+    kv_cache[..., :head_dim] /= query_gain
     if kv_dtype == "fp8":
         fp8_dtype = current_platform.fp8_dtype()
         # The kernel's contract is that the cache already holds values in
@@ -865,6 +892,15 @@ def test_qsa_sparse_paged_attention_matches_reference(
     sequence_lengths = torch.full(
         (num_requests,), context_length, device="cuda", dtype=torch.int32
     )
+    if first_chunk:
+        query_positions = rows_within_request.to(torch.int64)
+        sequence_lengths = request_row_counts
+        # Each row selects the complete blocks it sees, in a rotated order.
+        visible = ((query_positions + 1) // indexer_compress_ratio).clamp(min=1)
+        ranks = torch.arange(block_topk, device="cuda")
+        block_indices = (
+            (ranks.unsqueeze(0) + row_indices.unsqueeze(1)) % visible.unsqueeze(1)
+        ).to(torch.int32)
     logical_indices = qsa_ops.expand_qsa_block_indices_cuda(
         block_indices,
         query_positions,
@@ -894,6 +930,44 @@ def test_qsa_sparse_paged_attention_matches_reference(
     )
 
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    # The elementwise bound misses a dropped hi/lo half of the FP8 dots
+    # (rel L2 about 2e-2); the kernel stays under 2.5e-3 here.
+    diff = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert diff < 5e-3, f"rel L2 {diff:.2e}"
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("cdna_version", [3, 4])
+@pytest.mark.parametrize(
+    "num_rows,num_query_heads,num_kv_heads,page_size",
+    [
+        pytest.param(8, 6, 1, 1024, id="tp4_p8"),
+        pytest.param(513, 6, 1, 1024, id="tp4_p513"),
+    ],
+)
+def test_qsa_sparse_paged_attention_fp8_large_queries(
+    monkeypatch: pytest.MonkeyPatch,
+    cdna_version: int,
+    num_rows: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    page_size: int,
+) -> None:
+    # Query row maxima of about 900 exceed both e4m3 maxima (240 fnuz, 448 fn);
+    # the keys shrink by the same gain, so the scores are as at gain 1. Fails
+    # if the query is cast to e4m3 unscaled.
+    test_qsa_sparse_paged_attention_matches_reference(
+        monkeypatch,
+        cdna_version,
+        num_rows,
+        num_query_heads,
+        num_kv_heads,
+        page_size,
+        False,
+        kv_dtype="fp8",
+        num_cus=num_compute_units(),
+        query_gain=256.0,
+    )
 
 
 @requires_qsa_kernels

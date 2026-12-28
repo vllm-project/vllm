@@ -292,18 +292,33 @@ def test_compressed_tensors_w8a8_dynamic_per_token(
 @pytest.mark.parametrize(
     "wNa16_args",
     [
+        pytest.param(
+            (
+                "nm-testing/tinyllama-oneshot-w4a16-channel-v2",
+                "channel",
+                None,
+                8,
+                True,
+            ),
+            marks=pytest.mark.xfail(
+                current_platform.is_xpu(),
+                reason="XPUwNa16 int4 per-channel fails on XPU: "
+                "https://github.com/vllm-project/vllm/issues/72551",
+                strict=True,
+            ),
+        ),
         (
-            "nm-testing/tinyllama-oneshot-w4a16-channel-v2",
+            "nm-testing/tinyllama-oneshot-w8a16-per-channel",
             "channel",
             None,
-            8,
+            4,
             True,
         ),
     ],
 )
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="The tests are skipped on non-CUDA/ROCm platform.",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="The tests are skipped on non-CUDA/ROCm/XPU platform.",
 )
 def test_compressed_tensors_wNa16(vllm_runner, wNa16_args):
     model, strategy, group, pack_factor, symmetric = wNa16_args
@@ -1280,6 +1295,34 @@ def test_compressed_tensors_mxfp4(vllm_runner):
         assert output
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA MXFP4")
+def test_compressed_tensors_mxfp4_weight_only_moe_keeps_bf16(vllm_runner):
+    """Loading a weight-only checkpoint must not introduce activation quantization."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    def activation_dtypes(model):
+        actual = {}
+        for layer in model.modules():
+            if isinstance(layer, RoutedExperts):
+                config = layer.quant_method.moe_quant_config
+                assert config is not None
+                actual[layer.layer_name] = config.quant_dtype
+        return actual
+
+    with vllm_runner(
+        "nm-testing/Qwen3-30B-A3B-MXFP4A16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.85,
+        kernel_config={"linear_backend": "marlin"},
+    ) as llm:
+        for actual in llm.apply_model(activation_dtypes):
+            assert actual and set(actual.values()) == {None}
+        output = llm.generate_greedy("The capital of France is", max_tokens=4)
+        assert output[0][0]
+
+
 def _mxfp4_moe_layer(monkeypatch, input_activations):
     from types import SimpleNamespace
 
@@ -1445,7 +1488,9 @@ def test_mxfp4_a16_moe_uses_flashinfer_trtllm_with_swiglu_clamp(monkeypatch):
     assert quant_config.gemm1_clamp_limit == 10.0
 
 
-def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(monkeypatch):
+def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(
+    monkeypatch, default_vllm_config
+):
     """Only FP8 inputs take the shared path; W4A4 keeps its own kernels."""
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4 import (  # noqa: E501
         CompressedTensorsW4A4Mxfp4MoEMethod,

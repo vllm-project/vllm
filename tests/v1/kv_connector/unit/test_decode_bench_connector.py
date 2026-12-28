@@ -1088,10 +1088,11 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True},
     )
-    # Mamba layers make the engine zero newly allocated attention blocks.
+    # Mamba layers make planning require zeroing new attention blocks.
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
+        needs_kv_cache_zeroing=True,
         kv_cache_groups=[
             make_kv_cache_group(
                 ["attention"],
@@ -1109,7 +1110,6 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
             ),
         ],
     )
-    assert kv_cache_config.needs_kv_cache_zeroing
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )

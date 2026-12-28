@@ -374,6 +374,7 @@ _ALL_CASES = {
             **_E2E_CASES["hy4"].engine_kwargs,
             "max_model_len": 4096,
             "max_num_batched_tokens": 2048,
+            "attention_config": {"sparse_mla_shard_q_min_avg_context": 1},
         },
     ),
 }

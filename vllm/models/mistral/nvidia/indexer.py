@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import LayerNorm
@@ -46,6 +46,8 @@ from vllm.v1.kv_cache_interface import (
 
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """FP8 key cache of the DSA indexer (fp8 values + fp32 per-block scales)."""
+
+    parallel_group = ParallelGroup.INDEXER
 
     def __init__(
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig

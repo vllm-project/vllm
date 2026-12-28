@@ -791,6 +791,10 @@ torch::stable::Tensor hadacore_transform(torch::stable::Tensor& x, bool inplace)
     STD_TORCH_CHECK(is_power_of_two(had_size) && (had_size <= (1U << 15)),
         "Only power of two Hadamard sizes up to 2^15 are supported, got ", had_size);
 
+    if (had_size == 1) {
+        return inplace ? x : torch::stable::clone(x);
+    }
+
     const auto res_shape = x.sizes();
     x = torch::stable::reshape(x, {-1, had_size});
 

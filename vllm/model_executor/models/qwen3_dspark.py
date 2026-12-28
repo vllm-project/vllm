@@ -24,7 +24,6 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     dequantize_to_dtype,
     nvfp4_gathered_bias,
@@ -65,7 +64,6 @@ class DSparkMarkovHead(nn.Module):
         prefix: str,
         quant_config: QuantizationConfig | None = None,
         retain_weight_for_gather: bool = False,
-        quant_method: QuantizeMethodBase | None = None,
     ) -> None:
         super().__init__()
         self.markov_w1 = nn.Embedding(vocab_size, markov_rank)
@@ -76,7 +74,6 @@ class DSparkMarkovHead(nn.Module):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "markov_w2"),
             disable_tp=True,
-            quant_method=quant_method,
         )
         self.markov_w2._retain_weight_for_gather = retain_weight_for_gather
         self.markov_w2.is_w4a16_nvfp4 = False
@@ -193,6 +190,9 @@ class DSparkConfidenceHead(nn.Module):
 class Qwen3DSparkModel(DFlashQwen3Model):
     """DFlash Qwen3 backbone + DSpark Markov / confidence heads."""
 
+    # Subclasses swap the head without reimplementing __init__ in OOT platforms.
+    markov_head_cls: type[DSparkMarkovHead] = DSparkMarkovHead
+
     def __init__(
         self,
         *,
@@ -207,7 +207,7 @@ class Qwen3DSparkModel(DFlashQwen3Model):
         draft_vocab_size = (
             getattr(config, "draft_vocab_size", None) or config.vocab_size
         )
-        self.markov_head = DSparkMarkovHead(
+        self.markov_head = self.markov_head_cls(
             config.vocab_size,
             draft_vocab_size,
             config.markov_rank,

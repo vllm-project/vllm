@@ -7,7 +7,13 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import torch
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 import vllm.envs as envs
 from vllm.config.model_arch import (
@@ -21,6 +27,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
     MultiModalConfig,
 )
+from vllm.config.parallel import ParallelGroup
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
@@ -83,6 +90,21 @@ else:
 
 logger = init_logger(__name__)
 
+
+def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
+    """Whether `args` quantizes any weights (not only activations)."""
+    return args is not None and (
+        any(
+            spec is not None and spec.weight is not None
+            for spec in (args.linear, args.moe, args.lm_head)
+        )
+        or any(
+            isinstance(target, str) or target.weight is not None
+            for target in (args.targets or {}).values()
+        )
+    )
+
+
 # Default size of the renderer thread pool when --renderer-num-workers is not set.
 DEFAULT_RENDERER_NUM_WORKERS = 4
 
@@ -101,11 +123,13 @@ TokenizerMode = Literal[
     "glm5_next",
     "alpamayo2_super",
     "hy_v4",
+    "minicpmo5_5",
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
     "ergo",
     "inkling",
+    "intellect4",
     "kimi_k3",
     "cohere",
 ]
@@ -124,6 +148,27 @@ LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 _ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
+
+_GENERATION_CONFIG_SAMPLING_PARAMS = (
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "max_new_tokens",
+    "skip_special_tokens",
+)
+
+_OVERRIDE_GENERATION_CONFIG_KEYS = frozenset(
+    {
+        *_GENERATION_CONFIG_SAMPLING_PARAMS,
+        "default_max_new_tokens",
+        # Read by Llama 4.
+        "attn_temperature_tuning",
+    }
+)
 
 _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
     "generate": [],
@@ -184,6 +229,7 @@ class ModelConfig:
       trajectory and special tokens added; selected automatically for
       `nvidia/Alpamayo2-Super`.
     - "hy_v4" uses the HF tokenizer with HYV4 VL chat rendering.
+    - "minicpmo5_5" uses the HF tokenizer with MiniCPM-o 5.5 chat rendering.
     - "mistral" will always use the tokenizer from `mistral_common`.
     - "deepseek_v32" will always use the tokenizer from `deepseek_v32`.
     - "deepseek_v4" will always use the tokenizer from `deepseek_v4`.
@@ -199,6 +245,11 @@ class ModelConfig:
       (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
       frontend; Python supports text-only inference with image and video
       limits set to zero.
+    - "intellect4" will always use the "hf" tokenizer but render chat
+      prompts with the INTELLECT-4 encoding instead of a Jinja template.
+      INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
+      not select it; pair it with `--reasoning-parser intellect4` and
+      `--tool-call-parser intellect4`.
     - "cohere" uses the standard HF tokenizer but renders the chat template
       via the `cohere_melody` library (cmd3 / cmd4 templates) instead of
       Jinja, and surfaces grounded-citation metadata on responses.
@@ -375,13 +426,17 @@ class ModelConfig:
     generation config will be loaded from model path. If set to `"vllm"`, no
     generation config is loaded, vLLM defaults will be used. If set to a folder
     path, the generation config will be loaded from the specified folder path.
-    If `max_new_tokens` is specified in generation config, then it sets a
-    server-wide limit on the number of output tokens for all requests."""
+    `max_new_tokens` in the model's own generation config is a default for
+    requests that do not set a limit; in a generation config loaded from a
+    folder path it is a server-wide limit on the output tokens of all
+    requests."""
     override_generation_config: dict[str, Any] = field(default_factory=dict)
     """Overrides or sets generation config. e.g. `{"temperature": 0.5}`. If
     used with `--generation-config auto`, the override parameters will be
     merged with the default config from the model. If used with
-    `--generation-config vllm`, only the override parameters are used."""
+    `--generation-config vllm`, only the override parameters are used.
+    `max_new_tokens` here also caps every request's `max_tokens`, while
+    `default_max_new_tokens` only applies to requests that do not set it."""
     masked_token_ids: list[int] | None = None
     """Token ids that are never sampled (their logits are set to -inf before
     sampling), e.g. the lm_head rows past the tokenizer or placeholder tokens.
@@ -821,6 +876,8 @@ class ModelConfig:
                 self.tokenizer_mode = "qwen4"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
+            elif arch == "MiniCPMO5_5":
+                self.tokenizer_mode = "minicpmo5_5"
             elif arch == "DeepseekV32ForCausalLM":
                 self.tokenizer_mode = "deepseek_v32"
             elif arch in (
@@ -1132,6 +1189,34 @@ class ModelConfig:
     @field_validator("tokenizer_mode", mode="after")
     def _lowercase_tokenizer_mode(cls, tokenizer_mode: str) -> str:
         return tokenizer_mode.lower()
+
+    @field_validator("override_generation_config", mode="after")
+    @classmethod
+    def _validate_override_generation_config(
+        cls, value: dict[str, Any], info: ValidationInfo
+    ) -> dict[str, Any]:
+        default_max_tokens = value.get("default_max_new_tokens")
+        if default_max_tokens is not None:
+            if type(default_max_tokens) is not int or default_max_tokens < 1:
+                raise ValueError(
+                    "`default_max_new_tokens` must be a positive integer, got "
+                    f"{default_max_tokens!r}."
+                )
+            # There, the default `max_tokens` is also the server-wide cap.
+            if info.data.get("generation_config") not in ("auto", "vllm"):
+                raise ValueError(
+                    "`default_max_new_tokens` is not supported when "
+                    "`generation_config` is a folder path."
+                )
+
+        if unknown := sorted(value.keys() - _OVERRIDE_GENERATION_CONFIG_KEYS):
+            logger.warning_once(
+                "Ignoring unsupported keys in `override_generation_config`: %s. "
+                "Supported keys: %s.",
+                ", ".join(unknown),
+                ", ".join(sorted(_OVERRIDE_GENERATION_CONFIG_KEYS)),
+            )
+        return value
 
     @field_validator("quantization", mode="before")
     @classmethod
@@ -1495,7 +1580,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1581,6 +1665,26 @@ class ModelConfig:
                 )
             self.quantization_config = online_args
 
+        if (
+            self.quantization is None
+            and quant_cfg is None
+            and self.quantization_config is not None
+        ):
+            # An unquantized checkpoint has no quant method to compose with, so
+            # quantization_config only takes effect as online quantization.
+            online_args = resolve_quantization_config(
+                "online", self.quantization_config
+            )
+            if not _quantizes_weights(online_args):
+                raise ValueError(
+                    "quantization_config quantizes no weights and the checkpoint "
+                    "is not quantized, so it would have no effect. Give a weight "
+                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
+                    "`quantization`."
+                )
+            self.quantization = "online"
+            self.quantization_config = online_args
+
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
                 raise ValueError(
@@ -1591,16 +1695,7 @@ class ModelConfig:
                 self.quantization, self.quantization_config
             )
             # Activation-only overrides do not replace checkpoint weights.
-            has_online_weights = online_args is not None and (
-                any(
-                    spec is not None and spec.weight is not None
-                    for spec in (online_args.linear, online_args.moe)
-                )
-                or any(
-                    isinstance(target, str) or target.weight is not None
-                    for target in (online_args.targets or {}).values()
-                )
-            )
+            has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
             # Without checkpoint metadata, mxfp4/mxfp8 may still be online
             # shorthands; keep their existing model-level validation.
@@ -1712,9 +1807,12 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
+            # With replicated queries, a DCP group's ranks share all their heads.
+            and q_tp == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(
@@ -2149,20 +2247,11 @@ class ModelConfig:
         # Overriding with given generation config
         config.update(self.override_generation_config)
 
-        available_params = [
-            "repetition_penalty",
-            "presence_penalty",
-            "frequency_penalty",
-            "temperature",
-            "top_k",
-            "top_p",
-            "min_p",
-            "max_new_tokens",
-            "skip_special_tokens",
-        ]
-        if any(p in config for p in available_params):
+        if any(p in config for p in _GENERATION_CONFIG_SAMPLING_PARAMS):
             diff_sampling_param = {
-                p: config.get(p) for p in available_params if config.get(p) is not None
+                p: config.get(p)
+                for p in _GENERATION_CONFIG_SAMPLING_PARAMS
+                if config.get(p) is not None
             }
             # Huggingface definition of max_new_tokens is equivalent
             # to vLLM's max_tokens
@@ -2172,6 +2261,12 @@ class ModelConfig:
                 )
         else:
             diff_sampling_param = {}
+
+        default_max_tokens = self.override_generation_config.get(
+            "default_max_new_tokens"
+        )
+        if default_max_tokens is not None:
+            diff_sampling_param["max_tokens"] = default_max_tokens
 
         if diff_sampling_param and src != "vllm":
             logger.warning_once(
@@ -2262,12 +2357,13 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
-    def is_multimodal_model(self) -> bool:
-        return self.multimodal_config is not None
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
+    def is_multimodal_model(self) -> bool:
+        return self.multimodal_config is not None
 
     @property
     def supports_multimodal_inputs(self) -> bool:
@@ -2335,12 +2431,6 @@ class ModelConfig:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
         return self._model_info.speculator_config_class
-
-    @property
-    def may_use_target_embed(self) -> bool:
-        """For a speculative decoding draft model, whether it may reuse the
-        target's input embedding under pipeline parallelism."""
-        return self._model_info.may_use_target_embed
 
     @property
     def supports_replayssm(self) -> bool:
@@ -2896,9 +2986,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2906,6 +2996,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.
