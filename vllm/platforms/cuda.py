@@ -6,7 +6,6 @@ pynvml. However, it should not initialize cuda context.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import platform
 from collections.abc import Callable
@@ -20,7 +19,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 from typing_extensions import ParamSpec
 
 # import custom ops, trigger op registration
-import vllm._C_stable_libtorch  # noqa
+import vllm._C  # noqa
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.import_utils import import_pynvml
@@ -278,18 +277,6 @@ class CudaPlatformBase(Platform):
     @classmethod
     def is_confidential_compute(cls) -> bool:
         return _detect_confidential_compute()
-
-    @classmethod
-    def import_kernels(cls) -> None:
-        """Import CUDA kernel extensions (_C_stable_libtorch)."""
-        try:
-            import vllm._C_stable_libtorch  # noqa: F401
-        except ImportError as e:
-            logger.warning_once(
-                "Failed to import from vllm._C_stable_libtorch: %s", repr(e)
-            )
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
