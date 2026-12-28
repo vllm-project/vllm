@@ -893,6 +893,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if self.adaptive_verification is not None and (
+            not cudagraph_mode.has_full_cudagraphs()
+            or not self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
+                self.decode_query_len
+            )
+        ):
+            raise ValueError(
+                "Adaptive verification requires non-empty full decode CUDA "
+                f"graphs, but resolved cudagraph_mode={cudagraph_mode.name} "
+                "with no varlen decode capture sizes. Pass "
+                "enable_adaptive_verification=false in the speculative config."
+            )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -1060,40 +1072,43 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Disable any use of KVConnector for dummy runs.
         self.kv_connector.set_disabled(True)
+        try:
+            # Get the intermediate tensors for the dummy run.
+            intermediate_tensors = None
+            if not self.is_first_pp_rank:
+                assert self.intermediate_tensors is not None
+                intermediate_tensors = self.intermediate_tensors[:num_tokens]
 
-        # Get the intermediate tensors for the dummy run.
-        intermediate_tensors = None
-        if not self.is_first_pp_rank:
-            assert self.intermediate_tensors is not None
-            intermediate_tensors = self.intermediate_tensors[:num_tokens]
-
-        if num_active_loras is None:
-            num_active_loras = (
-                self.lora_config.max_loras if self.lora_config is not None else 0
-            )
-        with self.maybe_dummy_run_with_lora(
-            self.lora_config,
-            num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
-            num_sampled_tokens=None,
-            remove_lora=True,
-            num_active_loras=num_active_loras,
-        ):
-            self._dummy_is_padding = dummy_is_padding
-            try:
-                self.execute_model(
-                    dummy_scheduler_output,
-                    intermediate_tensors=intermediate_tensors,
-                    dummy_run=True,
-                    skip_attn_for_dummy_run=skip_attn,
-                    is_profile=is_profile,
-                    context_len=context_len,
-                    num_dummy_reqs=num_reqs if requested_num_reqs is not None else None,
-                    valid_dummy_state_slots=valid_dummy_state_slots,
-                    randomize_inputs=randomize_inputs,
+            if num_active_loras is None:
+                num_active_loras = (
+                    self.lora_config.max_loras if self.lora_config is not None else 0
                 )
-            finally:
-                self._dummy_is_padding = None
-        self.kv_connector.set_disabled(False)
+            with self.maybe_dummy_run_with_lora(
+                self.lora_config,
+                num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
+                num_sampled_tokens=None,
+                remove_lora=True,
+                num_active_loras=num_active_loras,
+            ):
+                self._dummy_is_padding = dummy_is_padding
+                try:
+                    self.execute_model(
+                        dummy_scheduler_output,
+                        intermediate_tensors=intermediate_tensors,
+                        dummy_run=True,
+                        skip_attn_for_dummy_run=skip_attn,
+                        is_profile=is_profile,
+                        context_len=context_len,
+                        num_dummy_reqs=(
+                            num_reqs if requested_num_reqs is not None else None
+                        ),
+                        valid_dummy_state_slots=valid_dummy_state_slots,
+                        randomize_inputs=randomize_inputs,
+                    )
+                finally:
+                    self._dummy_is_padding = None
+        finally:
+            self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
@@ -1421,9 +1436,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
         local_blocks = committed = self._num_committed_kv_blocks()
+        probe_max_model_len = int(self.max_model_len)
         sync_dp = self.dp_size > 1 and not should_skip_dp_coordination()
         if sync_dp:
-            committed = all_reduce_int(get_dp_group().cpu_group, committed)
+            dp_cpu_group = get_dp_group().cpu_group
+            committed = all_reduce_int(dp_cpu_group, committed)
+            probe_max_model_len = all_reduce_int(dp_cpu_group, probe_max_model_len)
         max_reqs = self._max_spec_dummy_reqs()
         kv_groups = self.kv_cache_config.kv_cache_groups
         state_plan = build_dummy_state_slot_plan(kv_groups, committed, max_reqs)
@@ -1439,7 +1457,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     for batch in self.adaptive_verification.batches_to_profile(
                         self.cudagraph_manager.captured_token_counts(),
                         max_probe_reqs=max_reqs,
-                        max_model_len=int(self.max_model_len),
+                        max_model_len=probe_max_model_len,
                     ):
                         self._dummy_run(
                             **batch,

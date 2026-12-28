@@ -1175,7 +1175,7 @@ class Worker(WorkerBase):
             # Capture skipped AV profiling while the cache was shrunk to its
             # minimum; profile now against the final committed blocks.
             self.model_runner.profile_adaptive_verification()
-        self._maybe_activate_jit_monitor()
+            self._maybe_activate_jit_monitor()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1403,7 +1403,10 @@ class Worker(WorkerBase):
         # Under extensible KV cache, final block commitment and deferred AV
         # profiling still run in `extend_kv_cache()`, which activates the
         # monitor once they succeed.
-        if not self.cache_config.enable_extensible_kv_cache:
+        if not (
+            self.cache_config.enable_extensible_kv_cache
+            and getattr(self.model_runner, "adaptive_verification", None) is not None
+        ):
             self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),

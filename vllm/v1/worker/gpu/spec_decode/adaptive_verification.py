@@ -93,7 +93,10 @@ def _assign_draft_token_budget_kernel(
                 mask=mask,
                 other=0.0,
             )
-            survival *= prob
+            prob = tl.where(
+                (prob > 0.0) & (prob < float("inf")), tl.minimum(prob, 1.0), 0.0
+            )
+            survival = survival * prob + 0.0
             bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
     tl.debug_barrier()
@@ -616,6 +619,11 @@ class AdaptiveVerificationManager:
                 self._stale_num_drafted[self._stale_idx].np[slots],
                 self._undrafted.mean(slots),
             )
+        stale_confidences = np.where(
+            np.isfinite(stale_confidences) & (stale_confidences > 0.0),
+            np.minimum(stale_confidences, 1.0),
+            0.0,
+        )
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
         valid = steps[None, :] < scheduled_drafts[:, None]

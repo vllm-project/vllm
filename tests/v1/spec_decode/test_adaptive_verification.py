@@ -913,3 +913,182 @@ def test_probe_kv_utils_isolates_mamba_circular_buffer_and_attention():
         build_dummy_state_slot_plan(combo_groups, committed_blocks=5, max_num_reqs=2)
         is None
     )
+
+
+def test_dp_probe_syncs_max_model_len_for_identical_replays():
+    """Heterogeneous rank max_model_len values must reduce to one probe plan."""
+    import contextlib
+    from unittest.mock import patch
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+
+    # Without reducing max_model_len, differing rank limits emit different counts.
+    def _plan(limit: int) -> list[tuple[int, int, int]]:
+        mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+        mgr.num_speculative_steps = 3
+        mgr.num_bonus_tokens = 1
+        mgr.req_states = type(
+            "RS", (), {"max_num_reqs": 1, "max_num_batched_tokens": 32}
+        )()
+        return [
+            (b["num_reqs"], b["num_tokens"], b["context_len"])
+            for b in mgr.batches_to_profile(
+                [1, 2, 3, 4], max_probe_reqs=1, max_model_len=limit
+            )
+        ]
+
+    assert len(_plan(32)) != len(_plan(64))
+    assert _plan(min(32, 64)) == _plan(32)
+
+    # Verify profile_adaptive_verification reduces both committed blocks and
+    # max_model_len via DP all-reduce while keeping local blocks for cleanup.
+    reduced_args: list[int] = []
+    seen_limits: list[int] = []
+    cleanup_limits: list[int] = []
+
+    class _FakeDP:
+        cpu_group = object()
+
+        def broadcast_object(self, obj, src=0):
+            return obj
+
+    class _FakeAV:
+        cost_tables = None
+        kv_cost_ms_per_token = 0.0
+
+        def batches_to_profile(
+            self, capture_sizes, max_probe_reqs=None, max_model_len=None
+        ):
+            seen_limits.append(max_model_len)
+            return []
+
+        def set_initial_cost_curves(self, timings):
+            pass
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.parallel_config = type("PC", (), {"data_parallel_size": 2})()
+    runner.max_model_len = 64
+    runner.adaptive_verification = _FakeAV()
+    runner.cudagraph_manager = type(
+        "CG", (), {"captured_token_counts": lambda self: [1, 2, 3, 4]}
+    )()
+    runner.kv_cache_config = type("KV", (), {"kv_cache_groups": []})()
+    runner.compilation_config = type("CC", (), {"static_forward_context": {}})()
+    runner.step_timing = type(
+        "ST", (), {"collect": lambda self: contextlib.nullcontext([])}
+    )()
+    runner._num_committed_kv_blocks = lambda: 128
+    runner._max_spec_dummy_reqs = lambda: 4
+    runner._finish_av_probe_cleanup = lambda sp, hm, mt, touched, local_blocks: (
+        cleanup_limits.append(local_blocks)
+    )
+
+    def _fake_all_reduce(group, val):
+        reduced_args.append(val)
+        return 32 if val == 64 else 96
+
+    with (
+        patch(
+            "vllm.v1.worker.gpu.model_runner.should_skip_dp_coordination",
+            return_value=False,
+        ),
+        patch("vllm.v1.worker.gpu.model_runner.get_dp_group", return_value=_FakeDP()),
+        patch(
+            "vllm.v1.worker.gpu.model_runner.all_reduce_int",
+            side_effect=_fake_all_reduce,
+        ),
+        patch(
+            "vllm.v1.worker.gpu.model_runner.build_dummy_state_slot_plan",
+            return_value=None,
+        ),
+        patch(
+            "vllm.v1.worker.gpu.model_runner.prepare_mamba_probe_state",
+            return_value=(False, []),
+        ),
+    ):
+        runner.profile_adaptive_verification()
+
+    assert reduced_args == [128, 64]
+    assert seen_limits == [32]
+    assert cleanup_limits == [128]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "bad_val",
+    [float("nan"), -float("nan"), float("inf"), -float("inf"), -0.0, -0.5],
+)
+def test_assign_draft_token_budget_sanitizes_invalid_confidences(bad_val: float):
+    """Non-finite, negative, and -0.0 confidences never violate exact draft_budget."""
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        assign_draft_token_budget,
+    )
+
+    device = torch.device("cuda")
+    probs = torch.full((2, 1), bad_val, dtype=torch.float32, device=device)
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    capacities = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    survival = torch.empty(2, dtype=torch.int32, device=device)
+
+    assign_draft_token_budget(probs, idx_mapping, capacities, 1, survival)
+    assert int(capacities.sum().item()) == 1
+    assert capacities.tolist() == [1, 0]
+
+    # Non-finite values (including +inf) must map to 0.0 and lose to finite 0.5.
+    mixed = torch.tensor([[bad_val], [0.5]], dtype=torch.float32, device=device)
+    capacities_mixed = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    assign_draft_token_budget(mixed, idx_mapping, capacities_mixed, 1, survival)
+    assert capacities_mixed.tolist() == [0, 1]
+
+
+def test_validate_adaptive_verification_rejects_empty_decode_pcp_and_ubatch():
+    """Config validation rejects empty decode captures, PCP/Q_PROJ, ubatch, enc-dec."""
+    from types import SimpleNamespace
+
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+    from vllm.config.parallel import ParallelGroup
+    from vllm.config.vllm import VllmConfig
+
+    def _make_cfg(**overrides):
+        return SimpleNamespace(
+            speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+            compilation_config=CompilationConfig(
+                cudagraph_mode=overrides.get("cudagraph_mode", CUDAGraphMode.FULL),
+                decode_cudagraph_capture_request_sizes=overrides.get("decode_sizes"),
+            ),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=overrides.get("pp", 1),
+                prefill_context_parallel_size=overrides.get("pcp", 1),
+                prefill_context_parallel_group_sizes=overrides.get("pcp_groups", {}),
+                use_ubatching=overrides.get("use_ubatching", False),
+                num_ubatches=overrides.get("num_ubatches", 1),
+            ),
+            model_config=SimpleNamespace(
+                is_encoder_decoder=overrides.get("is_encoder_decoder", False)
+            ),
+        )
+
+    # Raw FULL with explicit empty decode_sizes must be rejected before normalization.
+    with pytest.raises(ValueError, match="decode_cudagraph_capture_request_sizes"):
+        VllmConfig._validate_adaptive_verification(
+            _make_cfg(cudagraph_mode=CUDAGraphMode.FULL, decode_sizes=[])
+        )
+
+    with pytest.raises(ValueError, match="prefill context parallelism"):
+        VllmConfig._validate_adaptive_verification(_make_cfg(pcp=2))
+
+    with pytest.raises(ValueError, match="prefill context parallelism"):
+        VllmConfig._validate_adaptive_verification(
+            _make_cfg(pcp_groups={ParallelGroup.Q_PROJ: 2})
+        )
+
+    with pytest.raises(ValueError, match="microbatching"):
+        VllmConfig._validate_adaptive_verification(
+            _make_cfg(use_ubatching=True, num_ubatches=2)
+        )
+
+    with pytest.raises(ValueError, match="encoder-decoder"):
+        VllmConfig._validate_adaptive_verification(_make_cfg(is_encoder_decoder=True))
