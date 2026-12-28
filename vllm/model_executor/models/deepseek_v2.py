@@ -1330,8 +1330,11 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         if self.use_sequence_parallel_moe:
             tp_world_size = get_tensor_model_parallel_world_size()
-            # small trick using minus, eg. -17 % 8 = 7
-            sp_pad = (-hidden_states.shape[0]) % tp_world_size
+            # ceil-div form: avoids a SymInt modulo, which the torch_npu graph
+            # compiler lowers to a call to an undefined PythonMod() helper.
+            num_tokens = hidden_states.shape[0]
+            padded = (num_tokens + tp_world_size - 1) // tp_world_size
+            sp_pad = padded * tp_world_size - num_tokens
             # pad if not divisible by world size
             hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, sp_pad))
             hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
