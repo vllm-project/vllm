@@ -103,14 +103,17 @@ class RotaryEmbeddingBase(CustomOp):
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
-    def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
-        # __setattr__ in nn.Module (called by `self.cos_sin_cache = ...`)
-        # is expensive, so avoid calling it if possible
+    def _match_cos_sin_cache_device(self, query: torch.Tensor) -> torch.Tensor:
         cos_sin_cache = self.cos_sin_cache
-        if (
-            cos_sin_cache.device == query.device
-            and self.cos_sin_cache.dtype == query.dtype
-        ):
+        if cos_sin_cache.device != query.device:
+            cos_sin_cache = cos_sin_cache.to(device=query.device)
+            if not torch.compiler.is_compiling():
+                self.cos_sin_cache = cos_sin_cache
+        return cos_sin_cache
+
+    def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
+        cos_sin_cache = self._match_cos_sin_cache_device(query)
+        if cos_sin_cache.dtype == query.dtype:
             return cos_sin_cache
 
         # Reuse precomputed bf16 cache in the AITER compile path.
@@ -123,13 +126,8 @@ class RotaryEmbeddingBase(CustomOp):
             if cache_bf16 is not None and cache_bf16.device == query.device:
                 return cache_bf16
 
-        cos_sin_cache = cos_sin_cache.to(query.device, dtype=query.dtype)
-        # Avoid mutating buffers during torch.compile (cudagraph) tracing.
-        if torch.compiler.is_compiling():
-            return cos_sin_cache
-
-        self.cos_sin_cache = cos_sin_cache
-        return cos_sin_cache
+        # A query-specific cast must not round the table for later queries.
+        return cos_sin_cache.to(dtype=query.dtype)
 
     def get_cos_sin(self, seqlen: int) -> tuple[torch.Tensor, torch.Tensor]:
         cos_sin = self.cos_sin_cache[:seqlen]
@@ -214,7 +212,12 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         key: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """A PyTorch-native implementation of forward()."""
-        cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+        # Native RoPE casts only the selected rows. AITER needs the typed table.
+        cos_sin_cache = (
+            self._match_cos_sin_cache_dtype(query)
+            if self.use_aiter
+            else self._match_cos_sin_cache_device(query)
+        )
         if key is None:
             query = ir.ops.rotary_embedding_query_only(
                 positions,
@@ -252,9 +255,7 @@ class RotaryEmbedding(RotaryEmbeddingBase):
 
         # The kernel providers read the table in its own dtype and compute in
         # FP32, so an FP32 table is passed as is instead of a query-dtype copy.
-        cos_sin_cache = self.cos_sin_cache
-        if cos_sin_cache.device != query.device:
-            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+        cos_sin_cache = self._match_cos_sin_cache_device(query)
 
         # Eager callers rely on in-place RoPE, but a non-inplace provider (e.g.
         # the native fallback) returns new tensors. Under torch.compile inputs
@@ -303,7 +304,6 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        self._match_cos_sin_cache_dtype(query)
         # ops.rotary_embedding() is an in-place operation
         # that updates the query and key tensors.
         if key is None:
