@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Hashable
+from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
 import torch
@@ -9,6 +10,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
@@ -223,8 +225,13 @@ class ModelState(ABC):
             scheduled_encoder_inputs
         )
         if mm_kwargs:
-            with self.encoder_runner.timed_encoder_operation(
-                scheduled_encoder_inputs.keys()
+            with (
+                self.encoder_runner.timed_encoder_operation(
+                    scheduled_encoder_inputs.keys()
+                ),
+                get_ec_transfer().time_encoder_forward()
+                if has_ec_transfer()
+                else nullcontext(),
             ):
                 encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
             self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
