@@ -561,7 +561,7 @@ class FlexibleArgumentParser(ArgumentParser):
         config_args = self.load_config_file(file_path)
 
         # 0th index might be the sub command {serve,chat,complete,...}
-        # optionally followed by model_tag (serve or snapshot create)
+        # optionally followed by model_tag (serve, snapshot create, launch render)
         # followed by config args
         # followed by rest of cli args.
         # maintaining this order will enforce the precedence
@@ -599,7 +599,14 @@ class FlexibleArgumentParser(ArgumentParser):
                     + args[index + 2 :]
                 )
         else:
-            args = [args[0]] + config_args + args[1:index] + args[index + 2 :]
+            args = args[:index] + args[index + 2 :]
+            prefix = 1
+            if args[:2] == ["launch", "render"]:
+                # Keep the positional model out of variadic YAML options.
+                prefix = 2
+                if len(args) > 2 and not args[2].startswith("-"):
+                    prefix += 1
+            args = args[:prefix] + config_args + args[prefix:]
 
         return args
 
