@@ -34,6 +34,7 @@ The check only warns. It changes no behaviour. It is skipped when the cache
 is not quantized, when layer 0 is already in the skip list, or when the first
 attention layer has no key bias. It is also skipped when that layer's
 attention op resolved an unquantized cache, as a skipped layer type does.
+Encoder-only and encoder attention ops keep no KV cache and are passed over.
 Under `int8_per_token_head` it warns above 470 (`KEY_BIAS_WARN_THRESHOLDS`).
 """
 
@@ -197,7 +198,9 @@ def _first_attention_key_bias(
     bias (for example a `k_norm` design such as Qwen3) are passed over, so
     the result is None for such models.
     Encoder attention (an `MMEncoderAttention` child, `is_causal = False`, or
-    no rotary at all without `is_causal = True`) is passed over. The first
+    no rotary at all without `is_causal = True`) is passed over. So is a
+    module whose attention op keeps no KV cache (encoder-only or encoder
+    attention). The first
     other module with a key bias decides. If its rotary layout is unknown
     (interleaved Hugging Face), the walk ends with None. So does partial
     rotary without an int `rotary_ndims`. So does a key bias that is not
@@ -209,13 +212,18 @@ def _first_attention_key_bias(
     from vllm.model_executor.layers.rotary_embedding.phi3_long_rope_scaled_rope import (
         Phi3LongRoPEScaledRotaryEmbedding,
     )
+    from vllm.v1.attention.backend import AttentionType
 
+    # as in Attention.get_kv_cache_config: these ops keep no KV cache
+    no_kv_cache = (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
     for module in model.modules():
         head_dim = getattr(module, "head_dim", None)
         if not isinstance(head_dim, int) or head_dim <= 0:
             continue
         if any(isinstance(c, MMEncoderAttention) for c in module.children()):
             continue  # a multimodal encoder, e.g. Llama 4's vision tower
+        if any(getattr(c, "attn_type", None) in no_kv_cache for c in module.children()):
+            continue  # e.g. EncoderOnlyAttention (Llama with is_causal=False)
         if getattr(module, "is_causal", None) is False:
             continue  # Hugging Face encoder attention, e.g. SigLIP
         rotary = getattr(module, "rotary_emb", None)

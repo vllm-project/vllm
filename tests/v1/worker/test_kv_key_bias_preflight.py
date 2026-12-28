@@ -13,6 +13,7 @@ from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.rotary_embedding.phi3_long_rope_scaled_rope import (
     Phi3LongRoPEScaledRotaryEmbedding,
 )
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.kv_key_bias_preflight import (
     KEY_BIAS_WARN_THRESHOLD,
     check_key_bias_under_quantized_kv,
@@ -389,6 +390,25 @@ def test_multimodal_encoder_attention_is_passed_over(default_vllm_config):
     encoder.attn = MMEncoderAttention(NUM_HEADS, HEAD_DIM)
     model = _Model(encoder, _FusedAttention(_bias_with(250.0)))
     assert check_key_bias_under_quantized_kv(model, "fp8") == 250.0
+
+
+@pytest.mark.parametrize(
+    "attn_type, read",
+    [
+        (AttentionType.ENCODER_ONLY, None),
+        (AttentionType.ENCODER, None),
+        (AttentionType.DECODER, 400.0),
+    ],
+)
+def test_attention_without_a_kv_cache_is_passed_over(attn_type, read):
+    # EncoderOnlyAttention (e.g. Llama with is_causal=False) keeps the global
+    # cache dtype but no KV cache
+    first = _FusedAttention(_bias_with(400.0))
+    first.attn = torch.nn.Module()
+    first.attn.layer_name = "model.layers.0.self_attn.attn"
+    first.attn.kv_cache_dtype = "fp8"
+    first.attn.attn_type = attn_type
+    assert check_key_bias_under_quantized_kv(_Model(first), "fp8") == read
 
 
 def test_multimodal_model_reads_its_language_model():
