@@ -8,7 +8,7 @@ session is active. These tests verify that delegation and the session guard.
 """
 
 import threading
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack
 
 import pytest
 import torch
@@ -81,12 +81,6 @@ class _RecordingModelRunner:
 
     def get_draft_model(self) -> nn.Module | None:
         return None
-
-
-def _run_full_update(worker: Worker) -> None:
-    Worker.start_weight_update(worker)
-    Worker.update_weights(worker, {"names": ["w"]})
-    Worker.finish_weight_update(worker)
 
 
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
@@ -489,73 +483,3 @@ def test_failed_target_refresh_poisons_the_worker(monkeypatch):
         Worker.finish_weight_update(worker)
 
     assert Worker.get_weight_update_state(worker) == "poisoned"
-
-
-class _FakeKVCache:
-    def __init__(self) -> None:
-        self.weight_update_restore_failed = False
-
-
-def _lend_kv_cache_for_free(monkeypatch) -> None:
-    monkeypatch.setattr(
-        gpu_worker, "kv_cache_lent_for_weight_update", lambda *a, **k: nullcontext()
-    )
-
-
-@pytest.mark.parametrize("restore_failed", [False, True])
-def test_failed_kv_cache_loan_poisons_the_worker(monkeypatch, restore_failed):
-    engine = _RecordingEngine()
-    worker = _make_worker(engine)
-    kv_cache = _FakeKVCache()
-    worker.model_runner.extensible_kv_cache = kv_cache
-
-    @contextmanager
-    def fail(*args, **kwargs):
-        kv_cache.weight_update_restore_failed = restore_failed
-        raise RuntimeError("no room")
-        yield
-
-    monkeypatch.setattr(gpu_worker, "kv_cache_lent_for_weight_update", fail)
-    with pytest.raises(RuntimeError, match="no room"):
-        Worker.start_weight_update(worker)
-
-    assert worker._weight_update_active is False
-    assert engine.reset_count == 1
-    assert Worker.get_weight_update_state(worker) == "poisoned"
-
-    # a full update repairs a failure that left the KV cache restored
-    _lend_kv_cache_for_free(monkeypatch)
-    _run_full_update(worker)
-    assert Worker.has_incomplete_weight_update(worker) is restore_failed
-    assert Worker.get_weight_update_state(worker) == (
-        "poisoned" if restore_failed else "committed"
-    )
-
-
-@pytest.mark.parametrize("restore_failed", [False, True])
-def test_failed_kv_cache_return_poisons_the_worker(monkeypatch, restore_failed):
-    engine = _RecordingEngine()
-    worker = _make_worker(engine)
-    kv_cache = _FakeKVCache()
-    worker.model_runner.extensible_kv_cache = kv_cache
-    _lend_kv_cache_for_free(monkeypatch)
-    Worker.start_weight_update(worker)
-
-    def fail() -> None:
-        kv_cache.weight_update_restore_failed = restore_failed
-        raise RuntimeError("recommit failed")
-
-    worker._weight_update_kv_cache_loan.callback(fail)
-    with pytest.raises(RuntimeError, match="recommit failed"):
-        Worker.finish_weight_update(worker)
-
-    assert worker._weight_update_active is False
-    assert engine.reset_count == 1
-    assert Worker.get_weight_update_state(worker) == "poisoned"
-
-    # a new update may start, but does not restore the KV cache
-    _run_full_update(worker)
-    assert Worker.has_incomplete_weight_update(worker) is restore_failed
-    assert Worker.get_weight_update_state(worker) == (
-        "poisoned" if restore_failed else "committed"
-    )

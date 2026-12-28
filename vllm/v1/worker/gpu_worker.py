@@ -1902,22 +1902,12 @@ class Worker(WorkerBase):
             logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
-        return bool(self._weight_update_states) or self._kv_cache_restore_failed()
+        return bool(self._weight_update_states)
 
     def get_weight_update_state(self) -> str:
-        """The worst state the weight update sessions left any target in."""
-        if self._kv_cache_restore_failed():
-            # no later update restores the KV cache
-            return WeightUpdateState.POISONED.value
         return WeightUpdateState.worst(self._weight_update_states.values()).value
 
-    def _kv_cache_restore_failed(self) -> bool:
-        kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
-        return kv_cache is not None and kv_cache.weight_update_restore_failed
-
     def _fail_weight_update(self, is_draft: bool) -> None:
-        """Record that a failed session left its target POISONED. Failures a
-        new full update could repair are not told apart yet."""
         self._weight_update_states[is_draft] = WeightUpdateState.POISONED
 
     def start_weight_update(self) -> None:
