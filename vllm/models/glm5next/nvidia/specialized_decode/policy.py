@@ -160,6 +160,8 @@ def platform_policy(
     from vllm.platforms import current_platform
 
     if not current_platform.is_device_capability_family(90):
+        if vllm_config.parallel_config.tensor_parallel_size == 8:
+            return {"moe": "1-10:per_route,11-64:grouped"} | overrides
         return overrides
     policy = _SM90_OVERRIDES | overrides
     if not _supports_sm90_dsa(vllm_config):

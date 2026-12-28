@@ -19,6 +19,7 @@ from vllm.multimodal.video_decoders import (
     resolve_video_backend_kwargs,
 )
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.math_utils import is_positive_number
 from vllm.utils.registry import ExtensionManager
 
 try:
@@ -739,13 +740,28 @@ class DynamicVideoBackend(VideoBackend):
         original_fps = source.original_fps
         max_duration = target.max_duration
         fps = target.fps
-        max_frame_idx = source.total_frames_num - 1
+        max_frame_idx = total_frames_num - 1
+
+        if not all(
+            is_positive_number(value)
+            for value in (total_frames_num, original_fps, duration, fps, max_duration)
+        ):
+            raise ValueError(
+                "video sampling inputs must be positive and finite: "
+                f"total_frames_num={total_frames_num}, "
+                f"original_fps={original_fps}, duration={duration}, "
+                f"fps={fps}, max_duration={max_duration}"
+            )
 
         # Refer to:
         # https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/models/glm4v/video_processing_glm4v.py#L103-L140
         frame_indices_list: list[int]
         if duration <= max_duration:
             n = int(math.floor(duration * fps))
+            if n == 0:
+                raise ValueError(
+                    f"video is shorter than one frame interval at {fps} fps"
+                )
             frame_indices_list = sorted(
                 {
                     min(max_frame_idx, int(math.ceil(i * original_fps / fps)))
@@ -754,6 +770,10 @@ class DynamicVideoBackend(VideoBackend):
             )
         else:
             num_samples = int(max_duration * fps)
+            if num_samples == 0:
+                raise ValueError(
+                    f"max_duration is shorter than one frame interval at {fps} fps"
+                )
             if num_samples >= total_frames_num:
                 frame_indices_list = list(range(total_frames_num))
             else:
@@ -1521,8 +1541,10 @@ class ClefOmniVideoBackend(VideoBackend):
         target: VideoTargetMetadata,
         **kwargs,
     ) -> list[int]:
-        if source.original_fps <= 0:
+        if not is_positive_number(source.original_fps):
             raise ValueError("video has an unknown frame rate")
+        if not is_positive_number(target.fps):
+            raise ValueError(f"fps must be positive, got {target.fps}")
         step = source.original_fps / target.fps
         indices = []
         k = 0
