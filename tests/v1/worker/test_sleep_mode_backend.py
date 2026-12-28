@@ -128,7 +128,7 @@ class DummyBackend(SleepModeBackend):
 
 
 def test_platform_get_mem_allocator_instance(monkeypatch):
-    import vllm.device_allocator as device_allocator
+    from vllm.device_allocator import get_mem_allocator_instance
     from vllm.platforms import Platform, PlatformEnum
 
     class OOTPlatform(Platform):
@@ -136,14 +136,15 @@ def test_platform_get_mem_allocator_instance(monkeypatch):
         device_type = "oot"
 
     with pytest.raises(RuntimeError, match="Sleep mode allocator is not available"):
-        OOTPlatform().get_mem_allocator_instance()
+        OOTPlatform.get_mem_allocator_instance()
 
     allocator = object()
 
     class CustomPlatform(OOTPlatform):
-        def get_mem_allocator_instance(self):
+        @classmethod
+        def get_mem_allocator_instance(cls):
             return allocator
 
-    monkeypatch.setattr(device_allocator, "current_platform", CustomPlatform())
-    assert device_allocator.get_mem_allocator_instance() is allocator
+    monkeypatch.setattr("vllm.platforms.current_platform", CustomPlatform())
+    assert get_mem_allocator_instance() is allocator
     assert CuMemBackend()._get_allocator() is allocator

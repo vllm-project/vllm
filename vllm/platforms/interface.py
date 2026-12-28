@@ -255,19 +255,12 @@ class Platform:
 
         return cumem_available
 
-    def get_mem_allocator_instance(self) -> "MemAllocator":
+    @classmethod
+    def get_mem_allocator_instance(cls) -> "MemAllocator":
         """Return the platform's sleep-mode memory allocator instance."""
-        if self.is_cuda_alike():
-            from vllm.device_allocator.cumem import CuMemAllocator
-
-            return CuMemAllocator.get_instance()
-        if self.is_xpu():
-            from vllm.device_allocator.xpumem import XpuMemAllocator
-
-            return XpuMemAllocator.get_instance()
         raise RuntimeError(
             "Sleep mode allocator is not available on platform "
-            f"{type(self).__name__} (device_type={self.device_type})."
+            f"{cls.__name__} (device_type={getattr(cls, 'device_type', '')})."
         )
 
     def defer_lora_linear_bias(self) -> bool:
