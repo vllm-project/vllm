@@ -804,7 +804,7 @@ class GlmLoopIndexer(DeepseekV32Indexer):
                 x, self.weights_proj.weight.T, torch.float32
             )
 
-        from vllm.third_party import deep_gemm
+        import vllm.third_party.deep_gemm as deep_gemm
 
         gate = x.new_empty((x.shape[0], self.n_head), dtype=torch.float32)
         deep_gemm.bf16_gemm_nt(x, self.weights_proj.weight, gate)
@@ -1485,6 +1485,7 @@ class GlmLoopAttention(DeepseekV32Attention):
                         index_rope_interleave=self._index_rope_interleave,
                         quantize_mqa=False,
                     )
+                assert not isinstance(index_q_fp8, tuple)
                 for produced in (index_q_fp8, index_weights_out):
                     produced.record_stream(main)
             else:

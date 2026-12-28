@@ -135,6 +135,7 @@ def test_ep_mega_moe_error_within_mxfp8(dist_init, seed, fuse_shared, num_tokens
     logits = torch.randn(num_tokens, EXPERTS, generator=g).cuda()
     bias = (torch.randn(EXPERTS, generator=g) * 0.1).cuda()
     weights, ids = ops.grouped_topk(logits, 1, 1, TOP_K, True, 2.5, bias, 1, None)
+    assert experts.mega is not None
     out = experts.mega(x, weights, ids).double()
 
     exact = _moe(x, ref13, ref2, ids, weights, lambda v: v, shared_ref)

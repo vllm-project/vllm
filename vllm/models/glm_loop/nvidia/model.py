@@ -40,7 +40,6 @@ from vllm.model_executor.models.utils import (
     extract_layer_index,
     make_layers,
 )
-from vllm.models.deepseek_v32 import GlmMoeDsaForCausalLM
 from vllm.models.deepseek_v32.nvidia.model import (
     DeepseekV32DecoderLayer,
     DeepseekV32Model,
@@ -96,7 +95,10 @@ from .specialized_decode.boundary import (
 from .specialized_decode.config import specialized_decode_config
 
 if TYPE_CHECKING:
+    from vllm.models.deepseek_v32.nvidia.glm53_decode import GlmMoeDsaForCausalLM
     from vllm.multimodal.inputs import MultiModalFeatureSpec
+else:
+    from vllm.models.deepseek_v32 import GlmMoeDsaForCausalLM
 
 
 class GlmLoopTextMRoPE(SupportsMRoPE):

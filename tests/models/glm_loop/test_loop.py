@@ -278,6 +278,7 @@ def _write_loop_mtp_checkpoint(
         torch.manual_seed(0)
         model = DeepseekV3Model(config)
         state = model.state_dict()
+        assert config.indexer_types is not None
         for layer in range(config.num_hidden_layers):
             if config.indexer_types[layer] != "full":
                 continue
@@ -2546,7 +2547,7 @@ def test_loop_next_norm_binding_keeps_parameter_names(boundaries, coda):
 
 def test_loop_allows_pcp_dcp_config_and_cudagraph(tmp_path, loop_config):
     """GLM Loop accepts PCP and DCP configs and allows PCP CUDA graphs."""
-    from vllm.config import CompilationConfig, VllmConfig
+    from vllm.config import CompilationConfig, ParallelGroup, VllmConfig
     from vllm.model_executor.models.config import GlmLoopForCausalLMConfig
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
@@ -2555,10 +2556,12 @@ def test_loop_allows_pcp_dcp_config_and_cudagraph(tmp_path, loop_config):
     model_config = ModelConfig(
         model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
     )
-    for dcp in (1, 2):
+    for pcp, dcp in ((2, 1), (2, 2), (1, 2)):
         parallel_config = ParallelConfig(
-            prefill_context_parallel_size=2,
+            tensor_parallel_size=2 if pcp == 1 else 1,
+            prefill_context_parallel_size=pcp,
             decode_context_parallel_size=dcp,
+            distributed_executor_backend="mp",
             dcp_comm_backend="ag_rs",
         )
         vllm_config = VllmConfig(
@@ -2567,9 +2570,13 @@ def test_loop_allows_pcp_dcp_config_and_cudagraph(tmp_path, loop_config):
             compilation_config=CompilationConfig(cudagraph_mode="FULL_DECODE_ONLY"),
         )
         GlmLoopForCausalLMConfig.verify_and_update_config(vllm_config)
-        assert vllm_config.parallel_config.prefill_context_parallel_size == 2
+        assert vllm_config.parallel_config.prefill_context_parallel_size == pcp
         assert vllm_config.parallel_config.decode_context_parallel_size == dcp
-        PCPManager.validate_config(vllm_config, supports_mm_inputs=False)
+        if pcp > 1:
+            PCPManager.validate_config(vllm_config, supports_mm_inputs=False)
+        else:
+            q_proj = parallel_config.for_group(ParallelGroup.Q_PROJ)
+            assert q_proj.tensor_parallel_size == parallel_config.tensor_parallel_size
 
 
 def test_loop_reduced_moe_output_skips_duplicate_tp_all_reduce():

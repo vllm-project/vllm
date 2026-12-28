@@ -1119,7 +1119,7 @@ class _PublishingGemm(_Gemm):
             tDpredC[i] = cute.elem_less(tDcC[i], mC_mnl.shape)
 
         if cutlass.const_expr(self.use_scale):
-            scale_value = mScale[0].to(self.acc_dtype)  # type: ignore[index]
+            scale_value = mScale[0].to(self.acc_dtype)  # ty: ignore[not-subscriptable]
 
         if cutlass.const_expr(self.use_bias):
             gBias_mnl = cute.local_tile(
@@ -1303,7 +1303,7 @@ def _gemm(
         return compiled
     cta_k, ab_stages, sfb_tmem_stages, split_k = tactic
     assert not several or k % (cta_k * split_k) == 0
-    options = dict(
+    options: dict[str, Any] = dict(
         acc_dtype=cutlass.Float32,
         mma_tiler_mnk=(128, tile, cta_k),
         num_ab_stage=ab_stages,

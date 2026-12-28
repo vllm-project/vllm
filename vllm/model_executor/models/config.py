@@ -301,6 +301,7 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config import ParallelGroup
         from vllm.models.glm_loop.common.layout import (
             GLM_LOOP_WINDOW_GRANULARITY,
         )
@@ -309,6 +310,13 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
 
         cache_config = vllm_config.cache_config
         requested_cache_dtype = cache_config.cache_dtype
+        parallel_config = vllm_config.parallel_config
+        # Later cycles gather the TP-local query heads across DCP.
+        if parallel_config.decode_context_parallel_size > 1:
+            tp = parallel_config.tensor_parallel_size
+            groups = parallel_config.tensor_parallel_group_sizes
+            if groups.setdefault(ParallelGroup.Q_PROJ, tp) != tp:
+                raise ValueError("GLM Loop requires -tp.q_proj to equal TP")
         GlmMoeDsaForCausalLM.verify_and_update_config(vllm_config)
 
         hf_config = vllm_config.model_config.hf_text_config
@@ -389,7 +397,6 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
                 "fp8_e4m3 or nvfp4_ds_mla",
             )
 
-        parallel_config = vllm_config.parallel_config
         # Under PCP, large prefill steps (> 512 local tokens) are GPU-bound;
         # running them eagerly unlocks fused W_UV+quant (`_fused_values`),
         # overlapped PCP KV all-gathers, and avoids capturing large activation

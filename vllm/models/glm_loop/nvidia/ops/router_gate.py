@@ -16,6 +16,8 @@ the reductions are the stock kernel's, so the logits are bit-identical to
 `ll_bf16_gemm`'s.
 """
 
+from collections.abc import Callable
+
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -116,7 +118,7 @@ class _EarlyGate(LLBf16Dotprod):
                 ).to(gC.element_type)
 
 
-_compiled: dict[tuple[int, int, int], object] = {}
+_compiled: dict[tuple[int, int, int], Callable] = {}
 
 
 def _plan(tokens: int, k: int, n: int) -> int | None:
@@ -195,7 +197,7 @@ def logits(gate: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     if (tokens, k, bs) not in _compiled:
         compile_gate(weight, tokens)
     out = torch.empty(tokens, n, dtype=torch.float32, device=x.device)
-    _compiled[tokens, k, bs](  # type: ignore[operator]
+    _compiled[tokens, k, bs](
         to_cute(x, 16), to_cute(weight, 16), to_cute(out, 4), n, stream(x.device)
     )
     return out

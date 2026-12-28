@@ -479,52 +479,48 @@ class OneShot:
         )
         return out
 
-
-def _reduce_scatter_norm(
-    self: "OneShot",
-    x: torch.Tensor,
-    add: torch.Tensor,
-    residual: torch.Tensor,
-    gamma: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, ...] | None:
-    """`reduce_scatter(x, add)` followed by the stock fused add + RMSNorm
-    with `residual` and DeepGEMM's activation quantization: `(normed x,
-    new residual, FP8 codes, packed UE8M0 scales [rows, hidden / 512] at
-    strides (1, mn))`; None when the shapes do not fit."""
-    world = self.world
-    rows, hidden = add.shape
-    if (
-        x.dtype != torch.bfloat16
-        or not x.is_contiguous()
-        or x.shape != (world * rows, hidden)
-        or hidden != NORM_THREADS * NORM_VALUES
-        or rows > CTAS
-        or x.nbytes > world * MAX_BYTES
-        or not (add.is_contiguous() and residual.is_contiguous())
-    ):
-        return None
-    ch = self.scatter
-    device = x.device
-    z = torch.empty_like(add)
-    normed = torch.empty_like(add)
-    codes = torch.empty(rows, hidden, dtype=torch.float8_e4m3fn, device=device)
-    mn = (rows + 3) // 4 * 4
-    scales = torch.empty(hidden // 512 * mn, dtype=torch.int32, device=device)
-    scales = scales.as_strided((rows, hidden // 512), (1, mn))
-    tensors = (x, add, residual, gamma, z, normed, codes, scales)
-    args = (
-        *(Int64(t.data_ptr()) for t in tensors), *ch.args(), stream(device),
-    )  # fmt: skip
-    self._run(
-        ("rs_norm", rows, eps),
-        lambda: _ReduceScatterNorm(world, rows, hidden, eps, mn),
-        args,
-    )
-    return normed, z, codes, scales
-
-
-OneShot.reduce_scatter_norm = _reduce_scatter_norm  # type: ignore[attr-defined]
+    def reduce_scatter_norm(
+        self,
+        x: torch.Tensor,
+        add: torch.Tensor,
+        residual: torch.Tensor,
+        gamma: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """`reduce_scatter(x, add)` followed by the stock fused add + RMSNorm
+        with `residual` and DeepGEMM's activation quantization: `(normed x,
+        new residual, FP8 codes, packed UE8M0 scales [rows, hidden / 512] at
+        strides (1, mn))`; None when the shapes do not fit."""
+        world = self.world
+        rows, hidden = add.shape
+        if (
+            x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.shape != (world * rows, hidden)
+            or hidden != NORM_THREADS * NORM_VALUES
+            or rows > CTAS
+            or x.nbytes > world * MAX_BYTES
+            or not (add.is_contiguous() and residual.is_contiguous())
+        ):
+            return None
+        ch = self.scatter
+        device = x.device
+        z = torch.empty_like(add)
+        normed = torch.empty_like(add)
+        codes = torch.empty(rows, hidden, dtype=torch.float8_e4m3fn, device=device)
+        mn = (rows + 3) // 4 * 4
+        scales = torch.empty(hidden // 512 * mn, dtype=torch.int32, device=device)
+        scales = scales.as_strided((rows, hidden // 512), (1, mn))
+        tensors = (x, add, residual, gamma, z, normed, codes, scales)
+        args = (
+            *(Int64(t.data_ptr()) for t in tensors), *ch.args(), stream(device),
+        )  # fmt: skip
+        self._run(
+            ("rs_norm", rows, eps),
+            lambda: _ReduceScatterNorm(world, rows, hidden, eps, mn),
+            args,
+        )
+        return normed, z, codes, scales
 
 
 def install(manager: AgRsAll2AllManager, group: dist.ProcessGroup) -> None:

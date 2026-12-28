@@ -22,9 +22,9 @@ def use_mxfp8_weights(quant_config: QuantizationConfig | None) -> None:
             "GLM Loop needs an MXFP8 (1x32) or block-FP8 (128x128) checkpoint; "
             f"got FP8 weight blocks {quant_config.weight_block_size}."
         )
-    quant_config.is_scale_e8m0 = True  # type: ignore[attr-defined]
+    quant_config.is_scale_e8m0 = True  # ty: ignore[missing-attribute]
     # DeepGEMM takes per-128 activation groups against the 1x32 weight scales.
-    quant_config.activation_group_size = 128  # type: ignore[attr-defined]
+    quant_config.activation_group_size = 128  # ty: ignore[missing-attribute]
 
 
 def remap_mxfp8_scales(

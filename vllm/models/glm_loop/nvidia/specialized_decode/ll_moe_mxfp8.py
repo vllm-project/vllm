@@ -1460,6 +1460,7 @@ class LowLatencyMxfp8Moe:
         in permuted order, FP32 weights [rows, 8], permuted [rows, 8])."""
         rows = a1q.shape[0]
         if routed is None:
+            assert logits is not None
             ids, weights = top8(logits.contiguous(), self.bias, self.scale)
             order = None
         else:

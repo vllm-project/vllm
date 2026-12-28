@@ -1578,7 +1578,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         heads_base = self.num_heads * self.dcp_world_size
         head_set = {heads_base}
         if self.use_shardq:
-            head_set.add(self.num_heads * get_pcp_group(ParallelGroup.ATTENTION).world_size)
+            head_set.add(
+                self.num_heads * get_pcp_group(ParallelGroup.ATTENTION).world_size
+            )
         eligible_heads = sorted(h for h in head_set if h <= 64)
 
         # Warm both s_ahead=False (q_len*heads < 512) and s_ahead=True (>= 512).
@@ -2249,7 +2251,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_cache: torch.Tensor,
         topk_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
+        valid_counts: torch.Tensor,
         *,
         layer: AttentionLayer,
         block_size: int,
@@ -2257,6 +2259,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         return_lse: bool | None = None,
         kv_layer: AttentionLayer | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        seq_lens = valid_counts
         if isinstance(q, tuple):
             ql_nope, q_pe = q
             if q_pe.shape[-1] == 0 and ql_nope.is_contiguous():

@@ -19,7 +19,7 @@ supports it.
 """
 
 import types
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, cast
 
@@ -94,7 +94,7 @@ def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
 
 
 @contextmanager
-def stock_moe_backend(vllm_config: VllmConfig) -> Iterator[None]:
+def stock_moe_backend(vllm_config: VllmConfig) -> Generator[None]:
     """Build the stock `FusedMoE` (which holds the checkpoint weights until
     MegaMoE replaces it) with `auto` experts: the stock quantization methods
     do not take `deep_gemm_mega_moe`."""

@@ -30,6 +30,8 @@ unweighted, in (token, k) order: the unfinalized output of
 Dependents launch only at exit (as `mega_moe_mx`).
 """
 
+from collections.abc import Callable
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -1258,7 +1260,7 @@ def _token_maps(base: torch.Tensor, counts) -> torch.Tensor:
     return tensor_maps(specs, base.device)
 
 
-_compiled: dict[tuple, object] = {}
+_compiled: dict[tuple, Callable] = {}
 
 
 def _layout_matches() -> bool:
@@ -1480,5 +1482,5 @@ class MegaNv:
             else:
                 kernel = _MegaNvKernel(t, key[1], self.scale, key[3])
             _compiled[key] = cute.compile(kernel, *(to_cute(a, 16) for a in args), st)
-        _compiled[key](*(to_cute(a, 16) for a in args), st)  # type: ignore[operator]
+        _compiled[key](*(to_cute(a, 16) for a in args), st)
         return out, weights, self.identity[:t], ids
