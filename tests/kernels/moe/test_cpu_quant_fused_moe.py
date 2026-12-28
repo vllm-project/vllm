@@ -243,6 +243,38 @@ def test_w8a16_block_fp8_cpu_fused_moe(M, N, K, E, topk, seed):
     torch.testing.assert_close(a_inplace, out, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("M", [1, 16], ids=["decode", "prefill"])
+def test_w8a16_block_fp8_cpu_fused_moe_zero_padded_unit_scales(M):
+    """Zero-padded FP8 weights with unit scales must produce exact zeros."""
+    set_random_seed(0)
+    E, N, K = 2, 256, 256
+    a = torch.randn(M, K, dtype=torch.bfloat16)
+    topk_weight = torch.ones(M, 1, dtype=torch.float32)
+    topk_ids = torch.zeros(M, 1, dtype=torch.int32)
+    w1 = torch.zeros(E, 2 * N, K, dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros(E, K, N, dtype=torch.float8_e4m3fn)
+    w1_s = torch.ones(E, 2 * (N // 128), K // 128, dtype=torch.float32)
+    w2_s = torch.ones(E, K // 128, N // 128, dtype=torch.float32)
+
+    out = torch.empty_like(a)
+    ops.fused_experts_cpu(
+        out,
+        a,
+        _prepack_experts(w1),
+        _prepack_experts(w2),
+        topk_weight,
+        topk_ids,
+        ops.CPUQuantMethod.FP8_W8A16,
+        w1_s,
+        w2_s,
+        None,
+        None,
+        BLOCK_SIZE,
+        is_vnni=True,
+    )
+    assert torch.count_nonzero(out) == 0
+
+
 @pytest.mark.parametrize("M", [1, 64])
 @pytest.mark.parametrize("N,K,E,topk", [(256, 512, 8, 2), (768, 2048, 8, 4)])
 def test_w8a16_block_fp8_cpu_fused_moe_gelu_tanh(M, N, K, E, topk):

@@ -21,6 +21,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
     MultiModalConfig,
 )
+from vllm.config.parallel import ParallelGroup
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.scheduler import RunnerType
@@ -121,6 +122,7 @@ TokenizerMode = Literal[
     "deepseek_v4",
     "ergo",
     "inkling",
+    "intellect4",
     "kimi_k3",
     "cohere",
 ]
@@ -214,6 +216,11 @@ class ModelConfig:
       (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
       frontend; Python supports text-only inference with image and video
       limits set to zero.
+    - "intellect4" will always use the "hf" tokenizer but render chat
+      prompts with the INTELLECT-4 encoding instead of a Jinja template.
+      INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
+      not select it; pair it with `--reasoning-parser intellect4` and
+      `--tool-call-parser intellect4`.
     - "cohere" uses the standard HF tokenizer but renders the chat template
       via the `cohere_melody` library (cmd3 / cmd4 templates) instead of
       Jinja, and surfaces grounded-citation metadata on responses.
@@ -1737,9 +1744,12 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
+        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         if (
             decode_context_parallel_size > prefill_context_parallel_size
             and not self.use_mla
+            # With replicated queries, a DCP group's ranks share all their heads.
+            and q_tp == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(

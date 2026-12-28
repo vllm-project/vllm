@@ -6,23 +6,30 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use fastokens::{AddedTokenConfig, AddedTokenPolicy};
+use fs_err as fs;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 
-use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
+use crate::byte_level_decode::{ByteLevelTable, encode_byte_level};
+use crate::incremental::ByteDecodeStream;
+use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, read_checkpoint_json};
+
+// Use fastokens' own constants for the split patterns: it picks its fast scanner
+// by exact string comparison, so a copy that drifts would silently get slower.
 
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
 /// default in `TikTokenConverter`.
-const CL100K_BASE_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const CL100K_BASE_PATTERN: &str = fastokens::tiktoken::CL100K_BASE_PATTERN;
 
 /// Qwen BPE pattern from the checkpoint's `pretokenize_regex`.
-const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN_PATTERN: &str = fastokens::tiktoken::QWEN35_PATTERN;
 
 /// Kimi BPE pattern from `moonshotai/Kimi-K2-Instruct/tokenization_kimi.py`.
-const KIMI_PATTERN: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const KIMI_PATTERN: &str = fastokens::tiktoken::KIMI_PATTERN;
 
 /// Fallback number of reserved special-token slots to assume when the caller
 /// passes no model `vocab_size`.
@@ -80,8 +87,16 @@ pub struct TiktokenTokenizer {
 }
 
 enum Backend {
+    Fastokens(FastokensBackend),
     Riptoken(RiptokenBackend),
     TiktokenRs(TiktokenRsBackend),
+}
+
+struct FastokensBackend {
+    inner: Box<fastokens::Tokenizer>,
+    /// The bytes of each base token. Added tokens are not byte-level pieces:
+    /// they decode to their content, as in tiktoken.
+    base_tokens: ByteLevelTable,
 }
 
 struct RiptokenBackend {
@@ -160,6 +175,41 @@ impl TokenMetadata {
 
     fn id_to_token(&self, token_id: u32) -> Option<String> {
         self.token_by_id.get(&token_id).cloned()
+    }
+}
+
+impl FastokensBackend {
+    fn encode(&self, text: &str, policy: AddedTokenPolicy) -> Result<Vec<u32>> {
+        self.inner
+            .encode_with_policy(text, false, policy)
+            .map_err(|error| backend!("encoding failed: {}", error.as_report()))
+    }
+
+    fn decode(&self, token_ids: &[u32]) -> String {
+        let mut bytes = Vec::with_capacity(token_ids.len() * 4);
+        for &token_id in token_ids {
+            // An unknown id contributes no text, as with riptoken.
+            if let Some(token) = self.token_bytes(token_id) {
+                bytes.extend_from_slice(token);
+            }
+        }
+        // TODO: use `from_utf8_lossy_owned` once it's stabilized.
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn token_bytes(&self, token_id: u32) -> Option<&[u8]> {
+        self.base_tokens
+            .get(token_id)
+            .or_else(|| Some(self.inner.added_tokens()?.id_to_token(token_id)?.as_bytes()))
+    }
+
+    /// Base tokens first, by their exact bytes, as tiktoken's
+    /// `encode_single_token` and riptoken do.
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner
+            .model()
+            .token_to_id(&encode_byte_level(token.as_bytes()))
+            .or_else(|| self.inner.added_tokens()?.token_to_id(token))
     }
 }
 
@@ -247,7 +297,24 @@ impl TiktokenTokenizer {
     ///
     /// Special / added tokens are read from `tokenizer_config.json` in the same
     /// directory when present.
+    ///
+    /// Tries fastokens, then riptoken (unless `VLLM_RS_DISABLE_RIPTOKEN` is
+    /// set), then tiktoken-rs. riptoken merges tied pairs in pieces of 500
+    /// bytes or more from the right, so for a file fastokens rejects such
+    /// pieces can encode differently from tiktoken.
     pub fn new(path: &Path, options: TiktokenOptions<'_>) -> Result<Self> {
+        match Self::new_fastokens(path, options) {
+            Ok(tokenizer) => return Ok(tokenizer),
+            Err(error) => {
+                warn!(
+                    path = %path.display(),
+                    error = %error.as_report(),
+                    "failed to load tokenizer with fastokens; falling back (riptoken, if used, can \
+                     encode pieces of 500 bytes or more differently from tiktoken)"
+                );
+            }
+        }
+
         if std::env::var_os(DISABLE_RIPTOKEN_ENV).is_some() {
             return Self::new_tiktoken_rs(path, options);
         }
@@ -263,6 +330,58 @@ impl TiktokenTokenizer {
                 Self::new_tiktoken_rs(path, options)
             }
         }
+    }
+
+    /// Load from `tiktoken.model` / `*.tiktoken` with fastokens.
+    ///
+    /// fastokens turns the ranks into BPE merges, so it rejects rank tables
+    /// that are sparse or hold a token that does not split into two
+    /// lower-ranked tokens.
+    pub fn new_fastokens(path: &Path, options: TiktokenOptions<'_>) -> Result<Self> {
+        info!(path = %path.display(), "loading tokenizer with fastokens (BPE file)");
+
+        let config = LoadedTiktokenConfig::load(path, options.vocab_size)?;
+        let ranks: Vec<(Vec<u8>, u32)> = config.encoder.into_iter().collect();
+        // tiktoken matches an added token by its exact text, so the HF
+        // `single_word`/`lstrip`/`rstrip`/`normalized` flags stay off.
+        let added_tokens: Vec<AddedTokenConfig> = config
+            .special_tokens_encoder
+            .into_iter()
+            .map(|(content, id)| AddedTokenConfig {
+                id,
+                content,
+                single_word: false,
+                lstrip: false,
+                rstrip: false,
+                normalized: false,
+                special: config.metadata.is_special_id(id),
+            })
+            .collect();
+        let inner = fastokens::Tokenizer::from_tiktoken_ranks_with_added_tokens(
+            &ranks,
+            bpe_pattern(options.model_type),
+            &added_tokens,
+        )
+        .map_err(|error| {
+            backend!(
+                "failed to create fastokens tokenizer from {}: {}",
+                path.display(),
+                error.as_report()
+            )
+        })?;
+
+        // fastokens rejects sparse ranks, so every base id has a token.
+        let base_tokens = ByteLevelTable::new(
+            (0..config.metadata.num_base_tokens).map(|id| inner.model().id_to_token(id)),
+        );
+
+        Ok(Self {
+            backend: Backend::Fastokens(FastokensBackend {
+                inner: Box::new(inner),
+                base_tokens,
+            }),
+            metadata: config.metadata,
+        })
     }
 
     /// Load from `tiktoken.model` / `*.tiktoken` with riptoken.
@@ -329,29 +448,29 @@ struct LoadedTiktokenConfig {
 
 impl LoadedTiktokenConfig {
     fn load(path: &Path, vocab_size: Option<u32>) -> Result<Self> {
-        let content = std::fs::read_to_string(path).map_err(|error| {
-            backend!(
-                "failed to read tiktoken file {}: {}",
-                path.display(),
-                error.as_report()
-            )
-        })?;
+        let content = fs::read_to_string(path)
+            .map_err(|error| backend!("failed to read tiktoken file: {}", error.as_report()))?;
         let mut encoder: FxHashMap<Vec<u8>, u32> =
             FxHashMap::with_capacity_and_hasher(content.lines().count(), Default::default());
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             if line.is_empty() {
                 continue;
             }
+            let at = || format!("{}:{}", path.display(), index + 1);
             let mut parts = line.split_whitespace();
-            let token_b64 =
-                parts.next().ok_or_else(|| backend!("missing token in tiktoken file"))?;
-            let rank_str = parts.next().ok_or_else(|| backend!("missing rank in tiktoken file"))?;
-            let token_bytes = base64::engine::general_purpose::STANDARD
-                .decode(token_b64)
-                .map_err(|error| backend!("invalid base64 in tiktoken file: {error}"))?;
+            let token_b64 = parts
+                .next()
+                .ok_or_else(|| backend!("missing token in tiktoken file at {}", at()))?;
+            let rank_str = parts
+                .next()
+                .ok_or_else(|| backend!("missing rank in tiktoken file at {}", at()))?;
+            let token_bytes =
+                base64::engine::general_purpose::STANDARD.decode(token_b64).map_err(|error| {
+                    backend!("invalid base64 in tiktoken file at {}: {error}", at())
+                })?;
             let rank: u32 = rank_str
                 .parse()
-                .map_err(|error| backend!("invalid rank in tiktoken file: {error}"))?;
+                .map_err(|error| backend!("invalid rank in tiktoken file at {}: {error}", at()))?;
             encoder.insert(token_bytes, rank);
         }
 
@@ -362,10 +481,7 @@ impl LoadedTiktokenConfig {
         let added_tokens_by_id = parent_dir
             .map(|dir| dir.join("tokenizer_config.json"))
             .filter(|p| p.exists())
-            .and_then(|config_path| {
-                let content = std::fs::read_to_string(&config_path).ok()?;
-                parse_checkpoint_json(&content).ok()
-            })
+            .and_then(|config_path| read_checkpoint_json(&config_path).ok())
             .map(|config: TiktokenTokenizerConfig| config.added_tokens_decoder)
             .unwrap_or_default();
 
@@ -437,10 +553,11 @@ impl Tokenizer for TiktokenTokenizer {
         _add_special_tokens: bool,
         added_tokens: AddedTokens,
     ) -> Result<Vec<u32>> {
-        // Tiktoken does not have a separate add_special_tokens toggle; both
-        // backends recognize registered special tokens in the input.
+        // Tiktoken does not have a separate add_special_tokens toggle; every
+        // backend recognizes registered special tokens in the input.
         Ok(match added_tokens {
             AddedTokens::All => match &self.backend {
+                Backend::Fastokens(backend) => backend.encode(text, AddedTokenPolicy::All)?,
                 Backend::Riptoken(backend) => backend.encode(text),
                 Backend::TiktokenRs(backend) => backend.encode(text),
             },
@@ -448,14 +565,21 @@ impl Tokenizer for TiktokenTokenizer {
                 // Every added token is registered as a tiktoken special token,
                 // so allow only the ones not flagged `special`.
                 // TODO: avoid collecting `allowed_special` every time this method is called.
-                let allowed_special: HashSet<&str> =
-                    self.metadata.non_special_added_tokens.iter().map(String::as_str).collect();
+                let allowed_special = || -> HashSet<&str> {
+                    self.metadata.non_special_added_tokens.iter().map(String::as_str).collect()
+                };
                 match &self.backend {
-                    Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special),
-                    Backend::TiktokenRs(backend) => backend.inner.encode(text, &allowed_special).0,
+                    Backend::Fastokens(backend) => {
+                        backend.encode(text, AddedTokenPolicy::SkipSpecial)?
+                    }
+                    Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special()),
+                    Backend::TiktokenRs(backend) => {
+                        backend.inner.encode(text, &allowed_special()).0
+                    }
                 }
             }
             AddedTokens::None => match &self.backend {
+                Backend::Fastokens(backend) => backend.encode(text, AddedTokenPolicy::None)?,
                 Backend::Riptoken(backend) => backend.inner.encode_ordinary(text),
                 Backend::TiktokenRs(backend) => backend.inner.encode_ordinary(text),
             },
@@ -469,7 +593,7 @@ impl Tokenizer for TiktokenTokenizer {
         //    special token (named or `<|reserved_token_{id}|>` placeholder, matching
         //    `tokenization_kimi.py`). The tiktoken-rs backend additionally drops ids at or above
         //    that bound so `_decode_native_and_split` cannot panic; riptoken's `decode_bytes`
-        //    already skips unknown ids.
+        //    already skips unknown ids, and so does `FastokensBackend::decode`.
         //
         // 2. When `skip_special_tokens = true`, ids in `[num_base_tokens, vocab_upper_bound)` are
         //    dropped *unless* they were marked `"special": false` in `added_tokens_decoder`. This
@@ -487,6 +611,7 @@ impl Tokenizer for TiktokenTokenizer {
         };
 
         Ok(match &self.backend {
+            Backend::Fastokens(backend) => backend.decode(ids),
             Backend::Riptoken(backend) => backend.decode(ids),
             Backend::TiktokenRs(backend) => backend.decode(ids, &self.metadata),
         })
@@ -494,6 +619,7 @@ impl Tokenizer for TiktokenTokenizer {
 
     fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
         match &self.backend {
+            Backend::Fastokens(backend) => backend.token_bytes(token_id).map(<[u8]>::to_vec),
             Backend::Riptoken(backend) => backend.inner.decode_single_token_bytes(token_id).ok(),
             // Same bound as `TiktokenRsBackend::decode`, which would panic past it.
             Backend::TiktokenRs(backend) => {
@@ -506,6 +632,7 @@ impl Tokenizer for TiktokenTokenizer {
 
     fn token_to_id(&self, token: &str) -> Option<u32> {
         match &self.backend {
+            Backend::Fastokens(backend) => backend.token_to_id(token),
             Backend::Riptoken(backend) => backend.token_to_id(token),
             Backend::TiktokenRs(backend) => backend.token_to_id(token),
         }
@@ -517,6 +644,20 @@ impl Tokenizer for TiktokenTokenizer {
 
     fn is_special_id(&self, token_id: u32) -> bool {
         self.metadata.is_special_id(token_id)
+    }
+
+    fn create_decode_stream(
+        &self,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Box<dyn IncrementalDecoder + '_> {
+        Box::new(ByteDecodeStream::new(
+            self,
+            prompt_token_ids,
+            skip_special_tokens,
+            min_bytes_to_buffer,
+        ))
     }
 
     fn vocab_size(&self) -> usize {
@@ -552,8 +693,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CL100K_BASE_PATTERN, KIMI_PATTERN, QWEN_PATTERN, TiktokenOptions, TiktokenTokenizer,
-        TiktokenTokenizerConfig, bpe_pattern,
+        Backend, CL100K_BASE_PATTERN, KIMI_PATTERN, QWEN_PATTERN, TiktokenOptions,
+        TiktokenTokenizer, TiktokenTokenizerConfig, bpe_pattern,
     };
     use crate::{AddedTokens, Tokenizer};
 
@@ -601,9 +742,53 @@ mod tests {
         path
     }
 
+    /// Write a `*.tiktoken` file of the 256 single bytes followed by `merges`,
+    /// ranked in order from 256.
+    fn write_bpe_file_with_merges(dir: &Path, merges: &[&[u8]]) -> PathBuf {
+        let mut content = String::new();
+        let tokens = (0u8..=255).map(|byte| vec![byte]).chain(merges.iter().map(|m| m.to_vec()));
+        for (rank, token) in tokens.enumerate() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(token);
+            content.push_str(&format!("{b64} {rank}\n"));
+        }
+        let path = dir.join("merges.tiktoken");
+        fs::write(&path, content).expect("write tiktoken file");
+        path
+    }
+
+    /// What tiktoken gives for a run of `n` `a` bytes when `aa` (rank 256) is
+    /// the only merge: every pair ties, and the leftmost merges first.
+    fn leftmost_pair_ids(n: usize) -> Vec<u32> {
+        let mut ids = vec![256; n / 2];
+        if n % 2 == 1 {
+            ids.push(u32::from(b'a'));
+        }
+        ids
+    }
+
+    #[test]
+    fn tiktoken_load_error_names_the_physical_line() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("bad.tiktoken");
+        fs::write(&path, "IQ== 0\n\nIg== x\n").expect("write tiktoken file");
+
+        let Err(error) = TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS) else {
+            panic!("a malformed rank should fail to load");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "tokenizer error: invalid rank in tiktoken file at {}:3: invalid digit \
+                 found in string",
+                path.display()
+            )
+        );
+    }
+
     /// Build a `TiktokenTokenizer` with each backend from a BPE file.
     fn explicit_backends(path: &Path, options: TiktokenOptions<'_>) -> Vec<TiktokenTokenizer> {
         vec![
+            TiktokenTokenizer::new_fastokens(path, options).expect("load fastokens backend"),
             TiktokenTokenizer::new_riptoken(path, options).expect("load riptoken backend"),
             TiktokenTokenizer::new_tiktoken_rs(path, options).expect("load tiktoken-rs backend"),
         ]
@@ -627,6 +812,8 @@ mod tests {
             let ids = backend.encode("你", false).unwrap();
             let full = backend.decode(&ids, false).unwrap();
             assert_eq!(full, "你");
+            // The synthetic vocab has single bytes only, so a prefix is a partial character.
+            assert_eq!(backend.decode(&ids[..1], false).unwrap(), "\u{FFFD}");
 
             let text_with_multibyte = "Hello你好World";
             let all_ids = backend.encode(text_with_multibyte, false).unwrap();
@@ -726,14 +913,21 @@ mod tests {
     fn tiktoken_sparse_base_ranks_are_not_misclassified_as_special() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let bpe_path = write_sparse_rank_bpe_file(dir.path());
+        let options = TiktokenOptions {
+            vocab_size: Some(1002),
+            ..DEFAULT_OPTIONS
+        };
 
-        for backend in explicit_backends(
-            &bpe_path,
-            TiktokenOptions {
-                vocab_size: Some(1002),
-                ..DEFAULT_OPTIONS
-            },
-        ) {
+        // fastokens rejects sparse ranks, so `new` falls back to riptoken.
+        assert!(TiktokenTokenizer::new_fastokens(&bpe_path, options).is_err());
+        let fallback = TiktokenTokenizer::new(&bpe_path, options).expect("load fallback backend");
+        assert!(matches!(fallback.backend, Backend::Riptoken(_)));
+        for backend in [
+            fallback,
+            TiktokenTokenizer::new_riptoken(&bpe_path, options).expect("load riptoken backend"),
+            TiktokenTokenizer::new_tiktoken_rs(&bpe_path, options)
+                .expect("load tiktoken-rs backend"),
+        ] {
             let sparse_id = backend.token_to_id("SPARSE");
             assert_eq!(sparse_id, Some(1000));
             assert_eq!(backend.id_to_token(1000).as_deref(), Some("SPARSE"));
@@ -957,6 +1151,21 @@ mod tests {
         assert_eq!(backend.decode(&[h, unknown_id, i], false).unwrap(), "Hi");
     }
 
+    #[test]
+    fn fastokens_decode_unknown_token_id_does_not_panic() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = write_synthetic_bpe_file(dir.path());
+        let backend = TiktokenTokenizer::new_fastokens(&path, DEFAULT_OPTIONS)
+            .expect("load fastokens backend");
+
+        let unknown_id: u32 = 999_999;
+        assert_eq!(backend.decode(&[unknown_id], false).unwrap(), "");
+
+        let h = backend.encode("H", false).unwrap()[0];
+        let i = backend.encode("i", false).unwrap()[0];
+        assert_eq!(backend.decode(&[h, unknown_id, i], false).unwrap(), "Hi");
+    }
+
     /// Streaming decode of CJK text through tiktoken should produce the
     /// original text without errors, even though individual tokens may
     /// represent partial UTF-8 byte sequences.
@@ -1074,6 +1283,34 @@ mod tests {
     }
 
     #[test]
+    fn fastokens_token_to_id_resolves_base_and_added_tokens() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let bpe_path = write_synthetic_bpe_file(dir.path());
+        fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{
+                "added_tokens_decoder": {
+                    "257": { "content": "<think>", "special": false }
+                }
+            }"#,
+        )
+        .expect("write tokenizer_config.json");
+        let backend = TiktokenTokenizer::new_fastokens(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(258),
+                ..DEFAULT_OPTIONS
+            },
+        )
+        .expect("load fastokens backend");
+
+        assert_eq!(backend.token_to_id("H"), Some(b'H' as u32));
+        assert_eq!(backend.id_to_token(b'H' as u32).as_deref(), Some("H"));
+        assert_eq!(backend.token_to_id("<think>"), Some(257));
+        assert_eq!(backend.id_to_token(257).as_deref(), Some("<think>"));
+    }
+
+    #[test]
     fn tiktoken_rs_token_to_id_handles_unknown_special_like_text_without_panicking() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let path = write_synthetic_bpe_file(dir.path());
@@ -1091,5 +1328,99 @@ mod tests {
             TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS).expect("load riptoken backend");
 
         assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
+    }
+
+    #[test]
+    fn fastokens_token_to_id_handles_unknown_special_like_text_without_panicking() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = write_synthetic_bpe_file(dir.path());
+        let backend = TiktokenTokenizer::new_fastokens(&path, DEFAULT_OPTIONS)
+            .expect("load fastokens backend");
+
+        assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
+    }
+
+    /// Run lengths around the points where a backend switches merge algorithm
+    /// (fastokens above 128 bytes, riptoken at 500).
+    const RUN_LENGTHS: [usize; 10] = [0, 1, 2, 127, 128, 129, 499, 500, 501, 1001];
+
+    /// Long pieces must still merge equal-rank pairs from the left, as
+    /// tiktoken does.
+    #[test]
+    fn tiktoken_long_runs_merge_equal_rank_pairs_from_the_left() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = write_bpe_file_with_merges(dir.path(), &[b"aa"]);
+
+        for (name, tokenizer) in [
+            ("new", TiktokenTokenizer::new(&path, DEFAULT_OPTIONS)),
+            (
+                "fastokens",
+                TiktokenTokenizer::new_fastokens(&path, DEFAULT_OPTIONS),
+            ),
+            (
+                "tiktoken-rs",
+                TiktokenTokenizer::new_tiktoken_rs(&path, DEFAULT_OPTIONS),
+            ),
+        ] {
+            let tokenizer = tokenizer.expect("load tokenizer");
+            for n in RUN_LENGTHS {
+                let ids = tokenizer.encode(&"a".repeat(n), false).unwrap();
+                assert_eq!(ids, leftmost_pair_ids(n), "{name}: run of {n}");
+            }
+        }
+    }
+
+    /// An added token decodes to its content, even when that content is made
+    /// only of characters the GPT-2 byte-level table maps back to bytes.
+    #[test]
+    fn tiktoken_decode_emits_latin1_added_token_content() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let bpe_path = write_synthetic_bpe_file(dir.path());
+        fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{
+                "added_tokens_decoder": {
+                    "257": { "content": "<|é|>", "special": false }
+                }
+            }"#,
+        )
+        .expect("write tokenizer_config.json");
+        let options = TiktokenOptions {
+            vocab_size: Some(258),
+            ..DEFAULT_OPTIONS
+        };
+
+        let backends = std::iter::once(TiktokenTokenizer::new(&bpe_path, options).unwrap())
+            .chain(explicit_backends(&bpe_path, options));
+        for backend in backends {
+            let ids = backend.encode("x<|é|>y", false).unwrap();
+            assert_eq!(ids, [u32::from(b'x'), 257, u32::from(b'y')]);
+            assert_eq!(backend.decode(&ids, false).unwrap(), "x<|é|>y");
+            assert_eq!(backend.decode(&[257], true).unwrap(), "<|é|>");
+        }
+    }
+
+    /// `token_to_id` finds a vocabulary entry that the split pattern cuts
+    /// into several pieces. tiktoken-rs looks base tokens up by encoding the
+    /// text, so it misses such entries and is not checked here.
+    #[test]
+    fn tiktoken_token_to_id_finds_entries_the_split_pattern_cuts() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        // cl100k_base splits ` I'` into ` I` and `'`.
+        let path = write_bpe_file_with_merges(dir.path(), &[b" I", b" I'"]);
+
+        for tokenizer in [
+            TiktokenTokenizer::new(&path, DEFAULT_OPTIONS),
+            TiktokenTokenizer::new_fastokens(&path, DEFAULT_OPTIONS),
+            TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS),
+        ] {
+            let tokenizer = tokenizer.expect("load tokenizer");
+            assert_eq!(
+                tokenizer.encode(" I'", false).unwrap(),
+                [256, u32::from(b'\'')]
+            );
+            assert_eq!(tokenizer.token_to_id(" I'"), Some(257));
+            assert_eq!(tokenizer.token_to_id(" I"), Some(256));
+        }
     }
 }
