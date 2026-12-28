@@ -244,7 +244,6 @@ def _run_chunked_prefill(
     Returns physical mamba block id -> the token offset of the state it holds,
     mirroring the GDN kernel: the running slot ends up at the chunk end.
     """
-    mamba_manager = manager.coordinator.single_type_managers[MAMBA_GROUP_ID]
     state_at: dict[int, int] = {}
     # `budgets` fragments the first steps; afterwards the request is alone and
     # gets as much as it can use, so the prefill always finishes.
@@ -263,7 +262,7 @@ def _run_chunked_prefill(
             is not None
         )
         request.num_computed_tokens = computed + num_new
-        blocks = mamba_manager.req_to_blocks[request.request_id]
+        blocks = manager.get_blocks(request.request_id).blocks[MAMBA_GROUP_ID]
         running = cdiv(request.num_computed_tokens, MAMBA_BLOCK_SIZE) - 1
         state_at[blocks[running].block_id] = request.num_computed_tokens
     return state_at
@@ -279,9 +278,10 @@ def _count_cached_boundary_states(
 
     Returns the number of cached slots checked.
     """
-    mamba_manager = manager.coordinator.single_type_managers[MAMBA_GROUP_ID]
     checked = 0
-    for pos, block in enumerate(mamba_manager.req_to_blocks[request.request_id]):
+    for pos, block in enumerate(
+        manager.get_blocks(request.request_id).blocks[MAMBA_GROUP_ID]
+    ):
         if block.is_null or block.block_hash is None:
             continue
         claimed = block.block_hash_num_tokens
@@ -988,18 +988,16 @@ def test_mamba_prefill_split_declarative_matrix(
     assert actual_steps == list(spec.expected_steps)
 
     # Verify the exact Mamba prefix-cache positions available along target.
-    pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
     mamba_cached = [
         (idx + 1) * spec.hash_block_size
         for idx, block_hash in enumerate(target.block_hashes)
-        if pool.get_cached_block(block_hash, [MAMBA_GROUP_ID]) is not None
+        if manager.has_cached_block(block_hash, MAMBA_GROUP_ID)
     ]
     assert mamba_cached == list(spec.expected_mamba_cached)
 
     # Verify the core req_to_blocks[i] positional invariant on the live table.
-    mamba_blocks = scheduler.kv_cache_manager.get_blocks(target.request_id).blocks[
-        MAMBA_GROUP_ID
-    ]
+    mamba_blocks = manager.get_blocks(target.request_id).blocks[MAMBA_GROUP_ID]
     for slot, blk in enumerate(mamba_blocks):
         if not blk.is_null and blk.block_hash_num_tokens is not None:
             assert (

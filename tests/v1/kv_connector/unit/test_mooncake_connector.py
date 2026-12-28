@@ -440,15 +440,9 @@ def test_basic_interface():
     assert request_id in kv_connector_metadata.reqs_to_recv["my-engine-id"]
     req_meta = kv_connector_metadata.reqs_to_recv["my-engine-id"][request_id]
 
-    # local_block_ids is list[list[int]] (per-group); flatten for comparison.
-    all_block_ids = [bid for group in req_meta.local_block_ids for bid in group]
-    for block_id, block in zip(
-        all_block_ids,
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ],
-    ):
-        assert block_id == block.block_id
+    assert tuple(req_meta.local_block_ids) == scheduler.kv_cache_manager.get_block_ids(
+        request_id
+    )
 
 
 @pytest.mark.parametrize(

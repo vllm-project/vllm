@@ -74,9 +74,8 @@ def _create_chunked_scheduler(async_scheduling: bool):
 
 
 def _num_null_blocks(scheduler, request_id: str) -> int:
-    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
-    null_block = manager._null_block
-    return sum(1 for b in manager.req_to_blocks[request_id] if b is null_block)
+    blocks = scheduler.kv_cache_manager.get_blocks(request_id).blocks[0]
+    return sum(block.is_null for block in blocks)
 
 
 def test_num_in_flight_tokens_accounting():
@@ -105,16 +104,16 @@ def test_swa_free_waits_for_in_flight_step():
     )[0]
     scheduler.add_request(request)
     req_id = request.request_id
-    block_pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
 
     out0 = scheduler.schedule()  # prefill, in flight from here on
-    free_after_prefill = block_pool.get_num_free_blocks()
+    free_after_prefill = manager.get_num_free_blocks()
 
     # Decode scheduled while the prefill still reads the out-of-window blocks:
     # they must not be freed yet.
     out1 = scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == 0
-    assert block_pool.get_num_free_blocks() == free_after_prefill
+    assert manager.get_num_free_blocks() == free_after_prefill
 
     # Prefill output processed; the next allocate frees the out-of-window
     # blocks.
@@ -122,8 +121,7 @@ def test_swa_free_waits_for_in_flight_step():
     scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_WINDOW_BLOCKS
     assert (
-        block_pool.get_num_free_blocks()
-        == free_after_prefill + NUM_OUT_OF_WINDOW_BLOCKS
+        manager.get_num_free_blocks() == free_after_prefill + NUM_OUT_OF_WINDOW_BLOCKS
     )
     # Not double-freed on the following steps.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
@@ -173,23 +171,21 @@ def test_chunked_local_free_waits_for_in_flight_step():
     )[0]
     scheduler.add_request(request)
     req_id = request.request_id
-    block_pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager
 
     out0 = scheduler.schedule()  # prefill, in flight from here on
-    free_after_prefill = block_pool.get_num_free_blocks()
+    free_after_prefill = manager.get_num_free_blocks()
 
     # Decode scheduled while the prefill still reads the out-of-chunk blocks.
     out1 = scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == 0
-    assert block_pool.get_num_free_blocks() == free_after_prefill
+    assert manager.get_num_free_blocks() == free_after_prefill
 
     # Prefill output processed; the next allocate frees the out-of-chunk blocks.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     scheduler.schedule()
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_CHUNK_BLOCKS
-    assert (
-        block_pool.get_num_free_blocks() == free_after_prefill + NUM_OUT_OF_CHUNK_BLOCKS
-    )
+    assert manager.get_num_free_blocks() == free_after_prefill + NUM_OUT_OF_CHUNK_BLOCKS
     # Not double-freed on the following steps.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     scheduler.schedule()

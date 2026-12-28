@@ -3642,12 +3642,7 @@ def test_decode():
         req0, 4, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert new_blocks is not None and len(new_blocks.blocks[0]) == 0
-    assert (
-        manager.coordinator.single_type_managers[0]
-        .req_to_blocks[req0.request_id][-1]
-        .block_hash
-        is None
-    )
+    assert manager.get_blocks(req0.request_id).blocks[0][-1].block_hash is None
 
     # Append slots with allocating a new block.
     req0.num_computed_tokens = 59
@@ -3659,18 +3654,9 @@ def test_decode():
         req0, 19, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
     assert new_blocks is not None and len(new_blocks.blocks[0]) == 1
-    assert (
-        manager.coordinator.single_type_managers[0]
-        .req_to_blocks[req0.request_id][-2]
-        .block_hash
-        is not None
-    )
-    assert (
-        manager.coordinator.single_type_managers[0]
-        .req_to_blocks[req0.request_id][-1]
-        .block_hash
-        is None
-    )
+    tail = manager.get_blocks(req0.request_id).blocks[0]
+    assert tail[-2].block_hash is not None
+    assert tail[-1].block_hash is None
 
 
 def test_evict():
@@ -4350,21 +4336,17 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     manager.allocate_slots(
         req0, 48, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    block_part0 = manager.coordinator.single_type_managers[0].req_to_blocks[
-        req0.request_id
-    ]
+    block_part0 = manager.get_block_ids(req0.request_id)[0]
 
     # | Common-0 | Common-1 | Common-2 | Req1-3 | Req1-4 | Req1-5 | ... |
     req1 = make_request("1", common_token_ids * 2, block_size, sha256)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
-    assert computed_blocks.blocks[0] == block_part0
+    assert computed_blocks.get_block_ids()[0] == block_part0
     assert num_computed_tokens == 3 * 16
     manager.allocate_slots(
         req1, 48, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    block_part1 = manager.coordinator.single_type_managers[0].req_to_blocks[
-        req1.request_id
-    ]
+    block_part1 = list(manager.get_blocks(req1.request_id).blocks[0])
     # | Common-0 | Common-1 | Common-2 | Req1-3 (F) | Req1-4 (F) |
     # | Req1-5(F)| ... |
     manager.free(req1)
@@ -5675,7 +5657,7 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
         full_sequence_must_fit=True,
     )
     assert blocks is not None
-    held = [b for b in manager.coordinator.get_blocks("1")[1] if not b.is_null]
+    held = [b for b in manager.get_blocks("1").blocks[1] if not b.is_null]
     # The 44-token request's tail from block 8, except blocks the hit left null.
     assert len(held) == num_held_blocks
 
@@ -5866,7 +5848,13 @@ def test_zero_retention_is_ignored_for_full_attention():
         hash_block_size=16,
         retention_interval=0,
     )
-    assert manager.coordinator.retention_interval == 0
+    tokens = list(range(33))
+    request = make_request("warm", tokens, 16, sha256)
+    assert manager.allocate_slots(request, len(tokens)) is not None
+    manager.free(request)
+    manager.new_step_starts()
+    replay = make_request("replay", tokens, 16, sha256)
+    assert manager.get_num_cached_tokens(replay) == 32
 
 
 def test_positive_retention_rejects_full_attention():
@@ -5904,7 +5892,11 @@ def test_mamba_retention_interval_only_allows_zero_or_none(
             hash_block_size=16,
             retention_interval=retention_interval,
         )
-        assert manager.coordinator.retention_interval == retention_interval
+        request = make_request("warm", list(range(32)), 16, sha256)
+        assert manager.allocate_slots(request, 32) is not None
+        assert manager.has_cached_block(
+            request.block_hashes[1], group_types.index("mamba")
+        )
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             make_kv_cache_manager(
@@ -6738,13 +6730,11 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
     )
     assert blocks is not None
 
-    swa_manager = manager.coordinator.single_type_managers[1]
-    null_block = manager.block_pool.null_block
     cached_ids: set[int] = set()
     uncached_ids: set[int] = set()
     cached_hash_indices: list[int] = []
-    for i, block in enumerate(swa_manager.req_to_blocks[req.request_id]):
-        if block is null_block:
+    for i, block in enumerate(manager.get_blocks(req.request_id).blocks[1]):
+        if block.is_null:
             continue
         if block.block_hash is None:
             uncached_ids.add(block.block_id)
@@ -7973,30 +7963,31 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
         "num_speculative_blocks",
         "prefill_checkpoint",
         "evictable_hit",
+        "required_blocks",
     ),
     [
-        (0, 64, 96, 0, False, False),
-        (0, 64, 96, 2, False, False),
-        (0, 64, 96, 0, True, False),
-        (0, 64, 1, 0, False, False),
-        (0, 60, 100, 0, False, False),
-        (0, 70, 2, 2, False, False),
-        (32, 48, 64, 0, False, False),
-        (32, 48, 64, 2, True, True),
-        (32, 17, 7, 0, False, True),
-        (32, 17, 7, 2, False, False),
+        (0, 64, 96, 0, False, False, 14),
+        (0, 64, 96, 2, False, False, 18),
+        (0, 64, 96, 0, True, False, 16),
+        (0, 64, 1, 0, False, False, 9),
+        (0, 60, 100, 0, False, False, 14),
+        (0, 70, 2, 2, False, False, 11),
+        (32, 48, 64, 0, False, False, 11),
+        (32, 48, 64, 2, True, True, 19),
+        (32, 17, 7, 0, False, True, 6),
+        (32, 17, 7, 2, False, False, 8),
     ],
 )
-def test_mamba_sync_external_hit_fits_its_prediction(
+def test_mamba_sync_external_hit_admission(
     num_local_tokens,
     num_external_tokens,
     num_new_tokens,
     num_speculative_blocks,
     prefill_checkpoint,
     evictable_hit,
+    required_blocks,
 ):
-    """A same-step external hit on a hybrid model takes exactly the blocks
-    that the free-block check reserved for it."""
+    """A hybrid external hit must be admitted exactly at the capacity it uses."""
     block_size = 16
     num_blocks = 64
     config = make_kv_cache_config_hybrid_model(
@@ -8033,32 +8024,25 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     computed_blocks, num_computed_tokens = manager.get_computed_blocks(req)[:2]
     assert num_computed_tokens == num_local_tokens
 
-    # Predict exactly as `allocate_slots` does, then pin the pool to it.
-    predicted = manager.coordinator.get_num_blocks_to_allocate(
-        request_id=req.request_id,
-        num_tokens=num_local_tokens + num_external_tokens + num_new_tokens,
-        new_computed_blocks=computed_blocks.blocks,
-        num_encoder_tokens=0,
-        total_computed_tokens=num_local_tokens + num_external_tokens,
-        num_local_computed_tokens=num_local_tokens,
-        num_tokens_main_model=num_local_tokens + num_external_tokens + num_new_tokens,
-        prefill_end=req.num_prompt_tokens,
-        num_prompt_tokens=req.num_prompt_tokens,
-    )
-    pool = manager.block_pool
-    filler = pool.get_new_blocks(pool.get_num_free_blocks() - predicted)
+    def allocate():
+        return manager.allocate_slots(
+            req,
+            num_new_tokens,
+            num_new_computed_tokens=num_local_tokens,
+            new_computed_blocks=computed_blocks,
+            num_external_computed_tokens=num_external_tokens,
+        )
 
-    blocks = manager.allocate_slots(
-        req,
-        num_new_tokens,
-        num_new_computed_tokens=num_local_tokens,
-        new_computed_blocks=computed_blocks,
-        num_external_computed_tokens=num_external_tokens,
+    # Leave one block too few, then release just enough for the hit.
+    filler = manager.block_pool.get_new_blocks(
+        manager.get_num_free_blocks() - required_blocks + 1
     )
-    assert blocks is not None
-    # The prediction is exact: everything reserved was taken.
-    assert pool.get_num_free_blocks() == 0
-    pool.free_blocks(filler)
+    assert allocate() is None
+    assert manager.get_num_free_blocks() == required_blocks - 1
+    manager.free_blocks([filler.pop()])
+    assert allocate() is not None
+    assert manager.get_num_free_blocks() == 0
+    manager.free_blocks(filler)
 
 
 def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
@@ -8102,14 +8086,14 @@ def _prefill_sparse_swa_in_chunks(
             full_sequence_must_fit=True,
         )
         assert blocks is not None
-        conv_blocks = conv_manager.req_to_blocks[request.request_id]
+        conv_blocks = manager.get_blocks(request.request_id).blocks[1]
         for position in range(max(start - 3, 0), start):
             assert not conv_blocks[position // 4].is_null, position
         num_held_blocks = sum(not block.is_null for block in conv_blocks)
         assert num_held_blocks <= conv_manager.max_admission_blocks_per_request
         start += num_new_tokens
         request.num_computed_tokens = start
-    return conv_manager.req_to_blocks[request.request_id]
+    return manager.get_blocks(request.request_id).blocks[1]
 
 
 @pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (97, 3)])
@@ -8168,11 +8152,10 @@ def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
 
 def test_sparse_swa_load_backs_the_rows_before_its_hit():
     manager = _sparse_swa_kv_cache_manager()
-    conv_manager = manager.coordinator.single_type_managers[1]
     request = make_request("0", list(range(164)), 4, sha256)
     free_blocks = manager.block_pool.get_num_free_blocks()
     assert manager.allocate_slots(request, 100, num_external_computed_tokens=64)
-    conv_blocks = conv_manager.req_to_blocks[request.request_id]
+    conv_blocks = manager.get_blocks(request.request_id).blocks[1]
     backed = [i for i, block in enumerate(conv_blocks) if not block.is_null]
     assert backed == [15, 39, 40]
     num_full_attention_blocks = 11

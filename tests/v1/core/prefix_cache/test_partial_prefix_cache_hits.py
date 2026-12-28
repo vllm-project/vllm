@@ -1396,7 +1396,7 @@ def test_boundary_state_offloads_block_aligned_prompt():
     req0 = make_request("0", [0, 0, 1, 1], hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 4, num_computed, computed_blocks) is not None
-    mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
+    mamba_blocks = manager.get_blocks("0").blocks[1]
     ((group_id, block_id, boundary),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary == block_size
@@ -2629,7 +2629,7 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
-    mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
+    mamba_blocks = manager.get_blocks("0").blocks[1]
     # Intermediate chunk boundary is skipped under retention_interval=0.
     assert drain_boundary_state_offloads(manager) == {}
 
@@ -2667,7 +2667,7 @@ def test_snapshot_handoff_dense_default_retention():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
-    mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
+    mamba_blocks = manager.get_blocks("0").blocks[1]
     ((group_id, block_id, boundary),) = drain_boundary_state_offloads(manager)["0"]
     assert group_id == 1
     assert boundary == 2 * block_size
@@ -2896,9 +2896,7 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
                 hash_block_size=hash_block_size,
                 checkpoint_alignment=16,
             )
-            assert block_id not in [
-                b.block_id for b in mamba_manager.req_to_blocks[request.request_id]
-            ]
+            assert block_id not in manager.get_block_ids(request.request_id)[1]
             ckpt_hash = request.block_hashes[position // hash_block_size - 1]
             cached = manager.block_pool.get_cached_block(ckpt_hash, [1])
             assert cached is not None and cached[0].block_id == block_id
