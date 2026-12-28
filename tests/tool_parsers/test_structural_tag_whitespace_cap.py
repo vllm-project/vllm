@@ -6,7 +6,7 @@
 xgrammar's default admits an unbounded run of whitespace at every JSON value
 position of a grammar-constrained tool call, so a grammar-masked token can
 turn into generation that loops on whitespace until max_tokens. The registry
-caps the run via VLLM_TOOL_CALL_MAX_WHITESPACE (default 16).
+caps the run via VLLM_TOOL_CALL_MAX_WHITESPACE (default 32).
 
 These tests exercise both builder families: the xgrammar builtin templates
 (llama) and the vLLM-owned builders (hermes).
@@ -95,7 +95,10 @@ def test_tool_call_whitespace_run_is_capped(
         return _hermes_required_call(tag, spaces)
 
     assert _is_grammar_accept_string(grammar, call(4))
-    assert not _is_grammar_accept_string(grammar, call(20))
+    # 24 consecutive spaces is inside the cap: valid pretty-printed input
+    # (the deepest line of an indent-4 nested array is newline + 16 spaces)
+    assert _is_grammar_accept_string(grammar, call(24))
+    assert not _is_grammar_accept_string(grammar, call(40))
 
 
 @pytest.mark.parametrize("model", ["llama", "hermes"])
@@ -114,7 +117,7 @@ def test_tool_call_whitespace_cap_can_be_disabled(
             return _llama_required_call(spaces)
         return _hermes_required_call(tag, spaces)
 
-    assert _is_grammar_accept_string(grammar, call(20))
+    assert _is_grammar_accept_string(grammar, call(40))
 
 
 def test_tool_call_whitespace_env_parsing(monkeypatch: pytest.MonkeyPatch):
@@ -129,4 +132,4 @@ def test_tool_call_whitespace_env_parsing(monkeypatch: pytest.MonkeyPatch):
         envs.maybe_tool_call_max_whitespace()
 
     monkeypatch.delenv("VLLM_TOOL_CALL_MAX_WHITESPACE")
-    assert envs.maybe_tool_call_max_whitespace() == 16
+    assert envs.maybe_tool_call_max_whitespace() == 32

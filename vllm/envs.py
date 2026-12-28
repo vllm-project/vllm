@@ -311,7 +311,7 @@ if TYPE_CHECKING:
     VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS: bool = False
     VLLM_SYSTEM_START_DATE: str | None = None
     VLLM_TOOL_JSON_ERROR_AUTOMATIC_RETRY: bool = False
-    VLLM_TOOL_CALL_MAX_WHITESPACE: int | None = 16
+    VLLM_TOOL_CALL_MAX_WHITESPACE: int | None = 32
     VLLM_CUSTOM_SCOPES_FOR_PROFILING: bool = False
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
@@ -381,7 +381,7 @@ def maybe_tool_call_max_whitespace() -> int | None:
     tool-call grammar, bounding whitespace runs a model would otherwise emit
     until max_tokens (issue #67029). "none"/"": the unbounded xgrammar default.
     """
-    raw = os.getenv("VLLM_TOOL_CALL_MAX_WHITESPACE", "16")
+    raw = os.getenv("VLLM_TOOL_CALL_MAX_WHITESPACE", "32")
     if raw.strip().lower() in ("none", ""):
         return None
     value = int(raw)
