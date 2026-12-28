@@ -43,6 +43,9 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     process_fp8_input_tensor_strategy_moe,
 )
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    CUTLASS_BLOCK_FP8_SUPPORTED,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -58,6 +61,64 @@ MODELS = [
         marks=pytest.mark.skip(reason="Checkpoint removed from HF."),
     ),
 ]
+
+
+@pytest.mark.skipif(
+    not CUTLASS_BLOCK_FP8_SUPPORTED, reason="Requires CUTLASS block FP8"
+)
+def test_block_fp8_unaligned_n(
+    vllm_runner, tmp_path, monkeypatch, enable_pickle
+) -> None:
+    """Keep both activation scales when fc1 has a partial last output block."""
+    from transformers import OPTConfig, OPTForCausalLM
+
+    # Keep W8A8 active even if a weight-only backend is available.
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    config = OPTConfig(
+        vocab_size=32,
+        hidden_size=256,
+        ffn_dim=130,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        enable_bias=False,
+    )
+    model = OPTForCausalLM(config).to(torch.bfloat16)
+    decoder = model.model.decoder
+    layer = decoder.layers[0]
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.ndim == 2:
+                param.zero_()
+        # Tokens 3 and 4 have opposite peaks in the two 128-wide input groups.
+        # Route them through the first and last rows of fc1 and swap them in fc2.
+        embeddings = decoder.embed_tokens.weight
+        embeddings[3, 0] = embeddings[4, 128] = 1
+        embeddings[3, 128] = embeddings[4, 0] = 3
+        layer.fc1.weight[0, 0] = layer.fc1.weight[-1, 128] = 1
+        layer.fc2.weight[128, 0] = layer.fc2.weight[0, -1] = 1
+    model.save_pretrained(tmp_path)
+
+    with vllm_runner(
+        str(tmp_path),
+        quantization_config={
+            "targets": {"model.decoder.layers.0.fc1": "fp8_per_block"}
+        },
+        dtype="bfloat16",
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        max_model_len=16,
+        max_num_seqs=2,
+    ) as llm:
+
+        def check_fc1(model):
+            assert model.model.decoder.layers[0].fc1.weight_scale_inv.shape == (2, 2)
+
+        llm.apply_model(check_fc1)
+        outputs = llm.generate_greedy_logprobs([[3], [4]], max_tokens=1, num_logprobs=1)
+    # The tied LM head should strongly favor the opposite token in each case.
+    for (_, _, logprobs), expected in zip(outputs, [4, 3], strict=True):
+        assert expected in logprobs[0]
+        assert logprobs[0][expected].logprob > -0.01
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
