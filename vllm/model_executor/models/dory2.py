@@ -912,6 +912,8 @@ class Dory2ModelState(MambaHybridModelState):
         self.num_loops_by_slot_np[req_index] = num_loops
 
     def cudagraph_variants(self) -> tuple[int, ...]:
+        if self.model_config.hf_config.fold_loop_conditioning:
+            return (self.max_loops,)
         # FULL graphs per loop count: a batch runs as many loops as its largest
         # loop count needs.
         return tuple(range(1, self.max_loops + 1))

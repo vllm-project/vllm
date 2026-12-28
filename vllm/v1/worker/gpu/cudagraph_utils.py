@@ -691,14 +691,15 @@ class ModelCudaGraphManager(CudaGraphManager):
         # Outputs of the FULL graphs that return their own tensors (see
         # ModelState.full_graph_returns_outputs).
         self.graph_outputs: dict[
-            BatchExecutionDescriptor, tuple[torch.Tensor, list[torch.Tensor]]
+            tuple[Hashable, BatchExecutionDescriptor],
+            tuple[torch.Tensor, list[torch.Tensor]],
         ] = {}
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
         # Rows of each non-last-stage output per captured graph; a
         # sequence-sharded tensor has fewer rows than tokens.
         self.intermediate_tensor_rows: dict[
-            BatchExecutionDescriptor, dict[str, int]
+            tuple[Hashable, BatchExecutionDescriptor], dict[str, int]
         ] = {}
 
     def init_breakable_cg_runner(
@@ -773,7 +774,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                 if own_outputs and torch.cuda.is_current_stream_capturing():
                     # Keep the graph's own output tensors: stable across
                     # replays, and no copy into the shared buffers is recorded.
-                    self.graph_outputs[desc] = (hidden_states, list(aux_hidden_states))
+                    self.graph_outputs[variant, desc] = (
+                        hidden_states,
+                        list(aux_hidden_states),
+                    )
                     return
                 if self.hidden_states is None:
                     self.hidden_states = persistent_like(hidden_states)
@@ -789,7 +793,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 assert isinstance(model_output, IntermediateTensors)
                 intermediate_tensors = model_output
                 rows = {k: v.shape[0] for k, v in intermediate_tensors.tensors.items()}
-                self.intermediate_tensor_rows[desc] = rows
+                self.intermediate_tensor_rows[variant, desc] = rows
                 if self.intermediate_tensors is None:
                     self.intermediate_tensors = IntermediateTensors(
                         {
@@ -938,22 +942,25 @@ class ModelCudaGraphManager(CudaGraphManager):
         for graphs in self.variant_graphs.values():
             graphs.clear()
         self.variant_graphs.clear()
+        self.graph_outputs.clear()
+        self.intermediate_tensor_rows.clear()
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        self.graphs = self.variant_graphs[self.model_state.cudagraph_variant]
+        variant = self.model_state.cudagraph_variant
+        self.graphs = self.variant_graphs[variant]
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
-            rows = self.intermediate_tensor_rows[desc]
+            rows = self.intermediate_tensor_rows[variant, desc]
             return IntermediateTensors(
                 {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
             )
 
-        if desc in self.graph_outputs:
-            hidden_states, aux_hidden_states = self.graph_outputs[desc]
+        if self.graph_outputs and (variant, desc) in self.graph_outputs:
+            hidden_states, aux_hidden_states = self.graph_outputs[variant, desc]
             hidden_states = hidden_states[: desc.num_tokens]
             if not self.use_aux_hidden_state_outputs:
                 return hidden_states
@@ -1082,7 +1089,7 @@ def prepare_inputs_to_capture(
 # CUDA graph memory profiling
 # ---------------------------------------------------------------------------
 
-# Number of FULL graphs captured during profiling; the total FULL capture
+# Number of FULL graphs captured per variant during profiling; the FULL capture
 # cost is extrapolated from this sample to avoid a second full capture.
 _FULL_GRAPH_PROFILING_SAMPLES = 2
 # Floor for the extrapolated per-graph cost (driver overhead per graph).
@@ -1175,9 +1182,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # extrapolated total. FULL and PIECEWISE share one pool here just as
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
-            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
-            num_full_graphs *= len(runner.model_state.cudagraph_variants())
-            full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
+            per_variant = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+            full_estimate = _extrapolate_full_graph_memory(mem_samples, per_variant)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
@@ -1200,15 +1206,17 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         platform_cls._global_graph_pool = saved_global_pool
 
 
-def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:
-    """Extrapolate the total FULL capture cost from samples of the largest
-    graphs. The first capture allocates the pool baseline; later graphs mostly
-    reuse it, so the second sample is taken as the per-graph cost."""
-    if not mem_samples:
-        return 0
-    first_capture = mem_samples[0]
-    per_graph = max(mem_samples[1], _MIN_PER_GRAPH_BYTES) if len(mem_samples) > 1 else 0
-    return first_capture + (total_graphs - 1) * per_graph
+def _extrapolate_full_graph_memory(
+    mem_samples: list[int], graphs_per_variant: int
+) -> int:
+    """Each variant contributes its first capture and, if present, a second
+    sample that estimates the cost of each additional graph in that variant."""
+    if graphs_per_variant <= 1:
+        return sum(mem_samples)
+    stride = _FULL_GRAPH_PROFILING_SAMPLES
+    first_captures = sum(mem_samples[::stride])
+    per_graph = sum(max(cost, _MIN_PER_GRAPH_BYTES) for cost in mem_samples[1::stride])
+    return first_captures + (graphs_per_variant - 1) * per_graph
 
 
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
