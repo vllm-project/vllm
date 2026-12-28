@@ -12,7 +12,6 @@ steps:
   timeout_in_minutes: 75
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/sampling_metadata.py
   - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/samplers
   - tests/v1/sample/test_topk_topp_sampler.py
@@ -36,7 +35,6 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/model_executor/layers
-      - vllm/sampling_metadata.py
       - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/entrypoints/generate/beam_search/
       - tests/samplers

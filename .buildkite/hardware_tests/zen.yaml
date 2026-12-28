@@ -28,7 +28,7 @@ steps:
   - vllm/_cpu_ops.py
   - vllm/model_executor/layers/utils.py
   - vllm/model_executor/kernels/linear/zentorch_utils.py
-  - vllm/model_executor/kernels/linear/scaled_mm/zentorch.py
+  - vllm/model_executor/kernels/linear/int8/zentorch.py
   - vllm/model_executor/kernels/linear/mixed_precision/zentorch.py
   - vllm/platforms/cpu.py
   - vllm/platforms/zen_cpu.py
@@ -80,7 +80,7 @@ steps:
   - vllm/_cpu_ops.py
   - vllm/model_executor/layers/utils.py
   - vllm/model_executor/kernels/linear/zentorch_utils.py
-  - vllm/model_executor/kernels/linear/scaled_mm/zentorch.py
+  - vllm/model_executor/kernels/linear/int8/zentorch.py
   - vllm/model_executor/kernels/linear/mixed_precision/zentorch.py
   - vllm/platforms/cpu.py
   - vllm/platforms/zen_cpu.py
