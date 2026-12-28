@@ -221,6 +221,8 @@ def test_hisparse_write_back_and_prefix_restore(
         verified_rows = {"target": 0, "draft": 0}
         copied_nonzero_kv = False
         draft_check_pending = False
+        replay_connector = None
+        saw_sync_restore = False
 
         def check_host_rows(layer_indices: set[int], kind: str) -> None:
             nonlocal copied_nonzero_kv
@@ -250,9 +252,14 @@ def test_hisparse_write_back_and_prefix_restore(
                     verified_rows[kind] += num_rows
 
         def finish_forward():
-            nonlocal full_replay_pending, draft_check_pending
+            nonlocal full_replay_pending, draft_check_pending, saw_sync_restore
             try:
                 original_finish_forward()
+                if replay_connector is not None:
+                    hi, offload = replay_connector._get_connector_metadata().metadata
+                    if any(job.sync for job in offload.load_jobs.values()):
+                        assert any(t.is_restore for t in hi.command.page_transfers)
+                        saw_sync_restore = True
                 if not full_replay_pending:
                     return
                 target_layers = set(range(len(worker.cache_handles))) - draft_layers
@@ -282,25 +289,9 @@ def test_hisparse_write_back_and_prefix_restore(
 
         assert _num_hisparse_transfers(runner) > 0
         load_bytes = _offload_load_bytes()
-        saw_sync_restore = False
         if sync_load_budget_bytes:
-            # A load alone could be an async fallback. The first forward needs
-            # the main KV restore in the same step as the sync indexer load.
-            connector = model_runner.kv_connector.kv_connector
-            bind_metadata = connector.bind_connector_metadata
-
-            def record_sync_restore(connector_metadata):
-                nonlocal saw_sync_restore
-                hisparse, offload = connector_metadata.metadata
-                if any(job.sync for job in offload.load_jobs.values()):
-                    assert any(t.is_restore for t in hisparse.command.page_transfers)
-                    saw_sync_restore = True
-                bind_metadata(connector_metadata)
-
-            monkeypatch.setattr(
-                connector, "bind_connector_metadata", record_sync_restore
-            )
-
+            # Check the replay itself, since a load can fall back to async.
+            replay_connector = model_runner.kv_connector.kv_connector
         actual = runner.generate_greedy([target], max_tokens=8)
         if sync_load_budget_bytes:
             assert saw_sync_restore
