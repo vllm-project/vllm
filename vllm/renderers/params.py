@@ -167,7 +167,7 @@ class RawChatParams(_BaseChatParams):
         request_has_tools = None if "tools" in kwargs else self.request_has_tools
         if effort is not None:
             kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
-            kwargs.setdefault("enable_thinking", effort != "none")
+            kwargs.setdefault("enable_thinking", effort not in ("none", "off"))
         if config.default_chat_template_kwargs:
             kwargs = config.default_chat_template_kwargs | kwargs
         validate_chat_template_type(template)

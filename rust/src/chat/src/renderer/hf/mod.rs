@@ -56,7 +56,7 @@ fn effective_template_kwargs(
         if !chat_options.template_kwargs.contains_key("enable_thinking") {
             kwargs.insert(
                 "enable_thinking".to_string(),
-                serde_json::json!(reasoning_effort.as_str() != Some("none")),
+                serde_json::json!(!matches!(reasoning_effort.as_str(), Some("none" | "off"))),
             );
         }
     }
@@ -2027,6 +2027,26 @@ mod tests {
         assert_eq!(
             rendered.effective_template_kwargs.get("enable_thinking"),
             Some(&Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn chat_template_disables_thinking_for_off_effort() {
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hello")]);
+        request.chat_options.reasoning_effort = Some(EffortValue::from("off"));
+        let renderer = HfChatRenderer::new(
+            Some("{{ reasoning_effort }}|{{ enable_thinking }}".to_string()),
+            HashMap::new(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+
+        let rendered = renderer.render(&request).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("off|False".to_string()));
+        assert_eq!(
+            rendered.effective_template_kwargs.get("enable_thinking"),
+            Some(&Value::Bool(false))
         );
     }
 

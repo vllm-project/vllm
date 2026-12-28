@@ -78,6 +78,7 @@ class TestRequestProtocols:
         [
             (None, {}, None, None),
             ("none", {}, "none", False),
+            ("none", {"none": "off"}, "off", False),
             ("low", {}, "low", True),
             ("medium", {"medium": "low"}, "low", True),
             ("high", {"medium": "low"}, "high", True),
