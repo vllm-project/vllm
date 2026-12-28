@@ -243,8 +243,9 @@ kv_offload_support:
 
 strategy_hardware:
   # Single GPU; only TP1 is measured.
-  # RTX PRO 6000 8x: TP8 and DEP8 have rows; TEP has no SM120 settings, and PD
-  # needs a second node this non-scalable profile does not have.
+  # RTX PRO 6000 8x: TP8 and DEP8 have rows. TEP can run on SM120 but is not
+  # configured here yet: the shared Blackwell settings need kernels SM120 lacks.
+  # PD needs a second node this non-scalable profile does not have.
   single_node_tep:
     dgx_station_gb300: unsupported
     rtx_pro_6000_8x: unsupported
