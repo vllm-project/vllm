@@ -33,6 +33,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import numpy as np
 import pytest
+import torch
 
 from vllm.distributed import nixl_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -1785,6 +1786,36 @@ def test_push_write_retry_respects_lease(push_producer, monkeypatch, expire_on):
     if expire_on == 2:
         w.nixl_wrapper.release_xfer_handle.assert_called_once_with(7)
     assert "p" not in w._sending_transfers
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_push_write_retry_before_lease_commit(monkeypatch, cancel):
+    monkeypatch.setattr(nixl_utils, "nixlBackendError", OSError, raising=False)
+    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: MagicMock())
+    w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+    w._writer_device_bound = True
+    meta = NixlConnectorMetadata()
+    meta.reqs_in_batch = {"p"}
+    meta.push_armed_blocks = {"p": (([10],), "xfer-0")}
+    w.start_load_kv(meta)
+    w.wait_for_save(meta)
+
+    def cancel_or_retry(*args, **kwargs):
+        if w.nixl_wrapper.make_prepped_xfer.call_count == 1:
+            if cancel:
+                dropped = NixlConnectorMetadata()
+                dropped.reqs_not_processed = {"p"}
+                w.start_load_kv(dropped)
+            raise OSError()
+        return 7
+
+    w.nixl_wrapper.make_prepped_xfer.side_effect = cancel_or_retry
+    NixlPushConnectorWorker._do_start_push_kv(
+        w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
+    )
+
+    assert w._sending_transfers.get("p", []) == ([] if cancel else [7])
+    assert w.nixl_wrapper.transfer.call_count == (0 if cancel else 1)
 
 
 # ----------------------------------------------------------------- #

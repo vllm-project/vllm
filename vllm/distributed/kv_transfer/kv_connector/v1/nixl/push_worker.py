@@ -717,12 +717,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 self._sending_transfers[req_id].extend(handles)
 
     def _can_retry_write(self, request_id: str) -> bool:
-        deadline = self._reqs_to_send.get(request_id)
-        return (
-            not self._push_writer_stop.is_set()
-            and deadline is not None
-            and time.perf_counter() < deadline
-        )
+        with self._sending_transfers_lock:
+            if self._push_writer_stop.is_set():
+                return False
+            deadline = self._reqs_to_send.get(request_id)
+            if deadline is not None:
+                return time.perf_counter() < deadline
+            # Forward-armed sends own their blocks before a lease is committed.
+            return (
+                request_id in self._armed_pushes and request_id in self._reqs_to_process
+            )
 
     def _xfer_blocks(
         self,
@@ -794,15 +798,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     )
                     break
                 except Exception as e:
+                    backend_error = nixl_utils.nixlBackendError
                     if (
                         retry
-                        or nixl_utils.nixlBackendError is None
-                        or not isinstance(e, nixl_utils.nixlBackendError)
+                        or backend_error is None
+                        or not isinstance(e, backend_error)
                         or not self._can_retry_write(request_id)
                     ):
                         raise
             if retry and not self._can_retry_write(request_id):
-                raise RuntimeError("Lease expired or writer stopped during WRITE retry")
+                raise RuntimeError("Request is no longer eligible for a WRITE retry")
             self.nixl_wrapper.transfer(handle)
             # Caller tracks the handle (atomically with the request's other
             # writes) so P can free blocks once all of them are done.
