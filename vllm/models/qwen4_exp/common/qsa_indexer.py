@@ -966,9 +966,10 @@ class QSARawKeyCache(_QSAIndexerCache):
             head_size=self.head_size,
             head_size_v=0,
             dtype=self.dtype,
-            max_tp_shards=1,
         )
-        return CircularBufferManager.layer_config(spec)
+        return CircularBufferManager.layer_config(
+            spec, compress_ratio=self.compress_ratio
+        )
 
 
 class QSACompressedKeyCache(_QSAIndexerCache):

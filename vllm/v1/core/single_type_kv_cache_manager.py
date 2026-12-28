@@ -1790,6 +1790,13 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     reads the open group's committed keys from the ring.
     """
 
+    @dataclass(frozen=True, slots=True)
+    class Params(SingleTypeKVCacheManager.Params):
+        compress_ratio: int | None = None
+        """Tokens per compression group, if state row `position % block_size`
+        of the ring holds one token. None if the spec's rows are not the ring's
+        (e.g. Step5 declares its page with the main KV block size)."""
+
     zeroes_new_blocks: ClassVar[bool] = False
 
     uses_slot_mapping: ClassVar[bool] = False

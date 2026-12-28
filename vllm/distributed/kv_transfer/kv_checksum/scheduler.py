@@ -289,18 +289,19 @@ class KVChecksumScheduler:
             != {CacheHitSource.P2P}
         ):
             return
-        blocks = self._blocks(
-            self._kv_cache_manager.get_blocks(request.request_id),
-            num_tokens - num_external_tokens,
-            num_tokens,
-        )
-        pending = _Pending(blocks)
+        pending = _Pending(KVChecksumBlocks(num_tokens, {}))
         if (encoded := params.get(KV_TRANSFER_PARAMS_KEY)) is not None:
             try:
                 data = base64.b64decode(encoded)
             except (ValueError, TypeError):
                 data = b""  # Not a payload either.
             pending.set_expected(request.request_id, data)
+        pending.blocks = blocks = self._blocks(
+            self._kv_cache_manager.get_blocks(request.request_id),
+            num_tokens - num_external_tokens,
+            num_tokens,
+            pending.expected.num_tokens if pending.expected is not None else None,
+        )
         self._recvs[request.request_id] = pending
         self._reqs_to_recv[request.request_id] = blocks
 
@@ -394,7 +395,11 @@ class KVChecksumScheduler:
             kv_transfer_params[KV_TRANSFER_PARAMS_KEY] = encoded
 
     def _blocks(
-        self, blocks: "KVCacheBlocks", start_token: int, end_token: int
+        self,
+        blocks: "KVCacheBlocks",
+        start_token: int,
+        end_token: int,
+        sent_num_tokens: int | None = None,
     ) -> KVChecksumBlocks:
         """The blocks of each transfer group holding tokens in
         `[start_token, end_token)`.
@@ -406,8 +411,14 @@ class KVChecksumScheduler:
 
         A Mamba group's state is not per token: its block is the request's
         running-state slot, the one connectors transfer, at position 0.
+
+        A ring is the request's first block, loaded whole even after a local
+        prefix hit. The consumer may load fewer tokens than the producer sent
+        (e.g. with a deeper MTP), so it checks the ring as the producer did:
+        for `sent_num_tokens`, if known.
         """
         groups: dict[int, tuple[int, list[int]]] = {}
+        ring_num_tokens: dict[int, int] = {}
         for group_id, (group, block_size) in self._groups.items():
             params = group.manager_config.params
             if isinstance(params, MambaManager.Params):
@@ -419,22 +430,25 @@ class KVChecksumScheduler:
                 ):
                     groups[group_id] = (0, state)
                 continue
-            # A ring always uses the first block-table entry. Its logical
-            # position lets the worker mask rows not written this turn.
-            is_ring = issubclass(group.manager_cls, CircularBufferManager)
-            first = 0 if is_ring else start_token // block_size
-            end = cdiv(end_token, block_size)
-            run = _non_null_run(blocks.blocks[group_id], first, end)
+            if isinstance(params, CircularBufferManager.Params):
+                if run := _non_null_run(blocks.blocks[group_id], 0, 1):
+                    position, ring_num_tokens[group_id] = _ring_span(
+                        params, block_size, sent_num_tokens or end_token
+                    )
+                    groups[group_id] = (position, run[1])
+                continue
+            first = start_token // block_size
+            run = _non_null_run(
+                blocks.blocks[group_id], first, cdiv(end_token, block_size)
+            )
             if run is None:
                 continue
             start, block_ids = run
-            if is_ring:
-                start = end - 1
             if keep := sliding_window_transfer_blocks(group):
                 start += max(0, len(block_ids) - keep)
                 block_ids = block_ids[-keep:]
             groups[group_id] = (start, block_ids)
-        return KVChecksumBlocks(num_tokens=end_token, groups=groups)
+        return KVChecksumBlocks(end_token, groups, ring_num_tokens)
 
     def _payload(self, req_id: str, pending: _Pending) -> KVChecksumPayload | None:
         """The sum of every worker's checksums, or None if some are missing."""
@@ -577,8 +591,13 @@ class KVChecksumScheduler:
                 f"group {group_id}",
             )
         num_tokens = pending.blocks.num_tokens
+        sent_num_tokens = expected.num_tokens
+        params = group.manager_config.params
+        if isinstance(params, CircularBufferManager.Params):
+            num_tokens = pending.blocks.ring_num_tokens[group_id]
+            _, sent_num_tokens = _ring_span(params, sent_block_size, sent_num_tokens)
         sent_first, sent_sums = _chunk_sums(
-            sent_values, sent_start, sent_block_size, chunk_size, expected.num_tokens
+            sent_values, sent_start, sent_block_size, chunk_size, sent_num_tokens
         )
         checks = [
             _chunk_sums(values, start, block_size, chunk_size, num_tokens)
@@ -600,7 +619,7 @@ class KVChecksumScheduler:
             # Only the last chunk can hold fewer tokens on one side.
             if is_mamba
             or num_valid_tokens(chunk, chunk_size, num_tokens)
-            == num_valid_tokens(chunk, chunk_size, expected.num_tokens)
+            == num_valid_tokens(chunk, chunk_size, sent_num_tokens)
         ]
         if not chunks:
             raise _Unverified("a group has no block in common", f"group {group_id}")
@@ -614,6 +633,25 @@ class KVChecksumScheduler:
             for pos in range(chunk * blocks_per_chunk, (chunk + 1) * blocks_per_chunk)
             if start <= pos < start + len(block_ids)
         ]
+
+
+def _ring_span(
+    params: CircularBufferManager.Params, block_size: int, num_tokens: int
+) -> tuple[int, int]:
+    """The block position to checksum a ring's page at, and the token count
+    that limits its rows there, after `num_tokens` tokens.
+
+    If a turn of the ring ends on a compression group boundary, every row a
+    later step reads is of the last turn, so the rows after it, which may
+    differ between TP replicas, are left out. Otherwise the open group can
+    span two turns, or rows are not tokens: check every written row, or all.
+    """
+    ratio = params.compress_ratio
+    if ratio is None:
+        return 0, block_size
+    if block_size % ratio:
+        return 0, num_tokens
+    return cdiv(num_tokens, block_size) - 1, num_tokens
 
 
 def _non_null_run(

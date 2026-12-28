@@ -282,7 +282,8 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             head_size_v=0,
             dtype=self.dtype,
         )
-        return CircularBufferManager.layer_config(spec)
+        # Only ratio 2 pools tokens, so only it has a ring.
+        return CircularBufferManager.layer_config(spec, compress_ratio=2)
 
     def forward(self): ...
 

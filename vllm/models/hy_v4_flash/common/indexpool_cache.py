@@ -131,7 +131,7 @@ class IndexPoolCache(DeepseekV32IndexerCache):
                 dtype=torch.float32,
                 dcp_sharded=False,
             )
-            return CircularBufferManager.layer_config(spec)
+            return CircularBufferManager.layer_config(spec, compress_ratio=self.ratio)
         spec = MLAAttentionSpec(
             num_kv_heads=1,
             max_tp_shards=1,

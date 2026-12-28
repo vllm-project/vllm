@@ -75,6 +75,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     check_remote_pp_supported,
     validate_circular_buffer_sizes,
+    validate_csa_linear_push_tp,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
@@ -1109,6 +1110,15 @@ class NixlBaseConnectorWorker:
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
+        assert self.transfer_topo is not None
+        if self._TRANSFER_MODE == "push" and self._is_csa_linear and not self.use_mla:
+            # D handshakes for notifications only, to register with P; P does
+            # it in full, to write to D.
+            tp_sizes = (self.world_size, remote_tp_size)
+            validate_csa_linear_push_tp(
+                *(reversed(tp_sizes) if notif_agents_only else tp_sizes)
+            )
+
         # the first time we connect to a remote agent.
         # be careful, the handshake happens in a background thread.
         # it does not have an active cuda context until any cuda runtime
@@ -1126,7 +1136,6 @@ class NixlBaseConnectorWorker:
         # Regardless, only handshake with the remote TP rank(s) that current
         # local rank will read from. Note that With homogeneous TP,
         # this happens to be the same single rank_i.
-        assert self.transfer_topo is not None
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
         )

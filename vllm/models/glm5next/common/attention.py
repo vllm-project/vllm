@@ -188,7 +188,9 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
             # rank owning a pool can compress it.
             dcp_sharded=False,
         )
-        return CircularBufferManager.layer_config(spec)
+        return CircularBufferManager.layer_config(
+            spec, compress_ratio=self._index_kpool
+        )
 
     def get_attn_backend(self):
         from vllm.v1.attention.backends.mla.indexer import KpoolTailBackend

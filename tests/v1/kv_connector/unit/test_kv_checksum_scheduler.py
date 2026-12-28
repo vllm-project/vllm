@@ -554,20 +554,42 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("prefix", [0, 16])
-@pytest.mark.parametrize(("end", "last"), [(21, 2), (24, 2), (25, 3)])
-def test_ring_checksums_follow_the_last_logical_block(prefix, end, last):
-    """The same ring page holds the last block, even after a local prefix hit."""
+@pytest.mark.parametrize(
+    ("compress_ratio", "end", "position", "num_tokens"),
+    [
+        # Turns end on a compression group boundary: only the last one counts.
+        (4, 5, 0, 5),
+        (4, 21, 2, 21),
+        (4, 24, 2, 24),
+        (4, 25, 3, 25),
+        # The open group can span two turns: every written row.
+        (3, 5, 0, 5),
+        (3, 17, 0, 17),
+        # Rows are not tokens: the whole page.
+        (None, 5, 0, 8),
+        (None, 21, 0, 8),
+    ],
+)
+def test_ring_checksums_cover_the_rows_still_read(
+    prefix, compress_ratio, end, position, num_tokens
+):
+    """A ring's one page is checksummed even after a local prefix hit."""
     config = _kv_cache_config(HEADS, LAYERS)
     ring = AttentionSpec(
         block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
     )
     config.kv_cache_groups.append(
-        make_kv_cache_group([EXTRA_LAYER], ring, CircularBufferManager)
+        make_kv_cache_group(
+            [EXTRA_LAYER],
+            ring,
+            manager_config=CircularBufferManager.config(compress_ratio=compress_ratio),
+        )
     )
     paged = [KVCacheBlock(block_id=1), KVCacheBlock(block_id=2)]
     blocks = KVCacheBlocks((paged, [KVCacheBlock(block_id=3)]))
-    selected = _cpu_scheduler(config)._blocks(blocks, prefix, end)
-    assert selected.groups[1] == (last, [3])
+    selected = _cpu_scheduler(config)._blocks(blocks, min(prefix, end), end)
+    assert selected.groups[1] == (position, [3])
+    assert selected.ring_num_tokens == {1: num_tokens}
 
 
 @pytest.mark.cpu_test

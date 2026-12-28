@@ -43,6 +43,21 @@ def validate_remote_parallel_config(
         )
 
 
+def validate_csa_linear_push_tp(prefill_tp_size: int, decode_tp_size: int) -> None:
+    """Reject pushes in which several D ranks share a P rank.
+
+    They all register with that rank under one transfer id, but it serves one
+    registration per id: its writes can reach a D rank that does not expect
+    them yet, and the other registrations are never released.
+    """
+    if prefill_tp_size < decode_tp_size:
+        raise NotImplementedError(
+            "NixlPushConnector does not support CSA-linear models with decode "
+            f"TP {decode_tp_size} greater than prefill TP {prefill_tp_size}. "
+            "Use NixlConnector (pull) or a decode TP no greater than prefill TP."
+        )
+
+
 def validate_push_block_sizes(
     worker: "NixlBaseConnectorWorker", agent_metadata: NixlAgentMetadata
 ) -> None:
