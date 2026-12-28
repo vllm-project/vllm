@@ -3,6 +3,7 @@
 """Shared helpers for the KV offloading tests."""
 
 import time
+from collections.abc import Sized
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,6 +14,11 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+
+
+def positions_for(keys: Sized) -> range:
+    """End-token positions for a prefix of 16-token chunks."""
+    return range(16, 16 * len(keys) + 1, 16)
 
 
 def elapse_p2p_retention_window(monkeypatch):

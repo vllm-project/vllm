@@ -111,12 +111,21 @@ def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:
     current_platform.is_cpu(), reason="Video pruning is not tested on CPU"
 )
 @pytest.mark.parametrize(
-    "video_pruning_method,video_pruning_rate",
-    [("evs", 0.0), ("evs", 0.5), ("vidcom2", 0.5)],
-    ids=["unpruned", "evs-0.5", "vidcom2-0.5"],
+    "video_pruning_method,video_pruning_rate,chunk_size",
+    [
+        ("evs", 0.0, None),
+        ("evs", 0.5, None),
+        ("vidcom2", 0.5, None),
+        ("evs", 0.5, 256),
+    ],
+    ids=["unpruned", "evs-0.5", "vidcom2-0.5", "evs-0.5-chunked"],
 )
 def test_qwen3_vl_pruned_video_prefix_cache_hit(
-    vllm_runner, video_assets, video_pruning_method: str, video_pruning_rate: float
+    vllm_runner,
+    video_assets,
+    video_pruning_method: str,
+    video_pruning_rate: float,
+    chunk_size: int | None,
 ) -> None:
     """A prompt whose whole video is a prefix cache hit must score like the cache
     miss: the positions of the text after a pruned video do not depend on whether
@@ -141,6 +150,8 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
         video_pruning_rate=video_pruning_rate,
         video_pruning_method=video_pruning_method,
         enable_prefix_caching=True,
+        enable_chunked_prefill=chunk_size is not None,
+        max_num_batched_tokens=chunk_size,
     ) as vllm_model:
         inputs = vllm_model.get_inputs([prompt], videos=[video])
         outputs = [vllm_model.llm.generate(inputs, params)[0] for _ in range(2)]
@@ -152,6 +163,9 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
     # ends at the last <|vision_end|> (one per frame).
     ids = outputs[1].prompt_token_ids
     video_end = len(ids) - 1 - ids[::-1].index(vision_end)
+    if chunk_size is not None:
+        # The miss must split the video across prefill steps.
+        assert chunk_size < video_end
     assert outputs[0].num_cached_tokens == 0
     assert outputs[1].num_cached_tokens > video_end
 
