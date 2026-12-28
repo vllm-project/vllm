@@ -879,3 +879,21 @@ def test_auto_skips_repacking_backends_for_sparse_updates(
         moe_config.is_lora_enabled = is_lora_enabled
         selected_backend, _ = select_unquantized_moe_backend(moe_config=moe_config)
     assert selected_backend == expected
+
+
+def test_error_names_backends_skipped_for_sparse_updates():
+    """The only CPU backend repacks expert weights, so sparse NCCL updates
+    leave none, and the error names the one they ruled out."""
+    vllm_config = VllmConfig(
+        weight_transfer_config=WeightTransferConfig(backend="sparse_nccl")
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(current_platform, "is_cuda", return_value=False),
+        patch.object(current_platform, "is_rocm", return_value=False),
+        patch.object(current_platform, "is_xpu", return_value=False),
+        patch.object(current_platform, "is_cpu", return_value=True),
+    ):
+        moe_config = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
+        with pytest.raises(NotImplementedError, match="sparse_nccl.*CPU"):
+            select_unquantized_moe_backend(moe_config=moe_config)

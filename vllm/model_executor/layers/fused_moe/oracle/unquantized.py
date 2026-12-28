@@ -408,15 +408,24 @@ def select_unquantized_moe_backend(
             if UnquantizedMoeBackend.AITER in AVAILABLE_BACKENDS:
                 AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.AITER)
 
+    skipped = []
     for backend in AVAILABLE_BACKENDS:
         kernel_cls, _ = oracle.try_backend(backend)
-        if kernel_cls is not None and not _skip_for_sparse_updates(backend):
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
-            return backend, kernel_cls
+        if kernel_cls is None:
+            continue
+        if _skip_for_sparse_updates(backend):
+            skipped.append(backend.value)
+            continue
+        logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
+        return backend, kernel_cls
 
-    raise NotImplementedError(
-        "No Unquantized MoE backend supports the deployment configuration."
-    )
+    error = "No Unquantized MoE backend supports the deployment configuration."
+    if skipped:
+        error += (
+            " sparse_nccl weight updates rule out these supported backends, which "
+            f"repack expert weights: {', '.join(skipped)}."
+        )
+    raise NotImplementedError(error)
 
 
 def aiter_moe_intermediate_alignment(intermediate: int) -> int:
