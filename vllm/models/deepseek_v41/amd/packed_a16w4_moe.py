@@ -204,13 +204,18 @@ def prepare_packed_mxfp4_layer(
     layer: torch.nn.Module,
     moe_config: FusedMoEConfig,
     quant_config: FusedMoEQuantConfig,
+    model_type: str | None = None,
 ) -> torch.Tensor | None:
-    """Repack a gfx942 AiterW4A16ExpertsMonolithic layer in place if eligible.
+    """Repack a gfx942 DeepSeek-V4.1 TP4 AiterW4A16ExpertsMonolithic layer in
+    place if eligible.
 
     Returns the contiguous dense `[E, K1/32, N1_pad]` GEMM1 scale tensor needed
     for prefill (`block_m != 16`), or `None` if the layer stays on the stock
     unpacked layout.
     """
+    from vllm.model_executor.layers.fused_moe.config import (
+        _AITER_MOE_A4W4_DSV4_VALIDATED_MODEL_TYPES,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         store_params_in_triton,
         triton_weight,
@@ -223,18 +228,25 @@ def prepare_packed_mxfp4_layer(
 
     if not current_platform.is_rocm():
         return None
-    from vllm.platforms.rocm import on_gfx942, on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not (on_gfx942() and not on_gfx950()):
+    if get_cdna_version() != 3:
+        return None
+    if model_type not in _AITER_MOE_A4W4_DSV4_VALIDATED_MODEL_TYPES:
+        return None
+    if (
+        moe_config.moe_parallel_config.tp_size != 4
+        or moe_config.moe_parallel_config.ep_size != 1
+        or moe_config.num_experts != 384
+        or moe_config.num_local_experts != 384
+        or moe_config.experts_per_token != 6
+        or moe_config.hidden_dim_unpadded != 5120
+        or moe_config.intermediate_size_per_partition_unpadded != 576
+    ):
         return None
     if get_aiter_mx_scale_swizzle() is not None:
         return None
-    if (
-        moe_config.intermediate_size_per_partition_unpadded is None
-        or moe_config.hidden_dim_unpadded is None
-        or quant_config.w1_precision is None
-        or quant_config.w2_precision is None
-    ):
+    if quant_config.w1_precision is None or quant_config.w2_precision is None:
         return None
 
     w1_holder = triton_weight(layer, "w13_weight")

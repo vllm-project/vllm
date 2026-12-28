@@ -402,7 +402,7 @@ def aiter_triton_kernel_w4a16_moe_forward(
         swiglu_add_residual = activation_config.beta == 1.0
 
     if w1_data.dim() == 5:
-        from .aiter_mxfp4_w4a16_packed import (
+        from vllm.models.deepseek_v41.amd.packed_a16w4_moe import (
             packed_moe_gemm_a16w4,
         )
 
@@ -538,16 +538,24 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.MiniMax2,
         )
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        self._model_type: str | None = (
+            getattr(vllm_config.model_config.hf_config, "model_type", None)
+            if vllm_config is not None and vllm_config.model_config is not None
+            else None
+        )
         self._packed_dense_w1_scales: torch.Tensor | None = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
-        from .aiter_mxfp4_w4a16_packed import (
+        from vllm.models.deepseek_v41.amd.packed_a16w4_moe import (
             prepare_packed_mxfp4_layer,
         )
 
         self._packed_dense_w1_scales = prepare_packed_mxfp4_layer(
-            layer, self.moe_config, self.quant_config
+            layer, self.moe_config, self.quant_config, self._model_type
         )
 
     @staticmethod

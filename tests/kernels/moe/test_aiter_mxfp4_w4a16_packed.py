@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_packed import (
+from vllm.models.deepseek_v41.amd.packed_a16w4_moe import (
     PACK_KP,
     PACK_N,
     can_pack_gfx942_a16w4,
@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_packed impor
     pack_fp4_microblocks,
     pack_scales_pairs,
     packed_moe_gemm_a16w4,
+    prepare_packed_mxfp4_layer,
 )
 
 
@@ -86,15 +87,49 @@ def test_can_pack_gfx942_a16w4_shape_gating():
     assert not can_pack_gfx942_a16w4(w1_small, s1_small, w2, s2, 256, 1024, 5120, 576)
 
 
+def test_prepare_packed_mxfp4_layer_gates_to_dsv41_tp4(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.platforms import current_platform, rocm
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: 3)
+
+    def _cfg(tp=4, ep=1, experts=384, topk=6, k=5120, n=576):
+        return SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(tp_size=tp, ep_size=ep),
+            num_experts=experts,
+            num_local_experts=experts,
+            experts_per_token=topk,
+            hidden_dim_unpadded=k,
+            intermediate_size_per_partition_unpadded=n,
+        )
+
+    qcfg = SimpleNamespace(w1_precision=None, w2_precision=None)
+    layer = torch.nn.Module()
+
+    # Non-DSv4.1 models, TP8, EP>1, and non-CDNA3 must exit before repacking.
+    assert prepare_packed_mxfp4_layer(layer, _cfg(), qcfg, "qwen3_moe") is None
+    assert prepare_packed_mxfp4_layer(layer, _cfg(), qcfg, None) is None
+    assert prepare_packed_mxfp4_layer(layer, _cfg(tp=8), qcfg, "deepseek_v41") is None
+    assert prepare_packed_mxfp4_layer(layer, _cfg(ep=4), qcfg, "deepseek_v41") is None
+    assert (
+        prepare_packed_mxfp4_layer(layer, _cfg(experts=128), qcfg, "deepseek_v41")
+        is None
+    )
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: 4)
+    assert prepare_packed_mxfp4_layer(layer, _cfg(), qcfg, "deepseek_v41") is None
+
+
 @pytest.mark.parametrize("num_tokens", [12, 48, 512])
 def test_packed_moe_gemm_a16w4_matches_unpacked_gfx942(num_tokens: int):
     from vllm.platforms import current_platform
 
     if not current_platform.is_rocm():
         pytest.skip("ROCm gfx942 only")
-    from vllm.platforms.rocm import on_gfx942, on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not (on_gfx942() and not on_gfx950()):
+    if get_cdna_version() != 3:
         pytest.skip("ROCm gfx942 only")
 
     aiter_gemm = pytest.importorskip("aiter.ops.triton.moe.moe_op_gemm_a16w4")
