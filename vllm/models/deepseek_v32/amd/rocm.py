@@ -108,6 +108,8 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 self.indexer.max_total_seq_len,
                 topk_indices_buffer,
                 skip_k_cache_insert=not self.use_pcp,
+                ubatch_rows=index_group_builder is not None
+                and index_group_builder.ubatch_rows,
             )
         # AITER consumes BF16 queries for the block-scaled fp8_ds_mla cache.
         self._fp8_query = self._fp8_kv_needs_view
@@ -287,7 +289,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_k_norm_bias,
             indexer_k_norm_eps,
             indexer_k_rope_cos_sin_cache,
-            self.topk_indices_buffer,
+            self.impl.topk_indices_buffer,  # type: ignore[attr-defined]
             slot_mapping=mla_slot,
             indexer_slot_mapping=indexer_slot,
             indexer_k_cache=indexer_k_cache,
