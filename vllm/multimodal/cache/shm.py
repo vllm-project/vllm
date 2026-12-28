@@ -125,7 +125,10 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     def get_cached_prompt_updates(
         self, mm_hash: str
     ) -> Sequence["ResolvedPromptUpdate"]:
-        return self._p0_cache.get(mm_hash, ()) if self.is_cached_item(mm_hash) else ()
+        with self._lock:
+            if not self._shm_cache.is_cached(mm_hash):
+                return ()
+            return self._p0_cache.get(mm_hash, ())
 
     @override
     def get_and_update_item(

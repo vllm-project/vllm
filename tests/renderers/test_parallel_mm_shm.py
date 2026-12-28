@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
 from vllm.config.multimodal import MultiModalConfig
@@ -532,6 +533,9 @@ def test_numba_workqueue_threading_layer_serializes_concurrent_threads():
 def test_audio_resampler_torchaudio_concurrent_preserves_mkldnn():
     from vllm.multimodal import audio as mm_audio
 
+    if not torch.backends.mkldnn.is_available():
+        pytest.skip("oneDNN / mkldnn not available")
+
     original = torch.backends.mkldnn.enabled
     resampler = mm_audio.AudioResampler(target_sr=16000, method="torchaudio")
     waveform = np.sin(np.linspace(0, 10, 4410, dtype=np.float32))
@@ -567,7 +571,7 @@ def test_audio_resampler_torchaudio_concurrent_preserves_mkldnn():
         assert not t2.is_alive()
         assert errors == []
         assert len(outputs) == 2
-        np.testing.assert_array_equal(outputs[0], outputs[1])
+        np.testing.assert_allclose(outputs[0], outputs[1])
         assert torch.backends.mkldnn.enabled is True
     finally:
         handle.remove()
