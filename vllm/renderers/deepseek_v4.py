@@ -10,6 +10,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
+from vllm.tokenizers.deepseek_v41 import ends_with_updated_tool_schemas
 from vllm.utils.async_utils import make_async
 
 from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
@@ -128,9 +129,9 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         role = messages[-1]["role"] if messages else None
         if params.continue_final_message:
             return role == "assistant"
-        if params.add_generation_prompt:
+        if params.add_generation_prompt or role not in ("user", "developer", "system"):
             return False
-        return role in ("user", "developer", "system")
+        return not params.has_tools or not ends_with_updated_tool_schemas(messages)
 
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []

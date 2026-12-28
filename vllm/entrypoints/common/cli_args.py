@@ -123,8 +123,8 @@ class BaseFrontendArgs:
     not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
     for a template that only knows low, high and max."""
     response_role: str = "assistant"
-    """The default response role. The renderer may reuse the last message's
-    role when continuing it."""
+    """The default response role. The renderer decides whether to reuse the
+    last message's role."""
     return_tokens_as_token_ids: bool = False
     """When `--max-logprobs` is specified, represents single tokens as
     strings of the form 'token_id:{token_id}' so that tokens that are not
