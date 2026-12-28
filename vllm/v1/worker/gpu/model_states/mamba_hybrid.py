@@ -357,9 +357,19 @@ class MambaHybridModelState(DefaultModelState):
                         )
 
         if pcp_global_ctx is not None:
-            pcp_global_ctx.num_decodes = num_reqs - int(
-                np.count_nonzero(is_prefilling_np)
+            num_decodes = num_reqs - int(np.count_nonzero(is_prefilling_np))
+            num_decode_tokens = int(input_batch.query_start_loc_np[num_decodes])
+            decode_lens = input_batch.num_scheduled_tokens[:num_decodes]
+            max_decode_len = int(decode_lens.max(initial=0))
+            pcp_global_ctx.num_decodes = num_decodes
+            pcp_global_ctx.num_decode_tokens = num_decode_tokens
+            pcp_global_ctx.max_decode_len = max_decode_len
+            pcp_global_ctx.decode_lens = (
+                input_batch.query_start_loc[: num_decodes + 1].diff()
+                if num_decode_tokens != num_decodes * max_decode_len
+                else None
             )
+
             # Keep the cache group ids, including groups with both layouts.
             local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
             global_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]

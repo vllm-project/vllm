@@ -48,7 +48,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 
 @pytest.fixture
-def hybrid_config():
+def hybrid_config(request):
     text = Glm5NextTextConfig(
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
@@ -66,7 +66,7 @@ def hybrid_config():
     # Exercise the model hook independently of CPU runner platform restrictions.
     config.parallel_config = ParallelConfig(
         tensor_parallel_size=2,
-        prefill_context_parallel_size=2,
+        prefill_context_parallel_size=getattr(request, "param", 2),
         pipeline_parallel_size=2,
         enable_expert_parallel=True,
         distributed_executor_backend="mp",
@@ -155,6 +155,20 @@ def test_kda_idle_rank_updates_global_state(hybrid_config, kda_state):
         assert torch.ops.vllm.pcp_causal_scatter(rows, 2, "kda").tolist() == [[0, 0]]
 
 
+def _slot_gather(monkeypatch, rank, slots):
+    # Model the remote ranks' compressed slots on the singleton CPU group.
+    class SlotGroup:
+        rank_in_group = rank
+
+        @staticmethod
+        def all_gather(local, dim):
+            rows = torch.tensor(slots)
+            torch.testing.assert_close(local, rows[rank])
+            return rows.flatten()
+
+    monkeypatch.setattr(mla_indexer, "get_pcp_group", lambda: SlotGroup)
+
+
 def test_piecewise_pcp_updates_only_live_global_rows(
     hybrid_config, kda_state, monkeypatch
 ):
@@ -174,6 +188,7 @@ def test_piecewise_pcp_updates_only_live_global_rows(
         )
         == AttentionCGSupport.NEVER
     )
+    _slot_gather(monkeypatch, 0, [[4, 6, -1, -1], [5, -1, -1, -1]])
     index = AttentionGroup(Glm5NextIndexerBackend, ["index"], spec, 1)
     kv.kv_cache_groups.append(new_kv_cache_group(["index"], spec))
     index.create_metadata_builders(
@@ -191,13 +206,12 @@ def test_piecewise_pcp_updates_only_live_global_rows(
     local_tables = manager.get_dummy_block_tables(2)
     local_slots = manager.get_dummy_slot_mappings(4)
     ctx.block_tables[0][:, 0] = torch.tensor([4, 5, 6])
-    ctx.block_tables[1][:, 0] = torch.tensor([4, 5, 6])
-    ctx.slot_mappings[1] = torch.tensor([8, 10, 12])
+    local_slots[1, :2] = torch.tensor([8, 12])
     local_tables[1][:, 0] = torch.tensor([4, 6])
 
     def compress(out, slots, starts, seq_lens, blocks, *args):
-        assert blocks[:, 0].tolist() == [8, 10, 12]
-        out[: len(slots)].copy_(slots // 2)
+        assert blocks[:, 0].tolist() == [8, 12]
+        out.copy_(slots[: len(out)] // 2)
 
     monkeypatch.setattr(compressor_utils, "_COMPRESSED_SLOT_MAPPING_KERNEL", compress)
     metadata = state.prepare_attn(
@@ -209,15 +223,16 @@ def test_piecewise_pcp_updates_only_live_global_rows(
         kv,
     )
     kda, indexer = metadata["kda"], metadata["index"]
-    assert kda.pcp is indexer.pcp_writes.pcp is ctx
+    assert kda.pcp is indexer.pcp is ctx
     assert indexer.num_decode_tokens == 2
     assert indexer.block_table[:, 0].tolist() == [8, 12]
-    assert kda.num_actual_tokens == indexer.pcp_writes.num_decode_tokens == 3
+    assert kda.num_actual_tokens == ctx.num_decode_tokens == 3
     assert kda.non_spec_query_start_loc.tolist() == [0, 1, 2, 3]
     assert kda.non_spec_state_indices_tensor.tolist() == [4, 5, 6]
-    assert indexer.pcp_writes.slot_mapping.tolist() == [4, 5, 6]
+    assert indexer.slot_mapping.tolist() == [4, 5, 6]
 
 
+@pytest.mark.parametrize("hybrid_config", [4], indirect=True)
 def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, kda_state, monkeypatch):
     spec = MLAAttentionSpec(
         block_size=8, num_kv_heads=1, head_size=1, dtype=torch.uint8, tokens_per_state=2
@@ -234,15 +249,16 @@ def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, kda_state, monkeyp
     )
     tail = AttentionGroup(KpoolTailBackend, ["tail"], ring, 1)
     tail.create_metadata_builders(hybrid_config, device)
+    _slot_gather(monkeypatch, 2, [[5, -1, -1], [7, 9, -1], [-1] * 3, [-1] * 3])
     index = AttentionGroup(Glm5NextIndexerBackend, ["index"], spec, 0)
     index.create_metadata_builders(
         hybrid_config, device, kv_cache_group=kv.kv_cache_groups[0]
     )
 
     def compress_slots(out, slots, starts, seq_lens, blocks, block_size, ratio, *args):
-        assert starts.tolist() == [0, 1, 3, 5]
+        assert starts.tolist() == [0, 0]
         assert (block_size, ratio) == (4, 2)
-        out[:5] = torch.tensor([5, -1, 7, -1, 9])
+        assert out.numel() == 0
 
     monkeypatch.setattr(
         compressor_utils, "_COMPRESSED_SLOT_MAPPING_KERNEL", compress_slots
@@ -255,13 +271,13 @@ def test_kpool_writes_causal_rows_on_idle_rank(hybrid_config, kda_state, monkeyp
     # The second request verifies a padded prompt tail as a decode.
     batch.prefill_runs_as_decode_np = batch.idx_mapping_np == 1
     desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 5, None)
-    local, ctx = _partition(state, batch, desc, [8, 2], rank=2, world=3)
+    local, ctx = _partition(state, batch, desc, [8, 2], rank=2, world=4)
     ctx.block_tables[0].fill_(1)
     ctx.block_tables[1][:, 0] = torch.tensor([5, 6, 7])
     ctx.slot_mappings.copy_(torch.arange(5))
     # Simulate the rank-major all-gather on a singleton process group.
     packet = torch.tensor(
-        [[0, 10], [1, 11], [3, 13], [2, 12], [4, 14], [0, 0]] + [[0, 0]] * 3
+        [[0, 10], [1, 11], [3, 13], [2, 12], [4, 14], [0, 0]] + [[0, 0]] * 6
     )
     metadata = state.prepare_attn(
         local,

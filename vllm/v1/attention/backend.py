@@ -607,8 +607,6 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support updating the block table in existing
     # metadata
     supports_update_block_table: bool = False
-    # The builder writes cache entries in global PCP request order.
-    causal_pcp_writes: ClassVar[bool] = False
     # Whether the builder constructor requires the block-table width.
     requires_block_table_width: ClassVar[bool] = False
     # Whether update_draft_decode_metadata() can regenerate all decode metadata

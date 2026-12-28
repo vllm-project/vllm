@@ -27,15 +27,12 @@ class PCPGlobalContext:
     local_padding: torch.Tensor
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
-    query_start_loc: torch.Tensor
-    query_start_loc_cpu: torch.Tensor
-    seq_lens: torch.Tensor
     # Set by the hybrid model state after classifying prompt tails.
     num_decodes: int = 0
-
-    @property
-    def num_decode_tokens(self) -> int:
-        return int(self.query_start_loc_cpu[self.num_decodes])
+    num_decode_tokens: int = 0
+    max_decode_len: int = 0
+    # Only needed for non-uniform verification batches.
+    decode_lens: torch.Tensor | None = None
 
     def gather(self, rows: torch.Tensor) -> torch.Tensor:
         gathered = get_pcp_group().all_gather(rows.contiguous(), dim=0)

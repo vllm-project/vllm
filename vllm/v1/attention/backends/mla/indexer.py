@@ -725,15 +725,6 @@ class DeepSeekV32IndexerDecodeMetadata:
 
 
 @dataclass
-class KpoolPCPWrites:
-    pcp: PCPGlobalContext
-    slot_mapping: torch.Tensor
-    num_decode_tokens: int
-    decode_start_loc: torch.Tensor
-    max_decode_len: int
-
-
-@dataclass
 class DeepseekV32IndexerMetadata:
     # FIXME (zyongye)
     # hacky way to access the data now, need to be in chunked meta
@@ -754,7 +745,7 @@ class DeepseekV32IndexerMetadata:
     block_table: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
-    pcp_writes: KpoolPCPWrites | None = None
+    pcp: PCPGlobalContext | None = None
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -1564,9 +1555,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         block_table = common_attn_metadata.block_table_tensor
 
         compressed_slot_mapping = slot_mapping
-        if self.compress_ratio > 1 and not (
-            self.causal_pcp_writes and common_attn_metadata.pcp is not None
-        ):
+        if self.compress_ratio > 1:
             padded_num_tokens = num_tokens
             local_slot_mapping = slot_mapping
             if common_attn_metadata.pcp_partitioned:
@@ -2015,8 +2004,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
 
 class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
-    causal_pcp_writes = True
-
     @classmethod
     def get_cudagraph_support(
         cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
@@ -2030,45 +2017,21 @@ class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        *,
-        pcp_block_table: torch.Tensor | None = None,
-        pcp_slot_mapping: torch.Tensor | None = None,
     ) -> DeepseekV32IndexerMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if common_attn_metadata.pcp is not None:
-            assert pcp_block_table is not None and pcp_slot_mapping is not None
-            metadata.pcp_writes = self._build_pcp_writes(
-                common_attn_metadata.pcp, pcp_block_table, pcp_slot_mapping
+        pcp = common_attn_metadata.pcp
+        if pcp is not None:
+            # Restore the compressed slots in the same order as K and gate.
+            # Query metadata stays rank-local, including on idle ranks.
+            num_tokens = pcp.slot_mappings.shape[1]
+            metadata.slot_mapping = torch.index_select(
+                metadata.slot_mapping,
+                0,
+                pcp.restore_indices[:num_tokens],
+                out=self.compressed_slot_mapping_buffer[:num_tokens],
             )
+            metadata.pcp = pcp
         return metadata
-
-    def _build_pcp_writes(
-        self,
-        pcp: PCPGlobalContext,
-        block_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> KpoolPCPWrites:
-        slots = get_compressed_slot_mapping(
-            slot_mapping.numel(),
-            slot_mapping,
-            pcp.query_start_loc,
-            pcp.seq_lens,
-            block_table,
-            self.kv_cache_spec.num_states,
-            self.compress_ratio,
-            out=self.compressed_slot_mapping_buffer,
-        )
-        num_decodes = pcp.num_decodes
-        num_decode_tokens = pcp.num_decode_tokens
-        starts = pcp.query_start_loc_cpu[: num_decodes + 1]
-        width = int(starts.diff().max()) if num_decodes else 0
-        return KpoolPCPWrites(
-            pcp,
-            slots,
-            num_decode_tokens,
-            pcp.query_start_loc[: num_decodes + 1],
-            width,
-        )
 
 
 def build_prefill_chunk_metadata(

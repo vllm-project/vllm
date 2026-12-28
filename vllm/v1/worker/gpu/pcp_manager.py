@@ -407,9 +407,6 @@ class PCPManager:
             local_padding=self.input_buffers.is_padding[:local_tokens],
             block_tables=tuple(t[:n] for t in self._block_tables.input_block_tables),
             slot_mappings=self._global_batch_slot_mappings[:, : batch.num_tokens],
-            query_start_loc=batch.query_start_loc[: n + 1],
-            query_start_loc_cpu=torch.from_numpy(batch.query_start_loc_np[: n + 1]),
-            seq_lens=batch.seq_lens[:n],
         )
 
     def partition_batch(

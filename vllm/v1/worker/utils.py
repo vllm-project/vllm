@@ -320,8 +320,6 @@ class AttentionGroup:
             max_num_reqs = vllm_config.scheduler_config.max_num_seqs * (
                 2 if pcp_size > 1 else 1
             )
-            if pcp_size > 1 and builder_cls.causal_pcp_writes:
-                max_num_reqs += vllm_config.scheduler_config.max_num_seqs
             self.kernel_block_table = torch.zeros(
                 num_metadata_builders,
                 max_num_reqs,
@@ -352,18 +350,11 @@ class AttentionGroup:
         common_prefix_len: int = 0,
         **kwargs,
     ) -> Any:
-        builder = self.get_metadata_builder(ubatch_idx)
-        metadata = self._with_kernel_block_table(common_attn_metadata, ubatch_idx)
-        if metadata.pcp is not None and builder.causal_pcp_writes:
-            # Keep the global write rows after the local query segments.
-            group_id = self.kv_cache_group_id
-            kwargs["pcp_block_table"] = self.map_to_kernel_block_table(
-                metadata.pcp.block_tables[group_id],
-                ubatch_idx,
-                row_offset=metadata.block_table_tensor.shape[0],
-            )
-            kwargs["pcp_slot_mapping"] = metadata.pcp.slot_mappings[group_id]
-        return builder.build(common_prefix_len, metadata, **kwargs)
+        return self.get_metadata_builder(ubatch_idx).build(
+            common_prefix_len,
+            self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
+            **kwargs,
+        )
 
     def build_metadata_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
@@ -385,16 +376,14 @@ class AttentionGroup:
         )
 
     def map_to_kernel_block_table(
-        self, block_table: torch.Tensor, ubatch_idx: int = 0, *, row_offset: int = 0
+        self, block_table: torch.Tensor, ubatch_idx: int = 0
     ) -> torch.Tensor:
         if self.kernel_block_size is None:
             return block_table
         assert self.kernel_block_table is not None
         blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
         rows, cols = block_table.shape
-        out = self.kernel_block_table[
-            ubatch_idx, row_offset : row_offset + rows, : cols * blocks_per_kv_block
-        ]
+        out = self.kernel_block_table[ubatch_idx, :rows, : cols * blocks_per_kv_block]
         torch.add(
             self.kernel_block_offsets,
             block_table.unsqueeze(-1),

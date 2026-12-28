@@ -127,17 +127,16 @@ def _write_kpool_cache(
 ) -> None:
     """Update pools and tails in request order before scoring local queries."""
     tail_slots = tail.slot_mapping if tail is not None else None
-    writes = metadata.pcp_writes
-    if writes is not None:
+    slots = metadata.slot_mapping
+    pcp = metadata.pcp
+    if pcp is not None:
         # Every rank participates, including ranks with no local queries.
-        packet = writes.pcp.gather(torch.cat((k, gate), dim=-1))
-        slots = writes.slot_mapping
+        packet = pcp.gather(torch.cat((k, gate), dim=-1))
         # The tail kernel expects packed rows, not strided column slices.
         k, gate = (x.contiguous() for x in packet[: slots.numel()].chunk(2, dim=-1))
         positions = tail.positions if tail is not None else None
-        ndecode = writes.num_decode_tokens
+        ndecode = pcp.num_decode_tokens
     else:
-        slots = metadata.slot_mapping
         ndecode = metadata.num_decode_tokens
 
     if ndecode < slots.numel():
@@ -165,11 +164,11 @@ def _write_kpool_cache(
         return
 
     # Restore request boundaries after flattened speculative verification.
-    if writes is not None:
-        num_requests = writes.decode_start_loc.numel() - 1
-        width = writes.max_decode_len
-        uniform = ndecode == num_requests * width
-        lens = None if uniform else writes.decode_start_loc.diff()
+    if pcp is not None:
+        num_requests = pcp.num_decodes
+        width = pcp.max_decode_len
+        lens = pcp.decode_lens
+        uniform = lens is None
     else:
         decode = metadata.decode
         assert decode is not None and decode.per_req_decode_lens is not None
