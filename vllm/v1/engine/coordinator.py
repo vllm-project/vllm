@@ -319,7 +319,15 @@ class DPCoordinatorProc:
                         # Ignore subscription messages.
                         continue
 
-                    decoded = msgspec.msgpack.decode(buffer)
+                    try:
+                        decoded = msgspec.msgpack.decode(buffer)
+                    except Exception:
+                        logger.exception(
+                            "DP Coordinator received malformed message from "
+                            "front-end, ignoring it: %r",
+                            buffer[:64],
+                        )
+                        continue
                     if (
                         isinstance(decoded, (list, tuple))
                         and len(decoded) == 2
@@ -362,8 +370,18 @@ class DPCoordinatorProc:
                 if output_back in events:
                     # We received a message from one of the engines.
 
-                    buffer = output_back.recv()
-                    outputs: EngineCoreOutputs = decoder.decode(buffer)
+                    # Engines send these with send_multipart() since
+                    # MsgpackEncoder may split large payloads across frames.
+                    frames = output_back.recv_multipart()
+                    try:
+                        outputs: EngineCoreOutputs = decoder.decode(frames)
+                    except Exception:
+                        logger.exception(
+                            "DP Coordinator received malformed message from an "
+                            "engine, ignoring it: %r",
+                            frames[0][:64],
+                        )
+                        continue
 
                     assert not outputs.outputs
                     assert outputs.utility_output is None
