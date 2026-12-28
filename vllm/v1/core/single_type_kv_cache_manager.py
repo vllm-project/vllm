@@ -2139,8 +2139,13 @@ class MambaManager(SingleTypeKVCacheManager):
                 vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
+            # Old states are freed on the settled-token frontier, so each
+            # concurrent batch keeps one state block beside the settled input.
+            concurrent = getattr(vllm_config, "max_concurrent_batches", 1)
+            max_concurrent_batches = concurrent if isinstance(concurrent, int) else 1
             return (
-                2
+                1
+                + max_concurrent_batches
                 + decode_hold
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
@@ -2181,6 +2186,7 @@ class MambaManager(SingleTypeKVCacheManager):
             "Mamba prefix caching requires a group built with prefix caching"
         )
         self.prefix_caching = params.enable_prefix_caching
+        self.max_concurrent_batches = 1
         self.num_speculative_blocks: int = params.num_speculative_blocks
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
@@ -2580,7 +2586,12 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.keep_decode_resume_state
                     and self.scheduler_block_size > self.block_size
                 )
-                table_cap = 2 + decode_hold + self.num_speculative_blocks
+                table_cap = (
+                    1
+                    + self.max_concurrent_batches
+                    + decode_hold
+                    + self.num_speculative_blocks
+                )
                 recyclable_held = sum(
                     not blk.is_null and blk.ref_cnt == 1 for blk in req_blocks
                 )

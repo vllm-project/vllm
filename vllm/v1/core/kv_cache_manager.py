@@ -190,6 +190,7 @@ class KVCacheManager:
         scheduler_block_size: int,
         hash_block_size: int,
         max_in_flight_tokens: int | None = None,
+        max_concurrent_batches: int = 1,
         enable_caching: bool = True,
         num_hash_lookahead_tokens: int = 0,
         collect_stats: bool = False,
@@ -234,9 +235,10 @@ class KVCacheManager:
             enable_mamba_shared_prefix_checkpoint
             and self.coordinator.enable_partial_hash_hits
         )
-        if self.mamba_shared_prefix_checkpoint:
-            for manager in self.coordinator.single_type_managers:
-                if isinstance(manager, MambaManager):
+        for manager in self.coordinator.single_type_managers:
+            if isinstance(manager, MambaManager):
+                manager.max_concurrent_batches = max_concurrent_batches
+                if self.mamba_shared_prefix_checkpoint:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
