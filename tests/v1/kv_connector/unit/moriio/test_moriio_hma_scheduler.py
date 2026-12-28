@@ -366,7 +366,8 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
                     KVCacheBlocks(
                         tuple([KVCacheBlock(i) for i in group] for group in block_ids)
                     ),
-                    computed,
+                    # READ imports N - 1 tokens; D computes the last one.
+                    prompt - 1 if read_mode else computed,
                 )
                 assert connector.connector_scheduler is not None
                 if read_mode:
@@ -394,7 +395,13 @@ def test_hybrid_transfer_draft_window_ignores_allocated_lookahead(
             ],
         ]
     else:
-        assert results == [expected, expected]
+        # D reads only the full-attention pages holding the N - 1 prompt tokens.
+        attn_pages = cdiv(prompt - 1, 16 * dcp_size)
+        # A 1-token prompt imports nothing: one empty list per group.
+        local = [[], [], []]
+        if prompt > 1:
+            local = [expected[0], [90, 91][:attn_pages], [50]]
+        assert results == [expected, local]
     assert config.transfer_group_ids == (0, 1, 2)
 
 
