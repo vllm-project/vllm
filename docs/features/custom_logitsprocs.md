@@ -38,7 +38,7 @@ Custom logits processors must subclass `vllm.v1.worker.gpu.sample.logits_process
     * Return a transformed logits tensor. You can modify the input logits in-place or out-of-place; in-place is more memory-efficient
 
 !!! note
-    On CPU, the `req_states` buffers live in host memory, and the `.gpu`, `.cpu` and `.np` views of each field alias the same tensor. Processors written with PyTorch ops run on every CPU backend, including the model runner used on non-x86 CPUs without Triton. That runner cannot run processors that stage writes through `StagedWriteTensor`, which needs Triton.
+    On the CPU model runner used without Triton (non-x86 CPUs), the `.gpu`, `.cpu` and `.np` views of each `req_states` field alias one host tensor. Processors written with PyTorch ops work there; processors that create their own `StagedWriteTensor` fail at startup.
 
 ### Passing Custom Argument to a Custom Logits Processor
 
