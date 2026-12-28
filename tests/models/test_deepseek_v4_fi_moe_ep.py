@@ -68,6 +68,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
+from vllm.model_executor.layers.fused_moe.runner import moe_runner
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -78,6 +79,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kNvfp4Dynamic,
     kNvfp4Static,
+)
+from vllm.models.deepseek_v4.nvidia.shared_expert_fusion import (
+    SharedExpertFusionMoERunner,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -582,6 +586,159 @@ def test_mxfp4_kernel_format_passes_megakernel_weights_through_on_sm107(monkeypa
     assert torch.equal(w13_out, expected_w13)
     assert torch.equal(w2_out, torch.zeros(2, 64, 32, dtype=torch.bfloat16))
     assert w13_scale_out is None and w2_scale_out is None
+
+
+def _shared_mlp(
+    scale_name: str = "weight_scale",
+    scale_dtype: torch.dtype = torch.uint8,
+    scale_block: tuple[int, int] = (1, 32),
+    weight_dtype: torch.dtype = torch.float8_e4m3fn,
+) -> SimpleNamespace:
+    """A 256-wide shared MLP with a 128-wide intermediate, with the weight and
+    block scale parameters of its checkpoint format."""
+
+    def linear(rows: int, cols: int) -> SimpleNamespace:
+        scale = torch.zeros(
+            rows // scale_block[0], cols // scale_block[1], dtype=scale_dtype
+        )
+        weight = torch.zeros(rows, cols, dtype=weight_dtype)
+        return SimpleNamespace(weight=weight, **{scale_name: scale})
+
+    return SimpleNamespace(gate_up_proj=linear(256, 256), down_proj=linear(256, 128))
+
+
+def _fusion_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    shared_experts: SimpleNamespace,
+    capability: tuple[int, int] = (10, 7),
+    mxfp4_backend: Mxfp4MoeBackend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+) -> SharedExpertFusionMoERunner:
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: capability)
+    # The runner registers itself in the current config's forward context.
+    compilation_config = SimpleNamespace(
+        static_forward_context={}, static_all_moe_layers=[]
+    )
+    monkeypatch.setattr(
+        moe_runner,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(compilation_config=compilation_config),
+    )
+    quant_method = SimpleNamespace(mxfp4_backend=mxfp4_backend)
+    return SharedExpertFusionMoERunner(
+        layer_name="model.layers.0.ffn.experts",
+        moe_config=make_dummy_moe_config(),
+        router=SimpleNamespace(),
+        routed_experts=SimpleNamespace(quant_method=quant_method),
+        shared_experts=shared_experts,
+    )
+
+
+@pytest.mark.parametrize(
+    "capability, mxfp4_backend, weight_dtype, fused",
+    [
+        ((10, 7), Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, torch.float8_e4m3fn, True),
+        (
+            (10, 0),
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+            torch.float8_e4m3fn,
+            False,
+        ),
+        ((10, 7), Mxfp4MoeBackend.MARLIN, torch.float8_e4m3fn, False),
+        ((10, 7), Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, torch.bfloat16, False),
+    ],
+    ids=["sm107", "sm100", "other-backend", "bf16-shared-mlp"],
+)
+def test_megakernel_takes_the_shared_expert_only_where_it_runs_it(
+    monkeypatch, capability, mxfp4_backend, weight_dtype, fused
+):
+    """A fused layer hands its shared-expert weights to the megakernel and has
+    no shared MLP of its own. Any other layer keeps the MLP, so the shared
+    output is added exactly once."""
+    runner = _fusion_runner(
+        monkeypatch,
+        _shared_mlp(weight_dtype=weight_dtype),
+        capability,
+        mxfp4_backend,
+    )
+
+    assert runner.has_fused_shared_experts is fused
+    assert (runner.shared_experts is None) is fused
+    assert hasattr(runner.routed_experts, "shared_expert_weights") is fused
+
+
+@pytest.mark.parametrize(
+    "scale_name, scale_dtype, scale_block",
+    [
+        ("weight_scale_inv", torch.float8_e8m0fnu, (128, 128)),
+        ("weight_scale", torch.uint8, (1, 32)),
+    ],
+    ids=["dsv4-block-fp8", "dsv4.1-mxfp8"],
+)
+def test_fused_shared_expert_loads_in_the_megakernel_input_layout(
+    monkeypatch, scale_name, scale_dtype, scale_block
+):
+    """Checkpoint shards land as the gate rows, then the up rows, and every
+    block scale byte is repeated to one per row and 32 columns, not converted."""
+    hidden, intermediate = 256, 128
+    runner = _fusion_runner(
+        monkeypatch, _shared_mlp(scale_name, scale_dtype, scale_block)
+    )
+    generator = torch.Generator().manual_seed(0)
+
+    def rand(rows: int, cols: int) -> torch.Tensor:
+        return torch.randint(
+            0, 256, (rows, cols), dtype=torch.uint8, generator=generator
+        )
+
+    def rand_scale(rows: int, cols: int) -> torch.Tensor:
+        return rand(rows // scale_block[0], cols // scale_block[1])
+
+    w1, w3, w2 = (
+        rand(intermediate, hidden),
+        rand(intermediate, hidden),
+        rand(hidden, intermediate),
+    )
+    s1, s3, s2 = (
+        rand_scale(intermediate, hidden),
+        rand_scale(intermediate, hidden),
+        rand_scale(hidden, intermediate),
+    )
+    e4m3 = torch.float8_e4m3fn
+    # The down shard arrives as `.w2.` (MTP, DSpark) or `.down_proj.` (mapped).
+    for name, data in [
+        ("w1.weight", w1.view(e4m3)),
+        ("w3.weight", w3.view(e4m3)),
+        ("down_proj.weight", w2.view(e4m3)),
+        (f"w1.{scale_name}", s1.view(scale_dtype)),
+        (f"w3.{scale_name}", s3.view(scale_dtype)),
+        (f"w2.{scale_name}", s2.view(scale_dtype)),
+    ]:
+        loaded = runner.load_shared_expert_weight(
+            f"layers.0.ffn.shared_experts.{name}", data
+        )
+        # Weight tracking checks this name against the registered parameters.
+        assert loaded in {
+            f"layers.0.ffn.experts.{n}" for n, _ in runner.named_parameters()
+        }
+
+    def per_row_and_32_columns(scale: torch.Tensor) -> torch.Tensor:
+        return scale.repeat_interleave(scale_block[0], 0).repeat_interleave(
+            scale_block[1] // 32, 1
+        )
+
+    weights = runner.routed_experts.shared_expert_weights
+    assert weights.w13.dtype == weights.w2.dtype == e4m3
+    assert weights.w13_scale.dtype == weights.w2_scale.dtype == torch.float8_e8m0fnu
+    for tensor, expected in (
+        (weights.w13, torch.cat([w1, w3])),
+        (
+            weights.w13_scale,
+            torch.cat([per_row_and_32_columns(s1), per_row_and_32_columns(s3)]),
+        ),
+        (weights.w2, w2),
+        (weights.w2_scale, per_row_and_32_columns(s2)),
+    ):
+        assert torch.equal(tensor.view(torch.uint8), expected.unsqueeze(0))
 
 
 def test_passthrough_all2all_backend_selects_the_pass_through_stages():
