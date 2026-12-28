@@ -3850,6 +3850,56 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
     }
 }
 
+/// Preserve a string user turn when a template uses the original content
+/// shape to decide whether to replay earlier assistant reasoning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_preserves_string_user_turn_for_reasoning_replay() {
+    let backend = hf_chat_backend(concat!(
+        "{% set ns = namespace(user_string=false) %}",
+        "{% for m in messages %}",
+        "{% if m.role == 'user' and m.content is string %}{% set ns.user_string = true %}{% endif %}",
+        "{% if m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}[{{ p.text }}]{% endfor %}{% endif %}",
+        "{% if m.role == 'assistant' and ns.user_string and m.reasoning_content %}{{ m.reasoning_content }}{% endif %}",
+        "{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(backend, None, None),
+        ..test_render_state(Some(128))
+    }));
+    for (content, expected) in [
+        (json!("weather?"), "weather?prior thoughtsunny"),
+        (
+            json!([{"type": "text", "text": "weather?"}]),
+            "[weather?]sunny",
+        ),
+        (
+            json!([{"type": "text", "text": "weather"}, {"type": "text", "text": "?"}]),
+            "[weather][?]sunny",
+        ),
+    ] {
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [
+                    {"role": "user", "content": content},
+                    {"role": "assistant", "content": null, "reasoning": "prior thought",
+                        "tool_calls": [{"id": "call_1", "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["token_ids"], json!(token_ids(expected)));
+    }
+}
+
 /// Python renders an empty user turn, so the render route must accept empty
 /// message content instead of rejecting it.
 #[tokio::test]

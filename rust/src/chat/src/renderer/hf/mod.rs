@@ -1909,6 +1909,38 @@ mod tests {
     }
 
     #[test]
+    fn chat_template_preserves_user_content_shape_when_both_formats_render() {
+        let template = "{%- for m in messages %}{%- if m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}[{{ p.text }}]{%- endfor %}{%- endif %}{%- endfor %}";
+        let text = sample_request(vec![ChatMessage::user("hello")]);
+        let parts = sample_request(vec![ChatMessage::user(vec![
+            ChatContentPart::text("hello"),
+            ChatContentPart::text("world"),
+        ])]);
+        for (format, expected_text, expected_parts) in [
+            (
+                ChatTemplateContentFormatOption::Auto,
+                "hello",
+                "[hello][world]",
+            ),
+            (
+                ChatTemplateContentFormatOption::String,
+                "hello",
+                "hello\nworld",
+            ),
+            (
+                ChatTemplateContentFormatOption::OpenAi,
+                "[hello]",
+                "[hello][world]",
+            ),
+        ] {
+            for (request, expected) in [(&text, expected_text), (&parts, expected_parts)] {
+                let rendered = render_mm(template, request, format).unwrap();
+                assert_eq!(rendered.prompt, Prompt::Text(expected.to_string()));
+            }
+        }
+    }
+
+    #[test]
     fn chat_template_forces_string_content_format_when_configured() {
         let request = sample_request(vec![ChatMessage::user(vec![
             ChatContentPart::text("hello"),

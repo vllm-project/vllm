@@ -263,8 +263,8 @@ impl ContentCapabilities {
 
     /// Choose the content format for one message.
     ///
-    /// Parts are used when the template renders the message as parts;
-    /// otherwise plain strings, unless the template renders only parts. The
+    /// Preserve plain user strings when supported; otherwise parts are used
+    /// when the template renders the message as parts. The
     /// choice does not depend on the other messages: one whose role takes only
     /// strings must not flatten the media of another.
     pub(super) fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
@@ -283,7 +283,9 @@ impl ContentCapabilities {
             // template may drop the text parts beside them.
             ChatMessage::User { content } => match self.renders_media(content) {
                 Some(renders_media) => renders_media,
-                None => self.typed_user,
+                None => {
+                    self.typed_user && (!self.string || matches!(content, ChatContent::Parts(_)))
+                }
             },
             ChatMessage::System { content }
             | ChatMessage::ToolDeclaration {
@@ -721,7 +723,7 @@ mod tests {
             .join("\n");
         expect![[r#"
                                all         string      text_parts  user_parts  parts_only  audio_only  none
-            user               openai      string      openai      openai      openai      string      string
+            user               string      string      string      string      openai      string      string
             user_text_parts    openai      string      openai      openai      openai      string      string
             user_image         openai      string      string      openai      openai      string      string
             user_audio         openai      string      string      string      openai      openai      string
@@ -902,9 +904,9 @@ mod tests {
             strings                    string               string=true  parts=[] media=[]
             strings_or_json            string               string=true  parts=[] media=[]
             parts_every_role           openai,openai        string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
-            tool_content_printed       openai,string        string=true  parts=[user,system,developer,assistant] media=[]
+            tool_content_printed       string,string        string=true  parts=[user,system,developer,assistant] media=[]
             system_content_printed     string,openai        string=true  parts=[user] media=[image]
-            assistant_content_printed  openai,string,openai string=true  parts=[user] media=[image]
+            assistant_content_printed  openai,string,string string=true  parts=[user] media=[image]
             audio_skipped_image        openai               string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
             audio_skipped_audio        string               string=true  parts=[user,system,developer,assistant,tool] media=[image,video]
             parts_only                 openai               string=false parts=[user,system,developer,assistant,tool] media=[image]
