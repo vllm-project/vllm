@@ -55,7 +55,8 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.shardq import (
     QueryLayout,
     ShardQMetadata,
-    make_shardq_planner,
+    build_shardq_split,
+    get_shardq_settings,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1042,12 +1043,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # Under DCP the MLA gather plans the indexer's tokens too.
         context = self.vllm_config.compilation_config.static_forward_context
-        self.shardq_planner = (
-            make_shardq_planner(
-                self.vllm_config, [context.get(name) for name in self.layer_names]
-            )
+        self.use_shardq, self.query_layout = (
+            get_shardq_settings([context.get(name) for name in self.layer_names])
             if self.dcp_world_size == 1
-            else None
+            else (False, QueryLayout.HEAD_SHARDED)
         )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
@@ -1599,7 +1598,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
         split = (
-            self.shardq_planner(common_attn_metadata) if self.shardq_planner else None
+            build_shardq_split(
+                common_attn_metadata, self.vllm_config, self.query_layout
+            )
+            if self.use_shardq
+            else None
         )
         if split is not None and split.query_layout is QueryLayout.TOKEN_SHARDED:
             # Score local decode rows through the same causal prefill chunks.

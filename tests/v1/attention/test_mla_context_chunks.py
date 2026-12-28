@@ -204,7 +204,8 @@ def test_sparse_mla_builder_propagates_pcp_partitioned(pcp_partitioned: bool):
     builder.metadata_cls = SparseMLACommonMetadata
     builder.reorder_batch_threshold = None
     builder.use_pcp = True
-    builder.shardq_planner = None
+    builder.use_shardq = False
+    builder.dcp_shardq = None
     builder._prefill_backend = None
     builder.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None)

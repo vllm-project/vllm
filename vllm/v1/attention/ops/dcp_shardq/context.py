@@ -59,11 +59,9 @@ DcpShardQPlanner = Callable[
 
 def can_gather_dcp_context(vllm_config: "VllmConfig") -> bool:
     """The CuTe DSL gather needs interleave 1 and a dedicated symmetric workspace."""
-    transfer = vllm_config.kv_transfer_config
     pc = vllm_config.parallel_config
     return (
-        (transfer is None or transfer.kv_role != "kv_consumer")
-        and pc.cp_kv_cache_interleave_size == 1
+        pc.cp_kv_cache_interleave_size == 1
         and not pc.use_ubatching
         and has_cutedsl()
         and direct_cp_enabled(get_dcp_group(), torch.uint8, None)

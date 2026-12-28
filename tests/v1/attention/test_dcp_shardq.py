@@ -839,6 +839,11 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             )
             decode_attn = _dsa_layer(config, topk_buffer, layer_index=2)
             assert not decode_attn.mla_attn.mla_attn.use_shardq
+            config.kv_transfer_config = KVTransferConfig(
+                kv_connector="NixlConnector", kv_role="kv_both"
+            )
+            mixed_attn = _dsa_layer(config, topk_buffer, layer_index=3)
+            assert mixed_attn.mla_attn.mla_attn.use_shardq
         finally:
             cleanup_dist_env_and_memory()
 

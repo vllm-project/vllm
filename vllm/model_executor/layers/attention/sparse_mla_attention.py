@@ -55,7 +55,12 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import can_use_shardq, make_shardq_planner
+from vllm.v1.attention.ops.shardq import (
+    QueryLayout,
+    build_shardq_split,
+    can_use_shardq,
+    get_shardq_settings,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -408,19 +413,19 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
 
-        def make_dcp_planner() -> "DcpShardQPlanner | None":
+        self.use_shardq, self.query_layout = get_shardq_settings(layers)
+        self.dcp_shardq: DcpShardQPlanner | None = None
+        if self.use_shardq and self.dcp_world_size > 1:
             from vllm.v1.attention.ops.dcp_shardq.context import (
                 make_dcp_shardq_planner,
             )
 
             assert isinstance(attention_layer, MLAAttention)
-            return make_dcp_shardq_planner(kv_cache_spec, attention_layer, device)
-
-        self.shardq_planner = make_shardq_planner(
-            vllm_config,
-            layers,
-            make_dcp_planner=make_dcp_planner if self.dcp_world_size > 1 else None,
-        )
+            self.dcp_shardq = make_dcp_shardq_planner(
+                kv_cache_spec, attention_layer, device
+            )
+            self.use_shardq = self.dcp_shardq is not None
+            self.query_layout = QueryLayout.HEAD_SHARDED
 
     def _init_reorder_batch_threshold(
         self,
@@ -530,7 +535,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 decode_max_query_len = int(decode_query_lens_cpu.max().item())
 
         shardq_split = (
-            self.shardq_planner(common_attn_metadata) if self.shardq_planner else None
+            build_shardq_split(
+                common_attn_metadata,
+                self.vllm_config,
+                self.query_layout,
+                plan_dcp=self.dcp_shardq,
+            )
+            if self.use_shardq
+            else None
         )
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
@@ -952,9 +964,9 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         self.index_group_index = 0
         if index_group_builder is None and self.topk_indices_buffer is not None:
             index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
+        vllm_config = get_current_vllm_config()
         if index_group_builder is not None:
             self._ubatch_topk_rows = index_group_builder.ubatch_rows
-            vllm_config = get_current_vllm_config()
             self.index_group, self.index_group_index = (
                 index_group_builder.register_layer(
                     indexer is not None,
@@ -983,10 +995,17 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             v_head_dim=v_head_dim,
             kv_cache_dtype=kv_cache_dtype,
         )
+        kv_transfer_config = vllm_config.kv_transfer_config
+        # A disaggregated decode instance receives its prefills' KV, so it
+        # would hold the gathered-context workspace for nothing.
+        decode_instance = (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_role == "kv_consumer"
+        )
         self.use_shardq = can_use_shardq(
-            get_current_vllm_config(),
+            vllm_config,
             supports_shardq=self.supports_shardq,
-            supports_dcp_shardq=self.supports_dcp_shardq,
+            allow_dcp_shardq=self.supports_dcp_shardq and not decode_instance,
         )
 
     def record_logical_topk_ready(self) -> None:

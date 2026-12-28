@@ -18,10 +18,8 @@ one Triton kernel, or fall back to NCCL when that group has no symmetric
 memory.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -87,7 +85,7 @@ class ShardQMetadata:
 
 
 def can_use_shardq(
-    vllm_config: "VllmConfig", *, supports_shardq: bool, supports_dcp_shardq: bool
+    vllm_config: "VllmConfig", *, supports_shardq: bool, allow_dcp_shardq: bool
 ) -> bool:
     """Check sparse MLA's parallel layout before backend-specific restrictions."""
     pc = vllm_config.parallel_config
@@ -108,7 +106,7 @@ def can_use_shardq(
         return False
     if dcp == 1:
         return True
-    if not supports_dcp_shardq:
+    if not allow_dcp_shardq:
         return False
 
     from vllm.v1.attention.ops.dcp_shardq.context import can_gather_dcp_context
@@ -116,28 +114,16 @@ def can_use_shardq(
     return can_gather_dcp_context(vllm_config)
 
 
-def make_shardq_planner(
-    vllm_config: "VllmConfig",
-    layers: list[object],
-    *,
-    make_dcp_planner: Callable[[], "DcpShardQPlanner | None"] | None = None,
-) -> Callable[[CommonAttentionMetadata], ShardQMetadata | None] | None:
-    """Resolve layer capabilities once, leaving batch checks to each step."""
+def get_shardq_settings(layers: list[object]) -> tuple[bool, QueryLayout]:
+    """One layer can enable ShardQ, but all must agree on token sharding."""
     if not any(getattr(layer, "use_shardq", False) for layer in layers):
-        return None
-    if make_dcp_planner is not None:
-        plan_dcp = make_dcp_planner()
-        if plan_dcp is None:
-            return None
-        return partial(build_shardq_split, vllm_config=vllm_config, plan_dcp=plan_dcp)
-
-    layout = QueryLayout.HEAD_SHARDED
+        return False, QueryLayout.HEAD_SHARDED
     if all(
         getattr(layer, "preferred_query_layout", None) is QueryLayout.TOKEN_SHARDED
         for layer in layers
     ):
-        layout = QueryLayout.TOKEN_SHARDED
-    return partial(build_shardq_split, vllm_config=vllm_config, query_layout=layout)
+        return True, QueryLayout.TOKEN_SHARDED
+    return True, QueryLayout.HEAD_SHARDED
 
 
 def resolve_query_layout(
