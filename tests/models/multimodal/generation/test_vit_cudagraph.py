@@ -1147,7 +1147,13 @@ def _get_encoder_cudagraph_budgets(worker):
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
 @pytest.mark.parametrize(
     ("model_id", "tile_tokens"),
-    [("gemma3", 256), ("internvl", 256), ("llama4", 144), ("nemotron_vl", 256)],
+    [
+        ("deepseek_vl2", 196),
+        ("gemma3", 256),
+        ("internvl", 256),
+        ("llama4", 144),
+        ("nemotron_vl", 256),
+    ],
 )
 def test_whole_tile_encoder_cudagraph_budgets(
     model_id, tile_tokens, vllm_runner, monkeypatch
