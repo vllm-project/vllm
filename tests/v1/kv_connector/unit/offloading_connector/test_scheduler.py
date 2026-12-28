@@ -349,7 +349,7 @@ def test_swa_offload_window_covers_unaligned_hit(
             prefix_cache_retention_interval=None,
             prefix_match_unit=None,
         ),
-        parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(world_size=1, max_dcp_size=1),
     )
     sched = OffloadingConnectorScheduler(
         spec,

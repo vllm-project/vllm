@@ -2,6 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::borrow::Cow;
+use std::time::Instant;
+
+use futures::{Stream, StreamExt};
+use serde::de::DeserializeOwned;
+
+use super::{RequestFuncOutput, StreamChoice, StreamChunk, finish_stream, update_server_metrics};
 
 /// SSE streaming response handler.
 ///
@@ -97,6 +103,92 @@ pub fn sse_data(message: &str) -> Option<Cow<'_, str>> {
             Cow::Owned([first, second].into_iter().chain(data_lines).collect::<Vec<_>>().join("\n"))
         }
     })
+}
+
+/// Read a completions or chat SSE body into `output`, one `add_chunk` call per
+/// stream item. The backends pass the response body; tests pass recorded
+/// chunks directly. `C` is the API's choice type.
+pub(super) async fn read_stream<C, S, B, E>(
+    mut stream: S,
+    output: &mut RequestFuncOutput,
+    st: Instant,
+) where
+    C: StreamChoice + DeserializeOwned,
+    S: Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut handler = StreamedResponseHandler::new();
+    let mut most_recent_timestamp = st;
+    let mut generated_text = String::new();
+    let mut first_token_received = false;
+    let mut saw_done = false;
+    let mut error = None;
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk_bytes = match chunk_result {
+            Ok(b) => b,
+            Err(e) => {
+                output.success = false;
+                output.error = format!("Stream error: {e}");
+                return;
+            }
+        };
+
+        let messages = handler.add_chunk(chunk_bytes.as_ref());
+        for message in messages {
+            // Take the data: line of each event, which may carry other
+            // fields (Dynamo sends "event: message\ndata: {...}").
+            // Comments and other events without data are skipped.
+            let Some(chunk) = sse_data(message) else {
+                continue;
+            };
+
+            if chunk == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+
+            let timestamp = Instant::now();
+
+            // Typed deserialization — avoids allocating a full
+            // serde_json::Value tree; only extracts needed fields.
+            let data: StreamChunk<C> = match serde_json::from_str(&chunk) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+
+            if let Some(e) = data.stream_error.message(chunk) {
+                error = Some(e);
+                continue;
+            }
+
+            update_server_metrics(output, data.metrics.as_ref());
+
+            if let Some(text) = data.choices.first().and_then(C::streamed_text) {
+                if !first_token_received {
+                    first_token_received = true;
+                    output.ttft = timestamp.duration_since(st).as_secs_f64();
+                } else {
+                    output.itl.push(timestamp.duration_since(most_recent_timestamp).as_secs_f64());
+                }
+
+                generated_text.push_str(text);
+                // Only token chunks advance the request end;
+                // the trailing usage chunk carries no token.
+                most_recent_timestamp = timestamp;
+            }
+            // Separate `if` (not `else if`) — Dynamo may send
+            // both choices and usage in the same chunk.
+            if let Some(usage) = &data.usage {
+                usage.apply(output);
+            }
+        }
+    }
+
+    output.generated_text = generated_text;
+    finish_stream(output, error, first_token_received, saw_done);
+    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
 }
 
 #[cfg(test)]
