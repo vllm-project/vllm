@@ -52,7 +52,11 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQMetadata, build_shardq_split
+from vllm.v1.attention.ops.shardq import (
+    ShardQMetadata,
+    build_shardq_split,
+    get_shardq_settings,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -65,6 +69,11 @@ logger = init_logger(__name__)
 # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
 # and mxfp4 is the opt-in Blackwell and gfx950 path.
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
+# Served by vllm/models/deepseek_v32/amd, whose indexer writes and scores the
+# ROCm paged MXFP4 cache.
+_ROCM_MXFP4_V32_ARCHS = frozenset(
+    ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM", "DeepseekV32MTPModel")
+)
 
 
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -80,19 +89,21 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.platforms.rocm import get_cdna_version
 
-        # Only DeepSeek-V4 and V4.1 are wired to the ROCm MXFP4 cache; other
-        # DSA models would silently keep their FP8 one.
+        # Only DeepSeek-V4, V4.1 and the V3.2-style DSA models (GLM-5.x, MTP
+        # drafts included) are wired to the ROCm MXFP4 cache; other DSA models
+        # would silently keep their FP8 one.
         # TODO: allow Kimi-K3.1 once AITER's row-group FP4 MQA logits kernel
         # accepts physical page strides; its decode scorer reads the merged
         # index cache in place.
         model_config = vllm_config.model_config
-        if model_config is None or model_config.hf_config.model_type not in (
-            "deepseek_v4",
-            "deepseek_v41",
+        if model_config is None or not (
+            model_config.hf_config.model_type in ("deepseek_v4", "deepseek_v41")
+            or set(model_config.architectures) & _ROCM_MXFP4_V32_ARCHS
         ):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
-                "DeepSeek-V4 and DeepSeek-V4.1."
+                "DeepSeek-V4, DeepSeek-V4.1 and the DeepSeek-V3.2 / GLM-5 DSA "
+                "models."
             )
         if get_cdna_version() != 4:
             raise ValueError(
@@ -577,8 +588,7 @@ class BuildPrefillChunkMetadataKernel(
         dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world, HAS_POSITIONS=False)]
         pcp = parallel_config.prefill_context_parallel_size
-        attention = parallel_config.for_group(ParallelGroup.ATTENTION)
-        shardq = attention.prefill_context_parallel_size > pcp
+        shardq = parallel_config.use_attention_pcp
         if shardq or (pcp > 1 and dcp_world > 1):
             # Both PCP paths plan over whole keys. Only ShardQ needs explicit
             # positions for its non-contiguous query tokens.
@@ -1042,14 +1052,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Whether a main MLA layer reads these indexers' top-k token-sharded.
         # Under DCP the MLA layer's gathered context plans them instead
         # (vllm.v1.attention.ops.dcp_shardq).
-        layers = self.vllm_config.compilation_config.static_forward_context
-        self.use_shardq = self.dcp_world_size == 1 and any(
-            getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
-        )
-        self.use_q_proj_pcp = all(
-            getattr(layers.get(name), "use_q_proj_pcp", False)
-            for name in self.layer_names
-        )
+        context = self.vllm_config.compilation_config.static_forward_context
+        layers = [context.get(name) for name in self.layer_names]
+        use_shardq, self.use_q_proj_pcp = get_shardq_settings(layers)
+        self.use_shardq = self.dcp_world_size == 1 and use_shardq
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
