@@ -168,6 +168,45 @@ impl DecodedText {
         }
     }
 
+    /// Split into one piece per generated token, in generation order, for a
+    /// consumer that acts on single tokens.
+    ///
+    /// Tokens that jointly decode one character form one piece, together with
+    /// the skipped tokens between them. Any other skipped token is a piece of
+    /// its own, unlike with [`Self::drain_prefix`]. Text before the first
+    /// record, which belongs to a token of an earlier chunk, is a piece without
+    /// records.
+    pub fn token_pieces(&self) -> impl Iterator<Item = DecodedText> {
+        let end_of_text = offset_as_u32(self.text.len());
+        let mut records = &self.attributions[..];
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            let count = match records.first().map(|record| record.anchor) {
+                Some(anchor) if anchor.byte_offset() > start => 0,
+                Some(TokenAnchor::ZeroWidth { .. }) => 1,
+                Some(TokenAnchor::Visible { .. }) => {
+                    records.iter().take_while(|record| record.anchor.byte_offset() == start).count()
+                }
+                None if start < end_of_text => 0,
+                None => return None,
+            };
+            let (piece, rest) = records.split_at(count);
+            let end = rest.first().map_or(end_of_text, |next| next.anchor.byte_offset());
+            let piece = DecodedText {
+                text: self.text[start as usize..end as usize].to_owned(),
+                attributions: piece
+                    .iter()
+                    .map(|attribution| TokenAttribution {
+                        anchor: attribution.anchor.offset_by(-i64::from(start)),
+                        ..*attribution
+                    })
+                    .collect(),
+            };
+            (records, start) = (rest, end);
+            Some(piece)
+        })
+    }
+
     /// Return a copy of the prefix `[0, len)` with the attributions
     /// [`Self::drain_prefix`] would move into it, leaving `self` unchanged.
     #[must_use]

@@ -569,11 +569,8 @@ pub(crate) async fn run_abort_loop(
                 AbortCause::DroppedStream => {
                     info!(request_id, "auto-aborting request due to dropped stream")
                 }
-                AbortCause::StopStringMatched => {
-                    debug!(
-                        request_id,
-                        "auto-aborting request due to stop string matched"
-                    )
+                AbortCause::CallerFinished => {
+                    debug!(request_id, "auto-aborting request finished by its caller")
                 }
             }
 

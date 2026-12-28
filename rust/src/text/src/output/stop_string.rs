@@ -8,14 +8,14 @@ use vllm_tokenizer::DecodedText;
 /// Finds the first stop string completed in decoded text, and holds back the
 /// text that a match could still cut off: the longest end of the text that
 /// begins a stop string.
-pub(super) struct StopStringMatcher {
+pub struct StopStringMatcher {
     stops: Vec<StopString>,
     include_in_output: bool,
     held: DecodedText,
 }
 
 impl StopStringMatcher {
-    pub(super) fn new(stops: Vec<String>, include_in_output: bool) -> Self {
+    pub fn new(stops: Vec<String>, include_in_output: bool) -> Self {
         Self {
             stops: stops.into_iter().map(StopString::new).collect(),
             include_in_output,
@@ -30,11 +30,7 @@ impl StopStringMatcher {
     /// boundaries, and the first in the list among those completed together. A
     /// stop string completed while `can_match` is false is ignored for good,
     /// but one that only begins there can still match later.
-    pub(super) fn push(
-        &mut self,
-        piece: DecodedText,
-        can_match: bool,
-    ) -> (DecodedText, Option<String>) {
+    pub fn push(&mut self, piece: DecodedText, can_match: bool) -> (DecodedText, Option<String>) {
         let piece_start = self.held.text.len();
         self.held.append(piece);
 
@@ -62,7 +58,7 @@ impl StopStringMatcher {
 
     /// Release the held text and forget the text matched so far, at the end of
     /// the text or where the next piece does not continue it.
-    pub(super) fn flush(&mut self) -> DecodedText {
+    pub fn flush(&mut self) -> DecodedText {
         for stop in &mut self.stops {
             stop.matched = 0;
         }

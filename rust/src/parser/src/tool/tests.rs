@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use vllm_tokenizer::test_utils::TestTokenizer;
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer as _};
 
 use super::{
     Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserEvent, ToolParserOutput,
@@ -182,7 +182,7 @@ pub(super) fn assert_tool_framing_preserves_body_whitespace_with(
 ) {
     use super::test_utils::{collect_attributed_stream, decode_ids, test_tools};
 
-    let tokenizer: DynTokenizer = Arc::new(tokenizer);
+    let tokenizer = Arc::new(tokenizer);
     let collect_stream = |parser: &mut dyn ToolParser, chunks: &[&str]| {
         collect_attributed_stream(parser, tokenizer.as_ref(), chunks)
     };

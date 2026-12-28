@@ -1473,6 +1473,55 @@ async fn responses_message_phase_agrees_across_events_and_output() {
     }
 }
 
+/// Commentary is content. A stop string can lie across two phases on a route
+/// that joins them into one text, but not where each is an item of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn stop_string_matches_the_text_of_phases_as_the_route_presents_it() {
+    let chat = |stop: &str| json!({"messages": [{"role": "user", "content": "Hi"}], "stop": stop});
+    let responses = |stop: &str| json!({"input": "Hi", "stop": stop});
+    for (uri, body, text_pointers, texts) in [
+        (
+            "/v1/chat/completions",
+            chat(".\nDone"),
+            &["/choices/0/message/content"][..],
+            &["One.\nTwo"][..],
+        ),
+        (
+            "/v1/responses",
+            responses(".\nTwo"),
+            &["/output/0/content/0/text", "/output/1/content/0/text"],
+            &["One"],
+        ),
+        (
+            "/v1/responses",
+            responses(".\nDone"),
+            &["/output/0/content/0/text", "/output/1/content/0/text"],
+            &["One.\nTwo.", "Done."],
+        ),
+    ] {
+        let completion = "<|channel|>commentary<|message|>One.<|end|>\
+             <|start|>assistant<|channel|>commentary<|message|>Two.<|end|>\
+             <|start|>assistant<|channel|>final<|message|>Done.";
+        let tokens = harmony_tokenizer().encode(completion, false).unwrap();
+        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(harmony_backend()),
+            vec![(tokens, Some(EngineCoreFinishReason::Length))],
+        )
+        .await;
+        let mut request = json!({"model": "Qwen/Qwen1.5-0.5B-Chat"});
+        request.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        let (status, response) = post_json(&mut app, uri, request).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        engine_task.finish().await;
+        let actual: Vec<_> = text_pointers
+            .iter()
+            .filter_map(|pointer| response.pointer(pointer)?.as_str())
+            .collect();
+        assert_eq!(actual, texts, "{uri}: {response}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_streaming_emits_function_call_events() {

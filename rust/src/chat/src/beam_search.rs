@@ -6,7 +6,6 @@
 
 use std::time::Instant;
 
-use futures::{StreamExt as _, TryStreamExt as _};
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::BeamSearchParams;
 
@@ -68,8 +67,7 @@ impl ChatLlm {
             .into_iter()
             .zip(output_processors)
             .map(|(beam, output_processor)| {
-                let structured_stream =
-                    output_processor.process(beam.map_err(Error::from).boxed())?;
+                let structured_stream = output_processor.process(beam)?;
                 Ok(
                     ChatEventStream::new(request_id.clone(), sampling, structured_stream)
                         .with_prompt_text(prompt_text.clone()),

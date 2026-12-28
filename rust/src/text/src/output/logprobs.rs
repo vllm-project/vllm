@@ -4,7 +4,7 @@
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use vllm_llm::{Logprobs, PositionLogprobs};
-use vllm_tokenizer::{IncrementalDecoder, Tokenizer};
+use vllm_tokenizer::{DynTokenizer, IncrementalDecoder};
 
 use super::decoded::TokenOnlyDecoder;
 use crate::error::Error;
@@ -91,8 +91,8 @@ pub struct DecodedPromptLogprobs {
 ///
 /// Each candidate's bytes are its own raw bytes from `tokenizer`, whatever the
 /// history, or the UTF-8 of its string where the backend has none.
-pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
-    tokenizer: Option<&T>,
+pub(super) fn decode_position_logprobs(
+    tokenizer: Option<&DynTokenizer>,
     decoder: &mut dyn IncrementalDecoder,
     position: &PositionLogprobs,
 ) -> Result<DecodedPositionLogprobs, Error> {
@@ -125,8 +125,8 @@ pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
 /// vLLM's prompt-logprobs semantics. Each scored position's candidates are
 /// decoded on the prompt before it, as generated positions are on the output,
 /// and the first token on an empty history.
-pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
-    tokenizer: Option<&T>,
+pub(super) fn decode_prompt_logprobs(
+    tokenizer: Option<&DynTokenizer>,
     prompt_token_ids: &[u32],
     logprobs: &Logprobs,
 ) -> Result<DecodedPromptLogprobs, Error> {
@@ -134,9 +134,9 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
         .first()
         .copied()
         .expect("prompt logprobs require at least one prompt token");
-    let new_decoder = |context: &[u32]| -> Box<dyn IncrementalDecoder + '_> {
+    let new_decoder = |context: &[u32]| -> Box<dyn IncrementalDecoder> {
         match tokenizer {
-            Some(tokenizer) => tokenizer.create_decode_stream(context, false),
+            Some(tokenizer) => tokenizer.clone().create_decode_stream(context, false),
             None => Box::new(TokenOnlyDecoder),
         }
     };
@@ -169,6 +169,8 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
     use tempfile::tempdir;
     use vllm_llm::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -178,8 +180,8 @@ mod tests {
 
     #[test]
     fn position_previews_every_candidate_without_pushing() {
-        let tokenizer = TestTokenizer::new();
-        let mut decoder = tokenizer.create_decode_stream(&[], false);
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+        let mut decoder = tokenizer.clone().create_decode_stream(&[], false);
         let position = PositionLogprobs {
             entries: vec![
                 TokenLogprob {
@@ -212,7 +214,8 @@ mod tests {
     #[test]
     fn logprob_candidates_carry_raw_token_bytes() {
         // 你 = E4 BD A0, one byte per token; 300 is the character U+FFFD.
-        let tokenizer = TestTokenizer::new().with_regular_token("\u{FFFD}", 300);
+        let tokenizer: DynTokenizer =
+            Arc::new(TestTokenizer::new().with_regular_token("\u{FFFD}", 300));
         let position = PositionLogprobs {
             entries: [0xbd, 300, u32::from(b'a')]
                 .into_iter()
@@ -223,9 +226,9 @@ mod tests {
                 })
                 .collect(),
         };
-        let decoded = |tokenizer: Option<&TestTokenizer>| {
+        let decoded = |tokenizer: Option<&DynTokenizer>| {
             let mut decoder: Box<dyn IncrementalDecoder> = match tokenizer {
-                Some(tokenizer) => tokenizer.create_decode_stream(&[0xe4], false),
+                Some(tokenizer) => tokenizer.clone().create_decode_stream(&[0xe4], false),
                 None => Box::new(TokenOnlyDecoder),
             };
             let decoded = decode_position_logprobs(tokenizer, &mut *decoder, &position).unwrap();
@@ -248,7 +251,7 @@ mod tests {
         .assert_eq(&decoded(None));
     }
 
-    fn metaspace_tokenizer(sequenced: bool) -> HuggingFaceTokenizer {
+    fn metaspace_tokenizer(sequenced: bool) -> DynTokenizer {
         let metaspace = json!({
             "type": "Metaspace",
             "replacement": "▁",
@@ -297,7 +300,7 @@ mod tests {
             serde_json::to_vec(&config).expect("serialize tokenizer"),
         )
         .expect("write tokenizer");
-        HuggingFaceTokenizer::new(&path).expect("load metaspace tokenizer")
+        Arc::new(HuggingFaceTokenizer::new(&path).expect("load metaspace tokenizer"))
     }
 
     /// Candidates get leading spaces from the history they are previewed on,
@@ -323,7 +326,7 @@ mod tests {
             assert_eq!(tokenizer.decode(&[2], false).unwrap(), "the");
             assert_eq!(tokenizer.decode(&[3], false).unwrap(), "");
 
-            let mut decoder = tokenizer.create_decode_stream(&[1], false);
+            let mut decoder = tokenizer.clone().create_decode_stream(&[1], false);
             let sample =
                 decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap();
             let prompt = decode_prompt_logprobs(
@@ -351,7 +354,7 @@ mod tests {
     /// when the rows before `prompt_logprob_start` are not scored.
     #[test]
     fn prompt_logprob_tokens_carry_the_text_they_release() {
-        let tokenizer = TestTokenizer::new();
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
         // 你 = E4 BD A0, one byte per token.
         let prompt = [0xe4, 0xbd, 0xa0, b'!' as u32];
         let mut results = Vec::new();
@@ -401,7 +404,7 @@ mod tests {
 
     #[test]
     fn decode_prompt_logprobs_separates_first_prompt_token() {
-        let tokenizer = TestTokenizer::new();
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
         let logprobs = Logprobs {
             positions: vec![PositionLogprobs {
                 entries: vec![TokenLogprob {

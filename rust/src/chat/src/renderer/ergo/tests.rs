@@ -504,9 +504,9 @@ async fn real_tokenizer_never_encodes_text_to_control_tokens() {
 /// final message carries reasoning, text, and the tool call.
 #[tokio::test]
 async fn rendered_prompt_drives_the_ergo_output_parser() {
-    use futures::{StreamExt as _, stream};
+    use futures::StreamExt as _;
     use vllm_text::SampledDelta;
-    use vllm_text::output::{DecodedTextEvent, Finished};
+    use vllm_text::output::{DecodedTextEvent, DecodedTextStream, Finished};
 
     use crate::event::{AssistantMessageExt as _, ChatEvent};
     use crate::output::{ChatOutputProcessor, DefaultChatOutputProcessor, ResolvedParsers};
@@ -554,7 +554,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         .unwrap();
         let mut processor = DefaultChatOutputProcessor::new(&mut request, &parsers, None).unwrap();
         processor.initialize(&prompt).unwrap();
-        let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+        let decoded = DecodedTextStream::for_test([DecodedTextEvent::TextDelta {
             decoded: vllm_tokenizer::test_utils::decode_ids(tokenizer.as_ref(), output),
             sampled: SampledDelta::default(),
             finished: Some(Box::new(Finished {
@@ -568,8 +568,8 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
                 aux_objects: None,
                 timestamps: Default::default(),
             })),
-        })]);
-        let events = Box::new(processor).process(decoded.boxed()).unwrap();
+        }]);
+        let events = Box::new(processor).process(decoded).unwrap();
         let events = events.collect::<Vec<_>>().await;
         let Some(Ok(ChatEvent::Done { message, .. })) = events.last() else {
             panic!("expected done");

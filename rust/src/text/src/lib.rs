@@ -24,8 +24,8 @@ pub use lower::{
 };
 pub use output::{
     CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs,
-    DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, TextDecodeOptions,
-    TextOutputStreamExt, TokenAnchor, TokenAttribution,
+    DecodedText, DecodedTextEvent, DecodedTextStream, DecodedTokenLogprob, Finished, SampledDelta,
+    TextDecodeOptions, TextOutputStreamExt, TokenAnchor, TokenAttribution,
 };
 pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate_cache_salt};
 use trait_set::trait_set;
@@ -307,7 +307,7 @@ impl TextLlm {
 
     /// Tokenize if needed, lower to a generate request, and stream
     /// incrementally decoded text.
-    pub async fn generate(&self, request: TextRequest) -> Result<impl TextOutputStream> {
+    pub async fn generate(&self, request: TextRequest) -> Result<DecodedTextStream> {
         let mut streams = self.generate_n(request, NonZeroU32::MIN).await?;
         Ok(streams.pop().expect("one output stream per sample"))
     }
@@ -318,7 +318,7 @@ impl TextLlm {
         &self,
         request: TextRequest,
         n: NonZeroU32,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+    ) -> Result<Vec<DecodedTextStream>> {
         // Like Python's `render_completion`, record successful renders
         // (tokenization).
         let render_start = Instant::now();
@@ -340,7 +340,7 @@ impl TextLlm {
             generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+    ) -> Result<Vec<DecodedTextStream>> {
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
         // positive temperature below 0.01 to 0.01 first, so only zero is greedy.

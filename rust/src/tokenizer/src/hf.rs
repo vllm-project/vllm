@@ -371,10 +371,10 @@ impl Tokenizer for HuggingFaceTokenizer {
     }
 
     fn create_decode_stream(
-        &self,
+        self: Arc<Self>,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-    ) -> Box<dyn IncrementalDecoder + '_> {
+    ) -> Box<dyn IncrementalDecoder> {
         match self.backend {
             Backend::FastokensByteLevel { .. } => Box::new(ByteDecodeStream::new(
                 self,
@@ -393,6 +393,7 @@ impl Tokenizer for HuggingFaceTokenizer {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use serde_json::{Value, json};
     use tempfile::tempdir;
@@ -1064,7 +1065,7 @@ mod tests {
             super::Backend::FastokensByteLevel { .. }
         ));
 
-        let mut stream = wrapper.create_decode_stream(&[], false);
+        let mut stream = Arc::new(wrapper).create_decode_stream(&[], false);
         for id in [999, 1, 999, 2] {
             stream.push_token(id).expect("push token");
         }
@@ -1145,11 +1146,11 @@ mod tests {
 
     /// Push `generated` after `prompt` and return the flushed text.
     fn decode_after_prompt(
-        tokenizer: &HuggingFaceTokenizer,
+        tokenizer: &Arc<HuggingFaceTokenizer>,
         prompt: &[u32],
         generated: &[u32],
     ) -> String {
-        let mut stream = tokenizer.create_decode_stream(prompt, true);
+        let mut stream = tokenizer.clone().create_decode_stream(prompt, true);
         for &id in generated {
             stream.push_token(id).expect("push token");
         }
@@ -1210,7 +1211,8 @@ mod tests {
                 "fastokens",
                 HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens"),
             ),
-        ];
+        ]
+        .map(|(loader, tokenizer)| (loader, Arc::new(tokenizer)));
         for (loader, tokenizer) in &tokenizers {
             for (prompt, generated, expected) in &cases {
                 assert_eq!(
@@ -1237,7 +1239,7 @@ mod tests {
             HuggingFaceTokenizer::new_hf,
             HuggingFaceTokenizer::new_fastokens,
         ] {
-            let tokenizer = constructor(&path).expect("load tokenizer");
+            let tokenizer = Arc::new(constructor(&path).expect("load tokenizer"));
             // 鑫 is E9 91 AB; " \xE9" is the merged token.
             let ids = tokenizer.encode("Hi 鑫!", false).expect("encode");
             assert_eq!(ids[2], space_e9);

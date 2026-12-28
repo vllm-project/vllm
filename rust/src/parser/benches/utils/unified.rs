@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use vllm_parser::tool::test_utils::split_by_chars;
 use vllm_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
+use vllm_tokenizer::test_utils::TestTokenizer;
 use vllm_tokenizer::{DecodedText, Tokenizer};
 
 /// Split `text` into token-attributed chunks of at most `chunk_chars`
@@ -15,11 +17,11 @@ use vllm_tokenizer::{DecodedText, Tokenizer};
 /// boundary keeps its marker-token anchor. Prepare chunks outside the measured
 /// routine.
 pub fn attributed_chunks(
-    tokenizer: &dyn Tokenizer,
+    tokenizer: &TestTokenizer,
     text: &str,
     chunk_chars: usize,
 ) -> Vec<DecodedText> {
-    let mut decoder = tokenizer.create_decode_stream(&[], false);
+    let mut decoder = Arc::new(tokenizer.clone()).create_decode_stream(&[], false);
     for token_id in tokenizer.encode(text, false).expect("fixture should encode") {
         decoder.push_token(token_id).expect("fixture token should decode");
     }

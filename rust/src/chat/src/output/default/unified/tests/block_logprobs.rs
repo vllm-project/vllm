@@ -152,9 +152,8 @@ async fn report(
             ..Default::default()
         },
         !run.buffered,
-    )
-    .map_err(crate::Error::from);
-    let parsed = unified_event_stream(decoded, parser(&tokenizer), run.attach, false);
+    );
+    let parsed = unified_event_stream(decoded, parser(&tokenizer), run.attach, false, None);
     let events: Vec<ChatEvent> =
         structured_chat_event_stream(parsed, None).try_collect().await.unwrap();
 
@@ -475,8 +474,9 @@ async fn an_inserted_separator_carries_no_row() {
 /// and the Qwen3 parsers.
 fn queued_rows_per_update(text: &str) -> Vec<usize> {
     let tokenizer = tokenizer();
-    let mut decoder = tokenizer.create_decode_stream(&[THINK_ID], false);
-    let mut state = super::super::UnifiedParserState::new(qwen3_parser(&tokenizer), true, false);
+    let mut decoder = tokenizer.clone().create_decode_stream(&[THINK_ID], false);
+    let mut state =
+        super::super::UnifiedParserState::new(qwen3_parser(&tokenizer), true, false, None);
     let mut queued = Vec::new();
     for (position, token_id) in encode(text).into_iter().enumerate() {
         decoder.push_token(token_id).unwrap();
@@ -494,7 +494,7 @@ fn queued_rows_per_update(text: &str) -> Vec<usize> {
                 )],
             }],
         };
-        state.process_update(decoded, Some(&logprobs), false).unwrap();
+        state.process_update(decoded, Some(&logprobs), None).unwrap();
         queued.push(state.pending_logprobs.as_ref().unwrap().len());
     }
     queued

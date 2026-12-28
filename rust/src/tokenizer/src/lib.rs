@@ -50,7 +50,7 @@ pub struct EncodingWithSpecialTokensMask {
     pub special_tokens_mask: Vec<bool>,
 }
 
-pub trait Tokenizer: Send + Sync {
+pub trait Tokenizer: Send + Sync + 'static {
     /// Encode one prompt string into token IDs, matching only the
     /// `added_tokens` entries of the added vocabulary.
     fn encode_with(
@@ -130,10 +130,10 @@ pub trait Tokenizer: Send + Sync {
     /// The prompt tokens provide left context for the first generated token;
     /// the decoder does not re-emit prompt text.
     fn create_decode_stream(
-        &self,
+        self: Arc<Self>,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-    ) -> Box<dyn IncrementalDecoder + '_> {
+    ) -> Box<dyn IncrementalDecoder> {
         Box::new(DecodeStream::new(
             self,
             prompt_token_ids,

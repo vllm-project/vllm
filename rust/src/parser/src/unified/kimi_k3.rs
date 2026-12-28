@@ -976,8 +976,7 @@ mod tests {
     /// Run token IDs through the real incremental decoder to obtain attributed
     /// input, exactly as the frontend does.
     fn decode_ids(ids: &[u32]) -> DecodedText {
-        let tokenizer = tokenizer();
-        let mut decoder = tokenizer.create_decode_stream(&[], false);
+        let mut decoder = Arc::new(tokenizer()).create_decode_stream(&[], false);
         for &id in ids {
             decoder.push_token(id).unwrap();
         }

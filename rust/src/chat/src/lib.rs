@@ -22,7 +22,6 @@ pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
     AssistantToolCall, ChatEvent, ChatTokenUsage, Phase,
 };
-use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
 pub use multimodal::{InputAudioFormat, MultimodalRegistry, mm_request_span, mm_timing_layer};
 use output::apply_output_grammar;
@@ -394,6 +393,10 @@ impl ChatRequestProcessor {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        if output_processors[0].matches_stop_strings() {
+            request.decode_options.stop_strings = None;
+            request.intermediate = true;
+        }
         let prompt_text_tokenizer = request.return_prompt_text.then(|| text_processor.tokenizer());
         let (mut text_request, prompt_text) =
             self.prepare_text_request(request, mm_cache, prompt_text_tokenizer).await?;
@@ -666,8 +669,7 @@ impl ChatLlm {
             .into_iter()
             .zip(decoded_streams)
             .map(|(output_processor, decoded_stream)| {
-                let structured_stream =
-                    output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
+                let structured_stream = output_processor.process(decoded_stream)?;
                 Ok(
                     ChatEventStream::new(request_id.clone(), sampling, structured_stream)
                         .with_prompt_text(prompt_text.clone()),

@@ -74,6 +74,11 @@ filter with `'.token_ids | length'`. The endpoint returns the full
 response if you will forward it to `/inference/v1/generate`, including any
 multimodal features.
 
+With the Rust frontend, stop strings of a chat request with an active reasoning
+or tool parser match only the content, which `/inference/v1/generate` cannot tell
+apart. The rendered request then has no `stop`, and the client that parses the
+output has to match the stop strings.
+
 If the server has `--api-key` or `VLLM_API_KEY` configured, add
 `-H "Authorization: Bearer <api-key>"` to the request. See
 [API key authentication limitations](../../usage/security.md#api-key-authentication-limitations)

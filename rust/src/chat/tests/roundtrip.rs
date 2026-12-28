@@ -16,11 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use futures::{Stream, StreamExt as _, stream};
+use futures::StreamExt as _;
 use serde::Serialize;
 use serde_json_fmt::JsonFormat as JsonFmt;
 use vllm_chat::{
@@ -33,8 +32,8 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_parser::tool::JsonStyle;
-use vllm_text::{DecodedTextEvent, Finished, Prompt};
-use vllm_tokenizer::Tokenizer;
+use vllm_text::{DecodedTextEvent, DecodedTextStream, Finished, Prompt};
+use vllm_tokenizer::DynTokenizer;
 
 const TEXT_COMPLETION_CHUNK_CHARS: usize = 7;
 const TOKEN_COMPLETION_CHUNK_TOKENS: usize = 1;
@@ -1277,7 +1276,7 @@ async fn parse_completion(
     let output_grammar = processor.build_output_grammar()?;
 
     let decoded = decoded_completion_stream(
-        tokenizer.as_ref(),
+        &tokenizer,
         prompt_token_ids,
         &rendered.completion,
         case.assistant_stop_suffix,
@@ -1303,11 +1302,11 @@ async fn parse_completion(
 /// split into small chunks to exercise streaming parser state across marker
 /// and JSON boundaries.
 fn decoded_completion_stream(
-    tokenizer: &dyn Tokenizer,
+    tokenizer: &DynTokenizer,
     prompt_token_ids: Vec<u32>,
     completion: &Prompt,
     assistant_stop_suffix: &str,
-) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
+) -> Result<DecodedTextStream> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
         prompt_cache_usage: Default::default(),
@@ -1397,7 +1396,7 @@ fn decoded_completion_stream(
         }
     }
 
-    Ok(stream::iter(events).map(Ok).boxed())
+    Ok(DecodedTextStream::for_test(events))
 }
 
 /// Generated part of a closed assistant completion, without the rendered stop
@@ -1409,7 +1408,7 @@ enum CompletionBody<'a> {
 
 /// Strip the rendered stop suffix from a closed assistant completion.
 fn completion_body<'a>(
-    tokenizer: &dyn Tokenizer,
+    tokenizer: &DynTokenizer,
     completion: &'a Prompt,
     assistant_stop_suffix: &str,
 ) -> Result<CompletionBody<'a>> {
@@ -1479,12 +1478,12 @@ fn split_by_count(token_ids: &[u32], chunk_size: usize) -> Vec<Vec<u32>> {
 
 /// Decode token ids incrementally using the production tokenizer stream.
 fn incremental_decode_chunks(
-    tokenizer: &dyn Tokenizer,
+    tokenizer: &DynTokenizer,
     prompt_token_ids: &[u32],
     token_ids: &[u32],
     chunk_size: usize,
 ) -> Result<Vec<DecodedCompletionChunk>> {
-    let mut decoder = tokenizer.create_decode_stream(prompt_token_ids, false);
+    let mut decoder = tokenizer.clone().create_decode_stream(prompt_token_ids, false);
     let mut chunks = Vec::new();
     for chunk_token_ids in split_by_count(token_ids, chunk_size) {
         let mut delta = vllm_text::DecodedText::default();
@@ -1601,14 +1600,11 @@ fn check_grammar_replay_file(
 
     let mut grammars = Vec::<GrammarReplayCase>::new();
     for (variant, grammar, closed_completion) in results {
-        let (completion, mut generation_token_ids) = match completion_body(
-            tokenizer.as_ref(),
-            &closed_completion,
-            case.assistant_stop_suffix,
-        )? {
-            CompletionBody::Text(body) => (body.to_string(), tokenizer.encode(body, false)?),
-            CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
-        };
+        let (completion, mut generation_token_ids) =
+            match completion_body(&tokenizer, &closed_completion, case.assistant_stop_suffix)? {
+                CompletionBody::Text(body) => (body.to_string(), tokenizer.encode(body, false)?),
+                CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
+            };
         generation_token_ids.push(stop_token_id);
         // The engine stops at the first stop token, such as Harmony's `<|call|>`
         // after the first of several calls.

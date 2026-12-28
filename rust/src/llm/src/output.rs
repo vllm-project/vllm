@@ -513,7 +513,7 @@ impl Drop for GenerateOutputStream {
         // entirely.
         let finish_reason = match AbortCause::current() {
             AbortCause::DroppedStream => FinishReason::Abort,
-            AbortCause::StopStringMatched => FinishReason::Stop(None),
+            AbortCause::CallerFinished => FinishReason::Stop(None),
         };
 
         self.request_metrics

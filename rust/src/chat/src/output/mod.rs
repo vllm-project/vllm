@@ -12,7 +12,7 @@ use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_text::output::{
-    DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTextEvent,
+    DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTextStream,
 };
 
 use crate::FinishReason;
@@ -92,8 +92,6 @@ impl AssistantEvent {
     }
 }
 
-/// Boxed stream of decoded text events coming from [`vllm_text`].
-pub type DynDecodedTextEventStream = Pin<Box<dyn Stream<Item = Result<DecodedTextEvent>> + Send>>;
 /// Boxed stream of structured chat events exposed by [`crate::ChatLlm`].
 pub type DynChatEventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Send>>;
 
@@ -117,16 +115,21 @@ pub trait ChatOutputProcessor: Send {
         Ok(None)
     }
 
+    /// Whether the processor matches the request's stop strings itself, on the
+    /// content it extracts. The text layer then gets none, and the processor
+    /// needs every update to end the request early.
+    fn matches_stop_strings(&self) -> bool {
+        false
+    }
+
     /// Consume decoded text stream and return the structured chat-event stream.
-    fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream>;
+    fn process(self: Box<Self>, decoded: DecodedTextStream) -> Result<DynChatEventStream>;
 }
 
 /// Trait-object form of [`ChatOutputProcessor`].
 pub type DynChatOutputProcessor = Box<dyn ChatOutputProcessor>;
 
 trait_set! {
-    /// Boxed-stream constraint for decoded text updates.
-    pub(crate) trait DecodedTextEventStream = Stream<Item = Result<DecodedTextEvent>> + Send + 'static;
     /// Boxed-stream constraint for internal assistant events.
     pub(crate) trait AssistantEventStream = Stream<Item = Result<AssistantEvent>> + Send + 'static;
     /// Boxed-stream constraint for public chat events.
