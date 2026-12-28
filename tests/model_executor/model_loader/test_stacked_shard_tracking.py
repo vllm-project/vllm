@@ -17,7 +17,12 @@ from vllm.model_executor.layers.linear import (
     MinimaxM3QKVParallelLinearWithIndexer,
     QKVParallelLinear,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.platforms import current_platform
 
 HIDDEN = 8
 HEAD = 2
@@ -152,6 +157,49 @@ def test_minimax_m3_qkv_with_indexer_loads_all_shards():
     index_k = ("weight", shard((HEAD, HIDDEN), "index_k"))
     load(layer, Q, K, V, index_q, index_k)
     assert layer.pop_missing_shards() == []
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="NVFP4 kernels are CUDA and ROCm"
+)
+@pytest.mark.parametrize("quant_format", ["modelopt", "compressed-tensors"])
+def test_minimax_m3_qkv_with_indexer_loads_nvfp4_global_scales(quant_format):
+    if quant_format == "modelopt":
+        names = ("weight_scale_2", "input_scale")
+        quant_config = ModelOptNvFp4Config(
+            is_checkpoint_nvfp4_serialized=True, exclude_modules=[]
+        )
+    else:
+        names = ("weight_global_scale", "input_global_scale")
+        args = dict(num_bits=4, type="float", strategy="tensor_group")
+        args |= dict(group_size=16, symmetric=True, dynamic=False)
+        group = dict(targets=["Linear"], weights=args)
+        group["input_activations"] = args | dict(dynamic="local")
+        quant_config = CompressedTensorsConfig.from_config(
+            dict(
+                format="nvfp4-pack-quantized",
+                config_groups=dict(group_0=group),
+                ignore=[],
+            )
+        )
+    layer = MinimaxM3QKVParallelLinearWithIndexer(
+        hidden_size=16,
+        head_size=HEAD,
+        total_num_heads=2,
+        total_num_kv_heads=1,
+        total_num_index_heads=1,
+        index_head_size=HEAD,
+        quant_config=quant_config,
+        prefix="model.layers.0.self_attn.qkv_proj",
+    )
+    scales = {"q": 1.0, "k": 2.0, "v": 3.0, "index_q": 4.0, "index_k": 5.0}
+    for name in names:
+        weights = [(name, shard((1,), shard_id)) for shard_id in scales]
+        for (_, weight), scale in zip(weights, scales.values()):
+            weight.fill_(scale)
+        load(layer, *weights)
+        assert getattr(layer, name).tolist() == list(scales.values())
+        assert layer.pop_missing_shards() == []
 
 
 def test_loader_lists_missing_shards_as_weights_not_loaded():

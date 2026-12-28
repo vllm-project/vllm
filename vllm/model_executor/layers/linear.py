@@ -1529,6 +1529,12 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         self.validate_shard_id(loaded_shard_id, param)
         # Index checkpoints are never pre-fused on disk; a shard id is always given.
         assert loaded_shard_id in self.shard_ids
+        if isinstance(param, PerTensorScaleParameter):
+            # Its name-to-slot map stops at q, k and v, so pass the slot itself.
+            param.load_qkv_weight(
+                loaded_weight, shard_id=self.shard_ids.index(loaded_shard_id)
+            )
+            return
 
         shard_offset = self._get_shard_offset_mapping(loaded_shard_id)
         shard_size = self._get_shard_size_mapping(loaded_shard_id)
