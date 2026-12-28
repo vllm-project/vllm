@@ -324,6 +324,8 @@ _FP8_BLOCK = 128
 # The SM90 FP8 megakernel runs its whole token buffer, with a launch geometry
 # picked for that size, so small batches get small buffers of their own.
 _SM90_WORKSPACE_CAPACITIES = (64, 256, 1024)
+# Rank-local (AR-EP) workspaces, each capped at the AR-EP token limit.
+_SM90_LOCAL_CAPACITIES = (16, 32, 64, 128, 256)
 
 
 def sm90_fp8_block_moe_ep_weights(
@@ -406,6 +408,10 @@ class _FlashInferMoeEpApi:
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+        import flashinfer.moe_ep as moe_ep
+
+        # Rank-local expert sessions (AR-EP) are newer than the rest.
+        self.MoEEpLocalExperts = getattr(moe_ep, "MoEEpLocalExperts", None)
 
 
 def _load_flashinfer_moe_ep_api() -> _FlashInferMoeEpApi:
@@ -589,6 +595,13 @@ class FlashInferMoeEp:
                 preprocess_weights=True,
             )
 
+        self._api = api
+        self._megakernel = megakernel
+        self._ep_rank = ep_group.rank_in_group
+        self._ep_size = ep_group.world_size
+        # AR-EP session (`enable_local_experts`) and its workspaces.
+        self._local: Any | None = None
+        self._local_workspaces: list[tuple[int, Any]] = []
         self._moe_ep_tensors_cls = api.MoEEpTensors
         self._mega_layer: Any | None = api.MoEEpMegaLayer(
             bootstrap,
@@ -709,6 +722,98 @@ class FlashInferMoeEp:
         )
         return rows, route_map
 
+    def enable_local_experts(self, max_num_tokens: int) -> None:
+        """Build the AR-EP session: this rank's experts on all of a step's
+        tokens, with no EP traffic (`forward_local`).
+
+        It shares the megakernel's weights. The caller finalizes the local
+        routes and all-reduces the partials. Hopper MXFP4 with unfinalized
+        output only; FlashInfer MoE-EP places experts linearly over the ranks.
+        Rank-local.
+        """
+        if self._sm90_format != "mxfp4" or not self.unfinalized:
+            raise ValueError(
+                "FlashInfer MoE-EP local experts need Hopper MXFP4 weights with "
+                "unfinalized output"
+            )
+        api = self._api
+        if api.MoEEpLocalExperts is None:
+            raise RuntimeError(
+                "FlashInfer MoE-EP local experts (AR-EP) need a FlashInfer with "
+                "flashinfer.moe_ep.MoEEpLocalExperts"
+            )
+        if self._mega_layer is None:
+            raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
+        if self._local is not None:
+            self._local.destroy()
+            self._local, self._local_workspaces = None, []
+        num_local = self._num_experts // self._ep_size
+        begin = self._ep_rank * num_local
+        self._local = api.MoEEpLocalExperts(
+            api.FleetParams(
+                num_experts=num_local,
+                max_tokens_per_rank=max_num_tokens,
+                token_hidden_size=self._hidden_size,
+            ),
+            None,
+            api.MegaConfig(
+                megakernel=self._megakernel,
+                quantize_input=True,
+                preprocess_weights=False,
+                transformed_weights=self._mega_layer.get_transformed_weights(),
+            ),
+            expert_range=(begin, begin + num_local),
+            device=torch.accelerator.current_device_index(),
+        )
+        capacities = sorted(
+            {c for c in _SM90_LOCAL_CAPACITIES if c < max_num_tokens} | {max_num_tokens}
+        )
+        self._local_workspaces = [
+            (capacity, self._local.create_workspace(capacity))
+            for capacity in capacities
+        ]
+        for _, workspace in self._local_workspaces:
+            self._local.warmup(workspace=workspace)
+        logger.info_once(
+            "FlashInfer MoE-EP AR-EP: local experts [%d, %d), workspaces for %s tokens",
+            begin,
+            begin + num_local,
+            tuple(capacities),
+        )
+
+    def forward_local(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's unweighted FC2 rows `[T * top_k, hidden]` for all T
+        tokens and the int32 `[T, top_k]` route-to-row map.
+
+        Rows of routes to other ranks' experts are unspecified: mask those
+        routes by expert. The rows borrow workspace storage until the next
+        AR-EP launch of any layer.
+        """
+        if self._local is None:
+            raise RuntimeError("FlashInfer MoE-EP local experts are not enabled")
+        num_tokens = hidden_states.shape[0]
+        workspace = next(
+            (ws for capacity, ws in self._local_workspaces if num_tokens <= capacity),
+            None,
+        )
+        if workspace is None:
+            raise ValueError(
+                f"FlashInfer MoE-EP local experts got {num_tokens} tokens, but "
+                f"the workspaces hold at most {self._local_workspaces[-1][0]}"
+            )
+        tensors = self._tensors(
+            hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
+        )
+        rows, _, route_map = self._local.forward_unfinalized(
+            tensors, workspace=workspace, zero_masked_routes=False
+        )
+        return rows, route_map
+
     def _workspace(self, num_tokens: int) -> Any | None:
         """The smallest workspace that fits the batch on every EP rank.
 
@@ -782,6 +887,9 @@ class FlashInferMoeEp:
         mega_layer = self._mega_layer
         if mega_layer is None:
             return
+        if self._local is not None:
+            self._local.destroy()
+            self._local, self._local_workspaces = None, []
         mega_layer.destroy()
         self._mega_layer = None
         self._workspaces = []

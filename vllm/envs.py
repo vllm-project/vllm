@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
+    VLLM_ERGO_AREP_MAX_TOKENS: int = 0
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_TRITON_AUTOTUNE_CACHE_DIR: str | None = None
@@ -1893,6 +1894,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``, Ergo
     # attention ``wo``). All TP ranks must belong to one NVLink domain.
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
+    # Ergo on FlashInfer MoE-EP (Hopper MXFP4) with TP > 1: steps of at most
+    # this many tokens run all-reduce expert parallelism (AR-EP) on the
+    # replicated residual stream: every rank computes its own experts' routes
+    # of all tokens and one all-reduce per MoE layer sums the routed and shared
+    # partials, instead of the all-to-all megakernel. 0 disables it.
+    "VLLM_ERGO_AREP_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_ERGO_AREP_MAX_TOKENS", "0")
+    ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
     "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER": lambda: bool(

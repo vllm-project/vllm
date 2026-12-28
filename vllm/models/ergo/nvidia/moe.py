@@ -195,10 +195,17 @@ class ErgoMoE(nn.Module):
         config: ErgoConfig,
         prefix: str,
         sequence_parallel: bool = False,
+        arep_max_tokens: int = 0,
     ) -> None:
         """With `sequence_parallel` (FlashInfer MoE-EP only), `forward` can
         take and return token shards: the routed experts run on the shard and
-        the shared expert gathers its input and reduce-scatters its output."""
+        the shared expert gathers its input and reduce-scatters its output.
+
+        With `arep_max_tokens` (FlashInfer MoE-EP on Hopper MXFP4 only),
+        `forward(..., arep_active=True)` runs all-reduce expert parallelism
+        on replicated steps of at most that many tokens: each rank computes
+        its own experts' routes of every token, and both outputs stay
+        TP-partial for the block boundary to sum."""
         super().__init__()
         hidden_size = config.hidden_size
         num_experts = config.num_experts
@@ -286,6 +293,16 @@ class ErgoMoE(nn.Module):
                 "Ergo's token-sharded residual needs FlashInfer MoE-EP experts "
                 "with EP, TP > 1 and no DP."
             )
+        self.arep_max_tokens = arep_max_tokens
+        if arep_max_tokens and not self.chunk_routes_over_tp:
+            raise ValueError(
+                "Ergo's AR-EP needs FlashInfer MoE-EP experts with EP, TP > 1 "
+                "and no DP."
+            )
+        # AR-EP: the experts kernel, and the output that the hook writes this
+        # rank's routes into during an AR-EP call.
+        self._arep_experts: FlashInferMoeEpExperts | None = None
+        self._arep_routed: torch.Tensor | None = None
         if self.chunk_routes_over_tp:
             # A rank routes at most its slice (or token shard) of the batch;
             # the kernel sizes its symmetric workspace by this count.
@@ -396,9 +413,27 @@ class ErgoMoE(nn.Module):
             )
         if isinstance(experts, FlashInferMoeEpExperts):
             self._gather_routes_norm_scale()
+            if self.arep_max_tokens:
+                self._check_linear_expert_map()
+                experts.enable_local_experts(self.arep_max_tokens)
+                self._arep_experts = experts
         experts.post_gemm2_hook = self._finalize_routes
         if isinstance(experts, TrtLlmNvFp4ExpertsMonolithic):
             experts.include_topk_ids = True
+
+    def _check_linear_expert_map(self) -> None:
+        """AR-EP finalizes by `expert_map`; the local session holds the
+        rank's linear slice of experts, as FlashInfer MoE-EP places them."""
+        expert_map = self.experts.routed_experts.expert_map
+        assert expert_map is not None
+        num_local = self.n_local_physical_experts
+        begin = get_ep_group().rank_in_group * num_local
+        expected = torch.full_like(expert_map, -1)
+        expected[begin : begin + num_local] = torch.arange(
+            num_local, dtype=expert_map.dtype, device=expert_map.device
+        )
+        if not torch.equal(expert_map, expected):
+            raise ValueError("Ergo's AR-EP needs linear expert placement")
 
     def _gather_routes_norm_scale(self) -> None:
         """All experts' norm scales on every rank, in global expert order.
@@ -425,6 +460,25 @@ class ErgoMoE(nn.Module):
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
     ) -> None:
+        if self._arep_routed is not None:
+            # AR-EP: this rank's routes only. Other ranks' routes are masked
+            # by the expert map, never read.
+            routed_experts = self.experts.routed_experts
+            out = self._arep_routed
+            num_tokens, top_k = unfinalized.expert_weights.shape
+            fused_post_expert_finalize(
+                unfinalized.gemm2_permuted.view(num_tokens, top_k, out.shape[-1]),
+                routed_experts.expert_output_norm_scale,
+                unfinalized.expert_weights,
+                self.eps,
+                0.0,
+                False,
+                out,
+                topk_ids=unfinalized.topk_ids,
+                expert_map=routed_experts.expert_map,
+                round_routes=True,
+            )
+            return
         if self._routes_norm_scale is not None:
             # Every route of the rank's tokens, remote experts included.
             num_tokens, top_k = unfinalized.expert_weights.shape
@@ -470,11 +524,17 @@ class ErgoMoE(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, sequence_parallel: bool = False
+        self,
+        x: torch.Tensor,
+        sequence_parallel: bool = False,
+        arep_active: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies; TP-partial with `partial_outputs`.
-        Under sequence parallelism `x` and both outputs are token shards."""
+        which the block boundary applies; TP-partial with `partial_outputs`
+        or `arep_active`. Under sequence parallelism `x` and both outputs are
+        token shards; with `arep_active`, `x` holds the replicated rows."""
+        if arep_active:
+            return self._forward_arep(x)
         if self.tp_experts:
             # The hook swaps the partial shared row for the reduced one.
             self._tp_shared = self.shared_expert(x)
@@ -498,6 +558,34 @@ class ErgoMoE(nn.Module):
         if self.partial_outputs:
             return routed, shared
         return routed, tensor_model_parallel_all_reduce(shared)
+
+    def _forward_arep(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """AR-EP on the replicated rows `x`: this rank's routes and its shared
+        expert's partial output, both left for the block boundary to sum."""
+        assert self._arep_experts is not None
+        experts = self._arep_experts
+
+        def routed() -> torch.Tensor:
+            router_logits, _ = self.gate(x)
+            routed = torch.empty_like(x)
+            self._arep_routed = routed
+            experts.arep_active = True
+            try:
+                # The hook writes this rank's routes; the runner's output is
+                # unused.
+                self.experts(hidden_states=x, router_logits=router_logits)
+            finally:
+                experts.arep_active = False
+                self._arep_routed = None
+            return routed
+
+        overlap = x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+        return maybe_execute_in_parallel(
+            routed,
+            lambda: self.shared_expert(x),
+            *self._events,
+            self._aux_stream if overlap else None,
+        )
 
     def _routed(self, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
         num_tokens = x.shape[0]

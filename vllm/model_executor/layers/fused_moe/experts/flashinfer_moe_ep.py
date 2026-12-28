@@ -120,6 +120,16 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
     ) -> None:
         super().__init__(moe_config, quant_config)
         self._adapter: FlashInferMoeEp | None = None
+        # Set by the model around an AR-EP call: run this rank's experts on
+        # every token (`enable_local_experts`) instead of the megakernel.
+        self.arep_active = False
+
+    def enable_local_experts(self, max_num_tokens: int) -> None:
+        """Allow AR-EP calls of up to `max_num_tokens` tokens; see
+        `FlashInferMoeEp.enable_local_experts`."""
+        if self._adapter is None:
+            raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
+        self._adapter.enable_local_experts(max_num_tokens)
 
     @staticmethod
     def _unsupported_reasons(
@@ -238,6 +248,25 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
     ) -> None:
         if self._adapter is None:
             raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
+        if self.arep_active:
+            # AR-EP: rows of this rank's routes only. The hook masks the other
+            # routes by expert; the caller all-reduces the partial output.
+            if topk_ids.shape[0] == 0:
+                return
+            rows, route_map = self._adapter.forward_local(
+                hidden_states, topk_ids, topk_weights
+            )
+            self._run_post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=rows,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=route_map,
+                    route_major=True,
+                    topk_ids=topk_ids,
+                ),
+                output,
+            )
+            return
         if not self._adapter.unfinalized:
             output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
             return
