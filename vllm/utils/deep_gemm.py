@@ -271,6 +271,10 @@ def _import_deep_gemm():
 
     Returns `None` when neither source is usable.
     """
+    # DeepJIT fails the kernel call when one cache I/O op outlasts this
+    # (default 10 s) and no other cache root is left, as on a busy disk.
+    os.environ.setdefault("DJ_FS_TIMEOUT_MS", "60000")
+
     # 1. Try the external (pip-installed) package first.
     try:
         module = importlib.import_module("deep_gemm")
