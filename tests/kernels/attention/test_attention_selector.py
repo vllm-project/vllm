@@ -367,6 +367,9 @@ def test_mla_layers_select_backends_by_their_own_dims(dist_init, default_vllm_co
         ("FLASHINFER_MLA_SPARSE", _mla_dims(192), _mla_dims(64)),
         ("FLASHINFER_MLA_SPARSE", _mla_dims(256, 0), _mla_dims(192, 0)),
         ("FLASHINFER_MLA_SPARSE_SM90", _mla_dims(128), _mla_dims(128, 64, 448)),
+        # Of the 512 wide KV rows, only those without RoPE
+        ("FLASHMLA_SPARSE", _mla_dims(256, 0), _mla_dims(256, 64, 448)),
+        ("FLASHMLA_SPARSE", _mla_dims(256), _mla_dims(256, 64, 448)),
     ],
 )
 def test_backend_rejects_unsupported_mla_dims(backend_name, supported, unsupported):

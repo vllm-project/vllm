@@ -341,7 +341,7 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
     )
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
     return sparse_mod.ROCMAiterMLASparseMetadataBuilder(
-        SimpleNamespace(block_size=1),
+        SimpleNamespace(block_size=1, dcp_sharded=True),
         ["layers.0"],
         vllm_config,
         torch.device("cpu"),
