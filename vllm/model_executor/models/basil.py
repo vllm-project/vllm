@@ -44,7 +44,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -403,12 +402,11 @@ class BasilNoise:
         prompt_token_ids: list[int],
         num_output_tokens: int,
     ) -> None:
+        prompt = np.asarray(prompt_token_ids, dtype="<u4").tobytes()
         if seed is None:
-            seed = int(np.random.randint(2**63 - 1, dtype=np.int64))
-        self.hash_inputs[slot] = (
-            (seed % 2**64).to_bytes(8, "little"),
-            np.asarray(prompt_token_ids, dtype="<u4").tobytes(),
-        )
+            # Nothing to reproduce: spare each block the hash of a long prompt.
+            seed, prompt = int(np.random.randint(2**63 - 1, dtype=np.int64)), b""
+        self.hash_inputs[slot] = (seed % 2**64).to_bytes(8, "little"), prompt
         num_tokens = len(prompt_token_ids) + num_output_tokens
         self.first_block[slot] = num_tokens // self.block_size
         self.num_passes[slot] = self.num_seeded[slot] = 0
@@ -652,13 +650,6 @@ class BasilModelState(ModelState):
         self.positions = torch.zeros(
             self.max_num_tokens, dtype=torch.int64, device=device
         )
-        # FlashInfer runs bidirectional canvases on its TRTLLM-Gen kernel only
-        # when given per-request causal flags.
-        self.causal: torch.Tensor | None = None
-        if vllm_config.attention_config.backend == AttentionBackendEnum.FLASHINFER:
-            self.causal = torch.zeros(
-                self.max_num_reqs, dtype=torch.int32, device=device
-            )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         prompt, params = new_req_data.prompt_token_ids, new_req_data.sampling_params
@@ -784,7 +775,7 @@ class BasilModelState(ModelState):
                 self.canvas_length,
                 self.max_model_len,
             ),
-            causal=False if self.causal is None else self.causal[:num_reqs],
+            causal=False,
         )
 
 

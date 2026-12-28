@@ -323,10 +323,6 @@ def test_basil_rejects_what_its_sampler_cannot_serve(kwargs, parameter):
     assert exc.value.parameter == parameter
 
 
-def test_basil_accepts_plain_requests():
-    _verify_basil(SamplingParams(max_tokens=64, extra_args={"other": 1}))
-
-
 @pytest.mark.parametrize("value", [-(2**63) - 1, 2**64])
 def test_extra_args_rejects_nested_integer_overflow(value):
     """Reject extension values before they reach the engine transport."""

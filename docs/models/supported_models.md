@@ -389,7 +389,7 @@ th {
 | `BailingMoeV2ForCausalLM` | Ling | `inclusionAI/Ling-mini-2.0`, etc. | ✅︎ | ✅︎ |
 | `BailingMoeV2_5ForCausalLM` | Ling | `inclusionAI/Ling-2.5-1T`, `inclusionAI/Ring-2.5-1T` | | ✅︎ |
 | `BailingMoeV3ForCausalLM` | Ling | `inclusionAI/Ling-3.0-flash` | | ✅︎ |
-| `BasilForBlockDiffusion` | Basil | `Rhine-AI/basil-1b` | | |
+| `BasilForBlockDiffusion` | Basil | `Rhine-AI/basil-1b`, `Rhine-AI/basil-1b-tsd` | | |
 | `BeamForCausalLM` | Beam | `reflection/Beam-1.0-501B-A23B-NVFP4`, etc. | ✅︎ | ✅︎ |
 | `BloomForCausalLM` | BLOOM, BLOOMZ, BLOOMChat | `bigscience/bloom`, `bigscience/bloomz`, etc. | | ✅︎ |
 | `ChatGLMModel`, `ChatGLMForConditionalGeneration` | ChatGLM | `zai-org/chatglm2-6b`, `zai-org/chatglm3-6b`, `thu-coai/ShieldLM-6B-chatglm3`, etc. | ✅︎ | ✅︎ |
@@ -526,7 +526,17 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
 
 !!! note
-    Basil decodes each 32-token block greedily, one token per denoising step, as its reference stepwise sampler does, so request temperature, top-k, top-p and penalties are ignored; logprobs and structured outputs are not supported yet. It runs on `FLASH_ATTN` (FA4, the default where FA4 is available), `TRITON_ATTN` (the default elsewhere) or, on SM100-family GPUs, `FLASHINFER` (TRTLLM-Gen); pick one with `--attention-backend`. `--diffusion-config '{"model_options": {"mode": "lossless"}}'` selects the reference's lossless mode instead: each pass also checks guesses at the next four tokens on seven more canvases, keeping the confirmed ones. It runs on `TRITON_ATTN` whatever backend is asked for, schedules 256 tokens per running request, and caps `--max-num-seqs` at the requests that fit in `--max-num-batched-tokens`. `"mode": "eb_t030"` selects the reference's fast batched mode: a pass fixes up to eight tokens, the most likely one and others the model is confident of (entropy at most 0.30). It decodes about twice as fast as the default, but its answers differ and scored one to two points lower across GSM8K, MATH-500, MBPP and HumanEval. The mode is set for the whole server. As in the reference, prompts are left-padded to whole blocks with `<|pad|>`, which takes room in the context but is not reported as prompt tokens, and a request's `seed` draws the noise the reference draws from it. A seeded answer is stable while a server runs, but may change when it restarts. To keep it across restarts that reuse the compile cache, turn off the compiler's kernel tuning: `VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE=0 VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING=0 TORCHINDUCTOR_DYNAMIC_SCALE_RBLOCK=0`.
+    Basil decodes 32-token blocks greedily, so request temperature, top-k, top-p and penalties are ignored. Logprobs and structured outputs are not supported yet.
+
+    `--diffusion-config '{"model_options": {"mode": "<mode>"}}'` sets the decoding mode of the whole server:
+
+    - `stepwise` (default) fixes one token per denoising pass.
+    - `lossless` also checks guesses at the next four tokens in the same pass and keeps the confirmed ones. It always runs on `TRITON_ATTN` and takes 256 tokens of `--max-num-batched-tokens` per running request, which caps `--max-num-seqs`.
+    - `eb_t030` fixes up to eight tokens per pass, about twice as fast as `stepwise`. Its answers differ and scored one to two points lower across GSM8K, MATH-500, MBPP and HumanEval.
+
+    `--attention-backend` takes `FLASH_ATTN` (FA4, the default where available), `TRITON_ATTN` (the default elsewhere) or, on SM100-family GPUs, `FLASHINFER`.
+
+    Prompts are left-padded to whole blocks, which takes room in the context but is not reported as prompt tokens. A request with a `seed` gets the same answer while the server runs, but the answer may change after a restart. To keep it across restarts that reuse the compile cache, set `VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE=0 VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING=0 TORCHINDUCTOR_DYNAMIC_SCALE_RBLOCK=0`.
 
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
