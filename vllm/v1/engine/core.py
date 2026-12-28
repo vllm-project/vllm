@@ -104,6 +104,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
     checkpoint_resources,
+    live_knobs,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -1272,6 +1273,12 @@ class EngineCore:
             path=path, pattern=pattern, max_size=max_size
         )
 
+    def trimtab_set_knobs(self, knobs: dict[str, Any]) -> dict[str, Any]:
+        return live_knobs.set_knobs(self.scheduler, knobs)
+
+    def trimtab_get_knobs(self) -> dict[str, Any]:
+        return live_knobs.get_knobs(self.scheduler)
+
     def collective_rpc(
         self,
         method: str | Callable[..., _R],
@@ -2121,77 +2128,6 @@ class EngineCoreProc(EngineCore):
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
             )
-
-    def trimtab_set_knobs(self, knobs: dict) -> dict:
-        """Trimtab (github.com/numinous-technology/trimtab) hot scheduler knobs.
-
-        Applies validated values to the live scheduler, which reads them on
-        the next step. Ceilings are the values allocated at boot.
-        """
-        # the concrete scheduler, not the interface: these are its own fields,
-        # as this file already does for kv_cache_manager
-        sched = cast(Any, self.scheduler)
-        if not hasattr(sched, "_trimtab_ceilings"):
-            sched._trimtab_ceilings = {
-                "max_num_seqs": sched.max_num_running_reqs,
-                "max_num_batched_tokens": sched.max_num_scheduled_tokens,
-            }
-        applied: dict[str, int | str] = {}
-        rejected: dict[str, str] = {}
-        for key, value in knobs.items():
-            if key == "long_prefill_token_threshold":
-                if not isinstance(value, (int, float)) or int(value) < 0:
-                    rejected[key] = "must be >= 0 (0 disables the threshold)"
-                else:
-                    sched.scheduler_config.long_prefill_token_threshold = int(value)
-                    applied[key] = int(value)
-                continue
-            if key == "log_level":
-                level = str(value).upper()
-                if level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
-                    rejected[key] = "must be DEBUG, INFO, WARNING or ERROR"
-                else:
-                    import logging as _logging
-
-                    _logging.getLogger("vllm").setLevel(level)
-                    sched._trimtab_log_level = level
-                    applied[key] = level
-                continue
-            if key not in sched._trimtab_ceilings:
-                rejected[key] = "unknown knob"
-                continue
-            ceiling = sched._trimtab_ceilings[key]
-            if not isinstance(value, (int, float)) or not (1 <= int(value) <= ceiling):
-                rejected[key] = f"valid range is 1..{ceiling} (the boot allocation)"
-                continue
-            if key == "max_num_seqs":
-                # The scheduler asserts len(running) <= cap every step, so a cap
-                # below current occupancy is applied as "stop admitting now" and
-                # tightened to the target in schedule() as requests finish.
-                target = int(value)
-                sched._trimtab_pending_max_num_seqs = target
-                sched.max_num_running_reqs = max(target, len(sched.running))
-            else:
-                sched.max_num_scheduled_tokens = int(value)
-            applied[key] = int(value)
-        return {"ok": not rejected, "applied": applied, "rejected": rejected}
-
-    def trimtab_get_knobs(self) -> dict:
-        sched = cast(Any, self.scheduler)
-        pending = getattr(sched, "_trimtab_pending_max_num_seqs", None)
-        return {
-            "max_num_seqs": pending
-            if pending is not None
-            else sched.max_num_running_reqs,
-            "max_num_seqs_effective": sched.max_num_running_reqs,
-            "max_num_batched_tokens": sched.max_num_scheduled_tokens,
-            "long_prefill_token_threshold": (
-                sched.scheduler_config.long_prefill_token_threshold
-            ),
-            "log_level": getattr(sched, "_trimtab_log_level", None),
-            "running": len(sched.running),
-            "ceilings": getattr(sched, "_trimtab_ceilings", {}),
-        }
 
     def _reject_add(self, request: Request) -> bool:
         """Reject new requests with a retryable error while the engine is

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# trimtab (github.com/numinous-technology/trimtab) dev router.
+from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -13,14 +13,14 @@ def _core(request: Request):
 
 
 @router.post("/trimtab/set_knobs")
-async def trimtab_set_knobs(raw_request: Request):
-    knobs = await raw_request.json()
+async def set_knobs(raw_request: Request, knobs: dict[str, Any]) -> JSONResponse:
+    """Change live engine settings; see `vllm.v1.engine.live_knobs`."""
     result = await _core(raw_request).call_utility_async("trimtab_set_knobs", knobs)
     return JSONResponse(content=result, status_code=200 if result["ok"] else 400)
 
 
 @router.get("/trimtab/knobs")
-async def trimtab_get_knobs(raw_request: Request):
+async def get_knobs(raw_request: Request) -> JSONResponse:
     return JSONResponse(
         content=await _core(raw_request).call_utility_async("trimtab_get_knobs")
     )
