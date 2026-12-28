@@ -511,12 +511,10 @@ def kernel_unified_attention(
     # acc : (BLOCK_M, HEAD_SIZE_PADDED)
     acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
     score_scale = scale
-    value_scale = 1.0
     if KV_QUANT_MODE == 1:
         score_scale = scale * tl.load(k_scale)
         if Q_IS_FP8:
             score_scale = score_scale * tl.load(q_scale)
-        value_scale = tl.load(v_scale)
 
     context_len = seq_len - cur_batch_query_len
 
@@ -739,7 +737,7 @@ def kernel_unified_attention(
     # ---- Epilogue ---------------------------------------------------------
     if IS_3D:
         if KV_QUANT_MODE == 1:
-            acc *= value_scale
+            acc *= tl.load(v_scale)
         # Store per-segment partials; finalized by ``reduce_segments``.
         if USE_TD_QO:
             # 3D target: segm_output[token, head, segm_idx, :].  Advance
@@ -796,7 +794,7 @@ def kernel_unified_attention(
     else:
         acc = acc / L[:, None]
         if KV_QUANT_MODE == 1:
-            acc *= value_scale
+            acc *= tl.load(v_scale)
         if USE_FP8:
             acc = acc * tl.load(out_scale)
             acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
