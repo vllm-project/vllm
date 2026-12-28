@@ -8,8 +8,10 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.fused_moe import (
-    fused_moe_kernel_gptq_int4_adaptive,
     invoke_fused_moe_wna16_triton_kernel,
+)
+from vllm.model_executor.layers.fused_moe.gfx12x_int4_moe import (
+    fused_moe_kernel_gptq_int4_adaptive,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -160,12 +162,12 @@ def test_gptq_int4_adaptive_moe_parity(
 def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import vllm.model_executor.layers.fused_moe.fused_moe as fm_mod
+    import vllm.model_executor.layers.fused_moe.gfx12x_int4_moe as moe_mod
     import vllm.platforms.rocm as rocm_plat
 
     monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
 
-    kernel = fm_mod.fused_moe_kernel_gptq_int4_adaptive
+    kernel = moe_mod.fused_moe_kernel_gptq_int4_adaptive
     launched_tiles: list[tuple[int, int]] = []
 
     class Spy:
@@ -176,7 +178,7 @@ def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
 
             return launch
 
-    monkeypatch.setattr(fm_mod, "fused_moe_kernel_gptq_int4_adaptive", Spy())
+    monkeypatch.setattr(moe_mod, "fused_moe_kernel_gptq_int4_adaptive", Spy())
 
     torch.manual_seed(1)
     m, n, k, num_experts, topk, gs = 16, 192, 1024, 8, 2, 128
