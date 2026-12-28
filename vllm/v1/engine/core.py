@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     measure_mrope_position_limit,
     validate_transferred_mrope_position_delta,
 )
+from vllm.distributed.weight_transfer.state import WeightVersionState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -110,7 +111,6 @@ from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
     EngineZmqAddresses,
     SignalCallback,
-    WeightVersionState,
     get_physical_gpu_ids_for_local_dp_rank,
 )
 from vllm.v1.executor import Executor
