@@ -717,6 +717,12 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
     `HYV4FlashForConditionalGeneration`, which vLLM maps to
     `HYV4FlashVLForConditionalGeneration`.
 
+    HY4 and HY4 Flash use the checkpoint's video processor settings by default.
+    Checkpoints without separate video settings reuse the image settings.
+    HY4 Flash can now allocate more prompt tokens to a clip. To retain the
+    previous HY4 Flash limits, start the server with
+    `--mm-processor-kwargs '{"videos_kwargs":{"max_pixels":4194304,"max_frames":1024,"min_pixels":4096}}'`.
+
     On compute capability 12 (RTX 50, RTX PRO Blackwell, DGX Spark), attention
     runs through FlashInfer's SM120 sparse MLA kernels with the `fp8_ds_mla` KV
     cache. Expert weights may be blockwise FP8, MXFP4 or ModelOpt NVFP4.

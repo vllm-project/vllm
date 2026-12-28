@@ -310,6 +310,34 @@ def test_chat_render_gemma4_video_budget_uses_image_processor_options():
     assert response.status_code == 200, response.text[:1000]
 
 
+def test_chat_render_hy4_flash_uses_video_pixel_budget():
+    model = "tencent/Hy4-flash"
+    frames = np.zeros((8, 640, 640, 3), dtype=np.uint8)
+    content = [{"type": "video_url", "video_url": {"url": encode_video_url(frames)}}]
+    with RemoteLaunchRenderServer(
+        model,
+        [
+            "--host",
+            "127.0.0.1",
+            "--revision",
+            "2c4299ecfbd53930f020d0ce4068d6682bf6e41d",
+            "--max-model-len",
+            "8192",
+            "--media-io-kwargs",
+            '{"video": {"fps": 2, "num_frames": -1}}',
+        ],
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={"model": model, "messages": [{"role": "user", "content": content}]},
+            timeout=30,
+        )
+
+    assert response.status_code == 200, response.text[:1000]
+    # 20 rows of 20 merged patches and a newline. The image budget gives 19x19.
+    assert response.json()["token_ids"].count(120124) == 8 * 20 * (20 + 1)
+
+
 def test_chat_render_video_options_keep_default_count_limit():
     model = "Qwen/Qwen3-VL-Reranker-2B"
     video_url = encode_video_url(np.zeros((4, 16, 16, 3), dtype=np.uint8))

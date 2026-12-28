@@ -26,6 +26,7 @@ from transformers.processing_utils import (
     Unpack,
     VideosKwargs,
 )
+from transformers.utils import IMAGE_PROCESSOR_NAME, VIDEO_PROCESSOR_NAME, cached_file
 from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoMetadata, make_batched_videos
 
@@ -487,11 +488,30 @@ class HYV4VLProcessor(ProcessorMixin):
             tokenizer = AutoTokenizer.from_pretrained(
                 pretrained_model_name_or_path, trust_remote_code=False, **load_kwargs
             )
-        processor_dict, _ = HYV4VLImageProcessor.get_image_processor_dict(
+        image_dict, _ = HYV4VLImageProcessor.get_image_processor_dict(
             pretrained_model_name_or_path, **load_kwargs
         )
-        image_kwargs = {**processor_dict, **kwargs.pop("images_kwargs", {})}
-        video_kwargs = {**processor_dict, **kwargs.pop("videos_kwargs", {})}
+        try:
+            video_dict, _ = HYV4VLVideoProcessor.get_video_processor_dict(
+                pretrained_model_name_or_path, **load_kwargs
+            )
+        except OSError:
+            # A joint processor_config.json can have just an image section.
+            # Keep its shared settings, but surface errors in any existing file.
+            for filename in (VIDEO_PROCESSOR_NAME, IMAGE_PROCESSOR_NAME):
+                if (
+                    cached_file(
+                        pretrained_model_name_or_path,
+                        filename,
+                        _raise_exceptions_for_missing_entries=False,
+                        **load_kwargs,
+                    )
+                    is not None
+                ):
+                    raise
+            video_dict = image_dict
+        image_kwargs = {**image_dict, **kwargs.pop("images_kwargs", {})}
+        video_kwargs = {**video_dict, **kwargs.pop("videos_kwargs", {})}
         for key, value in kwargs.items():
             if key in HYV4ImageProcessorKwargs.__annotations__:
                 image_kwargs[key] = value
