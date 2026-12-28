@@ -351,10 +351,11 @@ class BlockPool:
 
             # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
-            hash_was_cached = (
+            if new_block_indices is not None and (
                 self.cached_block_hash_to_block.get_one_block(block_hash_with_group_id)
-                is not None
-            )
+                is None
+            ):
+                new_block_indices.append(i)
             if blk.block_hash is not None:
                 # The only valid case where a "new full block" already has a
                 # hash is partial->full promotion of the same cache block.
@@ -371,8 +372,6 @@ class BlockPool:
             )
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
-            if new_block_indices is not None and not hash_was_cached:
-                new_block_indices.append(i)
 
         if new_block_indices:
             self._emit_block_stored_events(
