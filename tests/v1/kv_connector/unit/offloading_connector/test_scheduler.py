@@ -3190,6 +3190,35 @@ def test_partial_lookup_retries_longer_tail_before_using_shorter_hit(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "reply,expected", [(LookupResult.HIT, 20), (LookupResult.MISS, 12)]
+)
+def test_partial_lookup_queues_shorter_tail_while_longer_retries(reply, expected):
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+    queued = set()
+    ready = {}
+
+    def lookup(key, req_context):
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 0:
+            return LookupResult.HIT
+        if end in (20, 12):
+            queued.add(key)
+            return ready.get(key, LookupResult.RETRY)
+        return LookupResult.MISS
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    # Only probes queued before the first step ended can return a result.
+    for key in queued:
+        end = _end_token(scheduler, request, key)
+        ready[key] = reply if end == 20 else LookupResult.HIT
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
 def test_deferred_load_keeps_its_plan_live():
     """An accepted async load whose callback the core defers keeps its plan
     live, so the end-of-step hook does not release the pins it will rely on."""
