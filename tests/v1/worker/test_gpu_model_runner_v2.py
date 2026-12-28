@@ -30,7 +30,10 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.aux_output_connector.object_store import read_aux_tensors
+from vllm.distributed.aux_output_connector.object_store import (
+    read_aux_tensors,
+    verify_aux_rows,
+)
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -349,6 +352,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.cache_config = SimpleNamespace(enable_prefix_caching=True)
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=1,
+        max_dcp_size=1,
         cp_kv_cache_interleave_size=1,
     )
     runner.parallel_config = parallel_config
@@ -465,6 +469,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     )
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=dcp_size,
+        max_dcp_size=dcp_size,
         cp_kv_cache_interleave_size=1,
     )
     vllm_config = SimpleNamespace(
@@ -835,6 +840,203 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("cudagraph_mode", ["NONE", "FULL"])
+def test_aux_output_window_through_llm(
+    vllm_runner, monkeypatch, speculative, cudagraph_mode
+):
+    """Real async generation exports the same hidden rows through a window."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    # A one-token match in the alternating prompt proposes 1 after 2, which
+    # the target rejects. Repeated generated 2s also supply accepted drafts.
+    sampling = partial(
+        SamplingParams,
+        max_tokens=8,
+        ignore_eos=True,
+        temperature=0,
+        allowed_token_ids=[2] if speculative else None,
+    )
+    prompt_tokens = [2, 1] * 20 if speculative else [1] * 40
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=128,
+        disable_log_stats=False,
+        speculative_config=(
+            {
+                "method": "ngram",
+                "num_speculative_tokens": 3,
+                "prompt_lookup_min": 1,
+                "prompt_lookup_max": 1,
+            }
+            if speculative
+            else None
+        ),
+        block_size=16,
+        max_num_batched_tokens=16,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        enforce_eager=cudagraph_mode == "NONE",
+        compilation_config={"cudagraph_mode": cudagraph_mode},
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            return_topk_logprobs=4,
+            object_key_prefix="window-e2e",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    ) as runner:
+        prompt = {"prompt_token_ids": prompt_tokens, "cache_salt": "trajectory"}
+        full = runner.llm.generate(prompt, sampling())[0].outputs[0]
+        runner.llm.llm_engine.step()
+        store = DictObjectStore.created[-1]
+        assert full.aux_objects is not None
+        reference, _, _ = read_aux_tensors(store, full.aux_objects, "hidden_states")
+        topk_reference = {
+            name: read_aux_tensors(store, full.aux_objects, name)[0]
+            for name in ("topk_token_ids", "topk_logprobs")
+        }
+        full_tokens = [*prompt_tokens, *full.token_ids]
+        # Same batch size verifies bit-exact windowed export without global BI.
+        solo_win = runner.llm.generate(
+            {"prompt_token_ids": prompt_tokens, "cache_salt": "solo-window"},
+            sampling(aux_output_start=5, aux_output_end=45),
+        )[0].outputs[0]
+        runner.llm.llm_engine.step()
+        assert solo_win.token_ids == full.token_ids
+        assert solo_win.aux_objects is not None
+        assert len(solo_win.aux_objects) >= 3
+        assert all(e - s <= 16 for _, s, e in solo_win.aux_objects)
+        got, row_tokens, positions = read_aux_tensors(
+            store, solo_win.aux_objects, "hidden_states"
+        )
+        assert positions.tolist() == list(range(5, 45))
+        assert torch.equal(got, reference[5:45])
+        verify_aux_rows(full_tokens[5:45], list(range(5, 45)), row_tokens, positions)
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(store, solo_win.aux_objects, name)
+            assert torch.equal(actual, expected[5:45])
+        # Multi-block finite window supports CP-style partial range reads.
+        cp_got, _, cp_pos = read_aux_tensors(
+            store, solo_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
+        )
+        assert cp_pos.tolist() == list(range(16, 32))
+        assert torch.equal(cp_got, reference[16:32])
+
+        outputs = runner.llm.generate(
+            [prompt, prompt, prompt, prompt],
+            [
+                sampling(aux_output_start=7, aux_output_end=19),
+                sampling(aux_output_start=39, aux_output_end=43),
+                sampling(aux_output_start=5, aux_output_end=45),
+                sampling(aux_output_end=0),
+            ],
+        )
+        runner.llm.llm_engine.step()
+        window, rollout, long_win, off = [output.outputs[0] for output in outputs]
+        assert off.aux_objects == []
+        for obj_out, start, end in (
+            (window, 7, 19),
+            (rollout, 39, 43),
+            (long_win, 5, 45),
+        ):
+            assert obj_out.aux_objects is not None
+            assert all(e - s <= 16 for _, s, e in obj_out.aux_objects)
+            got, row_tokens, positions = read_aux_tensors(
+                store, obj_out.aux_objects, "hidden_states"
+            )
+            assert positions.tolist() == list(range(start, end))
+            req_tokens = [*prompt_tokens, *obj_out.token_ids]
+            verify_aux_rows(
+                req_tokens[start:end], list(range(start, end)), row_tokens, positions
+            )
+            if obj_out.token_ids == full.token_ids:
+                # solo_win checks bit-exactness; guard BS=4 vs BS=1 BF16 GEMM drift.
+                cos = torch.nn.functional.cosine_similarity(
+                    got.float(), reference[start:end].float(), dim=-1
+                )
+                assert cos.min().item() > 0.995, (
+                    f"min row cosine similarity {cos.min().item():.6f} <= 0.995"
+                )
+                torch.testing.assert_close(
+                    got, reference[start:end], atol=1.5, rtol=1e-1
+                )
+            for name, expected in topk_reference.items():
+                actual, _, tok_pos = read_aux_tensors(store, obj_out.aux_objects, name)
+                assert tok_pos.tolist() == list(range(start, end))
+                assert actual.shape == expected[start:end].shape
+                if name == "topk_logprobs" and obj_out.token_ids == full.token_ids:
+                    torch.testing.assert_close(
+                        actual, expected[start:end], atol=0.5, rtol=5e-2
+                    )
+        assert len(long_win.aux_objects) >= 3
+        _, _, cp_pos = read_aux_tensors(
+            store, long_win.aux_objects, "hidden_states", token_ranges=[(16, 32)]
+        )
+        assert cp_pos.tolist() == list(range(16, 32))
+
+        # All-opt-out batch skips field capture cleanly.
+        all_off = runner.llm.generate(
+            [prompt, prompt],
+            [sampling(aux_output_end=0), sampling(aux_output_end=0)],
+        )
+        runner.llm.llm_engine.step()
+        assert all(
+            o.outputs[0].aux_objects == [] and len(o.outputs[0].token_ids) == 8
+            for o in all_off
+        )
+
+        def collect(salt, start=None):
+            output = runner.llm.generate(
+                {"prompt_token_ids": prompt_tokens, "cache_salt": salt},
+                sampling(aux_output_start=start),
+            )[0]
+            runner.llm.llm_engine.step()
+            completion = output.outputs[0]
+            assert completion.token_ids == full.token_ids
+            assert completion.aux_objects is not None
+            return output, completion.aux_objects
+
+        reused, shared = collect("trajectory", 19)
+        assert reused.num_cached_tokens >= 32
+        assert shared[0] == full.aux_objects[1]
+        got, _, positions = read_aux_tensors(
+            store, shared, "hidden_states", token_ranges=[(19, 47)]
+        )
+        assert positions.tolist() == list(range(19, 47))
+        assert torch.equal(got, reference[19:47])
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(
+                store, shared, name, token_ranges=[(19, 47)]
+            )
+            assert torch.equal(actual, expected[19:47])
+
+        # A start without an end still stores the rows before it.
+        _, trimmed = collect("start-first", 35)
+        assert trimmed[0][1] == 32
+        reused, complete = collect("start-first")
+        assert reused.num_cached_tokens >= 32
+        got, _, positions = read_aux_tensors(store, complete, "hidden_states")
+        assert positions.tolist() == list(range(47))
+        assert torch.equal(got, reference)
+        for name, expected in topk_reference.items():
+            actual, _, _ = read_aux_tensors(store, complete, name)
+            assert torch.equal(actual, expected)
+
+        if speculative:
+            counters = {metric.name: metric for metric in runner.llm.get_metrics()}
+            assert counters["vllm:spec_decode_num_draft_tokens"].value > 0
+            accepted = counters["vllm:spec_decode_num_accepted_tokens"].value
+            verified = counters["vllm:spec_decode_num_verified_tokens"].value
+            assert 0 < accepted < verified
+        if cudagraph_mode == "FULL":
+            assert any(
+                metric.name == "vllm:cudagraph_step_tokens"
+                and metric.labels.get("runtime_mode") == "FULL"
+                and metric.count > 0
+                for metric in runner.llm.get_metrics()
+            )
 
 
 def test_profile_run_enables_aux_hidden_outputs_via_connector(monkeypatch):
