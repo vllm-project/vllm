@@ -2069,17 +2069,25 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
     reason="Mixed causal attention needs FlashInfer TRTLLM-Gen on SM100-family GPUs",
 )
 @pytest.mark.parametrize(
-    "head_size,sliding_window,num_kv_heads",
+    "head_size,sliding_window,num_kv_heads,mixed",
     [
-        pytest.param(256, 32, 8, id="sliding-window"),
-        pytest.param(512, None, 2, id="full-attention"),
+        pytest.param(256, 32, 8, True, id="sliding-window"),
+        pytest.param(512, None, 2, True, id="full-attention"),
+        pytest.param(64, None, 16, False, id="no-causal-request"),
     ],
 )
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 def test_flashinfer_mixed_causal_backend(
-    tmp_path, monkeypatch, head_size, sliding_window, num_kv_heads, kv_cache_dtype
+    tmp_path,
+    monkeypatch,
+    head_size,
+    sliding_window,
+    num_kv_heads,
+    mixed,
+    kv_cache_dtype,
 ):
-    """Per-request causal flags through the FlashInfer builder and impl.
+    """Per-request causal flags through the FlashInfer builder and impl, or
+    causal=False for a batch without causal requests, which needs one launch.
 
     Bidirectional queries longer than the window reach its right bound, and
     CUDA graph padding tokens follow the real ones.
@@ -2095,7 +2103,7 @@ def test_flashinfer_mixed_causal_backend(
     device = torch.device("cuda")
     scale = head_size**-0.5
     # (query_len, context_len, causal)
-    reqs = [(1, 127, True), (48, 252, False), (16, 184, True), (48, 0, False)]
+    reqs = [(1, 127, mixed), (48, 252, False), (16, 184, mixed), (48, 0, False)]
     num_query_tokens = sum(q for q, _, _ in reqs)
     num_tokens = num_query_tokens + 3
     LlamaConfig(
@@ -2141,7 +2149,7 @@ def test_flashinfer_mixed_causal_backend(
         block_size,
         device,
     )
-    common.causal = torch.tensor(
+    common.causal = mixed and torch.tensor(
         [causal for _, _, causal in reqs], dtype=torch.int32, device=device
     )
     ks = [
@@ -2181,6 +2189,9 @@ def test_flashinfer_mixed_causal_backend(
             attn_type=AttentionType.DECODER,
         )
     assert metadata.num_prefills == len(reqs)
+    assert isinstance(metadata.prefill, fi.TRTLLMPrefill)
+    two_launches = metadata.prefill.token_causal is not None
+    assert two_launches == (mixed and sliding_window is None)
     layer = MockAttentionLayer(device)
     impl.do_kv_cache_update(
         layer,

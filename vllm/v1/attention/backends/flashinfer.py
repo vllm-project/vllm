@@ -1897,8 +1897,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         causal = common_attn_metadata.causal
-        dynamic_causal = isinstance(causal, torch.Tensor)
-        assert not dynamic_causal or self.vllm_config.diffusion_config is not None
+        # Diffusion models send per-request flags, or False if no request is causal.
+        dynamic_causal = (
+            self.vllm_config.diffusion_config is not None and causal is not True
+        )
+        assert dynamic_causal or isinstance(causal, bool)
         if self.use_doc_segments and (
             segments := build_doc_range_segments(common_attn_metadata)
         ):
