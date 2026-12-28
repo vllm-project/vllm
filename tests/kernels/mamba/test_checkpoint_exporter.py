@@ -233,11 +233,14 @@ def test_exporter_int64_token_offset():
     assert torch.equal(conv_state, expected_conv)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_cpu()),
+    reason="needs a GPU or the CPU exporter",
+)
 def test_exporter_clears_replayssm_trackers():
     """Valid detached checkpoints zero both tracker columns without touching
     skipped rows or surrounding page bytes."""
-    device = torch.device("cuda")
+    device = torch.device(current_platform.device_type)
     width, state_len = 96, 3
     state_shape = RECURRENT_SHAPES["wide"]
     # Non-null slot 2 has offset 0; slot 0 is NULL_BLOCK_ID with offset > 0.

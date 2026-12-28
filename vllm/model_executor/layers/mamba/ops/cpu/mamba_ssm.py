@@ -265,3 +265,54 @@ def selective_state_update(
         cu_seqlens,
     )
     return _out.squeeze(1) if out.dim() == 2 else _out
+
+
+def _flat_rows(t: torch.Tensor, row_size: int) -> torch.Tensor:
+    return t.as_strided((t.size(0), row_size), (t.stride(0), 1), t.storage_offset())
+
+
+def store_cache_checkpoints_cpu(
+    checkpoint_offsets: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    raw_qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    state_len: int,
+    recurrent_checkpoint: torch.Tensor | None = None,
+    recurrent_state: torch.Tensor | None = None,
+    recurrent_rows: torch.Tensor | None = None,
+    token_indices: torch.Tensor | None = None,
+    trackers: torch.Tensor | None = None,
+) -> None:
+    """CPU version of `store_cache_checkpoints_kernel`."""
+    offsets = checkpoint_offsets.long()
+    rows = ((state_indices != NULL_BLOCK_ID) & (offsets > 0)).nonzero().flatten()
+    if rows.numel() == 0:
+        return
+    dst = state_indices[rows].long()
+    if trackers is not None:
+        trackers[dst] = 0
+
+    has_conv = offsets[rows] >= state_len
+    conv_rows = rows[has_conv]
+    if conv_rows.numel() > 0:
+        ends = cu_seqlens[conv_rows].long() + offsets[conv_rows]
+        tokens = ends[:, None] - state_len + torch.arange(state_len)
+        if token_indices is not None:
+            tokens = token_indices[tokens].long()
+        width = raw_qkv.shape[-1]
+        conv_state[dst[has_conv], :width, :state_len] = (
+            raw_qkv[tokens].transpose(1, 2).to(conv_state.dtype)
+        )
+
+    if recurrent_checkpoint is not None:
+        assert recurrent_state is not None
+        src = rows if recurrent_rows is None else recurrent_rows[rows].long()
+        # Like the kernel, copy flat rows from each block start, so padded
+        # pages keep their padding.
+        row_size = recurrent_checkpoint[0].numel()
+        assert recurrent_state[0].numel() >= row_size
+        _flat_rows(recurrent_state, row_size)[dst] = _flat_rows(
+            recurrent_checkpoint, row_size
+        )[src].to(recurrent_state.dtype)
