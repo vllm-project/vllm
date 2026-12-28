@@ -256,6 +256,17 @@ def load_ptr64(table, i):
     return (fx.Int64(uniform(pw[1])) << 32) | fx.Int64(fx.Uint32(uniform(pw[0])))
 
 
+def fmax(a, b):
+    """`fx.max` with the no-NaN fast-math flag on gfx942 (single v_max_f32
+    instead of v_cmp_o_f32 + v_cndmask); plain `fx.max` on gfx950."""
+    return fx.max(a, b, fastmath="nnan") if GFX942 else fx.max(a, b)
+
+
+def fmin(a, b):
+    """`fmax` of the minimum."""
+    return fx.min(a, b, fastmath="nnan") if GFX942 else fx.min(a, b)
+
+
 def bf16_round(a):
     return fx.Float32(fx.Float32(a).to(fx.BFloat16))
 

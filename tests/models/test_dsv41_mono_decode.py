@@ -1967,3 +1967,100 @@ def test_q_quant_gate_and_given_weights(monkeypatch):
         )
         assert w is weights and q_scale.shape == (7, 32)
     assert calls == ["aiter", "project"]
+
+
+def test_mono_build_fast_256_gating_and_k1_tasks(monkeypatch):
+    """`MonoBuild.fast_256` turns on only for gfx942 256-CTA TP4 target builds
+    over fp8_ds_mla caches (leaving gfx950 and TP8 untouched), and `_k1_tasks`
+    keeps every width within `BLOCKS`."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono import layer
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, FAST_CTAS
+
+    monkeypatch.setattr(layer, "GFX942", False)
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, ctas=BLOCKS).fast_256
+    assert not layer.MonoBuild(tokens=24, tp=8, ratio=1, ctas=BLOCKS).fast_256
+
+    monkeypatch.setattr(layer, "GFX942", True)
+    assert layer.MonoBuild(tokens=24, tp=4, ratio=0, ctas=BLOCKS).fast_256
+    assert not layer.MonoBuild(tokens=42, tp=8, ratio=2, ctas=BLOCKS).fast_256
+    mi300x_tp8 = layer.MonoBuild(tokens=24, tp=8, ratio=0, ctas=FAST_CTAS)
+    assert mi300x_tp8.fast and not mi300x_tp8.fast_256
+    assert not layer.MonoBuild(tokens=24, tp=2, ratio=0, ctas=BLOCKS).fast_256
+    assert not layer.MonoBuild(
+        tokens=24, tp=4, ratio=0, generic=True, ctas=BLOCKS
+    ).fast_256
+    assert not layer.MonoBuild(
+        tokens=24, tp=4, ratio=0, plain_fp8_kv=True, ctas=BLOCKS
+    ).fast_256
+    assert not layer.MonoBuild(
+        tokens=24, tp=4, ratio=0, experts=128, topk=3, ctas=BLOCKS
+    ).fast_256
+    assert not layer.MonoBuild(
+        tokens=24, tp=4, ratio=0, ug_groups=1, ctas=BLOCKS
+    ).fast_256
+    assert not layer.MonoBuild(
+        tokens=24, tp=4, ratio=0, swa_width=192, ctas=BLOCKS
+    ).fast_256
+
+    for s in (1, 6, 12, 18, 24, 36, 42, 48):
+        key = layer.MonoBuild(tokens=s, tp=4, ratio=0, ctas=BLOCKS)
+        _, gate0 = layer._k1_tasks(key)
+        assert gate0 + s <= BLOCKS
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("rows", [6, 12, 18, 24, 36, 42])
+def test_mono_fast_256_scratch_layout_and_ffn_alignment(tp, rows):
+    """`fast_256` scratch regions fit `scratch_bytes`, and both target and
+    draft MoE regions fit inside the FFN launch's target scratch layout."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono import layer
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+    from vllm.models.deepseek_v41.amd.mono.stages import moe
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import (
+        EXPERTS,
+        TOPK,
+        MoeBuild,
+    )
+
+    is_fast = layer._fast_256(tp, EXPERTS, TOPK, 2, BLOCKS)
+    assert is_fast == (layer.GFX942 and tp == 4)
+    layout = layer.scratch_layout(rows, tp, ctas=BLOCKS, fast_256=is_fast)
+    total = layer.scratch_bytes(rows, tp, ctas=BLOCKS)
+    assert max(o + n for o, n in layout.values()) <= total
+
+    for experts, topk, mfast in ((EXPERTS, TOPK, is_fast), (128, 3, False)):
+        mkey = MoeBuild(
+            tokens=rows,
+            experts=experts,
+            topk=topk,
+            tp=tp,
+            ctas=BLOCKS,
+            fast_256=mfast,
+        )
+        for region, (_, size) in moe.scratch_layout(mkey).items():
+            if region not in layer.COUNTERS:
+                assert size <= layout[region][1], (region, size, layout[region][1])
+
+
+def test_route_shape_fast_256_router_groups_and_shared_units():
+    """`RouteShape.router_groups` collapses to one group at `fast_256` widths
+    >= 36 while leaving non-fast_256 and narrow widths unchanged."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.stages.gemv import SHARED_TILES, token_tiles
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import MoeBuild, route_shape
+
+    for rows in (36, 42):
+        rs_fast = route_shape(MoeBuild(tokens=rows, tp=4, fast_256=True))
+        rs_base = route_shape(MoeBuild(tokens=rows, tp=4, fast_256=False))
+        assert rs_fast.router_groups == (1, rows)
+        assert rs_base.router_groups[0] >= 1
+
+    rs_small = route_shape(MoeBuild(tokens=24, tp=4, fast_256=True))
+    rs_plain = route_shape(MoeBuild(tokens=24, tp=4, fast_256=False))
+    nt = len(token_tiles(24))
+    assert rs_small.shared_units == rs_small.dims.shared_tasks * (
+        (nt + SHARED_TILES - 1) // SHARED_TILES
+    )
+    assert rs_plain.shared_units == rs_plain.dims.shared_tasks * nt
