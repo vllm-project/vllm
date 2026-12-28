@@ -191,6 +191,7 @@ def test_dummy_batch_covers_full_graph_rows(monkeypatch, tokens_per_req):
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.is_last_pp_rank = False
+    runner.generic_kvp = None
     local_batch = object()
     global_batch = SimpleNamespace(idx_mapping=object())
     # Keep handles on the mocks: the runner's attributes are typed as the real
@@ -513,6 +514,7 @@ def test_append_block_ids_rejects_write_past_row_capacity():
 
     block_tables = BlockTables.__new__(BlockTables)
     block_tables.num_kv_cache_groups = 1
+    block_tables.blocks_per_kv_block = [1]
     # append_block_ids only touches .gpu and .stage_write on each table.
     block_tables.block_tables = [_BlockTable()]  # type: ignore[list-item]  # duck-typed stub
     block_tables.num_blocks = SimpleNamespace(

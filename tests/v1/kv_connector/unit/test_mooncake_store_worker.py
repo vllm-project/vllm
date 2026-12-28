@@ -5001,6 +5001,7 @@ def _make_bare_worker(
     worker._kv_cache_groups = [group]
     worker.pcp_size = 1
     worker.dcp_size = 1
+    worker.generic_kvp = False
     worker.hash_block_size = block_size
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,

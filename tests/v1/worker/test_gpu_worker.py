@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
 from vllm.config import ParallelConfig
@@ -355,16 +356,36 @@ def test_scoped_max_split_ignores_async_allocator(monkeypatch):
     set_settings.assert_not_called()
 
 
+@pytest.fixture
+def profiling_worker(monkeypatch):
+    worker = gpu_worker.Worker(
+        create_test_vllm_config(),
+        local_rank=0,
+        rank=0,
+        distributed_init_method="env://",
+    )
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    monkeypatch.setattr(
+        torch.cuda.memory, "get_allocator_backend", lambda: "cudaMallocAsync"
+    )
+    return worker
+
+
 @pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1])
-def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_bytes):
+def test_memory_profile_bounds_decode_logits_rows(
+    monkeypatch, kv_cache_memory_bytes, profiling_worker
+):
     """ROCm decode workspace uses max_num_seqs during startup profiling."""
-    from vllm.config import get_current_vllm_config_or_none
+    from vllm.config import SpeculativeConfig, get_current_vllm_config_or_none
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _max_decode_logits_rows
 
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=16),
-        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+    worker = profiling_worker
+    worker.scheduler_config.max_num_seqs = 16
+    worker.vllm_config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=5
     )
+    worker.parallel_config.data_parallel_size = 2
+    monkeypatch.setenv("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "1")
 
     class Profiled(Exception):
         pass
@@ -376,22 +397,16 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         assert _max_decode_logits_rows(32768) == 16 * (1 + 5)
         raise Profiled
 
-    worker = SimpleNamespace(
-        vllm_config=config,
-        randomize_dummy_inputs=True,
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
-        model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
-        init_snapshot=SimpleNamespace(free_memory=2),
-        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
-    )
-    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
+    worker.cache_config.kv_cache_memory_bytes = kv_cache_memory_bytes
+    worker.model_runner = SimpleNamespace(profile_run=profile_run, model_memory_usage=0)
+    worker.init_snapshot = SimpleNamespace(free_memory=2)
     monkeypatch.setattr(
         gpu_worker, "memory_profiling", lambda *args, **kwargs: nullcontext()
     )
 
     assert get_current_vllm_config_or_none() is None
     with pytest.raises(Profiled):
-        gpu_worker.Worker.determine_available_memory(worker)
+        worker.determine_available_memory()
     assert get_current_vllm_config_or_none() is None
 
 
@@ -415,7 +430,14 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
     ],
 )
 def test_cudagraph_memory_profile_runs_only_when_applied(
-    monkeypatch, extensible, cudagraphs, estimate_enabled, estimate, warns, floor
+    monkeypatch,
+    profiling_worker,
+    extensible,
+    cudagraphs,
+    estimate_enabled,
+    estimate,
+    warns,
+    floor,
 ):
     """The graph memory estimate is a throwaway capture pass; with the
     estimate disabled it is neither run nor subtracted from the KV cache
@@ -432,40 +454,32 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         calls.append("profile_cudagraph_memory")
         return estimate
 
-    worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                cudagraph_mode=CUDAGraphMode.FULL if cudagraphs else CUDAGraphMode.NONE
-            )
-        ),
-        randomize_dummy_inputs=False,
-        cache_config=SimpleNamespace(
-            kv_cache_memory_bytes=None,
-            gpu_memory_utilization=0.9,
-            resolved_gpu_memory_utilization=0.9,
-            enable_extensible_kv_cache=extensible,
-        ),
-        model_config=SimpleNamespace(multimodal_config=None),
-        parallel_config=SimpleNamespace(),
-        model_runner=SimpleNamespace(
-            profile_run=lambda **kwargs: calls.append("profile_run"),
-            model_memory_usage=0,
-            profile_cudagraph_memory=profile_cudagraph_memory,
-        ),
-        init_snapshot=SimpleNamespace(
-            free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
-        ),
-        requested_memory=72 * GiB_bytes,
-        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
-        _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
+    worker = profiling_worker
+    worker.compilation_config.cudagraph_mode = (
+        CUDAGraphMode.FULL if cudagraphs else CUDAGraphMode.NONE
     )
+    worker.cache_config.gpu_memory_utilization = 0.9
+    worker.cache_config.enable_extensible_kv_cache = extensible
+    worker.model_runner = SimpleNamespace(
+        profile_run=lambda **kwargs: calls.append("profile_run"),
+        model_memory_usage=0,
+        profile_cudagraph_memory=profile_cudagraph_memory,
+    )
+    worker.init_snapshot = SimpleNamespace(
+        free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
+    )
+    worker.requested_memory = 72 * GiB_bytes
     profile_result = SimpleNamespace(
         after_profile=SimpleNamespace(free_memory=60 * GiB_bytes),
         total_consumed=20 * GiB_bytes,
         non_kv_cache_memory=20 * GiB_bytes,
         transient_peak_headroom=0,
     )
-    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
+    workspace = Mock()
+    workspace.reserve_ubatch_workspaces.side_effect = lambda **kw: calls.append(
+        "reserve_dbo_workspaces"
+    )
+    monkeypatch.setattr(gpu_worker, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(
         gpu_worker,
         "memory_profiling",
@@ -484,7 +498,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "1" if estimate_enabled else "0"
     )
 
-    available = gpu_worker.Worker.determine_available_memory(worker)
+    available = worker.determine_available_memory()
 
     expected_calls = ["profile_run", "reserve_dbo_workspaces"]
     if estimate_enabled:
