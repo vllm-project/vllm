@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Route `indexer`: the decode rows of DeepSeek-V4.1's MXFP4 top-512 indexer on
-amd_kernels (`indexer.prepare_mxfp4_indexer_topk`).
+amd_kernels (`indexer.prepare_mxfp4_indexer_topk`). Route `prefill_topk`: the
+prefill rows' top-512 over the stock scorer's logits on amd_kernels
+(`indexer.mxfp4_prefill_topk`).
 
 One entry scores the paged MXFP4 keys, selects the top 512 and writes the
 sparse attention's ragged slot lists itself, which this layer then publishes as
@@ -26,6 +28,8 @@ from vllm.model_executor.amd_kernels_routes import covered
 from vllm.models.deepseek_v41.amd.akr_routes import (
     INDEXER_MAX_ENTRIES,
     MAX_ROWS,
+    PREFILL_TOPK_MIN_ENTRIES,
+    PREFILL_TOPK_MIN_ROWS,
     indexer_bound,
     indexer_rows_ok,
     prepared,
@@ -233,3 +237,75 @@ def post_load(model, draft: bool) -> None:
         # allocate the shared workspace before graph capture
         buffers.scores_for(layer.akr.indexer.bound)
     logger.info("amd_kernels indexer on %d of %d index layers", len(on), len(layers))
+
+
+class PrefillTopk:
+    """`RocmSparseAttnIndexer.prefill_topk` of route `prefill_topk`: a prefill
+    chunk's top-512 over `[0, row_ends[row])` on `indexer.mxfp4_prefill_topk`.
+
+    The entry writes the same set as the stock top-k (up to ties at the 512th
+    value) in ascending column order, where the stock kernel's order is
+    unspecified; every consumer of the indices reads them as a set."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.starts = torch.zeros(0, dtype=torch.int32, device=device)
+
+    def __call__(
+        self, logits: torch.Tensor, row_ends: torch.Tensor, out: torch.Tensor
+    ) -> bool:
+        from amd_kernels.indexer import mxfp4_prefill_topk, mxfp4_prefill_topk_blocker
+
+        rows = logits.shape[0]
+        if (
+            rows < PREFILL_TOPK_MIN_ROWS
+            or logits.shape[1] < PREFILL_TOPK_MIN_ENTRIES
+            or out.shape[1] != TOPK
+        ):
+            return False
+        if self.starts.shape[0] < rows:
+            self.starts = torch.zeros(rows, dtype=torch.int32, device=logits.device)
+        starts = self.starts[:rows]
+        if not covered(
+            "mxfp4_prefill_topk",
+            mxfp4_prefill_topk_blocker(logits, starts, row_ends, out),
+        ):
+            return False
+        mxfp4_prefill_topk(logits, starts, row_ends, out)
+        return True
+
+
+def post_load_prefill_topk(model, draft: bool) -> None:
+    from amd_kernels.indexer import mxfp4_prefill_topk_shapes
+
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+
+    if (TOPK,) not in mxfp4_prefill_topk_shapes():
+        raise RuntimeError(f"amd_kernels serves no prefill top-{TOPK}")
+    layers: list[Any] = [
+        m
+        for m in model.modules()
+        if isinstance(m, DeepseekV41ROCMAiterMLAAttention) and m.indexer is not None
+    ]
+    topk: PrefillTopk | None = None
+    on = 0
+    for layer in layers:
+        indexer = layer.indexer
+        op = indexer.indexer_op
+        if (
+            not getattr(indexer.k_cache, "rocm_mxfp4", False)
+            or not indexer.use_fp4_kv
+            or not hasattr(op, "prefill_topk")
+            or getattr(op, "topk_tokens", TOPK) != TOPK
+        ):
+            logger.info(
+                "amd_kernels prefill_topk: %s stays stock (not the ROCm MXFP4 "
+                "top-%d indexer)",
+                layer.prefix,
+                TOPK,
+            )
+            continue
+        if topk is None:
+            topk = PrefillTopk(layer.topk_indices_buffer.device)
+        op.prefill_topk = topk
+        on += 1
+    logger.info("amd_kernels prefill_topk on %d of %d index layers", on, len(layers))

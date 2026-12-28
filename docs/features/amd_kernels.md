@@ -57,6 +57,7 @@ route and amd-kernels entry.
 | `dense_gemm` | fused `wq_a` + `wkv`, indexer `wq_b` (MXFP8) | 1-768 | |
 | `wq_b` | attention `wq_b` on `norm_dual`'s MXFP8 rows | 769-1024 | `norm_dual` |
 | `indexer` | decode rows of the MXFP4 top-512 indexer | 1-768 | |
+| `prefill_topk` | the MXFP4 indexer's top-512 over each prefill chunk's logits | prefill chunks of 128+ rows, rows of 16384+ entries | |
 | `sparse_mla` | decode rows of the AITER sparse MLA, MXFP8 epilogue | 1-768 | |
 | `wo_a` | grouped `wo_a` GEMM with an MXFP8 epilogue | 1-1024 | |
 | `wo_b` | `wo_b` on `wo_a`'s bf16 output | 769-1024 | `wo_a` |
@@ -72,8 +73,10 @@ route and amd-kernels entry.
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
 
-`fused_ep8` needs EP size 8 and the unfused shared expert; above 1024 rows per
-rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
+`prefill_topk` is the one route that serves prefill rows: it replaces the
+stock top-k of each prefill chunk (the scorer stays stock) and writes the same
+set of columns in ascending order. `fused_ep8` needs EP size 8 and the unfused
+shared expert; above 1024 rows per rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
 
 ## Configuration keys

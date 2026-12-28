@@ -14,6 +14,7 @@ from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+    PrefillTopk,
     rocm_mxfp4_sparse_attn_indexer,
     rocm_mxfp4_sparse_mqa_indexer,
 )
@@ -27,6 +28,11 @@ class RocmSparseAttnIndexer(SparseAttnIndexer):
     skip_decode = False
     """This step's decode rows are already written (DeepSeek-V4.1 amd_kernels
     indexer route); only prefill rows run here."""
+
+    prefill_topk: PrefillTopk | None = None
+    """The prefill rows' top-k on another kernel where it serves the call
+    (DeepSeek-V4.1 amd_kernels `prefill_topk` route); None runs the stock
+    top-k."""
 
     def forward_hip(
         self,
@@ -56,6 +62,7 @@ class RocmSparseAttnIndexer(SparseAttnIndexer):
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             skip_decode=self.skip_decode,
+            prefill_topk=self.prefill_topk,
         )
 
 
@@ -73,6 +80,9 @@ class RocmSparseMQAIndexer(nn.Module):
 
     skip_decode = False
     """See `RocmSparseAttnIndexer.skip_decode`."""
+
+    prefill_topk: PrefillTopk | None = None
+    """See `RocmSparseAttnIndexer.prefill_topk`."""
 
     def __init__(
         self,
@@ -122,4 +132,5 @@ class RocmSparseMQAIndexer(nn.Module):
             self.candidate_block_size,
             self.num_candidate_cols,
             skip_decode=self.skip_decode,
+            prefill_topk=self.prefill_topk,
         )

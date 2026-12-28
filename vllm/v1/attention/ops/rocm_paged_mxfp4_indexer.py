@@ -820,15 +820,30 @@ def _block_scores(layer: _Layer, scores: torch.Tensor | None) -> dict:
     )
 
 
+PrefillTopk = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], bool]
+"""A faster prefill top-k: `(logits, row_ends, out) -> served`. Fills `out`
+[rows, k] with the columns of each row's k largest logits over
+`[0, row_ends[row])` (the same set the stock top-k selects, up to ties at the
+k-th value), or returns False and leaves the call to the stock top-k."""
+
+
 def _dense_prefill(
     layer: _Layer,
     chunk: "DeepseekV32IndexerPrefillChunkMetadata",
     plan: "RocmMxfp4PrefillPlan",
     candidate_write: bool,
+    prefill_topk: PrefillTopk | None = None,
 ) -> None:
     pa = _aiter()
     t0, t1 = chunk.token_start, chunk.token_end
-    logits = layer.q.new_empty((t1 - t0, plan.width), dtype=torch.float32)
+    if prefill_topk is None:
+        logits = layer.q.new_empty((t1 - t0, plan.width), dtype=torch.float32)
+    else:
+        # rows 16-byte aligned for the vectorized top-k (the scorer takes a row
+        # stride)
+        pitch = (plan.width + 3) // 4 * 4
+        logits = layer.q.new_empty((t1 - t0, pitch), dtype=torch.float32)
+        logits = logits[:, : plan.width]
     scores = None
     if candidate_write:
         nblocks = triton.cdiv(plan.width, layer.block)
@@ -855,12 +870,11 @@ def _dense_prefill(
         _topk(scores, plan.block_ends, candidates, candidates.shape[1])
     elif candidates is not None:
         apply_candidate_mask(logits, None, plan.row_ends, candidates, layer.block)
-    _topk(
-        logits,
-        plan.row_ends,
-        layer.topk_buffer[t0:t1, : layer.topk_tokens],
-        layer.topk_tokens,
-    )
+        # mostly -inf rows: a sampled threshold misses, the stock top-k stays
+        prefill_topk = None
+    out = layer.topk_buffer[t0:t1, : layer.topk_tokens]
+    if prefill_topk is None or not prefill_topk(logits, plan.row_ends, out):
+        _topk(logits, plan.row_ends, out, layer.topk_tokens)
 
 
 def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> None:
@@ -1053,6 +1067,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     skip_decode: bool = False,
+    prefill_topk: PrefillTopk | None = None,
 ) -> torch.Tensor:
     """Dense indexer: every layer that scores the whole context, the
     candidate source included. With `candidate_blocks` and not
@@ -1091,7 +1106,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     _fill_topk_rows(layer, hidden_states.shape[0])
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
-            _dense_prefill(layer, chunk, plan, candidate_write)
+            _dense_prefill(layer, chunk, plan, candidate_write, prefill_topk)
         exchange_shardq_topk(
             k_cache_prefix, metadata.prefill, topk_indices_buffer, topk_tokens
         )
@@ -1118,6 +1133,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
     candidate_block_size: int,
     num_candidate_cols: int,
     skip_decode: bool = False,
+    prefill_topk: PrefillTopk | None = None,
 ) -> torch.Tensor:
     """Candidate consumer: score only the source's pool where the builder's
     length gate says it pays, else the dense walk masked to the pool."""
@@ -1150,7 +1166,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
             if not plan.use_gather:
-                _dense_prefill(layer, chunk, plan, candidate_write=False)
+                _dense_prefill(layer, chunk, plan, False, prefill_topk)
         for launch in metadata.gather_launches:
             _gather_prefill(layer, launch, num_candidate_cols)
         exchange_shardq_topk(
