@@ -452,6 +452,81 @@ def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
     assert config.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
 
 
+def test_online_nvfp4_lm_head_target() -> None:
+    args = QuantizationConfigArgs(targets={"lm_head": "nvfp4_weight_only"})
+    config = OnlineQuantizationConfig(args)
+    resolved = config.resolve_quant_method_cls(ParallelLMHead, "lm_head")
+    assert resolved is not None
+    assert resolved[0].value == "targets" and resolved[2] == "lm_head"
+    assert resolved[3].activation is None
+    assert resolved[4] is Nvfp4WeightOnlyOnlineLinearMethod
+
+    spec = QuantSpec(weight=kNvfp4Static, activation=kFp8DynamicTokenSym)
+    args = QuantizationConfigArgs(targets={"lm_head": spec})
+    with pytest.raises(NotImplementedError, match="activation override"):
+        OnlineQuantizationConfig(args).resolve_quant_method_cls(
+            ParallelLMHead, "lm_head"
+        )
+
+
+@pytest.mark.skipif(
+    not is_fp4_marlin_supported(), reason="No NVFP4 W4A16 kernel on this platform."
+)
+@pytest.mark.parametrize("num_tokens", [1, 7, 64])
+@override_parallel_groups(SingleRankGroup())
+def test_online_nvfp4_lm_head_matches_draft_copy(default_vllm_config, num_tokens):
+    """A loaded target and a quantized draft copy agree even on padded rows."""
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        quantized_lm_head_copy,
+    )
+
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=None, dtype=torch.bfloat16
+    )
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"lm_head": "nvfp4_weight_only"})
+    )
+    vocab, hidden = 4000, 2048
+    with torch.device("cuda"):
+        torch.manual_seed(0)
+        loaded = (torch.randn(vocab, hidden, device="cuda") * 0.02).to(torch.bfloat16)
+        head = ParallelLMHead(
+            vocab,
+            hidden,
+            params_dtype=torch.bfloat16,
+            quant_config=config,
+            prefix="lm_head",
+            disable_tp=True,
+        )
+        assert isinstance(head.quant_method, Nvfp4WeightOnlyOnlineLinearMethod)
+        head.weight.weight_loader(head.weight, loaded)
+        finalize_layerwise_processing(head, model_config=None)
+        assert head.weight.dtype != torch.bfloat16  # quantized, in the kernel layout
+
+        source = ParallelLMHead(
+            vocab,
+            hidden,
+            params_dtype=torch.bfloat16,
+            prefix="lm_head",
+            disable_tp=True,
+        )
+        source.weight.data.zero_()
+        source.weight.data[:vocab] = loaded
+        copy = quantized_lm_head_copy(source, QuantSpec(weight=kNvfp4Static))
+
+        x = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        out = head.quant_method.apply(head, x)
+        assert out.shape == (num_tokens, head.num_embeddings_per_partition)
+        torch.testing.assert_close(
+            out, copy.quant_method.apply(copy, x), rtol=0, atol=0
+        )
+        ref = x.float() @ loaded.float().t()
+        err = (out[:, :vocab].float() - ref).norm() / ref.norm()
+        assert err < 0.15, err
+        # The padded rows quantize from zeros to zero logits.
+        assert torch.all(out[:, vocab:] == 0)
+
+
 @pytest.mark.skipif(
     not is_fp4_marlin_supported(), reason="No NVFP4 W4A16 kernel on this platform."
 )
