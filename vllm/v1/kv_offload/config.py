@@ -76,7 +76,10 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # CPU-tier bytes of one copy of this group's block (unpadded pages).
     kv_bytes_per_block: int = 0
+    # True when this group's KV is the same on every TP rank, so the CPU tier
+    # keeps one copy for all ranks.
     replicated_layout: bool = False
 
 

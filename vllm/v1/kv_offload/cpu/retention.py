@@ -250,7 +250,7 @@ class RetentionLeases:
 
     @property
     def resident_retained(self) -> int:
-        """Number of resident chunks covered by a live lease."""
+        """Number of resident slots covered by a live lease."""
         return self._num_retained_slots
 
     def reset_cache(self) -> None:

@@ -235,8 +235,7 @@ const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         name: "vllm:kv_offload_cpu_allocation_size",
-        help: "Histogram of the number of CPU chunks requested by each KV offload prepare_store \
-               call",
+        help: "Histogram of physical CPU slots requested by each KV offload prepare_store call",
         labels: &[],
         kind: Kind::Histogram(CPU_ALLOCATION_SIZE_BUCKETS),
     },
@@ -256,7 +255,8 @@ const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         name: "vllm:kv_offload_cpu_chunk_evictions",
-        help: "Capacity evictions by whether a GPU load or a peer ever demanded the chunk",
+        help: "Physical CPU slots removed by capacity eviction, by whether a GPU load or a peer \
+               ever demanded the owning key",
         labels: &["ever_used"],
         kind: Kind::Counter,
     },

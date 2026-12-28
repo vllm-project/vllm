@@ -62,6 +62,8 @@ A replicated key uses one shared slot. Rank slices of a split key pack into
 each slot when they fit; larger slices use one slot per rank.
 All groups share the byte budget and eviction policy. Each key releases all its
 slots together. A small group can still leave padding inside a slot.
+The CPU tier metrics count these physical slots, so a key of a split group can
+count as several.
 
 ## Hybrid attention and recurrent models
 
@@ -349,7 +351,7 @@ sum(rate(vllm:kv_offload_load_bytes_total[5m]))
 
 `vllm:kv_offload_total_bytes_total`, `vllm:kv_offload_total_time_total` and `vllm:kv_offload_size` are the older transfer series, labeled by `transfer_type` (`CPU_to_GPU` or `GPU_to_CPU`). Use the `load` and `store` series instead.
 
-The CPU tier adds two series about stores. `vllm:kv_offload_cpu_allocation_size` is a histogram of how many chunks each store or promotion needs room for. `vllm:kv_offload_stores_skipped_total` counts chunks not stored because they had fewer lookups than `store_threshold`. It exists only if `store_threshold` is 2 or more.
+The CPU tier adds two series about stores. `vllm:kv_offload_cpu_allocation_size` is a histogram of how many physical slots each store or promotion needs room for. `vllm:kv_offload_stores_skipped_total` counts chunks not stored because they had fewer lookups than `store_threshold`. It exists only if `store_threshold` is 2 or more.
 
 ## Tiering metrics
 
@@ -437,7 +439,7 @@ A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer
 
 | Prometheus metric | Observed | What it measures |
 | --- | --- | --- |
-| `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Evicted chunks, split by `ever_used`: whether the residency was demanded at least once. |
+| `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Physical slots freed by eviction, split by `ever_used`: whether the owning key was demanded at least once. |
 | `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction or invalidation | Seconds the residency lasted, split by `reason`: `eviction` or `invalidation`. |
 | `vllm:kv_offload_cpu_chunk_idle_before_evict_seconds` | Capacity eviction of a used chunk | Seconds since the last demand. For an unused chunk this equals the lifetime, so it is not observed. |
 | `vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds` | First demand of a residency | Seconds from readiness to the first demand. |
