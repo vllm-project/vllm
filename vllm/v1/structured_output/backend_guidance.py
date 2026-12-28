@@ -4,6 +4,7 @@
 import copy
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -64,30 +65,63 @@ _SUBSCHEMA_KEYWORDS = (
     "oneOf",
 )
 
+_GUIDANCE_STRING_FORMATS = frozenset(
+    {
+        "email",
+        "date",
+        "time",
+        "date-time",
+        "duration",
+        "ipv4",
+        "ipv6",
+        "hostname",
+        "uuid",
+        "uri",
+    }
+)
 
-def _walk_json_for_additional_properties(data: object):
+
+def _walk_subschemas(data: object, visit: Callable[[dict[str, Any]], None]) -> None:
     if isinstance(data, dict):
+        visit(data)
         for key in _SCHEMA_MAP_KEYWORDS:
             value = data.get(key)
             if isinstance(value, dict):
                 for subschema in value.values():
                     if isinstance(subschema, dict):
-                        _walk_json_for_additional_properties(subschema)
+                        _walk_subschemas(subschema, visit)
 
         for key in _SUBSCHEMA_KEYWORDS:
             value = data.get(key)
             if isinstance(value, (dict, list)):
-                _walk_json_for_additional_properties(value)
-
-        if "additionalProperties" not in data and (
-            isinstance(data.get("properties"), dict)
-            or isinstance(data.get("patternProperties"), dict)
-        ):
-            data["additionalProperties"] = False
+                _walk_subschemas(value, visit)
     elif isinstance(data, list):
         for item in data:
             if isinstance(item, dict):
-                _walk_json_for_additional_properties(item)
+                _walk_subschemas(item, visit)
+
+
+def _add_missing_additional_properties(schema: dict[str, Any]) -> None:
+    if "additionalProperties" not in schema and (
+        isinstance(schema.get("properties"), dict)
+        or isinstance(schema.get("patternProperties"), dict)
+    ):
+        schema["additionalProperties"] = False
+
+
+def _walk_json_for_additional_properties(data: object):
+    _walk_subschemas(data, _add_missing_additional_properties)
+
+
+def _strip_unsupported_string_format(schema: dict[str, Any]) -> None:
+    schema_format = schema.get("format")
+    if isinstance(schema_format, str) and schema_format not in _GUIDANCE_STRING_FORMATS:
+        del schema["format"]
+        logger.warning_once(
+            "Ignoring unsupported JSON Schema string format %r; "
+            "treating the field as a plain string.",
+            schema_format,
+        )
 
 
 def has_guidance_unsupported_json_features(schema: dict[str, Any]) -> bool:
@@ -335,9 +369,14 @@ def serialize_guidance_grammar(
         grammar_spec: str | dict[str, Any],
     ) -> str:
         if disable_additional_properties:
-            grammar_spec = process_for_additional_properties(grammar_spec)
+            schema = process_for_additional_properties(grammar_spec)
+        elif isinstance(grammar_spec, str):
+            schema = json.loads(grammar_spec)
+        else:
+            schema = copy.deepcopy(grammar_spec)
+        _walk_subschemas(schema, _strip_unsupported_string_format)
         return llguidance.LLMatcher.grammar_from_json_schema(
-            grammar_spec,
+            schema,
             defaults={
                 "whitespace_flexible": not disable_any_whitespace,
             },

@@ -57,12 +57,6 @@ def unsupported_array_schemas():
 def unsupported_string_schemas():
     return [
         # ========================================================
-        # string + format is unsupported by xgrammar
-        # Tracking issue: https://github.com/mlc-ai/xgrammar/issues/967
-        {"type": "string", "format": "non_existing_format"},
-        # ========================================================
-        #
-        # ========================================================
         # string + format/pattern + length constraint is unsupported by xgrammar
         # Tracking issue: https://github.com/mlc-ai/xgrammar/issues/966
         #
@@ -373,6 +367,18 @@ def supported_allof_anyof_and_oneof():
 
 
 class TestHasXGrammarUnsupportedJsonFeatures:
+    @pytest.mark.parametrize(
+        "schema_format", ["path", "password", "binary", "non_existing_format"]
+    )
+    def test_unknown_string_formats_are_plain_strings(self, schema_format):
+        schema = {"type": "string", "format": schema_format}
+        assert not has_xgrammar_unsupported_json_features(schema)
+        assert grammar_accepts(schema, '"plain text"')
+        assert not grammar_accepts(schema, "123")
+
+    def test_non_string_format_is_unsupported(self):
+        assert has_xgrammar_unsupported_json_features({"type": "string", "format": 7})
+
     @pytest.mark.parametrize(
         "schema_type",
         [

@@ -18,6 +18,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_guidance import (
     GuidanceBackend,
     process_for_additional_properties,
+    serialize_guidance_grammar,
 )
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
@@ -49,6 +50,25 @@ def test_backend_guidance_rejects_grammar_matcher_cannot_build():
             StructuredOutputOptions.JSON,
             json.dumps({"type": "array", "uniqueItems": True}),
         )
+
+
+def test_unknown_string_formats_serialize_as_plain_strings():
+    plain = serialize_guidance_grammar(StructuredOutputOptions.JSON, {"type": "string"})
+    for schema_format in ("path", "password", "binary", "uri-reference"):
+        assert (
+            serialize_guidance_grammar(
+                StructuredOutputOptions.JSON,
+                {"type": "string", "format": schema_format},
+            )
+            == plain
+        )
+    assert (
+        serialize_guidance_grammar(
+            StructuredOutputOptions.JSON,
+            {"type": "string", "format": "email"},
+        )
+        != plain
+    )
 
 
 def test_backend_guidance_rollback_terminated():

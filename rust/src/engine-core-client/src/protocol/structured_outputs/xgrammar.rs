@@ -5,23 +5,6 @@
 
 use serde_json::{Map, Value};
 
-const STRING_SUPPORTED_FORMATS: &[&str] = &[
-    "email",
-    "date",
-    "time",
-    "date-time",
-    "duration",
-    "ipv4",
-    "ipv6",
-    "hostname",
-    "uuid",
-    "uri",
-    "uri-reference",
-    "uri-template",
-    "json-pointer",
-    "relative-json-pointer",
-];
-
 /// Port of Python's `has_xgrammar_unsupported_json_features`. xgrammar
 /// ignores these constraints rather than rejecting the schema.
 pub(super) fn has_unsupported_json_features(schema: &Value) -> bool {
@@ -42,10 +25,8 @@ pub(super) fn has_unsupported_json_features(schema: &Value) -> bool {
         return true;
     }
     if has_type("string") {
-        let unsupported_format = obj.get("format").is_some_and(|format| {
-            !format.as_str().is_some_and(|f| STRING_SUPPORTED_FORMATS.contains(&f))
-        });
-        if unsupported_format || has_pattern_and_length_bounds(obj) {
+        let invalid_format = obj.get("format").is_some_and(|value| !value.is_string());
+        if invalid_format || has_pattern_and_length_bounds(obj) {
             return true;
         }
     }
@@ -108,7 +89,6 @@ mod tests {
             json!({"type": ["number", "null"], "multipleOf": 0.5}),
             json!({"type": "array", "uniqueItems": true}),
             json!({"type": "array", "contains": {"type": "string"}}),
-            json!({"type": "string", "format": "binary"}),
             json!({"type": "string", "format": 7}),
             json!({"type": "string", "pattern": "a+", "maxLength": 3}),
             json!({"type": "object", "propertyNames": {"pattern": "a", "minLength": 1}}),
@@ -127,6 +107,8 @@ mod tests {
         let supported = [
             json!({"type": "object", "properties": {"x": {"type": "string"}}}),
             json!({"type": "string", "format": "email"}),
+            json!({"type": "string", "format": "binary"}),
+            json!({"type": "string", "format": "non_existing_format"}),
             json!({"type": "string", "pattern": "a+"}),
             json!({"type": "array", "items": {"type": "integer"}, "minItems": 1}),
             json!({"multipleOf": 2}),
