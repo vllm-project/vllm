@@ -49,6 +49,20 @@ IGNORE_COMPILE_KEY = "_ignore_compile_vllm"
 
 _T = TypeVar("_T", bound=nn.Module)
 
+# Token-dimension arguments shared by decoder backbones. Using one shape_id
+# keeps their unbacked symbols equal without relying on guards.
+_TOKEN_ARG_DIMS = {
+    "input_ids": 0,
+    "inputs_embeds": 0,
+    "input_embeds": 0,
+    "hidden_states": 0,
+    "intermediate_tensors": 0,
+    "token_type_ids": 0,
+    "positions": -1,
+    "position_ids": -1,
+}
+_TOKEN_SHAPE_ID = "b"
+
 
 def ignore_torch_compile(cls: type[_T]) -> type[_T]:
     """A decorator to ignore support_torch_compile decorator
@@ -149,8 +163,10 @@ def support_torch_compile(
     of the `forward` method, based on the following default rules:
 
     - if the argument is annotated as `torch.Tensor` or
-        `Optional[torch.Tensor]`, the first dimension will be
-        marked as dynamic.
+        `Optional[torch.Tensor]`, the token dimension will be marked as
+        dynamic and share the shape_id `"b"` for decoder arguments such as
+        `input_ids`, `inputs_embeds`, `positions`, and `hidden_states`.
+        Other tensor arguments mark their first dimension as dynamic.
     - if the argument is annotated as `IntermediateTensors`, the first
         dimension of all the tensors in the intermediate tensors
         will be marked as dynamic.
@@ -215,7 +231,10 @@ def support_torch_compile(
                     IntermediateTensors,
                     IntermediateTensors | None,
                 ]:
-                    inferred_dynamic_arg_dims[k] = 0
+                    token_dim = _TOKEN_ARG_DIMS.get(k)
+                    inferred_dynamic_arg_dims[k] = (
+                        {token_dim: _TOKEN_SHAPE_ID} if token_dim is not None else 0
+                    )
 
             logger.debug(
                 ("Inferred dynamic dimensions for forward method of %s: %s"),

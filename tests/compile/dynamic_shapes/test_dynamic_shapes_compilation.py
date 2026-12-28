@@ -14,10 +14,15 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import (
     CompilationMode,
+    CUDAGraphMode,
     DynamicShapesConfig,
     DynamicShapesType,
 )
+from vllm.config.scheduler import SchedulerConfig
+from vllm.envs import disable_envs_cache
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.platforms import current_platform
 
 
 def get_test_models():
@@ -291,3 +296,76 @@ def test_piecewise_backend_empty_sym_shape_indices(vllm_runner):
         )
         result = output[0].outputs[0].text
         assert len(result) > 0, "Should generate non-empty output on second run"
+
+
+def _rope_query_key(
+    input_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    query = torch.sin(input_ids.float()).unsqueeze(-1).expand(-1, 128)
+    key = torch.cos(input_ids.float()).unsqueeze(-1).expand(-1, 64)
+    return query, key
+
+
+def test_unbacked_bare_decorator_shares_inferred_token_shape(
+    monkeypatch: pytest.MonkeyPatch,
+    disable_vllm_compile_cache,
+):
+    """Inferred token dims share a shape_id so unbacked views do not guard."""
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "0")
+    disable_envs_cache()
+    device = current_platform.device_type
+
+    @support_torch_compile
+    class Model(torch.nn.Module):
+        def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            super().__init__()
+            self.rotary_emb = get_rope(
+                head_size=32,
+                max_position=128,
+                dtype=torch.float32,
+                rope_parameters={
+                    "rope_type": "default",
+                    "mrope_section": [6, 5, 5],
+                    "mrope_interleaved": True,
+                    "rope_theta": 10000,
+                },
+                is_neox_style=True,
+            )
+
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            query, key = _rope_query_key(input_ids)
+            return self.rotary_emb(positions, query, key)
+
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=128,
+            max_model_len=512,
+            max_num_seqs=8,
+            is_encoder_decoder=False,
+        ),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            backend="inductor",
+            cudagraph_mode=CUDAGraphMode.NONE,
+            splitting_ops=[],
+            compile_sizes=[],
+            custom_ops=["none"],
+            dynamic_shapes_config=DynamicShapesConfig(
+                type=DynamicShapesType.UNBACKED, evaluate_guards=False
+            ),
+        ),
+    )
+    input_ids = torch.arange(4, device=device)
+    positions = torch.zeros((3, 4), dtype=torch.long, device=device)
+
+    with set_current_vllm_config(vllm_config), set_forward_context({}, vllm_config):
+        model = Model(vllm_config=vllm_config).to(device)
+        query, key = _rope_query_key(input_ids)
+        expected_query, expected_key = model.rotary_emb(positions, query, key)
+        actual_query, actual_key = model(input_ids, positions)
+
+    torch.testing.assert_close(actual_query, expected_query, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual_key, expected_key, atol=1e-5, rtol=1e-5)
