@@ -14,6 +14,8 @@ use std::ffi::OsStr;
 use std::iter;
 use std::path::Path;
 
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{self};
@@ -23,6 +25,7 @@ use vllm_tokenizer::parse_checkpoint_json;
 
 use super::developer::DeveloperRole;
 use super::error::TemplateError;
+use super::float;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
     none_effort_fallback, renders_tool_references,
@@ -35,9 +38,9 @@ use crate::request::{ChatDocument, ChatMessage};
 type Result<T> = std::result::Result<T, TemplateError>;
 
 /// Default fuel budget for rendering request-supplied templates. Prevents
-/// unbounded loops and string operations from exhausting CPU. Each template
-/// instruction consumes one unit of fuel; when depleted, rendering aborts with
-/// an error.
+/// unbounded loops and string operations from exhausting CPU. Template
+/// instructions and the data that filters and functions process consume fuel;
+/// when depleted, rendering aborts with an error.
 const DEFAULT_TEMPLATE_FUEL: u64 = 500_000;
 
 /// Fuel budget for request-supplied templates from the value of
@@ -56,22 +59,28 @@ pub(super) fn request_template_fuel(value: Option<&OsStr>) -> Result<Option<u64>
 /// Render the `chat` template of `env` with `ctx`.
 fn render(env: &Environment<'_>, ctx: TemplateContext<'_>) -> Result<String> {
     let tmpl = env.get_template("chat")?;
-    tmpl.render(ctx).map_err(|error| match error.kind() {
+    tmpl.render(Serde(ctx)).map_err(|error| match error.kind() {
         ErrorKind::OutOfFuel => TemplateError::OutOfFuel(error),
         _ => TemplateError::Jinja(error),
     })
+}
+
+/// Whitespace handling Transformers compiles chat templates with.
+pub(super) fn template_syntax() -> std::result::Result<SyntaxConfig, MinijinjaError> {
+    SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build()
 }
 
 /// Build a pre-configured environment with the given template string.
 fn build_environment(template: String) -> Result<Environment<'static>> {
     let mut env = Environment::new();
 
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
+    env.set_syntax(template_syntax()?);
 
     env.add_template_owned("chat".to_owned(), template)?;
 
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_formatter(float::format_value);
+    env.add_filter("string", float::string);
     env.add_filter("tojson", hf_tojson_filter);
     env.add_filter("length", length);
     env.add_filter("count", length);
@@ -216,16 +225,16 @@ pub(super) struct CompiledChatTemplate {
 enum ContentFormatSelection {
     /// Configured with `--chat-template-content-format`.
     Configured(ChatTemplateContentFormat),
-    /// Chosen per request from the template's capabilities, probed when the
+    /// Chosen per message from the template's capabilities, probed when the
     /// template is compiled.
     Auto(ContentCapabilities),
 }
 
 impl ContentFormatSelection {
-    fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
+    fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
         match self {
             Self::Configured(content_format) => *content_format,
-            Self::Auto(capabilities) => capabilities.content_format_for(messages),
+            Self::Auto(capabilities) => capabilities.content_format_for(message),
         }
     }
 }
@@ -233,7 +242,7 @@ impl ContentFormatSelection {
 impl CompiledChatTemplate {
     /// Compile the given chat template string into a [`CompiledChatTemplate`].
     ///
-    /// Each render is limited to `fuel` template instructions; `None` removes
+    /// Each render is limited to `fuel` units of MiniJinja fuel; `None` removes
     /// the limit. With [`ChatTemplateContentFormatOption::Auto`], the template
     /// is probed here, rendering with `probe` and under the same fuel limit.
     pub fn new(
@@ -265,7 +274,7 @@ impl CompiledChatTemplate {
         let none_effort_fallback = none_effort_fallback(
             &|ctx| render(&env, ctx),
             probe,
-            content_format.content_format_for(&[ChatMessage::user("")]),
+            content_format.content_format_for(&ChatMessage::user("")),
         );
         Ok(Self {
             env,
@@ -282,9 +291,9 @@ impl CompiledChatTemplate {
         render(&self.env, ctx)
     }
 
-    /// The content format to render `messages` with.
-    pub fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
-        self.content_format.content_format_for(messages)
+    /// The content format to render `message` with.
+    pub fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
+        self.content_format.content_format_for(message)
     }
 
     /// How developer messages reach this template.
@@ -326,7 +335,7 @@ mod tests {
     fn content_format_for_user_message(
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
-        template.content_format_for(&[ChatMessage::user("hello")])
+        template.content_format_for(&ChatMessage::user("hello"))
     }
 
     #[test]

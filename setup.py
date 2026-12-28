@@ -1121,8 +1121,6 @@ class precompiled_wheel_utils:
                             # CpuPlatform.import_kernels() selects one at runtime.
                             "vllm/_C_AVX512.abi3.so",
                             "vllm/_C_AVX2.abi3.so",
-                            "vllm/_C_stable_libtorch.abi3.so",
-                            "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
                             "vllm/_sparse_flashmla_C.abi3.so",
@@ -1292,10 +1290,6 @@ def _is_cpu() -> bool:
 
 def _is_xpu() -> bool:
     return VLLM_TARGET_DEVICE == "xpu"
-
-
-def _build_custom_ops() -> bool:
-    return _is_cuda() or _is_hip()
 
 
 def get_rocm_version():
@@ -1589,15 +1583,15 @@ if _is_cuda():
     # tml-fa4 is copied into an isolated vllm.third_party package.
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
 
+if _is_cpu() or _is_cuda() or _is_hip():
+    ext_modules.append(CMakeExtension(name="vllm._C"))
+
 if _is_cpu():
     import platform
 
     if platform.machine() in ("x86_64", "AMD64"):
-        ext_modules.append(CMakeExtension(name="vllm._C"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX512"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX2"))
-    else:
-        ext_modules.append(CMakeExtension(name="vllm._C"))
 
     if (
         platform.machine() in ("aarch64",)
@@ -1606,10 +1600,6 @@ if _is_cpu():
     ):
         ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
         ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
-
-if _build_custom_ops() and (_is_cuda() or _is_hip()):
-    ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
-    ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
 
 package_data = {
     "vllm": [
