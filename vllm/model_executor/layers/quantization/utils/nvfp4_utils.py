@@ -10,7 +10,9 @@ import torch
 from vllm._custom_ops import (
     cutlass_scaled_mm_supports_fp4,
 )
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -318,3 +320,64 @@ def csf_weights_transform(
             logger.info("Decoded %d CSF scale tensors at load", decoded)
 
     return transform
+
+
+def process_nvfp4_global_scale(
+    layer: torch.nn.Module, scales: torch.Tensor, *, divisor: bool
+) -> None:
+    """Keep one GEMM multiplier and restore each fused shard's scale on output.
+
+    Using the largest multiplier keeps ratios at most one without rounding
+    the checkpoint's E4M3 block scales again. Compressed-tensors stores
+    divisors, ModelOpt stores multipliers.
+    """
+    scales = scales.float().reshape(-1)
+    if divisor:
+        scales = scales.reciprocal()
+    kept = scales.max()
+    replace_parameter(layer, "weight_global_scale", kept)
+    if scales.numel() == 1:
+        return
+
+    widths = layer.logical_widths
+    different = not torch.all(scales == kept).item()
+    if len(widths) != scales.numel():
+        if different:
+            logger.warning_once(
+                "NVFP4 linear has %d global scales for %d shards. Using the largest "
+                "scale for all shards may reduce accuracy.",
+                scales.numel(),
+                len(widths),
+            )
+        return
+
+    # Graphs capture both the multiply and its operand's address. With weight
+    # transfer enabled, reserve it even if the initial scales happen to match.
+    # A layerwise reload temporarily removes all processed parameters.
+    if not hasattr(layer, "_nvfp4_rescale_output"):
+        config = get_current_vllm_config_or_none()
+        layer._nvfp4_rescale_output = different or (
+            config is not None and config.weight_transfer_config is not None
+        )
+    if not layer._nvfp4_rescale_output:
+        if different:
+            raise ValueError(
+                "Reload changed shared NVFP4 scales to distinct scales. Reload the "
+                "model from scratch or enable weight transfer before graph capture."
+            )
+        return
+
+    if different:
+        repeats = torch.tensor(widths, device=scales.device)
+        ratio = torch.repeat_interleave(scales / kept, repeats, output_size=sum(widths))
+    else:
+        ratio = scales.new_ones(sum(widths))
+    replace_parameter(layer, "fused_global_scale_ratio", ratio)
+
+
+def apply_fused_global_scale_ratio(
+    out: torch.Tensor, ratio: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """Multiply in fp32 with one rounding to the output dtype, then add bias."""
+    out.mul_(ratio)
+    return out if bias is None else out + bias
