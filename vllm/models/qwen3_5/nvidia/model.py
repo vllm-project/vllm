@@ -126,7 +126,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
-from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.flashinfer import has_flashinfer_gemma_rmsnorm
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 from .ops.fused_norm_quant import (
@@ -186,9 +186,7 @@ def _fused_gdn_gated_rms_norm_quant(
 
 
 class Qwen3_5RMSNorm(nn.Module):
-    """Gemma-style RMSNorm: flashinfer kernels, or the Triton
-    `gemma_add_rms_norm` below SM80 / without FlashInfer (whose norm
-    module cannot JIT-build there).
+    """Gemma-style RMSNorm with a Triton fallback when FlashInfer is unavailable.
 
     With `residual`, both paths update it in place; the flashinfer path
     also updates `x` in place. Use the returned tensors.
@@ -207,9 +205,9 @@ class Qwen3_5RMSNorm(nn.Module):
         set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
         self.reduce_inputs = reduce_inputs
-        self.use_flashinfer = (
-            current_platform.has_device_capability(80) and has_flashinfer()
-        )
+        self.use_flashinfer = current_platform.has_device_capability(
+            80
+        ) and has_flashinfer_gemma_rmsnorm(torch.accelerator.current_device_index())
 
     def forward(
         self,
