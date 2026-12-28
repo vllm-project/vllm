@@ -73,11 +73,8 @@ class _MatchResult(NamedTuple):
 
 @dataclass(slots=True)
 class _PendingFetch:
-    keys: Sequence[OffloadKey]
-    block_indexes: Sequence[int]
     deadline: float
     ctx: ReqContext | None = None
-    pending: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -404,8 +401,9 @@ class ServerRole:
                 self._finalize_outbound(kv_request_id, round_seq, success=False)
                 return
             req.lookup_hits.clear()
+            req.add_fetch_demand(keys, block_indexes)
             self._pending_fetches[kv_request_id, round_seq] = _PendingFetch(
-                keys, block_indexes, time.monotonic() + _PENDING_SERVE_TIMEOUT_S
+                deadline=time.monotonic() + _PENDING_SERVE_TIMEOUT_S
             )
             return
         result = req.add_fetch_demand(keys, block_indexes)
@@ -413,10 +411,18 @@ class ServerRole:
             self._demands.append((result.keys, time.monotonic()))
         if not keys:
             # Terminal empty fetch: close the lookup phase and drain
-            # every round with no TransferDoneMsg (nothing waits on it).
+            # every round. Rounds with inflight WRITEs keep their pins
+            # until the transport reports them terminal.
             self._finish_inbound_lookups(kv_request_id)
-            for key in list(st.outbound):
-                self._finalize_outbound(kv_request_id, key, send_done=False)
+            for key, rnd in list(st.outbound.items()):
+                self._drop_pending_fetch(kv_request_id, key)
+                if rnd.inflight:
+                    rnd.finishing = True
+                    self._pending_store_results.extend(
+                        self._fail_unwritten_round_jobs(rnd)
+                    )
+                else:
+                    self._finalize_outbound(kv_request_id, key, send_done=False)
             return
         if result.local_idxs:
             # _submit_transfer owns the round from here: on a failed
@@ -513,7 +519,11 @@ class ServerRole:
             ):
                 was_idle = not self._inflight
                 self._claim_fetch(kv_request_id, round_seq, fetch, parent)
-                if was_idle and self._inflight:
+                if (
+                    was_idle
+                    and self._inflight
+                    and (kv_request_id, round_seq) not in self._pending_fetches
+                ):
                     self._poll_transfers(self._pending_store_results)
 
         if self._finished_lookup_ctxs:
@@ -544,6 +554,36 @@ class ServerRole:
             lookup.pending.discard(key)
             lookup.resolved[key] = result is not LookupResult.MISS
 
+    def _drop_pending_fetch(
+        self,
+        kv_request_id: str,
+        round_key: int,
+        parent: ParentManager | None = None,
+    ) -> None:
+        """Stop claiming a symmetric fetch and release its synthetic context."""
+        fetch = self._pending_fetches.pop((kv_request_id, round_key), None)
+        if fetch is None or fetch.ctx is None:
+            return
+        if parent is not None:
+            parent.on_request_finished(fetch.ctx)
+        else:
+            self._finished_lookup_ctxs.append(fetch.ctx)
+
+    def _fail_pending_fetch(
+        self,
+        kv_request_id: str,
+        round_seq: int,
+        rnd: _OutboundRequestState,
+        parent: ParentManager,
+    ) -> None:
+        """Fail a symmetric fetch while letting any inflight WRITEs drain."""
+        self._drop_pending_fetch(kv_request_id, round_seq, parent)
+        rnd.finishing = True
+        if rnd.inflight == 0:
+            self._finalize_outbound(kv_request_id, round_seq, success=False)
+        else:
+            self._pending_store_results.extend(self._fail_unwritten_round_jobs(rnd))
+
     def _claim_fetch(
         self,
         kv_request_id: str,
@@ -551,9 +591,13 @@ class ServerRole:
         fetch: _PendingFetch,
         parent: ParentManager,
     ) -> None:
-        rnd = self._requests[kv_request_id].outbound[round_seq]
+        st = self._requests.get(kv_request_id)
+        rnd = st.outbound.get(round_seq) if st is not None else None
+        if rnd is None or rnd.cancelled or rnd.finishing:
+            self._drop_pending_fetch(kv_request_id, round_seq, parent)
+            return
         if time.monotonic() >= fetch.deadline:
-            self._finalize_outbound(kv_request_id, round_seq, success=False)
+            self._fail_pending_fetch(kv_request_id, round_seq, rnd, parent)
             return
         if fetch.ctx is None:
             self._lookup_id_counter += 1
@@ -561,32 +605,31 @@ class ServerRole:
                 req_id=f"p2p:{self._peer_id}:{kv_request_id}:fetch{self._lookup_id_counter}"
             )
             parent.on_new_request(fetch.ctx)
-            keys = fetch.keys
+            keys = list(rnd.demanded)
         else:
             keys = [
-                key for key in fetch.pending if not parent.is_landing(key, fetch.ctx)
+                key for key in rnd.demanded if not parent.is_landing(key, fetch.ctx)
             ]
             if not keys:
                 return
         claim = parent.claim_hits(keys, fetch.ctx)
         job = claim.job
-        if job is not None:
-            self._store_jobs[job.job_id] = time.monotonic()
-            rnd.add_stored_blocks(job.keys, job.chunk_ids.tolist(), job.job_id)
         if claim.missing_keys or claim.rejected_keys:
-            self._finalize_outbound(kv_request_id, round_seq, success=False)
+            if job is not None:
+                self._store_jobs[job.job_id] = time.monotonic()
+                rnd.pending_job_ids.add(job.job_id)
+            self._fail_pending_fetch(kv_request_id, round_seq, rnd, parent)
             return
-        if len(rnd.available) < len(fetch.keys):
-            if not fetch.pending:
-                fetch.pending = claim.pending_keys
-            elif job is not None:
-                fetch.pending = [k for k in fetch.pending if k not in rnd.available]
+        if job is None:
             return
-        del self._pending_fetches[kv_request_id, round_seq]
-        parent.on_request_finished(fetch.ctx)
-        result = rnd.add_fetch_demand(fetch.keys, fetch.block_indexes)
-        self._demands.append((result.keys, time.monotonic()))
-        self._submit_transfer(kv_request_id, result, rnd, round_seq)
+        self._store_jobs[job.job_id] = time.monotonic()
+        result = rnd.add_stored_blocks(job.keys, job.chunk_ids.tolist(), job.job_id)
+        if not rnd.demanded:
+            self._drop_pending_fetch(kv_request_id, round_seq, parent)
+        if result.keys:
+            self._demands.append((result.keys, time.monotonic()))
+        if result.local_idxs:
+            self._submit_transfer(kv_request_id, result, rnd, round_seq)
 
     def _process_inbound_lookup(
         self,
@@ -757,6 +800,7 @@ class ServerRole:
             return
         for key, req in list(st.outbound.items()):
             req.finishing = True
+            self._drop_pending_fetch(kv_request_id, key)
             if not req.demand_received or req.inflight:
                 # No demand yet (prefiller-first): on_fetch finalizes via
                 # `finishing`. Inflight: the last completion finalizes.
@@ -780,6 +824,7 @@ class ServerRole:
                     rnd.lookup_hits.clear()
                 rnd.available.clear()
                 rnd.finishing = True
+                self._drop_pending_fetch(kv_request_id, round_key)
                 self._pending_store_results.extend(self._fail_unwritten_round_jobs(rnd))
                 if not rnd.inflight and (
                     rnd.demand_received or rnd.lookup_hits is None
@@ -869,6 +914,7 @@ class ServerRole:
                 # timed-out round: their pins and the TransferDoneMsg wait
                 # until they are terminal.
                 rnd.cancelled = True
+                self._drop_pending_fetch(xfer.kv_request_id, xfer.round_key)
                 results.extend(self._fail_unwritten_round_jobs(rnd))
             results.extend(self._settle_xfer_jobs(xfer, success=False))
             if in_round and rnd.inflight == 0:
@@ -1073,9 +1119,10 @@ class ServerRole:
         req = st.outbound[round_key]
         if req.cancelled and req.inflight:
             return
-        fetch = self._pending_fetches.pop((kv_request_id, round_key), None)
-        if fetch is not None and fetch.ctx is not None:
-            self._finished_lookup_ctxs.append(fetch.ctx)
+        assert req.inflight == 0, (
+            f"finalizing round with {req.inflight} inflight transfer(s)"
+        )
+        self._drop_pending_fetch(kv_request_id, round_key)
         del st.outbound[round_key]
         if req.cancelled:
             success = False
@@ -1132,6 +1179,7 @@ class ServerRole:
             # Fail the round's jobs now instead of leaking them to the
             # store timeout, but keep the pins of those still being written.
             rnd.cancelled = True
+            self._drop_pending_fetch(kv_request_id, round_seq)
             self._pending_store_results.extend(self._fail_unwritten_round_jobs(rnd))
         ids = [
             tid
@@ -1274,13 +1322,15 @@ class ServerRole:
             # don't wait for finish_request or for _STORE_TIMEOUT_S /
             # the consumer's load timeout.
             rnd.finishing = True
+            self._drop_pending_fetch(kv_request_id, round_key)
             st = self._requests.get(kv_request_id)
-            if (
-                st is not None
-                and st.outbound.get(round_key) is rnd
-                and rnd.inflight == 0
-            ):
-                self._finalize_outbound(kv_request_id, round_key, success=False)
+            if st is not None and st.outbound.get(round_key) is rnd:
+                if rnd.inflight == 0:
+                    self._finalize_outbound(kv_request_id, round_key, success=False)
+                else:
+                    self._pending_store_results.extend(
+                        self._fail_unwritten_round_jobs(rnd)
+                    )
 
     def _check_stalled_transfers(self) -> None:
         """Fault the peer once a transfer outlives the stall timeout.
@@ -1326,6 +1376,7 @@ class ServerRole:
         }
         for (kv_request_id, round_key), rnd in rounds.items():
             rnd.cancelled = True
+            self._drop_pending_fetch(kv_request_id, round_key)
             if not self._cancel_due(rnd, now):
                 continue
             tids = [tid for tid, xfer in self._inflight.items() if xfer.round is rnd]
