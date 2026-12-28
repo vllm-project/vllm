@@ -212,7 +212,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             for req_id in metadata.push_armed_blocks:
                 self._armed_pushes[req_id] = False
             self._replicated_pcp_done_sending.update(metadata.reqs_to_send, cancelled)
-            self._step_housekeeping()
+            self._cleanup_remote_engines()
             return
 
         # D-side: track reqs waiting for P to push.
@@ -277,7 +277,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 )
             self._push_writer_wake.set()
 
-        self._step_housekeeping()
+        self._cleanup_remote_engines()
 
     def wait_for_save(self, metadata: NixlConnectorMetadata) -> None:
         """Hand armed pushes to the writer, gated on this step's forward."""
