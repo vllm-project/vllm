@@ -16,10 +16,10 @@ Two checkpoint layouts load (query head ``h`` uses KV head ``h // groups``):
 * fused: ``qkv_proj`` with rows grouped per KV head, ``[Hkv, Hq/Hkv + 2, hd]`` (the group's
   query heads, then its key, then its value), and ``gate_up_proj`` = ``[gate; up]``.
 
-Tensor parallelism splits the attention heads, the dense/shared SwiGLU widths and every
-routed expert's width across ranks; the router, the latent projections, the embedding and
-the LM head are replicated. With ``--enable-expert-parallel`` whole experts are placed on
-ranks instead. No pipeline parallelism.
+Tensor parallelism shards attention heads, SwiGLU and expert widths, and the LM head
+(vocabulary rows). The router, latent projections and embedding are replicated.
+With ``--enable-expert-parallel`` whole experts are placed on ranks instead.
+No pipeline parallelism.
 """
 
 import re
@@ -41,7 +41,9 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, make_attention_sink
 from vllm.v1.attention.backend import AttentionType
 
@@ -350,7 +352,8 @@ class Cosmos4ForCausalLM(nn.Module):
         self.model = Cosmos4TextModel(
             vllm_config=vllm_config, prefix=f"{prefix}model" if not prefix else f"{prefix}.model"
         )
-        self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
+        self.lm_head = ParallelLMHead(self.config.vocab_size, self.config.hidden_size)
+        self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_tokens(input_ids)
@@ -365,8 +368,8 @@ class Cosmos4ForCausalLM(nn.Module):
     ) -> torch.Tensor:
         return self.model(input_ids, positions, inputs_embeds)
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.lm_head(hidden_states)
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())

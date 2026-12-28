@@ -17,6 +17,7 @@ DEFAULT_MROPE_SECTION = [24, 20, 20]
 
 class Cosmos4TextConfig(PretrainedConfig):
     model_type = "cosmos4_text"
+    head_dtype = "float32"
 
     def __init__(
         self,
@@ -124,6 +125,7 @@ class Cosmos4VisionConfig(Qwen3VLVisionConfig):
 
 class Cosmos4Config(PretrainedConfig):
     model_type = "cosmos4"
+    head_dtype = "float32"
     sub_configs = {"vision_config": Cosmos4VisionConfig, "text_config": Cosmos4TextConfig}
 
     def __init__(

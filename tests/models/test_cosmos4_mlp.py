@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,9 @@ from vllm.transformers_utils.configs.cosmos4 import Cosmos4TextConfig
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
-def _cosmos4_config(tmp_path: Path, *, fp8: bool = False) -> VllmConfig:
+def _cosmos4_config(
+    tmp_path: Path, *, fp8: bool = False, head_dtype: str | None = None
+) -> VllmConfig:
     text_config = Cosmos4TextConfig(
         architectures=["Cosmos4ForCausalLM"],
         vocab_size=256,
@@ -36,6 +39,7 @@ def _cosmos4_config(tmp_path: Path, *, fp8: bool = False) -> VllmConfig:
         model=str(tmp_path),
         dtype="bfloat16",
         skip_tokenizer_init=True,
+        hf_overrides={"head_dtype": head_dtype} if head_dtype else {},
         enforce_eager=True,
     ).create_engine_config()
 
@@ -90,3 +94,50 @@ def test_cosmos4_fused_qkv_scales(tmp_path: Path, dist_init: None) -> None:
         for key, value in scales.items():
             actual = model.get_parameter(f"{prefix}.{key}")
             torch.testing.assert_close(actual, torch.full_like(actual, value))
+
+
+@pytest.mark.parametrize("head_dtype", [None, "model"])
+@torch.inference_mode()
+def test_cosmos4_logits_match_dense_projection(tmp_path, dist_init, head_dtype):
+    config = _cosmos4_config(tmp_path, head_dtype=head_dtype)
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        model = Cosmos4ForCausalLM(vllm_config=config)
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        weight = torch.randn(256, 128, generator=generator)
+        x = torch.randn(3, 128, generator=generator)
+        model.load_weights([("lm_head.weight", weight)])
+        expected = (
+            torch.mm(x, weight.T, out_dtype=torch.float32)
+            if head_dtype is None
+            else F.linear(x, weight)
+        )
+        torch.testing.assert_close(model.compute_logits(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize(
+    "layers,width,heads",
+    [(48, 2048, 32), (94, 4096, 64)],
+    ids=["super", "ultra"],
+)
+def test_cosmos4_head_default(tmp_path, multimodal, layers, width, heads):
+    config = {
+        "model_type": "cosmos4_text",
+        "architectures": ["Cosmos4ForCausalLM"],
+        "num_hidden_layers": layers,
+        "hidden_size": width,
+        "num_attention_heads": heads,
+    }
+    if multimodal:
+        config = {
+            "model_type": "cosmos4",
+            "architectures": ["Cosmos4ForConditionalGeneration"],
+            "text_config": config,
+        }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = EngineArgs(model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True)
+    assert args.create_engine_config().model_config.head_dtype == torch.float32
