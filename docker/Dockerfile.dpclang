@@ -52,26 +52,42 @@ WORKDIR /workspace/kernels
 ENTRYPOINT []
 CMD ["/bin/bash"]
 
+FROM dpclang AS kernel-build
+ARG XPU_KERNEL_REVISION=165614c325378ece67f61b33dbd033e4c2ee8051
+RUN curl -fsSL --retry 3 "https://github.com/vllm-project/vllm-xpu-kernels/archive/${XPU_KERNEL_REVISION}.tar.gz" -o /tmp/kernels.tar.gz && \
+    tar -xzf /tmp/kernels.tar.gz --strip-components=1 && \
+    VLLM_VERSION_OVERRIDE="0.0.0+g${XPU_KERNEL_REVISION}" \
+    uv build --wheel --no-build-isolation --out-dir /kernel-wheels && \
+    grep -E '^CMAKE_CXX_COMPILER:[^=]+=/opt/dpclang/bin/dpclang\+\+$' build/temp-dpclang/CMakeCache.txt
+
 FROM dpclang AS vllm-ci
 ARG WHEEL_DIR
 ARG BUILDKITE_COMMIT
 WORKDIR /vllm-workspace
 ENV VLLM_TARGET_DEVICE=xpu \
+    PKG_CONFIG_PATH="${CMPLR_ROOT}/lib/pkgconfig" \
     VLLM_WORKER_MULTIPROC_METHOD=spawn
 COPY --from=vllm-source . .
 RUN --mount=type=bind,source=${WHEEL_DIR},target=/tmp/wheels \
+    --mount=type=bind,from=kernel-build,source=/kernel-wheels,target=/tmp/kernels \
     set -eu; \
     cp requirements/test/kv_connectors_xpu.overrides /tmp/dpclang-overrides.txt; \
     for wheel in /tmp/wheels/torch-*.whl; do printf 'torch @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
     for wheel in /tmp/wheels/triton_xpu-*.whl; do printf 'triton-xpu @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
+    for wheel in /tmp/kernels/vllm_xpu_kernels-*.whl; do printf 'vllm-xpu-kernels @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
     sed '/^triton==/d' requirements/xpu.txt > requirements/xpu-dpclang.txt; \
     uv pip install --overrides /tmp/dpclang-overrides.txt --index-strategy unsafe-best-match \
         -r requirements/xpu-dpclang.txt -r requirements/test/xpu.in \
         -r requirements/test/kv_connectors_xpu.in \
         /tmp/wheels/triton_xpu-*.whl grpcio-tools nanobind; \
     rm requirements/xpu-dpclang.txt /tmp/dpclang-overrides.txt; \
+    # setup.py reads these pins again when generating vLLM wheel metadata.
+    for pkg in torch vllm_xpu_kernels; do \
+        version=$(python -c 'import sys, importlib.metadata as m; print(m.version(sys.argv[1]))' "$pkg"); \
+        sed -i "s/^${pkg}==.*/${pkg}==${version}/" requirements/xpu.txt; \
+    done; \
     SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+g${BUILDKITE_COMMIT}" uv pip install --no-build-isolation --no-deps .; \
     uv pip install --no-deps -e tests/vllm_test_utils; \
-    python -c 'import torch, triton, vllm; print(torch.__version__, torch.version.xpu, triton.__version__, vllm.__version__)'
+    python -c 'import torch, triton, vllm, vllm.platforms.xpu, vllm_xpu_kernels._vllm_fa2_C; print(torch.__version__, torch.version.xpu, triton.__version__, vllm.__version__)'
 
 FROM dpclang AS dpclang-validation
