@@ -308,6 +308,30 @@ class VmmDriver:
 
 
 class CudaVmmDriver(VmmDriver):
+    # CUmemFabricHandle::data[CU_IPC_HANDLE_SIZE] in cuda.h.
+    _FABRIC_HANDLE_SIZE = 64
+
+    def create_fabric(self, size: int, device_index: int) -> int:
+        # A local-only fallback cannot be exported to the other ranks.
+        prop = self._make_alloc_prop(device_index, MEM_HANDLE_TYPE_FABRIC)
+        if prop.requestedHandleTypes != MEM_HANDLE_TYPE_FABRIC:
+            raise RuntimeError("CUDA FABRIC allocation requires IMEX access")
+        return super().create(size, device_index, MEM_HANDLE_TYPE_FABRIC)
+
+    def export_fabric(self, handle: int) -> bytes:
+        buf = ctypes.create_string_buffer(self._FABRIC_HANDLE_SIZE)
+        self._check(self._fns["export"](buf, handle, MEM_HANDLE_TYPE_FABRIC, 0))
+        return buf.raw
+
+    def import_fabric(self, exported: bytes) -> int:
+        if len(exported) != self._FABRIC_HANDLE_SIZE:
+            raise ValueError("Invalid CUDA fabric handle size")
+        handle = MemHandle()
+        self._check(
+            self._fns["import"](ctypes.byref(handle), exported, MEM_HANDLE_TYPE_FABRIC)
+        )
+        return handle.value
+
     dlpack_device_type = 2  # kDLCUDA
     _lib_candidates = ("libcuda.so.1", "libcuda.so")
     _lib_search_name = "libcuda"

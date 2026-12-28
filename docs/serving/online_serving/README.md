@@ -206,6 +206,20 @@ For external checkpoint/restore orchestrators, available with `--enable-sleep-mo
 - `/checkpoint/status` - Return the state: 200 once prepared, 503 until then, 500 after a failure
 - `/checkpoint/restore` - Bring back released state and serve; 200 if already restoring or serving, 400 while preparing or after a failure
 
+### Checkpointing DeepGEMM MegaMoE workspaces
+
+Set `VLLM_MEGAMOE_CHECKPOINT=1` on every rank before launch to remap the
+scratch used by `--moe-backend deep_gemm_mega_moe`. The default is off.
+This option requires NVFP4 or BF16 experts, fixed contiguous multi-rank
+expert parallelism without EPLB, CUDA FABRIC allocations with IMEX access
+on all ranks and a DeepGEMM build supporting an external buffer.
+
+Prepare drains peer accesses and unmaps scratch. Restore maps zeroed memory
+at the same local and peer addresses for captured CUDA graphs. Coordinate
+each transition across the whole expert group. For independent endpoints,
+send concurrent requests and wait for every rank. Failures require discarding
+the group. This option does not release weights or suspend communicators.
+
 ## Server in development mode
 
 When using the flag VLLM_SERVER_DEV_MODE=1, you enable development endpoints.
