@@ -237,18 +237,27 @@ async def finish_weight_update(
     raw_request: Request,
     request: FinishWeightUpdateRequest | None = None,
 ):
-    """Finish the weight update; with a baseline, also compare the weights."""
+    """Finish the weight update; with a baseline, verify before committing."""
     request = request or FinishWeightUpdateRequest()
     client = engine_client(raw_request)
     if request.baseline is not None:
         await _check_weight_checker_conflict(client, request.model)
     with weight_operation_metrics().record("finish"):
-        await client.finish_weight_update(request.weight_version)
+        if request.baseline is None:
+            await client.finish_weight_update(request.weight_version)
+        else:
+            await client.collective_rpc(
+                "finish_weight_update", kwargs={"verify_model": request.model}
+            )
     content: dict[str, Any] = {"message": "Weight update finished"}
     if request.baseline is not None:
         content |= _compare(
             await _weight_checksums(client, request.model), request.baseline
         )
+        if content["match"]:
+            await client.collective_rpc("confirm_weight_update")
+            if request.weight_version is not None:
+                await client.update_weight_version(request.weight_version)
     return JSONResponse(content=content)
 
 

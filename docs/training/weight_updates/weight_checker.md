@@ -80,7 +80,12 @@ fi
 You can also pass the saved baseline (and `"model"`, defaulting to `"target"`)
 directly to `/finish_weight_update`, or bind `baseline` and `model` to
 `HTTPVLLMWeightSyncClient.finish_weight_update` so `trainer.send_weights()`
-raises `RuntimeError` on mismatch:
+raises `RuntimeError` on mismatch. When `baseline` is provided, `"model"` must
+cover the active update session (`"target"`/`"draft"` or `"both"`), and the
+endpoint still returns HTTP 200 with `match` and `mismatches`, but keeps the
+session's incomplete-update guard armed and withholds `weight_version`
+advancement unless `match` is `true` (while closing the active session so a
+full retry can start):
 
 ```bash
 jq --arg model "$MODEL" '{model: $model, baseline: .checksums}' baseline.json | \
