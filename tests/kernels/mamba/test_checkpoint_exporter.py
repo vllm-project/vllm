@@ -231,3 +231,72 @@ def test_exporter_int64_token_offset():
     )
 
     assert torch.equal(conv_state, expected_conv)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
+def test_exporter_clears_replayssm_trackers():
+    """Valid detached checkpoints zero both tracker columns without touching
+    skipped rows or surrounding page bytes."""
+    device = torch.device("cuda")
+    width, state_len = 96, 3
+    state_shape = RECURRENT_SHAPES["wide"]
+    # Non-null slot 2 has offset 0; slot 0 is NULL_BLOCK_ID with offset > 0.
+    offsets = [0, 64, 64, 128]
+    state_slots = [2, 5, NULL_BLOCK_ID, 3]
+    cu_seqlens = torch.tensor(
+        [0, *torch.tensor(QUERY_LENS).cumsum(0).tolist()],
+        dtype=torch.int32,
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(0)
+    raw_qkv = torch.randn(
+        sum(QUERY_LENS), width, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    conv_state = torch.randn(
+        NUM_SLOTS, width, state_len, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    recurrent_state = torch.randn(
+        NUM_SLOTS, *state_shape, device=device, dtype=torch.float32, generator=gen
+    )
+    emitted = torch.randn(
+        len(offsets), *state_shape, device=device, dtype=torch.float32, generator=gen
+    )
+    # Page-strided, 4-byte-aligned view matching in-page ReplaySSM kv_cache[-1].
+    backing = torch.full(
+        (NUM_SLOTS, 4096), 0x12345678, dtype=torch.int32, device=device
+    )
+    trackers = backing[:, 101:103]
+    initial_trackers = torch.tensor(
+        [
+            [7, 11],
+            [0, 9],
+            [-1075363957, 1065729925],
+            [-1148863648, -1150797041],
+            [9, 0],
+            [0, 9],
+            [3, 5],
+            [-1, -2],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    trackers.copy_(initial_trackers)
+    expected_backing = backing.clone()
+    expected_backing[5, 101:103] = 0
+    expected_backing[3, 101:103] = 0
+
+    checkpoint = MambaPrefillCheckpointMetadata(
+        torch.tensor(offsets, dtype=torch.int32, device=device),
+        torch.tensor(state_slots, dtype=torch.int32, device=device),
+    )
+    MambaPrefillCheckpointExporter(state_len=state_len).export(
+        checkpoint,
+        raw_qkv=raw_qkv,
+        conv_state=conv_state,
+        recurrent_checkpoint=emitted,
+        recurrent_state=recurrent_state,
+        cu_seqlens=cu_seqlens,
+        trackers=trackers,
+    )
+
+    assert torch.equal(backing, expected_backing)
