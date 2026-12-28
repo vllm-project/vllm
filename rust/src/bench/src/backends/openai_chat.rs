@@ -3,13 +3,8 @@
 
 use std::time::Instant;
 
-use futures::StreamExt;
-
-use super::streaming::StreamedResponseHandler;
-use super::{
-    ChatChunk, NO_VALID_CHUNK_ERROR, RequestFuncInput, RequestFuncOutput, build_headers,
-    update_server_metrics,
-};
+use super::streaming::read_stream;
+use super::{ChatChoice, RequestFuncInput, RequestFuncOutput, build_headers};
 use crate::error::Result;
 
 /// Backend for OpenAI Chat Completions API (/v1/chat/completions).
@@ -34,10 +29,6 @@ impl OpenAIChatBackend {
 
         let st = Instant::now();
 
-        let mut most_recent_timestamp = st;
-        let mut generated_text = String::new();
-        let mut first_token_received = false;
-
         // Build request: use zero-copy raw JSON for multimodal, serde_json for text-only
         let mut request =
             if input.multi_modal_content.is_some() || input.chat_messages_json.is_some() {
@@ -57,85 +48,8 @@ impl OpenAIChatBackend {
         match request.send().await {
             Ok(response) => {
                 if response.status().is_success() {
-                    let mut handler = StreamedResponseHandler::new();
-                    let mut stream = response.bytes_stream();
-
-                    while let Some(chunk_result) = stream.next().await {
-                        let chunk_bytes = match chunk_result {
-                            Ok(b) => b,
-                            Err(e) => {
-                                output.success = false;
-                                output.error = format!("Stream error: {e}");
-                                return Ok(output);
-                            }
-                        };
-
-                        let messages = handler.add_chunk(&chunk_bytes);
-                        for message in messages {
-                            // Take the data: line of each event, which may carry other
-                            // fields (Dynamo sends "event: message\ndata: {...}").
-                            // Comments and other events without data are skipped.
-                            let Some(chunk) =
-                                message.lines().find_map(|l| l.strip_prefix("data: "))
-                            else {
-                                continue;
-                            };
-
-                            if chunk == "[DONE]" {
-                                continue;
-                            }
-
-                            let timestamp = Instant::now();
-
-                            let data: ChatChunk = match serde_json::from_str(chunk) {
-                                Ok(d) => d,
-                                Err(_) => continue,
-                            };
-
-                            update_server_metrics(&mut output, data.metrics.as_ref());
-
-                            // The opening role chunk and empty deltas carry no
-                            // token, so they set neither TTFT nor an ITL sample.
-                            if let Some(delta) = data
-                                .choices
-                                .first()
-                                .and_then(|c| c.delta.as_ref())
-                                .filter(|d| d.has_streamed_output())
-                            {
-                                let content = delta.content.as_deref().unwrap_or("");
-
-                                if !first_token_received {
-                                    first_token_received = true;
-                                    output.ttft = timestamp.duration_since(st).as_secs_f64();
-                                } else {
-                                    output.itl.push(
-                                        timestamp
-                                            .duration_since(most_recent_timestamp)
-                                            .as_secs_f64(),
-                                    );
-                                }
-
-                                generated_text.push_str(content);
-                                // Only token chunks advance the request end;
-                                // the trailing usage chunk carries no token.
-                                most_recent_timestamp = timestamp;
-                            }
-                            // Separate `if` (not `else if`) — Dynamo may send
-                            // both choices and usage in the same chunk.
-                            if let Some(usage) = &data.usage {
-                                usage.apply(&mut output);
-                            }
-                        }
-                    }
-
-                    if first_token_received {
-                        output.success = true;
-                    } else {
-                        output.success = false;
-                        output.error = NO_VALID_CHUNK_ERROR.to_string();
-                    }
-                    output.generated_text = generated_text;
-                    output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
+                    read_stream::<ChatChoice, _, _, _>(response.bytes_stream(), &mut output, st)
+                        .await;
                 } else {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
@@ -305,6 +219,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::backends::NO_VALID_CHUNK_ERROR;
+    use crate::backends::tests::spawn_server;
 
     fn mm_input() -> RequestFuncInput {
         let frag: Arc<str> =
@@ -400,29 +316,7 @@ mod tests {
     fn spawn_sse_server_with_body(
         write_body: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
     ) -> String {
-        use std::io::{BufRead, BufReader, Read};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            reader.read_exact(&mut vec![0; content_length]).unwrap();
-
-            write_body(&mut stream);
-        });
-        format!("http://{addr}/v1/chat/completions")
+        format!("http://{}/v1/chat/completions", spawn_server(write_body))
     }
 
     #[tokio::test]

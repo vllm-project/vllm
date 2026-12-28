@@ -18,7 +18,7 @@ import logging
 import math
 import random
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
@@ -547,6 +547,90 @@ def gen_prompt_decode_to_target_len(
     return prompt, token_sequence, token_mismatch
 
 
+def get_allowed_token_ids(
+    vocab_size: int, prohibited_token_ids: Iterable[int]
+) -> np.ndarray:
+    """Token ids in `[0, vocab_size)` minus `prohibited_token_ids`."""
+    all_tokens = np.arange(vocab_size)
+    return np.array(list(set(all_tokens) - set(prohibited_token_ids)))
+
+
+def gen_random_prefix(
+    tokenizer: TokenizerLike,
+    allowed_tokens: np.ndarray,
+    prefix_len: int,
+    rng: np.random.Generator,
+) -> list[int]:
+    """Sample `prefix_len` random allowed tokens that survive a decode/encode
+    round trip."""
+    if prefix_len <= 0:
+        return []
+
+    prefix_tokens = allowed_tokens[
+        rng.integers(0, len(allowed_tokens), size=prefix_len)
+    ].tolist()
+    _, adjusted_tokens, token_mismatch = gen_prompt_decode_to_target_len(
+        tokenizer=tokenizer,
+        token_sequence=prefix_tokens,
+        target_token_len=prefix_len,
+        add_special_tokens=False,
+        rng=rng,
+    )
+    if token_mismatch != 0:
+        sign = "more" if token_mismatch > 0 else "fewer"
+        logger.warning(
+            "Prefix tokenization produced %d %s tokens than expected "
+            "after decoding and re-encoding. This is expected due to "
+            "the imperfect nature of the sampling procedure",
+            abs(token_mismatch),
+            sign,
+        )
+    return adjusted_tokens
+
+
+def gen_random_token_prompt(
+    *,
+    tokenizer: TokenizerLike,
+    prefix_token_ids: list[int],
+    prefix_len: int,
+    input_len: int,
+    offset: int,
+    allowed_tokens: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[str, int, int]:
+    """Build a prompt of `prefix_len + input_len` tokens.
+
+    The tokens after the prefix are the consecutive allowed tokens starting at
+    `offset` (wrapping around). Returns (prompt, total_input_len,
+    token_mismatch).
+
+    NOTE: After decoding the prompt we have to encode and decode it again.
+    This is done because in some cases N consecutive tokens
+    give a string tokenized into != N number of tokens.
+    For example for GPT2Tokenizer:
+    [6880, 6881] -> ['Ġcalls', 'here'] ->
+    [1650, 939, 486] -> ['Ġcall', 'sh', 'ere']
+    To avoid uncontrolled change of the prompt length,
+    the encoded sequence is truncated before being decoded again.
+    """
+    inner_seq = allowed_tokens[
+        (offset + np.arange(input_len)) % len(allowed_tokens)
+    ].tolist()
+    token_sequence = prefix_token_ids + inner_seq
+
+    # Decode, then re-encode and truncate to preserve token count invariants
+    total_input_len = prefix_len + int(input_len)
+    prompt, adjusted_token_sequence, token_mismatch = gen_prompt_decode_to_target_len(
+        tokenizer=tokenizer,
+        token_sequence=token_sequence,
+        target_token_len=total_input_len,
+        add_special_tokens=False,
+        rng=rng,
+    )
+    total_input_len = len(adjusted_token_sequence)
+    return prompt, total_input_len, token_mismatch
+
+
 # -----------------------------------------------------------------------------
 # Random Dataset Implementation (Synthetic Data)
 # -----------------------------------------------------------------------------
@@ -624,9 +708,7 @@ class RandomDataset(BenchmarkDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        prohibited_tokens = tokenizer.all_special_ids
-        all_tokens = np.arange(vocab_size)
-        allowed_tokens = np.array(list(set(all_tokens) - set(prohibited_tokens)))
+        allowed_tokens = get_allowed_token_ids(vocab_size, tokenizer.all_special_ids)
 
         # Generate prefix once
         prefix_token_ids = self.get_prefix(tokenizer, allowed_tokens, prefix_len)
@@ -695,29 +777,7 @@ class RandomDataset(BenchmarkDataset):
         prefix_len: int,
     ) -> list[int]:
         """Get the prefix for the dataset."""
-        if prefix_len <= 0:
-            return []
-
-        prefix_tokens = allowed_tokens[
-            self._rng.integers(0, len(allowed_tokens), size=prefix_len)
-        ].tolist()
-        _, adjusted_tokens, token_mismatch = gen_prompt_decode_to_target_len(
-            tokenizer=tokenizer,
-            token_sequence=prefix_tokens,
-            target_token_len=prefix_len,
-            add_special_tokens=False,
-            rng=self._rng,
-        )
-        if token_mismatch != 0:
-            sign = "more" if token_mismatch > 0 else "fewer"
-            logger.warning(
-                "Prefix tokenization produced %d %s tokens than expected "
-                "after decoding and re-encoding. This is expected due to "
-                "the imperfect nature of the sampling procedure",
-                abs(token_mismatch),
-                sign,
-            )
-        return adjusted_tokens
+        return gen_random_prefix(tokenizer, allowed_tokens, prefix_len, self._rng)
 
     def generate_token_sequence(
         self,
@@ -731,37 +791,17 @@ class RandomDataset(BenchmarkDataset):
         index: int,
         allowed_tokens: np.ndarray,
     ) -> tuple[str, int, int]:
-        """Returns (prompt, total_input_len).
-
-        NOTE: After decoding the prompt we have to encode and decode it again.
-        This is done because in some cases N consecutive tokens
-        give a string tokenized into != N number of tokens.
-        For example for GPT2Tokenizer:
-        [6880, 6881] -> ['Ġcalls', 'here'] ->
-        [1650, 939, 486] -> ['Ġcall', 'sh', 'ere']
-        To avoid uncontrolled change of the prompt length,
-        the encoded sequence is truncated before being decoded again.
-        """
-        # Build the inner sequence by sampling
-        # sequentially from the allowed tokens
-        inner_seq = allowed_tokens[
-            (offset + index + np.arange(input_len)) % len(allowed_tokens)
-        ].tolist()
-        token_sequence = prefix_token_ids + inner_seq
-
-        # Decode, then re-encode and truncate to preserve token count invariants
-        total_input_len = prefix_len + int(input_len)
-        prompt, adjusted_token_sequence, token_mismatch = (
-            gen_prompt_decode_to_target_len(
-                tokenizer=tokenizer,
-                token_sequence=token_sequence,
-                target_token_len=total_input_len,
-                add_special_tokens=False,
-                rng=self._rng,
-            )
+        """Returns (prompt, total_input_len, token_mismatch); see
+        `gen_random_token_prompt`."""
+        return gen_random_token_prompt(
+            tokenizer=tokenizer,
+            prefix_token_ids=prefix_token_ids,
+            prefix_len=prefix_len,
+            input_len=input_len,
+            offset=offset + index,
+            allowed_tokens=allowed_tokens,
+            rng=self._rng,
         )
-        total_input_len = len(adjusted_token_sequence)
-        return prompt, total_input_len, token_mismatch
 
 
 # -----------------------------------------------------------------------------
@@ -828,9 +868,7 @@ class RandomDatasetForReranking(RandomDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        prohibited_tokens = tokenizer.all_special_ids
-        all_tokens = np.arange(vocab_size)
-        allowed_tokens = np.array(list(set(all_tokens) - set(prohibited_tokens)))
+        allowed_tokens = get_allowed_token_ids(vocab_size, tokenizer.all_special_ids)
 
         query_prompt, query_input_len, token_mismatch_total = (
             self.generate_token_sequence(
@@ -1257,8 +1295,7 @@ class RandomMultiModalDataset(RandomDataset):
                 for tok_id, token in tokenizer.added_tokens_decoder.items()
                 if token.special
             )
-        all_tokens = np.arange(vocab_size)
-        allowed_tokens = np.array(list(set(all_tokens) - set(prohibited_tokens)))
+        allowed_tokens = get_allowed_token_ids(vocab_size, prohibited_tokens)
         logger.debug(
             "Sampling from %d out of %d (vocab size)", len(allowed_tokens), vocab_size
         )
@@ -2092,7 +2129,13 @@ def _parse_range_ratio(value: str) -> RangeRatio:
 
 
 # Backends whose endpoint applies the chat template to the prompt it receives.
-CHAT_TEMPLATE_BACKENDS = ("openai-chat", "openai-responses", "vllm-chat")
+CHAT_TEMPLATE_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-chat",
+    "vllm-systemone",
+    "openai-decisions",
+)
 
 
 def get_samples(
@@ -2211,11 +2254,13 @@ def get_samples(
             or args.hf_name in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = MultiModalConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in ConversationDataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in ConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = ConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in AIMODataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in AIMODataset.SUPPORTED_DATASET_PATHS
@@ -2507,14 +2552,19 @@ class CustomDataset(BenchmarkDataset):
 
         # Load the JSONL file
         if self.dataset_path.endswith(".jsonl"):
-            # Keep prompts like "00123" as strings instead of inferring numbers.
+            # Preserve both numeric-looking strings and structured pooling prompts.
             jsonl_data = pd.read_json(
-                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": str}
+                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": object}
             )
 
             # check if the JSONL file has a 'prompt' column
             if "prompt" not in jsonl_data.columns:
                 raise ValueError("JSONL file must contain a 'prompt' column.")
+
+            # Pooling accepts request objects. Other prompts are consumed as text.
+            prompts = jsonl_data["prompt"]
+            text_mask = prompts.map(lambda prompt: not isinstance(prompt, dict))
+            jsonl_data.loc[text_mask, "prompt"] = prompts[text_mask].astype(str)
 
             # Convert each row to a dictionary and append to self.data
             # This will convert the DataFrame to a list of dictionaries
@@ -3800,9 +3850,9 @@ class AIMODataset(HuggingFaceDataset):
     """Dataset class for processing a AIMO dataset with reasoning questions."""
 
     SUPPORTED_DATASET_PATHS = {
-        "AI-MO/aimo-validation-aime",
-        "AI-MO/NuminaMath-1.5",
-        "AI-MO/NuminaMath-CoT",
+        "project-numina/aimo-validation-aime",
+        "project-numina/NuminaMath-1.5",
+        "project-numina/NuminaMath-CoT",
     }
 
     def sample(
@@ -4623,10 +4673,10 @@ class SpeedBench(CustomDataset):
 
     Download the dataset using:
 
-    `curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Skills/refs/heads/main/nemo_skills/dataset/speed-bench/prepare.py | python3 -`
+    `curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Gym/refs/heads/main/benchmarks/speed-bench/prepare.py | python3 - --format raw --config all`
     """  # noqa: E501
 
-    DOWNLOAD_SCRIPT_URL = "https://raw.githubusercontent.com/NVIDIA-NeMo/Skills/refs/heads/main/nemo_skills/dataset/speed-bench/prepare.py"
+    DOWNLOAD_COMMAND = "curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Gym/refs/heads/main/benchmarks/speed-bench/prepare.py | python3 - --format raw --config all"  # noqa: E501
 
     def __init__(self, **kwargs) -> None:
         self.dataset_subset = kwargs.pop("dataset_subset", "qualitative")
@@ -4642,7 +4692,7 @@ class SpeedBench(CustomDataset):
             raise ValueError(
                 f"dataset_path {self.dataset_path} is not a directory. "
                 f"Please make sure to download the dataset from HuggingFace using "
-                f"`curl -LsSf {self.DOWNLOAD_SCRIPT_URL} | python3 -`"
+                f"`{self.DOWNLOAD_COMMAND}`"
             )
 
         self.data = []
@@ -4658,7 +4708,7 @@ class SpeedBench(CustomDataset):
             raise ValueError(
                 "JSONL file must contain a 'messages' column. "
                 "Please make sure to download the dataset from HuggingFace using "
-                f"`curl -LsSf {self.DOWNLOAD_SCRIPT_URL} | python3 -`"
+                f"`{self.DOWNLOAD_COMMAND}`"
             )
 
         for _, row in jsonl_data.iterrows():

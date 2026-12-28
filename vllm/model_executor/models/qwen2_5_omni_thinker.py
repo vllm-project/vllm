@@ -22,7 +22,7 @@
 # limitations under the License.
 """Inference-only Qwen2.5-Omni model (thinker part)."""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal
 
@@ -34,7 +34,6 @@ from packaging.version import Version
 from transformers import PreTrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
-    Qwen2_5OmniConfig,
     Qwen2_5OmniThinkerConfig,
 )
 from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
@@ -461,7 +460,7 @@ class Qwen2_5OmniThinkerProcessingInfo(
     processor_kwargs_cls: type = Qwen2_5OmniProcessorKwargs
 
     def get_hf_config(self):
-        return self.ctx.get_hf_config(Qwen2_5OmniConfig).thinker_config
+        return self.ctx.get_hf_config(Qwen2_5OmniThinkerConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Qwen2_5OmniProcessor:
         return self.ctx.get_hf_processor(
@@ -471,7 +470,7 @@ class Qwen2_5OmniThinkerProcessingInfo(
 
     def get_feature_extractor(self, **kwargs: object):
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 
@@ -492,6 +491,14 @@ class Qwen2_5OmniThinkerProcessingInfo(
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None, "image": None, "video": None}
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        extra = super().get_extra_profiled_modalities(modalities)
+        if self._get_videos_kwargs().get("use_audio_in_video"):
+            return [modality for modality in extra if modality != "video"]
+        return extra
 
     def _get_videos_kwargs(self) -> dict[str, Any]:
         processor = self.get_hf_processor()
@@ -638,6 +645,9 @@ class Qwen2_5OmniThinkerDummyInputsBuilder(BaseDummyInputsBuilder[_VI]):
 
         target_width, target_height = self.info.get_image_size_with_most_features()
         video_size = self.info.get_video_size_with_most_features()
+        num_frames = self.info.get_num_frames_with_most_features(
+            seq_len, mm_counts.get("video", 0)
+        )
         video_overrides = mm_options.get("video")
         if video_overrides and (video_overrides.width or video_overrides.height):
             video_size = self.info.get_video_frame_size(
@@ -646,6 +656,21 @@ class Qwen2_5OmniThinkerDummyInputsBuilder(BaseDummyInputsBuilder[_VI]):
             )
             video_overrides = VideoDummyOptions(
                 count=video_overrides.count, num_frames=video_overrides.num_frames
+            )
+        elif (
+            self.info.get_num_video_tokens(
+                image_width=video_size.width,
+                image_height=video_size.height,
+                num_frames=num_frames,
+                image_processor=self.info.get_hf_processor().video_processor,
+                mm_kwargs={},
+            )
+            > seq_len
+        ):
+            video_size, num_frames = (
+                self.info.get_video_size_and_frames_with_most_features(
+                    seq_len, mm_counts
+                )
             )
 
         mm_data = {
@@ -663,9 +688,7 @@ class Qwen2_5OmniThinkerDummyInputsBuilder(BaseDummyInputsBuilder[_VI]):
             "video": self._get_dummy_videos(
                 width=video_size.width,
                 height=video_size.height,
-                num_frames=self.info.get_num_frames_with_most_features(
-                    seq_len, mm_counts.get("video", 0)
-                ),
+                num_frames=num_frames,
                 num_videos=mm_counts.get("video", 0),
                 overrides=video_overrides,
             ),
@@ -1283,9 +1306,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.vllm_config = vllm_config
-        thinker_config: Qwen2_5OmniThinkerConfig = (
-            vllm_config.model_config.hf_config.thinker_config
-        )
+        thinker_config: Qwen2_5OmniThinkerConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = thinker_config

@@ -10,9 +10,12 @@ import pytest
 import torch
 
 from vllm import PoolingParams
+from vllm.assets.audio import AudioAsset
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.video import EmbeddingGemma2VideoBackend
+
+from ...utils import check_embeddings_close
 
 MODEL = os.environ.get("EG2_MODEL_PATH")
 needs_model = pytest.mark.skipif(not MODEL, reason="EG2_MODEL_PATH not set")
@@ -142,7 +145,8 @@ def test_embeddinggemma2_embedding_size_matches_native_dim():
 
 
 @needs_model
-def test_mm_recipe(vllm_runner, st_model):
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
+def test_mm_recipe(vllm_runner, st_model, mm_device_do_normalize):
     from PIL import Image
 
     img = Image.new("RGB", (224, 224), color=(255, 0, 0))
@@ -150,7 +154,14 @@ def test_mm_recipe(vllm_runner, st_model):
 
     # SentenceTransformer multimodal encode
     ref = st_model.encode([{"image": img, "text": prompt}], normalize_embeddings=True)
-    with vllm_runner(MODEL, runner="pooling", max_model_len=8192) as vm:
+    with vllm_runner(
+        MODEL,
+        runner="pooling",
+        max_model_len=8192,
+        mm_device_do_normalize=mm_device_do_normalize,
+    ) as vm:
+        mm_config = vm.llm.llm_engine.model_config.multimodal_config
+        assert mm_config.mm_device_do_normalize == mm_device_do_normalize
         out = vm.embed([{"prompt": prompt, "multi_modal_data": {"image": img}}])
     sim = _cos(out, ref).min().item()
     assert sim >= MM_COS, f"Image cosine {sim} < {MM_COS}"
@@ -191,6 +202,26 @@ def test_audio_parity(vllm_runner, st_model):
         )
     sim = _cos(out, ref).min().item()
     assert sim >= MM_COS, f"Audio cosine {sim} < {MM_COS}"
+
+
+@pytest.mark.core_model
+def test_audio_dtype_differs_from_checkpoint(vllm_runner):
+    """Audio works when `dtype` is not the BF16 of the checkpoint's config."""
+    audio = AudioAsset("mary_had_lamb").audio_and_sample_rate
+
+    embeddings = {}
+    for dtype in ("bfloat16", "float32"):
+        with vllm_runner(
+            MODEL, runner="pooling", dtype=dtype, max_model_len=2048
+        ) as vm:
+            embeddings[dtype] = vm.embed(["<|audio|>"], audios=[[audio]])
+
+    check_embeddings_close(
+        embeddings_0_lst=embeddings["bfloat16"],
+        embeddings_1_lst=embeddings["float32"],
+        name_0="bfloat16",
+        name_1="float32",
+    )
 
 
 @needs_model

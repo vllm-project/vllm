@@ -56,7 +56,6 @@ from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size, parallel_state
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
@@ -132,8 +131,6 @@ from .vision import (
     is_vit_use_data_parallel,
     run_dp_sharded_mrope_vision_model,
 )
-
-logger = init_logger(__name__)
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 600
@@ -242,7 +239,7 @@ class Glm4vVisionMLP(nn.Module):
             prefix=f"{prefix}.down_proj",
             disable_tp=use_data_parallel,
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
 
     def forward(self, x: torch.Tensor):
         x, _ = self.gate_up_proj(x)
@@ -486,7 +483,7 @@ class Glm4vPatchMerger(nn.Module):
             prefix=f"{prefix}.down_proj",
             disable_tp=use_data_parallel,
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
         self.extra_activation_func = nn.GELU()
 
     def forward(self, x: torch.Tensor):
@@ -638,7 +635,7 @@ class Glm4vVisionTransformer(nn.Module):
         )
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
@@ -669,7 +666,9 @@ class Glm4vVisionTransformer(nn.Module):
         self.embeddings = Glm4vVisionEmbeddings(vision_config)
 
         self.post_conv_layernorm = RMSNorm(
-            vision_config.hidden_size, eps=vision_config.rms_norm_eps
+            vision_config.hidden_size,
+            eps=vision_config.rms_norm_eps,
+            enforce_enable=True,
         )
         self.downsample = Conv2dLayer(
             in_channels=vision_config.hidden_size,
@@ -678,7 +677,9 @@ class Glm4vVisionTransformer(nn.Module):
             stride=vision_config.spatial_merge_size,
         )
         self.post_layernorm = RMSNorm(
-            vision_config.hidden_size, eps=vision_config.rms_norm_eps
+            vision_config.hidden_size,
+            eps=vision_config.rms_norm_eps,
+            enforce_enable=True,
         )
 
         self.attn_backend = get_vit_attn_backend(
@@ -1093,6 +1094,14 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
         return int(longest_edge)
 
+    def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
+        vision_config = self.get_hf_config().vision_config
+        return max_pixels // (
+            vision_config.temporal_patch_size
+            * vision_config.patch_size**2
+            * vision_config.spatial_merge_size**2
+        )
+
     def get_mm_max_tokens_per_item(
         self,
         seq_len: int,
@@ -1114,18 +1123,14 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
         if mm_counts.get("video", 0) > 0:
             max_pixels = self._get_video_max_pixels()
-
-            vision_config = self.get_hf_config().vision_config
-            temporal_patch_size = vision_config.temporal_patch_size
-            patch_size = vision_config.patch_size
-            merge_size = vision_config.spatial_merge_size
-
-            max_vision_tokens = max_pixels // (
-                temporal_patch_size * patch_size**2 * merge_size**2
+            max_frames = 640
+            temporal_patch_size = self.get_hf_config().vision_config.temporal_patch_size
+            max_vision_tokens = self._get_max_video_vision_tokens(
+                max_pixels, max_frames
             )
 
             # GLMGA supports up to 640 frames (max_frames).
-            max_grid_t = 640 // temporal_patch_size
+            max_grid_t = max_frames // temporal_patch_size
 
             tokenizer = self.get_tokenizer()
             max_ts_tokens = max(
@@ -1778,13 +1783,24 @@ class Glm4vMultiModalProcessor(BaseMultiModalProcessor[Glm4vProcessingInfo]):
             del hf_data["videos"]
             video_grid_thw_lst = []
             pixel_values_videos_lst = []
+            sampled_metadata = []
+
+            def call_video_processor(**kwargs):
+                # Keep sampled metadata after the context resolves user kwargs.
+                # HF checks the flat flag before returning video_metadata.
+                video_kwargs = dict(kwargs.get("videos_kwargs", {}))
+                video_kwargs.pop("return_metadata", None)
+                kwargs["videos_kwargs"] = video_kwargs
+                kwargs["return_metadata"] = True
+                return processor(**kwargs)
+
             for item in videos:
                 video_array, metadata = item
 
                 # don't update mm_kwargs inplace
-                video_mm_kwargs = dict(**hf_kwargs)
-                video_mm_kwargs["do_sample_frames"] = metadata.get(
-                    "do_sample_frames", True
+                video_mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
+                video_mm_kwargs.setdefault(
+                    "do_sample_frames", metadata.get("do_sample_frames", True)
                 )
 
                 video_mm_data = dict()
@@ -1793,30 +1809,18 @@ class Glm4vMultiModalProcessor(BaseMultiModalProcessor[Glm4vProcessingInfo]):
                 video_mm_data["video_metadata"] = [[video_metadata]]
 
                 video_outputs = self.info.ctx.call_hf_processor(
-                    self.info.get_hf_processor(**video_mm_kwargs),
+                    call_video_processor,
                     dict(
                         text="<|begin_of_video|><|video|><|end_of_video|>",
                         **video_mm_data,
                     ),
                     video_mm_kwargs,
                 )
-                sampled_indices = None
-                out_meta = (
-                    video_outputs.get("video_metadata")
-                    if hasattr(video_outputs, "get")
-                    else None
+                out_meta = video_outputs["video_metadata"]
+                sampled = (
+                    out_meta[0][0] if isinstance(out_meta[0], list) else out_meta[0]
                 )
-                if out_meta:
-                    first = (
-                        out_meta[0][0] if isinstance(out_meta[0], list) else out_meta[0]
-                    )
-                    sampled_indices = getattr(first, "frames_indices", None)
-                if sampled_indices is None:
-                    sampled_indices = getattr(video_metadata, "frames_indices", None)
-                if sampled_indices is not None and isinstance(metadata, dict):
-                    if hasattr(sampled_indices, "tolist"):
-                        sampled_indices = sampled_indices.tolist()
-                    metadata["frames_indices"] = [int(idx) for idx in sampled_indices]
+                sampled_metadata.append(sampled)
                 video_grid_thw_lst.append(video_outputs["video_grid_thw"])
                 pixel_values_videos_lst.append(video_outputs["pixel_values_videos"])
             video_outputs = dict(
@@ -1824,11 +1828,16 @@ class Glm4vMultiModalProcessor(BaseMultiModalProcessor[Glm4vProcessingInfo]):
                 video_grid_thw=torch.cat(video_grid_thw_lst),
             )
 
+            metadata_overrides = self._sampled_frame_metadata_overrides(
+                mm_items, sampled_metadata
+            )
+
             # Videos were processed above, so drop their placeholders from the text.
             mm_counts = {**mm_items.get_all_counts(), "video": 0}
             prompt_text = self._get_hf_mm_text(mm_counts)
         else:
             video_outputs = dict()
+            metadata_overrides = None
 
         if hf_data:
             processed_data = self.info.ctx.call_hf_processor(
@@ -1845,6 +1854,7 @@ class Glm4vMultiModalProcessor(BaseMultiModalProcessor[Glm4vProcessingInfo]):
                 hf_data, hf_kwargs, passthrough_data, processed_data
             ),
             mm_items,
+            metadata_overrides=metadata_overrides,
         )
 
     def _with_video_timestamps(

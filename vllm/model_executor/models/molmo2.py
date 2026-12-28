@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from functools import partial
+from functools import cached_property, lru_cache, partial
 from itertools import islice
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import torch
@@ -23,6 +23,7 @@ from transformers.image_utils import ImageInput
 from transformers.video_utils import VideoMetadata
 from typing_extensions import TypedDict
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
@@ -33,6 +34,7 @@ from vllm.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import MulAndSilu, SiluAndMul, get_act_fn
@@ -60,6 +62,7 @@ from vllm.multimodal.inputs import (
     VideoItem,
 )
 from vllm.multimodal.parse import (
+    ImageProcessorItems,
     ImageSize,
     MultiModalDataItems,
     MultiModalDataParser,
@@ -71,6 +74,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.dummy_inputs import BaseDummyInputsBuilder
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import round_down
@@ -78,6 +82,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -93,6 +98,14 @@ from .utils import (
     maybe_prefix,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
+
 logger = init_logger(__name__)
 
 
@@ -100,7 +113,6 @@ logger = init_logger(__name__)
 # because the preprocessor relies on them.
 IMAGE_PROMPT = "<|image|>"
 VIDEO_PROMPT = "<|video|>"
-_MAX_VIDEO_FPS = 8
 
 
 class Molmo2ImageInputs(TensorSchema):
@@ -743,6 +755,19 @@ def _prepare_molmo2_pooling(
     )
 
 
+def _flatten_ints(value: Any) -> list[int]:
+    if isinstance(value, torch.Tensor):
+        return [int(v) for v in value.reshape(-1)]
+    return [int(v) for v in value]
+
+
+def _cumsum(counts: list[int]) -> list[int]:
+    out = [0]
+    for n in counts:
+        out.append(out[-1] + n)
+    return out
+
+
 class Molmo2VisionBackbone(nn.Module, SupportsQuant):
     packed_modules_mapping = {
         "merged_qkv": ["wq", "wk", "wv"],  # vision backbone
@@ -841,6 +866,8 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         self,
         images: torch.Tensor,
         token_pooling: torch.Tensor,
+        *,
+        filter_valid: bool = True,
     ) -> torch.Tensor:
         # image_features shape:
         # (batch_size, num_crops(=num_image), num_patch, nximage_emb_dim)
@@ -855,6 +882,10 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
         )
         attn_mask = valid if self.adapter_config.pooling_attention_mask else None
 
+        if not filter_valid and attn_mask is not None:
+            # Graph padding must not create fully masked attention rows.
+            attn_mask = attn_mask | ~valid_token.reshape(-1, 1, 1, 1)
+
         pooled_features = self.image_pooling_2d(query, to_pool, attn_mask=attn_mask)
         pooled_features = pooled_features.reshape(
             [batch_size, -1, pooled_features.shape[-1]]
@@ -862,9 +893,11 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
 
         # MLP layer to map the feature.
         pooled_features = self.image_projector(pooled_features)
-        return pooled_features.view(-1, pooled_features.shape[-1])[
-            valid_token.flatten()
-        ]
+        flat_features = pooled_features.view(-1, pooled_features.shape[-1])
+        if filter_valid:
+            return flat_features[valid_token.flatten()]
+        # CUDA graph path: keep a static row count, zeroing invalid rows.
+        return flat_features * valid_token.reshape(-1, 1).to(flat_features.dtype)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -912,6 +945,7 @@ class Molmo2Attention(nn.Module):
             self.total_num_kv_heads,
             bias=config.qkv_bias,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "qkv_proj"),
         )
 
         self.tp_rank: int | None = None
@@ -963,6 +997,7 @@ class Molmo2Attention(nn.Module):
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "o_proj"),
         )
 
     def _apply_qk_norm(
@@ -1029,6 +1064,7 @@ class LanguageModelMLP(nn.Module):
         intermediate_size: int,
         hidden_act: str,
         quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
 
@@ -1037,6 +1073,7 @@ class LanguageModelMLP(nn.Module):
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "up_gate_proj"),
         )
         # Activation function.
         assert hidden_act == "silu"
@@ -1047,6 +1084,7 @@ class LanguageModelMLP(nn.Module):
             input_dim,
             bias=False,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "down_proj"),
         )
 
     def forward(
@@ -1084,6 +1122,7 @@ class Molmo2DecoderLayer(nn.Module):
             config.intermediate_size,
             config.hidden_act,
             quant_config,
+            prefix=maybe_prefix(prefix, "mlp"),
         )
 
         # LayerNorm
@@ -1171,6 +1210,7 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
             self.embedding_size,
             text_config.hidden_size,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         decoder_layer = (
@@ -1187,7 +1227,7 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
                 quant_config=quant_config,
                 prefix=prefix,
             ),
-            prefix=f"{prefix}.layers",
+            prefix=maybe_prefix(prefix, "layers"),
         )
 
         self.norm = RMSNorm(text_config.hidden_size, eps=text_config.layer_norm_eps)
@@ -1267,6 +1307,23 @@ def get_candidate_tilings(max_num: int) -> list[tuple[int, int]]:
         if i * j <= max_num
     ]
     return sorted(tilings, key=lambda x: (x[0] * x[1], x[0]))
+
+
+@lru_cache(maxsize=8)
+def _min_tokens_by_crop_count(
+    tilings: tuple[tuple[int, int], ...], max_batch_size: int
+) -> np.ndarray:
+    """Minimum span tokens for each total crop count, including overviews."""
+    max_crops = max(crops for crops, _ in tilings)
+    costs = np.full(max_batch_size * max_crops + 1, np.inf)
+    costs[0] = 0
+    for i in range(max_batch_size):
+        # Read only the previous batch so each step adds at most one image.
+        prev = costs[: i * max_crops + 1].copy()
+        for crops, tokens in tilings:
+            dst = costs[crops : crops + len(prev)]
+            np.minimum(dst, prev + tokens, out=dst)
+    return costs
 
 
 def select_tiling(
@@ -1448,106 +1505,6 @@ def build_flat_video_bool_length(
     return flat, lengths
 
 
-def get_candidate_target_fps(
-    video_fps: int | float,
-    sampling_fps: int | float,
-    max_fps: int | float = _MAX_VIDEO_FPS,
-) -> list[float]:
-    """Return the subset of `video_fps` factors that remain multiples
-    of `sampling_fps`.
-
-    Examples:
-        >>> get_candidate_target_fps(video_fps=6, sampling_fps=2)
-        [2, 6]
-        >>> get_candidate_target_fps(video_fps=5, sampling_fps=1)
-        [1, 5]
-        >>> get_candidate_target_fps(video_fps=2, sampling_fps=2)
-        [2]
-        >>> get_candidate_target_fps(video_fps=5, sampling_fps=2)
-        Traceback (most recent call last):
-            ...
-        ValueError: sampling_fps=2 must divide video_fps=5 to produce
-            consistent frame steps.
-
-    """
-    video_fps = int(video_fps)
-    sampling_fps = int(sampling_fps)
-    max_fps = int(max_fps)
-
-    if sampling_fps is None:
-        raise ValueError("sampling_fps must be provided")
-    if video_fps <= 0 or sampling_fps <= 0:
-        raise ValueError(
-            "video_fps and sampling_fps must be positive "
-            f"(got {video_fps}, {sampling_fps})"
-        )
-    if video_fps % sampling_fps != 0:
-        raise ValueError(
-            f"sampling_fps={sampling_fps} must divide video_fps={video_fps}."
-        )
-
-    candidates = []
-    for candidate in range(sampling_fps, video_fps + 1, sampling_fps):
-        if candidate > max_fps:
-            break
-        if video_fps % candidate == 0:
-            candidates.append(float(candidate))
-
-    return candidates
-
-
-def get_target_fps(
-    video_fps: float,
-    max_frames: int,
-    total_frames: int,
-    frame_sample_mode: str,
-    candidate_target_fps: list[float],
-) -> float | None:
-    """Get the target fps that best spans the video and has the most frames sampled."""
-    num_frames_sampled = 0
-    selected_target_fps = None
-    for target_fps in candidate_target_fps:
-        step_size = max(int(video_fps / target_fps), 1)
-        num_frames_sampled_at_fps = int(total_frames / step_size)
-        if num_frames_sampled == 0:
-            if (
-                "uniform" in frame_sample_mode
-                and num_frames_sampled_at_fps > max_frames
-            ):
-                break
-            selected_target_fps = target_fps
-            num_frames_sampled = num_frames_sampled_at_fps
-
-        else:
-            # the candidate sampling fps increases so frame count can't decrease
-            assert num_frames_sampled <= num_frames_sampled_at_fps
-            if num_frames_sampled_at_fps > max_frames:
-                # choose the sampling fps that spans the video
-                continue
-
-            elif num_frames_sampled_at_fps > num_frames_sampled:
-                # both are less than max_frames; choose the one with higher
-                # density of frames sampled
-                selected_target_fps = target_fps
-                num_frames_sampled = num_frames_sampled_at_fps
-    return selected_target_fps
-
-
-def get_frame_times_and_chosen_fps(
-    selected_target_fps, total_frames, max_frames, video_fps
-):
-    if selected_target_fps is None:
-        frame_indices = np.linspace(
-            0, total_frames, max_frames, endpoint=False, dtype=int
-        )
-    else:
-        step_size = max(int(video_fps / selected_target_fps), 1)
-        frame_indices = np.arange(0, total_frames, step_size)
-    if len(frame_indices) > max_frames:
-        frame_indices = frame_indices[:max_frames]
-    return selected_target_fps, frame_indices
-
-
 class Molmo2ProcessingInfo(BaseProcessingInfo):
     def get_data_parser(self):
         return MultiModalDataParser(
@@ -1667,7 +1624,8 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         extra = 2 + resize_nrows * (resize_ncols + int(processor.video_use_col_tokens))
         return num_frames * extra
 
-    def get_image_size_with_most_features(self) -> ImageSize:
+    def iter_image_tilings(self) -> Iterable[tuple[ImageSize, int, int]]:
+        """Yield image size, crop count (including overview), and span tokens."""
         processor = self.get_hf_processor()
         image_processor = processor.image_processor
 
@@ -1680,8 +1638,6 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         crop_window_size = crop_window_patches * base_image_input_d
 
         tilings = get_candidate_tilings(image_processor.max_crops)
-        largest_feature_size, largest_feature_pinpoint = 0, None
-
         for hr, wr in tilings:
             height = hr * crop_window_size + total_margin_pixels
             width = wr * crop_window_size + total_margin_pixels
@@ -1691,14 +1647,13 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
                 image_width=width,
                 processor=processor,
             )
-            if feat_size > largest_feature_size:
-                largest_feature_size = feat_size
-                largest_feature_pinpoint = ImageSize(width=width, height=height)
+            yield ImageSize(width=width, height=height), 1 + hr * wr, int(feat_size)
 
-        if largest_feature_size == 0 or largest_feature_pinpoint is None:
+    def get_image_size_with_most_features(self) -> ImageSize:
+        largest = max(self.iter_image_tilings(), key=lambda t: t[2], default=None)
+        if largest is None or not largest[2]:
             raise ValueError("Cannot have a largest feature size of 0!")
-
-        return largest_feature_pinpoint
+        return largest[0]
 
     def _get_max_video_frames(
         self,
@@ -1727,104 +1682,6 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
             num_frames,
         )
         return max(max_frames_per_video, 1)
-
-    def _sample_frames(
-        self,
-        total_num_frames: int,
-        video_fps: float,
-        duration: float,
-        frame_sample_mode: str,
-        num_frames: int,
-        max_fps: int,
-        sampling_fps: int,
-    ) -> np.ndarray:
-        if frame_sample_mode == "uniform_last_frame" and max_fps is not None:
-            if total_num_frames <= 2:
-                indices = np.arange(total_num_frames).astype(int)
-            elif duration > (num_frames - 1) / max_fps:  # -1 to include the last frame
-                # uniform fallback
-                indices = np.linspace(
-                    0,
-                    total_num_frames - 1,
-                    num=min(num_frames, total_num_frames),
-                    endpoint=True,
-                ).astype(int)
-            else:
-                float_indices = np.arange(
-                    0.0,
-                    stop=total_num_frames - 1,
-                    step=float(video_fps / max_fps),
-                )
-                if np.round(float_indices[-1]) != total_num_frames - 1:
-                    float_indices = np.concatenate(
-                        [float_indices, [total_num_frames - 1]], axis=0
-                    )
-                indices = np.round(float_indices).astype(int)
-                assert indices[-1] < total_num_frames
-                assert len(float_indices) <= num_frames
-        elif frame_sample_mode == "uniform_last_frame":
-            indices = np.linspace(
-                0,
-                total_num_frames - 1,
-                num=min(num_frames, total_num_frames),
-                endpoint=True,
-            ).astype(int)
-        elif frame_sample_mode == "fps":
-            candidate_target_fps = get_candidate_target_fps(video_fps, sampling_fps)
-            selected_target_fps = get_target_fps(
-                video_fps,
-                num_frames,
-                total_num_frames,
-                frame_sample_mode,
-                candidate_target_fps,
-            )
-            _, indices = get_frame_times_and_chosen_fps(
-                selected_target_fps,
-                total_num_frames,
-                num_frames,
-                video_fps,
-            )
-        else:
-            raise NotImplementedError(frame_sample_mode)
-
-        return indices
-
-    def _get_video_second_idx(
-        self,
-        metadata: dict[str, Any],
-        do_sample_frames: bool | None = None,
-    ) -> list[float]:
-        processor = self.get_hf_processor()
-        video_processor = processor.video_processor
-
-        # metadata["fps"] refers to the true fps of the input video.
-        video_fps = metadata["fps"]
-        frames_indices = metadata.get("frames_indices")
-        if do_sample_frames is None:
-            do_sample_frames = metadata.get("do_sample_frames", False)
-
-        if do_sample_frames:
-            # Frame-based sampling is applied in HF video processor
-            total_num_frames = metadata["total_num_frames"]
-            duration = total_num_frames / video_fps
-            frame_sample_mode = video_processor.frame_sample_mode
-            num_frames = video_processor.num_frames
-            max_fps = video_processor.max_fps
-            sampling_fps = video_processor.sampling_fps
-            frames_indices = self._sample_frames(
-                total_num_frames,
-                video_fps,
-                duration,
-                frame_sample_mode,
-                num_frames,
-                max_fps,
-                sampling_fps,
-            )
-        else:
-            # Time-based sampling is done in vllm molmo2 video loader or molmo_utils
-            assert frames_indices is not None
-        timestamps = [frame_idx / video_fps for frame_idx in frames_indices]
-        return timestamps
 
 
 class Molmo2DummyInputsBuilder(BaseDummyInputsBuilder[Molmo2ProcessingInfo]):
@@ -1975,6 +1832,55 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
         hf_config = self.info.get_hf_config()
         hf_processor = self.info.get_hf_processor(**hf_kwargs)
 
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if (images := hf_data.get("images")) and limit > 0 and not is_profiling_media():
+            assert isinstance(images, Sequence)
+            image_processor = hf_processor.image_processor
+            resolved_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
+            image_kwargs = resolved_kwargs.get("images_kwargs", {})
+            if not isinstance(image_kwargs, Mapping):
+                raise ValueError("images_kwargs must be a mapping.")
+
+            def image_option(name: str) -> Any:
+                return (
+                    image_kwargs.get(name)
+                    or resolved_kwargs.get(name)
+                    or getattr(image_processor, name)
+                )
+
+            size = image_kwargs.get("size", resolved_kwargs.get("size"))
+            if size is None:
+                size = image_processor.size
+            if not isinstance(size, Mapping) or not {"height", "width"} <= size.keys():
+                raise ValueError("Image size must contain 'height' and 'width' keys.")
+            crop_height, crop_width = size["height"], size["width"]
+            crop_pixels = crop_height * crop_width
+            max_crops = image_option("max_crops")
+            overlap_margins = image_option("overlap_margins")
+            patch_size = image_option("patch_size")
+            margin = patch_size * sum(overlap_margins)
+            crop_window = crop_height - margin
+            output_pixels = 0
+            image_items = ImageProcessorItems(images)
+            for image_idx in range(len(images)):
+                image_width, image_height = image_items.get_image_size(image_idx)
+                tiling_h, tiling_w = select_tiling(
+                    height=image_height - margin,
+                    width=image_width - margin,
+                    patch_size=crop_window,
+                    max_num_patches=max_crops,
+                )
+                output_pixels += (1 + int(tiling_h * tiling_w)) * crop_pixels
+
+            bytes_per_channel = max(4, torch.get_default_dtype().itemsize)
+            # The image processor retains individual crops while concatenating them.
+            if 2 * output_pixels * 3 * bytes_per_channel > limit:
+                raise VLLMValidationError(
+                    "Image preprocessing exceeds "
+                    f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                    parameter="image",
+                )
+
         def patched_call(text=None, images=None, videos=None, **kwargs) -> BatchFeature:
             res = hf_processor(text=text, images=images, videos=videos, **kwargs)
 
@@ -1998,6 +1904,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
             video_num_patches_lst = []
             video_tokens_lst = []
             num_video_tokens_lst = []
+            video_prompt_ids = []
 
             for item in videos:
                 assert isinstance(item, tuple) and len(item) == 2
@@ -2013,7 +1920,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 # NOTE: a copy of hf_kwargs is created to update
                 # do_sample_frames, otherwise mm_hash for the object will be
                 # incorrect.
-                video_mm_kwargs = dict(**hf_kwargs)
+                video_mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
                 if "do_sample_frames" not in video_mm_kwargs:
                     # molmo_utils already has "do_sample_frames" in
                     # hf_kwargs, don't overwrite it.
@@ -2039,6 +1946,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 if input_ids[0, 0] == bos_token_id:
                     input_ids = input_ids[:, 1:]
 
+                video_prompt_ids.append(input_ids[0])
                 video_string = tokenizer.batch_decode(input_ids)[0]
                 prompt_text = prompt_text.replace(VIDEO_PROMPT, video_string, 1)
 
@@ -2075,6 +1983,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 video_num_patches=torch.cat(video_num_patches_lst),
                 video_tokens=torch.cat(video_tokens_lst),
                 num_video_tokens=torch.cat(num_video_tokens_lst),
+                video_prompt_ids=video_prompt_ids,
             )
         else:
             all_video_outputs = dict()
@@ -2164,6 +2073,7 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 "video", num_video_tokens
             ),
             num_video_tokens=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
+            video_prompt_ids=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         )
 
     def _get_prompt_updates(
@@ -2194,13 +2104,9 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
         ]
 
         processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
-        video_use_col_tokens = processor.video_use_col_tokens
-        use_frame_special_tokens = processor.use_frame_special_tokens
 
         tokenizer = processor.tokenizer
         vocab = tokenizer.get_vocab()
-
-        video_processor = processor.video_processor
 
         def get_image_replacement_molmo2(item_idx: int):
             image_tokens = out_mm_kwargs["image"][item_idx]["image_tokens"].data
@@ -2210,40 +2116,9 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
             )
 
         def get_video_replacement_molmo2(item_idx: int):
-            video, metadata = mm_items["video"][item_idx]
-            do_sample_frames = hf_processor_mm_kwargs.get("do_sample_frames")
-            assert do_sample_frames is None or isinstance(do_sample_frames, bool)
-
-            timestamps = self.info._get_video_second_idx(metadata, do_sample_frames)
-            ncols, nrows = self.info.get_base_grid_size(video_processor)
-
-            if use_frame_special_tokens:
-                start_id = frame_start_id
-                end_id = frame_end_id
-            else:
-                start_id = img_start_id
-                end_id = img_end_id
-
-            img_token_ids = []
-
-            for frame_idx, frame_time in enumerate(timestamps):
-                prev_space = " " if frame_idx > 0 else ""
-                frame_prefix = (
-                    prev_space + f"{frame_time:.1f} "
-                )  # explicit whitespace before/after image tokens
-
-                img_token_ids += tokenizer.encode(
-                    frame_prefix,
-                    add_special_tokens=False,
-                )
-
-                joint_row = [img_patch_id] * ncols + [img_col_id] * int(
-                    video_use_col_tokens
-                )
-                joint = [start_id] + nrows * joint_row + [end_id]
-                img_token_ids += joint
-
-            return PromptUpdateDetails.select_token_ids(img_token_ids, emb_tok_ids)
+            token_ids = out_mm_kwargs["video"][item_idx]["video_prompt_ids"].data
+            assert isinstance(token_ids, torch.Tensor)
+            return PromptUpdateDetails.select_token_ids(token_ids.tolist(), emb_tok_ids)
 
         return [
             PromptReplacement(
@@ -2265,7 +2140,12 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
     dummy_inputs=Molmo2DummyInputsBuilder,
 )
 class Molmo2ForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsQuant
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsLoRA,
+    SupportsQuant,
+    SupportsEncoderCudaGraph,
 ):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -2319,6 +2199,7 @@ class Molmo2ForConditionalGeneration(
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = config
+        self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
 
         kwargs = {}
@@ -2356,6 +2237,7 @@ class Molmo2ForConditionalGeneration(
             hf_text_config.vocab_size,
             hf_text_config.hidden_size,
             quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(hf_text_config.vocab_size)
 
@@ -2488,8 +2370,12 @@ class Molmo2ForConditionalGeneration(
             image_features_list, image_tokens_list
         ):
             out_features = self.get_language_model().embed_input_ids(image_tokens_i)
-            is_image_patch = image_tokens_i == self.img_patch_id
-            out_features[is_image_patch] = image_features_i
+            patch_indices = (image_tokens_i == self.img_patch_id).nonzero(
+                as_tuple=True
+            )[0]
+            out_features.index_add_(
+                0, patch_indices, image_features_i.to(out_features.dtype)
+            )
             out.append(out_features)
         return tuple(out)
 
@@ -2518,8 +2404,12 @@ class Molmo2ForConditionalGeneration(
             image_features_list, video_tokens_list
         ):
             out_features = self.get_language_model().embed_input_ids(video_tokens_i)
-            is_image_patch = video_tokens_i == self.img_patch_id
-            out_features[is_image_patch] = image_features_i
+            patch_indices = (video_tokens_i == self.img_patch_id).nonzero(
+                as_tuple=True
+            )[0]
+            out_features.index_add_(
+                0, patch_indices, image_features_i.to(out_features.dtype)
+            )
             out.append(out_features)
         return tuple(out)
 
@@ -2543,6 +2433,204 @@ class Molmo2ForConditionalGeneration(
                 multimodal_embeddings += video_embeddings
 
         return multimodal_embeddings
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        # Dynamic FP8 scales mutate state across calls; keep the eager path.
+        has_dynamic_fp8 = any(
+            getattr(m, "_fp8_dynamic_scale", False)
+            for m in self.vision_backbone.modules()
+        )
+        modalities = [] if has_dynamic_fp8 else ["image"]
+
+        def _pad_token_pooling(dst: torch.Tensor, src: torch.Tensor) -> None:
+            dst.fill_(-1)
+            dst[: src.shape[0]].copy_(src)
+
+        if hasattr(self.config, "text_config"):
+            out_hidden_size = self.config.text_config.hidden_size
+        else:
+            out_hidden_size = self.config.llm_config.hidden_size
+
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=[
+                "pixel_values",
+                "token_pooling",
+                "image_tokens",
+                "patch_positions",
+            ],
+            padding_logics={"token_pooling": _pad_token_pooling},
+            out_hidden_size=out_hidden_size,
+        )
+
+    @cached_property
+    def _encoder_tilings(self) -> tuple[tuple[int, int], ...]:
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, Molmo2ProcessingInfo)
+        return tuple((crops, tokens) for _, crops, tokens in info.iter_image_tilings())
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        min_budget = min(tokens for _, tokens in self._encoder_tilings)
+        _, max_budget = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(min_budget, max_budget), max_budget
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list["EncoderItemSpec"]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        num_crops = _flatten_ints(mm_kwargs["image_num_crops"])
+        num_tokens = _flatten_ints(mm_kwargs["num_image_tokens"])
+        patches_per_crop = mm_kwargs["pixel_values"].shape[1]
+        return [
+            EncoderItemSpec(
+                input_size=crops * patches_per_crop,
+                output_tokens=tokens,
+            )
+            for crops, tokens in zip(num_crops, num_tokens)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        token_pooling = mm_kwargs["image_token_pooling"]
+        image_tokens = mm_kwargs["image_tokens"]
+        num_crops = _flatten_ints(mm_kwargs["image_num_crops"])
+        num_pooled = _flatten_ints(mm_kwargs["image_num_pooled_patches"])
+        num_tokens = _flatten_ints(mm_kwargs["num_image_tokens"])
+        patches_per_crop = pixel_values.shape[1]
+
+        cum_crops = _cumsum(num_crops)
+        cum_pooled = _cumsum(num_pooled)
+        cum_tokens = _cumsum(num_tokens)
+
+        new_pixel_values = []
+        new_token_pooling = []
+        new_image_tokens = []
+        new_cum_patches = 0
+        for i in indices:
+            new_pixel_values.append(pixel_values[cum_crops[i] : cum_crops[i + 1]])
+            rows = token_pooling[cum_pooled[i] : cum_pooled[i + 1]]
+            # token_pooling indices are local to each image; rebase them onto
+            # the concatenated crops of the selected items.
+            new_token_pooling.append(
+                torch.where(rows >= 0, rows + new_cum_patches, rows)
+            )
+            new_image_tokens.append(image_tokens[cum_tokens[i] : cum_tokens[i + 1]])
+            new_cum_patches += (cum_crops[i + 1] - cum_crops[i]) * patches_per_crop
+
+        def _cat(tensors: list[torch.Tensor], like: torch.Tensor) -> torch.Tensor:
+            return torch.cat(tensors) if tensors else like[:0]
+
+        return {
+            "pixel_values": _cat(new_pixel_values, pixel_values),
+            "image_token_pooling": _cat(new_token_pooling, token_pooling),
+            "image_tokens": _cat(new_image_tokens, image_tokens),
+            "image_num_crops": torch.tensor([num_crops[i] for i in indices]),
+            "image_num_pooled_patches": torch.tensor([num_pooled[i] for i in indices]),
+            "num_image_tokens": torch.tensor([num_tokens[i] for i in indices]),
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        vit_config = self.vision_backbone.vit_config
+        patch_h, patch_w = vit_config.image_num_patch
+        pixel_dim = vit_config.image_patch_size**2 * 3
+        costs = _min_tokens_by_crop_count(self._encoder_tilings, max_batch_size)
+        # Explicit budgets below the smallest image still need a nonempty buffer.
+        max_crops = max(1, int(np.flatnonzero(costs <= token_budget)[-1]))
+
+        values = {
+            "pixel_values": torch.zeros(
+                max_crops,
+                patch_h * patch_w,
+                pixel_dim,
+                device=device,
+                dtype=dtype,
+            ),
+            "token_pooling": torch.full(
+                # 2x2 pooling window -> 4 indices per pooled token.
+                (token_budget, 4),
+                -1,
+                device=device,
+                dtype=torch.int64,
+            ),
+            "image_tokens": torch.zeros(token_budget, device=device, dtype=torch.int64),
+            "patch_positions": torch.zeros(
+                token_budget, device=device, dtype=torch.int64
+            ),
+        }
+        return EncoderCudaGraphCaptureInputs(values=values)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        device = self.vision_backbone.device
+        pixel_values = mm_kwargs["pixel_values"].to(device, non_blocking=True)
+        token_pooling = mm_kwargs["image_token_pooling"].to(device, non_blocking=True)
+        image_tokens = mm_kwargs["image_tokens"].to(device, non_blocking=True)
+        # Each unpadded pooling row corresponds to one patch token.
+        patch_positions = torch.nonzero_static(
+            image_tokens == self.img_patch_id, size=token_pooling.shape[0]
+        ).flatten()
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "pixel_values": pixel_values,
+                "token_pooling": token_pooling,
+                "image_tokens": image_tokens,
+                "patch_positions": patch_positions,
+            }
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        features = self.vision_backbone(
+            images=values["pixel_values"].unsqueeze(0),
+            token_pooling=values["token_pooling"].unsqueeze(0),
+            filter_valid=False,
+        )
+        embeds = self.get_language_model().embed_input_ids(values["image_tokens"])
+        return embeds.index_add(0, values["patch_positions"], features.to(embeds.dtype))
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        buffers = self.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, len(mm_kwargs["num_image_tokens"]), 0, path=path
+        )
+        return self.encoder_cudagraph_forward(buffers.values, path=path)
 
     def embed_input_ids(
         self,

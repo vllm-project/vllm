@@ -2,26 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from tests.utils import multi_gpu_marks, multi_gpu_only
 from vllm import LLM, SamplingParams
 from vllm.config import CompilationConfig
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
 from vllm.platforms import current_platform
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.reader import Counter, Metric
 
-DEEPSEEK_MTP_MAIN_RANDOM = "vllm-project/deepseek_mtp_main_random"
-DEEPSEEK_MTP_DRAFT_RANDOM = "vllm-project/deepseek_mtp_draft_random"
+from .utils import compute_acceptance_len
+
+DEEPSEEK_MTP_MAIN_RANDOM = "vllm/deepseek_mtp_main_random"
+DEEPSEEK_MTP_DRAFT_RANDOM = "vllm/deepseek_mtp_draft_random"
 QWEN3_NEXT = "Qwen/Qwen3-Next-80B-A3B-Instruct"
+MIMO = "XiaomiMiMo/MiMo-7B-Base"
 
 PROMPT = "The capital of France is"
 MAX_TOKENS = 8
@@ -295,3 +303,56 @@ def test_mtp_drafter_runs_as_one_pp_stage(vllm_runner):
     ) as runner:
         _generate_token_ids_inline(runner.llm)
         assert _spec_decode_num_drafts(runner.llm.get_metrics()) > 0
+
+
+def _mtp_only_draft(model: str, path: Path) -> str:
+    """Copy of `model` that keeps only the MTP layers' weights, as in a draft-only
+    checkpoint: it has no input embedding of its own."""
+    src = Path(download_weights_from_hf(model, None, allow_patterns=["*"]))
+    index = src / "model.safetensors.index.json"
+    tensors = {}
+    for name, shard in json.loads(index.read_text())["weight_map"].items():
+        if ".mtp_layers." in name:
+            with safe_open(src / shard, framework="pt") as f:
+                tensors[name] = f.get_tensor(name)
+    save_file(tensors, path / "model.safetensors", metadata={"format": "pt"})
+    for file in src.iterdir():
+        if file.suffix != ".safetensors" and file != index:
+            (path / file.name).symlink_to(file)
+    return str(path)
+
+
+@multi_gpu_only(num_gpus=2)
+def test_mtp_only_draft_shares_target_embedding_under_pp(tmp_path: Path, vllm_runner):
+    """Under PP the drafter runs on the last stage, where the target must build
+    its input embedding for the drafter to share. MiMo's embedding is not tied
+    to its LM head, so the target builds it only for the drafter."""
+    draft = _mtp_only_draft(MIMO, tmp_path)
+    prompts = [
+        f"{template} {topic}"
+        for topic in ("the ocean", "a robot", "Rome", "volcanoes")
+        for template in ("Write a story about", "List five facts about")
+    ]
+    acceptance_len = {}
+    for pp_size in (1, 2):
+        with vllm_runner(
+            MIMO,
+            trust_remote_code=True,
+            pipeline_parallel_size=pp_size,
+            distributed_executor_backend="mp",
+            speculative_config={
+                "method": "mtp",
+                "model": draft,
+                "num_speculative_tokens": 1,
+            },
+            max_model_len=MAX_MODEL_LEN,
+            gpu_memory_utilization=GPU_MEM_UTIL,
+            enforce_eager=True,
+            disable_log_stats=False,
+        ) as runner:
+            runner.llm.generate(
+                prompts, SamplingParams(temperature=0.0, max_tokens=64, ignore_eos=True)
+            )
+            acceptance_len[pp_size] = compute_acceptance_len(runner.llm.get_metrics())
+    print(f"\nacceptance length: {acceptance_len}")
+    assert acceptance_len[2] >= 0.9 * acceptance_len[1], acceptance_len

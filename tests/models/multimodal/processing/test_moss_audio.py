@@ -54,6 +54,7 @@ class _MMConfig:
     enable_mm_embeds = False
     mm_processor_cache_gb = 1
     mm_hasher_algorithm = "blake3"
+    limit_per_prompt: dict[str, int] = {}
 
     def merge_mm_processor_kwargs(self, kwargs):
         return dict(kwargs)
@@ -68,6 +69,7 @@ class _ModelConfig:
         self.model = "OpenMOSS-Team/MOSS-Audio-4B-Instruct"
         self.revision = None
         self.max_model_len = 4096
+        self.runner_type = "generate"
         self.encoder_config = {}
         self.dtype = torch.float32
         self.hf_config = MossAudioConfig(language_config=Qwen3Config())

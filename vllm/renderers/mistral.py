@@ -3,18 +3,25 @@
 
 from typing import Any
 
+from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+
 from vllm.config import VllmConfig
+from vllm.inputs import TokensPrompt
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.utils.async_utils import make_async
 
-from .base import BaseRenderer
+from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .hf import (
+    BaseHfRenderer,
+    _get_detokenization_tokens,
+    detokenize_prompt,
+    detokenize_prompt_async,
+)
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
@@ -61,7 +68,9 @@ def _get_chat_template_kwargs(params: ChatParams) -> dict[str, Any]:
     return kwargs
 
 
-class MistralRenderer(BaseRenderer[MistralTokenizer]):
+class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
+    _server_owned_chat_template_kwargs = SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+
     def __init__(
         self,
         config: VllmConfig,
@@ -73,18 +82,44 @@ class MistralRenderer(BaseRenderer[MistralTokenizer]):
             safe_apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # Standalone derender skips Mistral Common's assistant prefix validation.
+        return (
+            params.continue_final_message
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
+
+    def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
+        tokenizer = self.get_tokenizer()
+        if not tokenizer.is_tekken and "prompt_special_tokens_mask" in prompt:
+            # SentencePiece KEEP returns pieces; decode text prompts natively.
+            prompt["prompt"] = tokenizer.tokenizer.decode(
+                _get_detokenization_tokens(prompt), SpecialTokenPolicy.IGNORE
+            )
+            return prompt
+        return detokenize_prompt(tokenizer, prompt)
+
+    async def _detokenize_prompt_async(self, prompt: TokensPrompt) -> TokensPrompt:
+        tokenizer = self.get_tokenizer()
+        if not tokenizer.is_tekken and "prompt_special_tokens_mask" in prompt:
+            decode = make_async(tokenizer.tokenizer.decode, executor=self._executor)
+            prompt["prompt"] = await decode(
+                _get_detokenization_tokens(prompt), SpecialTokenPolicy.IGNORE
+            )
+            return prompt
+        return await detokenize_prompt_async(self._async_tokenizer_decode, prompt)
+
     def render_messages(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
 
         prompt_raw = safe_apply_chat_template(
@@ -105,12 +140,8 @@ class MistralRenderer(BaseRenderer[MistralTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
 
         prompt_raw = await self._apply_chat_template_async(

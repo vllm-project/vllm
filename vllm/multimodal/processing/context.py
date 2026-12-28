@@ -1,23 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, get_type_hints, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_type_hints, overload
 
+import numpy as np
 import torch
+from huggingface_hub.errors import StrictDataclassError
+from PIL import Image as PILImage
 from typing_extensions import TypeVar
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
     EmbeddingItems,
+    ImageProcessorItems,
     MultiModalDataItems,
     MultiModalDataParser,
+    VideoProcessorItems,
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.processor import cached_processor_from_config
@@ -41,6 +48,71 @@ else:
     TokenizeParams = object
 
 logger = init_logger(__name__)
+
+_profiling_media: ContextVar[bool] = ContextVar("_profiling_media", default=False)
+
+
+@contextmanager
+def profiling_media() -> Generator[None]:
+    """Exclude internally generated profiling inputs from request limits."""
+    token = _profiling_media.set(True)
+    try:
+        yield
+    finally:
+        _profiling_media.reset(token)
+
+
+def is_profiling_media() -> bool:
+    return _profiling_media.get()
+
+
+def validate_video_preprocessing_budget(size_bytes: int) -> None:
+    limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+    if limit > 0 and size_bytes > limit and not is_profiling_media():
+        raise VLLMValidationError(
+            f"Video preprocessing exceeds VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+            parameter="video",
+        )
+
+
+def estimate_video_pixel_element_size(
+    video: object, processor: Any, kwargs: Mapping[str, object]
+) -> int:
+    if kwargs.get("do_rescale", processor.do_rescale) or kwargs.get(
+        "do_normalize", processor.do_normalize
+    ):
+        return 4
+    frames = video if isinstance(video, list) else [video]
+    element_sizes = []
+    for frame in frames:
+        if isinstance(frame, torch.Tensor):
+            element_sizes.append(frame.element_size())
+        elif isinstance(frame, PILImage.Image):
+            element_sizes.append(1)
+        else:
+            itemsize = getattr(frame, "itemsize", None)
+            element_sizes.append(itemsize if isinstance(itemsize, int) else 4)
+    return max(element_sizes, default=4)
+
+
+def get_video_frame_dimensions(video: Any) -> tuple[int, int, int]:
+    frames = video if isinstance(video, list) else [video[0]]
+    height = width = channels = 0
+    for frame in frames:
+        if isinstance(frame, PILImage.Image):
+            frame_width, frame_height = frame.size
+            frame_channels = len(frame.getbands())
+        else:
+            shape = frame.shape
+            if shape[-1] in (1, 3, 4):
+                frame_height, frame_width, frame_channels = shape
+            else:
+                frame_channels, frame_height, frame_width = shape
+        height = max(height, frame_height)
+        width = max(width, frame_width)
+        channels = max(channels, frame_channels)
+    return height, width, max(channels, 3)
+
 
 # HuggingFace processors accept a shared flat namespace in addition to the
 # nested processor kwarg scopes ``text_kwargs`` / ``images_kwargs`` /
@@ -399,6 +471,23 @@ class InputProcessingContext:
             supported_mm_processor_kwargs=supported_mm_processor_kwargs,
         )
 
+    def get_hf_processor_kwargs(
+        self,
+        hf_processor: ProcessorMixin,
+        kwargs: Mapping[str, object],
+        *,
+        scope: Literal["images_kwargs", "videos_kwargs", "audio_kwargs"],
+    ) -> dict[str, Any]:
+        """Resolve the kwargs the Hugging Face processor passes to a modality."""
+        try:
+            return hf_processor._merge_kwargs(
+                hf_processor.valid_processor_kwargs,
+                tokenizer_init_kwargs=hf_processor.tokenizer.init_kwargs,
+                **self.get_merged_mm_kwargs(kwargs),
+            )[scope]
+        except (AttributeError, TypeError, StrictDataclassError) as exc:
+            raise ValueError("Invalid multimodal processor kwargs.") from exc
+
     def call_hf_processor(
         self,
         hf_processor: Callable[..., BatchFeature] | ProcessorMixin,
@@ -422,9 +511,12 @@ class InputProcessingContext:
 
         try:
             output = hf_processor(**data, **allowed_kwargs)
+        except VLLMValidationError:
+            raise
         except Exception as exc:
             msg = (
                 f"Failed to apply {type(hf_processor).__name__} "
+                f"({type(exc).__name__}: {exc}) "
                 f"on data={data} with kwargs={allowed_kwargs}"
             )
 
@@ -435,7 +527,7 @@ class InputProcessingContext:
 
         if isinstance(output, BatchFeature):
             output_ = self._postprocess_output(output.data)
-            return BatchFeature(output_)  # type: ignore
+            return BatchFeature(output_)
 
         logger.warning_once(
             "%s did not return `BatchFeature`. "
@@ -444,11 +536,24 @@ class InputProcessingContext:
             type(hf_processor).__name__,
         )
 
-        return self._postprocess_output(output)  # type: ignore
+        return self._postprocess_output(output)
+
+
+def _has_non_uint8_pixels(item: object) -> bool:
+    if isinstance(item, (list, tuple)):
+        return any(map(_has_non_uint8_pixels, item))
+    if isinstance(item, np.ndarray):
+        return item.dtype != np.uint8
+    if isinstance(item, torch.Tensor):
+        return item.dtype != torch.uint8
+    return False
 
 
 class BaseProcessingInfo:
     """Base class to provide the information necessary for data processing."""
+
+    default_mm_limits: ClassVar[Mapping[str, int]] = {}
+    """Per-modality item caps applied when the operator sets no explicit count."""
 
     def __init__(self, ctx: InputProcessingContext) -> None:
         super().__init__()
@@ -470,6 +575,18 @@ class BaseProcessingInfo:
         specific kwargs from model config or user inputs.
         """
         return self.ctx.get_hf_processor(**kwargs)
+
+    def get_video_frame_limits(self) -> dict[str, int]:
+        """The `max_frames`/`min_frames` of the HF video processor, which the
+        video loader samples to; empty for models without one."""
+        if "video" not in self.supported_mm_limits:
+            return {}
+        video_processor = getattr(self.get_hf_processor(), "video_processor", None)
+        return {
+            k: v
+            for k in ("max_frames", "min_frames")
+            if (v := getattr(video_processor, k, None)) is not None
+        }
 
     def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
         """Return supported kwarg names for each HF processor kwargs scope."""
@@ -514,6 +631,44 @@ class BaseProcessingInfo:
             supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
         )
 
+    def get_mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        processor = self.get_hf_processor()
+        sub_processors: dict[str, Any] = {
+            "images_kwargs": getattr(processor, "image_processor", None),
+            "videos_kwargs": getattr(processor, "video_processor", None),
+        }
+        processor_defaults = getattr(
+            getattr(processor, "valid_processor_kwargs", None), "_defaults", {}
+        )
+
+        return {
+            scope: {
+                key: getattr(sub_processor, key, None)
+                for key in sub_processor.valid_kwargs.__annotations__
+            }
+            | getattr(processor, scope, {})
+            | processor_defaults.get(scope, {})
+            | processor_defaults.get("common_kwargs", {})
+            for scope, sub_processor in sub_processors.items()
+            if hasattr(sub_processor, "valid_kwargs")
+        }
+
+    @cached_property
+    def mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        return self.get_mm_processor_defaults()
+
+    def _get_effective_mm_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = _resolve_mm_processor_kwargs(
+            self.ctx.get_merged_mm_kwargs(mm_kwargs),
+            supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
+        )
+        for scope, defaults in self.mm_processor_defaults.items():
+            merged[scope] = {**defaults, **merged.get(scope, {})}
+        return merged
+
     def get_default_tok_params(self) -> TokenizeParams:
         """Construct the default parameters for tokenization."""
         from vllm.renderers import TokenizeParams
@@ -523,6 +678,7 @@ class BaseProcessingInfo:
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -588,6 +744,14 @@ class BaseProcessingInfo:
         """The maximum supported number of items for each modality."""
         return self.get_supported_mm_limits()
 
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        """The placeholder text for the `i`th `modality` item in the prompt, used
+        when the model class returns `None` from
+        [`SupportsMultiModal.get_placeholder_str`][vllm.model_executor.models.interfaces.SupportsMultiModal.get_placeholder_str].
+        Model classes which serve several models, such as the Transformers modeling
+        backend, cannot know it, but the processing info of each model can."""
+        return None
+
     @cached_property
     def allowed_mm_limits(self) -> Mapping[str, int]:
         """The maximum allowed number of items for each modality."""
@@ -596,6 +760,11 @@ class BaseProcessingInfo:
         allowed_limits = dict[str, int]()
         for modality, supported_limit in self.supported_mm_limits.items():
             user_limit = mm_config.get_limit_per_prompt(modality)
+            configured_limit = mm_config.limit_per_prompt.get(modality)
+            if configured_limit is None or configured_limit.count is None:
+                user_limit = min(
+                    user_limit, self.default_mm_limits.get(modality, user_limit)
+                )
 
             allowed_limits[modality] = (
                 user_limit
@@ -624,6 +793,12 @@ class BaseProcessingInfo:
                 msg += " Set `--limit-mm-per-prompt` to increase this limit."
 
             raise VLLMValidationError(msg, parameter=modality)
+
+    def validate_num_input_items(
+        self, modality: str, num_items: int, *, is_embedding: bool
+    ) -> None:
+        """Validate a modality count with its input representation available."""
+        self.validate_num_items(modality, num_items)
 
     def parse_mm_data(
         self,
@@ -660,7 +835,23 @@ class BaseProcessingInfo:
                             modality,
                         )
                         continue
-                self.validate_num_items(modality, len(items))
+                if (
+                    isinstance(items, (ImageProcessorItems, VideoProcessorItems))
+                    and mm_config.mm_device_do_normalize
+                    and _has_non_uint8_pixels(items.get_all())
+                ):
+                    raise VLLMValidationError(
+                        "You must set `--no-mm-device-do-normalize` to input "
+                        f"non-uint8 {modality} arrays or tensors",
+                        parameter=modality,
+                    )
+                self.validate_num_input_items(
+                    modality,
+                    len(items),
+                    is_embedding=isinstance(
+                        items, (EmbeddingItems, DictEmbeddingItems)
+                    ),
+                )
 
         return mm_items
 
@@ -689,3 +880,15 @@ class BaseProcessingInfo:
 
         """
         return None
+
+    def get_dummy_seq_len(
+        self,
+        seq_len: int,
+        max_encoder_tokens: int | None = None,
+    ) -> int:
+        return seq_len
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        return ()

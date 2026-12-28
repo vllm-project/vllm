@@ -6,15 +6,19 @@
 
 use std::sync::Arc;
 
+use expect_test::expect;
 use serde_json::json;
 
 use super::super::InklingChatRenderer;
 use super::super::tests::{FixtureTokenizer, render_symbolic_tokens};
 use super::tml_float;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::renderer::test_utils::{
+    assert_tool_declaration_lists_tools_up_front, tool_search_request,
+};
 use crate::request::{
-    ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode,
-    ResolvedToolContext,
+    AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+    GenerationPromptMode, ResolvedToolContext,
 };
 use crate::{ChatOptions, ChatRenderer, EffortValue};
 
@@ -82,6 +86,7 @@ fn tool_call(name: &str, arguments: &str) -> AssistantContentBlock {
 fn text(text: &str) -> AssistantContentBlock {
     AssistantContentBlock::Text {
         text: text.to_string(),
+        phase: None,
     }
 }
 
@@ -176,7 +181,7 @@ fn renders_multiple_calls_named_results_and_json_floats() {
     };
     let request = with_tools(
         request(vec![
-            ChatMessage::developer("Be terse.", None),
+            ChatMessage::developer("Be terse."),
             ChatMessage::user("news <|end_message|>?"),
             ChatMessage::assistant_blocks(vec![
                 tool_call("get_weather", "{}"),
@@ -290,9 +295,64 @@ fn renders_tool_choice_as_an_instruction() {
             with_tool_choice(without_system(), tools(), ChatToolChoice::None, true),
             format!("{effort}<|end_message|>{user}"),
         ),
+        (
+            with_tool_choice(
+                with_system(),
+                tools(),
+                ChatToolChoice::AllowedTools {
+                    mode: AllowedToolsMode::Required,
+                    names: vec!["search".to_string()],
+                },
+                false,
+            ),
+            format!(
+                "{declare_both}<|message_system|><|content_text|>Be terse.<|end_message|>\
+                 {effort}<|end_message|>{user}"
+            ),
+        ),
     ] {
         assert_eq!(render(&request), expected);
     }
+}
+
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render);
+}
+
+/// A tool declaration without text writes no block, so the prompt is the one
+/// for the same tools on the request, wherever the declaration stands.
+#[test]
+fn tool_declaration_without_text_writes_no_block() {
+    let declaration = || ChatMessage::tool_declaration(vec![weather_tool()]);
+    let conversation = || {
+        vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant_text("hello"),
+            ChatMessage::user("weather?"),
+        ]
+    };
+    let listed = render(&with_tool_choice(
+        request(conversation()),
+        vec![weather_tool()],
+        ChatToolChoice::Required,
+        true,
+    ));
+    for position in [0, 2] {
+        let mut messages = conversation();
+        messages.insert(position, declaration());
+        let declared = with_tool_choice(
+            request(messages),
+            Vec::new(),
+            ChatToolChoice::Required,
+            true,
+        );
+        assert_eq!(render(&declared), listed, "declaration at {position}");
+    }
+    expect![[r#"
+        <|message_system|>tool_declare<|content_xml|>[{"description":"Get weather information","name":"get_weather","parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"},"type":"function"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9
+
+        Call at least one of the provided functions in your next response.<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>hello<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>weather?<|end_message|>"#]].assert_eq(&listed);
 }
 
 #[test]
@@ -392,4 +452,16 @@ fn formats_floats_like_the_reference() {
         assert_eq!(tml_float(value, true), legacy);
         assert_eq!(tml_float(value, false), modern);
     }
+}
+
+/// Inkling2 has no form of a tool reference: a tool search result is one
+/// text block of the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render(&tool_search_request(&["get_weather", "get_time"]));
+    let result = prompt.split_once("<|message_tool|>").unwrap().1;
+    let result = result.split_once("<|end_message|>").unwrap().0;
+    expect![[r#"
+        tool_search<|content_text|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }
