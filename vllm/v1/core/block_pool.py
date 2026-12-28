@@ -945,7 +945,8 @@ class BlockPool:
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
             )
 
-        # Remove all hashes from all blocks.
+        # Remove all hashes from all blocks; fenced deferred blocks drain via
+        # free_blocks() as uncached blocks and cannot be re-registered in the cache.
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
