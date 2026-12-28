@@ -15,6 +15,7 @@ from vllm.models.qwen4_exp.nvidia.ops.hc import (
     hc_combine,
     hc_combine_norm,
     hc_down_silu_sm100,
+    hc_down_silu_triton,
     hc_gate_mix,
     hc_silu,
     hc_up_gate_mix_tcgen05,
@@ -211,7 +212,7 @@ def test_hc_combine_gated_shared(
 
 
 @requires_sm90
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 17, 48])
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 16, 17, 32, 33, 48])
 def test_hc_down_silu_fused(num_tokens: int) -> None:
     # Compare computed columns with the unfused ll_bf16 + hc_silu reference.
     from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
@@ -259,6 +260,23 @@ def test_hc_down_silu_sm100(hidden: int, rank: int, num_tokens: int) -> None:
     expected_inj = down_ref[:, rank : rank + HC].bfloat16()
     torch.testing.assert_close(actual_lr, expected_lr, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(actual_inj, expected_inj, atol=1e-2, rtol=1e-2)
+
+
+# Every tile bucket of _hc_down_config: BLOCK_M 1-8 and 16-32, one or more M tiles.
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5, 8, 9, 17, 33, 48, 64])
+def test_hc_down_silu_triton(num_tokens: int) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
+    xn = torch.randn(num_tokens, HYPER_HIDDEN_SIZE + 64, **kwargs)[:, :-64]
+    w_down = torch.randn(DOWN_N, HYPER_HIDDEN_SIZE, **kwargs) * HYPER_HIDDEN_SIZE**-0.5
+    w_down[LORA_RANK + HC :] = float("nan")  # pad rows are never read
+
+    lora, injection = hc_down_silu_triton(xn, w_down, LORA_RANK, HC)
+
+    # fp32 GEMM rounded to bf16, then SiLU: the Linear + hc_silu order.
+    down = F.linear(xn.float(), w_down[: LORA_RANK + HC].float()).bfloat16()
+    torch.testing.assert_close(lora, hc_silu(down[:, :LORA_RANK], HC))
+    torch.testing.assert_close(injection, down[:, LORA_RANK:])
 
 
 # (hidden, rank, dtype): the models' shapes, and one the generic kernels also

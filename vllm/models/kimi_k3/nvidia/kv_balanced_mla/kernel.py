@@ -4093,6 +4093,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             tCor_for_copy[None, None, None, p_cor_consumer_state.index],
             rCor,
         )
+        cute.arch.fence_view_async_tmem_load()
         row_sum = rCor[0]
         row_max = rCor[1]
         correction_factor = rCor[2]
@@ -4742,101 +4743,3 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             )
             acc_lse = cute.make_tensor(acc_lse_iter, acc_lse_layout)
         return acc_o, acc_lse
-
-    @staticmethod
-    def can_implement(
-        B: int,
-        S: int,
-        K: int,
-        H: int,
-        L: int,
-        R: int,
-        in_dtype: Type[cutlass.Numeric],
-        out_dtype: Type[cutlass.Numeric],
-        acc_dtype: Type[cutlass.Numeric],
-        lse_dtype: Type[cutlass.Numeric],
-        mma_qk_tiler_mn: Tuple[int, int],
-        mma_pv_tiler_mn: Tuple[int, int],
-        split_kv: int,
-        is_persistent: bool,
-        is_var_seq: bool,
-        is_var_split_kv: bool,
-        page_size: int,
-    ) -> bool:
-        """Check if the MLA kernel can be implemented.
-
-        :param B: The batch size of the output tensor C
-        :type B: int
-        :param S: The sequence length of the output tensor C
-        :type S: int
-        :param K: The width of the output tensor KV
-        :type K: int
-        :param H: The number of heads of the output tensor C
-        :type H: int
-        :param L: The number of latent dimensions of the tensor KV
-        :type L: int
-        :param R: The number of rope dimensions of the tensor C_rope
-        :type R: int
-        :param in_dtype: The data type of the input tensor
-        :type in_dtype: Type[cutlass.Numeric]
-        :param out_dtype: The data type of the output tensor
-        :type out_dtype: Type[cutlass.Numeric]
-        :param acc_dtype: The data type of the accumulator
-        :type acc_dtype: Type[cutlass.Numeric]
-        :param lse_dtype: The data type of the log-sum-exp
-        :type lse_dtype: Type[cutlass.Numeric]
-        :param mma_qk_tiler_mn: The tile shape of the query-key matrix multiplication
-        :type mma_qk_tiler_mn: Tuple[int, int]
-        :param mma_pv_tiler_mn: The tile shape of the probability-value matrix multiplication
-        :type mma_pv_tiler_mn: Tuple[int, int]
-        :param split_kv: The split key-value of the output tensor C
-        :type split_kv: int
-        :param is_persistent: Whether to use persistent kernel optimization
-        :type is_persistent: bool
-        :param is_var_seq: Whether to use variable sequence length
-        :type is_var_seq: bool
-        :param is_var_split_kv: Whether to use variable split_kv
-        :type is_var_split_kv: bool
-        :param page_size: The page size of the page table
-        :type page_size: int
-
-        :return: Whether the MLA kernel can be implemented
-        :rtype: bool
-        """
-        if L != 512 or R != 64:
-            return False
-        if in_dtype not in [cutlass.Float8E4M3FN]:
-            return False
-        if out_dtype not in [cutlass.Float8E4M3FN]:
-            return False
-        if acc_dtype != cutlass.Float32 or lse_dtype != cutlass.Float32:
-            return False
-        # page size equals 1 is prohibited by tma specification, not 128B aligned.
-        if mma_qk_tiler_mn[1] % page_size != 0 or page_size == 1:
-            return False
-        if mma_qk_tiler_mn[0] != mma_pv_tiler_mn[0] or mma_qk_tiler_mn[0] not in (
-            64,
-            128,
-        ):
-            return False
-        if mma_qk_tiler_mn[0] == 64 and (
-            mma_qk_tiler_mn[1] != 128 or mma_pv_tiler_mn[1] not in (128, 256)
-        ):
-            return False
-        if is_var_split_kv and not is_var_seq:
-            return False
-        if H <= 0 or H > mma_qk_tiler_mn[0]:
-            return False
-        # When H < M tile, fold S_q into H to fill the MMA M dimension
-        # H*S can be < M tile (padding with zeros via TMA OOB); it just can't exceed it
-        if (
-            mma_qk_tiler_mn[0] == 64
-            and H < mma_qk_tiler_mn[0]
-            and H * S > mma_qk_tiler_mn[0]
-        ):
-            return False
-        if S < 1:
-            return False
-        if K <= 0:
-            return False
-        return True

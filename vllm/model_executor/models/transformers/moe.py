@@ -248,10 +248,10 @@ class MoEMixin(MixtureOfExperts, Base):
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         model_type = vllm_config.model_config.hf_config.model_type
-        if model_type == "aria":
-            self.check_version("5.18.0", "Aria")
-        elif model_type == "axk1":
+        if model_type == "axk1":
             self.check_version("5.23.0", "A.X-K1")
+        elif model_type == "param2moe":
+            self.check_version("5.25.0", "Param2MoE")
         # Skip MixtureOfExperts.__init__ and call the next class in MRO
         super(MixtureOfExperts, self).__init__(vllm_config=vllm_config, prefix=prefix)
 

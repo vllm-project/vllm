@@ -19,7 +19,7 @@ use vllm_engine_core_client::protocol::sampling::{
 use vllm_engine_core_client::protocol::structured_outputs::{
     EngineCoreStructuredOutputsParams, StructuredOutputBackend,
 };
-use vllm_llm::GenerateRequest;
+use vllm_llm::{GenerateRequest, StopStrings};
 use vllm_tokenizer::Tokenizer;
 
 use crate::backend::{DefaultMaxTokens, SamplingHints, SamplingLimits};
@@ -109,6 +109,15 @@ pub fn lower_text_request(
         lora_request: request.lora_request.clone(),
         arrival_time: request.arrival_time,
         trace_headers: None,
+        stop_strings: request
+            .decode_options
+            .stop_strings
+            .clone()
+            .filter(|strings| !strings.is_empty())
+            .map(|strings| StopStrings {
+                strings,
+                skip_special_tokens: request.decode_options.skip_special_tokens,
+            }),
     };
 
     Ok(PreparedTextRequest {
@@ -399,8 +408,8 @@ fn tokenize_bad_words(
 /// `get_max_tokens()` in `vllm/entrypoints/utils.py`.
 ///
 /// Takes the minimum of the requested (or default) value and
-/// `max_model_len - prompt_len`; a [`DefaultMaxTokens::Cap`] also bounds the
-/// requested value.
+/// `max_model_len - prompt_len`; a cap in [`DefaultMaxTokens`] also bounds
+/// the requested value.
 pub fn resolve_max_tokens(
     user_max_tokens: Option<u32>,
     default_max_tokens: Option<DefaultMaxTokens>,
@@ -428,6 +437,9 @@ pub fn resolve_max_tokens(
         None => user_max_tokens,
         Some(DefaultMaxTokens::Fallback(fallback)) => Some(user_max_tokens.unwrap_or(fallback)),
         Some(DefaultMaxTokens::Cap(cap)) => Some(user_max_tokens.map_or(cap, |n| n.min(cap))),
+        Some(DefaultMaxTokens::FallbackAndCap { fallback, cap }) => {
+            Some(user_max_tokens.unwrap_or(fallback).min(cap))
+        }
     };
     let resolved = request_max_tokens.map_or(model_max_tokens, |n| n.min(model_max_tokens));
     if resolved == 0 {
@@ -454,7 +466,6 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::num::NonZeroU32;
 
-    use serial_test::file_serial;
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
     use vllm_engine_core_client::protocol::multimodal::{
@@ -1040,7 +1051,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[file_serial(hf_qwen3)]
     async fn lower_text_request_uses_real_qwen_generation_defaults() {
         let model_id = "Qwen/Qwen3-0.6B";
         let files =
@@ -1906,6 +1916,18 @@ mod tests {
             resolve_max_tokens(Some(10), Some(Cap(30)), 200, 100).unwrap(),
             10
         );
+    }
+
+    #[test]
+    fn resolve_max_tokens_applies_a_default_below_the_cap() {
+        let hint = DefaultMaxTokens::FallbackAndCap {
+            fallback: 8,
+            cap: 64,
+        };
+        for (user, expected) in [(None, 8), (Some(32), 32), (Some(80), 64)] {
+            let result = resolve_max_tokens(user, Some(hint), 200, 100);
+            assert_eq!(result.unwrap(), expected);
+        }
     }
 
     #[test]

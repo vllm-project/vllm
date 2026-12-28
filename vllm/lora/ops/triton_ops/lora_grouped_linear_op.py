@@ -109,7 +109,14 @@ def _launch_lora_grouped_matmul(
 ) -> None:
     num_tokens, num_groups, input_size = inputs.shape
     output_size = output_tensor.shape[-1]
-    block_m, block_n, block_k = 16, 32, 32
+    block_m, block_n, block_k, num_stages = 16, 32, 32, 1
+    if not add_inputs and input_size >= 4096 and lora_weights.stride(-1) == 1:
+        # Wide shrink projections favor long K tiles for decode. With more
+        # token/group rows, reuse the weights across a larger M tile instead.
+        if num_tokens * num_groups < 1024:
+            block_m, block_n, block_k, num_stages = 16, 16, 1024, 1
+        else:
+            block_m, block_n, block_k, num_stages = 32, 16, 256, 2
     grid = (
         triton.cdiv(num_tokens, block_m) * triton.cdiv(output_size, block_n),
         num_groups,
@@ -130,7 +137,7 @@ def _launch_lora_grouped_matmul(
         block_n,
         block_k,
         add_inputs,
-        num_stages=1,
+        num_stages=num_stages,
     )
 
 

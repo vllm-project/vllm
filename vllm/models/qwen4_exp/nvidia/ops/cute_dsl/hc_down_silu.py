@@ -34,6 +34,12 @@ _SM100F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
     **{m: (6, 4, 16) for m in range(33, MAX_FUSED_M + 1)},
 }
 
+# Split-K configs for SM12x, measured on SM120 and SM121 (K = 8192, 10240).
+_SM120F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
+    **{m: (2, 5, 8) for m in range(5, 17)},
+    **{m: (2, 4, 16) for m in range(17, MAX_FUSED_M + 1)},
+}
+
 # FMA: (backend, M, K, threadblock_size); MMA: (backend, split_k, stages, tile_n).
 CompileKey = tuple[Literal["fma", "mma"], int, int, int]
 
@@ -48,6 +54,11 @@ class HcDownSiluGemm:
         self.hc = hc
         self.k = k
         self._prefetch_pdl_weights = prefetch_pdl_weights
+        self._splitk_plans = (
+            _SM120F_TUNED_SPLITK
+            if current_platform.is_device_capability_family(120)
+            else _SM100F_TUNED_SPLITK
+        )
         self._compiled: dict[CompileKey, Any] = {}
         self._warmup_m: set[int] = set()
         self._warmup_registered = False
@@ -55,7 +66,7 @@ class HcDownSiluGemm:
     def dispatch(self, m: int) -> CompileKey:
         if m <= 4 or self.k < 2048:
             return ("fma", m, self.k, 128)
-        return ("mma", *_SM100F_TUNED_SPLITK[m])
+        return ("mma", *self._splitk_plans[m])
 
     def compile(self, compile_key: CompileKey) -> None:
         if compile_key in self._compiled:
