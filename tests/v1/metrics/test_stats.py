@@ -267,13 +267,13 @@ def test_prefill_kv_computed_with_cache():
     req_stats.num_generation_tokens = 50
 
     # Case 1: With prefix cache (1200 tokens cached)
+    req_stats.num_cached_tokens = 1200
     iteration_stats.update_from_finished_request(
         finish_reason=FinishReason.STOP,
         request_id="test-req-001",
         num_prompt_tokens=10000,
         max_tokens_param=100,
         req_stats=req_stats,
-        num_cached_tokens=1200,
     )
 
     finished_req = iteration_stats.finished_requests[0]
@@ -298,13 +298,13 @@ def test_prefill_kv_computed_no_cache():
     req_stats.num_generation_tokens = 10
 
     # Case 2: No prefix cache
+    req_stats.num_cached_tokens = 0
     iteration_stats.update_from_finished_request(
         finish_reason=FinishReason.STOP,
         request_id="test-req-002",
         num_prompt_tokens=2000,
         max_tokens_param=100,
         req_stats=req_stats,
-        num_cached_tokens=0,
     )
 
     finished_req = iteration_stats.finished_requests[0]
@@ -329,13 +329,13 @@ def test_prefill_kv_computed_edge_cases():
     req_stats.num_generation_tokens = 1
 
     # Case 3: Negative num_cached_tokens (shouldn't happen, but handle gracefully)
+    req_stats.num_cached_tokens = -1
     iteration_stats.update_from_finished_request(
         finish_reason=FinishReason.STOP,
         request_id="test-req-003",
         num_prompt_tokens=100,
         max_tokens_param=10,
         req_stats=req_stats,
-        num_cached_tokens=-1,
     )
 
     finished_req = iteration_stats.finished_requests[0]
@@ -348,13 +348,13 @@ def test_prefill_kv_computed_edge_cases():
 
     # Case 4: All tokens cached (shouldn't happen in practice)
     iteration_stats2 = IterationStats()
+    req_stats.num_cached_tokens = 100
     iteration_stats2.update_from_finished_request(
         finish_reason=FinishReason.STOP,
         request_id="test-req-004",
         num_prompt_tokens=100,
         max_tokens_param=10,
         req_stats=req_stats,
-        num_cached_tokens=100,
     )
 
     finished_req2 = iteration_stats2.finished_requests[0]

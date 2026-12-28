@@ -277,6 +277,7 @@ class RequestStateStats:
 
     num_generation_tokens: int = 0
     num_preemptions: int = 0
+    num_cached_tokens: int = 0
 
     # This is an engine frontend timestamp (wall-clock)
     arrival_time: float = 0.0
@@ -550,6 +551,7 @@ class IterationStats:
         if is_prefilling:
             if output.prefill_stats is not None:
                 self.prompt_token_stats.update_from_output(output.prefill_stats)
+                req_stats.num_cached_tokens = output.prefill_stats.num_cached_tokens
 
             first_token_latency = self._time_since(req_stats.arrival_time)
             self.time_to_first_tokens_iter.append(first_token_latency)
@@ -621,7 +623,6 @@ class IterationStats:
         num_prompt_tokens: int,
         max_tokens_param: int | None,
         req_stats: RequestStateStats,
-        num_cached_tokens: int = 0,
     ):
         e2e_latency = self._time_since(req_stats.arrival_time)
 
@@ -661,7 +662,7 @@ class IterationStats:
             decode_time=decode_time,
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
-            num_cached_tokens=num_cached_tokens,
+            num_cached_tokens=req_stats.num_cached_tokens,
         )
         self.finished_requests.append(finished_req)
 
