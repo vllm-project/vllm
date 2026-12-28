@@ -16,7 +16,8 @@ from vllm.platforms import current_platform
 
 SkinnyGemmPlan = dict[int, SkinnyGemmConfig]
 
-# DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2.
+# DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2 and
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) local shapes at TP=1/2.
 SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     # Shared-expert fused gate/up and MLA fused q_a/kv_a projections.
     (2048, 4096): {
@@ -53,11 +54,70 @@ SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         2: SkinnyGemmConfig(2, 256, 1),
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=4, static_k=4096),
     },
-    # LM head.
+    # LM head (GLM-5.3-Flash TP=2).
     (77440, 4096): {
         1: SkinnyGemmConfig(1, 256, 1, static_k=4096),
         2: SkinnyGemmConfig(2, 256, 1, k_unroll=2),
         4: SkinnyGemmConfig(4, 256, 1, k_unroll=2),
+    },
+    # Mistral 5 Nano TP=2 GDP decay/beta projection.
+    (48, 3072): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=3072),
+        8: SkinnyGemmConfig(8, 128, 1, vector_width=4, static_k=3072),
+    },
+    # Mistral 5 Nano TP=1 GDP decay/beta projection.
+    (96, 3072): {
+        1: SkinnyGemmConfig(1, 64, 1, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, vector_width=2, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, vector_width=4, static_k=3072),
+    },
+    # Mistral 5 Nano DSA indexer wk_weights_proj (replicated).
+    (132, 3072): {
+        1: SkinnyGemmConfig(1, 64, 1, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, vector_width=2, static_k=3072),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2),
+    },
+    # Mistral 5 Nano MoE routed_expert_down_proj (replicated).
+    (768, 3072): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, vector_width=2, static_k=3072),
+    },
+    # Mistral 5 Nano MoE routed_expert_up_proj (replicated) and TP=2 GDP o_proj.
+    (3072, 768): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=768),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=768),
+    },
+    # Mistral 5 Nano TP=1 GDP o_proj.
+    (3072, 1536): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=1536),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=2, static_k=1536),
+    },
+    # Mistral 5 Nano TP=2 GDP wqkv_gate.
+    (9216, 3072): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=3072),
+    },
+    # Mistral 5 Nano TP=1 GDP wqkv_gate.
+    (18432, 3072): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 32, 2, vector_width=2, static_k=3072),
+    },
+    # Mistral 5 Nano TP=2 LM head.
+    (131072, 3072): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 1, vector_width=4, static_k=3072),
+    },
+    # Mistral 5 Nano TP=1 LM head.
+    (262144, 3072): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 32, 1, static_k=3072),
+        4: SkinnyGemmConfig(4, 128, 1, static_k=3072),
     },
 }
 

@@ -644,7 +644,9 @@ direct_register_custom_op(
 
 
 def cuda_skinny_unquantized_gemm_impl(
-    x: torch.Tensor, weight: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
         row_stride_ok,
@@ -662,15 +664,23 @@ def cuda_skinny_unquantized_gemm_impl(
         and weight.is_cuda
         and weight.is_contiguous()
         and row_stride_ok(x, config)
+        and out_dtype in (None, x.dtype, torch.float32)
     ):
-        return shape_dynamic_skinny_gemm(x, weight, config)
+        return shape_dynamic_skinny_gemm(x, weight, config, out_dtype=out_dtype)
+    if out_dtype is not None and out_dtype != x.dtype:
+        return torch.mm(x, weight.t(), out_dtype=out_dtype)
     return torch.nn.functional.linear(x, weight)
 
 
 def cuda_skinny_unquantized_gemm_fake(
-    x: torch.Tensor, weight: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+    return x.new_empty(
+        (*x.shape[:-1], weight.shape[0]),
+        dtype=x.dtype if out_dtype is None else out_dtype,
+    )
 
 
 direct_register_custom_op(

@@ -177,7 +177,10 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     )
 
 
-def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
+def _warmup_skinny_gemm(
+    model: torch.nn.Module,
+    head_dtype: torch.dtype | None = None,
+) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
         SkinnyGemmConfig,
         shape_dynamic_skinny_gemm,
@@ -185,17 +188,29 @@ def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
         get_skinny_gemm_plan,
     )
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
     configs: set[SkinnyGemmConfig] = set()
+    fp32_configs: set[SkinnyGemmConfig] = set()
     for module in model.modules():
         if not getattr(module, "use_skinny_gemm", False):
             continue
         plan = get_skinny_gemm_plan(*module.weight.shape)
-        if plan is not None:
+        if plan is None:
+            continue
+        if head_dtype == torch.float32 and isinstance(module, ParallelLMHead):
+            fp32_configs.update(plan.values())
+        else:
             configs.update(plan.values())
     if configs:
         # Compiled by cutedsl_warmup() below.
         shape_dynamic_skinny_gemm.request_warmup_configs(torch.bfloat16, configs)
+    if fp32_configs:
+        shape_dynamic_skinny_gemm.request_warmup_configs(
+            torch.bfloat16,
+            fp32_configs,
+            out_dtype=torch.float32,
+        )
 
 
 def _warmup_bf16x3_router_gemm(
@@ -365,7 +380,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
         # to the shared JIT warmup infrastructure.
         # https://github.com/vllm-project/vllm/pull/47451
-        _warmup_skinny_gemm(worker.get_model())
+        _warmup_skinny_gemm(
+            worker.get_model(),
+            head_dtype=worker.vllm_config.model_config.head_dtype,
+        )
         cutedsl_warmup()
 
     if process_local_only:
