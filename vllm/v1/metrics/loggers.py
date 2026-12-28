@@ -757,6 +757,22 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_num_preempted_reqs, per_engine_labelvalues
         )
 
+        # Deadline aborts, by the priority the request was waiting at. The
+        # deadline is off by default, so this stays empty unless
+        # VLLM_WAITING_QUEUE_TIMEOUT_SECONDS is set and has fired. Children
+        # are made by labels() the first time a priority expires rather
+        # than up front, because the range of priorities is the caller's
+        # to choose.
+        self.counter_queue_timeouts = self._counter_cls(
+            name="vllm:waiting_queue_timeouts",
+            documentation=(
+                "Cumulative number of requests aborted by "
+                "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS, by the priority they "
+                "were waiting at. A lower priority value is higher priority."
+            ),
+            labelnames=labelnames + ["priority"],
+        )
+
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
             documentation="Number of prefill tokens processed.",
@@ -1153,6 +1169,16 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 ],
             )
 
+    def _count_queue_timeouts(self, engine_idx: int, counts: dict[str, int]) -> None:
+        """Count the deadline aborts of each priority.
+
+        The scheduler caps the number of distinct priorities, folding the
+        rest into "other", so the label set is bounded before it gets here.
+        """
+        labelvalues = self.per_engine_labelvalues[engine_idx]
+        for priority, count in counts.items():
+            self.counter_queue_timeouts.labels(*labelvalues, priority).inc(count)
+
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
         metrics_info["engine"] = ""
@@ -1189,6 +1215,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.counter_num_preempted_reqs[engine_idx].inc(
                 scheduler_stats.num_preempted_reqs
             )
+            if scheduler_stats.num_queue_timeouts_by_priority:
+                self._count_queue_timeouts(
+                    engine_idx, scheduler_stats.num_queue_timeouts_by_priority
+                )
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs
             )

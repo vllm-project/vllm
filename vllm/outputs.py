@@ -4,13 +4,19 @@
 from collections.abc import MutableSequence
 from collections.abc import Sequence as GenericSequence
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import Any, Generic
 
 import numpy as np
 import torch
 from typing_extensions import TypeVar
 
-from vllm.exceptions import GenerationError, RetryableRequestError, VLLMValidationError
+from vllm.exceptions import (
+    GenerationError,
+    GracefulHTTPError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.logger import init_logger
 from vllm.logprobs import PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
@@ -27,9 +33,16 @@ class RequestError:
     message: str
     retryable: bool = False
 
-    def to_exception(self) -> GenerationError | VLLMValidationError:
+    def to_exception(
+        self,
+    ) -> GracefulHTTPError | GenerationError | VLLMValidationError:
         if self.code == "validation_error":
             return VLLMValidationError(self.message)
+        if self.code == "waiting_queue_timeout":
+            # Too busy, which is what admission control already answers
+            # with QueueOverflowError. Both must render the same error
+            # type, so both are a GracefulHTTPError carrying the status.
+            return GracefulHTTPError(self.message, HTTPStatus.SERVICE_UNAVAILABLE)
         if self.retryable:
             return RetryableRequestError(self.message)
         return GenerationError(self.message)

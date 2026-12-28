@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+import time
 from concurrent.futures import Future
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,6 +13,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
+import vllm.envs as envs
 from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
@@ -79,13 +82,17 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import (
+    REAP_INTERVAL_SECONDS,
+    WAITING_QUEUE_TIMEOUT_ERROR,
+    Scheduler,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import CheckpointState, FinishReason
+from vllm.v1.engine import CheckpointState, EngineCoreOutput, FinishReason
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -99,7 +106,11 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
-from vllm.v1.metrics.stats import SchedulerIterationDetails
+from vllm.v1.metrics.stats import (
+    MAX_TIMEOUT_PRIORITY_KEYS,
+    OTHER_PRIORITY_LABEL,
+    SchedulerIterationDetails,
+)
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
@@ -5100,6 +5111,7 @@ def create_scheduler_with_priority(
     num_speculative_tokens: int | None = None,
     use_ec_connector: bool = False,
     ec_role: str | None = None,
+    collect_stats: bool = True,
 ) -> Scheduler:
     """Create scheduler with priority policy enabled.
 
@@ -5190,7 +5202,7 @@ def create_scheduler_with_priority(
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        collect_stats=True,
+        collect_stats=collect_stats,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
         hash_block_size=block_size,
@@ -5900,6 +5912,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.finished_req_ids_dict = None
     scheduler.aux_output_connector = None
     scheduler.grammar_compile_error_reqs = {}
+    scheduler._expired_waiting_reqs = []
     scheduler.encoder_cache_mismatch_reqs = set()
     scheduler.dropped_streaming_updates = []
     scheduler.vllm_config = Mock()
@@ -11686,3 +11699,429 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+# --- VLLM_WAITING_QUEUE_TIMEOUT_SECONDS -------------------------------------
+
+
+def _let_the_sweep_run(scheduler: Scheduler) -> None:
+    """Hand back the once-a-second sweep slot the last schedule() took.
+
+    The sweep walks every waiting request, so it is throttled; a test that
+    steps faster than once a second must say so.
+    """
+    scheduler._last_reap -= REAP_INTERVAL_SECONDS
+
+
+def _age_waiting_request(
+    scheduler: Scheduler, request: Request, seconds: float
+) -> None:
+    """Age a request's wait, as a busy engine would, and allow a sweep.
+
+    The deadline reads waiting_since, the scheduler's own monotonic stamp.
+    arrival_time comes from the caller and does not drive it.
+    """
+    request.waiting_since = time.monotonic() - seconds
+    _let_the_sweep_run(scheduler)
+
+
+def _refusals(scheduler: Scheduler) -> list[EngineCoreOutput]:
+    """Run one step and return the refusals it sent to the clients."""
+    scheduler_output = scheduler.schedule()
+    engine_core_outputs = scheduler.update_from_output(
+        scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT
+    )
+    return [
+        output
+        for outputs in engine_core_outputs.values()
+        for output in outputs.outputs
+        if output.finish_reason == FinishReason.ERROR
+    ]
+
+
+def test_waiting_queue_timeout_aborts_a_request_that_never_started(monkeypatch):
+    """A request left in the waiting queue past the deadline is aborted.
+
+    With a priority policy the waiting queue never ages, so a low-priority
+    request can be passed by every better arrival for as long as the engine
+    is busy. The deadline is what ends that wait.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    # The first request takes the only slot; the second stays waiting.
+    scheduler.schedule()
+    assert requests[0].status == RequestStatus.RUNNING
+    assert requests[1].status == RequestStatus.WAITING
+
+    _age_waiting_request(scheduler, requests[1], 31)
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.FINISHED_ERROR
+    assert requests[1].request_id not in scheduler.requests
+    # The request that was already running is untouched.
+    assert requests[0].status == RequestStatus.RUNNING
+
+
+def test_waiting_queue_timeout_leaves_a_request_inside_the_deadline(monkeypatch):
+    """A request that has not waited long enough is left queued."""
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    scheduler.schedule()
+    _age_waiting_request(scheduler, requests[1], 5)
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert requests[1].request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_is_off_by_default(monkeypatch):
+    """0 disables the deadline: no request is dropped unless asked for.
+
+    This is the shipped default, so an engine that never sets the variable
+    keeps queueing forever exactly as it does today.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 0)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    scheduler.schedule()
+    _age_waiting_request(scheduler, requests[1], 10_000)
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert requests[1].request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_spares_a_preempted_request(monkeypatch):
+    """Only work that never started is dropped.
+
+    A preempted request sits in the same queue carrying PREEMPTED, and has
+    already produced tokens the caller is streaming. The deadline must not
+    throw that away, so the sweep takes only RequestStatus.WAITING.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    preempted = requests[1]
+    preempted.status = RequestStatus.PREEMPTED
+    _age_waiting_request(scheduler, preempted, 31)
+
+    scheduler.schedule()
+
+    assert preempted.status == RequestStatus.PREEMPTED
+    assert preempted.request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_ignores_a_skewed_arrival_time(monkeypatch):
+    """A caller-supplied arrival_time cannot trip the deadline.
+
+    arrival_time is an optional parameter on add_request, so a skewed
+    clock or a replayed value would otherwise abort a request on its
+    first step. The deadline runs on the scheduler's own stamp.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    # An hour of skew, but the scheduler only queued it moments ago.
+    requests[1].arrival_time = time.time() - 3600
+    _let_the_sweep_run(scheduler)
+
+    assert _refusals(scheduler) == []
+    assert requests[1].status == RequestStatus.WAITING
+
+
+def test_waiting_queue_timeout_spares_started_work_holding_kv(monkeypatch):
+    """A request that has computed tokens is never dropped.
+
+    _holds_kv_blocks routes on num_computed_tokens rather than status, so
+    kv_holding_waiting and async_kv_waiting carry requests that are still
+    RequestStatus.WAITING but have had work done. Sweeping those would
+    throw that work away.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    started = requests[1]
+    _age_waiting_request(scheduler, started, 31)
+    started.num_computed_tokens = 8  # partially prefilled, still WAITING
+    assert started.status == RequestStatus.WAITING
+
+    assert _refusals(scheduler) == []
+    assert started.status == RequestStatus.WAITING
+    assert started.request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_refuses_the_request_to_its_client(monkeypatch):
+    """An expired request is refused, once, on the scheduler's own path.
+
+    finish_requests() frees the request but emits no output, so without
+    the refusal the caller waits for an answer that never arrives. It
+    travels with the step's other request-level errors, which is what
+    makes it reach an in-process LLMEngine as well as the engine process.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    _age_waiting_request(scheduler, requests[1], 31)
+
+    refusals = _refusals(scheduler)
+
+    assert [refusal.request_id for refusal in refusals] == [requests[1].request_id]
+    assert refusals[0].error == WAITING_QUEUE_TIMEOUT_ERROR
+    assert refusals[0].error.retryable
+    # Sent once, not replayed on the next step.
+    _let_the_sweep_run(scheduler)
+    assert _refusals(scheduler) == []
+
+
+def test_waiting_queue_timeout_refusal_matches_the_admission_refusal():
+    """Too busy reads the same whether it is refused at the door or inside.
+
+    vLLM already answers 503 when max_num_queued_reqs refuses a request at
+    admission (QueueOverflowError). A request refused after waiting must
+    carry the same status and the same error type, or a client matching on
+    error.type sees two names for one condition.
+    """
+    from vllm.entrypoints.serve.exception_handling.error_response import (
+        create_error_response,
+    )
+    from vllm.exceptions import QueueOverflowError
+
+    admission = create_error_response(QueueOverflowError()).error
+    deadline = create_error_response(WAITING_QUEUE_TIMEOUT_ERROR.to_exception()).error
+
+    assert deadline.type == admission.type == "Service Unavailable"
+    assert deadline.code == admission.code == HTTPStatus.SERVICE_UNAVAILABLE.value
+
+
+def test_waiting_queue_timeout_does_not_charge_a_blocked_wait(monkeypatch):
+    """Time spent blocked is not time spent waiting for a slot.
+
+    A request compiling a grammar or loading remote KV carries a blocked
+    status, which the sweep skips. Keeping its first stamp would charge
+    that time to the deadline and expire it on the very step it became
+    schedulable again.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    running, blocked = create_requests(num_requests=2)
+    blocked.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    for request in (running, blocked):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    assert running.status == RequestStatus.RUNNING
+
+    # An hour compiling the grammar, which then becomes ready. The
+    # promotion is driven directly: the waiting loop reaches a blocked
+    # request only when a slot is free, and then schedules it at once.
+    _age_waiting_request(scheduler, blocked, 3600)
+    blocked.structured_output_request = Mock(grammar=object())
+    assert scheduler._handle_blocked_waiting_request(blocked)
+    assert blocked.status == RequestStatus.WAITING
+
+    _let_the_sweep_run(scheduler)
+    assert _refusals(scheduler) == []
+    assert blocked.status == RequestStatus.WAITING
+
+
+def test_waiting_queue_timeout_counts_the_priority_it_aborted(monkeypatch):
+    """A deadline abort is counted against the priority it waited at.
+
+    The deadline otherwise leaves only a log line, so an operator cannot
+    see whether it falls on one priority disproportionately.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    requests = create_requests_with_priority(
+        num_requests=3,
+        priorities=[0, 5, 5],
+        arrival_times=[1.0, 2.0, 3.0],
+        num_tokens=8,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+
+    # Both priority-5 requests outlive the deadline; the running one does not.
+    for request in requests[1:]:
+        _age_waiting_request(scheduler, request, 31)
+
+    scheduler.schedule()
+
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {"5": 2}
+    # A delta, like num_preempted_reqs: reading it clears it, so the next
+    # stats do not count the same abort again.
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+
+
+def test_waiting_queue_timeout_counts_nothing_when_disabled():
+    """With the deadline off the scheduler never touches the counts."""
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    requests = create_requests_with_priority(
+        num_requests=2, priorities=[0, 5], arrival_times=[1.0, 2.0], num_tokens=8
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+
+
+def test_waiting_queue_timeout_spares_a_paused_engine(monkeypatch):
+    """Nothing expires while the scheduler is paused.
+
+    The engine is not scheduling, so the wait is not the request's to
+    answer for. Without this a long pause aborts the whole queue with
+    "the engine is currently busy".
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    _age_waiting_request(scheduler, requests[1], 31)
+
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert _refusals(scheduler) == []
+    assert requests[1].status == RequestStatus.WAITING
+
+    # Unpaused, the same request expires as usual.
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    _let_the_sweep_run(scheduler)
+    scheduler.schedule()
+    assert requests[1].status == RequestStatus.FINISHED_ERROR
+
+
+def test_waiting_queue_timeout_discounts_a_pause_from_each_wait(monkeypatch):
+    """A pause is discounted from the wait it actually interrupted.
+
+    A request queued before the pause keeps the wait it had served; one
+    queued during the pause starts its wait when the engine resumes.
+    Shifting every stamp by the whole pause would push the second one
+    into the future and grant it the length of the pause as grace.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    before, during = create_requests(num_requests=2)
+    for request in (before, during):
+        scheduler.add_request(request)
+
+    now = time.monotonic()
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler._paused_since = now - 3600  # an hour, as a weight sync can be
+    before.waiting_since = now - 3610  # queued 10s before the pause began
+    during.waiting_since = now - 1800  # queued halfway through it
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+
+    assert time.monotonic() - before.waiting_since == pytest.approx(10, abs=1)
+    assert time.monotonic() - during.waiting_since == pytest.approx(0, abs=1)
+
+
+def test_waiting_queue_timeout_survives_a_wall_clock_step(monkeypatch):
+    """A clock step must not expire every waiting request at once.
+
+    arrival_time and time.time() both move with NTP; the deadline runs on
+    time.monotonic(), which does not.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    # The wall clock jumps an hour forward; monotonic does not move.
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
+    _let_the_sweep_run(scheduler)
+
+    assert _refusals(scheduler) == []
+    assert requests[1].status == RequestStatus.WAITING
+
+
+def test_waiting_queue_timeout_counts_nothing_without_stats(monkeypatch):
+    """With stats off nothing is counted, so nothing can accumulate.
+
+    Built with collect_stats=False rather than having the attribute set
+    afterwards: the scheduler derives state from it at construction, so a
+    flipped attribute tests a configuration the engine never reaches.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler_with_priority(max_num_seqs=1, collect_stats=False)
+    requests = create_requests_with_priority(
+        num_requests=3,
+        priorities=[0, 5, 9],
+        arrival_times=[1.0, 2.0, 3.0],
+        num_tokens=8,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    for request in requests[1:]:
+        _age_waiting_request(scheduler, request, 31)
+
+    scheduler.schedule()
+
+    assert scheduler.make_stats() is None
+    assert scheduler._queue_timeouts_by_priority == {}
+
+
+def test_waiting_queue_timeout_counts_are_capped(monkeypatch):
+    """The key set stays bounded and nothing is lost to the cap.
+
+    The priority is the client's to choose, and each distinct value mints
+    a metric series that lives as long as the engine does.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    n = MAX_TIMEOUT_PRIORITY_KEYS + 5
+    requests = create_requests_with_priority(
+        num_requests=n,
+        priorities=list(range(n)),
+        arrival_times=[float(i) for i in range(n)],
+        num_tokens=8,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    for request in requests:
+        _age_waiting_request(scheduler, request, 31)
+
+    scheduler.schedule()
+
+    counts = scheduler.make_stats().num_queue_timeouts_by_priority
+    assert len(counts) <= MAX_TIMEOUT_PRIORITY_KEYS + 1
+    assert OTHER_PRIORITY_LABEL in counts
+    # The folded keys keep their aborts; none is dropped at the cap.
+    assert sum(counts.values()) == sum(
+        1 for r in requests if r.status == RequestStatus.FINISHED_ERROR
+    )

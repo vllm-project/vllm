@@ -100,6 +100,10 @@ class Request:
                 reasoning_parser_kwargs
             )
         self.arrival_time = arrival_time if arrival_time is not None else time.time()
+        # When the scheduler first put this request in a waiting queue, by
+        # the scheduler's own clock. arrival_time is supplied by the caller
+        # and may be skewed or replayed, so it cannot carry a deadline.
+        self.waiting_since: float | None = None
 
         self.status = RequestStatus.WAITING
         self.events: list[EngineCoreEvent] = []
