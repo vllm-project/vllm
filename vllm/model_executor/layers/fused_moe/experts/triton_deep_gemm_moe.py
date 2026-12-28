@@ -48,7 +48,7 @@ class TritonOrDeepGemmExperts(FallbackExperts):
             align = self.experts.eplb_tile_m_hint
             n = self.moe_config.intermediate_size_per_partition
             k = self.moe_config.hidden_dim
-            if align is not None and n > 512 and _valid_deep_gemm_shape(align, n, k):
+            if align is not None and _use_deep_gemm_for_shape(align, n, k):
                 return align
         return self.fallback_experts.eplb_tile_m_hint
 
