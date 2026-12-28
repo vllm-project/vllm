@@ -1716,9 +1716,18 @@ class Scheduler(SchedulerInterface):
                         # It must fit beside the failed loads' reservations, held
                         # until they are scheduled, but the scan may never reach
                         # them behind it. Schedule them first, then stop.
-                        freed_loads_first = FCFSRequestQueue(
-                            r for r in self.waiting if r in self._freed_failed_loads
-                        )
+                        if self.policy == SchedulingPolicy.PRIORITY:
+                            # Same order as iterating self.waiting, which would
+                            # pop a copy of the whole heap.
+                            skipped = set(step_skipped_waiting)
+                            freed = sorted(
+                                r for r in self._freed_failed_loads if r not in skipped
+                            )
+                        else:
+                            freed = [
+                                r for r in self.waiting if r in self._freed_failed_loads
+                            ]
+                        freed_loads_first = FCFSRequestQueue(freed)
                         self.waiting.remove_requests(freed_loads_first)
                         continue
                     break
