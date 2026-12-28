@@ -59,6 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -239,6 +240,11 @@ class _StoreJobSink:
         self._trigger = trigger
         self.jobs: dict[int, TransferJob] = {}
 
+    def get_cached_block_ids(
+        self, block_hash: BlockHash, group_ids: list[int]
+    ) -> list[int] | None:
+        return self._scheduler.get_cached_block_ids(block_hash, group_ids)
+
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
@@ -371,6 +377,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
+        self._cached_block_ids: CachedBlockIds | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         # Groups whose blocks can be freed and reused while a request runs.
         self._running_freed_groups: tuple[int, ...] = tuple(
@@ -2861,10 +2868,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._maybe_observe_lookup_async_delay(req_status)
 
             if self._store_finished_decode and block_ids:
-                # Save the exact sources before Core drops the request block
-                # table.
+                # Resolve recovered sources from Core's cache before its
+                # request block table is dropped.
                 req_status.finished_boundary_state_offloads = (
-                    collect_finished_decode_states(self.config, req_status, block_ids)
+                    collect_finished_decode_states(
+                        self.config, req_status, block_ids, self.get_cached_block_ids
+                    )
                 )
 
             # Keep req_status alive: the store handlers process finished_req_ids
@@ -2913,14 +2922,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._core_block_ids = core_block_ids
 
     def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
-        """Bind the scheduler's lookup of cached blocks for the store handlers.
+        """Bind Core's cached-block lookup for finish and preemption stores.
 
         Args:
             cached_block_ids: returns the ids of the blocks cached under a hash.
 
         """
-        for handler in self._store_handlers.values():
-            handler.bind_cached_block_ids(cached_block_ids)
+        self._cached_block_ids = cached_block_ids
+
+    def get_cached_block_ids(
+        self, block_hash: BlockHash, group_ids: list[int]
+    ) -> list[int] | None:
+        assert self._cached_block_ids is not None, (
+            "bind_cached_block_ids was not called"
+        )
+        return self._cached_block_ids(block_hash, group_ids)
 
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
