@@ -110,6 +110,30 @@ def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
     assert not layer.scheme.ocp_mx_linear.supports_quantized_input(layer)
 
 
+def test_akr_gemm_skips_requantization_source(routes, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear.requantization_source import (
+        FakeMxFp8LinearKernel,
+    )
+    from vllm.models.minimax_m3.amd import akr_gemm
+
+    routes(enabled=True)
+    assert akr_config.on("gemm")
+    monkeypatch.setattr(
+        akr_gemm.AkrMxfp8LinearKernel,
+        "is_supported",
+        classmethod(lambda cls, compute_capability=None: (True, None)),
+    )
+    layer = torch.nn.Module()
+    source = FakeMxFp8LinearKernel()
+    layer.scheme = SimpleNamespace(ocp_mx_linear=source)
+
+    assert not akr_gemm.mark_akr_linear(layer)
+    assert layer.scheme.ocp_mx_linear is source
+    assert not akr_gemm.is_akr_layer(layer)
+
+
 def test_akr_gemm_backs_off_under_monokernel(routes, monkeypatch):
     from types import SimpleNamespace
 
