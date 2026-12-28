@@ -3458,8 +3458,10 @@ def test_model_share_reload_weights_and_loader_fallback(monkeypatch, tmp_path):
     Covers frozen `WeightCacheKey` reuse across post-load config mutation and
     peer updates, LoRA unwrap/rewrap, quantized post-load hooks, exporting
     guards (including `fallback=True`), lease cleanup on failure, post-copy
-    ack warning, and real disk fallback.
+    ack warning, cold-load fallback buffer release, and real disk fallback.
     """
+    import weakref
+
     from safetensors.torch import save_file
 
     from tests.config_utils import create_test_vllm_config
@@ -3473,6 +3475,8 @@ def test_model_share_reload_weights_and_loader_fallback(monkeypatch, tmp_path):
     )
     from vllm.lora.layers import BaseLayerWithLoRA
     from vllm.model_executor.model_loader import get_model_loader
+    from vllm.model_executor.model_loader.base_loader import get_bound_model_loader
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
     from vllm.model_executor.model_loader.reload.layerwise import (
         record_metadata_for_reloading,
@@ -3482,7 +3486,7 @@ def test_model_share_reload_weights_and_loader_fallback(monkeypatch, tmp_path):
     from vllm.model_executor.utils import runtime_scratch_device
     from vllm.preload import model_share as model_share_mod
     from vllm.preload.model_share import ModelShareEngine
-    from vllm.preload.transport import SeedConfig
+    from vllm.preload.transport import SeedConfig, SeedTransport
     from vllm.preload.utils import collect_tensors
     from vllm.preload.weight_seed.utils import build_manifest
 
@@ -3618,6 +3622,51 @@ def test_model_share_reload_weights_and_loader_fallback(monkeypatch, tmp_path):
                 reload_weights(
                     dst_cfg, bad_model, None, None, is_checkpoint_format=True
                 )
+
+            # Cold-load disk fallback must run outside `except` so failed peer
+            # buffers in `WeightMover.fill()`'s traceback are released before
+            # `DefaultModelLoader` allocates weights, while still binding self.
+            failed_buf_refs: list[weakref.ref[torch.Tensor]] = []
+            buffers_alive_at_fallback: list[bool] = []
+            fallback_model = torch.nn.Module()
+
+            def _fail_copy_into(storages, seed, buffers):
+                failed_buf_refs.extend(weakref.ref(b) for b in buffers if b.nbytes)
+                raise RuntimeError("simulated peer copy failure")
+
+            def _observe_fallback(self_loader, *args, **kwargs):
+                buffers_alive_at_fallback.append(
+                    any(ref() is not None for ref in failed_buf_refs)
+                )
+                return fallback_model
+
+            load_fb_cfg = replace(
+                dst_cfg,
+                model_share_config=ModelShareConfig(
+                    peers=[f"127.0.0.1:{port}"],
+                    token=token,
+                    export=False,
+                    fallback=True,
+                ),
+            )
+            load_fb_loader = get_model_loader(load_fb_cfg.load_config)
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(mover, "copy_into", _fail_copy_into)
+                    mp.setattr(DefaultModelLoader, "load_model", _observe_fallback)
+                    assert (
+                        load_fb_loader.load_model(load_fb_cfg, load_fb_cfg.model_config)
+                        is fallback_model
+                    )
+            finally:
+                model_share_mod.acknowledge_lease(
+                    SeedTransport(
+                        seed_config=SeedConfig(source=("127.0.0.1", port), token=token)
+                    )
+                )
+            assert failed_buf_refs
+            assert buffers_alive_at_fallback == [False]
+            assert get_bound_model_loader(fallback_model) is load_fb_loader
         finally:
             source_engine.shutdown(timeout_s=0.5, raise_on_timeout=True)
 

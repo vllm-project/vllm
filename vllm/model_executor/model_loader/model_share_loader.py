@@ -67,7 +67,7 @@ class ModelShareLoader(BaseModelLoader):
         except (OSError, RuntimeError, ValueError, UnsupportedQuantForIPCError) as e:
             if not config.fallback:
                 raise
-            logger.warning("Peer model reload failed (%s); reloading from disk", e)
+            logger.warning("Peer model reload failed (%s); reloading from disk", str(e))
         fallback_load_config = replace(vllm_config.load_config, load_format="auto")
         DefaultModelLoader(fallback_load_config).reload_model(
             vllm_config, model_config, model, is_checkpoint_format=True
@@ -83,12 +83,14 @@ class ModelShareLoader(BaseModelLoader):
         self._cache_key = engine.cache_key
         self._cache_model_id = self._model_id(model_config)
         assert vllm_config.model_share_config is not None
+        model: torch.nn.Module | None = None
         try:
             model = engine.load_model(prefix=prefix)
         except (OSError, RuntimeError, ValueError) as e:
             if not vllm_config.model_share_config.fallback:
                 raise
-            logger.warning("Peer model load failed (%s); loading from disk", e)
+            logger.warning("Peer model load failed (%s); loading from disk", str(e))
+        if model is None:
             fallback_load_config = replace(self.load_config, load_format="auto")
             model = DefaultModelLoader(fallback_load_config).load_model(
                 vllm_config, model_config, prefix
