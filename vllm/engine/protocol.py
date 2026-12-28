@@ -49,8 +49,7 @@ class StreamingInput:
 class EngineClient(ABC):
     """Protocol class for Clients to Engine."""
 
-    draining: bool = False
-    """Set once shutdown starts."""
+    _draining: bool = False
 
     vllm_config: VllmConfig
     model_config: ModelConfig
@@ -98,6 +97,14 @@ class EngineClient(ABC):
             GracefulHTTPError: If the request cannot be admitted.
 
         """
+
+    @property
+    def draining(self) -> bool:
+        """Whether shutdown has started. It cannot be undone."""
+        return self._draining
+
+    def start_draining(self) -> None:
+        self._draining = True
 
     def check_draining(self) -> None:
         """Reject a new request with a 503, before its response is started."""
