@@ -128,6 +128,7 @@ def test_rocm_cpu_to_device_uses_dma() -> None:
         device_to_cpu=False,
         host_memory_is_pinned=True,
         page_sizes=(512,),
+        copy_sizes=(512,),
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch
@@ -145,6 +146,7 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
         device_to_cpu=False,
         host_memory_is_pinned=True,
         page_sizes=(512,),
+        copy_sizes=(512,),
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is not ops.swap_blocks_batch
@@ -152,6 +154,7 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
         device_to_cpu=False,
         host_memory_is_pinned=False,
         page_sizes=(512,),
+        copy_sizes=(512,),
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch
@@ -171,6 +174,7 @@ def test_cuda_runtime_disables_transfer_timing_under_cc(
         device_to_cpu=True,
         host_memory_is_pinned=True,
         page_sizes=(512,),
+        copy_sizes=(512,),
     )
 
     assert isinstance(engine, TorchCopyEngine)

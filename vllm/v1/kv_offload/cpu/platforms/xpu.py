@@ -36,6 +36,7 @@ class XPURuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        copy_sizes: Sequence[int],
     ) -> CopyEngine:
         # Resolved here, not at module import, so importing this module on a
         # non-XPU build is safe.

@@ -40,8 +40,12 @@ class DeviceRuntime(ABC):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        copy_sizes: Sequence[int],
     ) -> CopyEngine:
-        """Create the copy engine for one transfer direction."""
+        """Create the copy engine for one transfer direction.
+
+        `copy_sizes` are the descriptor payload sizes and select the copy path;
+        `page_sizes` only tune the copy kernel."""
 
     def relax_stream_capture(self) -> None:  # noqa: B027
         """Allow host registration while another thread captures a graph."""

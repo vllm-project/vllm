@@ -89,6 +89,41 @@ def test_local_endpoint_rows_and_cleanup(iid):
     assert endpoint.cpu_rows == []
 
 
+@pytest.mark.parametrize(
+    "canonical_layout,copy_sizes", [(True, [128, 128]), (False, [1024])]
+)
+def test_local_endpoint_passes_submitted_copy_sizes(
+    iid, host_register, canonical_layout, copy_sizes
+):
+    """The runtime selects the load path from the fragments a canonical page is
+    copied in, and from the whole page otherwise."""
+    ref = _ref(_nhd_mapping())
+    runtime = MagicMock(spec=DeviceRuntime)
+    with _region(iid) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=CanonicalKVCaches(
+                tensors=[
+                    CanonicalKVCacheTensor(
+                        tensor=torch.zeros(ref.page_size_bytes, dtype=torch.int8),
+                        page_size_bytes=ref.page_size_bytes,
+                    )
+                ],
+                group_data_refs=[[ref]],
+            ),
+            blocks_per_chunk=1,
+            num_cpu_chunks=4,
+            mmap_region=region,
+            canonical_layout=canonical_layout,
+            runtime=runtime,
+        )
+        endpoint.create_engine(device_to_cpu=False)
+        endpoint.cleanup()
+
+    kwargs = runtime.create_copy_engine.call_args.kwargs
+    assert kwargs["copy_sizes"] == copy_sizes
+    assert kwargs["page_sizes"] == [1024]
+
+
 @pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
 def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
     """The endpoint turns ready only after its region is pre-faulted and pinned."""
