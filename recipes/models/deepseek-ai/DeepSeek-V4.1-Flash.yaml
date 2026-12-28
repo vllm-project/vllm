@@ -26,6 +26,7 @@ meta:
     mi350x: verified
     mi355x: verified
     dgx_station_gb300: verified
+    rtx_pro_6000_8x: verified
 
 model:
   model_id: "deepseek-ai/DeepSeek-V4.1-Flash"
@@ -189,6 +190,14 @@ variants:
           - "6144"
           - "--compilation-config"
           - '{"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,32,40,48,64,96,128]}'
+      # 8x RTX PRO 6000 (96 GB, SM120, PCIe). The nightly carries the null-block
+      # guard for compressed KV slots (vllm-project/vllm#73388), which 0.36.0
+      # lacks; without it a data-parallel rank can return NaN logits on SM120
+      # (vllm-project/vllm#73347). Move to a release pin once one ships it.
+      rtx_pro_6000_8x:
+        docker_image: "vllm/vllm-openai:nightly-5a75d5f1ae90e6fdc92997f247f6a850f01e6d12@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964"
+        install:
+          pip: false
   fp8_1214:
     # 2026-12-14 weight refresh, opt-in for now: the vllm-ascend overlay pins its
     # 950DT serve flags (--served-model-name ...-1017) and default preset on
@@ -234,8 +243,13 @@ kv_offload_support:
 
 strategy_hardware:
   # Single GPU; only TP1 is measured.
+  # RTX PRO 6000 8x: TP8 and DEP8 have rows; TEP has no SM120 settings, and PD
+  # needs a second node this non-scalable profile does not have.
   single_node_tep:
     dgx_station_gb300: unsupported
+    rtx_pro_6000_8x: unsupported
+  pd_cluster:
+    rtx_pro_6000_8x: unsupported
   single_node_dep:
     dgx_station_gb300: unsupported
 
@@ -271,6 +285,7 @@ strategy_overrides:
       gb300: 2
       mi355x: 2
       dgx_station_gb300: 1
+      rtx_pro_6000_8x: 8
     hardware_overrides:
       # 288 GiB per card. The Engram tables cost 47.2 GiB of device memory per
       # rank at TP4 and 94.4 GiB at TP2, which does not fit beside half the
@@ -373,6 +388,20 @@ strategy_overrides:
           - "fp8_ds_mla"
           - "--max-num-seqs"
           - "24"
+      # Exact-GPU override, after the shared Blackwell block. The mxfp4 indexer
+      # cache is SM10x only (vLLM refuses it on SM120), so keep the sparse MLA
+      # backend without the indexer settings.
+      # The extensible KV cache is off because its sizing warm-up can crash with an
+      # illegal memory access on this GPU (vllm-project/vllm#68897).
+      rtx_pro_6000_8x:
+        extra_args:
+          - "--no-enable-extensible-kv-cache"
+          - "--attention-config"
+          - '{"backend":"FLASHINFER_MLA_SPARSE_DSV41"}'
+          - "--engram-config"
+          - '{"cpu_offload":true}'
+          - "--max-num-batched-tokens"
+          - "8192"
       b300:
         extra_args:
           - "--engram-config"
@@ -408,6 +437,22 @@ strategy_overrides:
           - "128"
           - "--engram-config"
           - '{"embedding_across_dp":true}'
+      # MegaMoE, mega attention and the mxfp4 indexer have no SM120 kernels. The
+      # DP ranks share one host copy of the Engram tables (dp_shared_memory,
+      # on by default with cpu_offload).
+      # The extensible KV cache is off because its sizing warm-up can crash with an
+      # illegal memory access on this GPU (vllm-project/vllm#68897).
+      rtx_pro_6000_8x:
+        extra_args:
+          - "--no-enable-extensible-kv-cache"
+          - "--kernel-config"
+          - '{"moe_backend":"auto"}'
+          - "--attention-config"
+          - '{"backend":"FLASHINFER_MLA_SPARSE_DSV41"}'
+          - "--engram-config"
+          - '{"cpu_offload":true}'
+          - "--max-num-batched-tokens"
+          - "8192"
   pd_cluster:
     # Verified 1P1D on GB200 NVL4: one tray per role, TP4 each, NIXL transfer.
     # GB300's DEP2 prefill + DEP16/DEP32 decode is the gb300_agentx_pd preset;
@@ -2220,6 +2265,9 @@ presets:
       `--dyn-reasoning-parser`), so the workers run without vLLM parsers.
 
 hardware_notes:
+  rtx_pro_6000_8x:
+    title: "Engram tables in host memory; pinned nightly image"
+    body: "8x RTX PRO 6000 Blackwell (96 GB, PCIe, no NVLink) with the Engram tables (183 GiB) in host memory. Data + Expert Parallel shares one copy between the ranks, through /dev/shm where fabric handles are unavailable, so run the container with --ipc=host. The image is a pinned nightly because vLLM 0.36.0 and earlier lack vllm-project/vllm#73388, a fix for NaN output under data parallelism on this GPU. It needs an NVIDIA driver that supports CUDA 13.2. The extensible KV cache is off because its sizing warm-up can crash at startup on this GPU (vllm-project/vllm#68897). Measured on the 1214 checkpoint without speculative decoding, random 1,024 in / 1,024 out: TP8 gives 125 / 1,069 / 1,901 output tok/s at 1 / 32 / 128 concurrent requests, and Data + Expert Parallel gives 2,776 / 6,652 at 128 / 512. GSM8K is 96.8% on TP8 and 97.1% on Data + Expert Parallel."
   dgx_station_gb300:
     title: "Weights in Grace memory (UVA offload)"
     body: "Single GB300 with both Engram tables and 60 GiB of routed experts in pinned Grace memory (UVA offload). Measured on a nightly image; vLLM 0.31.0 carries every flag this row uses. The first boot on a new flag set runs a 75-90 min FlashInfer autotune; keep /root/.cache/vllm on a persistent volume."
