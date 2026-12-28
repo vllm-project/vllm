@@ -226,7 +226,8 @@ COPY --from=ucx-nixl-build /tmp/nixl_wheels /tmp/nixl_wheels
 
 ENV LD_LIBRARY_PATH=/opt/ucx/lib:${LD_LIBRARY_PATH}
 
-# Install RDMA runtime libraries (no build tools) and the pre-built NIXL wheel.
+# Install RDMA/hwloc runtime libraries (no build tools) and the pre-built NIXL wheel.
+# libhwloc15 is required by DeepSymm's native topology and moe_ep extensions.
 # Do not uninstall/reinstall large Python packages here to avoid extra layer
 # churn; final package resolution remains in the later app install step.
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -240,6 +241,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     libmlx4-1 \
     ibverbs-providers \
     librdmacm1t64 \
+    libhwloc15 \
     && rm -rf /var/lib/apt/lists/* \
     && uv pip install --no-deps /tmp/nixl_wheels/nixl*.whl \
     && uv pip install --no-deps nixl==${NIXL_VERSION} \
@@ -255,6 +257,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-build-isolation -r /vllm-workspace/requirements/test/xpu.txt && \
     uv pip install --no-build-isolation --require-hashes --no-deps \
         -r /vllm-workspace/requirements/test/kv_connectors_xpu.txt
+
+# Workaround: install the cp314 DeepSymm wheel directly until multi-Python/abi3
+# wheels are available and can be moved to requirements/xpu.txt.
+ARG DEEPSYMM_WHEEL_URL="https://github.com/intel/DeepSymm/releases/download/v1.0.0/deep_symm-1.0.0+098adaf-cp314-cp314-linux_x86_64.whl"
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --no-deps "${DEEPSYMM_WHEEL_URL}"
 
 # Keep source-dependent layers near the end so frequent code-only changes
 # don't invalidate heavy dependency and UCX/NIXL layers.

@@ -5,7 +5,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from vllm.utils.import_utils import PlaceholderModule, _has_module, import_plugin
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import (
+    PlaceholderModule,
+    _has_module,
+    has_deepsymm,
+    import_plugin,
+)
 
 
 def _raises_module_not_found():
@@ -102,6 +108,11 @@ class TestHasModule:
             result = _has_module("json")  # should hit cache
             mock_spec.assert_not_called()
             assert result is True
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires Intel XPU")
+def test_has_deepsymm_on_xpu():
+    assert has_deepsymm() is True
 
 
 class TestImportPlugin:
