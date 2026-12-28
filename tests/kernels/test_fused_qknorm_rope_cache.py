@@ -246,3 +246,123 @@ def test_fp8_query_store_preserves_model_dtype_kv_and_cache():
         torch.testing.assert_close(output, expected, atol=0, rtol=0)
     for output, expected in zip((key_cache, value_cache), stored):
         torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "rotary_dim", "kv_cache_dtype", "fp8_query"),
+    [
+        pytest.param(64, 64, "auto", False, id="d64-auto"),
+        pytest.param(128, 128, "auto", False, id="d128-auto"),
+        pytest.param(192, 128, "fp8", True, id="d192-narrow-fp8"),
+        pytest.param(192, 192, "fp8", False, id="d192-wide-fp8"),
+        pytest.param(256, 256, "auto", False, id="d256-auto"),
+    ],
+)
+def test_unaligned_inputs_match_reference(
+    head_dim, rotary_dim, kv_cache_dtype, fp8_query
+):
+    """Unaligned base pointers and odd strides must fall back cleanly."""
+    torch.manual_seed(7)
+    num_tokens, nq, nkv, block_size, max_pos, eps = 13, 5, 2, 16, 64, 1e-5
+    width = (nq + 2 * nkv) * head_dim
+    # Shift by 1 element and use odd row stride so global addresses are 2B-aligned.
+    qkv_storage = torch.randn(
+        num_tokens, width + 3, device="cuda", dtype=torch.bfloat16
+    )
+    qkv = qkv_storage[:, 1 : 1 + width]
+    qw = torch.randn(head_dim + 3, device="cuda", dtype=torch.bfloat16)[
+        1 : 1 + head_dim
+    ]
+    kw = torch.randn(head_dim + 3, device="cuda", dtype=torch.bfloat16)[
+        1 : 1 + head_dim
+    ]
+    cos_sin_storage = torch.randn(
+        max_pos, rotary_dim + 3, device="cuda", dtype=torch.bfloat16
+    )
+    cos_sin = cos_sin_storage[:, 1 : 1 + rotary_dim]
+    positions = torch.randint(max_pos, (num_tokens,), device="cuda")
+    num_blocks = (num_tokens + block_size - 1) // block_size + 1
+    cache_dtype = torch.uint8 if kv_cache_dtype == "fp8" else torch.bfloat16
+    cache_elems = num_blocks * block_size * nkv * head_dim
+    key_cache = torch.zeros(cache_elems + 3, device="cuda", dtype=cache_dtype)[
+        1 : 1 + cache_elems
+    ].view(num_blocks, block_size, nkv, head_dim)
+    value_cache = torch.zeros(cache_elems + 3, device="cuda", dtype=cache_dtype)[
+        1 : 1 + cache_elems
+    ].view(num_blocks, block_size, nkv, head_dim)
+    slots = torch.randperm(num_blocks * block_size, device="cuda")[:num_tokens]
+    slots[1::3] = -1
+    k_scale = torch.tensor(0.5, device="cuda")
+    v_scale = torch.tensor(1.5, device="cuda")
+
+    q, k, v = ops.fused_qknorm_rope_cache(
+        qkv,
+        qw,
+        kw,
+        cos_sin,
+        positions,
+        slots,
+        key_cache,
+        value_cache,
+        nq,
+        nkv,
+        head_dim,
+        rotary_dim,
+        eps,
+        q_dtype=torch.float8_e4m3fn if fp8_query else None,
+        kv_cache_dtype=kv_cache_dtype,
+        q_scale=1 / 256 if fp8_query else 1.0,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+
+    q_in, k_in, v_in = qkv.split(
+        (nq * head_dim, nkv * head_dim, nkv * head_dim), dim=-1
+    )
+    expected_q = norm_rope_reference(
+        q_in.reshape(num_tokens, nq, head_dim),
+        qw,
+        cos_sin,
+        positions,
+        rotary_dim,
+        eps,
+        0.0,
+    ).reshape(num_tokens, nq * head_dim)
+    expected_k = norm_rope_reference(
+        k_in.reshape(num_tokens, nkv, head_dim),
+        kw,
+        cos_sin,
+        positions,
+        rotary_dim,
+        eps,
+        0.0,
+    ).reshape_as(k)
+    if fp8_query:
+        expected_q_fp8 = (
+            (expected_q.float() * 256).clamp(-448, 448).to(torch.float8_e4m3fn)
+        )
+        torch.testing.assert_close(
+            q.float(), expected_q_fp8.float(), rtol=2e-2, atol=2e-2
+        )
+    else:
+        torch.testing.assert_close(q, expected_q, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(k, expected_k, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(v, v_in, rtol=0, atol=0)
+
+    expected_kc = torch.zeros_like(key_cache)
+    expected_vc = torch.zeros_like(value_cache)
+    ops.reshape_and_cache_flash(
+        k.reshape(num_tokens, nkv, head_dim),
+        v.reshape(num_tokens, nkv, head_dim),
+        expected_kc,
+        expected_vc,
+        slots,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+    for actual, expected in ((key_cache, expected_kc), (value_cache, expected_vc)):
+        if kv_cache_dtype == "fp8":
+            assert (actual.int() - expected.int()).abs().max() <= 1
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
