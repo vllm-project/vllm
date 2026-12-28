@@ -120,9 +120,9 @@ def test_draft_lm_head_takes_5_rows_off_wvsplitk(
     finally:
         _set_gate(monkeypatch, on=False)
 
-    # Only the 5 rows with --monokernel leave wvSplitK. Every other call
-    # keeps vLLM's dispatch, which takes wvSplitK for up to 5 rows.
-    padded = monokernel and rows == draft_lm_head.ROWS
+    # On gfx942 the 5 rows leave wvSplitK with or without --monokernel. Every
+    # other call keeps vLLM's dispatch, which takes wvSplitK for up to 5 rows.
+    padded = rows == draft_lm_head.ROWS
     assert wvsplitk_rows == ([] if padded or rows > 5 else [rows])
     assert got.shape == (rows, VOCAB_SHARD)
     want = x.to(torch.bfloat16).float() @ w.to(torch.bfloat16).float().T
