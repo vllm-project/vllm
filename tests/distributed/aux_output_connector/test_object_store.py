@@ -2349,3 +2349,69 @@ def test_packed_read_mr_handles_mixed_and_small_then_large_without_cliff(monkeyp
     assert (native.get_into_calls, native.buf_get_calls) == (g0, b0 + 1)
     assert store._supports_mr_get is True
     writer.close()
+
+
+@pytest.mark.parametrize("use_mr", [True, False], ids=["mr-slab", "put-batch"])
+def test_parallel_write_serialization_dispatches_above_threshold(monkeypatch, use_mr):
+    """Large write batches serialize in parallel via _pool_map_wait."""
+    monkeypatch.setattr(object_store, "_PARALLEL_READ_MIN_BYTES", 4096)
+    pool_calls: list[int] = []
+    orig_pool_map = object_store._pool_map_wait
+    monkeypatch.setattr(
+        object_store,
+        "_pool_map_wait",
+        lambda p, fn, items: (
+            pool_calls.append(len(items)),
+            orig_pool_map(p, fn, items),
+        )[1],
+    )
+    _, store = _make_fake_mr_store(mr_put=use_mr, mr_get=use_mr)
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    rng = np.random.default_rng(5)
+    t4 = np.arange(4, dtype=np.int32)
+    tiny = rng.integers(0, 10, (4, 8), dtype=np.int16)
+    # Below threshold -> inline.
+    writer.put(
+        [
+            (f"p/t-{i}", {"hidden_states": tiny, "token_ids": t4}, {"start": "0"})
+            for i in range(2)
+        ]
+    )
+    wait_for_writer(writer)
+    assert pool_calls == []
+
+    # Above threshold -> parallel via _pool_map_wait.
+    big = rng.integers(-500, 500, (6, 8, 64), dtype=np.int16)
+    objs = [
+        (
+            f"p/b-{i}",
+            {
+                "hidden_states": big[i],
+                "token_ids": np.arange(i * 8, (i + 1) * 8, dtype=np.int32),
+            },
+            {"start": str(i * 8)},
+        )
+        for i in range(6)
+    ]
+    spans = [(f"p/b-{i}", i * 8, (i + 1) * 8) for i in range(6)]
+    writer.put(objs)
+    wait_for_writer(writer)
+    assert pool_calls == [6]
+    got, tids, pos = read_aux_spans(store, spans, field="hidden_states")
+    np.testing.assert_array_equal(got, big.reshape(-1, 64))
+    verify_aux_rows(
+        np.arange(48, dtype=np.int32), np.arange(48, dtype=np.int64), tids, pos
+    )
+
+    if use_mr:
+        # Fallback exception after _try_mr_slab -> None must not double-put slot.
+        monkeypatch.setattr(writer, "_try_mr_slab", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            object_store, "_serialize_object", Mock(side_effect=RuntimeError("boom"))
+        )
+        writer.put(
+            [("p/err", {"hidden_states": tiny, "token_ids": t4}, {"start": "0"})]
+        )
+        wait_for_writer(writer)
+        assert writer._free_mr_slots is not None and writer._free_mr_slots.qsize() == 3
+    writer.close()
