@@ -2821,7 +2821,9 @@ class TestFireRedASR2EncoderCudaGraph:
             set_default_torch_dtype(self.dtype),
             torch.device(self.device),
         ):
-            self.model = FireRedASR2ForConditionalGeneration(vllm_config=vllm_config)
+            self.model = FireRedASR2ForConditionalGeneration(  # ty: ignore[abstract-class-instantiation]
+                vllm_config=vllm_config
+            )
         for param in self.model.parameters():
             param.data.normal_(0.0, 0.05)
         self.mgr = EncoderCudaGraphManager(
