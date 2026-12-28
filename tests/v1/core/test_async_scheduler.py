@@ -60,6 +60,45 @@ def test_latency_tiers_preserve_native_order(policy, hint):
     assert list(scheduler.schedule().num_scheduled_tokens) == ["ordinary"]
 
 
+@pytest.mark.parametrize(
+    ("running", "chunked", "expected"),
+    [
+        (3, False, {"ordinary": 4}),
+        (2, False, {"urgent": 30}),
+        (3, True, {"urgent": 29}),
+    ],
+)
+def test_latency_tiers_account_for_decode_budget(
+    running: int, chunked: bool, expected: dict[str, int]
+):
+    scheduler = create_scheduler(
+        model=create_test_model_config().model,
+        skip_tokenizer_init=True,
+        scheduler_cls=LatencyTierScheduler,
+        async_scheduling=True,
+        max_num_batched_tokens=32,
+        max_model_len=32,
+        enable_chunked_prefill=chunked,
+    )
+    for req in create_requests(running, num_tokens=4):
+        scheduler.add_request(req)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    (ordinary,) = create_requests(1, num_tokens=4, req_ids=["ordinary"])
+    (urgent,) = create_requests(
+        1,
+        num_tokens=30,
+        req_ids=["urgent"],
+        sampling_params=SamplingParams(max_tokens=1, extra_args={"ttft_tier": "fast"}),
+    )
+    scheduler.add_request(ordinary)
+    scheduler.add_request(urgent)
+    output = scheduler.schedule()
+    decodes = {str(i): 1 for i in range(running)}
+    assert output.num_scheduled_tokens == decodes | expected
+
+
 def test_latency_tiers_bound_bypasses_across_admissions():
     scheduler = create_scheduler(
         model=create_test_model_config().model,

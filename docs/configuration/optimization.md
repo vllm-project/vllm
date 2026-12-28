@@ -149,9 +149,12 @@ For offline inference, set the same two keys in `SamplingParams.extra_args`.
 The scheduler may move one of the first seven waiting requests to the front
 per step. It weighs both tiers against prompt length and the requested output
 limit. When running decodes request faster streaming, it favors shorter prompts
-to reduce interference. Each waiter can be passed at most six times by this
-policy. The hints provide no deadline guarantee, and other requests may wait
-longer. On a shared service, enforce tier entitlements at the gateway.
+to reduce interference. With chunked prefill disabled, the scheduler estimates
+one token per running decode and avoids promoting prompts longer than the
+remaining budget. This estimate uses the full prompt length before prefix
+cache lookup. Each waiter can be passed at most six times by this policy.
+The hints provide no deadline guarantee, and other requests may wait longer.
+On a shared service, enforce tier entitlements at the gateway.
 
 An all-normal candidate prefix keeps its order. Priority scheduling,
 cache-aware admission, cross-rank prefill hold, a prefill interval above one,

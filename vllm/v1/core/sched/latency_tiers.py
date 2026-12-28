@@ -96,6 +96,13 @@ class LatencyTierScheduler(Scheduler):
 
         def score(i: int) -> float:
             req = candidates[i]
+            # An unsplittable prompt can block the whole waiting queue.
+            # Estimate one token per running decode before promoting it.
+            if (
+                not self.scheduler_config.enable_chunked_prefill
+                and req.num_prompt_tokens + count > self.max_num_scheduled_tokens
+            ):
+                return float("-inf")
             first, stream = weights[i]
             return (
                 first
