@@ -159,7 +159,7 @@ Create `kv_events_params.json`:
     "kv_events_off": {"kv_events_config.enable_kv_cache_events": false},
     "kv_events_on": {
         "kv_events_config.enable_kv_cache_events": true,
-        "kv_events_config.endpoint": "tcp://127.0.0.1:5557"
+        "kv_events_config.endpoint": "ipc:///tmp/vllm-kv-events"
     }
 }
 ```
@@ -175,6 +175,10 @@ vllm bench sweep serve \
 vllm bench sweep compare benchmarks/results/kv_events \
     --compare-by kv_events_config.enable_kv_cache_events --baseline false
 ```
+
+The `ipc://` endpoint keeps the publisher local to the host. A `tcp://`
+endpoint binds only with a wildcard host such as `tcp://*:5557`; with a
+specific host the publisher connects to it instead.
 
 The comparison reports throughput, TTFT, TPOT, ITL and end-to-end latency
 with events on relative to events off; see
