@@ -1843,8 +1843,7 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             data[f"deepstack_input_embeds_{layer_idx}"] = scattered
         self.deepstack_input_embeds = IntermediateTensors(data)
 
-    def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
-        # The cache is rebuilt per batch, so drop it whole rather than a prefix.
+    def _clear_deepstack_input_embeds(self) -> None:
         self.deepstack_input_embeds = None
 
     def embed_input_ids(
@@ -1903,8 +1902,7 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             inputs_embeds=inputs_embeds,
             deepstack_input_embeds=deepstack_input_embeds,
         )
-        num_tokens = 0 if inputs_embeds is None else inputs_embeds.size(0)
-        self._clear_deepstack_input_embeds(num_tokens)
+        self._clear_deepstack_input_embeds()
         return hidden_states
 
     def compute_logits(

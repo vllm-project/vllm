@@ -43,6 +43,7 @@ try:
         AmdSmiException,
         AmdSmiMemoryType,
         amdsmi_get_gpu_asic_info,
+        amdsmi_get_gpu_device_bdf,
         amdsmi_get_gpu_device_uuid,
         amdsmi_get_gpu_memory_total,
         amdsmi_get_processor_handles,
@@ -56,14 +57,9 @@ except ImportError as e:
 
 # import custom ops, trigger op registration
 try:
-    import vllm._C_stable_libtorch  # noqa: F401
+    import vllm._C  # noqa: F401
 except ImportError as e:
-    logger.warning("Failed to import from vllm._C_stable_libtorch with %r", e)
-
-try:
-    import vllm._rocm_C  # noqa: F401
-except ImportError as e:
-    logger.warning("Failed to import from vllm._rocm_C with %r", e)
+    logger.warning("Failed to import from vllm._C with %r", e)
 
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
@@ -384,7 +380,7 @@ def get_cdna_version() -> int:
 
 
 def get_rdna_version() -> float:
-    """RDNA generation of the current GPU: 3.5 (gfx1151), 3.0 (other gfx11),
+    """RDNA generation of the current GPU: 3.5 (gfx115x), 3.0 (other gfx11),
     4.0 (gfx12) or 0.0 when the GPU is not RDNA.
 
     Compare against ranges, e.g. `3 <= get_rdna_version() < 4` for RDNA3 and
@@ -393,7 +389,7 @@ def get_rdna_version() -> float:
     """
     if on_rdna4():
         return 4.0
-    if on_gfx1151():
+    if on_gfx115x():
         return 3.5
     if on_gfx11():
         return 3.0
@@ -540,6 +536,8 @@ def _get_backend_priorities(
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
@@ -689,19 +687,6 @@ class RocmPlatform(Platform):
         from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
 
         return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
-
-    @classmethod
-    def import_kernels(cls) -> None:
-        """Import ROCm-specific kernels."""
-        import contextlib
-
-        # Not super().import_kernels(): vllm._C isn't built on ROCm.
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
-
-        # Import ROCm-specific extension
-        with contextlib.suppress(ImportError):
-            import vllm._rocm_C  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -1166,6 +1151,9 @@ class RocmPlatform(Platform):
         if model_config is not None and model_config.quantization is None:
             compilation_config.enable_custom_op_by_default("rms_norm_gated")
 
+        if vllm_config.attention_config.sparse_mla_shard_q_min_avg_context is None:
+            vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
+
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CUDAGraphMode
@@ -1293,10 +1281,6 @@ class RocmPlatform(Platform):
     @classmethod
     def opaque_attention_op(cls) -> bool:
         return True
-
-    @classmethod
-    def is_navi(cls) -> bool:
-        return "gfx1" in _GCN_ARCH
 
     @classmethod
     def enable_multi_stream_overlap(
@@ -1526,6 +1510,18 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    @classmethod
+    @with_amdsmi_context
+    def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+        """Query amdsmi for GPU index -> PCI bus ID mapping."""
+        handles = amdsmi_get_processor_handles()
+        if not handles:
+            raise RuntimeError("amdsmi returned no GPU processor handles")
+        out: dict[int, str] = {}
+        for idx, handle in enumerate(handles):
+            out[idx] = amdsmi_get_gpu_device_bdf(handle)
+        return out
 
     @classmethod
     def get_accelerator_view_from_cpu_tensor(

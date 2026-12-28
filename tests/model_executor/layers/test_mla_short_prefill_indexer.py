@@ -14,6 +14,9 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
 )
+from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
+    DeepseekScalingRotaryEmbedding,
+)
 from vllm.models.deepseek_v32 import attention as deepseek_v32_attention
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.v1.attention.backends.mla.indexer import (
@@ -371,7 +374,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _k_scale=None,
         _k_scale_float=1.0,
         _q_scale=None,
-        _fp8_kv=True,
+        _fp8_query=True,
         _fp8_kv_needs_view=False,
         _index_rope_interleave=False,
         num_local_heads=num_heads,
@@ -389,15 +392,14 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
             ),
         ),
         _run_indexer=call("run_indexer"),
+        reserve_profile_memory=call("reserve_profile_memory"),
         forward_impl=call("dense_mha"),
-        _build_q_for_attn=call("build_q"),
-        _forward_sparse_mqa=call("sparse_mqa"),
+        _forward_mqa=call("sparse_mqa"),
         hisparse_cache=None,
         impl=SimpleNamespace(
             prepare_for_batch=lambda attn_metadata: None,
             record_logical_topk_ready=lambda: None,
         ),
-        _compute_uv_out=call("uv_out"),
     )
 
     index_k = torch.zeros(num_tokens, 4)
@@ -424,6 +426,8 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
     assert observed["fused_q"]["has_indexer"] is not should_skip
     assert (observed["fused_q"]["index_q"] is None) is should_skip
     assert calls.count("wq_b") == calls.count("run_indexer") == int(not should_skip)
+    # The profile run must claim what the attention layer allocates.
+    assert calls.count("reserve_profile_memory") == int(batch_kind == "dummy")
 
 
 def test_skipped_k_cache_insert_accepts_no_k(
@@ -475,6 +479,7 @@ def test_skipped_k_cache_insert_accepts_no_k(
 @pytest.mark.parametrize("fp8_query", [False, True])
 @pytest.mark.parametrize("prepared_mha", [False, True])
 def test_deepseek_v32_dispatches_selected_mha(
+    default_vllm_config,
     monkeypatch: pytest.MonkeyPatch,
     fp8_query: bool,
     prepared_mha: bool,
@@ -497,9 +502,12 @@ def test_deepseek_v32_dispatches_selected_mha(
         skip_topk=False,
         layer_name=MLA_LAYER,
         use_pcp=False,
+        dcp_q_replicate=False,
         _fp8_query=fp8_query,
         _use_sparse_mha=lambda _: True,
-        rotary_emb=lambda _positions, q: (q + 1, None),
+        rotary_emb=DeepseekScalingRotaryEmbedding(
+            2, 2, 32, 10000, False, 2, torch.float32
+        ),
         impl=SimpleNamespace(
             record_logical_topk_ready=lambda: None,
             prepare_for_batch=lambda _: None,
@@ -511,9 +519,9 @@ def test_deepseek_v32_dispatches_selected_mha(
     mqa_q = torch.randn(2, 1, 2)
     if fp8_query and not prepared_mha:
         mqa_q = mqa_q.to(torch.float8_e4m3fn)
-    mha_q = torch.cat(
-        (q_nope, q_pe + 1 if fp8_query and not prepared_mha else mqa_q), dim=-1
-    )
+    rotated_q, _ = layer.rotary_emb(torch.arange(2), q_pe.clone(), q_pe.clone())
+    expected_pe = rotated_q if fp8_query and not prepared_mha else mqa_q
+    mha_q = torch.cat((q_nope, expected_pe), dim=-1)
     kv_c = torch.empty(2, 2)
     k_pe = torch.empty(2, 2)
     output = torch.empty(2, 2)

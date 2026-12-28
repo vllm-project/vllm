@@ -19,10 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import BatchFeature
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
@@ -34,7 +31,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     IdentityInputNorm,
 )
-from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -538,16 +535,6 @@ class MistralContrastiveVisionAttention(nn.Module):
         return out
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 1,
-        "freqs_cis": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class MistralContrastiveVisionBlock(nn.Module):
     def __init__(
         self,
@@ -556,14 +543,16 @@ class MistralContrastiveVisionBlock(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.input_layernorm = RMSNorm(config.vision_dim, eps=config.vision_norm_eps)
+        self.input_layernorm = RMSNorm(
+            config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True
+        )
         self.self_attn = MistralContrastiveVisionAttention(
             config=config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )
         self.post_attention_layernorm = RMSNorm(
-            config.vision_dim, eps=config.vision_norm_eps
+            config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True
         )
         self.mlp = MistralContrastiveSwiGLUMLP(
             hidden_size=config.vision_dim,
@@ -580,14 +569,15 @@ class MistralContrastiveVisionBlock(nn.Module):
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
-        x = x + self.self_attn(
+        attn_out = self.self_attn(
             self.input_layernorm(x),
             freqs_cis=freqs_cis,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-        x = x + self.mlp(self.post_attention_layernorm(x))
+        normed, x = self.post_attention_layernorm(attn_out, residual=x)
+        x = x + self.mlp(normed)
         return x
 
 
@@ -651,7 +641,7 @@ class MistralContrastiveVisionModel(nn.Module):
             bias=False,
         )
         self.ln_pre = (
-            RMSNorm(config.vision_dim, eps=config.vision_norm_eps)
+            RMSNorm(config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True)
             if config.ln_pre
             else None
         )
@@ -666,13 +656,13 @@ class MistralContrastiveVisionModel(nn.Module):
             ]
         )
         self.pre_mm_projector_norm = RMSNorm(
-            config.vision_dim, eps=config.vision_norm_eps
+            config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True
         )
         self.patch_merger = MistralContrastivePatchMerger(
             config.vision_dim, config.spatial_merge_size
         )
         self.contrastive_pre_norm = RMSNorm(
-            config.vision_dim, eps=config.vision_norm_eps
+            config.vision_dim, eps=config.vision_norm_eps, enforce_enable=True
         )
         self.visual_projection = nn.Linear(
             config.vision_dim, config.projection_dim, bias=False
@@ -939,17 +929,6 @@ class MistralContrastiveTemporalMLP(nn.Module):
         return x
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 1,
-        "cos": 0,
-        "sin": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class MistralContrastiveTemporalBlock(nn.Module):
     """Matches HF `TemporalAttentionBlock` parameter layout directly."""
 
@@ -968,7 +947,7 @@ class MistralContrastiveTemporalBlock(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.num_heads = divide(num_heads, self.tp_size)
 
-        self.norm1 = nn.LayerNorm(dim)
+        self.norm1 = LayerNorm(dim, enforce_enable=True)
         self.qkv_proj = QKVParallelLinear(
             hidden_size=dim,
             head_size=self.head_dim,
@@ -990,7 +969,7 @@ class MistralContrastiveTemporalBlock(nn.Module):
             head_size=self.head_dim,
             prefix=f"{prefix}.attn",
         )
-        self.norm2 = nn.LayerNorm(dim)
+        self.norm2 = LayerNorm(dim, enforce_enable=True)
         self.mlp = MistralContrastiveTemporalMLP(
             dim=dim,
             mlp_dim=dim * mlp_ratio,
@@ -1026,8 +1005,8 @@ class MistralContrastiveTemporalBlock(nn.Module):
         )
         attn_out = attn_out.reshape(batch, seq_len, self.num_heads * self.head_dim)
         attn_out, _ = self.out_proj(attn_out)
-        x = x + attn_out
-        return x + self.mlp(self.norm2(x))
+        normed, x = self.norm2(attn_out, residual=x)
+        return x + self.mlp(normed)
 
 
 class MistralContrastiveTemporalEncoder(nn.Module):
@@ -1371,7 +1350,8 @@ class MistralContrastiveEmbeddingModel(
     """vLLM pooling/embedding model for Mistral Contrastive (Clipstral)."""
 
     is_pooling_model = True
-    supports_mm_device_do_normalize = True
+    # Clipstral resizes float32 pixels, which the uint8 device path cannot preserve.
+    supports_mm_device_do_normalize = False
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={

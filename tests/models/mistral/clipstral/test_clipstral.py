@@ -35,10 +35,8 @@ from vllm.models.mistral.clipstral.model import (
     MistralContrastiveMultiModalDataParser,
     MistralContrastiveMultiModalProcessor,
     MistralContrastivePatchMerger,
-    MistralContrastiveTemporalBlock,
     MistralContrastiveTemporalEncoder,
     MistralContrastiveTextModel,
-    MistralContrastiveVisionBlock,
     MistralContrastiveVisionModel,
     _apply_3d_rope,
     _build_3d_rope_cos_sin,
@@ -296,8 +294,6 @@ def test_mistral_contrastive_microbatch_chunking() -> None:
 
 def test_clipstral_compile_and_encoder_cudagraph_interfaces() -> None:
     assert issubclass(MistralContrastiveTextModel, TorchCompileWithNoGuardsWrapper)
-    assert issubclass(MistralContrastiveVisionBlock, TorchCompileWithNoGuardsWrapper)
-    assert issubclass(MistralContrastiveTemporalBlock, TorchCompileWithNoGuardsWrapper)
     assert supports_encoder_cudagraph(MistralContrastiveEmbeddingModel)
 
 
