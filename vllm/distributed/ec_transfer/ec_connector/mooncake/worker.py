@@ -39,6 +39,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakePushSpec,
     ECMooncakeWorkerMetadata,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metrics import (
+    ECMooncakeConnectorStats,
+    ECMooncakeMetricName,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
     ProducerPushManager,
     ProducerPushRecord,
@@ -105,6 +109,9 @@ class ECMooncakeWorker:
     With DP, the caller must route both halves of a request to the same replica
     and pass that replica's control address to the producer.
     """
+
+    # Default off for unit-test stubs constructed via `__new__` without `__init__`.
+    _collect_stats: bool = False
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
@@ -173,6 +180,8 @@ class ECMooncakeWorker:
         self._collecting_sources = False
         self._completed_loads: set[str] = set()
         self._failed_loads: set[str] = set()
+        self._collect_stats = True
+        self._stats = ECMooncakeConnectorStats()
         self._shutdown = False
         if self.is_producer:
             self._dispatcher = threading.Thread(
@@ -623,12 +632,22 @@ class ECMooncakeWorker:
         if tensor.nbytes != spec.nbytes:
             raise ValueError(f"EC source size mismatch for mm_hash={spec.mm_hash}")
 
+    def _sync_collect_stats(self, collect_stats: bool) -> None:
+        if not hasattr(self, "_stats"):
+            return
+        if self._collect_stats == collect_stats:
+            return
+        self._collect_stats = collect_stats
+        if not collect_stats:
+            self._stats.reset()
+
     def start_save_caches(
         self,
         metadata: ECMooncakeConnectorMetadata,
         encoder_cache: dict[str, torch.Tensor] | None = None,
         **kwargs: Any,
     ) -> None:
+        self._sync_collect_stats(metadata.collect_stats)
         self._collecting_sources = True
         new: dict[str, list[ProducerPushRecord]] = {}
         for spec in metadata.pushes:
@@ -639,6 +658,8 @@ class ECMooncakeWorker:
             except ValueError:
                 logger.warning("Rejected conflicting EC push", exc_info=True)
                 self._failed_saves.add(spec.request_id)
+                if self._collect_stats:
+                    self._stats.increase_counter(ECMooncakeMetricName.PUSH_FAILURES)
         for records in new.values():
             future = self._control_executor.submit(self._reserve_batch, records)
             future.add_done_callback(partial(self._reservation_batch_done, records))
@@ -1157,6 +1178,7 @@ class ECMooncakeWorker:
         encoder_cache: dict[str, torch.Tensor],
         **kwargs: Any,
     ) -> None:
+        self._sync_collect_stats(metadata.collect_stats)
         self._resolve_consumer_rank()
         if not self._is_receiving_rank:
             # Later pipeline stages never gather multimodal embeddings.
@@ -1188,11 +1210,17 @@ class ECMooncakeWorker:
                     tensor = None
             if tensor is None:
                 self._failed_loads.add(spec.transfer_id)
+                if self._collect_stats:
+                    self._stats.increase_counter(ECMooncakeMetricName.LOAD_FAILURES)
             else:
                 encoder_cache[spec.mm_hash] = tensor
                 self._completed_loads.add(spec.transfer_id)
                 if self.is_producer:
                     self._bind_push_source(tensor, spec.mm_hash)
+                if self._collect_stats:
+                    self._stats.increase_counter(
+                        ECMooncakeMetricName.LOAD_BYTES, spec.nbytes
+                    )
 
         # After the loads, so one dispatched before the finish is dropped too.
         dropped = []
@@ -1245,6 +1273,9 @@ class ECMooncakeWorker:
                         )
                     ready.append((push, shard))
                     written_pushes.setdefault(push.spec.transfer_id, push)
+            collect_stats = self._collect_stats
+            written_bytes = 0
+            write_duration_s = 0.0
             if ready:
                 # Stage each source once, then write it to every destination.
                 source_index = {
@@ -1297,7 +1328,11 @@ class ECMooncakeWorker:
                     writes: list[Callable[[], None]] = [
                         partial(write, *session) for session in sessions
                     ]
+                    write_started_at = time.monotonic() if collect_stats else 0.0
                     self._run_fanout(writes, track_write)
+                    if collect_stats:
+                        write_duration_s = time.monotonic() - write_started_at
+                        written_bytes = sum(int(shard["nbytes"]) for _, shard in ready)
                 finally:
                     if staged is not None:
                         self._producer_memory.release(staged)
@@ -1305,6 +1340,8 @@ class ECMooncakeWorker:
 
             self._producer_pushes.begin_notifying(pushes)
             self._notify_completions(ready)
+            if collect_stats and self._collect_stats and written_bytes > 0:
+                self._stats.record_completed_push_batch(written_bytes, write_duration_s)
             self._producer_pushes.complete(pushes)
         except Exception as exc:
             # Report asynchronously; raising here would fail EngineCore.
@@ -1503,6 +1540,10 @@ class ECMooncakeWorker:
                 mm_hash,
                 error,
             )
+        if self._collect_stats and failures:
+            self._stats.increase_counter(
+                ECMooncakeMetricName.PUSH_FAILURES, len(failures)
+            )
         reclaimed = self._consumer_memory.drain_reclaimed()
         meta = ECMooncakeWorkerMetadata(
             loaded=self._completed_loads,
@@ -1515,6 +1556,11 @@ class ECMooncakeWorker:
         self._completed_loads = set()
         self._failed_loads = set()
         return meta
+
+    def get_ec_connector_stats(self) -> ECMooncakeConnectorStats | None:
+        if not self._collect_stats:
+            return None
+        return self._stats.clone_and_reset()
 
     def reset(self) -> None:
         """Invalidate published ConsumerMemoryPool residents after a reset.

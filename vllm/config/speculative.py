@@ -2048,6 +2048,12 @@ class SpeculativeConfig:
                 overrides[config_name] = replace(
                     getattr(vllm_config, config_name), **{dst: value}
                 )
+        # Per-layer KV cache dtypes index target layers, not draft layers.
+        if vllm_config.cache_config.kv_cache_dtype_per_layer:
+            overrides["cache_config"] = replace(
+                overrides.get("cache_config", vllm_config.cache_config),
+                kv_cache_dtype_per_layer={},
+            )
         if (
             self.moe_backend is not None
             and self.moe_backend not in FLASHINFER_MOE_EP_BACKENDS

@@ -25,6 +25,7 @@ class _KernelConfig:
 @dataclass(slots=True)
 class _CacheConfig:
     cache_dtype: str = "auto"
+    kv_cache_dtype_per_layer: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

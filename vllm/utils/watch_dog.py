@@ -214,15 +214,21 @@ def start_watch_dog(
 ):
     """Enable termination stack dumps and start the process-wide watchdog.
 
-    `dump_on_termination` enables faulthandler; `enable` starts timeout
-    detection. Stack dumps are only written when `dump_dir` is set.
+    `dump_on_termination` and `enable` are independent: the former enables
+    faulthandler and installs a `ThreadedWatchDog` (without starting its
+    timeout-detection thread) so that `handle_failure()` writes stack dumps
+    and invokes registered handlers; the latter starts the timeout-detection
+    thread. Stack dumps are only written when `dump_dir` is set.
     """
     if watchdog_config.dump_on_termination:
         faulthandler.enable(all_threads=True)
-    if not watchdog_config.enable:
+    if not (watchdog_config.enable or watchdog_config.dump_on_termination):
         return
 
     logger.info("[Watchdog]Start with config: %s", watchdog_config)
     global _watch_dog
     _watch_dog = ThreadedWatchDog(name, watchdog_config, logger)
-    _watch_dog.start()
+    if watchdog_config.enable:
+        _watch_dog.start()
+    else:
+        _watch_dog.main_thread_id = threading.get_ident()
