@@ -1017,8 +1017,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         indexer_dcp_size = indexer.decode_context_parallel_size
         # The indexer follows this layer's split of the tokens.
         if (
-            parallel_config.prefill_context_parallel_size == 1
-            and attention_pcp_size > 1
+            parallel_config.use_attention_pcp
             and max(dcp_size, indexer_dcp_size) > 1
             and {attention_pcp_size, dcp_size, indexer_dcp_size}
             != {parallel_config.tensor_parallel_size}
@@ -1037,7 +1036,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         # The attention layer decides whether to use ShardQ.
         self.use_shardq = (
             self.supports_shardq
-            and attention_pcp_size > 1
+            and parallel_config.use_attention_pcp
             and (
                 dcp_size == 1
                 or (
@@ -1053,7 +1052,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
                 )
             )
-            and parallel_config.prefill_context_parallel_size == 1
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         )
 

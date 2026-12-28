@@ -581,8 +581,7 @@ class BuildPrefillChunkMetadataKernel(
         dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world, HAS_POSITIONS=False)]
         pcp = parallel_config.prefill_context_parallel_size
-        attention = parallel_config.for_group(ParallelGroup.ATTENTION)
-        shardq = attention.prefill_context_parallel_size > pcp
+        shardq = parallel_config.use_attention_pcp
         if shardq or (pcp > 1 and dcp_world > 1):
             # Both PCP paths plan over whole keys. Only ShardQ needs explicit
             # positions for its non-contiguous query tokens.
