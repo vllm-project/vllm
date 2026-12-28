@@ -383,11 +383,15 @@ def create_hisparse_layout(
             use_replicated_offload_layout,
         )
         from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+        from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 
         offloaded_groups = [group for group in groups if is_offloaded_group(group)]
         # The tier sizes its blocks as build_offloading_config does: one page of
         # every offloaded group, covering the largest group block size.
-        offload_block_size = max(group.block_size for group in offloaded_groups)
+        offload_block_size = max(
+            resolve_dcp_kv_block_size(group, vllm_config.parallel_config.max_dcp_size)
+            for group in offloaded_groups
+        )
         offload_chunk_bytes = round_up(
             sum(group.page_size_bytes for group in offloaded_groups),
             SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
@@ -400,7 +404,7 @@ def create_hisparse_layout(
                 kv_cache_groups_tp_replicas(
                     offloaded_groups,
                     parallel.tensor_parallel_size,
-                    parallel.decode_context_parallel_size,
+                    parallel.max_dcp_size,
                 ),
             )
         )
