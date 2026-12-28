@@ -302,6 +302,7 @@ class ECFileSystemTierManager:
             self._backpressure_detector = EMABackpressureDetector(
                 high_water_s=backpressure.high_water_s,
                 low_water_s=backpressure.low_water_s,
+                failure_threshold=EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD,
             )
         self._accepting = True
         self._shutdown = False
@@ -673,6 +674,8 @@ class ECFileSystemTierManager:
                 [self._lookup.key(completion.cache_key, entry.file_size_bytes)]
             )
         else:
+            if self._backpressure_detector is not None:
+                self._backpressure_detector.on_store_failed()
             self._temporary_cleanup[temporary_path] = entry.file_size_bytes
             self._temporary_cleanup_bytes += entry.file_size_bytes
             self._retry_temporary_cleanup()
