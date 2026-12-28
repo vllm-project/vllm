@@ -10,7 +10,10 @@ from transformers import Qwen3VLVideoProcessor
 
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.model_executor.models.transformers.multimodal import MultiModalProcessingInfo
+from vllm.model_executor.models.transformers.multimodal import (
+    MultiModalProcessingInfo,
+    MultiModalProcessor,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 
@@ -363,5 +366,6 @@ def test_processor_that_cannot_count_is_not_rejected(monkeypatch):
     mm_processor = MULTIMODAL_REGISTRY.create_processor(
         ModelConfig(model="Qwen/Qwen2.5-VL-3B-Instruct", model_impl="transformers")
     )
+    assert isinstance(mm_processor, MultiModalProcessor)
     monkeypatch.setattr(mm_processor.info, "get_hf_processor", lambda **_: object())
     mm_processor._validate_num_mm_tokens({"images": [IMAGE]}, {})
