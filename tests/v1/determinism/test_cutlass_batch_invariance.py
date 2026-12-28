@@ -180,7 +180,7 @@ def test_fp8_scaled_mm_batch_invariant_fixed_config(
 def test_online_fp8_linear_batch_invariant(
     scheme, monkeypatch, default_vllm_config, dist_init
 ):
-    from vllm.config.model import ModelConfig
+    from tests.config_utils import create_test_model_config
     from vllm.config.quantization import resolve_quantization_config
     from vllm.model_executor.layers.linear import ReplicatedLinear
     from vllm.model_executor.layers.quantization.online.base import (
@@ -189,7 +189,7 @@ def test_online_fp8_linear_batch_invariant(
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    default_vllm_config.model_config = create_test_model_config(dtype="bfloat16")
     quant_config = OnlineQuantizationConfig(resolve_quantization_config(scheme, None))
     set_random_seed(0)
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
@@ -230,6 +230,51 @@ def test_flashinfer_fp8_mm_batch_invariant_after_autotune(monkeypatch):
     ref = run(2048)
     for m in (1, 7, 64, 128, 512):
         assert torch.equal(run(m), ref[:m])
+
+
+@requires_fp8
+@_NVFP4_REQUIRES_SM100
+@torch.inference_mode()
+def test_static_fp8_linear_uses_flashinfer_batch_invariant(
+    monkeypatch, default_vllm_config, dist_init
+):
+    """Static per-tensor `Fp8LinearMethod` must run `FlashInferFp8LinearKernel`
+    directly instead of falling back to BF16 weight dequantization."""
+    from tests.config_utils import create_test_model_config
+    from vllm.model_executor.kernels.linear.fp8 import FlashInferFp8LinearKernel
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.utils import flashinfer as fi
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    if not fi.has_flashinfer():
+        pytest.skip("FlashInfer is not installed.")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    default_vllm_config.model_config = create_test_model_config(dtype="bfloat16")
+    quant_config = Fp8Config(
+        is_checkpoint_fp8_serialized=True, activation_scheme="static"
+    )
+    set_random_seed(0)
+    fp8 = current_platform.fp8_dtype()
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        layer = ReplicatedLinear(
+            1024, 768, bias=False, quant_config=quant_config, prefix="mlp.down_proj"
+        )
+        layer.weight.data.copy_((0.1 * torch.randn(768, 1024)).to(fp8))
+        layer.weight_scale.data.fill_(0.05)
+        layer.input_scale.data.fill_(0.04)
+        layer.quant_method.process_weights_after_loading(layer)
+
+        assert isinstance(layer.quant_method.fp8_linear, FlashInferFp8LinearKernel)
+        assert fp8_scaled_mm_is_batch_invariant(layer.quant_method.fp8_linear)
+
+        needle = torch.randn(1, 1024)
+        filler = 100 * torch.randn(63, 1024)
+        baseline = layer(needle)[0]
+        direct = layer.quant_method.fp8_linear.apply_weights(layer, needle, None)
+        assert torch.equal(baseline, direct)
+        assert torch.equal(layer(torch.cat([needle, filler]))[0][:1], baseline)
+        assert torch.equal(layer(torch.cat([filler, needle]))[0][-1:], baseline)
 
 
 @requires_fp8
