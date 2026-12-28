@@ -693,6 +693,10 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         assert dcp_logprobs[0][tokens[0]].logprob == pytest.approx(expected, abs=0.02)
 
 
+@pytest.mark.skipif(
+    current_platform.is_rocm(),
+    reason="No ROCm attention backend supports DCP for non-MLA models",
+)
 @pytest.mark.parametrize(
     "error, sizes",
     [
