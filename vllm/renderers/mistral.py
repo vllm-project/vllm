@@ -84,6 +84,16 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
             safe_apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # Standalone derender skips Mistral Common's assistant prefix validation.
+        return (
+            params.continue_final_message
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
+
     def _detokenize_prompt(
         self, prompt: EmbedsPrompt | TokensPrompt
     ) -> EmbedsPrompt | TokensPrompt:

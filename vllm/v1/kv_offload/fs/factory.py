@@ -21,6 +21,8 @@ class _FSWorkerConstructor(Protocol):
     @property
     def extra_config_keys(self) -> frozenset[str]: ...
 
+    def kv_cache_access(self, extra_config: Mapping[str, Any]) -> KVCacheAccess: ...
+
     def __call__(
         self,
         *,

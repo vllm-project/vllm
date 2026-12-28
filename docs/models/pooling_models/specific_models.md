@@ -327,8 +327,8 @@ rows to score the visual tokens.
 Use the [Tencent OmniEVIE package](https://github.com/Tencent/OmniEVIE) for
 ST-HAC compression, query saliency gating, and indexing.
 
-Vision attention uses `TORCH_SDPA`. Vision FP8 attention, `compile_mm_encoder`,
-and `cudagraph_mm_encoder` are unsupported. Language model compilation is
+Vision attention uses `TORCH_SDPA`. Vision FP8 attention and
+`cudagraph_mm_encoder` are unsupported. Language model compilation is
 supported.
 
 For online use, request `token_embed` from the [Pooling API](README.md#pooling-api).

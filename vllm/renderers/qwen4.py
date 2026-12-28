@@ -74,6 +74,12 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # The native encoder emits IM_END even without a generation prompt.
+        return False
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
@@ -100,7 +106,8 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
                 "Qwen4 native chat encoding does not accept a Jinja chat template.",
                 parameter="chat_template",
             )
-        if kwargs.pop("continue_final_message", False):
+        kwargs.pop("continue_final_message", None)
+        if params.continue_final_message:
             raise VLLMValidationError(
                 "Qwen4 native chat encoding does not support continuing "
                 "a final message.",

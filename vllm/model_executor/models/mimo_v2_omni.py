@@ -374,8 +374,8 @@ class MiMoVisionBlock(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.norm1 = RMSNorm(dim, eps=norm_eps)
-        self.norm2 = RMSNorm(dim, eps=norm_eps)
+        self.norm1 = RMSNorm(dim, eps=norm_eps, enforce_enable=True)
+        self.norm2 = RMSNorm(dim, eps=norm_eps, enforce_enable=True)
         self.attn = MiMoVisionAttention(
             embed_dim=dim,
             num_heads=num_heads,
@@ -455,7 +455,7 @@ class MiMoVisionTransformer(nn.Module):
             hidden_size=vision_cfg.hidden_size,
         )
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
 
         # Rotary embedding for 2D positions.
         # With partial_rotary_factor=0.5 and head_size=qk_channels:
