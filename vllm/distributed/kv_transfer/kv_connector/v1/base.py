@@ -53,7 +53,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import InvalidBlockIds, KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -108,7 +108,7 @@ logger = init_logger(__name__)
 
 @dataclass(slots=True)
 class KVConnectorTransferResults:
-    """Transfer completions and load failures from one worker snapshot.
+    """Asynchronous transfer completions from one worker snapshot.
 
     Failed receives also appear in `finished_recving` so the scheduler can
     release the request from its transfer wait state.
@@ -128,11 +128,6 @@ class KVConnectorTransferResults:
     # request from scratch, without loading it again, or fails it, per
     # kv_load_failure_policy.
     failed_sync_recving: set[str] = field(default_factory=set)
-    invalid_block_ids_by_group: tuple[set[int], ...] = ()
-    """Blocks a synchronous read failed to load, in KV cache group order.
-    Report once with the forward that consumed them, even if it had no new
-    external hit. Stop writes to these blocks and suppress dependent saves
-    before reporting. Use `()` when there are no failures."""
 
 
 class SupportsHMA(ABC):
@@ -556,17 +551,17 @@ class KVConnectorBase_V1(ABC):
             finished_recving=set(finished_recving or ()),
         )
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def get_block_ids_with_load_errors(self) -> InvalidBlockIds:
         """Get the set of block IDs that failed to load.
 
         Returns:
-            Set of block IDs that encountered load errors.
-            Empty set if no load errors occurred.
+            Block IDs for a single KV cache group, or `(group_id, block_id)`
+            pairs for synchronous loads with multiple groups. Return an empty
+            set if no load errors occurred.
 
         Notes:
-            - Only for a single KV cache group. For synchronous reads across
-              groups, use `KVConnectorTransferResults.invalid_block_ids_by_group`.
-            - Applies to both sync- and async-loading requests.
+            - For async loads with multiple groups, report failed requests
+              via `KVConnectorTransferResults.failed_recving`.
             - Async loading: failed blocks may be reported in any forward pass
               up to and including the pass where the request ID is returned by
               `get_transfer_results()`. Even if failures occur, the request

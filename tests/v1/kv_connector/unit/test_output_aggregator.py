@@ -165,13 +165,12 @@ def test_aggregate_workers_output():
     assert output1.kv_connector_output.failed_sync_recving == {"req4"}
 
 
-def test_aggregate_invalid_blocks_by_group():
-    outputs = [DummyModelRunnerOutput() for _ in range(3)]
-    outputs[1].kv_connector_output.invalid_block_ids_by_group = ({3}, {8})
-    outputs[2].kv_connector_output.invalid_block_ids_by_group = ({3, 4}, set())
-    result = KVOutputAggregator(expected_finished_count=3).aggregate(outputs)
-    assert result.kv_connector_output.invalid_block_ids_by_group == ({3, 4}, {8})
-    assert not result.kv_connector_output.is_empty()
+def test_aggregate_grouped_load_failures():
+    outputs = [DummyModelRunnerOutput() for _ in range(2)]
+    outputs[0].kv_connector_output.invalid_block_ids = {(0, 3), (1, 3)}
+    outputs[1].kv_connector_output.invalid_block_ids = {(1, 3), (1, 4)}
+    result = KVOutputAggregator(expected_finished_count=2).aggregate(outputs)
+    assert result.kv_connector_output.invalid_block_ids == {(0, 3), (1, 3), (1, 4)}
 
 
 def test_aggregate_workers_output_with_expected_finished_count():

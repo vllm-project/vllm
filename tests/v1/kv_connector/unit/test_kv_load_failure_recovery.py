@@ -586,7 +586,7 @@ def test_async_progressive_load_failure(
 
 @pytest.mark.cpu_test
 def test_block_level_load_failure_fails_closed_with_multiple_groups():
-    """A flat block ID is ambiguous when cache groups have separate pools."""
+    """Flat block IDs remain ambiguous with multiple KV cache groups."""
     vllm_config = create_vllm_config()
     scheduler = create_scheduler(
         vllm_config,
@@ -595,9 +595,7 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
     assert len(scheduler.kv_cache_config.kv_cache_groups) == 2
 
     with pytest.raises(RuntimeError, match="failed_recving"):
-        scheduler.update_from_output(
-            scheduler.schedule(), create_model_runner_output([], invalid_block_ids={1})
-        )
+        scheduler._handle_invalid_blocks({1})
 
 
 def test_sync_load_failure_drops_in_flight_steps():
@@ -818,62 +816,34 @@ def test_failed_sync_recving_ignores_requests_without_a_sync_load():
 
 @pytest.mark.parametrize("policy", ["recompute", "fail"])
 def test_grouped_load_failure_on_running_requests(policy: str):
-    """A layerwise read can fail after the step that loaded the prefix."""
+    """A later layerwise read can fail without a new external hit."""
     loader = create_request(num_tokens=64, common_prefix_len=48)
     reader = create_request(num_tokens=80, common_prefix_len=48)
     other = create_request(num_tokens=64)
     requests = [loader, reader, other]
     scheduler = _multi_group_sync_load_scheduler(policy, *requests)
     first = scheduler.schedule()
-    assert first.has_sync_kv_loads
     scheduler.update_from_output(first, create_model_runner_output(requests))
 
     step = scheduler.schedule()
     assert not step.has_sync_kv_loads
     blocks = scheduler.kv_cache_manager.get_block_ids(loader.request_id)
     shared = scheduler.kv_cache_manager.get_block_ids(reader.request_id)
-    assert blocks[0][1] == shared[0][1]
+    bad = blocks[1][1]
+    assert bad == shared[1][1]
     output = create_model_runner_output(requests, use_eos=True)
-    output.kv_connector_output = KVConnectorOutput(
-        invalid_block_ids_by_group=({blocks[0][1]}, set())
-    )
+    output.kv_connector_output = KVConnectorOutput(invalid_block_ids={(1, bad)})
     scheduler.update_from_output(step, output)
 
     assert other.status == RequestStatus.FINISHED_STOPPED
     for table in (blocks, shared):
-        assert _cached(scheduler, tuple(ids[:1] for ids in table))
         assert not _cached(scheduler, tuple(ids[1:] for ids in table))
-    for request in (loader, reader):
-        assert request.num_output_tokens == 1
-        if policy == "fail":
-            assert request.status == RequestStatus.FINISHED_ERROR
-        else:
-            assert request.status == RequestStatus.PREEMPTED
-    if policy == "recompute":
-        resumed = scheduler.schedule().scheduled_new_reqs
-        assert resumed[0].num_computed_tokens == 16
-
-
-def test_grouped_load_failure_after_abort():
-    """An aborted owner can leave a cached suffix outside the live tables."""
-    request = create_request(num_tokens=64)
-    scheduler = _multi_group_sync_load_scheduler("recompute", request)
-    first = scheduler.schedule()
-    scheduler.update_from_output(first, create_model_runner_output([request]))
-    step = scheduler.schedule()
-    blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    assert _cached(scheduler, blocks)
-
-    output = create_model_runner_output([request])
-    output.kv_connector_output = KVConnectorOutput(
-        invalid_block_ids_by_group=(set(), {blocks[1][1]})
-    )
-    scheduler.update_from_output(step, output)
-    assert _cached(scheduler, tuple(ids[:1] for ids in blocks))
-    assert not _cached(scheduler, tuple(ids[1:] for ids in blocks))
-    assert request.status == RequestStatus.FINISHED_ABORTED
-    assert not scheduler.has_unfinished_requests()
+    assert loader.num_output_tokens == reader.num_output_tokens == 1
+    if policy == "fail":
+        assert loader.status == reader.status == RequestStatus.FINISHED_ERROR
+    else:
+        assert loader.status == reader.status == RequestStatus.PREEMPTED
+        assert scheduler.schedule().scheduled_new_reqs[0].num_computed_tokens == 16
 
 
 def test_failed_sync_recving_ignores_a_load_whose_output_was_processed():
@@ -1088,7 +1058,8 @@ class LostKVConnectorMetadata(ExampleConnectorMetadata):
 
 
 class LostKVConnector(ExampleConnector):
-    """Reports missing stored KV by request, flat blocks or grouped blocks."""
+    """Reports a load whose stored KV is gone: its blocks, or the request
+    itself with `report_requests` in the extra config."""
 
     def build_connector_meta(self, scheduler_output):
         load_req_ids = [
@@ -1103,9 +1074,6 @@ class LostKVConnector(ExampleConnector):
     def start_load_kv(self, forward_context, **kwargs):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, LostKVConnectorMetadata)
-        self._report_as = self._kv_transfer_config.get_from_extra_config(
-            "report_as", "blocks"
-        )
         self._lost_block_ids: set[int] = set()
         self._lost_req_ids: set[str] = set()
         loads = [r for r in metadata.requests if not r.is_store]
@@ -1115,7 +1083,7 @@ class LostKVConnector(ExampleConnector):
             ):
                 continue
             metadata.requests.remove(request)
-            if self._report_as == "request":
+            if self._kv_transfer_config.get_from_extra_config("report_requests", False):
                 self._lost_req_ids.add(req_id)
             else:
                 block_ids = (
@@ -1131,17 +1099,14 @@ class LostKVConnector(ExampleConnector):
     def get_transfer_results(self, finished_req_ids):
         results = super().get_transfer_results(finished_req_ids)
         results.failed_sync_recving = self._lost_req_ids
-        if self._lost_block_ids and self._report_as == "grouped":
-            results.invalid_block_ids_by_group = (self._lost_block_ids,)
-            self._lost_block_ids = set()
         return results
 
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("async_scheduling", [True, False])
-@pytest.mark.parametrize("report_as", ["blocks", "request", "grouped"])
+@pytest.mark.parametrize("report_requests", [False, True])
 def test_recompute_after_failed_sync_load_matches_cold_run(
-    vllm_runner, tmp_path, async_scheduling, report_as
+    vllm_runner, tmp_path, async_scheduling, report_requests
 ):
     """A synchronous load fills blocks of a request that is already running.
     When it fails, `recompute` must generate what the cold run generated,
@@ -1158,7 +1123,7 @@ def test_recompute_after_failed_sync_load_matches_cold_run(
             kv_role="kv_both",
             kv_connector_extra_config={
                 "shared_storage_path": str(tmp_path),
-                "report_as": report_as,
+                "report_requests": report_requests,
             },
             kv_load_failure_policy="recompute",
         ),

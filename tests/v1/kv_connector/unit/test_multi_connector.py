@@ -784,9 +784,10 @@ def test_range_lookup_repolls_all_sources_after_step_changes(change):
 
 
 @pytest.mark.cpu_test
-def test_range_load_errors_are_unioned():
-    connector = _range_connector([{"load_errors": [1, 2]}, {"load_errors": [2, 3]}])
-    assert connector.get_block_ids_with_load_errors() == {1, 2, 3}
+@pytest.mark.parametrize("ids", [(1, 2, 3), ((0, 3), (1, 3), (1, 4))])
+def test_range_load_errors_are_unioned(ids):
+    connector = _range_connector([{"load_errors": ids[:2]}, {"load_errors": ids[1:]}])
+    assert connector.get_block_ids_with_load_errors() == set(ids)
 
 
 @pytest.mark.parametrize("alignment", [0, -1])
@@ -1084,15 +1085,10 @@ def test_failed_sync_loads_are_reported_from_any_child(policy):
     """A synchronous load that failed in any child ran the forward on
     incomplete KV, so it reaches the scheduler whatever the load policy."""
     worker = _range_connector([{}, {}], policy, role=KVConnectorRole.WORKER)
-    worker.sub_connectors[0].completions = KVConnectorTransferResults(
-        invalid_block_ids_by_group=({3}, {8})
-    )
     worker.sub_connectors[1].completions = KVConnectorTransferResults(
-        failed_sync_recving={"req"}, invalid_block_ids_by_group=({4}, set())
+        failed_sync_recving={"req"}
     )
-    results = worker.get_transfer_results(set())
-    assert results.failed_sync_recving == {"req"}
-    assert results.invalid_block_ids_by_group == ({3, 4}, {8})
+    assert worker.get_transfer_results(set()).failed_sync_recving == {"req"}
 
 
 @pytest.mark.parametrize("abort", [False, True])

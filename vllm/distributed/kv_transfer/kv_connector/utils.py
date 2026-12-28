@@ -29,7 +29,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import InvalidBlockIds, KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
@@ -246,15 +246,6 @@ def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
     return not connector_cls.only_restores_canonical_kv(kv_config)
 
 
-def merge_invalid_block_ids(
-    left: tuple[set[int], ...], right: tuple[set[int], ...]
-) -> tuple[set[int], ...]:
-    """Union failed reads without mixing block IDs from different groups."""
-    if not left or not right:
-        return left or right
-    return tuple(a | b for a, b in zip(left, right, strict=True))
-
-
 class KVOutputAggregator:
     """Utility class to aggregate the output of all workers into a single
     output corresponding to Rank 0 for scheduler."""
@@ -301,8 +292,7 @@ class KVOutputAggregator:
         aggregated_kv_connector_worker_meta = None
         aggregated_kv_checksums: list[KVChecksumRecord] = []
         combined_kv_cache_events = None
-        invalid_block_ids = set[int]()
-        invalid_block_ids_by_group: tuple[set[int], ...] = ()
+        invalid_block_ids: InvalidBlockIds = set()
         mrope_position_deltas: dict[str, int] = {}
         failed_sync_recving = set[str]()
 
@@ -378,10 +368,6 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             invalid_block_ids |= kv_output.invalid_block_ids
-            if kv_output.invalid_block_ids_by_group:
-                invalid_block_ids_by_group = merge_invalid_block_ids(
-                    invalid_block_ids_by_group, kv_output.invalid_block_ids_by_group
-                )
             failed_sync_recving |= kv_output.failed_sync_recving
             self._failed_recving_pending |= kv_output.failed_recving
             # Every rank computes the same deltas for the requests it adds.
@@ -402,7 +388,6 @@ class KVOutputAggregator:
             kv_cache_events=combined_kv_cache_events or None,
             kv_connector_worker_meta=aggregated_kv_connector_worker_meta or None,
             invalid_block_ids=invalid_block_ids,
-            invalid_block_ids_by_group=invalid_block_ids_by_group,
             failed_recving=failed_recving,
             mrope_position_deltas=mrope_position_deltas or None,
             failed_sync_recving=failed_sync_recving,
