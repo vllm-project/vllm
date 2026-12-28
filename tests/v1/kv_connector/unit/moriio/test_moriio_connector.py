@@ -54,7 +54,8 @@ from vllm.v1.kv_cache_interface import (
     compute_layer_kv_cache_shape_bytes,
 )
 
-from ..utils import create_request, create_scheduler
+from ..utils import create_model_runner_output, create_request, create_scheduler
+from ..utils import create_vllm_config as create_multi_connector_config
 
 
 def _find_free_port() -> int:
@@ -834,6 +835,56 @@ def test_write_mode_chunked_prefill_clamps_spec_lookahead_blocks():
     assert req_id in meta_step2.reqs_to_save
     assert meta_step2.reqs_to_save[req_id].local_block_ids == [prompt_blocks]
     assert req_id not in scheduler._reqs_need_pending_save
+
+
+@pytest.mark.parametrize("load_fails", [False, True])
+def test_write_mode_drops_a_request_after_another_connectors_load(load_fails):
+    """A prefill that waits for another connector's async load leaves nothing in
+    the scheduler once it ends, whether the load succeeds or fails."""
+    connectors = [
+        {
+            "kv_connector": "MoRIIOConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {"read_mode": False, "backend": "xgmi"},
+        },
+        {
+            "kv_connector": "MockKVConnector",
+            "kv_connector_module_path": "tests.v1.kv_connector.unit.utils",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"matched_tokens": 32, "is_async": True},
+        },
+    ]
+    scheduler: Any = create_scheduler(
+        create_multi_connector_config(
+            kv_connector="MultiConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"connectors": connectors},
+        )
+    )
+    moriio = scheduler.connector._connectors[0].connector_scheduler
+    request = _setup_kv_transfer_request(
+        create_request(num_tokens=40, max_tokens=1, do_remote_decode=True)
+    )
+    req_id = request.request_id
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    blocks = scheduler.kv_cache_manager.get_block_ids(req_id)
+    loaded = create_model_runner_output(
+        [],
+        finished_recving={req_id},
+        invalid_block_ids={blocks[0][0]} if load_fails else None,
+    )
+    scheduler.update_from_output(output, loaded)
+    if not load_fails:
+        output = scheduler.schedule()
+        saved = output.kv_connector_metadata.metadata[0].reqs_to_save[req_id]
+        assert saved.local_block_ids == scheduler.kv_cache_manager.get_block_ids(req_id)
+        scheduler.update_from_output(output, create_model_runner_output([request]))
+
+    assert request.is_finished()
+    assert not moriio._reqs_need_pending_save
+    assert not moriio._req_kv_params
 
 
 @pytest.mark.parametrize(

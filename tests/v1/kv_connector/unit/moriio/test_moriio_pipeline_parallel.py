@@ -148,6 +148,7 @@ def _prefill_scheduler(pp_size: int, tp_size: int, host: str, notify_port: int):
         host_ip=host,
         handshake_port=HANDSHAKE_PORT,
         side_notify_port=notify_port,
+        mode=MoRIIOMode.READ,
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
                 data_parallel_size=1,
