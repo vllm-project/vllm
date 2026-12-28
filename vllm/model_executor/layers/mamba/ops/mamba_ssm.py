@@ -423,7 +423,8 @@ def _selective_scan_update_kernel(
     PHILOX_ROUNDS: tl.constexpr,
 ):
     pid_m = tl.program_id(axis=0)
-    pid_b = tl.program_id(axis=1)
+    # int64: pid_b * stride overflows int32 once the state holds 2^31 elements
+    pid_b = tl.program_id(axis=1).to(tl.int64)
     pid_h = tl.program_id(axis=2)
 
     if IS_VARLEN:
