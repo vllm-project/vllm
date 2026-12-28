@@ -290,8 +290,10 @@ class MediaConnector:
         if media_cache:
             try:
                 os.makedirs(media_cache, exist_ok=True)
-                # Verify the directory is writable before enabling caching
+                # Verify writing and directory locking before enabling caching.
                 with tempfile.NamedTemporaryFile(dir=media_cache, delete=True):
+                    pass
+                with _media_cache_lock(Path(media_cache), fcntl.LOCK_SH):
                     pass
                 self._media_cache_dir = media_cache
                 self._media_cache_max_bytes = (
@@ -304,10 +306,12 @@ class MediaConnector:
                     envs.VLLM_MEDIA_CACHE_MAX_SIZE_MB,
                     envs.VLLM_MEDIA_CACHE_TTL_HOURS,
                 )
-            except OSError:
+            except OSError as exc:
                 logger.warning(
-                    "VLLM_MEDIA_CACHE path %s is not writable, media caching disabled",
+                    "VLLM_MEDIA_CACHE path %s cannot be used, "
+                    "media caching disabled: %s",
                     media_cache,
+                    exc,
                 )
 
     def _image_io(self, image_mode: str | None = "RGB") -> ImageMediaIO:

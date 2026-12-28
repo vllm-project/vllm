@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import errno
+import fcntl
+import logging
 import mimetypes
 import os
 import shutil
@@ -659,6 +662,33 @@ def _make_cached_connector(cache_dir, *, max_mb=10, ttl_hours=24):
     connector._media_cache_max_bytes = max_mb * 1024 * 1024
     connector._media_cache_ttl_secs = ttl_hours * 3600
     return connector
+
+
+def test_cache_disabled_when_lock_unavailable(tmp_path, monkeypatch, caplog):
+    """A filesystem that cannot lock the cache directory must disable caching."""
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", str(tmp_path))
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_MAX_SIZE_MB", "1")
+    monkeypatch.setenv("VLLM_MEDIA_CACHE_TTL_HOURS", "1")
+    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
+    url = "https://example.com/image.png"
+    working = MediaConnector()
+    working._put_cached_bytes(url, b"existing")
+    existing = working._media_cache_path(url)
+    assert working._get_cached_bytes(url) == b"existing"
+
+    def unavailable(*args):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", unavailable)
+    connector = MediaConnector()
+
+    assert connector._media_cache_dir is None
+    assert "media caching disabled" in caplog.text
+    assert "No locks available" in caplog.text
+    assert connector._get_cached_bytes(url) is None
+    connector._put_cached_bytes("https://example.com/new.png", b"new")
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"existing"
 
 
 def test_cache_put_and_get():
