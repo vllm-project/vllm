@@ -118,6 +118,10 @@ class IPCWeightTransferEngine(
     This implementation uses CUDA IPC to transfer weights from the trainer (rank 0)
     to all inference workers in a process group. IPC handles are used to share
     memory between processes on the same node.
+
+    For rank-local parameter subsets (e.g. EP-local MoE experts), callers may
+    pass `update_info: list[dict]` to `update_weights`; `GPUWorker._local_update_info`
+    selects each worker's entry at `data_parallel_index * world_size + rank`.
     """
 
     # Define backend-specific dataclass types
@@ -255,7 +259,10 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     on non-senders.
 
     `packed` / `packed_buffer_size_bytes` come from `IPCTrainerInitInfo`; the
-    sender propagates `packed` to the worker at `trainer_init`.
+    sender propagates `packed` to the worker at `trainer_init`. For per-worker
+    parameter subsets without cross-rank all-gather, call `update_weights`
+    directly with `update_info: list[dict]` (dispatched per worker by
+    `GPUWorker._local_update_info`).
     """
 
     init_info_cls = IPCTrainerInitInfo

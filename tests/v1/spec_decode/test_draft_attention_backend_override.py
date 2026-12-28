@@ -43,6 +43,7 @@ class _KernelConfig:
 @dataclass(slots=True)
 class _CacheConfig:
     cache_dtype: str = "auto"
+    kv_cache_dtype_per_layer: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -146,6 +147,14 @@ def test_override_does_not_mutate_the_target_config(drafter):
     cfg = _config("FLASHINFER", "TRITON_ATTN")
     _capture_draft_config(drafter, cfg)
     assert cfg.attention_config.backend == "FLASHINFER"
+
+
+def test_draft_drops_target_per_layer_kv_cache_dtypes():
+    cfg = _config("FLASHMLA_SPARSE", None)
+    cfg.cache_config.kv_cache_dtype_per_layer = {"fp8_ds_mla": "0"}
+    used = _capture_draft_config("eagle", cfg)
+    assert used.cache_config.kv_cache_dtype_per_layer == {}
+    assert cfg.cache_config.kv_cache_dtype_per_layer == {"fp8_ds_mla": "0"}
 
 
 def test_gemma4_draft_keeps_the_target_kv_cache_dtype():

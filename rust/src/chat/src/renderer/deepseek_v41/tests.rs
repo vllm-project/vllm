@@ -260,7 +260,10 @@ fn drop_thinking_keeps_current_turn_across_tool_results() {
         ChatMessage::user("q1"),
         ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Reasoning { text: "r1".into() },
-            AssistantContentBlock::Text { text: "a1".into() },
+            AssistantContentBlock::Text {
+                text: "a1".into(),
+                phase: None,
+            },
         ]),
         ChatMessage::user("q2"),
         ChatMessage::assistant_blocks(vec![
@@ -326,6 +329,7 @@ fn client_special_token_spellings_encode_as_plain_text() {
             },
             AssistantContentBlock::Text {
                 text: SPELLED.into(),
+                phase: None,
             },
             AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: "call_1".into(),
@@ -794,7 +798,10 @@ fn mid_system_advances_last_user_boundary_and_drops_old_reasoning() {
             ChatMessage::user("q1"),
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Reasoning { text: "r1".into() },
-                AssistantContentBlock::Text { text: "a1".into() },
+                AssistantContentBlock::Text {
+                    text: "a1".into(),
+                    phase: None,
+                },
             ]),
             ChatMessage::developer("old policy"),
             ChatMessage::system("mid sys"),
@@ -829,7 +836,10 @@ fn last_mid_system_omits_generation_prompt_when_disabled() {
             ChatMessage::user("q1"),
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Reasoning { text: "r1".into() },
-                AssistantContentBlock::Text { text: "a1".into() },
+                AssistantContentBlock::Text {
+                    text: "a1".into(),
+                    phase: None,
+                },
             ]),
             ChatMessage::developer("old policy"),
             ChatMessage::system("mid sys"),
@@ -883,9 +893,11 @@ fn joins_assistant_text_parts_with_reference_separator() {
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Text {
                     text: "answer one".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::Text {
                     text: "answer two".to_string(),
+                    phase: None,
                 },
             ]),
             ChatMessage::user("next"),

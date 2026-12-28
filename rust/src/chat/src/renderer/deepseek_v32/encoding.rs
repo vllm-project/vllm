@@ -432,9 +432,9 @@ fn render_assistant_message(
         if has_reasoning {
             write_assistant_reasoning(out, content);
         }
-        let has_text = content
-            .iter()
-            .any(|block| matches!(block, AssistantContentBlock::Text { text } if !text.is_empty()));
+        let has_text = content.iter().any(
+            |block| matches!(block, AssistantContentBlock::Text { text, .. } if !text.is_empty()),
+        );
         if !(continue_final && !has_text && !has_tool_calls) {
             out.push_str(THINKING_END_TOKEN);
         }
@@ -600,7 +600,7 @@ fn write_assistant_text(out: &mut String, content: &[AssistantContentBlock]) {
     write_text_parts(
         out,
         content.iter().filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
             AssistantContentBlock::Reasoning { .. } | AssistantContentBlock::ToolCall(_) => None,
         }),
     );

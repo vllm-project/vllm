@@ -29,6 +29,7 @@ use crate::{
 
 mod developer;
 mod error;
+mod float;
 mod format;
 mod generation;
 mod template;
@@ -130,7 +131,7 @@ impl HfChatRenderer {
     }
 
     /// Compile `template` with this renderer's content format, limiting each
-    /// render to `fuel` template instructions.
+    /// render to `fuel` units of MiniJinja fuel.
     fn compile_template(
         &self,
         template: String,
@@ -259,12 +260,10 @@ impl HfChatRenderer {
         request: &ChatRequest,
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
-        let content_format = effective_template.content_format_for(&lowered);
         let mut messages = to_template_messages(
             &lowered,
             &request.tool_context,
-            content_format,
-            effective_template.renders_tool_references(content_format),
+            effective_template,
             self.multimodal.as_ref(),
         )?;
 
@@ -283,7 +282,6 @@ impl HfChatRenderer {
             (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
         trace!(
             message_count = messages.len(),
-            ?content_format,
             ?messages,
             ?tools,
             "applying chat template"
@@ -432,18 +430,18 @@ struct TemplateToolDefinition {
 fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
     tool_context: &ResolvedToolContext,
-    content_format: ChatTemplateContentFormat,
-    renders_tool_references: bool,
+    template: &CompiledChatTemplate,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
         .map(|message| {
+            let content_format = template.content_format_for(message);
             to_template_message(
                 message,
                 tool_context,
                 content_format,
-                renders_tool_references,
+                template.renders_tool_references(content_format),
                 multimodal,
             )
         })
@@ -520,7 +518,7 @@ fn to_template_message<'a>(
             let text_parts = content
                 .iter()
                 .filter_map(|block| match block {
-                    AssistantContentBlock::Text { text } => Some(ChatContentPart::text(text)),
+                    AssistantContentBlock::Text { text, .. } => Some(ChatContentPart::text(text)),
                     AssistantContentBlock::Reasoning { .. }
                     | AssistantContentBlock::ToolCall(_) => None,
                 })
@@ -1436,6 +1434,7 @@ mod tests {
                 ["a", "", "b"]
                     .map(|text| AssistantContentBlock::Text {
                         text: text.to_string(),
+                        phase: None,
                     })
                     .to_vec(),
             ),
@@ -1726,7 +1725,7 @@ mod tests {
         expect![[r#"
             (
                 "<user>a[IMG]b",
-                "<system>policy<user>a\n<image>\nb",
+                "<system>policy<user>a[IMG]b",
             )
         "#]]
         .assert_debug_eq(&(render(&image_request()), render(&with_system)));
@@ -1896,6 +1895,7 @@ mod tests {
             },
             AssistantContentBlock::Text {
                 text: "outer".to_string(),
+                phase: None,
             },
         ])]);
 
@@ -2139,6 +2139,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "Paris is the capital of France.".to_string(),
+                    phase: None,
                 },
             ]),
             ChatMessage::text(ChatRole::User, "Tell me about Paris more."),
@@ -2168,6 +2169,7 @@ mod tests {
                 },
                 AssistantContentBlock::Text {
                     text: "2".to_string(),
+                    phase: None,
                 },
             ]),
         ]);
@@ -2320,6 +2322,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "get_weather|Paris|call_1|Sunny");
+    }
+
+    /// The expected text is what Jinja2 renders.
+    #[test]
+    fn chat_template_prints_history_argument_floats_like_python() {
+        let request = sample_request(vec![ChatMessage::assistant_blocks(vec![
+            AssistantContentBlock::ToolCall(crate::AssistantToolCall {
+                id: "call_1".to_string(),
+                name: "simulate".to_string(),
+                arguments: r#"{"dt": 1e-05, "count": 6.02e+23, "scale": 300000000.0, "steps": 3, "tie": 1.0000076293945312, "mass": 9.109e-31, "grid": [1.0, {"eps": 1e-08, "name": "it's"}]}"#.to_string(),
+            }),
+        ])]);
+
+        let rendered = render(
+            Some(
+                "{%- for name, value in messages[0].tool_calls[0].function.arguments | items %}{{ name }}: {{ value }} / {{ value | string }} / {{ value | tojson }}{{ '\n' }}{% endfor %}",
+            ),
+            &request,
+        )
+        .unwrap();
+
+        expect![[r#"
+            dt: 1e-05 / 1e-05 / 1e-05
+            count: 6.02e+23 / 6.02e+23 / 6.02e+23
+            scale: 300000000.0 / 300000000.0 / 300000000.0
+            steps: 3 / 3 / 3
+            tie: 1.0000076293945312 / 1.0000076293945312 / 1.0000076293945312
+            mass: 9.109e-31 / 9.109e-31 / 9.109e-31
+            grid: [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {'eps': 1e-08, 'name': "it's"}] / [1.0, {"eps": 1e-08, "name": "it's"}]
+        "#]].assert_eq(&rendered);
     }
 
     #[test]

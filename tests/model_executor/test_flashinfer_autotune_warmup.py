@@ -191,6 +191,7 @@ def _make_runner(modules, *, max_tokens: int = 8192):
         get_model=Mock(
             return_value=SimpleNamespace(modules=Mock(return_value=modules))
         ),
+        get_draft_model=Mock(return_value=None),
         _dummy_run=Mock(),
         speculator=None,
     )
