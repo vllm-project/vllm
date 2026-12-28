@@ -2004,12 +2004,6 @@ class SupportsEncoderCudaGraph(Protocol):
         """Return the modality of the inputs (default: image-only)."""
         return "image"
 
-    def get_max_frames_per_video(
-        self,
-    ) -> int:
-        """Return model-specific max frames per video."""
-        ...
-
     def get_encoder_cudagraph_budget_range(
         self,
         vllm_config: "VllmConfig",

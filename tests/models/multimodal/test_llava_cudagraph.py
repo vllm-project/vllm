@@ -28,7 +28,14 @@ pytestmark = [pytest.mark.core_model, pytest.mark.usefixtures("dist_init")]
 
 
 def _model(
-    path, vision_type, strategy, *, device_normalize=False, budgets=None, device="cpu"
+    path,
+    vision_type,
+    strategy,
+    *,
+    device_normalize=False,
+    budgets=None,
+    device="cpu",
+    max_num_batched_tokens=16,
 ):
     dtype = torch.float32 if device == "cpu" else torch.float16
     LlavaConfig(
@@ -61,7 +68,7 @@ def _model(
             model=str(path), dtype=dtype, mm_device_do_normalize=device_normalize
         ),
         scheduler_config=SchedulerConfig.default_factory(
-            max_num_batched_tokens=16, max_num_seqs=1
+            max_num_batched_tokens=max_num_batched_tokens, max_num_seqs=1
         ),
         compilation_config=CompilationConfig(
             encoder_cudagraph_token_budgets=budgets or [],
@@ -87,6 +94,17 @@ def test_pixtral_stays_eager(tmp_path):
 def test_chunked_prefill_budget_fits_one_image(tmp_path):
     model, config = _model(tmp_path, CLIPVisionConfig, "full")
     assert model.get_encoder_cudagraph_budget_range(config) == (17, 17)
+
+
+@pytest.mark.parametrize(
+    "budgets,expected", [(None, [17, 34, 51]), ([17, 51], [17, 51]), ([16], [16])]
+)
+def test_llava_encoder_capture_budgets(tmp_path, budgets, expected):
+    model, config = _model(
+        tmp_path, CLIPVisionConfig, "full", budgets=budgets, max_num_batched_tokens=64
+    )
+    manager = EncoderCudaGraphManager(config, torch.device("cpu"), torch.float32, model)
+    assert manager.path_token_budgets == {"default": expected}
 
 
 @pytest.mark.parametrize(
@@ -142,8 +160,9 @@ def test_llava_encoder_graph_matches_eager(
         vision_type,
         strategy,
         device_normalize=device_normalize,
-        budgets=[num_tokens - 1 if fallback else 2 * num_tokens],
+        budgets=[num_tokens - 1] if fallback else None,
         device="cuda",
+        max_num_batched_tokens=2 * num_tokens,
     )
     model.eval()
     # vLLM layers allocate empty weights; initialize explicitly before comparing.

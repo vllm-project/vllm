@@ -52,6 +52,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
     EncoderCudaGraphReplayBuffers,
     EncoderItemSpec,
 )
@@ -557,6 +558,7 @@ class LlavaForConditionalGeneration(
 
         self.config = config
         self.multimodal_config = multimodal_config
+        self.compilation_config = vllm_config.compilation_config
 
         self.configure_mm_token_handling(
             vocab_size=config.text_config.vocab_size,
@@ -724,14 +726,19 @@ class LlavaForConditionalGeneration(
             getattr(module, "_fp8_dynamic_scale", False)
             for module in self.vision_tower.modules()
         )
+        min_token_budget = (
+            None
+            if self.compilation_config.encoder_cudagraph_token_budgets
+            else self._encoder_tokens_per_image
+        )
         return EncoderCudaGraphConfig(
             modalities=["image"] if graph_safe else [],
             buffer_keys=["pixel_values"] if graph_safe else [],
             out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(min_token_budget=min_token_budget)
+            },
         )
-
-    def get_max_frames_per_video(self) -> int:
-        return 0
 
     def get_encoder_cudagraph_budget_range(
         self, vllm_config: VllmConfig
