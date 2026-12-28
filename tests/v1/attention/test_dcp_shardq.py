@@ -212,7 +212,13 @@ def _local_workspace(plan):
     return raw, mla, index
 
 
-def _push_all(rep: Replicated, world: int, num_dst: int = 2, with_index: bool = True):
+def _push_all(
+    rep: Replicated,
+    world: int,
+    num_dst: int = 2,
+    with_index: bool = True,
+    mla_new_tokens: bool = False,
+):
     """Push every simulated rank's KV shard into `num_dst` local workspaces;
     returns them and the plans."""
     plans = [_build_context(rep.lens, rep.mla_bytes, world, r) for r in range(world)]
@@ -227,7 +233,9 @@ def _push_all(rep: Replicated, world: int, num_dst: int = 2, with_index: bool = 
         mla, mla_table, index, index_table = _shard(rep, world, rank, seed=rank)
         if not with_index:
             index = index_table = None
-        plan.push(mla, mla_table, index, index_table, dst_addrs)
+        plan.push(
+            mla, mla_table, index, index_table, dst_addrs, mla_new_tokens=mla_new_tokens
+        )
     torch.accelerator.synchronize()
     return workspaces, plans
 
@@ -316,6 +324,18 @@ def test_push_without_an_indexer():
     for _, ws_mla, ws_index in workspaces:
         _check_workspace(
             ws_mla, ws_index, rep, new_mla_tokens=False, fill=True, with_index=False
+        )
+
+
+@pytest.mark.parametrize("with_index", [True, False])
+def test_push_of_layers_reading_another_layers_kv(with_index):
+    """A layer reading another layer's KV cache does not write its new tokens'
+    MLA entries, so its push brings them too."""
+    rep = Replicated(SCENARIOS["page_tails"], MLA_TOKEN_BYTES["fp8_ds_mla"])
+    workspaces, _ = _push_all(rep, 8, with_index=with_index, mla_new_tokens=True)
+    for _, ws_mla, ws_index in workspaces:
+        _check_workspace(
+            ws_mla, ws_index, rep, new_mla_tokens=True, fill=True, with_index=with_index
         )
 
 
@@ -727,7 +747,10 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             assert builder.dcp_shardq is not None
             # The push kernel's key holds the whole indexer entry.
             push_key = dict(
-                world=world, mla_token_bytes=mla_bytes, index_token_bytes=INDEX_ENTRY
+                world=world,
+                mla_token_bytes=mla_bytes,
+                index_token_bytes=INDEX_ENTRY,
+                mla_new_tokens=False,
             )
             assert registry._registrations[DCP_CONTEXT_PUSH_KERNEL] == [((), push_key)]
             registry.warmup()
@@ -903,7 +926,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 torch.cuda._sleep(500_000_000)
             ws_mla, ws_index = ws_mla.clone(), ws_index.clone()
             assert context is not None
-            context.gather(*next_shard)
+            context.gather(*next_shard, mla_new_tokens=False)
             check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
 
             # Steps that keep the DCP path (each fits the workspace): fewer

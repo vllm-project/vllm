@@ -11,7 +11,8 @@ pages) into every rank's symmetric-memory workspace, then each rank scores and
 attends its slice of the query tokens with all heads over that context. A layer
 without an indexer (reusing an earlier layer's top-k) pushes its MLA pages
 itself. The MLA layer writes the new tokens' MLA KV, which every rank computes,
-into its own workspace.
+into its own workspace; a layer reading another layer's KV cache instead pushes
+the new tokens' MLA entries from that cache.
 
 The step's leading decodes keep the DCP path. A step whose prefill requests do
 not fit the workspace (`max_model_len` tokens plus a page per request) takes
@@ -225,10 +226,13 @@ class DcpShardQContext:
         index_cache: torch.Tensor | None,
         index_block_table: torch.Tensor | None,
         dst_addrs: torch.Tensor,
+        *,
+        mla_new_tokens: bool,
     ) -> None:
         """Copy this rank's KV shard of the prefill requests from one layer's
         DCP-local caches (the MLA cache alone without `index_cache`) into the
-        workspaces at `dst_addrs`."""
+        workspaces at `dst_addrs`; with `mla_new_tokens`, the new tokens' MLA
+        entries too."""
         if self.max_local_pages:
             # gather imports cutlass, so import it only on the SM100 path.
             from vllm.v1.attention.ops.dcp_shardq.gather import (
@@ -250,6 +254,7 @@ class DcpShardQContext:
                 dst_addrs=dst_addrs,
                 dst_index_offset=self._index_offset,
                 rank=self.rank,
+                mla_new_tokens=mla_new_tokens,
             )
 
     def gather(
@@ -258,18 +263,27 @@ class DcpShardQContext:
         mla_block_table: torch.Tensor,
         index_cache: torch.Tensor,
         index_block_table: torch.Tensor,
+        *,
+        mla_new_tokens: bool,
     ) -> torch.Tensor:
         """Push this rank's KV shard of one layer into every rank's workspace
-        and return the workspace's indexer view once every shard landed."""
+        and return the workspace's indexer view once every shard landed.
+        `mla_new_tokens` is for a layer that does not write its MLA cache,
+        which holds the new tokens' entries in place of the layer's writes."""
         index_view = self.index_view(index_cache)
-        self._exchange(mla_cache, mla_block_table, index_cache, index_block_table)
+        self._exchange(
+            mla_cache, mla_block_table, index_cache, index_block_table, mla_new_tokens
+        )
         return index_view
 
     def gather_without_index(
-        self, mla_cache: torch.Tensor, mla_block_table: torch.Tensor
+        self,
+        mla_cache: torch.Tensor,
+        mla_block_table: torch.Tensor,
+        mla_new_tokens: bool,
     ) -> None:
         """`gather` for a layer without an indexer: its MLA pages alone."""
-        self._exchange(mla_cache, mla_block_table, None, None)
+        self._exchange(mla_cache, mla_block_table, None, None, mla_new_tokens)
 
     def _exchange(
         self,
@@ -277,13 +291,19 @@ class DcpShardQContext:
         mla_block_table: torch.Tensor,
         index_cache: torch.Tensor | None,
         index_block_table: torch.Tensor | None,
+        mla_new_tokens: bool,
     ) -> None:
         buffer = _workspace_buffer
         assert buffer is not None
         # Peers may still read the previous layer from their workspaces.
         buffer.handle.barrier()
         self.push(
-            mla_cache, mla_block_table, index_cache, index_block_table, buffer.peer_ptrs
+            mla_cache,
+            mla_block_table,
+            index_cache,
+            index_block_table,
+            buffer.peer_ptrs,
+            mla_new_tokens=mla_new_tokens,
         )
         buffer.handle.barrier()
 
@@ -400,10 +420,11 @@ def build_dcp_shardq_context(
 
 
 def make_dcp_shardq_planner(
-    spec: KVCacheSpec, mla_layer: "MLAAttention", device: torch.device
+    spec: KVCacheSpec, mla_layers: "list[MLAAttention]", device: torch.device
 ) -> DcpShardQPlanner | None:
-    """The step planner of a sparse MLA metadata builder under DCP, or None
-    when DCP ShardQ cannot gather the layer's caches."""
+    """The step planner of a sparse MLA metadata builder of `mla_layers` under
+    DCP, or None when DCP ShardQ cannot gather their caches."""
+    mla_layer = mla_layers[0]
     mla_bytes, index_bytes = _token_bytes(spec, mla_layer)
     if not mla_bytes:
         logger.warning_once(
@@ -417,9 +438,17 @@ def make_dcp_shardq_planner(
 
     vllm_config = mla_layer._vllm_config
     world = get_dcp_group().world_size
-    DCP_CONTEXT_PUSH_KERNEL.register_warmup(
-        world=world, mla_token_bytes=mla_bytes, index_token_bytes=index_bytes
-    )
+    # A layer that does not write its KV cache pushes the new tokens' MLA
+    # entries too.
+    for mla_new_tokens in sorted(
+        {not layer.writes_kv_cache for layer in mla_layers if layer.use_shardq}
+    ):
+        DCP_CONTEXT_PUSH_KERNEL.register_warmup(
+            world=world,
+            mla_token_bytes=mla_bytes,
+            index_token_bytes=index_bytes,
+            mla_new_tokens=mla_new_tokens,
+        )
     return partial(
         build_dcp_shardq_context,
         mla_token_bytes=mla_bytes,

@@ -112,6 +112,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         mla_token_bytes: int
         # Indexer cache entry: values, then a 4-byte scale (0: no indexer).
         index_token_bytes: int
+        # Push the MLA entries of the new tokens too, not only of the context.
+        mla_new_tokens: bool
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -122,6 +124,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         mla_bytes = compile_key.mla_token_bytes
         has_index = compile_key.index_token_bytes > 0
         index_bytes = compile_key.index_token_bytes - 4 if has_index else 0
+        mla_new_tokens = compile_key.mla_new_tokens
         assert mla_bytes % 16 == 0 and index_bytes % 16 == 0
         mla_page = PAGE_TOKENS * mla_bytes
         index_page = PAGE_TOKENS * compile_key.index_token_bytes
@@ -186,18 +189,20 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             page = bidx // ctas_per_page
             local0 = (bidx % ctas_per_page) * tokens_per_cta
             # The request's local tokens: t < n with t % world == rank. Its MLA
-            # entries stop at the prior context, since every rank writes the
-            # new tokens' MLA entries itself.
+            # entries stop at the prior context unless mla_new_tokens, since
+            # every rank writes the new tokens' MLA entries itself.
             seq_len = seq_lens[req]
-            context_len = seq_len - (query_start_loc[req + 1] - query_start_loc[req])
+            mla_len = seq_len
+            if cutlass.const_expr(not mla_new_tokens):
+                mla_len = seq_len - (query_start_loc[req + 1] - query_start_loc[req])
             local_seq_len = cutlass.max(seq_len - rank + world - 1, 0) // world
-            local_context_len = cutlass.max(context_len - rank + world - 1, 0) // world
+            local_mla_len = cutlass.max(mla_len - rank + world - 1, 0) // world
             first_local = page * PAGE_TOKENS + local0
             num_index = cutlass.max(
                 cutlass.min(local_seq_len - first_local, tokens_per_cta), 0
             )
             num_mla = cutlass.max(
-                cutlass.min(local_context_len - first_local, tokens_per_cta), 0
+                cutlass.min(local_mla_len - first_local, tokens_per_cta), 0
             )
             if num_index > 0:
                 # Local page j holds global tokens [W * 64 * j, W * 64 * (j + 1)).
@@ -284,7 +289,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
 
         return host_entrypoint
 
-    def get_warmup_keys(self, **key: int) -> list[CompileKey]:  # type: ignore[override]
+    def get_warmup_keys(self, **key: Any) -> list[CompileKey]:  # type: ignore[override]
         return [self.CompileKey(**key)]
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
@@ -332,13 +337,15 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         dst_addrs: torch.Tensor,
         dst_index_offset: int,
         rank: int,
+        mla_new_tokens: bool,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """Push this rank's KV of each request's `seq_lens` tokens (MLA entries
-        of its context only) to the workspace pages from `dst_block_table[:, 0]`
-        on. The caches are [blocks, block_size, token_bytes] byte views (MLA
-        blocks of whole pages, indexer blocks of one page); without
-        `index_cache` only the MLA entries move. `dst_addrs` holds every rank's
-        workspace: MLA pages, then indexer pages at `dst_index_offset`."""
+        of its context only, unless `mla_new_tokens`) to the workspace pages
+        from `dst_block_table[:, 0]` on. The caches are
+        [blocks, block_size, token_bytes] byte views (MLA blocks of whole pages,
+        indexer blocks of one page); without `index_cache` only the MLA entries
+        move. `dst_addrs` holds every rank's workspace: MLA pages, then indexer
+        pages at `dst_index_offset`."""
         assert mla_cache.shape[1] % PAGE_TOKENS == 0
         caches = [mla_cache]
         if index_cache is not None:
@@ -350,6 +357,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             world=dst_addrs.shape[0],
             mla_token_bytes=mla_cache.shape[-1],
             index_token_bytes=0 if index_cache is None else index_cache.shape[-1],
+            mla_new_tokens=mla_new_tokens,
         )
         if index_cache is None:
             # Never read: the kernel is built without the indexer copies.
