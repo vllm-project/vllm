@@ -457,8 +457,8 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     ],
 )
 def test_cuda_graphs_cover_64_requests(mode, compilation, covered):
-    """The one-canvas modes capture decode graphs for batches of up to 64
-    requests, unless the user sized the graphs."""
+    """The one-canvas modes capture decode graphs for batches of at least 64
+    requests (SM100 GPUs default to more), unless the user sized the graphs."""
     from vllm.config import CompilationConfig, ModelConfig, SchedulerConfig, VllmConfig
     from vllm.config.diffusion import DiffusionConfig
 
@@ -469,7 +469,7 @@ def test_cuda_graphs_cover_64_requests(mode, compilation, covered):
         compilation_config=CompilationConfig(**compilation),
     )
     max_requests = config.compilation_config.max_decode_cudagraph_capture_requests
-    assert (max_requests == 64) == covered
+    assert (max_requests or 0) >= 64 if covered else max_requests != 64
 
 
 def _preprocess(prompt_token_ids, **params):
