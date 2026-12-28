@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, field, replace
 from itertools import islice
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
+    from vllm.renderers.types import ChatTemplateConfig
 else:
     torch = LazyLoader("torch", globals(), "torch")
 
@@ -81,6 +82,14 @@ def map_reasoning_effort(
     return effort_map.get(effort, effort)
 
 
+def validate_chat_template_type(chat_template: object) -> None:
+    if chat_template is not None and not isinstance(chat_template, (Path, str)):
+        raise VLLMValidationError(
+            f"{type(chat_template)} is not a valid chat template type",
+            parameter="chat_template",
+        )
+
+
 def validate_reasoning_effort_map(effort_map: Any) -> None:
     if effort_map is None:
         return
@@ -101,36 +110,8 @@ def validate_reasoning_effort_map(effort_map: Any) -> None:
         )
 
 
-def recursively_merge_kwargs(
-    defaults: dict[str, Any] | None,
-    overrides: dict[str, Any] | None,
-    /,
-    *,
-    unset_values: tuple[object, ...] = _UNSET_VALUES,
-) -> dict[str, Any]:
-    if defaults is None:
-        defaults = {}
-    if overrides is None:
-        overrides = {}
-
-    merged = dict(defaults)
-
-    for k, v in overrides.items():
-        if v in unset_values:
-            continue
-
-        if k in merged and isinstance(merged[k], dict) and isinstance(v, dict):
-            merged[k] = recursively_merge_kwargs(
-                merged[k], v, unset_values=unset_values
-            )
-        else:
-            merged[k] = v
-
-    return merged
-
-
 @dataclass(frozen=True, slots=True)
-class ChatParams:
+class _BaseChatParams:
     """Configuration to control how to parse chat messages."""
 
     chat_template: str | None = None
@@ -138,9 +119,6 @@ class ChatParams:
 
     chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
     """The format of the chat template."""
-
-    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
-    """The kwargs to pass to the chat template."""
 
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     """Per-modality kwargs for media I/O (loading/decoding images, videos, etc.)."""
@@ -157,39 +135,60 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+
+@dataclass(frozen=True, slots=True)
+class RawChatParams(_BaseChatParams):
+    """Request parameters before applying renderer defaults."""
+
+    chat_template_kwargs: dict[str, Any] | None = None
+    """Request kwargs may include a legacy nested chat_template until resolution."""
+
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
-    def with_defaults(
-        self,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-        default_mm_processor_kwargs: dict[str, Any] | None = None,
-    ):
-        if (
-            not default_chat_template_kwargs
-            and not default_media_io_kwargs
-            and not default_mm_processor_kwargs
-        ):
-            return self
+    tools: list[dict[str, Any]] | None = None
+    """Tool definitions selected for the template by the caller."""
 
-        return replace(
-            self,
-            chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs, self.chat_template_kwargs
-            ),
-            media_io_kwargs=merge_media_io_kwargs(
-                default_media_io_kwargs,
-                self.media_io_kwargs,
-            ),
-            mm_processor_kwargs=(
-                recursively_merge_kwargs(
-                    default_mm_processor_kwargs, self.mm_processor_kwargs
-                )
-                if default_mm_processor_kwargs
-                else self.mm_processor_kwargs
-            ),
+    def resolve(self, config: "ChatTemplateConfig") -> "ChatParams":
+        """Apply chat defaults without consulting the model or tokenizer."""
+        kwargs = filter_unset_kwargs(self.chat_template_kwargs)
+        nested = kwargs.pop("chat_template", None)
+        template = self.chat_template or nested
+        content_format = config.resolve_content_format(
+            self.chat_template_content_format
         )
+        effort = config.resolve_reasoning_effort(self.reasoning_effort)
+        if self.tools is not None:
+            kwargs.setdefault("tools", self.tools)
+        if effort is not None:
+            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
+            kwargs.setdefault("enable_thinking", effort != "none")
+        if config.default_chat_template_kwargs:
+            kwargs = config.default_chat_template_kwargs | kwargs
+        validate_chat_template_type(template)
+
+        return ChatParams(
+            chat_template=template or config.chat_template,
+            chat_template_content_format=content_format,
+            chat_template_kwargs=kwargs,
+            media_io_kwargs=self.media_io_kwargs or None,
+            mm_processor_kwargs=self.mm_processor_kwargs,
+            tool_choice=self.tool_choice,
+            parallel_tool_calls=self.parallel_tool_calls,
+            response_format=self.response_format,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ChatParams(_BaseChatParams):
+    """Effective chat parameters without injecting defaults into template kwargs."""
+
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
+    """The kwargs to pass to the chat template."""
+
+    def __post_init__(self) -> None:
+        if "chat_template" in self.chat_template_kwargs:
+            raise ValueError("Pass chat_template separately from chat_template_kwargs.")
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
@@ -200,6 +199,14 @@ class ChatParams:
         )
         kwargs["return_dict"] = False
         return kwargs
+
+    @property
+    def add_generation_prompt(self) -> bool:
+        return bool(self.chat_template_kwargs.get("add_generation_prompt", True))
+
+    @property
+    def continue_final_message(self) -> bool:
+        return bool(self.chat_template_kwargs.get("continue_final_message", False))
 
 
 @dataclass(frozen=True, slots=True)

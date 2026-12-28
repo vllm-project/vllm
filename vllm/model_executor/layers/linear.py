@@ -10,11 +10,12 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group_override,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -467,8 +468,7 @@ class ColumnParallelLinear(LinearBase):
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
-            the global TP rank. Used to shard at a coarser granularity than one
-            shard per rank (see `DCPGroupColumnParallelLinear`).
+            the global TP rank.
         tp_size: Override the tensor-parallel world size used for sharding.
             Defaults to the global TP world size.
 
@@ -655,47 +655,6 @@ class ColumnParallelLinear(LinearBase):
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
         return s
-
-
-class DCPGroupColumnParallelLinear(ColumnParallelLinear):
-    """Column-parallel linear whose weight is sharded across DCP groups.
-
-    With Decode Context Parallelism (DCP) the KV cache is sharded across a DCP
-    group, so MLA decode must attend the group's full head set. This layer shards
-    its output across DCP *groups* (effective tp size `tp_size //
-    dcp_world_size`) rather than across every rank, so each rank in a group
-    holds the whole group's heads, letting decode skip the query all-gather.
-
-    `forward` returns the group's full head set. `_local_view`
-    extracts this rank's TP shard for prefill.
-    """
-
-    def __init__(self, *args, **kwargs):
-        dcp_world_size = (
-            get_current_vllm_config().parallel_config.decode_context_parallel_size
-        )
-        rank = get_tensor_model_parallel_rank()
-        world_size = get_tensor_model_parallel_world_size()
-        self.group_size = max(dcp_world_size, 1)
-        self.qrep_active = self.group_size > 1
-        self.rank_in_group = rank % self.group_size
-        super().__init__(
-            *args,
-            **kwargs,
-            tp_rank=rank // self.group_size,
-            tp_size=world_size // self.group_size,
-        )
-
-    def _local_view(self, out: torch.Tensor) -> torch.Tensor:
-        """Slice this rank's tp head shard from a group-heads output.
-
-        `out` is head-shaped, i.e. `(..., group_heads, head_dim)`.
-        """
-        if self.group_size == 1:
-            return out
-        n = out.shape[-2] // self.group_size
-        start = self.rank_in_group * n
-        return out[..., start : start + n, :].contiguous()
 
 
 class StackedColumnParallelLinear(ColumnParallelLinear):
@@ -1140,6 +1099,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: ParallelGroup | None = None,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1150,6 +1110,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
         tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        tp_rank = None
+        if tp_size > 1 and (tp := get_tp_group_override(parallel_group)):
+            tp_rank, tp_size = tp.rank_in_group, tp.world_size
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1176,6 +1139,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):

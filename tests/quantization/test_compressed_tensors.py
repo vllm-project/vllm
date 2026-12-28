@@ -988,6 +988,33 @@ def _w8a8_group(target, *, dtype="int", static=False):
     }
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fused_layer_matches_runtime_class_before_base(default_vllm_config, reverse):
+    from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
+
+    name = "model.layers.0.attn.wo_a"
+    with override_parallel_groups(SingleRankGroup()):
+        layer = DeepseekV4GroupedWoA(64, 64, n_groups=2, bias=False, prefix=name)
+
+    # The runtime class has no "Linear" in its name. It inherits LinearBase.
+    assert find_matched_target(name, layer, ["Linear"]) == "Linear"
+    groups = {
+        "base": _w8a8_group("ColumnParallelLinear"),
+        "specific": _w8a8_group("DeepseekV4GroupedWoA"),
+    }
+    groups["specific"]["weights"]["num_bits"] = 4
+    if reverse:
+        groups = dict(reversed(groups.items()))
+    config = CompressedTensorsConfig.from_config(
+        {"format": "int-quantized", "config_groups": groups}
+    )
+    scheme = config.get_scheme_dict(layer, name)
+    assert scheme is not None
+    weights = scheme["weights"]
+    assert isinstance(weights, QuantizationArgs)
+    assert weights.num_bits == 4
+
+
 @pytest.mark.parametrize(
     "target", ["Embedding", "model.embed_tokens", r"re:.*\.embed_tokens$"]
 )

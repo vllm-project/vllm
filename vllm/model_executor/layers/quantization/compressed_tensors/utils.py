@@ -65,20 +65,26 @@ class ProjectionMatcher:
         return sorted(t for t in self.targets if t.startswith("re:"))
 
     def match_class(self, module: Module) -> str | None:
-        """Match the module's class hierarchy separately from checkpoint paths."""
-        classes = {
+        """Match the most specific runtime class before checkpoint aliases."""
+        classes = tuple(
             cls.__name__ for cls in module.__class__.__mro__ if issubclass(cls, Module)
-        }
-        if "LinearBase" in classes:
-            classes.add("Linear")
-        # ParallelLMHead inherits VocabParallelEmbedding but projects logits.
-        if "VocabParallelEmbedding" in classes and "ParallelLMHead" not in classes:
-            classes.add("Embedding")
-        matched = min((name for name in classes if name in self.targets), default=None)
-        # RoutedExperts combines the checkpoint's Linear projections.
-        if matched is None and "RoutedExperts" in classes and "Linear" in self.targets:
+        )
+        for name in classes:
+            if name in self.targets:
+                return name
+        # Runtime linears and fused experts both load Linear projections.
+        if "Linear" in self.targets and (
+            "LinearBase" in classes or "RoutedExperts" in classes
+        ):
             return "Linear"
-        return matched
+        # ParallelLMHead inherits VocabParallelEmbedding but projects logits.
+        if (
+            "Embedding" in self.targets
+            and "VocabParallelEmbedding" in classes
+            and "ParallelLMHead" not in classes
+        ):
+            return "Embedding"
+        return None
 
     def match(self, name: str, components: Iterable[str] = ()) -> str | None:
         if name in self.targets:

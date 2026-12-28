@@ -9,11 +9,12 @@ use zeromq::util::PeerIdentity;
 use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, ZmqMessage};
 
 use crate::EngineId;
-use crate::error::{Error, Result, bail_unexpected_handshake_message};
+use crate::error::{Error, IntoSocket as _, Result, bail_unexpected_handshake_message};
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage};
 use crate::protocol::task::GenerationTask;
 use crate::protocol::{decode_msgpack, encode_msgpack};
+use crate::transport::NamedSocketExt as _;
 
 /// Default model length advertised by reusable mock engine helpers.
 pub const DEFAULT_MOCK_MAX_MODEL_LEN: u64 = 1024 * 1024;
@@ -163,7 +164,7 @@ pub(crate) async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration)
         })
         .await
         .map_err(|_| Error::HandshakeTimeout {
-            stage: "mock engine IPC endpoint",
+            stage: format!("mock engine IPC endpoint {endpoint}"),
             timeout: connect_timeout,
         })
     } else if let Some(address) = endpoint.strip_prefix("tcp://") {
@@ -174,7 +175,7 @@ pub(crate) async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration)
         })
         .await
         .map_err(|_| Error::HandshakeTimeout {
-            stage: "mock engine TCP endpoint",
+            stage: format!("mock engine TCP endpoint {endpoint}"),
             timeout: connect_timeout,
         })
     } else {
@@ -260,7 +261,7 @@ async fn start_handshake(
     let mut options = SocketOptions::default();
     options.peer_identity(peer_identity.clone());
     let mut handshake = DealerSocket::with_options(options);
-    handshake.connect(engine_handshake).await?;
+    handshake.connect_named("mock engine handshake", engine_handshake).await?;
     handshake
         .send(ZmqMessage::from(encode_msgpack(&ready_message(
             "HELLO", config,
@@ -303,21 +304,37 @@ async fn connect_data_sockets(
     for (input_address, output_address) in
         init.addresses.inputs.iter().zip(init.addresses.outputs.iter())
     {
+        data_sockets.push(
+            MockEngineDataSockets::connect(input_address, output_address, peer_identity, config)
+                .await?,
+        );
+    }
+    Ok(data_sockets)
+}
+
+impl MockEngineDataSockets {
+    /// Connect to one frontend input/output pair once both accept connections,
+    /// registering on the input with the engine-ready response.
+    async fn connect(
+        input_address: &str,
+        output_address: &str,
+        peer_identity: &PeerIdentity,
+        config: &MockEngineConfig,
+    ) -> Result<Self> {
         wait_for_endpoint(input_address, config.connect_timeout).await?;
         wait_for_endpoint(output_address, config.connect_timeout).await?;
 
         let mut input_options = SocketOptions::default();
         input_options.peer_identity(peer_identity.clone());
         let mut dealer = DealerSocket::with_options(input_options);
-        dealer.connect(input_address).await?;
+        dealer.connect_named("mock engine input", input_address).await?;
         dealer.send(ZmqMessage::from(ready_response_payload(config)?)).await?;
 
         let mut push = PushSocket::new();
-        push.connect(output_address).await?;
+        push.connect_named("mock engine output", output_address).await?;
 
-        data_sockets.push(MockEngineDataSockets { dealer, push });
+        Ok(Self { dealer, push })
     }
-    Ok(data_sockets)
 }
 
 /// Join the coordinator named in INIT, if any, and wait for its READY marker.
@@ -330,11 +347,19 @@ async fn connect_coordinator(
     ) {
         (Some(coordinator_input), Some(coordinator_output)) => {
             let mut input_sub = SubSocket::new();
-            input_sub.connect(coordinator_input).await?;
-            input_sub.subscribe("").await?;
+            input_sub
+                .connect_named("mock engine coordinator input", coordinator_input)
+                .await?;
+            input_sub.subscribe("").await.into_socket_with(|| {
+                format!(
+                    "failed to subscribe mock engine to coordinator input at {coordinator_input}"
+                )
+            })?;
 
             let mut output_push = PushSocket::new();
-            output_push.connect(coordinator_output).await?;
+            output_push
+                .connect_named("mock engine coordinator output", coordinator_output)
+                .await?;
 
             let ready = input_sub.recv().await?.into_vec();
             if ready.len() != 1 || ready[0].as_ref() != b"READY" {
@@ -376,20 +401,12 @@ pub async fn connect_to_bootstrapped_frontend(
     engine_id: impl Into<EngineId>,
     config: MockEngineConfig,
 ) -> Result<(DealerSocket, PushSocket)> {
-    let input_address = input_address.as_ref();
-    let output_address = output_address.as_ref();
-    wait_for_endpoint(input_address, config.connect_timeout).await?;
-    wait_for_endpoint(output_address, config.connect_timeout).await?;
-
-    let peer_identity = peer_identity(engine_id)?;
-    let mut input_options = SocketOptions::default();
-    input_options.peer_identity(peer_identity);
-    let mut dealer = DealerSocket::with_options(input_options);
-    dealer.connect(input_address).await?;
-    dealer.send(ZmqMessage::from(ready_response_payload(&config)?)).await?;
-
-    let mut push = PushSocket::new();
-    push.connect(output_address).await?;
-
+    let MockEngineDataSockets { dealer, push } = MockEngineDataSockets::connect(
+        input_address.as_ref(),
+        output_address.as_ref(),
+        &peer_identity(engine_id)?,
+        &config,
+    )
+    .await?;
     Ok((dealer, push))
 }

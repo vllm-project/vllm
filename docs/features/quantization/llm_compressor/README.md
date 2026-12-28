@@ -31,6 +31,7 @@ Also includes support for QuIP and SpinQuant-style transforms as well as KV cach
 Projections that vLLM fuses into one layer must use compatible weight and activation schemes.
 For example, `gate_proj` and `up_proj` in a fused `gate_up_proj` can belong to separate `compressed-tensors` groups, but cannot mix INT4 and INT8 weights or group sizes of 64 and 128.
 An exact projection name overrides a path regex or `Linear` default, regardless of group order.
+When multiple runtime classes match, the most specific class takes precedence over its base classes.
 An ignored projection and a projection without a matching target both remain unquantized and can be fused together.
 For integer and standard FP8 quantization, vLLM casts ordinary floating-point scales on load. For channelwise weights, omitting `group_size` and setting it to `-1` are equivalent.
 In a dense MLP, `down_proj` can use a different precision. In a fused MoE layer, every expert projection shares one quantization method.
