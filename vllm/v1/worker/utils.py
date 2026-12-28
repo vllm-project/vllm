@@ -767,6 +767,28 @@ def sanity_check_mm_encoder_outputs(
     )
 
 
+def clone_shared_storage_outputs(
+    outputs: MultiModalEmbeddings,
+) -> list[torch.Tensor]:
+    """Clone encoder outputs that are views of a larger tensor.
+
+    Models that slice one per-batch encoder output into per-item views would
+    otherwise keep the whole batch's storage alive in the encoder cache for as
+    long as any one item remains cached.
+    """
+    outputs = list(outputs)
+    copy_indices = [
+        i
+        for i, output in enumerate(outputs)
+        if output.untyped_storage().nbytes() > output.nbytes
+    ]
+    if copy_indices:
+        copied = torch._foreach_clone([outputs[i] for i in copy_indices])
+        for i, output in zip(copy_indices, copied):
+            outputs[i] = output
+    return outputs
+
+
 def reserve_encoder_cache_residency(
     encoder_outputs: dict[str, torch.Tensor],
     dummy_outputs: Sequence[torch.Tensor],
