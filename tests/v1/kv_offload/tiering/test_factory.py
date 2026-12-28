@@ -161,6 +161,18 @@ def test_events_require_global_kv_events_flag(global_flag, events):
     assert tier.events == events
 
 
+def test_enable_kv_events_rejects_a_string():
+    parent_ctx, offloading_spec = _make_mock_args()
+    SecondaryTierFactory._registry["base_only"] = lambda: _BaseOnlyTier
+
+    with pytest.raises(ValueError, match="enable_kv_events must be a boolean"):
+        SecondaryTierFactory.create_secondary_tier(
+            {"type": "base_only", "enable_kv_events": "false"},
+            parent_ctx,
+            offloading_spec,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Error paths
 # ---------------------------------------------------------------------------

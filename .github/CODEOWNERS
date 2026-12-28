@@ -100,6 +100,7 @@
 /rust/src/bench @esmeetu
 /rust/src/server/src/routes/inference/generate.rs @aoshen02 @BugenZhao @njhill
 /rust/src/server/src/routes/inference/generate/ @aoshen02 @BugenZhao @njhill
+/rust/src/server/src/routes/rl/ @aoshen02 @BugenZhao
 /tools/build_rust.sh @BugenZhao @njhill
 /rust-toolchain.toml @BugenZhao @njhill
 /.buildkite/test_areas/rust* @BugenZhao @njhill
