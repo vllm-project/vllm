@@ -92,12 +92,20 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "xpu"])
 @pytest.mark.parametrize("full_graph", [False, True])
 @pytest.mark.parametrize(
     "query_lens,drafts,spec_rows,non_spec_rows,token_order",
     [
         pytest.param([4, 2, 0], [3, 1, -1], [0, 1], [], None, id="spec-padding"),
+        pytest.param(
+            [4, 1, 2, 5, 0],
+            [2, -1, 2, -1, -1],
+            [0, 2],
+            [1, 3],
+            [0, 1, 2, 3, 5, 6, 4, 7, 8, 9, 10, 11],
+            id="adaptive-mixed-padding",
+        ),
         pytest.param(
             [3, 1, 2, 5, 0],
             [2, -1, 1, -1, -1],
@@ -113,6 +121,8 @@ def test_ple_metadata_preserves_request_and_token_order(
     device, full_graph, query_lens, drafts, spec_rows, non_spec_rows, token_order
 ):
     """Preserve state routing, acceptance and prefill offsets without GPU sync."""
+    if device == "xpu" and not torch.xpu.is_available():
+        pytest.skip("XPU required")
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device(device)
@@ -136,6 +146,12 @@ def test_ple_metadata_preserves_request_and_token_order(
         16,
         device,
         arange_block_indices=True,
+    )
+    cpu_lens = [
+        draft + 1 if draft >= 0 else query for draft, query in zip(drafts, query_lens)
+    ]
+    common.query_start_loc_cpu = torch.tensor(
+        [0, *accumulate(cpu_lens)], dtype=torch.int32
     )
     common.is_prefilling = torch.tensor(
         [q > 1 and d < 0 for q, d in zip(query_lens, drafts)]

@@ -754,7 +754,10 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         assert num_decode_tokens + num_prefill_tokens == num_tokens
         decode_query_len = 0
         is_uniform_decode = True
-        if num_decodes > 0:
+        if num_decodes and supports_varlen and self.enable_adaptive_verification:
+            decode_query_len = max(self.max_decode_query_len, decode_threshold)
+            is_uniform_decode = False
+        elif num_decodes > 0:
             query_lens_cpu = torch.diff(
                 common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
             )
@@ -771,8 +774,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                     else 0
                 )
                 if (
-                    not self.enable_adaptive_verification
-                    and uniform_qlen > 0
+                    uniform_qlen > 0
                     and num_decodes * uniform_qlen == num_decode_tokens
                     and bool(torch.all(nonzero_query_lens == uniform_qlen).item())
                 ):
@@ -904,7 +906,7 @@ class QSAIndexerBackend(AttentionBackend):
 
     @classmethod
     def supports_varlen_decode(cls) -> bool:
-        return current_platform.is_cuda() and HAS_TRITON
+        return HAS_TRITON and (current_platform.is_cuda() or current_platform.is_xpu())
 
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:

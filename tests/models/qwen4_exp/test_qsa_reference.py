@@ -3257,8 +3257,10 @@ def test_qwen4_adaptive_verification_and_varlen_cudagraph_capabilities(
         is None
     )
 
-    # Non-CUDA platforms keep uniform-only QSA indexer decode.
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    assert QSAIndexerBackend.supports_device_cpu_query_lens_mismatch()
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     assert not QSAIndexerBackend.supports_device_cpu_query_lens_mismatch()
     assert (
         QSAIndexerMetadataBuilder.get_varlen_cudagraph_max_query_len(

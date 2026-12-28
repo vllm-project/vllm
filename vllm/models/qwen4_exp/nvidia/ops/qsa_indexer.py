@@ -18,104 +18,7 @@ _DECODE_BLOCK_N = 64
 
 
 @triton.jit
-def _qsa_mqa_paged_uniform_kernel(
-    q_ptr,
-    k_cache_ptr,
-    page_table_ptr,
-    visible_blocks_ptr,
-    logits_ptr,
-    stride_q_row,
-    stride_q_head,
-    stride_cache_block,
-    stride_cache_token,
-    stride_table_req,
-    stride_logits_row,
-    PAGE_SIZE: tl.constexpr,
-    PAGE_TABLE_WIDTH: tl.constexpr,
-    NUM_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    DECODE_QUERY_LEN: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    TILES_PER_PROG: tl.constexpr,
-    STAGES: tl.constexpr,
-    launch_pdl: tl.constexpr = False,
-) -> None:
-    if launch_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
-    NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
-    DECODE_QUERY_LEN_PADDED: tl.constexpr = triton.next_power_of_2(DECODE_QUERY_LEN)
-    NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
-    # tl.dot requires a reduction dimension of at least 16.
-    BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
-    request = tl.program_id(0)
-    tile_start = tl.program_id(1) * TILES_PER_PROG
-    query_offsets = tl.arange(0, DECODE_QUERY_LEN_PADDED)
-    valid_query_offsets = query_offsets < DECODE_QUERY_LEN
-    rows = request * DECODE_QUERY_LEN + query_offsets
-    visible = tl.load(
-        visible_blocks_ptr + rows,
-        mask=valid_query_offsets,
-        other=0,
-    )
-    max_visible = tl.max(visible, axis=0)
-    if tile_start * BLOCK_N >= max_visible:
-        return
-    tile_end = tl.minimum(tile_start + TILES_PER_PROG, tl.cdiv(max_visible, BLOCK_N))
-    tile_end = tl.minimum(tile_end, tl.cdiv(NUM_COLUMNS, BLOCK_N))
-
-    dims = tl.arange(0, BLOCK_D)
-    n = tl.arange(0, DECODE_QUERY_LEN_PADDED * NUM_HEADS_PADDED)
-    query_offset = n // NUM_HEADS_PADDED
-    head = n % NUM_HEADS_PADDED
-    valid_query = (query_offset < DECODE_QUERY_LEN) & (head < NUM_HEADS)
-    if launch_pdl:
-        tl.extra.cuda.gdc_wait()
-    query = tl.load(
-        q_ptr
-        + (request * DECODE_QUERY_LEN + query_offset)[None, :] * stride_q_row
-        + head[None, :] * stride_q_head
-        + dims[:, None],
-        mask=valid_query[None, :] & (dims[:, None] < HEAD_DIM),
-        other=0.0,
-    )
-    column_offsets = tl.arange(0, BLOCK_N)
-    for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
-        columns = tile * BLOCK_N + column_offsets
-        live = columns < max_visible
-        logical_page = tl.minimum(columns // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
-        page_offset = columns % PAGE_SIZE
-        physical_page = tl.load(
-            page_table_ptr + request * stride_table_req + logical_page,
-            mask=live,
-            other=0,
-        )
-        keys = tl.load(
-            k_cache_ptr
-            + physical_page[:, None].to(tl.int64) * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :],
-            mask=live[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
-            eviction_policy="evict_first",
-        )
-        scores = tl.dot(keys, query, out_dtype=tl.float32)
-        scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
-        scores = tl.reshape(
-            scores,
-            (BLOCK_N, DECODE_QUERY_LEN_PADDED, NUM_HEADS_PADDED),
-        )
-        score = tl.sum(scores, axis=2)
-        tl.store(
-            logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
-            score,
-            mask=valid_query_offsets[None, :]
-            & (columns[:, None] < NUM_COLUMNS)
-            & (columns[:, None] < visible[None, :]),
-        )
-
-
-@triton.jit
-def _qsa_mqa_paged_varlen_decode_kernel(
+def _qsa_mqa_paged_decode_kernel(
     q_ptr,
     k_cache_ptr,
     page_table_ptr,
@@ -148,11 +51,15 @@ def _qsa_mqa_paged_varlen_decode_kernel(
     request = tl.program_id(0)
     tile_start = tl.program_id(1) * TILES_PER_PROG
 
-    row_start = tl.load(query_start_loc_ptr + request).to(tl.int64)
-    row_end = tl.load(query_start_loc_ptr + request + 1).to(tl.int64)
-    query_len = row_end - row_start
-    if query_len <= 0:
-        return
+    if query_start_loc_ptr is None:
+        row_start = request * MAX_DECODE_QUERY_LEN
+        query_len = MAX_DECODE_QUERY_LEN
+    else:
+        row_start = tl.load(query_start_loc_ptr + request).to(tl.int64)
+        row_end = tl.load(query_start_loc_ptr + request + 1).to(tl.int64)
+        query_len = row_end - row_start
+        if query_len <= 0:
+            return
 
     query_offsets = tl.arange(0, DECODE_QUERY_LEN_PADDED)
     valid_query_offsets = query_offsets < query_len
@@ -471,10 +378,11 @@ def warmup_qsa_mqa_paged_decode(
         )
         tiles_per_program = _decode_tiles_per_program(num_requests, columns)
         use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
-        _qsa_mqa_paged_uniform_kernel.warmup(
+        _qsa_mqa_paged_decode_kernel.warmup(
             q_ptr,
             k_cache_ptr,
             page_table_ptr,
+            None,
             visible_blocks_ptr,
             logits_ptr,
             num_heads * head_dim,
@@ -487,7 +395,7 @@ def warmup_qsa_mqa_paged_decode(
             PAGE_TABLE_WIDTH=page_table_width,
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim,
-            DECODE_QUERY_LEN=decode_query_len,
+            MAX_DECODE_QUERY_LEN=decode_query_len,
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
@@ -517,7 +425,7 @@ def warmup_qsa_mqa_paged_decode(
             )
             tiles_per_program = _decode_tiles_per_program(num_requests, columns)
             use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
-            _qsa_mqa_paged_varlen_decode_kernel.warmup(
+            _qsa_mqa_paged_decode_kernel.warmup(
                 q_ptr,
                 k_cache_ptr,
                 page_table_ptr,
@@ -811,10 +719,11 @@ def qsa_select_paged_decode(
         num_requests,
         triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
     )
-    _qsa_mqa_paged_uniform_kernel[grid](
+    _qsa_mqa_paged_decode_kernel[grid](
         q,
         k_cache,
         page_table,
+        None,
         visible_blocks,
         logits,
         *q.stride()[:-1],
@@ -825,7 +734,7 @@ def qsa_select_paged_decode(
         PAGE_TABLE_WIDTH=page_table.shape[1],
         NUM_HEADS=q.shape[1],
         HEAD_DIM=q.shape[2],
-        DECODE_QUERY_LEN=decode_query_len,
+        MAX_DECODE_QUERY_LEN=decode_query_len,
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
@@ -858,6 +767,9 @@ def qsa_select_paged_varlen_decode(
     topk_backend: str = "auto",
 ) -> None:
     """Score and select compressed decode blocks for variable-length decode rows."""
+    assert compress_ratio > 0 and token_topk % compress_ratio == 0
+    assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
+    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
     assert q.is_cuda and k_cache.is_cuda and page_table.is_cuda
     assert q.ndim == 3 and k_cache.ndim == 4 and page_table.ndim == 2
     assert k_cache.shape[2] == 1 and q.shape[2] == k_cache.shape[3]
@@ -879,7 +791,7 @@ def qsa_select_paged_varlen_decode(
         num_requests,
         triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
     )
-    _qsa_mqa_paged_varlen_decode_kernel[grid](
+    _qsa_mqa_paged_decode_kernel[grid](
         q,
         k_cache,
         page_table,

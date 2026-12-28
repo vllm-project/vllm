@@ -298,10 +298,10 @@ class QSAIndexer(nn.Module):
         decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
         block_indices = out
-        # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes
-            if num_decodes * decode_query_len != num_decode_tokens:
+            uniform = compressed_metadata.is_uniform_decode
+            if uniform and num_decodes * decode_query_len != num_decode_tokens:
                 raise ValueError("QSA decode rows must form a uniform request batch")
             decode_slice = slice(0, num_decode_tokens)
             qsa_select_paged_decode(
@@ -314,6 +314,11 @@ class QSAIndexer(nn.Module):
                 decode_query_len,
                 block_indices[decode_slice],
                 self.topk_backend,
+                query_start_loc=(
+                    None
+                    if uniform
+                    else compressed_metadata.query_start_loc[: num_decodes + 1]
+                ),
             )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
