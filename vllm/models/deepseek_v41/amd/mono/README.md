@@ -147,9 +147,6 @@ kernels do not depend on them.
   and takes up to 32 requests, also with the confidence head. `lm_head/` takes up
   to 192 rows. It and the draft glue also run with adaptive verification.
 
-`DSV41_MONO_CTAS` and `DSV41_MONO_PEER_MEMORY` set the grid and the peer memory
-where no GPU is visible, to build the kernels for another GPU.
-
 ## DSpark draft head and glue (outside the layer launches)
 
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded

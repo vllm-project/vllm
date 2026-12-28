@@ -1,16 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Names for the mono kernel's sticky wait error word.
-
-The device kernels have one 32-bit sticky error word per rank (or per module
-tensor: DSpark draft head and LM head). A bounded wait that reaches its poll
-limit writes the wait's code there. The code names the wait through
-`WAIT_ERR_NAMES` so an assert failure or log reader can tell which poll
-timed out without guessing from a generic 1.
-
-The codes are small positive integers because they are written by traced
-FlyDSL and Triton code as an Int32 constant. 0 means no wait timed out.
-"""
+"""The codes a timed-out wait writes to its sticky error word (0: none did)."""
 
 # Re-polls before a tagged wait gives up: minutes, as `sync.DENSE_SPIN_LIMIT`,
 # since ranks can be that far apart while each compiles a width's kernels.
@@ -62,14 +52,6 @@ def wait_error_name(code) -> str:
     return WAIT_ERR_NAMES.get(c, f"unknown({c})")
 
 
-def wait_error_text(code) -> str:
-    """Short text naming the wait for a sticky error word value."""
-    c = int(code)
-    if c == WAIT_ERR_NONE:
-        return "no wait error"
-    return f"wait timeout code={c} ({wait_error_name(c)})"
-
-
 WAIT_ERR_SHORT_NAMES = {
     WAIT_ERR_K1_FRONT_MAILBOX: "K1front",
     WAIT_ERR_K1_MAILBOX: "K1seam",
@@ -90,9 +72,7 @@ WAIT_ERR_SHORT_NAMES = {
 
 
 def wait_error_legend() -> str:
-    """All code/short-name pairs, for an assert message that cannot read the
-    GPU value without synchronizing the stream. The result is kept short
-    enough for the CUDA async assert message limit (255 bytes)."""
+    """Every code and short name, within an async assert message's 255 bytes."""
     return ", ".join(
         f"{c}={WAIT_ERR_SHORT_NAMES.get(c, n)}"
         for c, n in sorted(WAIT_ERR_NAMES.items())

@@ -526,15 +526,8 @@ def _ixp_weights(
 
 
 def _check_adaptive_verification(vllm_config) -> None:
-    """Keep adaptive verification off on the MI350P TP4 mono decode path.
-
-    The full DeepSeek-V4.1 DSpark configuration with the MI350P (gfx950,
-    128 CUs) TP4 mono decode kernels crashes during adaptive-verification
-    startup profiling with an HSA illegal memory access. Reject an explicit
-    enable_adaptive_verification=true early with a clear error. When the value
-    is unset (the config default is false) or false, keep it off and log one
-    line. Stock kernels, other cards and other TP sizes are unchanged.
-    """
+    """Reject adaptive verification at TP4 on MI350P, where its startup
+    profiling crashes with an illegal memory access."""
     spec = getattr(vllm_config, "speculative_config", None)
     parallel = getattr(vllm_config, "parallel_config", None)
     kernel = getattr(vllm_config, "kernel_config", None)
@@ -555,10 +548,6 @@ def _check_adaptive_verification(vllm_config) -> None:
             "configuration: it crashes during startup with an HSA illegal "
             "memory access. Set enable_adaptive_verification=false."
         )
-    logger.warning_once(
-        "Adaptive verification is off for DeepSeek-V4.1 DSpark on the MI350P "
-        "TP4 --monokernel path; leave enable_adaptive_verification unset or false."
-    )
 
 
 class MonoDecodeLayer:

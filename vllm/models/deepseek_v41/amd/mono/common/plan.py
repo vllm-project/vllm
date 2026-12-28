@@ -15,7 +15,6 @@ sources, in FlyDSL's JIT cache key)."""
 import enum
 import functools
 import hashlib
-import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -24,11 +23,7 @@ from pathlib import Path
 
 def _grid_ctas() -> int:
     """CTAs of a launch, one a CU: 256 (MI355X, MI300X), or 128 on a 128-CU
-    gfx950 (MI350P), where K2's registers and LDS leave room for one CTA a CU.
-    `DSV41_MONO_CTAS` sets it where no GPU is visible (an AOT build)."""
-    env = os.environ.get("DSV41_MONO_CTAS")
-    if env:
-        return int(env)
+    gfx950 (MI350P), where K2's registers and LDS leave room for one CTA a CU."""
     try:
         import torch
 
@@ -183,35 +178,10 @@ def source_digest(*paths: str) -> str:
     return h.hexdigest()[:16]
 
 
-def _is_128cu_gfx950() -> bool:
-    """Whether the assigned GPU is a 128-CU gfx950 (MI350P, PCIe-only peers).
-
-    The in-pod KFD topology can be unreadable, so probe_xgmi_peer_links()
-    returns None there. This GPU has no xGMI peer links, so None is a
-    finegrained default rather than the xGMI/unknown fallback."""
-    try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return False
-        props = torch.cuda.get_device_properties(0)
-        return props.multi_processor_count == 128 and "gfx950" in props.gcnArchName
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def _peer_memory() -> str:
-    """The peer buffers' memory (`peer_memory.PeerBuffer`): "uncached" where
-    the GPUs share xGMI links, "finegrained" over PCIe, where uncached peer
-    stores go out a few bytes at a time and whole L2 lines written back
-    (`sync.peer_flush`) do not. `DSV41_MONO_PEER_MEMORY` sets it. MI350P, the
-    128-CU gfx950 (`BLOCKS == 128`), defaults to "finegrained": the xGMI probe
-    reports links in its pods and uncached peer memory was slower there
-    (V-Team #1286, #1288). Other cards keep the xGMI probe."""
-    env = os.environ.get("DSV41_MONO_PEER_MEMORY")
-    if env:
-        assert env in ("uncached", "finegrained"), env
-        return env
+    """The peer buffers' memory: "uncached" over xGMI, "finegrained" over PCIe,
+    where whole L2 lines (`sync.peer_flush`) beat small uncached stores. MI350P
+    skips the probe, which cannot read the links in some containers."""
     if BLOCKS == 128:
         return "finegrained"
     try:
@@ -219,8 +189,7 @@ def _peer_memory() -> str:
             probe_xgmi_peer_links,
         )
 
-        probe = probe_xgmi_peer_links()
-        if probe is False or (probe is None and _is_128cu_gfx950()):
+        if probe_xgmi_peer_links() is False:
             return "finegrained"
     except Exception:  # noqa: BLE001
         pass

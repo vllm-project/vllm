@@ -137,13 +137,9 @@ def xcc_id():
 
 @traced
 def peer_flush_shared(counter):
-    """`peer_flush` once per FLUSH_GROUP CTAs of an XCD: the writeback covers the
-    XCD's whole L2, so the last CTA of a group to arrive does it for all.
-    `counter`: the byte address of this launch's word (0 at its start), a
-    byte-wide arrival count an XCD. Every CTA of the launch must come here the
-    same number of times, and none may wait on a peer in between: on 128 CTAs
-    an XCD runs 32 (one a CU), so the last arrival always ends a group. Only
-    where `SHARED_FLUSH`; elsewhere `peer_flush`."""
+    """`peer_flush` once per FLUSH_GROUP CTAs of an XCD, by the last to arrive.
+    `counter`: this launch's arrival counts (a byte an XCD, 0 at its start).
+    Every CTA must come here equally often, with no wait on a peer in between."""
     if const_expr(SHARED_FLUSH):
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
@@ -169,13 +165,9 @@ def _store_cm(a):
 
 @traced
 def peer_flush():
-    """This CTA's peer stores so far made visible to the peers polling them:
-    on fine-grained peer memory, a system-scope release, which writes this
-    XCD's whole L2 back. Every thread of a CTA that pushed calls it after its
-    last push of a stage and before it waits on anything (a poll would
-    otherwise wait on peers that wait on the lines still in this L2). The
-    waves' stores reach L2 first (vmcnt, then the barrier), so one wave's
-    writeback covers them all. No-op on uncached memory."""
+    """Write this XCD's L2 back so the peers see this CTA's stores (a no-op on
+    uncached memory). Every thread calls it after a stage's last push and before
+    any wait, or ranks could wait on lines still in each other's L2."""
     if const_expr(PEER_FINE):
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()

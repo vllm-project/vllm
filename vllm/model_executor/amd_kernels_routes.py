@@ -38,10 +38,8 @@ logger = init_logger(__name__)
 
 _REGISTRY: dict[str, "AmdKernelsRoutes"] = {}
 
-# Temporary guard until amd-kernels#98 is released and pinned: these routes
-# wait on workgroups that do not fit, or launch fixed grids above 128, so on a
-# GPU with fewer than 256 CUs only these routes are turned off. Remove when
-# #98 is in.
+# Routes that need 256 resident workgroups, off on smaller GPUs until
+# amd-kernels#98 is released and pinned.
 _WAIT_ROUTES = frozenset(
     {"markov", "mhc_seam", "fused_ep8", "wq_b", "dense_gemm", "wo_b", "main_proj"}
 )
