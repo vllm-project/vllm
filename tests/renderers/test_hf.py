@@ -4,6 +4,10 @@
 import jinja2
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import GPT2Config, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -20,6 +24,7 @@ from vllm.renderers.hf import (
     _detect_developer_role_support,
     _ensure_prompt_embeds_placeholder_token,
     _get_hf_base_chat_template_params,
+    _get_hf_chat_template_kwargs,
     _template_error_reason,
     _try_extract_ast,
     resolve_chat_template,
@@ -27,6 +32,7 @@ from vllm.renderers.hf import (
     resolve_chat_template_kwargs,
     safe_apply_chat_template,
 )
+from vllm.renderers.params import ChatParams
 from vllm.tokenizers import get_tokenizer
 
 from ..models.registry import HF_EXAMPLE_MODELS
@@ -51,6 +57,75 @@ def test_reject_request_tokenizer_options(key, value):
     with pytest.raises(VLLMValidationError, match=key) as exc:
         HfRenderer.validate_request_chat_template_kwargs({key: value})
     assert exc.value.parameter == "chat_template_kwargs"
+
+
+def _make_sanitize_tokenizer(default: bool) -> TokenizersBackend:
+    vocab = {
+        "[UNK]": 0,
+        "<|control|>": 1,
+        "Hi": 2,
+        "<": 3,
+        "|": 4,
+        "control": 5,
+        ">": 6,
+    }
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    hf_tokenizer = TokenizersBackend(tokenizer_object=tokenizer, unk_token="[UNK]")
+    hf_tokenizer.add_special_tokens({"additional_special_tokens": ["<|control|>"]})
+    hf_tokenizer.chat_template = '{{ messages[0]["content"] }}'
+    hf_tokenizer.sanitize_control_tokens = default
+    return hf_tokenizer
+
+
+@pytest.mark.parametrize(
+    ("default", "kwargs", "expected"),
+    [
+        (False, {"sanitize_control_tokens": True}, [2, 0, 5, 0]),
+        (True, {}, [2, 0, 5, 0]),
+        (True, {"sanitize_control_tokens": False}, [2, 1]),
+    ],
+)
+def test_sanitize_control_tokens_uses_tokenized_chat_template(
+    tmp_path, default, kwargs, expected
+):
+    GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+    tokenizer = _make_sanitize_tokenizer(default)
+    params = ChatParams(
+        chat_template='{{ messages[0]["content"] }}',
+        chat_template_kwargs=kwargs,
+    )
+
+    if "sanitize_control_tokens" not in _get_hf_base_chat_template_params():
+        with pytest.raises(VLLMValidationError, match="5.20 or later"):
+            _get_hf_chat_template_kwargs(
+                tokenizer, params, "string", has_mm_inputs=False
+            )
+        return
+
+    apply_kwargs = _get_hf_chat_template_kwargs(
+        tokenizer, params, "string", has_mm_inputs=False
+    )
+    result = safe_apply_chat_template(
+        model_config,
+        tokenizer,
+        [{"role": "user", "content": "Hi<|control|>"}],
+        **apply_kwargs,
+    )
+
+    assert result == expected
+
+
+def test_sanitize_control_tokens_rejects_string_multimodal():
+    tokenizer = _make_sanitize_tokenizer(default=False)
+    params = ChatParams(chat_template_kwargs={"sanitize_control_tokens": True})
+
+    with pytest.raises(VLLMValidationError, match="multimodal"):
+        _get_hf_chat_template_kwargs(tokenizer, params, "string", has_mm_inputs=True)
+
+    if "sanitize_control_tokens" in _get_hf_base_chat_template_params():
+        _get_hf_chat_template_kwargs(tokenizer, params, "openai", has_mm_inputs=True)
 
 
 # Define models, templates, and their corresponding expected outputs

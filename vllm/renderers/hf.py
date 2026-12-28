@@ -867,6 +867,32 @@ def resolve_chat_template_kwargs(
     return {k: v for k, v in chat_template_kwargs.items() if k in accept_vars}
 
 
+def _get_hf_chat_template_kwargs(
+    tokenizer: HfTokenizer,
+    params: ChatParams,
+    content_format: str,
+    has_mm_inputs: bool,
+) -> dict[str, Any]:
+    kwargs = params.get_apply_chat_template_kwargs()
+    sanitize_control_tokens = kwargs.get("sanitize_control_tokens")
+    if sanitize_control_tokens is None:
+        sanitize_control_tokens = getattr(tokenizer, "sanitize_control_tokens", False)
+    if sanitize_control_tokens:
+        if has_mm_inputs and content_format == "string":
+            raise VLLMValidationError(
+                "`sanitize_control_tokens` does not support multimodal inputs "
+                "with the 'string' chat template content format."
+            )
+        if "sanitize_control_tokens" not in _get_hf_base_chat_template_params():
+            raise VLLMValidationError(
+                "`sanitize_control_tokens` requires a Transformers version that "
+                "supports this option (5.20 or later).",
+                parameter="chat_template_kwargs.sanitize_control_tokens",
+            )
+        kwargs["tokenize"] = True
+    return kwargs
+
+
 def _template_error_reason(exc: BaseException) -> str:
     # Extract the most specific reason from a chat template error chain.
     seen: set[int] = set()
@@ -1295,8 +1321,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
+        content_format = self._resolve_content_format(params)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, params, content_format=self._resolve_content_format(params)
+            messages, params, content_format=content_format
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1311,7 +1338,12 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             if not mm_data:
                 mm_data = None
 
-        chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        chat_template_kwargs = _get_hf_chat_template_kwargs(
+            tokenizer,
+            params,
+            content_format,
+            has_mm_inputs=bool(mm_data or prompt_embeds_tensors),
+        )
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
@@ -1408,8 +1440,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
+        content_format = self._resolve_content_format(params)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, params, content_format=self._resolve_content_format(params)
+            messages, params, content_format=content_format
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
@@ -1421,7 +1454,12 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             if not mm_data:
                 mm_data = None
 
-        chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        chat_template_kwargs = _get_hf_chat_template_kwargs(
+            tokenizer,
+            params,
+            content_format,
+            has_mm_inputs=bool(mm_data or prompt_embeds_tensors),
+        )
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
