@@ -14,7 +14,7 @@ import functools
 import importlib
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from itertools import accumulate
 
 import torch
@@ -504,8 +504,20 @@ def _gdp_checkpoint_split(
     return split
 
 
+DEFAULT_GDP_PROMPT_REFRESH_INTERVAL = 16
+
+
 class GDPStateManager(MambaManager):
     """Keep evictable GDP prompt states recent while attention retains its KV."""
+
+    @dataclass(frozen=True, slots=True)
+    class Params(MambaManager.Params):
+        prompt_refresh_interval: int = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
+
+        def __post_init__(self) -> None:
+            interval = self.prompt_refresh_interval
+            if type(interval) is not int or interval not in (8, 16, 32):
+                raise ValueError("gdp_prompt_refresh_interval must be 8, 16 or 32")
 
     _steps_since_refresh = 0
 
@@ -523,18 +535,15 @@ class GDPStateManager(MambaManager):
         )
         # If the last chunk crosses a page, saving that boundary handles
         # tail edits at the cost of replaying the tail on unchanged returns.
-        if not exact or self.block_size != self.scheduler_block_size:
+        if query_start <= 0 or self.block_size != self.scheduler_block_size:
             return exact
         page = round_down(exact, self.block_size)
-        if (
-            0 < query_start == page - self.block_size
-            and is_mamba_prefill_checkpoint_valid(
-                query_start,
-                query_end,
-                page,
-                self.block_pool.hash_block_size,
-                self.prefill_checkpoint_alignment,
-            )
+        if page == query_start + self.block_size and is_mamba_prefill_checkpoint_valid(
+            query_start,
+            query_end,
+            page,
+            self.block_pool.hash_block_size,
+            self.prefill_checkpoint_alignment,
         ):
             return page
         return exact
@@ -542,7 +551,11 @@ class GDPStateManager(MambaManager):
     @override
     def new_step_starts(self) -> None:
         super().new_step_starts()
-        self._steps_since_refresh = (self._steps_since_refresh + 1) % 16
+        params = self.manager_config.params
+        assert isinstance(params, self.Params)
+        self._steps_since_refresh = (
+            self._steps_since_refresh + 1
+        ) % params.prompt_refresh_interval
 
     @override
     def cache_blocks(
@@ -570,12 +583,12 @@ class GDPStateManager(MambaManager):
         super().cache_blocks_on_free(request)
 
     def _refresh_prompt(self, request: Request) -> None:
+        computed = request.num_computed_tokens - request.num_in_flight_tokens
         if (
-            not self.has_prefill_checkpoint_blocks
+            computed < request.num_prompt_tokens
+            or not self.has_prefill_checkpoint_blocks
             or self.cache_hit_alignment_tokens >= self.block_size
             or self.block_size != self.scheduler_block_size
-            or request.num_computed_tokens - request.num_in_flight_tokens
-            < request.num_prompt_tokens
         ):
             return
         pool = self.block_pool
@@ -805,7 +818,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 f"Expected MambaManager, got {config.manager_cls.__name__}. "
                 "Revisit the Nemotron Shortcut checkpoint workaround for #61281."
             )
-        manager = replace(config.manager_config, manager_cls=GDPStateManager)
+        extra = vllm_config.additional_config
+        interval = DEFAULT_GDP_PROMPT_REFRESH_INTERVAL
+        if isinstance(extra, dict):
+            interval = extra.get("gdp_prompt_refresh_interval", interval)
+        manager = GDPStateManager.config(
+            **asdict(config.manager_config.params), prompt_refresh_interval=interval
+        )
         return replace(config, manager_config=manager)
 
     def get_kv_cache_spec(self, vllm_config):
