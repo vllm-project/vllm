@@ -1173,11 +1173,11 @@ class Worker(WorkerBase):
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
         self.cache_config.num_gpu_blocks = num_blocks
-        if self.model_runner.adaptive_verification is not None:
+        if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
-        self._maybe_activate_jit_monitor()
+            self._maybe_activate_jit_monitor()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1405,7 +1405,10 @@ class Worker(WorkerBase):
         # Under extensible KV cache, final block commitment and deferred AV
         # profiling still run in `extend_kv_cache()`, which activates the
         # monitor once they succeed.
-        if not self.cache_config.enable_extensible_kv_cache:
+        if not (
+            self.cache_config.enable_extensible_kv_cache
+            and getattr(self.model_runner, "adaptive_verification", None) is not None
+        ):
             self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),

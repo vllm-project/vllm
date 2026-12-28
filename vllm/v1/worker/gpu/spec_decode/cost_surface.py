@@ -29,12 +29,19 @@ BaseGrid2D = tuple[np.ndarray, np.ndarray, np.ndarray, float]
 
 def isotonic_nondecreasing(ys: np.ndarray) -> np.ndarray:
     """L2-optimal monotonic non-decreasing projection via unweighted PAVA."""
-    n = len(ys)
+    arr = np.asarray(ys, dtype=np.float64)
+    n = len(arr)
     if n <= 1:
-        return ys.astype(np.float64, copy=True)
+        return arr.copy()
+    if not np.isfinite(arr).all():
+        finite = np.isfinite(arr)
+        if not finite.any():
+            return np.zeros(n, dtype=np.float64)
+        idx = np.arange(n, dtype=np.float64)
+        arr = np.interp(idx, idx[finite], arr[finite])
     sums: list[float] = []
     cnts: list[int] = []
-    for y in ys:
+    for y in arr:
         sums.append(float(y))
         cnts.append(1)
         while len(sums) >= 2 and (sums[-2] / cnts[-2]) > (sums[-1] / cnts[-1]):
@@ -167,6 +174,12 @@ def _update_kappa_pair_ema(
     pred_ctx_ms: float,
 ) -> tuple[float, float]:
     """Responsibility-weighted log-EMA decoupling token compute vs context KV."""
+    if not (
+        math.isfinite(actual_ms)
+        and math.isfinite(pred_base_ms)
+        and math.isfinite(pred_ctx_ms)
+    ):
+        return kappa_base, kappa_ctx
     raw_base = max(0.0, pred_base_ms)
     raw_ctx = max(0.0, pred_ctx_ms)
     raw_tot = raw_base + raw_ctx
@@ -216,6 +229,7 @@ def extract_ctx_windows(
     """Compute unpadded per-token KV traffic weights split by target vs draft layers."""
     if not kv_cache_groups:
         return (), ()
+    from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
     from vllm.v1.kv_cache_interface import MambaSpec
 
     ctx_map = static_forward_context or {}
@@ -224,7 +238,14 @@ def extract_ctx_windows(
     draft_by_win: defaultdict[int | None, float] = defaultdict(float)
 
     for grp in kv_cache_groups:
-        if not grp.uses_slot_mapping or grp.host_resident:
+        if (
+            not grp.uses_slot_mapping
+            or grp.host_resident
+            or (
+                getattr(grp, "manager_cls", None) is not None
+                and issubclass(grp.manager_cls, CrossAttentionManager)
+            )
+        ):
             continue
         group_reach = int(grp.sliding_window_reach)
         for layer_name, spec in grp.kv_cache_specs.items():
@@ -493,25 +514,36 @@ class CostSurface2D:
             )
 
         out = np.empty_like(ts, dtype=np.float64)
-        full_cap_max = (
-            min(self.cudagraph_limit, self._full_caps[-1])
-            if self.cudagraph_limit > 0
-            else self._full_caps[-1]
+        # Keep all runtime-FULL tokens (ts <= cudagraph_limit) in the FULL
+        # regime even if the largest capture buckets lacked direct samples;
+        # dropping onto eager_base_grid can invert monotonicity.
+        full_limit = (
+            self.cudagraph_limit if self.cudagraph_limit > 0 else self._full_caps[-1]
         )
-        full_mask = (
-            ts <= full_cap_max if use_cudagraph else np.zeros(len(ts), dtype=bool)
-        )
+        full_mask = ts <= full_limit if use_cudagraph else np.zeros(len(ts), dtype=bool)
         if full_mask.any():
             caps_arr = np.asarray(self._full_caps, dtype=np.float64)
             ts_full = ts[full_mask]
             cap_idxs = np.searchsorted(caps_arr, ts_full, side="left")
             full_vals = np.empty_like(ts_full, dtype=np.float64)
+            last_idx = len(self._full_caps) - 1
             for idx in np.unique(cap_idxs):
-                cap = self._full_caps[int(idx)]
-                bs_c, a_c, d_c = self.full_graph_lines[cap]
                 sel = cap_idxs == idx
-                base_b = float(np.interp(float(num_reqs), bs_c, a_c))
-                full_vals[sel] = np.maximum(base_b + d_c * ts_full[sel], 1e-6)
+                if int(idx) <= last_idx:
+                    cap = self._full_caps[int(idx)]
+                    bs_c, a_c, d_c = self.full_graph_lines[cap]
+                    base_b = float(np.interp(float(num_reqs), bs_c, a_c))
+                    full_vals[sel] = np.maximum(base_b + d_c * ts_full[sel], 1e-6)
+                else:
+                    cap_last = self._full_caps[last_idx]
+                    bs_c, a_c, d_c = self.full_graph_lines[cap_last]
+                    base_b = float(np.interp(float(num_reqs), bs_c, a_c))
+                    ext_slope = max(d_c, self.tail_slope_ms_per_tok, 0.0)
+                    anchor_val = base_b + d_c * float(cap_last)
+                    full_vals[sel] = np.maximum(
+                        anchor_val + ext_slope * (ts_full[sel] - float(cap_last)),
+                        1e-6,
+                    )
             out[full_mask] = full_vals
 
         eager_mask = ~full_mask
@@ -599,13 +631,13 @@ class CostSurface2D:
         )
         base_ms = self._eval_base_ms(num_reqs, ts, use_cudagraph)
         if use_ordinary_zero is not False:
-            full_cap_max = (
-                min(self.cudagraph_limit, self._full_caps[-1])
-                if self.cudagraph_limit > 0 and self._full_caps
-                else (self._full_caps[-1] if self._full_caps else self.cudagraph_limit)
+            full_limit = (
+                self.cudagraph_limit
+                if self.cudagraph_limit > 0
+                else (self._full_caps[-1] if self._full_caps else 0)
             )
             zero_is_eager = (not use_cudagraph) or (
-                full_cap_max > 0 and num_non_draft_tokens > full_cap_max
+                full_limit > 0 and num_non_draft_tokens > full_limit
             )
             if zero_is_eager and self.eager_ordinary_grid is not None:
                 eo_req, eo_tok, eo_grid, eo_slope = self.eager_ordinary_grid
@@ -1093,7 +1125,7 @@ def _fit_two_regime_ctx_params(
         else:
             num = dy
             den = dl_eff
-        if den > 0.0 and num > 0.0:
+        if den > 0.0 and num > _LIVE_EMA_NOISE_FLOOR_MS:
             rows.append((b, cg_tok, num / den))
             if se_diff > 0.0:
                 noise_rss += (se_diff / num) ** 2
@@ -1126,7 +1158,7 @@ def _fit_two_regime_draft_ctx_params(
         yh = float(np.median(cmap[h]))
         dy = yh - y0
         dl_eff = _effective_ctx_delta(float(h), float(ref_ctx), draft_ctx_windows)
-        if dl_eff > 0.0 and dy > 0.0:
+        if dl_eff > 0.0 and dy > _LIVE_EMA_NOISE_FLOOR_MS:
             rows.append((b, b, dy / dl_eff))
             se_diff = math.hypot(_median_se(cmap[ref_ctx]), _median_se(cmap[h]))
             if se_diff > 0.0:
@@ -1146,6 +1178,8 @@ _FULL_SLOPE_PRIOR_WEIGHT = 32.0
 def _fit_full_graph_lines(
     full_obs: Mapping[tuple[int, int], list[float]],
     capture_sizes: Sequence[int],
+    *,
+    obs_b_bounds: dict[int, tuple[float, float]] | None = None,
 ) -> tuple[dict[int, FullGraphLine], set[int]]:
     """Fit per-FULL-graph `V_C(B, T) = interp(B, bs_C, a_C) + d_C * T`.
 
@@ -1219,6 +1253,8 @@ def _fit_full_graph_lines(
         if slope < 1e-10:
             slope = 0.0
         bs = np.unique(b_col)
+        if obs_b_bounds is not None:
+            obs_b_bounds[cap] = (float(bs[0]), float(bs[-1]))
         intercepts = isotonic_nondecreasing(
             np.asarray(
                 [
@@ -1280,6 +1316,7 @@ def _fit_full_graph_lines(
 def _summarize_pad_cost_ratio(
     full_lines: Mapping[int, FullGraphLine],
     identified_caps: set[int],
+    obs_b_bounds: Mapping[int, tuple[float, float]] | None = None,
 ) -> float:
     """Diagnostic ratio in [0, 1]: 1 = flat padded graphs, 0 = linear active-T."""
     caps = sorted(full_lines)
@@ -1292,10 +1329,16 @@ def _summarize_pad_cost_ratio(
             continue
         bs_lo, a_lo, d_lo = full_lines[c_lo]
         bs_hi, a_hi, d_hi = full_lines[c_hi]
-        b_lo = max(float(bs_lo[0]), float(bs_hi[0]))
-        b_hi = min(float(bs_lo[-1]), float(bs_hi[-1]))
-        if b_lo > b_hi:
-            continue
+        if obs_b_bounds is not None and c_lo in obs_b_bounds and c_hi in obs_b_bounds:
+            obs_lo, obs_hi = obs_b_bounds[c_lo], obs_b_bounds[c_hi]
+            b_lo, b_hi = max(obs_lo[0], obs_hi[0]), min(obs_lo[1], obs_hi[1])
+            if b_lo > b_hi:
+                continue
+        else:
+            b_lo = max(float(bs_lo[0]), float(bs_hi[0]))
+            b_hi = min(float(bs_lo[-1]), float(bs_hi[-1]))
+            if b_lo > b_hi:
+                continue
         b_ref = 0.5 * (b_lo + b_hi)
         v_lo = float(np.interp(b_ref, bs_lo, a_lo)) + d_lo * c_lo
         v_hi = float(np.interp(b_ref, bs_hi, a_hi)) + d_hi * c_hi
@@ -1421,11 +1464,20 @@ def build_cost_surface_2d(
     ctx_windows: CtxWindows = (),
     draft_ctx_windows: CtxWindows = (),
     capture_sizes: Sequence[int] | None = None,
+    has_kv_attn: bool = True,
 ) -> CostSurface2D | None:
     """Fit a mode-separated 2D (B, T) + work-span context surface from probes."""
-    if not samples:
+    clean_samples = [
+        s
+        for s in samples
+        if math.isfinite(s.forward_ms)
+        and s.forward_ms >= 0.0
+        and math.isfinite(s.drafter_ms)
+        and s.drafter_ms >= 0.0
+    ]
+    if not clean_samples:
         return None
-    verify_samples = [s for s in samples if not s.skip_drafts] or samples
+    verify_samples = [s for s in clean_samples if not s.skip_drafts] or clean_samples
     ctx_lens = {s.context_len for s in verify_samples}
     ref_ctx = select_ref_context_len(verify_samples)
 
@@ -1442,7 +1494,7 @@ def build_cost_surface_2d(
     skip_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
     ordinary_groups: defaultdict[int, list[float]] = defaultdict(list)
 
-    for s in samples:
+    for s in clean_samples:
         if s.full_cudagraph and s.skip_drafts:
             skip_draft_groups[s.num_reqs].append(s.drafter_ms)
         if (
@@ -1505,10 +1557,13 @@ def build_cost_surface_2d(
         eager_base_grid = None
     pad_cost_ratio = 1.0
     if capture_sizes and full_obs:
+        obs_b_bounds: dict[int, tuple[float, float]] = {}
         full_graph_lines, identified_caps = _fit_full_graph_lines(
-            full_obs, capture_sizes
+            full_obs, capture_sizes, obs_b_bounds=obs_b_bounds
         )
-        pad_cost_ratio = _summarize_pad_cost_ratio(full_graph_lines, identified_caps)
+        pad_cost_ratio = _summarize_pad_cost_ratio(
+            full_graph_lines, identified_caps, obs_b_bounds
+        )
 
     # Fallback / legacy combined 2D grid (keeping eager tail separated above
     # cudagraph_limit when FULL observations exist).
@@ -1527,23 +1582,33 @@ def build_cost_surface_2d(
     if eager_base_grid is not None and eager_base_grid[3] > 0.0:
         tail_slope = eager_base_grid[3]
 
-    (
-        draft_ctx_slope,
-        draft_ctx_serial_reqs,
-        draft_ctx_serial_slopes,
-    ) = _fit_two_regime_draft_ctx_params(draft_by_ctx, ref_ctx, draft_ctx_windows)
-    (
-        ctx_slope,
-        swa_ctx_slope,
-        swa_split_fitted,
-        ctx_serial_tokens,
-        ctx_serial_slopes,
-    ) = _fit_two_regime_ctx_params(
-        verify_by_ctx,
-        ref_ctx,
-        ctx_windows,
-        capture_sizes=capture_sizes,
-    )
+    if has_kv_attn:
+        (
+            draft_ctx_slope,
+            draft_ctx_serial_reqs,
+            draft_ctx_serial_slopes,
+        ) = _fit_two_regime_draft_ctx_params(draft_by_ctx, ref_ctx, draft_ctx_windows)
+        (
+            ctx_slope,
+            swa_ctx_slope,
+            swa_split_fitted,
+            ctx_serial_tokens,
+            ctx_serial_slopes,
+        ) = _fit_two_regime_ctx_params(
+            verify_by_ctx,
+            ref_ctx,
+            ctx_windows,
+            capture_sizes=capture_sizes,
+        )
+    else:
+        draft_ctx_slope = 0.0
+        draft_ctx_serial_reqs = None
+        draft_ctx_serial_slopes = None
+        ctx_slope = 0.0
+        swa_ctx_slope = 0.0
+        swa_split_fitted = False
+        ctx_serial_tokens = None
+        ctx_serial_slopes = None
 
     if skip_draft_groups:
         xs, ys = np.asarray(
@@ -1575,7 +1640,7 @@ def build_cost_surface_2d(
     )
 
     commit_base_ms, commit_per_req_ms, commit_per_tok_ms = (
-        _fit_nonnegative_commit_model(samples)
+        _fit_nonnegative_commit_model(clean_samples)
     )
     return CostSurface2D(
         req_grid=req_grid,

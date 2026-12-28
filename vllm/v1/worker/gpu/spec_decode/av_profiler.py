@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.spec_decode.cost_surface import extract_ctx_windows
 from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
     build_dummy_mamba_slot_plan,
     get_dummy_pool0_capacities,
+    resolve_pool0_attn_caps,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.tree_core import build_dummy_branching_parents
@@ -51,12 +52,31 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
     )
     env_l1 = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
     ref_l0 = min(64, max(0, min(env_l1, probe_max_model_len - decode_width - 1)))
+    pc = getattr(getattr(runner, "vllm_config", None), "parallel_config", None)
+    max_dcp_size = getattr(pc, "max_dcp_size", 1) if pc is not None else 1
+    draft_layer_names = (
+        runner.speculator.draft_attn_layer_names
+        if isinstance(runner.speculator, DraftModelSpeculator)
+        else None
+    )
+    spec_q_per_req = getattr(runner.speculator, "num_query_per_req", 0)
+    draft_extra_query = (
+        int(spec_q_per_req)
+        if isinstance(spec_q_per_req, int) and spec_q_per_req > 0
+        else 0
+    )
+    extra_write_tokens = (
+        runner._dummy_probe_extra_write_tokens()
+        if runner.spec_tree_inputs is not None
+        else 0
+    )
     mamba_plan = build_dummy_mamba_slot_plan(
         kv_groups,
         committed_blocks,
         max_probe_reqs,
         ref_context_len=ref_l0,
         decode_width=decode_width,
+        dcp_size=max_dcp_size,
     )
     if mamba_plan is not None:
         max_probe_reqs = mamba_plan.max_num_reqs
@@ -67,15 +87,17 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
         reserved_blocks=reserved_pool0,
         ref_context_len=ref_l0,
         decode_width=decode_width,
+        dcp_size=max_dcp_size,
+        draft_layer_names=draft_layer_names,
+        draft_extra_query=draft_extra_query,
+        extra_write_tokens=extra_write_tokens,
+        max_model_len=probe_max_model_len,
     )
+    has_kv_attn = bool(kv_group_capacities) or not kv_groups
     ctx_windows, draft_ctx_windows = extract_ctx_windows(
         kv_groups,
         runner.compilation_config.static_forward_context,
-        draft_layer_names=(
-            runner.speculator.draft_attn_layer_names
-            if isinstance(runner.speculator, DraftModelSpeculator)
-            else None
-        ),
+        draft_layer_names=draft_layer_names,
     )
     kv_block_size = min(
         (c[1] for c in kv_group_capacities),
@@ -131,9 +153,6 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
             torch.tensor(dummy_tree_parents, dtype=torch.int32, device=runner.device)
         )
 
-    extra_write_tokens = (
-        runner._dummy_probe_extra_write_tokens() if spec_tree_inputs is not None else 0
-    )
     touched_ranges: dict[int, int] = {}
     runner._probe_kv_touched_ranges = touched_ranges
     runner._probe_mamba_plan = mamba_plan
@@ -152,9 +171,45 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                         committed_kv_blocks=committed_blocks,
                         kv_block_size=kv_block_size,
                         kv_group_capacities=kv_group_capacities or None,
+                        kv_cap_resolver=(
+                            (
+                                lambda ctx_len, q_len: resolve_pool0_attn_caps(
+                                    kv_groups,
+                                    committed_blocks,
+                                    reserved_blocks=reserved_pool0,
+                                    ctx_len=ctx_len,
+                                    query_len=q_len,
+                                    dcp_size=max_dcp_size,
+                                    draft_layer_names=draft_layer_names,
+                                    draft_extra_query=draft_extra_query,
+                                    extra_write_tokens=extra_write_tokens,
+                                    max_model_len=probe_max_model_len,
+                                )
+                            )
+                            if kv_group_capacities
+                            else None
+                        ),
+                        kv_skip_cap_resolver=(
+                            (
+                                lambda ctx_len, q_len: resolve_pool0_attn_caps(
+                                    kv_groups,
+                                    committed_blocks,
+                                    reserved_blocks=reserved_pool0,
+                                    ctx_len=ctx_len,
+                                    query_len=q_len,
+                                    dcp_size=max_dcp_size,
+                                    draft_layer_names=draft_layer_names,
+                                    draft_extra_query=0,
+                                    extra_write_tokens=0,
+                                    max_model_len=probe_max_model_len,
+                                )
+                            )
+                            if kv_group_capacities
+                            else None
+                        ),
                         max_model_len=probe_max_model_len,
                         max_swa_window=max_swa_window,
-                        has_full_attn=has_full_attn,
+                        has_full_attn=has_full_attn and has_kv_attn,
                     )
                 ):
                     probe_reqs = max(
@@ -166,13 +221,15 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
                         ),
                     )
                     is_tree = spec_tree_inputs is not None
+                    is_skip = bool(batch.get("allow_skip_drafts", False))
                     if is_tree and not runner._can_stage_dummy_writable_blocks(
                         probe_reqs,
                         max(1, cdiv(int(batch["num_tokens"]), probe_reqs)),
                         int(batch.get("context_len", 0)),
-                        extra_write_tokens=extra_write_tokens,
+                        extra_write_tokens=0 if is_skip else extra_write_tokens,
                         committed_blocks=committed_blocks,
                         max_model_len=probe_max_model_len,
+                        skip_drafts=is_skip,
                     ):
                         continue
                     runner._dummy_run(
@@ -226,7 +283,10 @@ def run_adaptive_verification_profiling(runner: GPUModelRunner) -> None:
         )
         return
     runner.adaptive_verification.set_initial_cost_curves(
-        timings, ctx_windows=ctx_windows, draft_ctx_windows=draft_ctx_windows
+        timings,
+        ctx_windows=ctx_windows,
+        draft_ctx_windows=draft_ctx_windows,
+        has_kv_attn=has_kv_attn,
     )
     if runner.dp_size > 1 and not should_skip_dp_coordination():
         cost_tables, cost_surface = get_dp_group().broadcast_object(

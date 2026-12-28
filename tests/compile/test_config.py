@@ -1033,14 +1033,14 @@ def test_no_capture_sizes_disable_cudagraphs(monkeypatch, kwargs):
             None,
         ),
         (CUDAGraphMode.FULL_AND_PIECEWISE, {}, [(1, 64, 7), (65, 1024, 3)], True, None),
-        # FULL runs every batch in one routine whose token-keyed FULL graphs
-        # price the steps.
+        # Adaptive verification routes decode through a separate varlen FULL
+        # routine, so explicit empty decode sizes leave zero graphs to profile.
         (
             CUDAGraphMode.FULL,
             {"decode_cudagraph_capture_request_sizes": []},
             None,
             True,
-            None,
+            "decode CUDA graphs",
         ),
         # A prefill-only instance without adaptive verification.
         (

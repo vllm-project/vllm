@@ -666,8 +666,12 @@ class DFlashSpeculator(DraftModelSpeculator):
                 cp_size=self.dcp_size,
                 cp_interleave=self.block_tables.cp_interleave,
                 parallel_drafting_token_id=self.parallel_drafting_token_id,
-                num_query_per_req=self.num_query_per_req,
-                num_speculative_steps=self._num_draft_positions,
+                num_query_per_req=(
+                    0 if num_speculative_tokens == 0 else self.num_query_per_req
+                ),
+                num_speculative_steps=(
+                    0 if num_speculative_tokens == 0 else self._num_draft_positions
+                ),
                 max_num_reqs=self.max_num_reqs,
                 max_num_tokens=self.max_num_tokens,
                 max_model_len=self.max_model_len,
@@ -911,7 +915,7 @@ def _prepare_dflash_inputs_kernel(
     req_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
     if req_idx >= num_reqs:
-        if block_idx == 0:
+        if block_idx == 0 and num_query_per_req > 0:
             _pad_dflash_inputs(
                 out_input_ids_ptr,
                 out_query_positions_ptr,
@@ -956,8 +960,12 @@ def _prepare_dflash_inputs_kernel(
     j = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     is_ctx = j < num_ctx
     is_valid_ctx = j < num_valid_ctx
-    is_query = (j >= num_valid_ctx) & (j < num_valid_ctx + num_query_per_req)
     query_off = j - num_valid_ctx
+    is_query = (
+        (j >= num_valid_ctx)
+        & (j < num_valid_ctx + num_query_per_req)
+        & (query_base + query_off < max_num_tokens)
+    )
 
     # --- Context positions / slots ---
     ctx_pos_idx = ctx_start + tl.where(is_ctx, j, 0)
@@ -1049,7 +1057,7 @@ def _prepare_dflash_inputs_kernel(
     tl.store(out_sample_pos_ptr + sample_idx, sample_pos, mask=is_sample)
     tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx, mask=is_sample)
 
-    if block_idx == 0:
+    if block_idx == 0 and num_query_per_req > 0:
         tl.store(out_query_start_loc_ptr + req_idx, query_base)
         # seq_lens is the absolute sequence length the draft attention
         # reads up to (context + query), not just the count of accepted

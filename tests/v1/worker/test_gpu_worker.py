@@ -1537,8 +1537,11 @@ def test_jit_monitor_deferred_until_after_extensible_kv_extend(
 
     times = worker._compile_or_warm_up_model()
     assert times.num_kv_blocks == 16
-    assert "jit_monitor" not in log
-    assert jit_calls == []
+    if has_av:
+        assert "jit_monitor" not in log
+        assert jit_calls == []
+    else:
+        assert jit_calls == [{"mode": "error", "verbose": True}]
 
     worker.extend_kv_cache(16)
     expected = (
@@ -1557,10 +1560,10 @@ def test_jit_monitor_deferred_until_after_extensible_kv_extend(
             "warmup_kernels",
             "sizing_warmup",
             "warmup",
+            "jit_monitor",
             "sync_check",
             "measure",
             "extend",
-            "jit_monitor",
         ]
     )
     assert log == expected

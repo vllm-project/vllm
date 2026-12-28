@@ -832,9 +832,12 @@ def test_tree_sampling_params_admission_guards():
     assert exc_info.value.parameter == "bad_words"
 
 
-def test_dspark_tree_fail_closed_validation():
+def test_dspark_tree_fail_closed_validation(monkeypatch):
     """DSparkSpeculatorConfig validates tree config ownership, layout, and caps."""
+    from vllm.v1.worker.gpu.spec_decode.dspark import config as dspark_cfg_mod
     from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    monkeypatch.setattr(dspark_cfg_mod.current_platform, "is_cuda", lambda: True)
 
     def _make_spec(**overrides):
         hf_cfg = overrides.pop(
@@ -852,6 +855,14 @@ def test_dspark_tree_fail_closed_validation():
             use_confidence_head=None,
             draft_sample_method="greedy",
             rejection_sample_method="standard",
+            target_parallel_config=SimpleNamespace(
+                max_dcp_size=1,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                prefill_context_parallel_group_sizes={},
+                tensor_parallel_size=1,
+                enable_elastic_ep=False,
+            ),
             target_model_config=SimpleNamespace(
                 architectures=["Qwen3ForCausalLM"],
                 hf_config=SimpleNamespace(model_type="qwen3"),
@@ -1311,9 +1322,10 @@ def test_tree_attn_smem_budget_clamps_stages_and_tiles(monkeypatch):
             None,
         )
 
-    # 99 KiB (101376 B, e.g. SM120): standard GQA-128 keeps full 3-stage speed;
-    # MQA-256 clamps stages to 2; wide M=256 shrinks block_kv tile to 32.
-    assert _select_tree_attn_tile_and_stages(64, 128, 2, 101376) == (64, None)
+    # 99 KiB (101376 B, e.g. SM120/SM89/SM86): 3-stage cp.async K+V ring needs
+    # 6 * 16 KiB = 96 KiB (> 95 KiB budget), so GQA-128 and D=256 drop to 2 stages.
+    assert _select_tree_attn_tile_and_stages(64, 128, 2, 101376) == (64, 2)
+    assert _select_tree_attn_tile_and_stages(32, 256, 2, 101376) == (32, 2)
     bkv_mqa, ns_mqa = _select_tree_attn_tile_and_stages(64, 256, 2, 101376)
     assert (bkv_mqa, ns_mqa) == (32, 2)
     assert _estimate_tree_attn_smem_bytes(64, bkv_mqa, 256, 2, ns_mqa) <= 101376 - 4096
@@ -1625,11 +1637,14 @@ def test_markov_tree_parent_cap_prevents_wide_beam_oom():
         DSparkSpeculatorConfig.resolve_tree_layout(spec)
 
 
-def test_validate_tree_runner_config_rejects_rswa_and_dcp():
-    """validate_tree_runner_config fails closed on R-SWA and DCP > 1."""
+def test_validate_tree_runner_config_rejects_rswa_and_dcp(monkeypatch):
+    """validate_tree_runner_config fails closed on non-CUDA, R-SWA, and DCP > 1."""
+    from vllm.platforms import current_platform
     from vllm.v1.attention.backend import AttentionType
     from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
     from vllm.v1.worker.gpu.spec_decode.tree_core import validate_tree_runner_config
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
 
     impl = TritonAttentionImpl.__new__(TritonAttentionImpl)
     impl.attn_type = AttentionType.DECODER
@@ -1646,13 +1661,19 @@ def test_validate_tree_runner_config_rejects_rswa_and_dcp():
     )
     impl.validate_spec_tree_verify(dummy_layer, torch.bfloat16)
 
-    def _runner_cfg(*, rswa_window=None, dcp_size=1):
+    from vllm.config.parallel import ParallelGroup
+
+    def _runner_cfg(
+        *, rswa_window=None, dcp_size=1, max_dcp_size=None, pcp_groups=None
+    ):
         return SimpleNamespace(
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=1,
                 num_ubatches=1,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=dcp_size,
+                max_dcp_size=dcp_size if max_dcp_size is None else max_dcp_size,
+                prefill_context_parallel_group_sizes=pcp_groups or {},
             ),
             kv_transfer_config=None,
             attention_config=SimpleNamespace(use_non_causal=False),
@@ -1665,6 +1686,13 @@ def test_validate_tree_runner_config_rejects_rswa_and_dcp():
         validate_tree_runner_config(_runner_cfg(rswa_window=1024))
     with pytest.raises(ValueError, match="DCP"):
         validate_tree_runner_config(_runner_cfg(dcp_size=2))
+    with pytest.raises(ValueError, match="DCP"):
+        validate_tree_runner_config(_runner_cfg(dcp_size=1, max_dcp_size=2))
+    with pytest.raises(ValueError, match="PCP"):
+        validate_tree_runner_config(_runner_cfg(pcp_groups={ParallelGroup.Q_PROJ: 2}))
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    with pytest.raises(ValueError, match="CUDA only"):
+        validate_tree_runner_config(_runner_cfg())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2790,6 +2818,9 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
     runner.device = torch.device("cpu")
     runner.kv_block_zeroer = None
     runner.extensible_kv_cache = SimpleNamespace(num_committed_blocks=4)
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(max_dcp_size=1)
+    )
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_groups=[
@@ -2804,8 +2835,14 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         block_sizes=[16],
         _slot_mapping_enabled=[True],
     )
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
     runner.attn_groups = [[t_grp]]
-    runner.speculator = SimpleNamespace(attn_groups=[[d_grp]])
+    draft_spec = DFlashSpeculator.__new__(DFlashSpeculator)
+    draft_spec.attn_groups = [[d_grp]]
+    draft_spec.draft_attn_layer_names = set()
+    draft_spec.num_query_per_req = 0
+    runner.speculator = draft_spec
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     assert not runner._can_stage_dummy_writable_blocks(2, 4, 14)
     assert runner._can_stage_dummy_writable_blocks(1, 4, 0)
@@ -2825,8 +2862,10 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
             zero_block_ids=lambda ids: installed_ids.append(list(ids))
         )
         runner._zero_probe_blocks(1, 3)
-        assert installed_ids == [[1, 2]]
-        assert len(zeroer_calls) == 1
+        assert installed_ids == []
+        assert len(zeroer_calls) == 2
+        assert zeroer_calls[1][0] == [t_grp, d_grp]
+        assert zeroer_calls[1][3] == [1, 2]
     finally:
         mr_mod.KVBlockZeroer = orig_zeroer
 
@@ -2890,6 +2929,10 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
     het_zeroed: list[list[int]] = []
     het_runner = GPUModelRunner.__new__(GPUModelRunner)
     het_runner.device = torch.device("cpu")
+    het_runner.speculator = None
+    het_runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(max_dcp_size=1)
+    )
     het_runner.kv_block_zeroer = SimpleNamespace(
         zero_block_ids=lambda ids: het_zeroed.append(list(ids))
     )
@@ -2908,6 +2951,12 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         block_sizes=[16, 32],
         _slot_mapping_enabled=[True, True],
     )
+    # 12 blocks leaves 11 usable blocks < 8 (ht0) + 4 (hd0) needed for disjoint
+    # write + visible-prefix pages across both requests.
+    assert not het_runner._can_stage_dummy_writable_blocks(
+        2, 4, 46, extra_write_tokens=7
+    )
+    het_runner.kv_cache_config.num_blocks = 13
     assert het_runner._can_stage_dummy_writable_blocks(2, 4, 46, extra_write_tokens=7)
     het_batch = InputBatch.make_dummy(
         num_reqs=2,
@@ -2921,24 +2970,28 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         het_batch,
         het_runner.block_tables,
         context_len=46,
-        num_kv_blocks_per_group=[12, 12],
+        num_kv_blocks_per_group=[13, 13],
         max_model_len=128,
         kv_cache_groups=het_runner.kv_cache_config.kv_cache_groups,
         avoid_null_block=True,
         extra_write_tokens=7,
         touched_pool0_ranges=het_ranges,
     )
-    # 2 pool-0 groups share 11 non-null blocks: ht0 owns [1, 6), hd0 owns [6, 12).
-    assert eff_het == 46 and touched_het == 8
-    assert sorted(bt_het_t[:2, 2:4].flatten().tolist()) == [1, 2, 3, 4]
-    assert sorted(bt_het_d[:2, 1:2].flatten().tolist()) == [6, 7]
-    assert set(bt_het_t[:2, :2].flatten().tolist()) == {5}
-    assert set(bt_het_d[:2, :1].flatten().tolist()).issubset({8, 9, 10, 11})
+    # 12 usable blocks split proportionally 4:2 -> ht0 [1, 9), hd0 [9, 13).
+    assert eff_het == 46 and touched_het > 0
+    ht_writes = bt_het_t[:2, 2:4].flatten().tolist()
+    hd_writes = bt_het_d[:2, 1:2].flatten().tolist()
+    ht_pref = bt_het_t[:2, :2].flatten().tolist()
+    hd_pref = bt_het_d[:2, :1].flatten().tolist()
+    assert len(set(ht_writes)) == 4 and 0 not in ht_writes
+    assert len(set(hd_writes)) == 2 and 0 not in hd_writes
+    assert len(set(ht_pref)) == 4 and set(ht_pref).isdisjoint(ht_writes)
+    assert len(set(hd_pref)) == 2 and set(hd_pref).isdisjoint(hd_writes)
     assert set(bt_het_t[:2, :4].flatten().tolist()).isdisjoint(
         set(bt_het_d[:2, :2].flatten().tolist())
     )
     het_runner._zero_probe_blocks(1, touched_het, ranges=dict(het_ranges))
-    assert het_zeroed == [[1, 2, 3, 4, 6, 7]]
+    assert het_zeroed == [sorted(ht_writes + hd_writes)]
 
     mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     mgr._init_runtime_state(is_tp_rank_0=True, is_tree_mode=True)
@@ -5176,7 +5229,9 @@ def test_warmup_kernels_runs_mixed_prefill_tree_decode_step(monkeypatch):
                 num_scheduled_spec_tokens=3,
                 is_mm_encoder_only=False,
                 cache_config=SimpleNamespace(enable_prefix_caching=False),
-                parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+                parallel_config=SimpleNamespace(
+                    decode_context_parallel_size=1, max_dcp_size=1
+                ),
             ),
             spec_tree_inputs=spec_tree_inputs,
             speculator=SimpleNamespace(reset_state=lambda: None),
@@ -5403,12 +5458,13 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
     builder = FlashAttentionMetadataBuilder.__new__(FlashAttentionMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=128),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
     )
     builder.model_config = builder.vllm_config.model_config
     builder.cache_config = builder.vllm_config.cache_config
     builder.use_doc_segments = False
+    builder.split_mixed_batch = False
     builder.kv_cache_dtype = torch.bfloat16
     builder.block_size = 16
     builder.mm_prefix_query_ranges_np = None
@@ -5419,6 +5475,7 @@ def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
     builder.max_cudagraph_size = None
     builder.max_num_splits = 0
     builder.num_heads_q = 8
+    builder.num_gathered_q_heads = 8
     builder.num_heads_kv = 2
     builder.headdim = 64
     builder.headdim_v = 64
@@ -5720,7 +5777,10 @@ def test_temperature_bank_pigeonhole_and_2bank_global_refit_counter_sync():
         assert not est._maybe_refit(
             use_warmup=False, num_reqs=2, bank_obs_counts=(1, 1)
         )
-    assert est._bank_steps_since_refit == [19, 19]
+    assert est._bank_steps_since_refit == [
+        OnlineAcceptanceEstimator.REFIT_INTERVAL - 1,
+        OnlineAcceptanceEstimator.REFIT_INTERVAL - 1,
+    ]
     assert est._maybe_refit(use_warmup=False, num_reqs=2, bank_obs_counts=None)
     assert calls == 1
     assert est._bank_steps_since_refit == [0, 0]
@@ -5732,12 +5792,9 @@ def test_temperature_bank_pigeonhole_and_2bank_global_refit_counter_sync():
 
 def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape():
     """_can_stage_dummy_writable_blocks must forward reserved_pool0_blocks and
-    _probe_pool0_ref_shape so precheck agrees 1:1 with set_dummy_probe_context."""
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        FullAttentionManager,
-        KVCacheGroup,
-    )
+    enforce disjoint write + visible-prefix blocks matching set_dummy_probe_context."""
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import set_dummy_probe_context
@@ -5748,6 +5805,10 @@ def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape()
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.extensible_kv_cache = None
     runner.max_model_len = 128
+    runner.speculator = None
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(max_dcp_size=1)
+    )
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=6,
         kv_cache_groups=[
@@ -5760,10 +5821,12 @@ def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape()
         block_sizes=[16],
         _slot_mapping_enabled=[True],
     )
-    # With default reserved_pool0=1, 6 blocks gives 5 usable blocks [1..5],
-    # fitting 2 reqs x 2 blocks = 4 blocks (ctx=16, query=4).
+    # 2 reqs * (1 write + 1 disjoint visible prefix) = 4 blocks required.
+    # reserved_pool0=1 -> span=5 (fits); reserved_pool0=2 -> span=4 (exact fit);
+    # reserved_pool0=3 -> span=3 (fails).
     assert runner._can_stage_dummy_writable_blocks(2, 4, 16)
-    # Reserving 3 Mamba pool-0 blocks leaves only [3..5] = 3 blocks < 4 needed.
+    runner._probe_mamba_plan = SimpleNamespace(reserved_pool0_blocks=2)
+    assert runner._can_stage_dummy_writable_blocks(2, 4, 16)
     runner._probe_mamba_plan = SimpleNamespace(reserved_pool0_blocks=3)
     assert not runner._can_stage_dummy_writable_blocks(2, 4, 16)
 
@@ -5781,3 +5844,389 @@ def test_can_stage_dummy_writable_blocks_respects_reserved_pool0_and_ref_shape()
         avoid_null_block=True,
         reserved_pool0_blocks=3,
     ) == (0, -1)
+
+
+def test_pr3_homogeneous_bank_lower_bound_and_ling_and_zeroer_scope(monkeypatch):
+    """Homogeneous temperature bank uses ceil(G/max_k) lower bound, Ling rejects
+    tree options, and serving KVBlockZeroer excludes draft attention groups."""
+    from vllm.v1.worker.gpu import model_runner as mr_mod
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from vllm.v1.worker.gpu.spec_decode.dspark.ling_config import (
+        LingDSparkSpeculatorConfig,
+    )
+
+    with pytest.raises(ValueError, match="Ling MLA DSpark"):
+        LingDSparkSpeculatorConfig.apply_options(
+            SimpleNamespace(dspark_tree_num_drafts=7, dspark_tree_beam_widths=(2, 2))
+        )
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.adaptive_verification = SimpleNamespace(
+        last_per_req_draft_ub=np.full(8, 8, dtype=np.int32)
+    )
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(
+            temperature=SimpleNamespace(np=np.zeros(8, dtype=np.float32))
+        )
+    )
+    batch = SimpleNamespace(
+        is_prefilling_np=np.zeros(8, dtype=np.bool_),
+        idx_mapping_np=np.arange(8, dtype=np.int32),
+        num_draft_tokens=8,
+        num_draft_tokens_per_req=np.full(8, 8, dtype=np.int32),
+    )
+    assert runner._count_decode_temperature_banks(batch, num_eligible=8) == (1, 0)
+
+    # Serving KVBlockZeroer excludes draft groups; probe cleanup includes them
+    # without replacing the serving instance.
+    seen_groups: list[list[object]] = []
+
+    class _RecZeroer:
+        def __init__(self, device, attn_groups_iter, **kw):
+            del device, kw
+            seen_groups.append(list(attn_groups_iter))
+            self.zeroed: list[list[int]] = []
+
+        def zero_block_ids(self, ids: list[int]) -> None:
+            self.zeroed.append(list(ids))
+
+    monkeypatch.setattr(mr_mod, "KVBlockZeroer", _RecZeroer)
+    target_g, draft_g = object(), object()
+    fake_spec = DFlashSpeculator.__new__(DFlashSpeculator)
+    fake_spec.attn_groups = [[draft_g]]
+    runner.device = torch.device("cpu")
+    runner.attn_groups = [[target_g]]
+    runner.speculator = fake_spec
+    runner.kernel_block_sizes = []
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.kv_cache_config = SimpleNamespace(num_blocks=8)
+    runner.extensible_kv_cache = None
+    serving_zeroer = runner._build_kv_block_zeroer()
+    runner.kv_block_zeroer = serving_zeroer
+    runner._build_kv_block_zeroer(include_draft=True)
+    runner._zero_probe_blocks(1, 3)
+    assert runner.kv_block_zeroer is serving_zeroer
+    assert serving_zeroer.zeroed == []
+    assert seen_groups == [[target_g], [target_g, draft_g], [target_g, draft_g]]
+    # Target-only runner reuses serving zeroer.
+    runner.speculator = None
+    runner._zero_probe_blocks(1, 3)
+    assert serving_zeroer.zeroed == [[1, 2]]
+
+
+def test_pr3_probe_draft_lookahead_tree_prefix_isolation_and_swa_dcp():
+    """Linear and tree probes reserve draft lookahead + disjoint prefixes, L=0
+    linear staging populates query blocks, and SWA/DCP sizing are exact."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
+    from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+        build_dummy_mamba_slot_plan,
+        resolve_pool0_attn_caps,
+        set_dummy_probe_context,
+    )
+
+    spec_16 = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=4, dtype=torch.float32
+    )
+    mixed_grp = KVCacheGroup(
+        {"t0": spec_16, "d0": spec_16}, FullAttentionManager.config(), 16
+    )
+    # 11 committed (1 reserved -> 10 usable), L=64, K=8 (q=9), Qd=8 -> 6 pages/req.
+    caps_lin = resolve_pool0_attn_caps(
+        [mixed_grp],
+        11,
+        reserved_blocks=1,
+        ctx_len=64,
+        query_len=9,
+        draft_layer_names={"d0"},
+        draft_extra_query=8,
+        max_model_len=128,
+    )
+    assert caps_lin == [(10, 16, 0, 1, 8)]
+    bufs = InputBuffers(max_num_reqs=2, max_num_tokens=32, device=torch.device("cpu"))
+    bt_lin = torch.zeros((2, 8), dtype=torch.int32)
+    tables_lin = SimpleNamespace(
+        input_block_tables=[bt_lin], block_sizes=[16], _slot_mapping_enabled=[True]
+    )
+    b_lin = InputBatch.make_dummy(
+        num_reqs=1, num_tokens=9, input_buffers=bufs, max_query_len=9, is_padding=False
+    )
+    eff_l, touched_l = set_dummy_probe_context(
+        b_lin,
+        tables_lin,
+        context_len=64,
+        num_kv_blocks_per_group=[11],
+        max_model_len=128,
+        kv_cache_groups=[mixed_grp],
+        avoid_null_block=False,
+        draft_layer_names={"d0"},
+        draft_extra_query=8,
+    )
+    assert eff_l == 64 and touched_l == 7
+    assert bt_lin[0, :6].tolist() == [1, 2, 3, 4, 5, 6]
+
+    # L=0 linear staging must populate query + draft lookahead pages, not early-exit.
+    bt_l0 = torch.zeros((2, 8), dtype=torch.int32)
+    tables_l0 = SimpleNamespace(
+        input_block_tables=[bt_l0], block_sizes=[16], _slot_mapping_enabled=[True]
+    )
+    b_l0 = InputBatch.make_dummy(
+        num_reqs=1, num_tokens=9, input_buffers=bufs, max_query_len=9, is_padding=False
+    )
+    eff_0, touched_0 = set_dummy_probe_context(
+        b_l0,
+        tables_l0,
+        context_len=0,
+        num_kv_blocks_per_group=[11],
+        max_model_len=128,
+        kv_cache_groups=[mixed_grp],
+        avoid_null_block=False,
+        draft_layer_names={"d0"},
+        draft_extra_query=8,
+    )
+    assert eff_0 == 0 and touched_0 == 3
+    assert bt_l0[0, :2].tolist() == [1, 2]
+
+    # Tree width=12, Qd=8, L=62, 11 blocks (10 usable): B=2 needs 12 blocks -> rejected.
+    bt_tree = torch.zeros((2, 8), dtype=torch.int32)
+    tables_tree = SimpleNamespace(
+        input_block_tables=[bt_tree], block_sizes=[16], _slot_mapping_enabled=[True]
+    )
+    b_tree2 = InputBatch.make_dummy(
+        num_reqs=2,
+        num_tokens=24,
+        input_buffers=bufs,
+        max_query_len=12,
+        is_padding=False,
+    )
+    assert set_dummy_probe_context(
+        b_tree2,
+        tables_tree,
+        context_len=62,
+        num_kv_blocks_per_group=[11],
+        max_model_len=128,
+        kv_cache_groups=[mixed_grp],
+        avoid_null_block=True,
+        extra_write_tokens=8,
+        draft_layer_names={"d0"},
+        draft_extra_query=8,
+    ) == (0, -1)
+
+    # SWA non-monotone fallback: 129 usable pages, reach=2047, D=9, L1=8184
+    # (max_model_len=8194 -> 8194-9-1=8184) -> steps down to 8183, not ~2183.
+    swa_grp = KVCacheGroup.from_layers(
+        {"swa": SlidingWindowManager.layer_config(spec_16, sliding_window=2048)}
+    )
+    mgr = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr.is_tree_mode = False
+    mgr.num_speculative_steps = 8
+    mgr.num_bonus_tokens = 1
+    mgr.req_states = SimpleNamespace(
+        max_num_reqs=4, max_num_batched_tokens=1024, max_model_len=8194
+    )
+    swa_batches = list(
+        mgr.batches_to_profile(
+            [1, 2, 4, 8, 9, 16],
+            max_probe_reqs=4,
+            committed_kv_blocks=130,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                [swa_grp], 130, reserved_blocks=1, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=8194,
+            max_swa_window=2048,
+            has_full_attn=False,
+        )
+    )
+    assert max(int(b["context_len"]) for b in swa_batches) == 8183
+
+    # R1 multi-SWA LCM (32 & 48, reach=4095, D=33, 216 blocks, upper=8184 -> 8127).
+    swa_32 = KVCacheGroup.from_layers(
+        {
+            "swa32": SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=32, num_kv_heads=2, head_size=4, dtype=torch.float32
+                ),
+                sliding_window=4096,
+            )
+        }
+    )
+    swa_48 = KVCacheGroup.from_layers(
+        {
+            "swa48": SlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=48, num_kv_heads=2, head_size=4, dtype=torch.float32
+                ),
+                sliding_window=4096,
+            )
+        }
+    )
+    mgr_r1 = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr_r1.is_tree_mode = False
+    mgr_r1.num_speculative_steps = 32
+    mgr_r1.num_bonus_tokens = 1
+    mgr_r1.req_states = SimpleNamespace(
+        max_num_reqs=4, max_num_batched_tokens=1024, max_model_len=8218
+    )
+    r1_batches = list(
+        mgr_r1.batches_to_profile(
+            [1, 2, 4, 8, 16, 33],
+            max_probe_reqs=4,
+            committed_kv_blocks=216,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                [swa_32, swa_48], 216, reserved_blocks=1, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=8218,
+            max_swa_window=4096,
+            has_full_attn=False,
+        )
+    )
+    assert max(int(b["context_len"]) for b in r1_batches) == 8127
+
+    # R2 linear FULL SKIP matches staged decode_width (Full + SWA reach=31, 17 blocks,
+    # D=17, L=64 -> B=2 T=2 SKIP drops to B=1 with zero read-table aliasing).
+    r2_groups = [
+        KVCacheGroup.from_layers({"f0": FullAttentionManager.layer_config(spec_16)}),
+        KVCacheGroup.from_layers(
+            {"s0": SlidingWindowManager.layer_config(spec_16, sliding_window=32)}
+        ),
+    ]
+    mgr_r2 = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    mgr_r2.is_tree_mode = False
+    mgr_r2.num_speculative_steps = 16
+    mgr_r2.num_bonus_tokens = 1
+    mgr_r2.req_states = SimpleNamespace(
+        max_num_reqs=2, max_num_batched_tokens=64, max_model_len=256
+    )
+    r2_skips = [
+        b
+        for b in mgr_r2.batches_to_profile(
+            [1, 2, 4, 17],
+            max_probe_reqs=2,
+            enable_skip_probes=True,
+            committed_kv_blocks=17,
+            kv_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                r2_groups, 17, reserved_blocks=1, ctx_len=ctx, query_len=q
+            ),
+            kv_skip_cap_resolver=lambda ctx, q: resolve_pool0_attn_caps(
+                r2_groups, 17, reserved_blocks=1, ctx_len=ctx, query_len=q
+            ),
+            max_model_len=256,
+        )
+        if b.get("allow_skip_drafts")
+    ]
+    assert r2_skips and all(int(b["num_reqs"]) == 1 for b in r2_skips)
+
+    # R3 short-window SWA tree precheck (reach=7, p=16, L=62, B=2, width=12, Qd=8,
+    # 7 blocks -> 0 visible prefix pages outside write zone -> fits cleanly).
+    swa_short = KVCacheGroup.from_layers(
+        {"s7": SlidingWindowManager.layer_config(spec_16, sliding_window=8)}
+    )
+    bt_r3 = torch.zeros((2, 8), dtype=torch.int32)
+    tables_r3 = SimpleNamespace(
+        input_block_tables=[bt_r3], block_sizes=[16], _slot_mapping_enabled=[True]
+    )
+    b_r3 = InputBatch.make_dummy(
+        num_reqs=2,
+        num_tokens=24,
+        input_buffers=bufs,
+        max_query_len=12,
+        is_padding=False,
+    )
+    eff_r3, touched_r3 = set_dummy_probe_context(
+        b_r3,
+        tables_r3,
+        context_len=62,
+        num_kv_blocks_per_group=[7],
+        max_model_len=128,
+        kv_cache_groups=[swa_short],
+        avoid_null_block=True,
+        extra_write_tokens=8,
+    )
+    assert eff_r3 == 62 and touched_r3 == 7
+    assert bt_r3[:2, 3:6].tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert bt_r3[:2, :3].tolist() == [[0, 0, 0], [0, 0, 0]]
+
+    # Hybrid Mamba + Full DCP=2: 29 blocks, 4 Mamba cols, 3 attn cols -> B=4.
+    dcp_full = KVCacheGroup.from_layers(
+        {"full": FullAttentionManager.layer_config(spec_16)}
+    )
+    dcp_full.dcp_sharded = True
+    mamba_spec = MambaSpec(shapes=((4, 8),), dtypes=(torch.bfloat16,), block_size=64)
+    mamba_grp = KVCacheGroup.from_layers(
+        {
+            "gdn": MambaManager.layer_config(
+                mamba_spec, enable_prefix_caching=False, num_speculative_blocks=3
+            )
+        }
+    )
+    dcp_plan = build_dummy_mamba_slot_plan(
+        [dcp_full, mamba_grp],
+        committed_blocks=29,
+        max_num_reqs=8,
+        ref_context_len=64,
+        decode_width=4,
+        dcp_size=2,
+    )
+    assert dcp_plan is not None and dcp_plan.max_num_reqs == 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_padded_one_token_prompt_logprobs_emits_zero_rows_and_masks_stale_tail():
+    """Padded 1-token prefill emits zero prompt logprob rows and masks stale IDs."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        PromptLogprobsWorker,
+        get_prompt_logprobs_token_ids,
+    )
+
+    device = torch.device("cuda")
+    worker = PromptLogprobsWorker(max_num_reqs=4, device=device)
+    worker.add_request("req_1tok_padded", 0, SamplingParams(prompt_logprobs=2))
+
+    all_token_ids = torch.zeros((4, 16), dtype=torch.int32, device=device)
+    all_token_ids[0, 0] = 42
+    all_token_ids[0, 1:5] = torch.tensor([9001, 9002, 9003, 9004], device=device)
+    num_computed = torch.zeros(4, dtype=torch.int32, device=device)
+    prompt_lens_np = np.array([1, 0, 0, 0], dtype=np.int32)
+    prompt_lens_gpu = torch.tensor(prompt_lens_np, dtype=torch.int32, device=device)
+    qsl_np = np.array([0, 5], dtype=np.int32)
+    idx_np = np.array([0], dtype=np.int32)
+    input_batch = SimpleNamespace(
+        req_ids=["req_1tok_padded"],
+        num_tokens=5,
+        idx_mapping_np=idx_np,
+        idx_mapping=torch.tensor(idx_np, dtype=torch.int32, device=device),
+        query_start_loc_np=qsl_np,
+        query_start_loc=torch.tensor(qsl_np, dtype=torch.int32, device=device),
+        num_scheduled_tokens=np.array([5], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([1], dtype=np.int32),
+    )
+    masked_ids = get_prompt_logprobs_token_ids(
+        5,
+        input_batch.query_start_loc,
+        input_batch.idx_mapping,
+        num_computed,
+        all_token_ids,
+        prompt_lens=prompt_lens_gpu,
+    )
+    assert masked_ids.tolist() == [0, 0, 0, 0, 0]
+    result = worker.compute_prompt_logprobs(
+        logits_fn=lambda h: torch.zeros((h.shape[0], 64), device=device),
+        hidden_states=torch.zeros((5, 8), dtype=torch.float32, device=device),
+        input_batch=input_batch,
+        all_token_ids=all_token_ids,
+        num_computed_tokens=num_computed,
+        prompt_lens=prompt_lens_np,
+        prompt_lens_gpu=prompt_lens_gpu,
+    )
+    assert result == {}

@@ -3,7 +3,7 @@
 """Adaptive verification for DSpark speculative decoding."""
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -114,7 +114,9 @@ def _assign_draft_token_budget_kernel(
             )
             # Sanitize non-finite / out-of-range confidences and canonicalize
             # -0.0 -> +0.0 so int32 bit-order binary search stays in [0, 1.0].
-            prob = tl.where((prob == prob) & (prob > 0.0), tl.minimum(prob, 1.0), 0.0)
+            prob = tl.where(
+                (prob > 0.0) & (prob < float("inf")), tl.minimum(prob, 1.0), 0.0
+            )
             # Tree mode passes pre-multiplied ancestor-closed cumulative
             # arrival probabilities S(u) ordered non-increasingly.
             survival = prob + 0.0 if IS_CUMULATIVE else survival * prob + 0.0
@@ -311,8 +313,9 @@ def fill_undrafted(
 
 
 def _non_draft_scheduled_tokens(input_batch: "InputBatch") -> np.ndarray:
-    if input_batch.num_draft_tokens_per_req is not None:
-        return input_batch.num_scheduled_tokens - input_batch.num_draft_tokens_per_req
+    drafts = getattr(input_batch, "num_draft_tokens_per_req", None)
+    if drafts is not None:
+        return input_batch.num_scheduled_tokens - drafts
     return input_batch.num_scheduled_tokens
 
 
@@ -392,12 +395,13 @@ class AdaptiveVerificationManager:
         self._skip_probe_warmup_steps = 0
         self._verify_probe_pending = False
         self._mean_survival_ema: np.ndarray | None = None
+        self._mean_survival_ema_observed: np.ndarray | None = None
         self._cold_prior: np.ndarray | None = None
         self._cold_prior_gpu: torch.Tensor | None = None
         self._tie_step = 0
         self._available_draft_slots: np.ndarray = np.empty(0, dtype=np.int32)
         self._copy_events: list[torch.Event] | None = None
-        self._pending_resets: list[list[int]] = []
+        self._pending_resets: list[set[int]] = []
         self._stale_synced: list[bool] = []
         self._gpu_confidence_observed: np.ndarray = np.empty(0, dtype=np.bool_)
         self._stale_observed: list[np.ndarray] = []
@@ -510,7 +514,7 @@ class AdaptiveVerificationManager:
         self._copy_events = [
             torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
-        self._pending_resets = [[] for _ in range(num_slots)]
+        self._pending_resets = [set() for _ in range(num_slots)]
         self._stale_synced = [True] * num_slots
         self._gpu_confidence_observed = np.zeros(max_num_reqs, dtype=np.bool_)
         self._stale_observed = [
@@ -585,26 +589,27 @@ class AdaptiveVerificationManager:
             with gpu_sync_allowed():
                 self._copy_events[slot_idx].synchronize()
         resets = self._pending_resets[slot_idx]
+        reset_ids = list(resets) if resets else []
         if self._undrafted is not None:
             slots = self._stale_slots[slot_idx]
             if len(slots) > 0:
                 # A slot reset since that proposal now belongs to a new request.
-                if resets:
-                    slots = slots[~np.isin(slots, resets)]
+                if reset_ids:
+                    slots = slots[~np.isin(slots, reset_ids)]
                 self._undrafted.update(
                     self._stale_confidences[slot_idx].np,
                     self._stale_num_drafted[slot_idx].np,
                     slots,
                 )
                 self._stale_slots[slot_idx] = np.zeros(0, dtype=np.intp)
-        if resets:
-            self._stale_confidences[slot_idx].np[resets] = self._cold_prior_val()
+        if reset_ids:
+            self._stale_confidences[slot_idx].np[reset_ids] = self._cold_prior_val()
             if self._undrafted is not None:
-                self._stale_num_drafted[slot_idx].np[resets] = (
+                self._stale_num_drafted[slot_idx].np[reset_ids] = (
                     self.num_speculative_steps
                 )
-            self._stale_observed[slot_idx][resets] = False
-            self._stale_valid_steps[slot_idx][resets] = self.num_speculative_steps
+            self._stale_observed[slot_idx][reset_ids] = False
+            self._stale_valid_steps[slot_idx][reset_ids] = self.num_speculative_steps
             resets.clear()
         self._stale_synced[slot_idx] = True
 
@@ -622,7 +627,7 @@ class AdaptiveVerificationManager:
                 self._stale_observed[i][req_idx] = False
                 self._stale_valid_steps[i][req_idx] = self.num_speculative_steps
             else:
-                self._pending_resets[i].append(req_idx)
+                self._pending_resets[i].add(req_idx)
         self._reset_gpu_confidence_row(req_idx)
         self._available_draft_slots[req_idx] = self.num_speculative_steps
 
@@ -640,6 +645,12 @@ class AdaptiveVerificationManager:
         kv_block_size: int = 16,
         kv_group_capacities: (
             list[tuple[int, int]] | list[tuple[int, int, int]] | None
+        ) = None,
+        kv_cap_resolver: (
+            Callable[[int, int], Sequence[tuple[int, ...]]] | None
+        ) = None,
+        kv_skip_cap_resolver: (
+            Callable[[int, int], Sequence[tuple[int, ...]]] | None
         ) = None,
         max_model_len: int | None = None,
         max_swa_window: int = 0,
@@ -677,33 +688,97 @@ class AdaptiveVerificationManager:
         else:
             l0 = min(64, l1 // 4)
 
-        caps: list[tuple[int, int, int]] = (
-            [
-                (int(c[0]), max(1, int(c[1])), int(c[2]) if len(c) >= 3 else 0)
-                for c in kv_group_capacities
-            ]
+        from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+            find_max_feasible_ctx,
+            visible_kv_pages,
+        )
+
+        def _norm_cap(
+            c: tuple[int, ...], *, skip_drafts: bool = False
+        ) -> tuple[int, int, int, int, int]:
+            return (
+                int(c[0]),
+                max(1, int(c[1])),
+                int(c[2]) if len(c) >= 3 else 0,
+                max(1, int(c[3])) if len(c) >= 4 else 1,
+                0 if skip_drafts else (max(0, int(c[4])) if len(c) >= 5 else 0),
+            )
+
+        caps: list[tuple[int, int, int, int, int]] = (
+            [_norm_cap(c) for c in kv_group_capacities]
             if kv_group_capacities
             else (
-                [(committed_kv_blocks, max(1, kv_block_size), 0)]
+                [(committed_kv_blocks, max(1, kv_block_size), 0, 1, 0)]
                 if committed_kv_blocks > 0
                 else []
             )
         )
 
-        def _max_query_len(num_reqs: int, ctx_len: int, *, cap_to_decode: bool) -> int:
+        def _caps_for(
+            ctx_len: int, q_len: int, *, skip_drafts: bool = False
+        ) -> Sequence[tuple[int, int, int, int, int]]:
+            resolver = kv_skip_cap_resolver if skip_drafts else kv_cap_resolver
+            if resolver is not None:
+                return [
+                    _norm_cap(c, skip_drafts=skip_drafts)
+                    for c in resolver(ctx_len, q_len)
+                ]
+            if skip_drafts and kv_cap_resolver is not None:
+                return [
+                    _norm_cap(c, skip_drafts=True)
+                    for c in kv_cap_resolver(ctx_len, q_len)
+                ]
+            if skip_drafts:
+                return [(b, bs, w, dcp, 0) for b, bs, w, dcp, _ in caps]
+            return caps
+
+        def _max_query_len(
+            num_reqs: int,
+            ctx_len: int,
+            *,
+            cap_to_decode: bool,
+            skip_drafts: bool = False,
+        ) -> int:
             if num_reqs <= 0:
                 return 0
-            q = decode_width if cap_to_decode else max_num_tokens
+            q_hi = decode_width if cap_to_decode else max_num_tokens
             if eff_max_model_len > 0:
-                q = min(q, eff_max_model_len - ctx_len)
-            if caps:
-                for grp_blocks, grp_page_sz, grp_win in caps:
-                    blocks_per_req = grp_blocks // num_reqs
-                    if blocks_per_req < 1:
-                        return 0
-                    eff_len = min(ctx_len, grp_win) if grp_win > 0 else ctx_len
-                    q = min(q, blocks_per_req * grp_page_sz - eff_len)
-            return max(0, q)
+                q_hi = min(q_hi, eff_max_model_len - ctx_len)
+            if q_hi <= 0:
+                return 0
+            if not caps and kv_cap_resolver is None and kv_skip_cap_resolver is None:
+                return q_hi
+
+            def _fits(q_cand: int) -> bool:
+                for grp_blocks, grp_page_sz, grp_win, grp_dcp, extra_q in _caps_for(
+                    ctx_len, q_cand, skip_drafts=skip_drafts
+                ):
+                    eff_extra = 0 if skip_drafts else extra_q
+                    if eff_max_model_len > 0:
+                        eff_extra = min(
+                            eff_extra, max(0, eff_max_model_len - ctx_len - q_cand)
+                        )
+                    needed = visible_kv_pages(
+                        ctx_len,
+                        q_cand + eff_extra,
+                        grp_page_sz,
+                        grp_win,
+                        dcp_size=grp_dcp,
+                    )
+                    if num_reqs * needed > grp_blocks:
+                        return False
+                return True
+
+            if _fits(q_hi):
+                return q_hi
+            lo_q, hi_q = 0, q_hi - 1
+            while lo_q < hi_q:
+                mid_q = (lo_q + hi_q + 1) // 2
+                if _fits(mid_q):
+                    lo_q = mid_q
+                else:
+                    hi_q = mid_q - 1
+            return lo_q
 
         def _legal_graph_intervals(
             ctx_len: int,
@@ -719,7 +794,7 @@ class AdaptiveVerificationManager:
                 rows: list[tuple[int, int, int]] = []
                 for b in range(b_start, b_end + 1):
                     q = _max_query_len(b, ctx_len, cap_to_decode=True)
-                    if q < 1:
+                    if q < 1 or (not self.is_tree_mode and q < decode_width):
                         break
                     lo = max(b, prev + 1)
                     hi = min(cap, b * q, max_num_tokens)
@@ -748,8 +823,20 @@ class AdaptiveVerificationManager:
                 or num_tokens > max_num_tokens
             ):
                 return
-            q_lim = _max_query_len(num_reqs, ctx_len, cap_to_decode=False)
-            if num_tokens > num_reqs * q_lim:
+            is_full = (
+                cg_limit > 0
+                and num_tokens <= cg_limit
+                and num_tokens <= num_reqs * decode_width
+            )
+            q_staged = (
+                decode_width
+                if (is_full and not self.is_tree_mode)
+                else cdiv(num_tokens, num_reqs)
+            )
+            q_lim = _max_query_len(
+                num_reqs, ctx_len, cap_to_decode=False, skip_drafts=allow_skip_drafts
+            )
+            if q_staged > q_lim or num_tokens > num_reqs * q_lim:
                 return
             emitted.add(key)
             extra = {"allow_skip_drafts": True} if allow_skip_drafts else {}
@@ -835,14 +922,20 @@ class AdaptiveVerificationManager:
                     for t in capture_sizes
                     if t <= max_num_reqs
                     and (t == max_num_reqs or (t & (t - 1)) == 0)
-                    and _max_query_len(t, l0, cap_to_decode=True) >= 1
+                    and _max_query_len(t, l0, cap_to_decode=True, skip_drafts=True) >= 1
                 }
                 or {capture_sizes[0]}
             )
             for num_tokens in skip_tokens:
                 b_skip = min(num_tokens, max_num_reqs)
-                while b_skip >= 1 and num_tokens > b_skip * _max_query_len(
-                    b_skip, l0, cap_to_decode=True
+                while b_skip >= 1 and (
+                    (
+                        q_skip := _max_query_len(
+                            b_skip, l0, cap_to_decode=True, skip_drafts=True
+                        )
+                    )
+                    < (1 if self.is_tree_mode else decode_width)
+                    or num_tokens > b_skip * q_skip
                 ):
                     b_skip -= 1
                 if b_skip >= 1:
@@ -856,24 +949,42 @@ class AdaptiveVerificationManager:
 
         def _max_reqs_for_ctx(ctx_len: int) -> int:
             cap = max_num_reqs
-            for grp_blocks, grp_page_sz, grp_win in caps:
-                eff_len = min(ctx_len, grp_win) if grp_win > 0 else ctx_len
-                blocks_per_req = max(1, cdiv(eff_len + decode_width, grp_page_sz))
+            for grp_blocks, grp_page_sz, grp_win, grp_dcp, extra_q in _caps_for(
+                ctx_len, decode_width
+            ):
+                eff_extra = (
+                    min(extra_q, max(0, eff_max_model_len - ctx_len - decode_width))
+                    if eff_max_model_len > 0
+                    else extra_q
+                )
+                blocks_per_req = visible_kv_pages(
+                    ctx_len,
+                    decode_width + eff_extra,
+                    grp_page_sz,
+                    grp_win,
+                    dcp_size=grp_dcp,
+                )
                 cap = min(cap, grp_blocks // blocks_per_req)
             return cap
 
         max_l1_reqs = _max_reqs_for_ctx(l1)
-        if max_l1_reqs < 1 and caps:
-            full_caps = [(gb, ps) for gb, ps, gw in caps if gw == 0] or [
-                (gb, ps) for gb, ps, _ in caps
+        if max_l1_reqs < 1 and (caps or kv_cap_resolver is not None):
+            lo_ctx = max(4 * l0, 512)
+            swa_specs = [
+                (grp_page_sz * grp_dcp, grp_win, decode_width + extra_q)
+                for _, grp_page_sz, grp_win, grp_dcp, extra_q in _caps_for(
+                    l1, decode_width
+                )
+                if grp_win > 0
             ]
-            stepped_l1 = (
-                min(min(gb * ps for gb, ps in full_caps), eff_max_model_len)
-                - decode_width
-                - 1
+            found = find_max_feasible_ctx(
+                lo_ctx,
+                l1,
+                lambda ctx: _max_reqs_for_ctx(ctx) >= 1,
+                swa_specs=swa_specs,
             )
-            if stepped_l1 >= max(4 * l0, 512):
-                l1 = stepped_l1
+            if found is not None:
+                l1 = found
                 max_l1_reqs = _max_reqs_for_ctx(l1)
         if max_l1_reqs < 1:
             return
@@ -958,6 +1069,7 @@ class AdaptiveVerificationManager:
         *,
         ctx_windows: CtxWindows = (),
         draft_ctx_windows: CtxWindows = (),
+        has_kv_attn: bool = True,
     ) -> None:
         draft_curve: list[tuple[int, float]] = []
         verify_curve: list[tuple[int, float]] = []
@@ -995,6 +1107,7 @@ class AdaptiveVerificationManager:
                     ctx_windows=ctx_windows,
                     draft_ctx_windows=draft_ctx_windows,
                     capture_sizes=self._capture_sizes or None,
+                    has_kv_attn=has_kv_attn,
                 )
                 if self._is_tp_rank_0
                 else None
@@ -1391,13 +1504,16 @@ class AdaptiveVerificationManager:
                 and batch_desc.cg_mode != CUDAGraphMode.NONE
                 else input_batch.num_reqs
             )
+            shortened_draft = (
+                0 <= int(num_spec_tokens_to_schedule) < self.num_speculative_steps
+            )
             self.record_live_verify_start(
                 num_reqs=live_num_reqs,
                 num_tokens=live_num_tokens,
                 skipped_drafts=(
-                    dp_sync_state.skip_drafts
+                    (dp_sync_state.skip_drafts or shortened_draft)
                     if dp_sync_state is not None
-                    else (scheduler_skip_drafts or av_skip_drafts)
+                    else (scheduler_skip_drafts or av_skip_drafts or shortened_draft)
                 ),
                 context_lens=input_batch.num_computed_tokens_np,
                 tree_verify=tree_verify,
@@ -1511,13 +1627,12 @@ class AdaptiveVerificationManager:
         max_valid = int(slot_valid.max(initial=0))
         if max_valid <= 0:
             return False, self._skip_enter_streak, 1, False, False, False
-        stale_confidences = np.nan_to_num(
-            self._stale_confidences[self._stale_idx].np[slots, :max_valid],
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        np.clip(stale_confidences, 0.0, 1.0, out=stale_confidences)
+        raw_confs = self._stale_confidences[self._stale_idx].np[slots, :max_valid]
+        stale_confidences = np.where(
+            np.isfinite(raw_confs) & (raw_confs > 0.0),
+            np.minimum(raw_confs, 1.0),
+            0.0,
+        ).astype(np.float32, copy=False)
         if self._undrafted is not None:
             stale_confidences = fill_undrafted(
                 stale_confidences,
@@ -1679,13 +1794,12 @@ class AdaptiveVerificationManager:
             np.int32, copy=False
         )
         self._ensure_stale_synced(self._stale_idx)
-        stale_confidences = np.nan_to_num(
-            self._stale_confidences[self._stale_idx].np[slots],
-            nan=0.0,
-            posinf=1.0,
-            neginf=0.0,
-        )
-        np.clip(stale_confidences, 0.0, 1.0, out=stale_confidences)
+        raw_confs = self._stale_confidences[self._stale_idx].np[slots]
+        stale_confidences = np.where(
+            np.isfinite(raw_confs) & (raw_confs > 0.0),
+            np.minimum(raw_confs, 1.0),
+            0.0,
+        ).astype(np.float32, copy=False)
         if self._undrafted is not None:
             stale_confidences = fill_undrafted(
                 stale_confidences,
@@ -1704,7 +1818,8 @@ class AdaptiveVerificationManager:
             else np.cumprod(stale_confidences, axis=1, dtype=np.float32)
         )
         valid = col_idx < scheduled_drafts[:, None]
-        valid_obs = valid & valid_cols
+        obs_mask = self._stale_observed[self._stale_idx][slots]
+        valid_obs = valid & valid_cols & obs_mask[:, None]
         num_draft_reqs = int(np.count_nonzero(scheduled_drafts > 0))
         if num_reqs > 0 and valid_obs.any():
             col_counts = valid_obs.sum(axis=0)
@@ -1712,22 +1827,43 @@ class AdaptiveVerificationManager:
                 axis=0
             ) / np.maximum(col_counts, 1)
             ema = self._mean_survival_ema
+            seen = self._mean_survival_ema_observed
+            if seen is None:
+                has_seen = (
+                    np.ones_like(col_counts, dtype=bool)
+                    if ema is not None
+                    else np.zeros_like(col_counts, dtype=bool)
+                )
+            else:
+                has_seen = seen
+            updated_ema = (
+                np.where(has_seen, 0.75 * ema + 0.25 * col_means, col_means)
+                if ema is not None
+                else col_means
+            )
             ema = np.where(
                 col_counts > 0,
-                col_means if ema is None else 0.75 * ema + 0.25 * col_means,
+                updated_ema,
                 self._cold_prior_val() if ema is None else ema,
             ).astype(np.float32)
             self._mean_survival_ema = ema
-            if num_draft_reqs == 1:
-                # Project only the blended single-row view so a short low-score
-                # batch does not permanently crush unobserved tail columns in
-                # the stored shared EMA.
-                ema_mono = np.minimum.accumulate(ema)
-                survival_probability = np.where(
-                    valid_cols,
-                    0.5 * survival_probability + 0.5 * ema_mono[None, :],
-                    0.0,
-                )
+            self._mean_survival_ema_observed = has_seen | (col_counts > 0)
+        if not obs_mask.all() and obs_mask.any():
+            imputed = survival_probability[obs_mask].mean(axis=0)
+            survival_probability = survival_probability.copy()
+            survival_probability[~obs_mask] = np.where(
+                valid_cols[~obs_mask], imputed, 0.0
+            )
+        if num_draft_reqs == 1 and self._mean_survival_ema is not None:
+            # Project only the blended single-row view so a short low-score
+            # batch does not permanently crush unobserved tail columns in the
+            # stored shared EMA.
+            ema_mono = np.minimum.accumulate(self._mean_survival_ema)
+            survival_probability = np.where(
+                valid_cols,
+                0.5 * survival_probability + 0.5 * ema_mono[None, :],
+                0.0,
+            ).astype(np.float32)
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
         max_draft_budget = self._max_draft_budget(num_reqs, int(scheduled_drafts.sum()))
         if num_draft_reqs == 1:

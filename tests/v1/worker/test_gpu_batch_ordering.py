@@ -333,6 +333,11 @@ def test_sort_batch_req_ids_keeps_padded_prefills_after_partial_decodes():
         "Z_zero": (16, 16),
     }
     runner = _make_runner(req_map, decode_query_len=5)
+    runner.adaptive_verification = SimpleNamespace(
+        get_num_tokens=lambda scheduled, drafts, slots, *, decode_graph_eligible=None: (
+            int(scheduled.sum())
+        )
+    )
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={
             "B_fresh": 5,
@@ -387,3 +392,13 @@ def test_sort_batch_req_ids_keeps_padded_prefills_after_partial_decodes():
     assert (num_decode_tokens, num_prefill_tokens) == (5, 9)
     query_start_loc_p = qsl_gpu[-num_prefills - 1 :] - num_decode_tokens
     assert query_start_loc_p.tolist() == [0, 1, 2, 4, 9]
+
+    # When AV is disabled, ordering remains strictly identical to upstream.
+    runner.adaptive_verification = None
+    state_off, _ = runner.gather_batch_req_state(scheduler_output, False)
+    assert state_off is not None
+    assert state_off.req_ids == sort_batch_req_ids(
+        scheduler_output.num_scheduled_tokens,
+        scheduler_output.scheduled_spec_decode_tokens,
+        5,
+    )

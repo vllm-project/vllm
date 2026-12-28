@@ -943,14 +943,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
-        if (
-            self.adaptive_verification is not None
-            and not cudagraph_mode.has_full_cudagraphs()
+        if self.adaptive_verification is not None and (
+            not cudagraph_mode.has_full_cudagraphs()
+            or not self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
+                self.decode_query_len
+            )
         ):
             raise ValueError(
-                "Adaptive verification requires full CUDA graphs, but resolved "
-                f"cudagraph_mode={cudagraph_mode.name} for this model/backend. "
-                "Pass enable_adaptive_verification=false in the speculative config."
+                "Adaptive verification requires non-empty full decode CUDA "
+                f"graphs, but resolved cudagraph_mode={cudagraph_mode.name} "
+                "with no varlen decode capture sizes. Pass "
+                "enable_adaptive_verification=false in the speculative config."
             )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
@@ -1040,10 +1043,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
 
-    def _build_kv_block_zeroer(self) -> KVBlockZeroer:
+    def _build_kv_block_zeroer(self, *, include_draft: bool = False) -> KVBlockZeroer:
         draft_attn_groups = (
             self.speculator.attn_groups
-            if isinstance(self.speculator, DraftModelSpeculator)
+            if include_draft and isinstance(self.speculator, DraftModelSpeculator)
             else []
         )
         return KVBlockZeroer(
@@ -1125,6 +1128,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if uniform_decode:
             req_count = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
+            if self.speculator is not None:
+                max_spec_reqs = GPUModelRunner._max_spec_dummy_reqs(self)
+                if req_count > max_spec_reqs:
+                    req_count = max_spec_reqs
+                    num_tokens = req_count * self.decode_query_len
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
@@ -1161,56 +1169,57 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Disable any use of KVConnector for dummy runs.
         self.kv_connector.set_disabled(True)
+        try:
+            # Get the intermediate tensors for the dummy run.
+            intermediate_tensors = None
+            if not self.is_first_pp_rank:
+                assert self.intermediate_tensors is not None
+                intermediate_tensors = self.intermediate_tensors[:num_tokens]
 
-        # Get the intermediate tensors for the dummy run.
-        intermediate_tensors = None
-        if not self.is_first_pp_rank:
-            assert self.intermediate_tensors is not None
-            intermediate_tensors = self.intermediate_tensors[:num_tokens]
-
-        if num_active_loras is None:
-            num_active_loras = (
-                self.lora_config.max_loras if self.lora_config is not None else 0
-            )
-        with self.maybe_dummy_run_with_lora(
-            self.lora_config,
-            num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
-            num_sampled_tokens=None,
-            remove_lora=True,
-            num_active_loras=num_active_loras,
-        ):
-            # Scope dummy-only overrides on self so execute_model's signature
-            # stays compatible with out-of-tree runner subclasses.
-            opts = dummy_opts
-            if dummy_is_padding is not None and (
-                opts is None or opts.is_padding is None
+            if num_active_loras is None:
+                num_active_loras = (
+                    self.lora_config.max_loras if self.lora_config is not None else 0
+                )
+            with self.maybe_dummy_run_with_lora(
+                self.lora_config,
+                num_scheduled_tokens=np.array(num_tokens_per_request, dtype=np.int32),
+                num_sampled_tokens=None,
+                remove_lora=True,
+                num_active_loras=num_active_loras,
             ):
-                opts = (
-                    _DummyRunOptions(is_padding=dummy_is_padding)
-                    if opts is None
-                    else replace(opts, is_padding=dummy_is_padding)
-                )
-            if explicit_num_reqs:
-                opts = (
-                    _DummyRunOptions(active_reqs=req_count)
-                    if opts is None
-                    else replace(opts, active_reqs=req_count)
-                )
-            self._dummy_opts = opts
-            try:
-                self.execute_model(
-                    dummy_scheduler_output,
-                    intermediate_tensors=intermediate_tensors,
-                    dummy_run=True,
-                    skip_attn_for_dummy_run=skip_attn,
-                    is_profile=is_profile,
-                    context_len=context_len,
-                    valid_dummy_state_slots=valid_dummy_state_slots,
-                    randomize_inputs=randomize_inputs,
-                )
-            finally:
-                self._dummy_opts = None
-        self.kv_connector.set_disabled(False)
+                # Scope dummy-only overrides on self so execute_model's signature
+                # stays compatible with out-of-tree runner subclasses.
+                opts = dummy_opts
+                if dummy_is_padding is not None and (
+                    opts is None or opts.is_padding is None
+                ):
+                    opts = (
+                        _DummyRunOptions(is_padding=dummy_is_padding)
+                        if opts is None
+                        else replace(opts, is_padding=dummy_is_padding)
+                    )
+                if explicit_num_reqs:
+                    opts = (
+                        _DummyRunOptions(active_reqs=req_count)
+                        if opts is None
+                        else replace(opts, active_reqs=req_count)
+                    )
+                self._dummy_opts = opts
+                try:
+                    self.execute_model(
+                        dummy_scheduler_output,
+                        intermediate_tensors=intermediate_tensors,
+                        dummy_run=True,
+                        skip_attn_for_dummy_run=skip_attn,
+                        is_profile=is_profile,
+                        context_len=context_len,
+                        valid_dummy_state_slots=valid_dummy_state_slots,
+                        randomize_inputs=randomize_inputs,
+                    )
+                finally:
+                    self._dummy_opts = None
+        finally:
+            self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
@@ -1230,8 +1239,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.execute_model_state = None
 
         if self.step_timing.is_collecting and hidden_states is not None:
-            # Price target LM-head projection for verified tokens in startup probes.
-            n_logits = min(input_batch.num_tokens, hidden_states.shape[0])
+            # Price target LM-head projection for realistic sampled rows:
+            # pure verification probes project all T rows, while mixed/prefill
+            # rows with q > decode_query_len project only 1 bonus row each.
+            num_sched = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
+            if len(num_sched) > 0 and int(num_sched.max()) > self.decode_query_len:
+                n_logits = int(
+                    np.where(num_sched > self.decode_query_len, 1, num_sched).sum()
+                )
+            else:
+                n_logits = input_batch.num_tokens
+            n_logits = min(n_logits, hidden_states.shape[0])
             chunk = max(1, get_max_chunk_logits(self.vocab_size))
             for lo in range(0, n_logits, chunk):
                 self.model_state.compute_sample_logits(hidden_states[lo : lo + chunk])
@@ -1596,6 +1614,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         extra_write_tokens: int = 0,
         committed_blocks: int | None = None,
         max_model_len: int | None = None,
+        skip_drafts: bool = False,
     ) -> bool:
         """Check whether committed KV capacity fits disjoint non-null probe pages."""
         committed = (
@@ -1609,6 +1628,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else 1
         )
         probe_ref_ctx, probe_decode_width = self._probe_pool0_ref_shape
+        speculator = getattr(self, "speculator", None)
+        draft_layer_names = (
+            speculator.draft_attn_layer_names
+            if isinstance(speculator, DraftModelSpeculator)
+            else None
+        )
+        spec_q_per_req = (
+            0 if skip_drafts else getattr(speculator, "num_query_per_req", 0)
+        )
+        draft_extra_query = (
+            int(spec_q_per_req)
+            if isinstance(spec_q_per_req, int) and spec_q_per_req > 0
+            else 0
+        )
         return (
             _plan_dummy_writable_blocks(
                 self.block_tables,
@@ -1622,10 +1655,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_block_tables=self.block_tables.input_block_tables,
                 kv_cache_groups=self.kv_cache_config.kv_cache_groups,
                 avoid_null_block=True,
-                extra_write_tokens=extra_write_tokens,
+                extra_write_tokens=0 if skip_drafts else extra_write_tokens,
                 reserved_pool0_blocks=reserved_pool0,
                 ref_context_len=probe_ref_ctx,
                 decode_width=probe_decode_width,
+                dcp_size=self.vllm_config.parallel_config.max_dcp_size,
+                draft_layer_names=draft_layer_names,
+                draft_extra_query=draft_extra_query,
             )
             is not None
         )
@@ -1647,9 +1683,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for b in range(max(start_blk, int(lo)), min(int(hi), committed))
         ]
         if block_ids:
-            (self.kv_block_zeroer or self._build_kv_block_zeroer()).zero_block_ids(
-                block_ids
+            has_draft_attn = isinstance(self.speculator, DraftModelSpeculator) and bool(
+                self.speculator.attn_groups
             )
+            zeroer = (
+                self._build_kv_block_zeroer(include_draft=True)
+                if has_draft_attn
+                else (self.kv_block_zeroer or self._build_kv_block_zeroer())
+            )
+            zeroer.zero_block_ids(block_ids)
 
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
@@ -1723,6 +1765,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self.spec_tree_inputs is not None:
+                self.spec_tree_inputs.reset_request(req_index)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
@@ -1820,8 +1864,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
+        needs_av_ordering = self.adaptive_verification is not None
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len, self.req_states
+            num_tokens_per_req,
+            draft_tokens,
+            self.decode_query_len,
+            self.req_states if needs_av_ordering else None,
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -2552,7 +2600,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 avoid_null = bool(
                     dummy_opts is not None and dummy_opts.avoid_null_block
                 )
-                if context_len or avoid_null:
+                if (
+                    context_len
+                    or avoid_null
+                    or self._probe_kv_touched_ranges is not None
+                ):
                     num_blocks = self._num_committed_kv_blocks()
                     reserved_pool0 = (
                         mamba_plan.reserved_pool0_blocks
@@ -2562,6 +2614,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         )
                     )
                     probe_ref_ctx, probe_decode_width = self._probe_pool0_ref_shape
+                    draft_layer_names = (
+                        self.speculator.draft_attn_layer_names
+                        if isinstance(self.speculator, DraftModelSpeculator)
+                        else None
+                    )
+                    spec_q_per_req = (
+                        0
+                        if scheduler_output.skip_drafts
+                        else getattr(self.speculator, "num_query_per_req", 0)
+                    )
+                    draft_extra_query = (
+                        int(spec_q_per_req)
+                        if isinstance(spec_q_per_req, int) and spec_q_per_req > 0
+                        else 0
+                    )
                     effective_context_len, touched = set_dummy_probe_context(
                         input_batch,
                         self.block_tables,
@@ -2572,12 +2639,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         kv_cache_groups=self.kv_cache_config.kv_cache_groups,
                         avoid_null_block=avoid_null,
                         extra_write_tokens=(
-                            self._dummy_probe_extra_write_tokens() if avoid_null else 0
+                            self._dummy_probe_extra_write_tokens()
+                            if (avoid_null and not scheduler_output.skip_drafts)
+                            else 0
                         ),
                         reserved_pool0_blocks=reserved_pool0,
                         touched_pool0_ranges=self._probe_kv_touched_ranges,
                         ref_context_len=probe_ref_ctx,
                         decode_width=probe_decode_width,
+                        dcp_size=self.vllm_config.parallel_config.max_dcp_size,
+                        draft_layer_names=draft_layer_names,
+                        draft_extra_query=draft_extra_query,
                     )
                     if touched >= 0:
                         probe_writable_blocks_staged = avoid_null and touched > 0
@@ -3012,6 +3084,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.all_token_ids.gpu,
             self.req_states.num_computed_tokens.gpu,
             self.req_states.prompt_len.np,
+            self.req_states.prompt_len.gpu,
         )
         prompt_token_id_logprobs_dict = (
             self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
@@ -3374,10 +3447,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         decode_slots = input_batch.idx_mapping_np[decode_mask]
         if decode_slots.size == 0:
             return (0, 0)
+        assert self.sampler is not None
         is_stoch = self.sampler.sampling_states.temperature.np[decode_slots] > 0.0
         n_stoch = int(np.count_nonzero(is_stoch))
         n_greedy = int(decode_slots.size) - n_stoch
         if n_greedy == 0 or n_stoch == 0:
+            if per_req_drafts is not None:
+                caps = per_req_drafts[decode_mask]
+                budget = int(input_batch.num_draft_tokens)
+                cap_total = int(caps.sum())
+                if budget < cap_total:
+                    max_k = max(1, int(caps.max()))
+                    guaranteed = (
+                        min(decode_slots.size, (budget + max_k - 1) // max_k)
+                        if budget > 0
+                        else 0
+                    )
+                    return (guaranteed, 0) if n_stoch == 0 else (0, guaranteed)
             return (min(num_eligible, n_greedy), min(num_eligible, n_stoch))
         if per_req_drafts is None:
             return None
