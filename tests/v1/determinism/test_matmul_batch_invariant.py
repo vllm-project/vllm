@@ -28,7 +28,7 @@ from vllm.platforms.interface import DeviceCapability
 
 DEVICE_TYPE = current_platform.device_type
 
-_GFX942_TUNED_SHAPES = sorted(_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS.get("gfx942", {}))
+_GFX942_TUNED_SHAPES = sorted(_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["gfx942"])
 
 
 @skip_unsupported
@@ -417,19 +417,20 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
 @pytest.mark.parametrize("n,k", _GFX942_TUNED_SHAPES)
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
 def test_gfx942_tuned_configs_bitwise_equal_default(n, k, transpose_b, monkeypatch):
-    """Every gfx942 entry keeps BLOCK_K=64 (the default), so it must reproduce
-    the default config bit for bit at every M, not only batch-invariantly.
-    Mirrors test_hopper_generic_matmul_config_fallback's own bucket logic but
-    checks actual kernel output instead of the resolved config dict."""
+    """Every gfx942 entry keeps the default BLOCK_K, so it must give the default
+    config's bits at every M, up to a full prefill chunk for the compiled shapes."""
     device = torch.device(DEVICE_TYPE)
     torch.manual_seed(0)
-    a = torch.randn((512, k), dtype=torch.bfloat16, device=device)
+    # lm_head only sees the rows that are sampled, so it stops at 1024.
+    max_m = 1024 if n > 16384 else 16384
+    ms = [m for m in (*range(1, 258), 384, 512, 1024, 4096, 16384) if m <= max_m]
+    a = torch.randn((max_m, k), dtype=torch.bfloat16, device=device)
     if transpose_b:
         b = torch.randn((n, k), dtype=torch.bfloat16, device=device).t()
     else:
         b = torch.randn((k, n), dtype=torch.bfloat16, device=device)
-    ms = list(range(1, 257)) + [384, 512]
 
+    assert bi._get_matmul_config(1, n, k, torch.bfloat16, {}) != {}
     tuned = [matmul_persistent(a[:m], b) for m in ms]
     monkeypatch.setattr(
         bi, "_get_matmul_config", lambda M, N, K, dtype, default: default

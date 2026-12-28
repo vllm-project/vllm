@@ -1449,60 +1449,34 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
         ),
     },
     "gfx942": {
-        # AMD Instinct MI300X (gfx942). Dense-layer shapes from North Mini Code
-        # (Cohere2MoeForCausalLM: hidden_size=2048, 32 query heads / 4 KV heads
-        # at head_dim=128, prefix-dense MLP intermediate=3072,
-        # vocab_size=262144). MoE expert-FFN shapes are not covered here: they
-        # route through fused_moe, not this matmul. Every entry keeps
-        # block_k=64 (the default), so each config reproduces the default
-        # 128x128x64 config bit for bit, not only batch-invariantly.
-        (4096, 2048): _MatmulShapeConfig(  # q_proj
+        # AMD Instinct MI300X. Keys are the (N, K) pairs that reach
+        # matmul_persistent for Cohere2MoeForCausalLM at TP=1, with the fused
+        # projections vLLM builds. block_k stays at the default 64, so every
+        # entry gives the default config's bits at every M.
+        #
+        # torch.compile stays on for ROCm, so a compiled call site resolves its
+        # tile once, at trace time. Each compiled shape therefore has one tile
+        # for the whole M range. lm_head runs outside the compiled region and
+        # keeps per-M buckets.
+        (5120, 2048): _MatmulShapeConfig(  # qkv_proj
             block_k=64,
-            m_buckets=(
-                (8, _MatmulMConfig(16, 64, 4, 2)),
-                (32, _MatmulMConfig(32, 64, 2, 2)),
-                (64, _MatmulMConfig(64, 64, 4, 2)),
-                (128, _MatmulMConfig(128, 16, 4, 2)),
-                (256, _MatmulMConfig(64, 64, 4, 2)),
-            ),
-        ),
-        (512, 2048): _MatmulShapeConfig(  # k_proj, v_proj
-            block_k=64,
-            m_buckets=(
-                (8, _MatmulMConfig(32, 16, 2, 3)),
-                (32, _MatmulMConfig(16, 16, 2, 2)),
-                (64, _MatmulMConfig(16, 16, 2, 3)),
-                (128, _MatmulMConfig(16, 16, 2, 2)),
-                (256, _MatmulMConfig(32, 16, 4, 2)),
-            ),
+            m_buckets=((16384, _MatmulMConfig(128, 128, 8, 2)),),
         ),
         (2048, 4096): _MatmulShapeConfig(  # o_proj
             block_k=64,
-            m_buckets=(
-                (8, _MatmulMConfig(16, 32, 2, 3)),
-                (32, _MatmulMConfig(32, 16, 4, 2)),
-                (64, _MatmulMConfig(64, 32, 2, 2)),
-                (128, _MatmulMConfig(64, 16, 4, 3)),
-                (256, _MatmulMConfig(64, 32, 2, 2)),
-            ),
+            m_buckets=((16384, _MatmulMConfig(128, 64, 8, 3)),),
         ),
-        (3072, 2048): _MatmulShapeConfig(  # dense MLP gate_proj, up_proj
+        (128, 2048): _MatmulShapeConfig(  # MoE router gate
             block_k=64,
-            m_buckets=(
-                (8, _MatmulMConfig(16, 32, 2, 3)),
-                (32, _MatmulMConfig(16, 64, 4, 2)),
-                (64, _MatmulMConfig(32, 64, 2, 2)),
-                (256, _MatmulMConfig(64, 64, 4, 2)),
-            ),
+            m_buckets=((16384, _MatmulMConfig(64, 16, 4, 4)),),
+        ),
+        (6144, 2048): _MatmulShapeConfig(  # dense MLP gate_up_proj
+            block_k=64,
+            m_buckets=((16384, _MatmulMConfig(128, 128, 8, 2)),),
         ),
         (2048, 3072): _MatmulShapeConfig(  # dense MLP down_proj
             block_k=64,
-            m_buckets=(
-                (8, _MatmulMConfig(16, 32, 2, 2)),
-                (64, _MatmulMConfig(32, 16, 4, 2)),
-                (128, _MatmulMConfig(64, 16, 4, 3)),
-                (256, _MatmulMConfig(128, 16, 8, 2)),
-            ),
+            m_buckets=((16384, _MatmulMConfig(128, 64, 4, 2)),),
         ),
         (262144, 2048): _MatmulShapeConfig(  # lm_head
             block_k=64,
@@ -1510,9 +1484,9 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
                 (8, _MatmulMConfig(16, 128, 8, 2)),
                 (32, _MatmulMConfig(32, 128, 4, 2)),
                 (64, _MatmulMConfig(64, 128, 8, 2)),
-                # == default; no candidate cleared the 5% bar
                 (128, _MatmulMConfig(128, 128, 8, 3)),
-                (256, _MatmulMConfig(128, 256, 8, 2)),
+                (256, _MatmulMConfig(128, 256, 4, 2)),
+                (16384, _MatmulMConfig(128, 256, 8, 2)),
             ),
         ),
     },
@@ -1600,10 +1574,8 @@ def _get_tuned_matmul_arch_family(capability: DeviceCapability | None) -> str | 
 
 
 def _get_current_tuned_matmul_arch_family() -> str | None:
-    # Check CUDA first and exactly as before: tests monkeypatch is_cuda() to
-    # exercise the capability-based mapping in isolation, and on real ROCm
-    # hardware is_rocm() is unconditionally True regardless of that monkeypatch,
-    # so a ROCm-first check would short-circuit those tests incorrectly.
+    # CUDA first: is_rocm() stays true on ROCm hardware when a test
+    # monkeypatches is_cuda() to exercise the capability mapping.
     if current_platform.is_cuda():
         return _get_tuned_matmul_arch_family(current_platform.get_device_capability())
     if current_platform.is_rocm():
