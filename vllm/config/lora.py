@@ -176,6 +176,8 @@ class LoRAConfig:
     def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
         from vllm.lora.dp_manager import resolve_dp_lora_mode
 
+        if parallel_config.o_proj_tp_size > parallel_config.tensor_parallel_size:
+            raise ValueError("LoRA does not support extended -tp.o_proj.")
         resolve_dp_lora_mode(self, parallel_config)
         if parallel_config.enable_eplb:
             raise ValueError(

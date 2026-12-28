@@ -3,7 +3,7 @@
 
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -195,6 +195,9 @@ class ForwardContext:
     moe_layer_index: int = 0
 
     additional_kwargs: dict[str, Any] = field(default_factory=dict)
+    o_proj_prefill: bool = False
+    o_proj_cleanup: ExitStack | None = None
+    o_proj_buffers: dict[tuple, torch.Tensor] | None = None
 
     def __post_init__(self):
         assert self.cudagraph_runtime_mode.is_valid_runtime_mode(), (
@@ -289,6 +292,7 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     query_start_loc_cpu: torch.Tensor | None = None,
+    o_proj_prefill: bool = False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -359,10 +363,16 @@ def set_forward_context(
         query_start_loc_cpu=query_start_loc_cpu,
     )
 
+    forward_context.o_proj_prefill = o_proj_prefill
+    if o_proj_prefill:
+        forward_context.o_proj_cleanup = ExitStack()
+        forward_context.o_proj_buffers = {}
     try:
         with override_forward_context(forward_context):
             yield
     finally:
+        if forward_context.o_proj_cleanup is not None:
+            forward_context.o_proj_cleanup.close()
         global last_logging_time, batchsize_logging_interval
         if need_to_track_batchsize:
             batchsize = num_tokens

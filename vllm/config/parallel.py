@@ -48,6 +48,7 @@ class ParallelGroup(enum.StrEnum):
     is named by its path, and one without a size of its own uses its parent's."""
 
     Q_PROJ = "q_proj"
+    O_PROJ = "o_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
 
@@ -308,7 +309,8 @@ class ParallelConfig:
     """Number of ranks per tensor parallel group. Use `-tp.q_proj` to set
     a smaller TP size for the query projection with DCP."""
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
-    """TP size overrides by parallelism group."""
+    """TP size overrides by parallelism group. Set `-tp.o_proj` to TP
+    or TP x PCP x a divisor of DP to shard attention output weights."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count.
@@ -871,6 +873,8 @@ class ParallelConfig:
         pcp_groups = self.prefill_context_parallel_group_sizes
         dcp_groups = self.decode_context_parallel_group_sizes
         q_proj, attention = ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION
+        if ParallelGroup.O_PROJ in dcp_groups:
+            raise ValueError("Use -tp.o_proj to size the output projection.")
         # Resolve -dcp.attention once so a draft can override the model's DCP.
         self.decode_context_parallel_size = dcp_groups.pop(
             attention, self.decode_context_parallel_size
@@ -910,6 +914,13 @@ class ParallelConfig:
             raise ValueError("tp.attention x pcp.attention must equal tp.")
         for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
             for group, size in groups.items():
+                if group is ParallelGroup.O_PROJ:
+                    if axis != "tp":
+                        raise ValueError(
+                            "Use -tp.o_proj to size the output projection."
+                        )
+                    self.validate_o_proj_size(size)
+                    continue
                 if tp % size:
                     raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
         if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
@@ -958,6 +969,36 @@ class ParallelConfig:
         if replicate and self.prefill_context_parallel_size == 1:
             q_tp //= self.decode_context_parallel_size
         self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
+
+    @property
+    def o_proj_tp_size(self) -> int:
+        return self.tensor_parallel_group_sizes.get(
+            ParallelGroup.O_PROJ, self.tensor_parallel_size
+        )
+
+    @property
+    def o_proj_dp_size(self) -> int:
+        return max(
+            1,
+            self.o_proj_tp_size
+            // (self.tensor_parallel_size * self.prefill_context_parallel_size),
+        )
+
+    def validate_o_proj_size(self, size: int) -> None:
+        tp = self.tensor_parallel_size
+        if size == tp:
+            return
+        dp, remainder = divmod(size, tp * self.prefill_context_parallel_size)
+        if remainder or dp < 1 or self.data_parallel_size % dp:
+            raise ValueError(
+                f"tp.o_proj={size} must be TP or TP x PCP x a divisor of DP."
+            )
+        if self.enable_elastic_ep or self.use_ubatching or self.enable_fault_tolerance:
+            raise ValueError(
+                "Extended O projection requires fixed ranks and no microbatching."
+            )
+        if dp > 1 and self.is_moe_model is False:
+            raise ValueError("Cross-DP O projection requires a synchronized MoE model.")
 
     def for_group(self, group: ParallelGroup | None) -> GroupParallelConfig:
         """The sizes of the layers in parallelism group `group`: each its own, or

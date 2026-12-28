@@ -2021,7 +2021,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
-        skip_compiled = False
+        pc = self.parallel_config
+        o_proj_prefill = (
+            pc.o_proj_tp_size > pc.tensor_parallel_size
+            and batch_req_state is not None
+            and not batch_req_state.decode_graph_eligible
+        )
+        # A prefill materializes weights asynchronously, outside decode graphs.
+        skip_compiled = o_proj_prefill
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
@@ -2044,7 +2051,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            o_proj_prefill=o_proj_prefill if pc.o_proj_dp_size > 1 else None,
         )
+
+        if dp_sync_state is not None and dp_sync_state.o_proj_prefills:
+            o_proj_prefill = dp_sync_state.o_proj_has_prefill(
+                self.dp_rank, pc.o_proj_dp_size
+            )
+            skip_compiled |= o_proj_prefill
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2321,6 +2335,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config,
                 num_tokens=input_batch.num_tokens_after_padding,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
+                o_proj_prefill=o_proj_prefill,
                 num_tokens_across_dp=dp_sync_state
                 and dp_sync_state.num_tokens_across_dp,
                 batch_descriptor=batch_descriptor,

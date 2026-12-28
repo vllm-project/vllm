@@ -1642,9 +1642,41 @@ def _replace_active_groups(
     return old_groups
 
 
+@dataclass(frozen=True)
+class ProjectionGroup:
+    """Weight shards and the ranks holding distinct token blocks."""
+
+    tokens: GroupCoordinator
+    tp_rank: int
+    tp_size: int
+    dp_size: int
+
+    def token_capacity(self, rows: int) -> int:
+        """All ranks in a PCP group already use the same padded row count."""
+        if self.dp_size == 1:
+            return max(rows, 1)
+        from vllm.forward_context import get_forward_context
+
+        meta = get_forward_context().dp_metadata
+        if meta is None:
+            raise RuntimeError("Cross-DP projection requires DP token counts.")
+        start = get_dp_group().rank_in_group // self.dp_size * self.dp_size
+        counts = meta.num_tokens_across_dp_cpu[start : start + self.dp_size]
+        return max(1, int(counts.max()))
+
+
+def get_projection_group(name: "ParallelGroup | None") -> ProjectionGroup | None:
+    """Return the layer's extended TP layout, if it spans PCP or DP."""
+    if name is None or name not in _PROJECTIONS:
+        return None
+    _QUERIED_GROUPS.add(("tp", name))
+    return _PROJECTIONS[name]
+
+
 _TP: GroupCoordinator | None = None
 # The TP and PCP groups of the parallelism groups sized unlike the model.
 _TP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_PROJECTIONS: dict["ParallelGroup", ProjectionGroup] = {}
 _PCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 # The (axis, group) pairs of the TP and PCP ones that a layer has asked for.
 _QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
@@ -1653,15 +1685,20 @@ _QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
 @contextmanager
 def only_parallel_groups_of(parallel_config: "ParallelConfig") -> Generator[None]:
     """Build a draft's layers with just the groups that its config sizes."""
-    global _TP_BY_GROUP, _PCP_BY_GROUP
-    saved = _TP_BY_GROUP, _PCP_BY_GROUP
+    global _TP_BY_GROUP, _PCP_BY_GROUP, _PROJECTIONS
+    saved = _TP_BY_GROUP, _PCP_BY_GROUP, _PROJECTIONS
     tp_sizes = parallel_config.tensor_parallel_group_sizes
     _TP_BY_GROUP = {name: tp for name, tp in _TP_BY_GROUP.items() if name in tp_sizes}
+    _PROJECTIONS = {
+        name: group
+        for name, group in _PROJECTIONS.items()
+        if tp_sizes.get(name) == group.tp_size
+    }
     _PCP_BY_GROUP = {}
     try:
         yield
     finally:
-        _TP_BY_GROUP, _PCP_BY_GROUP = saved
+        _TP_BY_GROUP, _PCP_BY_GROUP, _PROJECTIONS = saved
 
 
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
@@ -1687,6 +1724,7 @@ def check_parallel_groups_used(
 ) -> None:
     """Raise if no layer of `model` uses a group with a size of its own."""
     tp = {name: group.world_size for name, group in _TP_BY_GROUP.items()}
+    tp.update({name: group.tp_size for name, group in _PROJECTIONS.items()})
     pcp = {name: group.world_size for name, group in _PCP_BY_GROUP.items()}
     if parallel_config._pcp_attention_auto:
         pcp.pop("attention", None)
@@ -2343,7 +2381,16 @@ def initialize_model_parallel(
     assert _TP is None, "tensor model parallel group is already initialized"
     _TP = init_group("tp", tp_ranks, tp, use_message_queue_broadcaster=True)
     for group, size in parallel_config.tensor_parallel_group_sizes.items():
-        if size < tp:
+        if size > tp:
+            # Each TP shard spans consecutive DP x PCP token owners.
+            width = size // tp
+            ranks = all_ranks.permute(0, 2, 4, 1, 3)
+            tokens = init_group(f"projection.{group}", ranks, width)
+            shard = _TP.rank_in_group * width + tokens.rank_in_group
+            _PROJECTIONS[group] = ProjectionGroup(
+                tokens, shard, size, width // prefill_context_model_parallel_size
+            )
+        elif size < tp:
             # Adjacent ranks hold the same shard within each DCP group.
             ranks = tp_ranks.reshape(-1, size, tp // size).transpose(1, 2)
             _TP_BY_GROUP[group] = init_group(
@@ -2693,6 +2740,9 @@ def destroy_model_parallel():
             if group is not _TP:
                 group.destroy()
         groups.clear()
+    for projection in _PROJECTIONS.values():
+        projection.tokens.destroy()
+    _PROJECTIONS.clear()
     _QUERIED_GROUPS.clear()
 
     if _TP:
