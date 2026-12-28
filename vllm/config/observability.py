@@ -84,8 +84,9 @@ class ObservabilityConfig:
     cudagraph_metrics: bool = False
     """Log, at every stats logging interval, how the steps ran: their share per CUDA
     graph mode and batch kind, token counts and padding, and how many eager steps
-    were too large for any graph. See
-    https://docs.vllm.ai/en/latest/design/cuda_graphs/#checking-cuda-graph-coverage."""
+    were too large for any graph. The same data is exported as Prometheus metrics
+    whenever stats logging is enabled. See
+    https://docs.vllm.ai/en/latest/design/cuda_graphs/#checking-cuda-graph-coverage"""
 
     enable_layerwise_nvtx_tracing: bool = False
     """Deprecated: per-layer tracing was only implemented by the removed Model Runner

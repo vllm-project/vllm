@@ -455,6 +455,7 @@ mod tests {
         for &(piece, token_id) in pieces {
             decoded.attributions.push(TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible {
                     byte_offset: decoded.text.len() as u32,
                 },
@@ -549,6 +550,7 @@ mod tests {
         let mut buffer = pieces(&[("<|close|>", CLOSE_ID)]);
         buffer.attributions.push(TokenAttribution {
             token_id: 7,
+            position: 0,
             anchor: TokenAnchor::ZeroWidth { byte_offset: 3 },
         });
         let mut input = attributed(&buffer);

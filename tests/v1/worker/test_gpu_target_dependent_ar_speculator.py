@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm.config import EPLBConfig, ParallelConfig
+from vllm.config import DeviceConfig, EPLBConfig, ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.model_executor.models.exaone4_5_mtp import Exaone4_5_MTP
@@ -232,7 +232,9 @@ def test_mm_support_configured_after_model_load(monkeypatch):
 
     target_model_config = _ModelConfig()
     draft_model_config = _ModelConfig()
-    vllm_config = SimpleNamespace(model_config=target_model_config)
+    vllm_config = SimpleNamespace(
+        model_config=target_model_config, parallel_config=ParallelConfig()
+    )
     draft_model = _MultimodalDraftModel()
 
     def init_base(speculator, vllm_config, device):
@@ -274,7 +276,8 @@ def test_load_model_keeps_mm_support_for_capable_drafter(monkeypatch):
     speculator.use_acceptance_estimator = False
     speculator.use_draft_logits = False
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(supports_multimodal_inputs=True),
+        parallel_config=ParallelConfig(),
     )
     speculator.max_num_tokens = 4
     speculator.hidden_size = 3
@@ -297,7 +300,8 @@ def test_load_model_disables_mm_support_for_text_only_drafter(monkeypatch):
     speculator.use_acceptance_estimator = False
     speculator.use_draft_logits = False
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(supports_multimodal_inputs=True),
+        parallel_config=ParallelConfig(),
     )
     draft_model = _TextOnlyDraftModel()
     speculator.test_draft_model = draft_model
@@ -329,7 +333,8 @@ def test_multi_module_mm_support_configured_after_model_load(monkeypatch):
     speculator.use_draft_logits = False
     speculator.cached_draft_input_embeds = None
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(supports_multimodal_inputs=True),
+        parallel_config=ParallelConfig(),
     )
     speculator.max_num_tokens = 4
     speculator.max_num_reqs = 2
@@ -974,6 +979,8 @@ def test_eagle_replicated_pcp_disables_target_metadata_reuse(monkeypatch):
 
 
 def test_replicated_pcp_draft_forces_eager_cudagraphs(monkeypatch):
+    from tests.config_utils import create_test_vllm_config
+
     seen_modes = []
 
     class FakeCGManager:
@@ -988,10 +995,10 @@ def test_replicated_pcp_draft_forces_eager_cudagraphs(monkeypatch):
 
     speculator = object.__new__(_TestSpeculator)
     speculator.replicated_pcp_draft = True
-    speculator.vllm_config = SimpleNamespace(
-        get_decode_cudagraph_query_lens=lambda _: {1: 4},
-        get_draft_decode_cudagraph_request_sizes=lambda: [1, 2, 4],
+    speculator.vllm_config = create_test_vllm_config(
+        device_config=DeviceConfig(device="cpu")
     )
+    speculator.early_exit = None
     speculator.device = torch.device("cpu")
     speculator.num_speculative_steps = 3
     speculator.enable_adaptive_verification = False

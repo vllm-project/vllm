@@ -42,7 +42,7 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
+            max_dcp_size=1,
             pipeline_parallel_size=1,
             dcp_comm_backend="ag_rs",
         ),
@@ -104,6 +104,7 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     config = _make_config(CUDAGraphMode.NONE)
     config.parallel_config.prefill_context_parallel_size = 4
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.max_dcp_size = dcp_size
     config.model_config.hf_text_config.index_topk = 1
     config.speculative_config = fake_speculative_config(
         DSparkSpeculatorConfig,
@@ -184,7 +185,7 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
 
     assert per_rank_num_tokens == [2, 1]
     request_indices = [
-        [segment.global_batch_req_idx for segment in rank] for rank in segments_by_rank
+        [segment.request_index for segment in segments] for segments in segments_by_rank
     ]
     assert request_indices == [[0, 2], [1]]
     assert torch.equal(manager._hidden_restore_idx, torch.tensor([0, 4, 1]))
@@ -410,6 +411,9 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
         is_padding=not is_profile,
         is_prefill=partitioned,
     )
+    assert dummy.positions.tolist() == (
+        [0, 1, 0, 1, 2, 0, 1, 2] if partitioned else [0] * 8
+    )
     assert dummy.prefill_len_np.tolist() == ([2, 3, 3] if partitioned else [0, 0, 0])
     assert not dummy.num_computed_prefill_tokens_np.any()
     assert dummy.is_prefilling_np.tolist() == [partitioned] * 3
@@ -456,6 +460,30 @@ def test_prepare_inputs_for_capture_or_profile_partition_gate(
         assert batch.is_padding.shape[0] == expected_is_padding
 
 
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_make_dummy_is_prefill_contract(is_prefill: bool):
+    """Dummy prefill/decode batches set consistent state and zero padded tails."""
+    buffers = InputBuffers(8, 8, torch.device("cpu"))
+    buffers.positions.fill_(99)
+    batch = InputBatch.make_dummy(
+        num_reqs=8,
+        num_tokens=8,
+        input_buffers=buffers,
+        uniform_token_count=3,
+        is_prefill=is_prefill,
+    )
+    assert (batch.num_reqs, batch.num_reqs_after_padding) == (2, 8)
+    assert (batch.num_tokens, batch.num_tokens_after_padding) == (6, 8)
+    assert batch.positions.tolist() == (
+        [0, 1, 2, 0, 1, 2, 0, 0] if is_prefill else [0] * 8
+    )
+    assert batch.prefill_len_np.tolist() == ([3, 3] if is_prefill else [0, 0])
+    assert not np.shares_memory(batch.prefill_len_np, batch.num_scheduled_tokens)
+    assert batch.is_prefilling_np.tolist() == [is_prefill, is_prefill]
+    assert batch.has_prefill is is_prefill
+    assert batch.decode_graph_eligible is not is_prefill
+
+
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank):
     """Each rank profiles the same DualChunkSwap chunks a real prefill runs."""
@@ -488,6 +516,45 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
     expected = ([0, 3, 4, 7], [1, 2, 5, 6])[pcp_rank]
     assert batch.num_tokens == 4
     assert batch.input_ids.tolist() == expected
+    expected_pos = ([0, 3, 0, 3], [1, 2, 1, 2])[pcp_rank]
+    assert batch.positions.tolist() == expected_pos
+    assert (
+        batch.seq_lens[: batch.num_reqs].tolist()
+        == ([1, 4, 1, 4], [2, 3, 2, 3])[pcp_rank]
+    )
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_dummy_prefill_positions_preserve_seq_lens(monkeypatch, pcp_rank):
+    """Sharded dummy prefills set positions so PCP seq_lens >= query_lens."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=32,
+    )
+    dummy = InputBatch.make_dummy(
+        num_reqs=3,
+        num_tokens=20,
+        input_buffers=InputBuffers(4, 32, torch.device("cpu")),
+        max_query_len=8,
+        is_padding=False,
+        is_prefill=True,
+    )
+    assert dummy.positions.tolist() == [*range(6), *range(7), *range(7)]
+
+    batch, _ = manager.prepare_inputs_for_capture_or_profile(
+        dummy, _profile_desc(dummy)
+    )
+    local_query_lens = (
+        batch.query_start_loc[1 : batch.num_reqs + 1]
+        - batch.query_start_loc[: batch.num_reqs]
+    )
+    assert (local_query_lens > 1).any()
+    assert (batch.seq_lens[: batch.num_reqs] >= local_query_lens).all()
 
 
 def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
@@ -581,13 +648,11 @@ def _rank_request_ids(
     num_reqs = len(req_ids)
     if is_prefilling is None:
         is_prefilling = np.zeros(num_reqs, dtype=np.bool_)
-    segments = manager._get_rank_segments(
-        rank=rank,
+    segments_by_rank = manager._partition_queries(
         num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
         is_prefilling=is_prefilling,
-        query_start_loc_np=np.arange(num_reqs + 1, dtype=np.int32),
     )
-    return [req_ids[segment.global_batch_req_idx] for segment in segments]
+    return [req_ids[segment.request_index] for segment in segments_by_rank[rank]]
 
 
 def test_pcp_only_decode_requests_are_round_robin_balanced_each_step():
@@ -663,30 +728,23 @@ def test_prefill_partitioning_is_preserved_with_sharded_decode():
         shard_decode_requests=True,
         dcp_world_size=1,
     )
-    segments_by_rank = [
-        manager._get_rank_segments(
-            rank=rank,
-            num_scheduled_tokens=np.array([8, 1, 0, 1], dtype=np.int32),
-            is_prefilling=np.array([True, False, False, False]),
-            query_start_loc_np=np.array([0, 8, 9, 9, 10], dtype=np.int32),
-        )
-        for rank in range(manager.pcp_world_size)
-    ]
+    segments_by_rank = manager._partition_queries(
+        num_scheduled_tokens=np.array([8, 1, 0, 1], dtype=np.int32),
+        is_prefilling=np.array([True, False, False, False]),
+    )
 
     prefill_tokens = sorted(
         token_idx
         for segments in segments_by_rank
-        for segment in segments
-        if segment.global_batch_req_idx == 0
-        for token_idx in range(
-            segment.global_batch_slice.start, segment.global_batch_slice.stop
-        )
+        for req_idx, offset, length in segments
+        if req_idx == 0
+        for token_idx in range(offset, offset + length)
     )
     decode_owners = {
-        segment.global_batch_req_idx: rank
+        req_idx: rank
         for rank, segments in enumerate(segments_by_rank)
-        for segment in segments
-        if segment.global_batch_req_idx in (1, 3)
+        for req_idx, _, _ in segments
+        if req_idx in (1, 3)
     }
 
     assert prefill_tokens == list(range(8))
@@ -773,13 +831,8 @@ def _rank_rows(
         shard_decode_requests=False,
         dcp_world_size=2,
     )
-    query_start_loc_np = np.concatenate([[0], np.cumsum(num_scheduled_tokens)]).astype(
-        np.int32
-    )
-    segments = manager._get_rank_segments(
-        pcp_rank, num_scheduled_tokens, is_prefilling, query_start_loc_np
-    )
-    rows = np.array([segment.global_batch_req_idx for segment in segments])
+    segments_by_rank = manager._partition_queries(num_scheduled_tokens, is_prefilling)
+    rows = np.array([segment.request_index for segment in segments_by_rank[pcp_rank]])
     extents = (num_computed_tokens + num_scheduled_tokens)[rows]
     return rows, extents
 
@@ -868,9 +921,10 @@ def test_dcp_replicates_prefills_too_short_to_split(query_len):
             dcp_world_size=2,
         )
         assert manager.replicated_requests(num_scheduled_tokens, is_prefilling)[0]
-        rows = list(
-            manager._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+        segments_by_rank = manager._partition_queries(
+            num_scheduled_tokens, is_prefilling
         )
+        rows = segments_by_rank[rank]
         assert rows == [(0, 0, query_len)]
         rows_per_rank.append(rows)
     assert rows_per_rank[0] == rows_per_rank[1]
@@ -893,12 +947,10 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
             shard_decode_requests=False,
             dcp_world_size=pcp_world_size,
         )
-        chunk_lens = [
-            chunk_len
-            for _, _, chunk_len in manager._iter_rank_chunks(
-                rank, num_scheduled_tokens, is_prefilling
-            )
-        ]
+        segments_by_rank = manager._partition_queries(
+            num_scheduled_tokens, is_prefilling
+        )
+        chunk_lens = [segment.length for segment in segments_by_rank[rank]]
         assert chunk_lens, f"rank {rank} got no rows for {query_len=}"
         assert chunk_lens[0] == max(chunk_lens), (
             f"rank {rank} emitted a short first chunk for {query_len=}: {chunk_lens}"
