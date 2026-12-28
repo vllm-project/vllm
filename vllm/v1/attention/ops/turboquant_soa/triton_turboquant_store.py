@@ -125,11 +125,10 @@ def _store_quantized_value(
 def _tq_fused_store_fp8(
     Key_ptr,  # [NH, D] float16/bfloat16 — raw keys
     Value_ptr,  # [NH, D] float16/bfloat16 — raw values
-    KV_cache_ptr,  # [total_bytes] uint8 (flattened view)
+    KV_cache_ptr,  # uint8 paged cache
     KV_cache_u16_ptr,  # uint16-aliased view of the same storage (Opt#3)
     Slot_mapping_ptr,  # [N] int32 — per-token slot indices
-    # Cache strides (stride_cache_block = bytes per block = bs*H*slot_aligned)
-    stride_cache_block: tl.constexpr,
+    stride_cache_block: tl.constexpr,  # Bytes between pages, including padding.
     # Dimensions
     D: tl.constexpr,
     H: tl.constexpr,
@@ -230,11 +229,10 @@ def _tq_fused_store_mse(
     Midpoints_ptr,  # [n_centroids-1] float32
     Centroids_ptr,  # [n_centroids] float32 — used only when NORM_CORRECTION=1
     # Cache and indexing
-    KV_cache_ptr,  # [total_bytes] uint8 (flattened view)
+    KV_cache_ptr,  # uint8 paged cache
     KV_cache_u16_ptr,  # uint16-aliased view of the same storage (Opt#3)
     Slot_mapping_ptr,  # [N] int32 — per-token slot indices
-    # Cache strides (stride_cache_block = bs*H*slot_aligned, unchanged)
-    stride_cache_block: tl.constexpr,
+    stride_cache_block: tl.constexpr,  # Bytes between pages, including padding.
     # Dimensions
     D: tl.constexpr,
     H: tl.constexpr,
@@ -418,9 +416,7 @@ def triton_turboquant_store(
 
     BLOCK_VAL = triton.next_power_of_2(val_data_bytes)
 
-    # Cache strides (element_size=1 for uint8, so stride in bytes = stride()).
-    # Only stride_cache_block (== bs*H*slot_aligned) is used under Opt#3;
-    # per-slot and per-head strides are computed from DATA_BYTES_PER_SLOT.
+    # uint8 cache, so stride(0) is in bytes.
     stride_block = kv_cache.stride(0)
 
     block_grp = triton.next_power_of_2(D // 8) if D >= 8 else 1
@@ -439,7 +435,7 @@ def triton_turboquant_store(
 
     # uint16-aliased view of the same storage — enables single-instruction
     # u16 writes for the SoA K-norm / V-scale / V-zero stores. The cache
-    # bytes are always contiguous and 2-byte aligned under the Opt#3 layout
+    # bytes are always 2-byte aligned under the Opt#3 layout
     # (MSE_BYTES, VAL_DATA_BYTES, meta_region_offset are all even).
     kv_cache_u16 = kv_cache.view(torch.uint16)
 
@@ -454,8 +450,8 @@ def triton_turboquant_store(
         _tq_fused_store_fp8[grid](
             k_flat,
             v_flat,
-            kv_cache.view(-1),
-            kv_cache_u16.view(-1),
+            kv_cache,
+            kv_cache_u16,
             slot_mapping,
             stride_cache_block=stride_block,
             D=D,
@@ -498,8 +494,8 @@ def triton_turboquant_store(
         v_flat,
         midpoints,
         centroids_ptr,
-        kv_cache.view(-1),
-        kv_cache_u16.view(-1),
+        kv_cache,
+        kv_cache_u16,
         slot_mapping,
         stride_cache_block=stride_block,
         D=D,

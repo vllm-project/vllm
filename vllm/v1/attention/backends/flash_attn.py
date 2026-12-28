@@ -41,6 +41,7 @@ from vllm.v1.attention.backends.utils import (
     find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_num_attention_heads_from_layers,
+    split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.dcp import (
     cp_lse_ag_out_rs,
@@ -76,18 +77,18 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.ops.dcp import (
+    run_split_fa2_dcp_context_attention,
+    should_skip_dcp_context_attention,
+    should_split_fa2_dcp_context_attention,
+    split_dcp_context_queries,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     get_kv_quant_mode,
     is_quantized_kv_cache,
-)
-from vllm.v1.worker.cp_utils import (
-    run_split_fa2_dcp_context_attention,
-    should_skip_dcp_context_attention,
-    should_split_fa2_dcp_context_attention,
-    split_dcp_context_queries,
 )
 
 logger = init_logger(__name__)
@@ -414,16 +415,21 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             # combine keys on the layer's query heads. After the SM90 head size
             # 512 forward it also keys on its count of 8-row tiles: it uses
             # 16-, 32- or 64-wide column blocks while tiles * 512 / width fits
-            # in the SMs, else 128-wide ones. Warm the most rows each width
-            # takes, and one row count past them.
+            # in one wave of CTAs (two waves from 100 splits), else 128-wide
+            # ones. The key holds the split count rounded up to a power of two,
+            # so 65-128 splits share a key across one and two waves. Warm the
+            # most rows each width takes under either, and one row count past.
             num_heads = compile_key.num_qo_heads
             assert capability is not None
             num_sms = get_num_sms_for_selection(
                 torch.accelerator.current_device_index(), capability.to_int()
             )
-            row_counts = {
-                num_sms // (512 // width) * 8 // num_heads for width in (16, 32, 64)
-            } | {cdiv((num_sms // 8 + 1) * 8, num_heads)}
+            row_counts = set()
+            for max_ctas in (num_sms, 2 * num_sms):
+                row_counts |= {
+                    max_ctas // (512 // width) * 8 // num_heads
+                    for width in (16, 32, 64)
+                } | {cdiv((max_ctas // 8 + 1) * 8, num_heads)}
             with FakeTensorMode():
                 for rows in sorted(row_counts - {0}):
                     _flash_attn_fwd_combine(
@@ -707,6 +713,11 @@ class FlashAttentionMetadata:
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
 
+    # FA2 mixed batches: the leading single-token decodes run as a separate
+    # max_seqlen_q=1 call; the remaining requests use prefill_query_start_loc.
+    num_split_decodes: int = 0
+    prefill_query_start_loc: torch.Tensor | None = None
+
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     max_num_splits: int = 0
@@ -819,7 +830,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             batch_size=batch_size,
             max_seqlen_q=max_query_len,
             max_seqlen_k=max_seq_len,
-            num_heads_q=self.num_heads_q * self.dcp_world_size,
+            num_heads_q=self.num_gathered_q_heads,
             num_heads_kv=self.num_heads_kv,
             headdim=self.headdim,
             cache_seqlens=seqlens,
@@ -911,6 +922,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
+        # Replicated queries already hold every head in the DCP group.
+        replicates_q = any(layer.replicates_q for layer in layers.values())
+        self.num_gathered_q_heads = self.num_heads_q * (
+            1 if replicates_q else self.dcp_world_size
+        )
 
         # Fused draft decode reuses the captured metadata object across draft
         # steps. For DCP, build-time host-side decisions such as
@@ -919,6 +935,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # fields are not refreshed in-place between graph replays. Keep the
         # fused path disabled until DCP gets a full replay-safe refresh model.
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+
+        # FA2 has no tile scheduler: its grid is ceil(max_seqlen_q / 64) CTAs
+        # per request, so decodes in a mixed batch launch mostly empty CTAs and
+        # miss the max_seqlen_q=1 packed-GQA/split-KV path. Run them separately.
+        self.split_mixed_batch = (
+            fa_versions == {2}
+            and self.dcp_world_size == 1
+            and not current_platform.is_xpu()
+        )
 
         self.cp_kv_cache_interleave_size = (
             self.parallel_config.cp_kv_cache_interleave_size
@@ -1136,6 +1161,25 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
+        num_split_decodes = 0
+        prefill_query_start_loc = None
+        if self.split_mixed_batch and max_query_len > 1:
+            (
+                num_split_decodes,
+                num_split_prefills,
+                num_split_decode_tokens,
+                _,
+            ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
+            if num_split_decodes and num_split_prefills:
+                assert num_split_decode_tokens == num_split_decodes
+                # Safe wrt CUDA graphs: FA2 uses UNIFORM_BATCH, so mixed
+                # batches are never captured or replayed in a FULL CUDA graph.
+                prefill_query_start_loc = (
+                    query_start_loc[num_split_decodes:] - num_split_decodes
+                )
+            else:
+                num_split_decodes = 0
+
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
             raise ValueError(
                 f"Per-request causal tensor must be int32, got {causal.dtype}. "
@@ -1157,6 +1201,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_prefill_reqs=num_prefill_reqs,
             num_decode_tokens=num_decode_tokens,
             num_prefill_tokens=num_prefill_tokens,
+            num_split_decodes=num_split_decodes,
+            prefill_query_start_loc=prefill_query_start_loc,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
             causal=causal,
@@ -1591,6 +1637,48 @@ class FlashAttentionImpl(AttentionImpl):
                 )
                 causal = not has_window
 
+            if num_decodes := attn_metadata.num_split_decodes:
+                assert attn_metadata.prefill_query_start_loc is not None
+                assert dynamic_causal is None and rswa_aux is None and mm_aux is None
+                for tokens, seg_cu_seqlens_q, seg_max_seqlen_q, reqs in (
+                    (
+                        slice(0, num_decodes),
+                        cu_seqlens_q[: num_decodes + 1],
+                        1,
+                        slice(None, num_decodes),
+                    ),
+                    (
+                        slice(num_decodes, num_actual_tokens),
+                        attn_metadata.prefill_query_start_loc,
+                        max_seqlen_q,
+                        slice(num_decodes, None),
+                    ),
+                ):
+                    _FA4_DENSE_ATTENTION_KERNEL(
+                        q=query[tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        out=output[tokens],
+                        cu_seqlens_q=seg_cu_seqlens_q,
+                        max_seqlen_q=seg_max_seqlen_q,
+                        seqused_k=seqused_k[reqs],
+                        max_seqlen_k=max_seqlen_k,
+                        softmax_scale=self.scale,
+                        causal=causal,
+                        alibi_slopes=self.alibi_slopes,
+                        window_size=sliding_window_size,
+                        block_table=block_table[reqs],
+                        softcap=self.logits_soft_cap,
+                        scheduler_metadata=scheduler_metadata,
+                        fa_version=self.vllm_flash_attn_version,
+                        q_descale=q_descale[reqs] if q_descale is not None else None,
+                        k_descale=k_descale[reqs] if k_descale is not None else None,
+                        v_descale=v_descale[reqs] if v_descale is not None else None,
+                        num_splits=attn_metadata.max_num_splits,
+                        s_aux=self.sinks,
+                    )
+                return output
+
             _FA4_DENSE_ATTENTION_KERNEL(
                 q=query[:num_actual_tokens],
                 k=key_cache,
@@ -1677,12 +1765,33 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         query = query.contiguous()
-        if attn_metadata.max_dcp_context_kv_len == 0:
+        n = query.shape[0]
+        # A query that already holds the DCP group's heads needs no gathering;
+        # its local attention covers them all and keeps this rank's.
+        num_heads = output.shape[1]
+        replicates_q = query.shape[1] != num_heads
+        local_heads = slice(self.dcp_rank * num_heads, (self.dcp_rank + 1) * num_heads)
+        has_context = attn_metadata.max_dcp_context_kv_len != 0
+        dcp_out_workspaces = []
+        if has_context or replicates_q:
+            dcp_out_spec = (
+                (
+                    max(n, self._dcp_max_num_tokens),
+                    num_heads * self.dcp_world_size,
+                    output.shape[-1],
+                ),
+                self._dcp_dtype,
+            )
+            dcp_out_workspaces = current_workspace_manager().get_simultaneous(
+                *[dcp_out_spec] * (has_context + replicates_q)
+            )
+        local_out = dcp_out_workspaces[-1][:n] if replicates_q else output
+        if not has_context:
             flash_attn_varlen_func(
                 q=query,
                 k=key,
                 v=value,
-                out=output,
+                out=local_out,
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
                 cu_seqlens_k=cu_seqlens_q,
@@ -1702,13 +1811,16 @@ class FlashAttentionImpl(AttentionImpl):
                 num_splits=attn_metadata.max_num_splits,
                 s_aux=self.sinks,
             )
+            if replicates_q:
+                output.copy_(local_out[:, local_heads])
             return output
 
-        query_across_dcp = get_dcp_group().all_gather(query, dim=1)
+        query_across_dcp = (
+            query if replicates_q else get_dcp_group().all_gather(query, dim=1)
+        )
         sliding_window_size = (
             list(self.sliding_window) if self.sliding_window is not None else None
         )
-        n = query_across_dcp.shape[0]
         num_reqs = cu_seqlens_q.shape[0] - 1
         num_decodes = attn_metadata.num_decode_reqs
         num_context_prefills = attn_metadata.num_prefill_reqs
@@ -1721,19 +1833,7 @@ class FlashAttentionImpl(AttentionImpl):
             num_decodes,
             num_context_prefills,
         )
-        dcp_context_out_tokens = max(n, self._dcp_max_num_tokens)
-        dcp_context_out_spec = (
-            (
-                dcp_context_out_tokens,
-                self.num_heads * self.dcp_world_size,
-                output.shape[-1],
-            ),
-            self._dcp_dtype,
-        )
-        (dcp_context_out_workspace,) = current_workspace_manager().get_simultaneous(
-            dcp_context_out_spec,
-        )
-        dcp_context_out = dcp_context_out_workspace[:n]
+        dcp_context_out = dcp_out_workspaces[0][:n]
 
         if split_dcp_context:
             # TODO: Remove this DCP + FA2 mixed decode/prefill workaround once
@@ -1761,7 +1861,7 @@ class FlashAttentionImpl(AttentionImpl):
                 k_descale,
                 v_descale,
                 attn_metadata.max_num_splits,
-                self.num_heads,
+                num_heads,
                 self.dcp_world_size,
                 num_decodes,
                 num_context_prefills,
@@ -1799,6 +1899,11 @@ class FlashAttentionImpl(AttentionImpl):
             get_dcp_group(),
             return_lse=True,
         )
+        # Reduce-scatter can leave a noncanonical head stride on a single head.
+        if num_heads == 1:
+            context_attn_out_cor = canonicalize_singleton_dim_strides(
+                context_attn_out_cor
+            )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
         # Include sinks only in the new-token partition so the merged
@@ -1807,7 +1912,7 @@ class FlashAttentionImpl(AttentionImpl):
             q=query,
             k=key,
             v=value,
-            out=output,
+            out=local_out,
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
             cu_seqlens_k=cu_seqlens_q,
@@ -1825,6 +1930,9 @@ class FlashAttentionImpl(AttentionImpl):
             num_splits=attn_metadata.max_num_splits,
             s_aux=self.sinks,
         )
+        if replicates_q:
+            query_attn_out = query_attn_out[:, local_heads].contiguous()
+            query_lse = query_lse[local_heads].contiguous()
         assert context_attn_out_cor.shape == query_attn_out.shape
         assert context_lse_cor.shape == query_lse.shape
         merge_attn_states(

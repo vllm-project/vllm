@@ -12,8 +12,8 @@ readonly DRY_RUN="${DRY_RUN:-0}"
 
 # Each entry is: normalized package name, XPU wheel URL, SHA256.
 readonly -a WHEELS=(
-    "triton https://github.com/intel/intel-xpu-backend-for-triton/releases/download/v3.9.0/triton-3.9.0+xpu-py3-none-any.whl 52ac246a9ba8ec94efbbd632e95df9016c97e527ed5a260b37daa4285f9611f0"
-    "vllm-xpu-kernels https://github.com/vllm-project/vllm-xpu-kernels/releases/download/v0.1.18/vllm_xpu_kernels-0.1.18-cp38-abi3-manylinux_2_28_x86_64.whl 8d05ba2ad69988108408fe6e0c0007de21a5c1c915475cce39efbf44252d0a5e"
+    "triton https://github.com/intel/intel-xpu-backend-for-triton/releases/download/v3.9.1/triton-3.9.1+xpu-py3-none-any.whl 3baddca4a362aa457d126b0ed43e5ab4f7c9f1c821108f5e3b4ccae8ab60c81b"
+    "vllm-xpu-kernels https://github.com/vllm-project/vllm-xpu-kernels/releases/download/v0.1.19/vllm_xpu_kernels-0.1.19-cp38-abi3-manylinux_2_28_x86_64.whl bbca573a1f3b0bb0aa9ef2552ac7494f8fa5b3bfa535acea933b00dccc82c700"
 )
 
 if [[ "$DRY_RUN" != "0" && "$DRY_RUN" != "1" ]]; then
