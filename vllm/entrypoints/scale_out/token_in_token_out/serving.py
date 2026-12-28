@@ -59,12 +59,16 @@ from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.multimodal.azure_transport import AzureBlobMMReader
-from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
+from vllm.multimodal.cache import (
+    BaseMultiModalProcessorCache,
+    LruKeyReplicatedSenderCache,
+)
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.processing.processor import ResolvedPromptUpdate
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
@@ -134,6 +138,27 @@ _FRAGMENT_PART_TYPES = {
 def _contains_list(value: object) -> bool:
     return isinstance(value, list) or (
         isinstance(value, dict) and any(_contains_list(v) for v in value.values())
+    )
+
+
+def _get_cached_feature_updates(
+    cache: BaseMultiModalProcessorCache | None,
+    item: MultiModalKwargsItem | None,
+    mm_hash: str,
+) -> GenericSequence[ResolvedPromptUpdate]:
+    if (item is not None and "address" in item) or (
+        item is None and not isinstance(cache, LruKeyReplicatedSenderCache)
+    ):
+        raise VLLMValidationError(
+            "Omitted feature tensors require a replicated LRU cache. "
+            "Resend tensors with SHM or processor-only caches. "
+            "SHM handles are not accepted as feature payloads.",
+            parameter="features",
+        )
+    return (
+        cache.get_cached_prompt_updates(mm_hash)
+        if item is None and cache is not None
+        else ()
     )
 
 
@@ -672,6 +697,13 @@ class ServingTokens(GenerateBaseServing):
                 or not mm_config.allow_missing_mm_embeddings
             ):
                 raise VLLMValidationError(error)
+            if request.ec_transfer_params and "prompt_embeds" in metadata_only:
+                kv = config.kv_transfer_config
+                if kv is None or not kv.is_kv_consumer:
+                    raise VLLMValidationError(
+                        "Metadata-only prompt_embeds require a multimodal KV consumer.",
+                        parameter="features",
+                    )
 
         if request.content_parts:
             # Items in features are already expanded; render every token
@@ -724,17 +756,6 @@ class ServingTokens(GenerateBaseServing):
                 prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
             if media_io_kwargs is not None:
                 prompt["media_io_kwargs"] = media_io_kwargs
-            try:
-                (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
-                    [prompt], skip_mm_cache=request.return_prompt_features
-                )
-            except PromptUpdateMismatchError as e:
-                if not features:
-                    raise
-                raise VLLMValidationError(
-                    f"{e}; content_parts placeholders must come after the last "
-                    f"features range, which ends at offset {start}"
-                ) from e
         if features:
             mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
 
@@ -790,36 +811,47 @@ class ServingTokens(GenerateBaseServing):
                     "This server does not accept preprocessed multimodal features",
                     parameter="features",
                 )
-            allow_shm_handles = isinstance(
-                renderer.mm_processor_cache, ShmObjectStoreSenderCache
-            )
+            cache = renderer.mm_processor_cache
             for modality, items in mm_kwargs.items():
                 metadata_only_indices = metadata_only.get(modality, ())
                 for i, (item, placeholder) in enumerate(
                     zip(items, mm_placeholders[modality], strict=True)
                 ):
-                    if item is None:
-                        continue
+                    cached_prompt_updates = _get_cached_feature_updates(
+                        cache, item, features.mm_hashes[modality][i]
+                    )
                     is_metadata_only = i in metadata_only_indices
-                    if not is_metadata_only:
+                    if item is not None and not is_metadata_only:
                         for elem in item.values():
                             elem.skip_mm_cache = True
-                    if processor is not None and not (
-                        allow_shm_handles and "address" in item
-                    ):
+                    if processor is not None:
                         try:
                             processor.validate_preprocessed_item(
                                 modality,
                                 item,
-                                placeholder_length=placeholder.length,
+                                placeholder=placeholder,
                                 metadata_only=is_metadata_only,
                                 allow_metadata_only=is_metadata_only,
+                                cached_prompt_updates=cached_prompt_updates,
                             )
                         except ValueError as exc:
                             raise VLLMValidationError(
                                 str(exc), parameter="features"
                             ) from exc
 
+        if request.content_parts:
+            try:
+                (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
+                    [prompt], skip_mm_cache=request.return_prompt_features
+                )
+            except PromptUpdateMismatchError as e:
+                if not features:
+                    raise
+                raise VLLMValidationError(
+                    f"{e}; content_parts placeholders must come after the last "
+                    f"features range, which ends at offset {start}"
+                ) from e
+        if features:
             token_ids = request.token_ids
             mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
             if request.content_parts:

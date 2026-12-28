@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
@@ -10,16 +11,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import SmolVLMConfig, TokenizersBackend
 
-from vllm.config import ModelConfig, VllmConfig
+from tests.config_utils import create_test_vllm_config
+from tests.utils import spawn_new_process_for_each_test
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, StreamOptions
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+    extract_mm_features,
     mm_hashes_from_engine_input,
     placeholder_ranges_from_engine_input,
 )
@@ -35,16 +41,27 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     ParseContext,
     PlaceholderRangeInfo,
 )
-from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
+from vllm.entrypoints.scale_out.token_in_token_out.serving import (
+    ServingTokens,
+    _get_cached_feature_updates,
+)
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import GenerationError
+from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.inputs import TokensPrompt
 from vllm.logprobs import Logprob
+from vllm.multimodal.cache import (
+    LruKeyReplicatedSenderCache,
+    MultiModalProcessorOnlyCache,
+    ShmObjectStoreSenderCache,
+    processor_cache_from_config,
+)
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFieldElem,
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.multimodal.processing import PromptReplacement
 from vllm.outputs import CompletionOutput, RequestOutput, SamplingMask
 from vllm.renderers import renderer_from_config
 from vllm.renderers.online_derenderer import OnlineDerenderer
@@ -420,6 +437,175 @@ async def test_null_kwargs_refs_fall_back_to_inline_data(tmp_path):
 
     assert isinstance(response, GenerateTokensResponse)
     engine.generate.assert_called_once()
+
+
+def _feature_cache(cache_mode):
+    return processor_cache_from_config(
+        create_test_vllm_config(
+            SmolVLMConfig(architectures=["SmolVLMForConditionalGeneration"]),
+            model_config_kwargs={
+                "dtype": "float32",
+                "max_model_len": 512,
+                "mm_processor_cache_gb": 0 if cache_mode == "none" else 0.01,
+                "mm_processor_cache_type": "shm" if cache_mode == "shm" else "lru",
+            },
+            parallel_config=ParallelConfig(
+                _api_process_count=2 if cache_mode == "processor-only" else 1
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("cache_mode", "use_handle"),
+    [
+        pytest.param("lru", False, id="lru-cache-hit"),
+        pytest.param("processor-only", False, id="processor-only-cache-hit"),
+        pytest.param("none", False, id="cache-disabled"),
+        pytest.param("shm", False, id="shm-cache-hit"),
+        pytest.param("shm", True, id="shm-handle"),
+        pytest.param("lru", True, id="forwarded-shm-to-lru"),
+        pytest.param("processor-only", True, id="forwarded-shm-to-processor-only"),
+        pytest.param("none", True, id="forwarded-shm-to-cache-disabled"),
+    ],
+)
+def test_feature_transport_requires_supported_cache_inputs(cache_mode, use_handle):
+    cache = _feature_cache(cache_mode)
+    expected_cache = {
+        "lru": LruKeyReplicatedSenderCache,
+        "processor-only": MultiModalProcessorOnlyCache,
+        "shm": ShmObjectStoreSenderCache,
+    }.get(cache_mode)
+    assert (
+        cache is None if expected_cache is None else isinstance(cache, expected_cache)
+    )
+    sender = None
+    try:
+        item = MultiModalKwargsItem(
+            {
+                "image_embeds": MultiModalFieldElem(
+                    torch.zeros(1, 4), MultiModalBatchedField()
+                )
+            }
+        )
+        updates = [PromptReplacement("image", target=[0], replacement=[0]).resolve(0)]
+        assert _get_cached_feature_updates(cache, item, "image_A") == ()
+        payload = None
+        if cache is not None:
+            cached_item, _ = cache.get_and_update_item((item, updates), "image_A")
+            assert cache.is_cached_item("image_A")
+            assert cache.get_cached_prompt_updates("image_A") == updates
+        if use_handle:
+            if cache_mode == "shm":
+                sender_cache = cache
+            else:
+                sender = sender_cache = _feature_cache("shm")
+                assert isinstance(sender_cache, ShmObjectStoreSenderCache)
+                cached_item, _ = sender_cache.get_and_update_item(
+                    (item, updates), "image_A"
+                )
+            assert cached_item is not None
+            sender_cache.validate_input_item(cached_item, "image_A")
+            payload = cached_item
+        if cache_mode == "lru" and not use_handle:
+            assert _get_cached_feature_updates(cache, payload, "image_A") == updates
+            assert _get_cached_feature_updates(cache, None, "missing") == ()
+        else:
+            with pytest.raises(VLLMValidationError, match="[Rr]esend") as exc:
+                _get_cached_feature_updates(cache, payload, "image_A")
+            assert exc.value.parameter == "features"
+    finally:
+        if sender is not None:
+            sender.close()
+        if cache is not None:
+            cache.close()
+
+
+async def _assert_real_shm_feature_admission(model, **engine_kwargs):
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            model=model,
+            enforce_eager=True,
+            max_model_len=2048,
+            enable_prefix_caching=False,
+            mm_processor_cache_type="shm",
+            mm_processor_cache_gb=0.01,
+            limit_mm_per_prompt={"image": 1, "video": 0},
+            disable_log_stats=True,
+            **engine_kwargs,
+        )
+    )
+    try:
+        online = OnlineRenderer(
+            engine.model_config, engine.renderer, request_logger=None
+        )
+        serving = ServingTokens(
+            engine,
+            OpenAIServingModels(engine, [BaseModelPath(name=model, model_path=model)]),
+            online_renderer=online,
+            online_derenderer=OnlineDerenderer(online),
+            request_logger=None,
+        )
+        cache = engine.renderer.mm_processor_cache
+        assert isinstance(cache, ShmObjectStoreSenderCache)
+        prompt = TokensPrompt(
+            prompt_token_ids=[engine.model_config.hf_config.image_token_id, 1, 2],
+            multi_modal_data={"image": Image.new("RGB", (56, 56), color="red")},
+        )
+        (cached,) = await engine.renderer.render_cmpl_async([prompt])
+        handle = cached["mm_kwargs"]["image"][0]
+        assert handle is not None and "address" in handle
+        cache.validate_input_item(handle, cached["mm_hashes"]["image"][0])
+        features = extract_mm_features(cached, mm_payload="tensors")
+        assert features is not None
+        sampling = {"max_tokens": 1, "temperature": 0, "ignore_eos": True}
+        for use_handle in (True, False):
+            forwarded = features.model_dump()
+            forwarded["mm_metadata"] = None
+            if not use_handle:
+                forwarded["kwargs_data"] = None
+            request = GenerateRequest.model_validate(
+                {
+                    "token_ids": cached["prompt_token_ids"],
+                    "features": forwarded,
+                    "sampling_params": sampling,
+                }
+            )
+            message = "SHM handles are not accepted" if use_handle else "replicated LRU"
+            with pytest.raises(VLLMValidationError, match=message) as rejected:
+                await serving.build_engine_input(request)
+            assert rejected.value.parameter == "features"
+
+        (inline,) = await engine.renderer.render_cmpl_async(
+            [prompt], skip_mm_cache=True
+        )
+        request = GenerateRequest.model_validate(
+            {
+                "token_ids": inline["prompt_token_ids"],
+                "features": extract_mm_features(inline, mm_payload="tensors"),
+                "sampling_params": sampling,
+            }
+        )
+        admitted = await serving.build_engine_input(request)
+        assert admitted["type"] == "multimodal"
+        assert admitted["mm_kwargs"]["image"][0] is not None
+        output = None
+        async for result in engine.generate(
+            admitted, request.sampling_params, request_id=uuid.uuid4().hex
+        ):
+            output = result
+        assert output is not None and output.outputs[0].token_ids
+    finally:
+        engine.shutdown(timeout=10)
+
+
+@spawn_new_process_for_each_test
+def _run_real_shm_feature_admission(model, **engine_kwargs):
+    asyncio.run(_assert_real_shm_feature_admission(model, **engine_kwargs))
+
+
+def test_generate_rejects_signed_and_omitted_shm_features():
+    _run_real_shm_feature_admission("Qwen/Qwen2.5-VL-3B-Instruct")
 
 
 @pytest.mark.asyncio
