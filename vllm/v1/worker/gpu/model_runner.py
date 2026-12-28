@@ -1282,7 +1282,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.cudagraph_manager.capture(
                         self.model,
                         self.model_state,
-                        input_buffers,
+                        self.input_buffers,
                         self.intermediate_tensors,
                         self.block_tables,
                         self.attn_groups,
@@ -1811,11 +1811,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.num_reqs_after_padding
         )
         if valid_state_slots:
+            causal = input_batch.pcp.causal if input_batch.pcp else None
+            num_reqs = causal.batch.num_reqs if causal else input_batch.num_reqs
             state_slots = torch.arange(
-                1, input_batch.num_reqs + 1, dtype=torch.int32, device=self.device
+                1, num_reqs + 1, dtype=torch.int32, device=self.device
             )
-            for block_table in block_tables:
-                block_table[: input_batch.num_reqs, 0].copy_(state_slots)
+            for block_table in causal.block_tables if causal else block_tables:
+                block_table[:num_reqs, 0].copy_(state_slots)
         slot_mappings = block_table_provider.get_dummy_slot_mappings(
             input_batch.num_tokens_after_padding
         )

@@ -10,7 +10,12 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_ep_group,
@@ -565,7 +570,11 @@ class Glm5NextDecoderLayer(nn.Module):
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
         # MTP layers use the non-mHC path which has no sp_reduce_scatter, so
         # their o_proj must still reduce normally.
-        if self.is_sequence_parallel and not is_mtp_layer:
+        # KDA under PCP reduces across the whole stage before selecting local rows.
+        self._kda_pcp = (
+            is_kda_layer and parallel_config.prefill_context_parallel_size > 1
+        )
+        if self.is_sequence_parallel and not is_mtp_layer and not self._kda_pcp:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -768,7 +777,7 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
         if self.is_sequence_parallel:
-            x = sp_reduce_scatter(x)
+            x = sp_shard(x) if self._kda_pcp else sp_reduce_scatter(x)
 
         # Fuse post-attn hc_post + pre-FFN hc_pre (+ RMSNorm) into one kernel.
         residual, post, comb, x = self.hc_fused_post_pre(
@@ -1323,7 +1332,7 @@ class Glm5NextForCausalLM(
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
-        tp_size = parallel_config.tensor_parallel_size
+        tp_size = parallel_config.for_group(ParallelGroup.MAMBA).tensor_parallel_size
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config

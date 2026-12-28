@@ -111,6 +111,102 @@ def _kpool_compress_insert(
     )
 
 
+def _write_kpool_cache(
+    metadata: DeepseekV32IndexerMetadata,
+    k: torch.Tensor,
+    gate: torch.Tensor,
+    positions: torch.Tensor | None,
+    ape: torch.Tensor,
+    kv_cache: torch.Tensor,
+    tail_cache: torch.Tensor | None,
+    tail_slots: torch.Tensor | None,
+    kpool: int,
+    head_dim: int,
+    round_scale: bool,
+    stage: Any,
+) -> None:
+    """Update pools and tails in request order before scoring local queries."""
+    writes = metadata.pcp_writes
+    if writes is not None:
+        # Every rank participates, including ranks with no local queries.
+        packet = writes.mapping.gather(torch.cat((k, gate), dim=-1))
+        slots = writes.slot_mapping
+        # The tail kernel expects packed rows, not strided column slices.
+        k, gate = (x.contiguous() for x in packet[: slots.numel()].chunk(2, dim=-1))
+        positions = writes.positions
+        ndecode = writes.num_decode_tokens
+    else:
+        slots = metadata.slot_mapping
+        ndecode = metadata.num_decode_tokens
+
+    if ndecode < slots.numel():
+        prefill = slice(ndecode, slots.numel())
+        _kpool_compress_insert(
+            k[prefill],
+            gate[prefill],
+            ape,
+            kv_cache,
+            slots[prefill],
+            kpool,
+            head_dim,
+            round_scale,
+        )
+        if tail_cache is not None and tail_slots is not None:
+            kpool_ops.kpool_seed_tail_cache(
+                tail_cache,
+                k[prefill],
+                gate[prefill],
+                tail_slots[prefill],
+                kpool,
+                head_dim,
+            )
+    if not ndecode or positions is None or tail_cache is None or tail_slots is None:
+        return
+
+    # Restore request boundaries after flattened speculative verification.
+    if writes is not None:
+        num_requests = writes.decode_start_loc.numel() - 1
+        width = writes.max_decode_len
+        uniform = writes.decode_is_uniform and ndecode == num_requests * width
+        lens = None if uniform else writes.decode_start_loc.diff()
+    else:
+        decode = metadata.decode
+        assert decode is not None and decode.per_req_decode_lens is not None
+        lens = decode.per_req_decode_lens
+        width = decode.write_max_decode_len
+        num_requests = lens.numel()
+        uniform = decode.decode_is_uniform and ndecode == num_requests * width
+    indices = None
+    if not uniform:
+        assert lens is not None
+        indices = _build_decode_gather_indices(lens, width)
+
+    def group(x: torch.Tensor, pad: int = -1) -> torch.Tensor:
+        x = x[:ndecode]
+        if indices is None:
+            return x.view(num_requests, width, *x.shape[1:])
+        return _gather_decode_tokens_by_request(x, pad, indices)
+
+    update = (
+        kpool_ops.kpool_decode_update_and_maybe_write_cache_batched
+        if stage is None
+        else stage.update
+    )
+    update(
+        kv_cache,
+        tail_cache,
+        group(tail_slots),
+        group(k, 0),
+        group(gate, 0),
+        ape,
+        group(slots),
+        group(positions),
+        kpool,
+        head_dim,
+        round_scale=round_scale,
+    )
+
+
 @eager_break_during_capture
 def sparse_attn_indexer_kpool(
     hidden_states: torch.Tensor,
@@ -230,67 +326,44 @@ def sparse_attn_indexer_kpool(
     else:
         assert q_scale is None, "q_scale must be None when use_fp4_cache=False"
 
-    # During speculative decoding, k may be padded to the CUDA graph batch
-    # size while slot_mapping only covers actual tokens. Truncate k to avoid
-    # out-of-bounds reads in the kernel.
-    num_tokens = slot_mapping.shape[0]
-    if k is not None:
-        k = k[:num_tokens]
-
+    # Query rows are rank-local even when Kpool writes span all PCP ranks.
+    num_tokens = num_decode_tokens + attn_metadata_narrowed.num_prefill_tokens
+    kpool_stage = SPECIALIZED_KPOOL
+    if kpool_stage is not None and not kpool_stage.active():
+        kpool_stage = None
     if not skip_k_cache_insert:
         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         if index_kpool > 1 and gate_score is not None and compress_ape is not None:
-            # kpool prefill write: pool kpool consecutive prefill tokens via
-            # softmax(gate+ape)-weighted sum -> Hadamard -> fp8 -> pool slots.
-            # Decode tokens (the first num_decode_tokens in the batch) cannot be
-            # pooled here — their pool's earlier tokens are not in this batch —
-            # so they are deferred to the tail-buffer kernel in has_decode.
-            # compress_ratio == index_kpool makes slot_mapping pool-granular.
-            n_prefill = num_tokens - num_decode_tokens
-            if n_prefill > 0:
-                # decode tokens are batched first; prefill tokens follow.
-                prefill_slice = slice(num_decode_tokens, num_tokens)
-                _kpool_compress_insert(
-                    k[prefill_slice],
-                    gate_score[prefill_slice],
-                    compress_ape,
-                    kv_cache,
-                    slot_mapping[prefill_slice],
-                    index_kpool,
-                    head_dim,
-                    round_scale=(scale_fmt is not None),
-                )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-                        kpool_ops.kpool_seed_tail_cache(
-                            tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
-                            index_kpool,
-                            head_dim,
-                        )
+            tail = (
+                attn_metadata.get(_resolve_layer_name(tail_prefix))
+                if tail_prefix is not None
+                else None
+            )
+            assert tail is None or isinstance(tail, DeepseekV32IndexerMetadata)
+            _write_kpool_cache(
+                attn_metadata_narrowed,
+                k,
+                gate_score,
+                positions,
+                compress_ape,
+                kv_cache,
+                tail_kv_cache,
+                tail.slot_mapping if tail is not None else None,
+                index_kpool,
+                head_dim,
+                scale_fmt is not None,
+                kpool_stage,
+            )
         else:
-            # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
             ops.indexer_k_quant_and_cache(
-                k,
+                k[: slot_mapping.shape[0]],
                 kv_cache,
                 slot_mapping,
                 quant_block_size,
                 "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
             )
 
-    kpool_stage = SPECIALIZED_KPOOL
-    if kpool_stage is not None and not kpool_stage.active():
-        kpool_stage = None
     # Uniform kpool decode rows can leave their expansion to the layer's index
     # remap (the stage's fused kernel), which needs no -1 filled logical rows.
     defer_topk = (
@@ -502,114 +575,7 @@ def sparse_attn_indexer_kpool(
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
         assert decode_metadata is not None
-        kv_cache_raw = kv_cache  # raw [num_blocks, block_size, head_dim+4] for writes
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
-
-        # Update the tail before reading logits; completed pools are compressed
-        # into the slot supplied by slot_mapping.
-        # Spec verification groups tokens by request and preserves position
-        # order so each token is stashed before the next completes its pool.
-        # Positions must remain token-granular because the kernel derives the
-        # pool phase and tail index from ``pos % kpool``.
-        if (
-            index_kpool > 1
-            and gate_score is not None
-            and compress_ape is not None
-            and positions is not None
-            and not skip_k_cache_insert
-        ):
-            num_requests = attn_metadata_narrowed.num_decodes
-            # Kpool writes must recover the original request grouping after the
-            # indexer's flattened decode path. Host metadata avoids a CUDA graph
-            # sync when choosing the uniform or padded layout.
-            per_req_lens = decode_metadata.per_req_decode_lens
-            if per_req_lens is not None:
-                use_uniform = (
-                    decode_metadata.decode_is_uniform
-                    and num_decode_tokens
-                    == num_requests * decode_metadata.write_max_decode_len
-                )
-                group_lens = per_req_lens
-                lmax = decode_metadata.write_max_decode_len
-            else:
-                # Legacy metadata without per-request lens: fall back to the
-                # host-side requires_padding flag. Unreached now (per-request
-                # lens is always populated for decode), kept defensive.
-                use_uniform = not decode_metadata.requires_padding
-                group_lens = decode_metadata.decode_lens
-                lmax = int(decode_metadata.decode_lens.max().item())
-            if not use_uniform:
-                # Non-uniform decode_lens (mixed plain-decode + spec-verify, or
-                # a variable MTP-verify batch): gather actual tokens into a
-                # padded [B, lmax] layout. int32 tensors can't go through
-                # pack_seq_triton (float/uint8 only). Reuse gather indices
-                # across keys, gates, slots, and positions.
-                gather_idx = _build_decode_gather_indices(group_lens, lmax)
-                dec_k = _gather_decode_tokens_by_request(
-                    k[:num_decode_tokens], 0, gather_idx
-                )
-                dec_gate = _gather_decode_tokens_by_request(
-                    gate_score[:num_decode_tokens], 0, gather_idx
-                )
-                dec_slot = _gather_decode_tokens_by_request(
-                    slot_mapping[:num_decode_tokens], -1, gather_idx
-                )
-                dec_pos = _gather_decode_tokens_by_request(
-                    positions[:num_decode_tokens].to(torch.int32), -1, gather_idx
-                )
-            else:
-                next_n = num_decode_tokens // num_requests
-                shape2 = (num_requests, next_n)
-                dec_k = k[:num_decode_tokens].view(*shape2, head_dim)
-                dec_gate = gate_score[:num_decode_tokens].view(*shape2, head_dim)
-                dec_slot = slot_mapping[:num_decode_tokens].view(shape2)
-                dec_pos = positions[:num_decode_tokens].view(shape2)
-            tail_meta = (
-                attn_metadata.get(_resolve_layer_name(tail_prefix))
-                if tail_prefix is not None
-                else None
-            )
-            # Paged tail cache replaces the transient _DECODE_TAIL ring. Group
-            # the tail group's token-granular slot_mapping per-request, mirroring
-            # dec_slot / dec_pos, so the kernel gets each request's current-token
-            # tail slot (block * kpool + pos % kpool).
-            if tail_meta is not None:
-                assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-            if tail_meta is None or tail_kv_cache is None:
-                dec_tail_slot = None
-            elif not use_uniform:
-                dec_tail_slot = _gather_decode_tokens_by_request(
-                    tail_meta.slot_mapping[:num_decode_tokens], -1, gather_idx
-                )
-            else:
-                dec_tail_slot = tail_meta.slot_mapping[:num_decode_tokens].view(shape2)
-            # The compress kernel writes the raw fp8 cache (not the quant view);
-            # pass the underlying kv_cache, not kv_cache_quant_view.
-            if dec_tail_slot is not None:
-                # Single batched launch over [num_requests, next_n] replaces the
-                # per-token sequential loop. The kernel iterates each request's
-                # tokens in position order internally, preserving the
-                # pool-completion read-after-stash dependency that the loop
-                # provided. Inputs are already grouped per request (uniform:
-                # view; non-uniform: _gather_decode_tokens_by_request padded to
-                # [B, lmax]) — no per-token .contiguous() copies needed.
-                (
-                    kpool_ops.kpool_decode_update_and_maybe_write_cache_batched
-                    if kpool_stage is None
-                    else kpool_stage.update
-                )(
-                    kv_cache_raw,
-                    tail_kv_cache,
-                    dec_tail_slot,
-                    dec_k,
-                    dec_gate,
-                    compress_ape,
-                    dec_slot,
-                    dec_pos,
-                    index_kpool,
-                    head_dim,
-                    round_scale=(scale_fmt is not None),
-                )
         if current_platform.is_cuda_alike() and _fill_short_decode_causal_indices(
             topk_indices_buffer,
             positions,

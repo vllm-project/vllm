@@ -2347,6 +2347,9 @@ def test_unsupported_q_proj_pcp_fails(sizes):
 @pytest.mark.parametrize(
     "sizes, group, expected",
     [
+        ({"model_pcp": 2}, "mamba", (4, 2, 1)),
+        ({"model_pcp": 2, "tp": {"mamba": 8}}, "mamba", (8, 1, 1)),
+        ({"model_pcp": 2, "pcp": {"mamba": 1}}, "mamba", (8, 1, 1)),
         ({"model_dcp": 4}, "attention", (1, 1, 4)),
         ({"tp": {"q_proj": 2}, "model_dcp": 2}, "q_proj", (2, 1, 2)),
         ({"tp": {"q_proj": 2}, "model_dcp": 2}, "indexer", (2, 1, 2)),
@@ -2361,12 +2364,15 @@ def test_unsupported_q_proj_pcp_fails(sizes):
 def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
     config = _group_config(**sizes)
     assert config.for_group(ParallelGroup(group)) == GroupParallelConfig(*expected)
-    assert config.world_size == 4
+    assert config.world_size == 4 * sizes.get("model_pcp", 1)
 
 
 @pytest.mark.parametrize(
     ("sizes", "error"),
     [
+        ({"model_pcp": 2, "tp": {"mamba": 4}}, "tp.mamba=8"),
+        ({"model_pcp": 2, "pcp": {"mamba": 2}}, "pcp.mamba=1"),
+        ({"dcp": {"mamba": 2}}, "dcp.mamba=1"),
         ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
         ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
         ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),

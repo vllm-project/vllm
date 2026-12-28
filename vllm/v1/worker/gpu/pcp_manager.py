@@ -13,6 +13,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops.pcp import (
+    PCPTokenMapping,
     QuerySegment,
     segment_token_ids,
     zigzag_partition,
@@ -29,6 +30,14 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PCPCausalBatch:
+    batch: InputBatch
+    mapping: PCPTokenMapping
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +60,7 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
+    causal: PCPCausalBatch | None = None
 
 
 class PCPManager:
@@ -75,6 +85,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        has_mamba: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -84,7 +95,6 @@ class PCPManager:
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
-
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
         self._local_gather_idx: torch.Tensor | None = None
@@ -108,6 +118,17 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
+        self._causal_mapping = None
+        if has_mamba:
+            assert max_num_tokens is not None
+            self._causal_mapping = PCPTokenMapping(
+                torch.zeros(
+                    max_num_tokens * pcp_world_size, dtype=torch.long, device=device
+                ),
+                torch.zeros(max_num_tokens, dtype=torch.long, device=device),
+                self.input_buffers.is_padding,
+            )
+
         self.set_block_tables(block_tables)
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
@@ -311,8 +332,11 @@ class PCPManager:
         )[::-1]
         gathered_kv_write_mask[hidden_restore_idx] = True
 
+        restore = self._causal_mapping
         self._hidden_restore_idx = async_tensor_h2d(
-            hidden_restore_idx, device=self.device
+            hidden_restore_idx,
+            device=self.device,
+            out=restore.restore_indices[: hidden_restore_idx.size] if restore else None,
         )
         self._padded_gather_idx = async_tensor_h2d(
             padded_gather_idx, device=self.device
@@ -358,6 +382,35 @@ class PCPManager:
     def global_batch(self) -> InputBatch:
         assert self._global_batch is not None
         return self._global_batch
+
+    def _causal_batch(
+        self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
+    ) -> PCPCausalBatch | None:
+        mapping = self._causal_mapping
+        if mapping is None or self._block_tables is None:
+            return None
+        assert self._global_batch_slot_mappings is not None
+        # Captured KDA projections always see PCP x padded local rows. Only
+        # the global query boundaries participate in recurrent state updates.
+        restore = mapping.restore_indices[: local_tokens * self.pcp_world_size]
+        local = mapping.local_indices[:local_tokens]
+        padding = mapping.local_padding[:local_tokens]
+        if dummy:
+            restore.zero_()
+            local.zero_()
+        else:
+            assert self._local_gather_idx is not None
+            restore[batch.num_tokens :].zero_()
+            local.copy_(self._local_gather_idx)
+        return PCPCausalBatch(
+            batch,
+            PCPTokenMapping(restore, local, padding),
+            tuple(
+                t[: batch.num_reqs_after_padding]
+                for t in self._block_tables.input_block_tables
+            ),
+            self._global_batch_slot_mappings[:, : batch.num_tokens_after_padding],
+        )
 
     def partition_batch(
         self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
@@ -559,6 +612,7 @@ class PCPManager:
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
+                causal=self._causal_batch(global_batch, num_local_tokens_padded),
                 global_num_tokens=global_batch.num_tokens,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
@@ -576,6 +630,11 @@ class PCPManager:
             max_seq_len_np=None,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
+            max_query_len=(
+                batch_desc.max_query_len or batch_desc.uniform_token_count
+                if batch_desc.cg_mode == CUDAGraphMode.FULL
+                else input_batch.max_query_len
+            ),
             prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
@@ -621,7 +680,9 @@ class PCPManager:
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
-            pcp=PCPBatchMetadata(),
+            pcp=PCPBatchMetadata(
+                causal=self._causal_batch(input_batch, num_tokens, dummy=True)
+            ),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -645,6 +706,9 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
+        if self._causal_mapping is not None:
+            assert self._block_tables is not None
+            self._block_tables.get_dummy_block_tables(self._block_tables.max_num_reqs)
         return tuple(
             block_table[:num_reqs].zero_() for block_table in self._local_block_tables
         )
@@ -661,6 +725,11 @@ class PCPManager:
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
+        if self._causal_mapping is not None:
+            batch = self.global_batch
+            self._block_tables.gather_block_tables(
+                batch.idx_mapping, batch.num_reqs_after_padding
+            )
         slot_mappings = self.prepare_slot_mappings()
         return block_tables, slot_mappings
 
@@ -680,6 +749,9 @@ class PCPManager:
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
+        if self._causal_mapping is not None:
+            assert self._global_batch_slot_mappings is not None
+            self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)
         return self._gathered_kv_slot_mappings[:, : num_tokens * self.pcp_world_size]
 
@@ -822,4 +894,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        has_mamba=vllm_config.model_config.is_hybrid,
     )

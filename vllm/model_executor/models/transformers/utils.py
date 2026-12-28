@@ -19,6 +19,7 @@
 import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from itertools import chain
 from operator import attrgetter
 from pathlib import Path
@@ -150,22 +151,21 @@ def replace_linear_class(
     if not isinstance(style, str):
         raise ValueError(f"Unsupported parallel style type {type(style)}, expected str")
 
-    vllm_linear_cls, vllm_linear_kwargs = {
-        "colwise": (ColumnParallelLinear, {}),
-        "rowwise": (RowParallelLinear, {}),
-        "replicate": (ReplicatedLinear, {}),
-        "colwise_gather_output": (ColumnParallelLinear, {"gather_output": True}),
-        "rowwise_split_input": (RowParallelLinear, {"input_is_parallel": False}),
-    }.get(style, (ReplicatedLinear, {}))
+    make_linear = {
+        "colwise": ColumnParallelLinear,
+        "rowwise": RowParallelLinear,
+        "replicate": ReplicatedLinear,
+        "colwise_gather_output": partial(ColumnParallelLinear, gather_output=True),
+        "rowwise_split_input": partial(RowParallelLinear, input_is_parallel=False),
+    }.get(style, ReplicatedLinear)
 
-    return vllm_linear_cls(
+    return make_linear(
         input_size=linear.in_features,
         output_size=linear.out_features,
         bias=linear.bias is not None,
         quant_config=quant_config,
         prefix=prefix,
         return_bias=False,
-        **vllm_linear_kwargs,
     )
 
 

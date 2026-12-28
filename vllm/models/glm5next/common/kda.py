@@ -7,8 +7,8 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import divide
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
+from vllm.distributed import divide, get_pcp_group, get_tp_group_override
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
@@ -66,8 +66,13 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
+    GDNAttentionMetadata,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.attention.ops.pcp import PCPTokenMapping
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -106,7 +111,7 @@ class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
         output_sizes = output_sizes.copy()
         for sid in self.replicated_shard_ids:
             output_sizes[sid] *= tp_size
-        super().__init__(input_size, output_sizes, **kwargs)
+        super().__init__(input_size, output_sizes, tp_size=tp_size, **kwargs)
 
     def weight_loader(
         self,
@@ -271,6 +276,8 @@ def _fused_qkv_conv1d(
         bias=False,
         params_dtype=torch.float32,
         prefix=prefix,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
     )
     conv1d.weight.data = conv1d.weight.data.unsqueeze(1)
     delattr(conv1d.weight, "weight_loader")
@@ -408,7 +415,60 @@ def _resolve_kda_decode_backend(
     return "triton"
 
 
+def _pcp_mapping(layer_name: str) -> PCPTokenMapping | None:
+    # Profiling can omit the recurrent layers' metadata.
+    metadata = get_forward_context().attn_metadata
+    assert metadata is None or isinstance(metadata, dict)
+    layer = metadata.get(layer_name) if metadata else None
+    assert layer is None or isinstance(layer, GDNAttentionMetadata)
+    return layer.pcp if layer is not None else None
+
+
+def pcp_causal_gather(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    mapping = _pcp_mapping(layer_name)
+    if mapping is None:
+        return get_pcp_group().all_gather(x.contiguous(), dim=0)
+    return mapping.gather(x)
+
+
+def pcp_causal_scatter(x: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    mapping = _pcp_mapping(layer_name)
+    if mapping is None:
+        return x[: x.shape[0] // pcp_size].clone()
+    return mapping.scatter(x)
+
+
+direct_register_custom_op(
+    op_name="pcp_causal_gather",
+    op_func=pcp_causal_gather,
+    mutates_args=[],
+    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
+        (x.shape[0] * pcp_size, x.shape[1])
+    ),
+)
+direct_register_custom_op(
+    op_name="pcp_causal_scatter",
+    op_func=pcp_causal_scatter,
+    mutates_args=[],
+    fake_impl=lambda x, pcp_size, layer_name: x.new_empty(
+        (x.shape[0] // pcp_size, x.shape[1])
+    ),
+)
+
+
+class Glm5NextLinearAttentionBackend(GDNAttentionBackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
+
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    parallel_group = ParallelGroup.MAMBA
+    pcp_size: int = 1
+
+    def get_attn_backend(self):
+        return Glm5NextLinearAttentionBackend
+
     head_dim: int
     num_heads: int
     conv_size: int
@@ -450,6 +510,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
+        if tp := get_tp_group_override(self.parallel_group):
+            self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
+            self.pcp_size = (
+                get_pcp_group().world_size
+                // get_pcp_group(self.parallel_group).world_size
+            )
 
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
@@ -487,6 +553,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvbfg_a",
+            tp_rank=self.tp_rank,
         )
 
         self.f_b_proj = ColumnParallelLinear(
@@ -495,12 +562,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.f_b_proj",
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
         self.dt_bias = nn.Parameter(
             torch.empty(divide(projection_size, self.tp_size), dtype=torch.float32)
         )
 
-        set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(
+            self.dt_bias,
+            {"weight_loader": sharded_weight_loader(0, tp_rank=self.tp_rank)},
+        )
 
         self.conv1d = _fused_qkv_conv1d(
             self.conv_size,
@@ -513,7 +585,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(
             torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32)
         )
-        set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(2)})
+        a_log_loader = sharded_weight_loader(2, tp_rank=self.tp_rank)
 
         self.g_b_proj = ColumnParallelLinear(
             self.head_dim,
@@ -521,6 +593,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.g_b_proj",
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
         self.o_norm = FusedRMSNormGated(
             self.head_dim,
@@ -533,6 +607,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
+            parallel_group=self.parallel_group,
         )
 
         compilation_config = get_current_vllm_config().compilation_config
@@ -544,7 +619,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         def _a_log_weight_loader(param, loaded_weight):
             if loaded_weight.dim() == 1:
                 loaded_weight = loaded_weight.view([1, 1, -1, 1])
-            return sharded_weight_loader(2)(param, loaded_weight)
+            return a_log_loader(param, loaded_weight)
 
         self.A_log.weight_loader = _a_log_weight_loader
 
@@ -825,6 +900,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        if self.pcp_size > 1:
+            hidden_states = torch.ops.vllm.pcp_causal_gather(
+                hidden_states, self.pcp_size, self.prefix
+            )
         num_tokens = hidden_states.size(0)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
@@ -868,7 +947,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if not self._norm_in_forward:
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        return self.o_proj(core_attn_out)[0]
+        output = self.o_proj(core_attn_out)[0]
+        if self.pcp_size > 1:
+            output = torch.ops.vllm.pcp_causal_scatter(
+                output, self.pcp_size, self.prefix
+            )
+        return output
 
     @property
     def _norm_in_forward(self) -> bool:

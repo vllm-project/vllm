@@ -40,10 +40,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # Hybrid draft prefill switches from local queries to global sampling
+        # at runtime. Its capture has no PCP partition to restore.
+        hybrid_pcp = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and self.vllm_config.model_config.is_hybrid
+        )
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
+            CUDAGraphMode.NONE if hybrid_pcp else cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len
             ),

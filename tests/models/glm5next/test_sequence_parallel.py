@@ -99,7 +99,8 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
         cache_config=None,
         quant_config=None,
         parallel_config=SimpleNamespace(
-            use_sequence_parallel_moe=use_sequence_parallel_moe
+            prefill_context_parallel_size=1,
+            use_sequence_parallel_moe=use_sequence_parallel_moe,
         ),
         kernel_config=SimpleNamespace(enable_jit_warmup=False),
     )

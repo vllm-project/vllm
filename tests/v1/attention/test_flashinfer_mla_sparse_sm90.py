@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import ParallelGroup
 
 # isort: off
@@ -183,7 +184,7 @@ def test_forward_wiring(monkeypatch, qk_rope, kv_dtype):
         assert kwargs == {}
 
 
-@pytest.mark.parametrize("route", list(SparseMLAPrefillRoute))
+@pytest.mark.parametrize("route", [*SparseMLAPrefillRoute, None])
 @pytest.mark.parametrize("num_decodes", [0, 1])
 def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decodes):
     """MHA prefill rows must not make the MQA kernel read beyond its query."""
@@ -193,26 +194,26 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
     builder.state = state
     builder.prefill_state = None
     metadata = object.__new__(sm90_mod.FlashInferMLASparseSM90Metadata)
-    metadata.prefill = SimpleNamespace(route=route)
+    metadata.prefill = SimpleNamespace(route=route) if route is not None else None
     metadata.state = None
     metadata.req_id_per_token = None
-    metadata.num_prefills = 1
-    metadata.num_decode_tokens = num_decodes
+    metadata.num_prefills = int(route is not None)
+    metadata.num_decode_tokens = num_decodes if route is not None else 2
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder,
         "build",
         lambda *_args, **_kwargs: metadata,
     )
-    cam = SimpleNamespace(
-        num_reqs=num_decodes + 1,
-        query_start_loc_cpu=torch.tensor(
-            [0, 1, 6] if num_decodes else [0, 5], dtype=torch.int32
-        ),
-        seq_lens_cpu_upper_bound=torch.tensor(
-            [1402, 5] if num_decodes else [5], dtype=torch.int32
-        ),
-        positions=None,
+    tail = 5 if route is not None else 0
+    cam = create_common_attn_metadata(
+        BatchSpec([1402] * num_decodes + [tail], [1] * num_decodes + [tail]),
+        BLOCK_SIZE,
+        torch.device("cpu"),
     )
+
+    if route is None:
+        cam.pcp_partitioned = True
+        cam.num_actual_tokens = 2  # FULL graph on a partially or fully idle rank.
 
     result = builder.build(0, cam)
 
@@ -220,6 +221,8 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
     expected_lens = [1402] if num_decodes else []
     if route is SparseMLAPrefillRoute.SPARSE_MQA:
         expected_lens += [1, 2, 3, 4, 5]
+    elif route is None:
+        expected_lens += [0] * (2 - num_decodes)
     assert state.plan_calls[0][0] == len(expected_lens)
     assert state.plan_calls[0][1].tolist() == expected_lens
 
@@ -340,11 +343,8 @@ def test_builder_plans_hisparse_prefill_rows_separately(
         lambda *_args, **_kwargs: metadata,
     )
     lens = list(range(10, 10 + num_tokens))
-    cam = SimpleNamespace(num_reqs=num_tokens, query_start_loc_cpu=None)
-    monkeypatch.setattr(
-        builder,
-        "_kv_lens_host",
-        lambda _: (num_tokens, torch.tensor(lens, dtype=torch.int32), False),
+    cam = create_common_attn_metadata(
+        BatchSpec(lens, [1] * num_tokens), BLOCK_SIZE, torch.device("cpu")
     )
 
     result = builder.build(0, cam)
@@ -857,10 +857,10 @@ def test_shardq_plans_rank_local_rows_and_preserves_decode(monkeypatch, num_deco
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder, "build", lambda *_: meta
     )
-    cam = SimpleNamespace(
-        num_reqs=2 + num_decode,
-        query_start_loc_cpu=torch.tensor([0, 1, 4, 7] if num_decode else [0, 3, 6]),
-        seq_lens_cpu_upper_bound=torch.tensor(([1] if num_decode else []) + [10, 20]),
+    cam = create_common_attn_metadata(
+        BatchSpec([1] * num_decode + [10, 20], [1] * num_decode + [3, 3]),
+        BLOCK_SIZE,
+        torch.device("cpu"),
     )
     result = builder.build(0, cam)
     ((n, lens, original, reqs, positions),) = plan_calls

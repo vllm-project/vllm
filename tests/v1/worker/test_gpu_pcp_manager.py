@@ -49,7 +49,7 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     )
 
 
-def _make_capture_manager(block_table: torch.Tensor):
+def _make_capture_manager(block_table: torch.Tensor, *, has_mamba=False):
     block_tables = SimpleNamespace(
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
@@ -64,6 +64,7 @@ def _make_capture_manager(block_table: torch.Tensor):
         max_num_reqs=4,
         max_num_tokens=8,
         block_tables=block_tables,
+        has_mamba=has_mamba,
     )
     return manager, block_tables
 
@@ -314,6 +315,31 @@ def test_capture_uses_pcp_persistent_inputs():
         actual = getattr(input_batch, name)
         torch.testing.assert_close(actual, getattr(dummy_batch, name))
         assert actual.data_ptr() == getattr(manager.input_buffers, name).data_ptr()
+
+
+def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(
+    monkeypatch, dist_init
+):
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    manager, _ = _make_capture_manager(
+        torch.ones((4, 2), dtype=torch.int32), has_mamba=True
+    )
+    buffers = InputBuffers(4, 8, torch.device("cpu"))
+    dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)
+    captured, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
+    mapping = captured.pcp.causal.mapping
+
+    batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
+    batch.input_ids.copy_(torch.arange(7))
+    local = manager.partition_batch(batch, _profile_desc(batch))
+    assert local.input_ids.tolist() == [0, 1, 6, 0]
+    rank_rows = torch.cat(
+        (local.input_ids, torch.arange(2, 6, dtype=local.input_ids.dtype))
+    )
+    # Read through the views retained at capture after the next partition.
+    causal = mapping.gather(rank_rows[:, None])
+    assert causal[:7, 0].tolist() == list(range(7))
+    assert mapping.scatter(causal + 10)[:, 0].tolist() == [10, 11, 16, 0]
 
 
 def _profile_desc(batch: InputBatch) -> BatchExecutionDescriptor:

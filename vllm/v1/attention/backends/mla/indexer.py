@@ -52,6 +52,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.pcp import PCPTokenMapping
 from vllm.v1.attention.ops.shardq import ShardQMetadata, build_shardq_split
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -256,6 +257,10 @@ class DeepseekV32IndexerBackend(AttentionBackend):
 
 
 class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type["Glm5NextIndexerMetadataBuilder"]:
+        return Glm5NextIndexerMetadataBuilder
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         if kv_cache_spec is not None:
@@ -718,6 +723,17 @@ class DeepSeekV32IndexerDecodeMetadata:
 
 
 @dataclass
+class KpoolPCPWrites:
+    mapping: PCPTokenMapping
+    slot_mapping: torch.Tensor
+    positions: torch.Tensor
+    num_decode_tokens: int
+    decode_start_loc: torch.Tensor
+    max_decode_len: int
+    decode_is_uniform: bool
+
+
+@dataclass
 class DeepseekV32IndexerMetadata:
     # FIXME (zyongye)
     # hacky way to access the data now, need to be in chunked meta
@@ -738,6 +754,7 @@ class DeepseekV32IndexerMetadata:
     block_table: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
+    pcp_writes: KpoolPCPWrites | None = None
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -1014,6 +1031,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # so this is None; its own split uses self.decode_threshold.
     reorder_batch_threshold: int | None = None
     requires_block_table_width = True
+    causal_pcp_writes = False
 
     @classmethod
     def get_cudagraph_support(
@@ -1537,7 +1555,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         block_table = common_attn_metadata.block_table_tensor
 
         compressed_slot_mapping = slot_mapping
-        if self.compress_ratio > 1:
+        if self.compress_ratio > 1 and not (
+            self.causal_pcp_writes and common_attn_metadata.pcp_partitioned
+        ):
             padded_num_tokens = num_tokens
             local_slot_mapping = slot_mapping
             if common_attn_metadata.pcp_partitioned:
@@ -1758,8 +1778,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             max_decode_len = int(decode_lens_cpu.max().item())
             min_decode_len = int(decode_lens_cpu.min().item())
-            write_is_uniform = min_decode_len == max_decode_len
             next_n = 1 + self.num_speculative_tokens
+            if max_decode_len == 0 and common_attn_metadata.pcp_partitioned:
+                # An idle rank still replays the captured decode width.
+                max_decode_len = common_attn_metadata.max_query_len
+            write_is_uniform = min_decode_len == max_decode_len
             if self.use_adaptive_verification:
                 # Varlen FULL graphs are captured by distributing the graph's
                 # token bucket over as many one-token dummy requests as
@@ -1983,6 +2006,48 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             assert schedule_metadata.shape == decode.schedule_metadata.shape
             decode.schedule_metadata.copy_(schedule_metadata)
+
+
+class Glm5NextIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+    causal_pcp_writes = True
+
+    def build_pcp_writes(
+        self,
+        mapping: PCPTokenMapping,
+        slot_mapping: torch.Tensor,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        query_start_loc_np: np.ndarray,
+        seq_lens: torch.Tensor,
+        positions: torch.Tensor,
+        is_prefilling: np.ndarray,
+    ) -> KpoolPCPWrites:
+        # Only the write slots need the global block table. Query planning
+        # and sparse scoring stay local, including for short zigzag segments.
+        slots = get_compressed_slot_mapping(
+            slot_mapping.numel(),
+            slot_mapping,
+            query_start_loc,
+            seq_lens,
+            block_table,
+            self.kv_cache_spec.num_states,
+            self.compress_ratio,
+            out=self.compressed_slot_mapping_buffer,
+        )
+        has_prefill = is_prefilling.any()
+        num_decodes = int(np.argmax(is_prefilling)) if has_prefill else len(seq_lens)
+        starts = query_start_loc_np[: num_decodes + 1]
+        width = int(np.diff(starts).max(initial=0))
+        # Varlen graphs need the live device boundaries on every replay.
+        return KpoolPCPWrites(
+            mapping,
+            slots,
+            positions,
+            int(starts[-1]) if has_prefill else slots.numel(),
+            query_start_loc[: num_decodes + 1],
+            self.decode_threshold if self.use_adaptive_verification else width,
+            not self.use_adaptive_verification and starts[-1] == num_decodes * width,
+        )
 
 
 def build_prefill_chunk_metadata(

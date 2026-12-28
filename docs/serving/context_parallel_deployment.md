@@ -147,6 +147,7 @@ Parallelism groups let layers split work differently on the same GPUs. A flag su
 
 ```text
 model
+├── mamba
 ├── q_proj
 └── attention
     └── indexer
@@ -155,6 +156,8 @@ model
 Each group inherits the settings it shares with its parent. An explicit size on the child takes precedence. For example, the indexer inherits attention's KV cache sharding unless you set `-dcp.indexer`. Draft models use their own settings.
 
 `-pcp.attention` splits the model's TP ranks, so `tp.attention × pcp.attention = tp`. Setting either one also sets the other.
+
+With model-wide PCP, hybrid models run recurrent layers on the complete query in causal order. Their heads are split across all TP × PCP ranks in each pipeline stage. For GLM-5.3-Flash, `-tp 2 -pcp 4` therefore defaults to `-tp.mamba 8 -pcp.mamba 1`. Explicit sizes must match this layout. Kpool supports this mode on CUDA with DCP disabled.
 
 Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override, or logs a warning with pipeline parallelism. A backend that cannot split a step by token, or gains nothing from it, ignores `-pcp.attention`.
 

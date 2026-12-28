@@ -1413,6 +1413,9 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
 
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            vllm_config.parallel_config.set_mamba_group_sizes()
+
         if cache_config.prefix_cache_retention_interval not in (0, None):
             raise ValueError(
                 f"prefix_cache_retention_interval "

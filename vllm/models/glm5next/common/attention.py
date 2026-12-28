@@ -246,6 +246,11 @@ class Indexer(nn.Module):
         self.n_head = config.index_n_heads  # 64
         self.head_dim = config.index_head_dim  # 128
         self.rope_dim = config.qk_rope_head_dim  # 64
+        pc = vllm_config.parallel_config
+        if pc.prefill_context_parallel_size > 1 and (
+            not current_platform.is_cuda() or pc.max_dcp_size > 1
+        ):
+            raise NotImplementedError("Kpool PCP requires CUDA and DCP=1.")
         self.index_kpool = config.index_kpool
         self.q_lora_rank = q_lora_rank  # 1536
 
@@ -610,6 +615,7 @@ class Glm5NextMLAAttention(nn.Module):
             fuse_qkv_rmsnorm=True,
             shardq_eligible=shardq_eligible,
         )
+        self.mla_attn.mla_attn.supports_sparse_pcp_cudagraph = self.is_v32
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor

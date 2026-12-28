@@ -13,14 +13,21 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
+from vllm.v1.attention.backends.mla.indexer import (
+    Glm5NextIndexerMetadataBuilder,
+    KpoolTailBackend,
+)
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -198,6 +205,8 @@ class MambaHybridModelState(DefaultModelState):
         """
         if not self.prefix_caching:
             return
+        if input_batch.pcp is not None and input_batch.pcp.causal is not None:
+            input_batch = input_batch.pcp.causal.batch
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
             return
@@ -254,6 +263,65 @@ class MambaHybridModelState(DefaultModelState):
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
+        causal = input_batch.pcp.causal if input_batch.pcp else None
+        batch = causal.batch if causal else input_batch
+        is_prefilling_np = batch.is_prefilling_np
+        if batch.prefill_runs_as_decode_np is not None:
+            # A prompt tail the scheduler padded with placeholder drafts must run
+            # as a spec-decode row: the prefill kernels can't roll them back.
+            is_prefilling_np = is_prefilling_np & ~batch.prefill_runs_as_decode_np
+
+        local_metadata = {}
+        if causal is not None:
+            local_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+            causal_groups: list[list[AttentionGroup]] = [[] for _ in attn_groups]
+            writes = {}
+            num_tokens = (
+                batch.num_tokens_after_padding
+                if cudagraph_mode == CUDAGraphMode.FULL
+                else batch.num_tokens
+            )
+            for i, groups in enumerate(attn_groups):
+                for group in groups:
+                    if (
+                        isinstance(group.kv_cache_spec, MambaSpec)
+                        or group.backend is KpoolTailBackend
+                    ):
+                        causal_groups[i].append(group)
+                        continue
+                    local_groups[i].append(group)
+                    if group.metadata_builders and isinstance(
+                        builder := group.get_metadata_builder(),
+                        Glm5NextIndexerMetadataBuilder,
+                    ):
+                        # Consume the global table before local query planning
+                        # reuses the group's kernel-block buffer.
+                        writes[group.layer_names[0]] = builder.build_pcp_writes(
+                            causal.mapping,
+                            causal.slot_mappings[i, :num_tokens],
+                            group.map_to_kernel_block_table(causal.block_tables[i]),
+                            batch.query_start_loc,
+                            batch.query_start_loc_np,
+                            batch.seq_lens,
+                            batch.positions,
+                            is_prefilling_np,
+                        )
+            local_metadata = super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                local_groups,
+                kv_cache_config,
+                for_capture,
+            )
+            for name, write in writes.items():
+                local_metadata[name].pcp_writes = write
+            input_batch = batch
+            attn_groups = causal_groups
+            block_tables = causal.block_tables
+            slot_mappings = causal.slot_mappings[:, :num_tokens]
+
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
             num_tokens = input_batch.num_tokens_after_padding
@@ -273,11 +341,6 @@ class MambaHybridModelState(DefaultModelState):
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 
-        is_prefilling_np = input_batch.is_prefilling_np
-        if input_batch.prefill_runs_as_decode_np is not None:
-            # A prompt tail the scheduler padded with placeholder drafts must run
-            # as a spec-decode row: the prefill kernels can't roll them back.
-            is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
         is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
         # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
@@ -367,6 +430,11 @@ class MambaHybridModelState(DefaultModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             pcp_partitioned=input_batch.pcp is not None,
         )
+        if causal is not None:
+            for metadata in attn_metadata.values():
+                if isinstance(metadata, GDNAttentionMetadata):
+                    metadata.pcp = causal.mapping
+            attn_metadata.update(local_metadata)
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
             ctx = self._mamba_ctx
