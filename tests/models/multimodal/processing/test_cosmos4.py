@@ -12,6 +12,7 @@ from PIL import Image
 from vllm.config import ModelConfig
 from vllm.model_executor.models import cosmos4_media_policy as media_policy
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 
 from ...cosmos4_utils import AUDIO_TOKENS, make_cosmos4_vlm_checkpoint
 
@@ -29,7 +30,7 @@ def _processor(checkpoint: Path, **limits: int):
     model_config = ModelConfig(
         str(checkpoint),
         limit_mm_per_prompt=limits,
-        mm_processor_cache_gb=0,
+        mm_processor_cache_gb=0.1,
         seed=0,
     )
     return MULTIMODAL_REGISTRY.create_processor(model_config)
@@ -40,12 +41,13 @@ def _ids(processor, *names: str) -> list[int]:
 
 
 def _process(
-    processor, prompt: str, mm_data: dict[str, Any], **kwargs: Any
+    processor, prompt: str, mm_data: dict[str, Any], *, cache=None, **kwargs: Any
 ) -> list[int]:
     processed = processor(
         prompt,
         mm_items=processor.info.parse_mm_data(mm_data),
         hf_processor_mm_kwargs=kwargs,
+        cache=cache,
     )
     return list(processed["prompt_token_ids"])
 
@@ -73,57 +75,99 @@ def test_supported_modalities_follow_the_audio_section(
 
 def test_image_is_one_block_of_pads_between_vision_markers(checkpoint: Path) -> None:
     processor = _processor(checkpoint, image=1)
-    start, pad, end = _ids(processor, "<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
+    start, pad, end = _ids(
+        processor, "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"
+    )
     ids = _process(processor, IMAGE_PROMPT, {"image": [Image.new("RGB", (448, 320))]})
     # 448 x 320 pixels at 32 pixels per token: a 14 x 10 grid.
     assert ids == [start] + [pad] * 140 + [end]
 
 
-def test_images_of_a_request_share_one_token_budget(checkpoint: Path) -> None:
-    processor = _processor(checkpoint, image=3)
-    (pad,) = _ids(processor, "<|image_pad|>")
-    large = Image.new("RGB", (4096, 4096))
-    alone = _process(processor, IMAGE_PROMPT, {"image": [large]}).count(pad)
-    together = _process(processor, IMAGE_PROMPT * 3, {"image": [large] * 3}).count(pad)
-    assert alone == 90 * 90  # the largest square grid within 8,192 tokens
-    assert together <= media_policy.IMAGE_TOKEN_BUDGET
-    assert together // 3 < alone // 2
+def test_image_size_is_independent_of_other_images(checkpoint: Path) -> None:
+    processor = _processor(checkpoint, image=2)
+    large = Image.new("RGB", (2304, 2304))
+    alone = _process(processor, IMAGE_PROMPT, {"image": [large]})
+    together = _process(processor, IMAGE_PROMPT * 2, {"image": [large, large]})
+    assert together == alone * 2
 
 
-def test_request_size_settings_replace_the_budget(checkpoint: Path) -> None:
+def test_request_size_settings_override_checkpoint(checkpoint: Path) -> None:
     processor = _processor(checkpoint, image=1)
     (pad,) = _ids(processor, "<|image_pad|>")
     large = Image.new("RGB", (4096, 4096))
-    ids = _process(processor, IMAGE_PROMPT, {"image": [large]}, max_pixels=256 * 32 * 32)
+    ids = _process(
+        processor, IMAGE_PROMPT, {"image": [large]}, max_pixels=256 * 32 * 32
+    )
     assert ids.count(pad) == 256
 
 
 def test_video_is_a_timestamped_block_per_temporal_patch(checkpoint: Path) -> None:
     processor = _processor(checkpoint, video=1)
-    start, pad, end = _ids(processor, "<|vision_start|>", "<|video_pad|>", "<|vision_end|>")
-    # 6 s at 24 fps: 24 frames at 4 fps, 12 temporal patches of 2 frames.
-    ids = _process(processor, VIDEO_PROMPT, {"video": [_video(6.0, 24.0, 256, 320)]})
-    assert ids.count(start) == ids.count(end) == 12
-    blocks = "".join("p" if t == pad else "s" if t == start else "e" if t == end else "t" for t in ids)
+    start, pad, end = _ids(
+        processor, "<|vision_start|>", "<|video_pad|>", "<|vision_end|>"
+    )
+    # Sample at the saved processor rate, with two frames per temporal patch.
+    frames, meta = _video(6.0, 24.0, 256, 320)
+    meta["do_sample_frames"] = True
+    ids = _process(processor, VIDEO_PROMPT, {"video": [(frames, meta)]})
+    assert ids.count(start) == ids.count(end) == 6
+    blocks = "".join(
+        "p" if t == pad else "s" if t == start else "e" if t == end else "t"
+        for t in ids
+    )
     patches = blocks.split("e")[:-1]
     # Each patch: timestamp text, the start marker, then its 8 x 10 grid of pads.
-    assert all(patch.endswith("s" + "p" * 80) and patch.startswith("t") for patch in patches)
+    assert all(
+        patch.endswith("s" + "p" * 80) and patch.startswith("t") for patch in patches
+    )
     assert ids[-1] == end  # no outer markers around the blocks
     tokenizer = processor.info.get_tokenizer()
     first_timestamp = tokenizer.decode(ids[: ids.index(start)])
     assert first_timestamp.startswith("<") and first_timestamp.endswith("seconds>")
 
 
-def test_videos_of_a_request_share_the_budget_by_duration(checkpoint: Path) -> None:
+def test_preselected_video_uses_requested_timeline(checkpoint: Path) -> None:
     processor = _processor(checkpoint, video=2)
-    (pad,) = _ids(processor, "<|video_pad|>")
-    short, long = _video(10.0, 8.0, 720, 1280), _video(30.0, 8.0, 720, 1280)
-    ids = _process(processor, VIDEO_PROMPT * 2, {"video": [short, long]})
-    assert ids.count(pad) <= media_policy.VIDEO_TOKEN_BUDGET
-    alone = _process(processor, VIDEO_PROMPT, {"video": [short]}).count(pad)
-    assert alone <= media_policy.VIDEO_TOKEN_BUDGET
-    # The short video alone gets the whole budget, more than its quarter share.
-    assert alone > media_policy.VIDEO_TOKEN_BUDGET // 4
+    clip = _video(2, 4, 256, 320)
+    options = {"do_sample_frames": False}
+    original = _process(processor, VIDEO_PROMPT, {"video": [clip]}, **options)
+    adjusted = _process(processor, VIDEO_PROMPT, {"video": [clip]}, fps=2, **options)
+    expected = _process(
+        processor, VIDEO_PROMPT, {"video": [_video(4, 2, 256, 320)]}, **options
+    )
+    assert adjusted == expected and adjusted != original
+    assert clip[1]["fps"] == 4
+    pair = _process(
+        processor, VIDEO_PROMPT * 2, {"video": [clip, clip]}, fps=2, **options
+    )
+    assert pair == original * 2
+
+
+def test_multi_video_partial_cache_hit_keeps_encoded_rates(checkpoint: Path) -> None:
+    processor = _processor(checkpoint, video=2)
+    cache = MultiModalProcessorOnlyCache(processor.info.ctx.model_config)
+    first, second, third = [_video(2, fps, 128, 128) for fps in (4, 6, 8)]
+    options = {"videos_kwargs": {"do_sample_frames": False, "fps": 2}}
+    prompt = VIDEO_PROMPT * 2
+    _process(processor, prompt, {"video": [first, second]}, cache=cache, **options)
+    _process(processor, VIDEO_PROMPT, {"video": [third]}, cache=cache, **options)
+    clips = {"video": [first, third]}
+    expected = _process(processor, prompt, clips, do_sample_frames=False)
+    assert _process(processor, prompt, clips, cache=cache, **options) == expected
+
+
+def test_preselected_video_rejects_sparse_frames(checkpoint: Path) -> None:
+    processor = _processor(checkpoint, video=1)
+    frames, meta = _video(2, 4, 256, 320)
+    meta["frames_indices"] = [0, 2, 4, 6]
+    with pytest.raises(ValueError, match="all frames"):
+        _process(
+            processor,
+            VIDEO_PROMPT,
+            {"video": [(frames[::2], meta)]},
+            fps=2,
+            do_sample_frames=False,
+        )
 
 
 @pytest.mark.parametrize(("seconds", "sampling_rate"), [(3.0, 16000), (7.3, 16000), (2.5, 44100)])
@@ -154,6 +198,7 @@ def test_image_video_and_audio_keep_their_order(checkpoint: Path) -> None:
     )
     # The 224 x 224 image is scaled up to the processor's minimum of 256 x 256.
     assert ids.count(image_pad) == 64 and ids.count(audio_pad) == 13
-    assert ids.count(video_pad) == 4 * 64  # 8 frames -> 4 patches of an 8 x 8 grid
+    # The loader supplied 16 frames without requesting a second sampling pass.
+    assert ids.count(video_pad) == 8 * 64
     last = lambda token: len(ids) - 1 - ids[::-1].index(token)
     assert last(image_pad) < ids.index(video_pad) < last(video_pad) < ids.index(audio_pad)

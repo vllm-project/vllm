@@ -167,90 +167,20 @@ def test_stray_pads_outside_media_are_text() -> None:
         mrope_positions(image, [(4, 2)], (IMAGE, VIDEO), spans=[(0, 5)])
 
 
-# ---- media sizing -----------------------------------------------------------
+def test_preselected_timeline_keeps_loader_metadata() -> None:
+    original = {"fps": 8, "total_num_frames": 4, "frames_indices": list(range(4))}
+    updated = media_policy.preselected_metadata(original, 4, 2)
+    assert updated["fps"] == 2 and updated["duration"] == 2
+    assert updated["do_sample_frames"] is False
+    assert original["fps"] == 8 and "duration" not in original
+    assert updated["frames_indices"] is not original["frames_indices"]
 
 
-@pytest.mark.parametrize(
-    ("height", "width", "min_pixels", "max_pixels"),
-    [
-        (480, 640, 65536, 8192 * 32 * 32),
-        (100, 100, 65536, 8192 * 32 * 32),  # scaled up to the minimum
-        (4000, 6000, 65536, 2048 * 32 * 32),  # scaled down to the maximum
-        (17, 3000, 1024, 262144),
-    ],
-)
-def test_smart_resize(height: int, width: int, min_pixels: int, max_pixels: int) -> None:
-    new_height, new_width = media_policy.smart_resize(
-        height, width, 32, min_pixels, max_pixels
-    )
-    assert new_height % 32 == 0 and new_width % 32 == 0
-    assert min_pixels <= new_height * new_width <= max_pixels
-    # The aspect ratio is kept up to the rounding to the factor.
-    assert abs(new_height / new_width - height / width) < 32 / min(new_height, new_width)
-
-
-def test_smart_resize_rejects_extreme_aspect_ratios() -> None:
+@pytest.mark.parametrize("fps", [0, -1, True, math.nan, math.inf, 1e-320])
+def test_invalid_preselected_fps(fps: float) -> None:
     with pytest.raises(ValueError):
-        media_policy.smart_resize(10, 2001, 32, 1024, 262144)
-
-
-def test_image_budget_is_shared() -> None:
-    one = media_policy.image_max_pixels(1, 16, 2)
-    assert one == media_policy.IMAGE_TOKEN_BUDGET * 32 * 32
-    assert media_policy.image_max_pixels(3, 16, 2) == one // 3
-    with pytest.raises(ValueError):
-        media_policy.image_max_pixels(0, 16, 2)
-
-
-def test_cache_identity_follows_the_budget_share() -> None:
-    assert media_policy.budget_scoped_id("abc", 10) == media_policy.budget_scoped_id("abc", 10)
-    assert media_policy.budget_scoped_id("abc", 10) != media_policy.budget_scoped_id("abc", 11)
-
-
-def test_video_budgets_follow_duration() -> None:
-    assert media_policy.video_token_budgets([12.0]) == [8192]
-    assert media_policy.video_token_budgets([10.0, 30.0]) == [2048, 6144]
-    assert media_policy.video_token_budgets([10.0, 0.0]) == [4096, 4096]
-    # A very short video still gets the minimum.
-    assert media_policy.video_token_budgets([0.001, 100.0])[0] == media_policy.MIN_VIDEO_TOKENS
-
-
-@pytest.mark.parametrize(
-    ("total_frames", "fps", "height", "width", "budget"),
-    [
-        (144, 24.0, 240, 320, 8192),  # 6 s: 24 frames at 4 fps
-        (150, 30.0, 360, 640, 8192),  # 5 s: 20 frames
-        (3000, 25.0, 1080, 1920, 8192),  # 2 minutes: bounded by the budget
-        (5, 30.0, 240, 320, 8192),  # shorter than the minimum of 4 frames
-        (225, 25.0, 270, 480, 512),  # a small share of the budget
-    ],
-)
-def test_video_plan(total_frames: int, fps: float, height: int, width: int, budget: int) -> None:
-    plan = media_policy.plan_video(
-        total_frames,
-        fps,
-        height,
-        width,
-        patch_size=16,
-        merge_size=2,
-        temporal_patch_size=2,
-        min_height_width=256,
-        token_budget=budget,
-    )
-    frames = len(plan.frame_positions)
-    assert frames % 2 == 0 and 2 <= frames <= total_frames
-    assert frames <= max(4, math.floor(total_frames / fps * 4.0))  # at most 4 fps
-    assert plan.frame_positions == sorted(plan.frame_positions)
-    assert plan.frame_positions[0] == 0 and plan.frame_positions[-1] == total_frames - 1
-    assert plan.height % 32 == 0 and plan.width % 32 == 0
-    tokens = (frames // 2) * (plan.height // 32) * (plan.width // 32)
-    assert tokens <= max(budget, frames // 2)  # one token per patch at least
-
-
-def test_video_plan_needs_a_whole_temporal_patch() -> None:
-    with pytest.raises(ValueError):
-        media_policy.plan_video(
-            1, 30.0, 240, 320, patch_size=16, merge_size=2, temporal_patch_size=2, min_height_width=256
+        media_policy.preselected_metadata(
+            {"total_num_frames": 2, "frames_indices": [0, 1]}, 2, fps
         )
 
 

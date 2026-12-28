@@ -16,37 +16,36 @@ Prompt layout and positions are those of training: an image is ``<|vision_start|
 clip directly after its video (``cosmos4_audio_in_video.py``). Vision pads get grid positions on the height and width rows; every other token,
 audio included, advances all three rows by one.
 
-Media sizes follow the training budgets (``cosmos4_media_policy.py``) unless the request or the server sets
-its own image size or video sampling through ``mm_processor_kwargs``. The video rule needs the frames
-of the whole clip, i.e. ``--media-io-kwargs '{"video":{"num_frames":-1,"fps":-1}}'``, and the processor
-cache must stay off (``--mm-processor-cache-gb 0``) because an item's size depends on the other items
-of its request. For the same reason an item's cache identity carries its share of the budget
-(``_get_mm_hashes``): the engine's encoder cache is keyed by that identity, and the same image sent
-with a different number of other images has a different size.
+Each image or video uses the checkpoint's per-item processor settings.
+The server or request can override them through mm_processor_kwargs.
+Load the whole clip for checkpoint frame sampling. With sampling disabled,
+a scalar fps sets the timeline for a single complete clip. Multiple videos
+keep their individual rates.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
 import torch
-from vllm.model_executor.models import cosmos4_media_policy as media_policy
-from vllm.model_executor.models.cosmos4_audio_in_video import add_video_audio_blocks
-from vllm.transformers_utils.configs.cosmos4 import Cosmos4Config
-from vllm.model_executor.models.cosmos4 import Cosmos4ForCausalLM
-from vllm.model_executor.models.cosmos4_positions import mrope_positions
-from vllm.model_executor.models.cosmos4_weight_map import CHECKPOINT_PREFIXES
 from torch import nn
-from torchvision.transforms import InterpolationMode
-from torchvision.transforms.functional import resize
 from transformers import BatchFeature, ProcessorMixin, WhisperFeatureExtractor
-from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeAudioEncoderConfig
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoderConfig,
+)
+
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
-from vllm.inputs import MultiModalDataDict, MultiModalHashes
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.models import cosmos4_media_policy as media_policy
+from vllm.model_executor.models.cosmos4 import Cosmos4ForCausalLM
+from vllm.model_executor.models.cosmos4_audio_in_video import add_video_audio_blocks
+from vllm.model_executor.models.cosmos4_positions import mrope_positions
+from vllm.model_executor.models.cosmos4_weight_map import CHECKPOINT_PREFIXES
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen3_omni_moe_thinker import Qwen3OmniMoeAudioEncoder
@@ -60,9 +59,13 @@ from vllm.model_executor.models.qwen3_vl import (
 )
 from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems, VideoProcessorItems
-from vllm.multimodal.processing import PromptReplacement, PromptUpdate
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalFieldConfig,
+    MultiModalKwargsItems,
+)
+from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems
+from vllm.multimodal.processing import PromptReplacement, PromptUpdate, TimingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import (
     HFMultiModalInputs,
@@ -71,16 +74,12 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.transformers_utils.configs.cosmos4 import Cosmos4Config
 
 logger = init_logger(__name__)
 
 AUDIO_PLACEHOLDER = "<audio_start><audio_pad><audio_end>"
 _AUDIO_FIELDS = ("audio_features", "audio_feature_lengths", "audio_token_lengths")
-# Request or server settings that replace the training media budgets.
-_IMAGE_SIZE_KEYS = frozenset({"size", "min_pixels", "max_pixels"})
-_VIDEO_SAMPLING_KEYS = frozenset(
-    {"size", "min_pixels", "max_pixels", "fps", "num_frames", "do_sample_frames", "do_resize"}
-)
 
 
 class Cosmos4ProcessingInfo(Qwen3VLProcessingInfo):
@@ -149,85 +148,49 @@ class Cosmos4MultiModalProcessor(Qwen3VLMultiModalProcessor):
         del hf_processor
         return False
 
-    def _configured(self, hf_kwargs: Mapping[str, object], scope: str, keys: frozenset[str]) -> bool:
-        """Whether the request or the server sets any of ``keys``, flat or inside ``scope``."""
-        server = self.info.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
-        for source in (hf_kwargs, server):
-            scoped = source.get(scope)
-            if keys & source.keys() or (isinstance(scoped, Mapping) and keys & scoped.keys()):
-                return True
-        return False
-
-    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
-        # Under the training budgets the size of an image or a video depends on the other items of its
-        # request (``_get_hf_mm_inputs``), which the stock identity (content + request kwargs) does not
-        # see. The engine's encoder cache would then meet the same identity with a different number of
-        # embeddings and fail the request, or reuse embeddings of another size.
-        hashes = dict(super()._get_mm_hashes(inputs))
-        mm_items, hf_kwargs = inputs.mm_data_items, inputs.hf_processor_mm_kwargs
-        vision_config = self.info.get_hf_config().vision_config
-        images = mm_items.get_count("image", strict=False)
-        if images and "image" in hashes and not self._configured(hf_kwargs, "images_kwargs", _IMAGE_SIZE_KEYS):
-            share = media_policy.image_max_pixels(images, vision_config.patch_size, vision_config.spatial_merge_size)
-            hashes["image"] = [media_policy.budget_scoped_id(item, share) for item in hashes["image"]]
-        videos = mm_items.get("video")
-        if (
-            isinstance(videos, VideoProcessorItems)
-            and "video" in hashes
-            and not self._configured(hf_kwargs, "videos_kwargs", _VIDEO_SAMPLING_KEYS)
-        ):
-            durations = [
-                float(item[1].get("duration") or 0.0) if isinstance(item, tuple) and item[1] else 0.0
-                for item in videos.get_all()
-            ]
-            budgets = media_policy.video_token_budgets(durations)
-            hashes["video"] = [
-                media_policy.budget_scoped_id(item, budget)
-                for item, budget in zip(hashes["video"], budgets, strict=True)
-            ]
-        return hashes
+    def _cached_apply_hf_processor(
+        self, inputs: ProcessorInputs, timing_ctx: TimingContext
+    ) -> MultiModalProcessingResult:
+        # Resolve before hashing. On a partial cache hit, just one clip may
+        # reach the processor. Keep its encoded timeline distinct from a
+        # single-video override for the same UUID.
+        if inputs.mm_data_items.get_count("video", strict=False) > 1:
+            kwargs = inputs.hf_processor_mm_kwargs
+            options = self.info._merge_and_resolve_mm_processor_kwargs(kwargs).get(
+                "videos_kwargs", {}
+            )
+            if options.get("do_sample_frames") is False and isinstance(
+                options.get("fps"), (int, float)
+            ):
+                inputs = replace(
+                    inputs,
+                    hf_processor_mm_kwargs={
+                        **kwargs,
+                        "videos_kwargs": {**options, "fps": None},
+                    },
+                )
+        return super()._cached_apply_hf_processor(inputs, timing_ctx)
 
     def _get_hf_mm_inputs(
-        self, mm_items: MultiModalDataItems, hf_processor_mm_kwargs: Mapping[str, object]
+        self, mm_items: MultiModalDataItems, hf_kwargs: Mapping[str, object]
     ) -> HFMultiModalInputs:
-        hf_data, hf_kwargs, passthrough_data = super()._get_hf_mm_inputs(mm_items, hf_processor_mm_kwargs)
-        hf_kwargs = dict(hf_kwargs)
-        vision_config = self.info.get_hf_config().vision_config
-        patch_size, merge_size = vision_config.patch_size, vision_config.spatial_merge_size
+        inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
+        videos = inputs.hf_data.get("videos")
+        if not isinstance(videos, list) or len(videos) != 1:
+            return inputs
 
-        images = hf_data.get("images")
-        if images and not self._configured(hf_kwargs, "images_kwargs", _IMAGE_SIZE_KEYS):
-            hf_kwargs["images_kwargs"] = {
-                **dict(hf_kwargs.get("images_kwargs") or {}),  # type: ignore[call-overload]
-                "max_pixels": media_policy.image_max_pixels(len(images), patch_size, merge_size),
-                "min_pixels": self.info.get_image_processor().size["shortest_edge"],
-            }
-
-        videos = hf_data.get("videos")
-        if videos and not self._configured(hf_kwargs, "videos_kwargs", _VIDEO_SAMPLING_KEYS):
-            min_side = int(np.sqrt(self.info.get_image_processor().size["shortest_edge"]))
-            budgets = media_policy.video_token_budgets([float(meta.get("duration") or 0.0) for _, meta in videos])
-            hf_data = {
-                **hf_data,
-                "videos": [
-                    _size_video_as_in_training(
-                        frames,
-                        metadata,
-                        token_budget=budget,
-                        patch_size=patch_size,
-                        merge_size=merge_size,
-                        temporal_patch_size=vision_config.temporal_patch_size,
-                        min_height_width=min_side,
-                    )
-                    for (frames, metadata), budget in zip(videos, budgets, strict=True)
-                ],
-            }
-            hf_kwargs["videos_kwargs"] = {
-                **dict(hf_kwargs.get("videos_kwargs") or {}),  # type: ignore[call-overload]
-                "do_sample_frames": False,
-                "do_resize": False,
-            }
-        return HFMultiModalInputs(hf_data, hf_kwargs, passthrough_data)
+        # Qwen3-VL reads timestamps from loader metadata when sampling is disabled.
+        # Resolve scoped and flat overrides consistently.
+        options = self.info._merge_and_resolve_mm_processor_kwargs(
+            inputs.hf_kwargs
+        ).get("videos_kwargs", {})
+        fps = options.get("fps")
+        if options.get("do_sample_frames") is False and isinstance(fps, (int, float)):
+            frames, metadata = videos[0]
+            inputs.hf_data["videos"] = [
+                (frames, media_policy.preselected_metadata(metadata, len(frames), fps))
+            ]
+        return inputs
 
     def _apply_hf_processor_main(self, mm_items: MultiModalDataItems, hf_kwargs: Mapping[str, object]) -> BatchFeature:
         vision_items = MultiModalDataItems({key: value for key, value in mm_items.items() if key != "audio"})
@@ -298,65 +261,6 @@ class Cosmos4MultiModalProcessor(Qwen3VLMultiModalProcessor):
             )
             mm_res = mm_res._replace(prompt_ids=prompt_ids)
         return super()._maybe_apply_prompt_updates(mm_items, mm_res)
-
-
-def _size_video_as_in_training(
-    frames: np.ndarray,
-    metadata: Mapping[str, Any],
-    *,
-    token_budget: int,
-    patch_size: int,
-    merge_size: int,
-    temporal_patch_size: int,
-    min_height_width: int,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Sample and resize the loaded frames of one video with the training decoder's rule.
-
-    Args:
-        frames: Loaded frames, ``[T,H,W,3]`` uint8.
-        metadata: vLLM video metadata: source ``fps``, ``total_num_frames``, ``duration`` and the
-            source ``frames_indices`` of the loaded frames.
-        token_budget: Vision tokens this video may use.
-        patch_size: Vision patch size.
-        merge_size: Spatial merge size.
-        temporal_patch_size: Frames per temporal patch.
-        min_height_width: Side of the smallest image the processor accepts.
-
-    Returns:
-        The kept frames ``[T',H',W',3]`` uint8 and the metadata naming their source indices.
-    """
-    frames = np.asarray(frames)
-    loaded = frames.shape[0]
-    source_indices = list(metadata.get("frames_indices") or range(loaded))
-    if loaded < temporal_patch_size:
-        repeat = [0] * temporal_patch_size
-        frames, source_indices, loaded = frames[repeat], [source_indices[0]] * temporal_patch_size, temporal_patch_size
-    source_fps = float(metadata.get("fps") or 0.0)
-    duration = float(metadata.get("duration") or 0.0)
-    # Frames loaded sparsely have their own rate; with the whole clip loaded this is the source rate.
-    loaded_fps = source_fps if loaded == metadata.get("total_num_frames") or duration <= 0 else loaded / duration
-    if loaded_fps <= 0:
-        raise ValueError("video metadata has no frame rate; pass fps or num_frames in mm_processor_kwargs")
-    plan = media_policy.plan_video(
-        loaded,
-        loaded_fps,
-        int(frames.shape[1]),
-        int(frames.shape[2]),
-        patch_size=patch_size,
-        merge_size=merge_size,
-        temporal_patch_size=temporal_patch_size,
-        min_height_width=min_height_width,
-        token_budget=token_budget,
-    )
-    kept = torch.from_numpy(frames[plan.frame_positions]).permute(0, 3, 1, 2)  # [T',3,H,W] uint8
-    if (plan.height, plan.width) != tuple(kept.shape[2:]):
-        kept = resize(kept, [plan.height, plan.width], interpolation=InterpolationMode.BICUBIC, antialias=True)
-    sized_metadata = {
-        **metadata,
-        "frames_indices": [source_indices[position] for position in plan.frame_positions],
-        "do_sample_frames": False,
-    }
-    return kept.permute(0, 2, 3, 1).contiguous().numpy(), sized_metadata  # [T',H',W',3]
 
 
 class Cosmos4AudioEncoder(Qwen3OmniMoeAudioEncoder):
