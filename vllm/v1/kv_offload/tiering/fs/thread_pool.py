@@ -208,6 +208,9 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                     state.job_id,
                     exc,
                 )
+            finally:
+                # Release captured buffers before reporting completion or waiting.
+                del task
 
             if state.task_done(task_success, start_time, finish_time):
                 finished_job = state.as_finished_job()
