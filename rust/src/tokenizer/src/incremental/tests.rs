@@ -169,7 +169,7 @@ fn flush_without_push_token_does_not_leak_prompt() {
                 }
                 let (last, full) = decoder.flush(None).unwrap();
                 assert_eq!(last, None, "preview={preview}");
-                assert!(full.is_empty(), "preview={preview}");
+                assert!(full.is_fully_empty(), "preview={preview}");
             }
         }
     }

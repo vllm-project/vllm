@@ -479,6 +479,7 @@ def _patch_merge_ab() -> None:
     from vllm.models.deepseek_v41.amd import index_select
     from vllm.models.deepseek_v41.amd import mono_decode as md
     from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
+    from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as px
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -490,6 +491,7 @@ def _patch_merge_ab() -> None:
     )
     capture, run_model = CudaGraphManager.capture, DFlashSpeculator._run_model
     side_streams = index_select._side_streams
+    kernel_topk, kernel_compact_topk = px._topk, px._compact_topk
 
     def merges_unless_off(self, tokens):
         return not off[0] and merges(self, tokens)
@@ -503,15 +505,34 @@ def _patch_merge_ab() -> None:
         _forked.append(streams is not None)
         return streams
 
-    def reproducible_select(layer, positions, normed, qr, qx=None):
-        proj = layer.attn.indexer.weights_proj
-        w = proj.weight
-        proj.forward = lambda x: (
+    def reproducible_topk(logits, lengths, out, k, step_rows=None):
+        # Of the logits equal to the k-th largest, the kernels keep the ones
+        # their threads reach first, so two replays can pick different sets.
+        # Here the lowest index wins.
+        rows, width = logits.shape
+        cols = torch.arange(max(width, k), device=logits.device)
+        ends = lengths.reshape(-1, 1)[:rows].clamp(max=width)
+        scores = logits.masked_fill(cols[:width] >= ends, -torch.inf)
+        order = scores.sort(dim=-1, descending=True, stable=True).indices
+        order = torch.nn.functional.pad(order, (0, max(0, k - width)))[:, :k]
+        out[:rows, :k] = torch.where(cols[:k] < ends, order, -1)
+
+    def reproducible_compact_topk(logits, lengths, out, positions, block, *_):
+        reproducible_topk(logits, lengths, out, out.shape[1])
+        px._remap_compact_topk(out, positions, block)
+
+    def reproducible_select(layer, positions, normed, qr, qx=None, proj=None):
+        # `proj`: K1's index projections (`stages.ixp`), when it ran them
+        wp = layer.attn.indexer.weights_proj
+        w = wp.weight
+        wp.forward = lambda x: (
             (x.float().unsqueeze(1) * w.float()).sum(-1).to(x.dtype),
             None,
         )
-        select(layer, positions, normed, qr, qx)
-        del proj.forward
+        px._topk, px._compact_topk = reproducible_topk, reproducible_compact_topk
+        select(layer, positions, normed, qr, qx, proj)
+        px._topk, px._compact_topk = kernel_topk, kernel_compact_topk
+        del wp.forward
         topk = layer.attn.topk_indices_buffer[: normed.shape[0]]
         big = torch.iinfo(topk.dtype).max
         rows = torch.where(topk < 0, big, topk).sort(dim=-1).values
