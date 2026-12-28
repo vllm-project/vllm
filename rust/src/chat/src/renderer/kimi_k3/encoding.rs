@@ -419,7 +419,7 @@ fn write_assistant_message(
     for block in content {
         match block {
             AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-            AssistantContentBlock::Text { text } => response.push_str(text),
+            AssistantContentBlock::Text { text, .. } => response.push_str(text),
             AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
         }
     }

@@ -182,6 +182,7 @@ def test_nvfp4_moe(vllm_runner, model, backend):
         linear_backend=backend,
         load_format="dummy",
         hf_overrides={"num_hidden_layers": 2},
+        kernel_config={"enable_jit_warmup": True},
     ) as llm:
         _ = llm.generate_greedy(["1 2 3 4 5"], max_tokens=2)
 
