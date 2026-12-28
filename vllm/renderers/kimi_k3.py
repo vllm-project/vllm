@@ -274,6 +274,12 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # XTML closes the last message before optionally opening an assistant turn.
+        return False
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],

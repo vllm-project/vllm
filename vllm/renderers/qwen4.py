@@ -72,6 +72,12 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        # The native encoder emits IM_END even without a generation prompt.
+        return False
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
