@@ -258,11 +258,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --no-build-isolation --require-hashes --no-deps \
         -r /vllm-workspace/requirements/test/kv_connectors_xpu.txt
 
-# Workaround: install the cp314 DeepSymm wheel directly until multi-Python/abi3
+# Workaround: install the DeepSymm wheel for PYTHON_VERSION directly until abi3
 # wheels are available and can be moved to requirements/xpu.txt.
-ARG DEEPSYMM_WHEEL_URL="https://github.com/intel/DeepSymm/releases/download/v1.0.0/deep_symm-1.0.0+098adaf-cp314-cp314-linux_x86_64.whl"
+ARG PYTHON_VERSION=3.14
+ARG DEEPSYMM_VERSION=1.0.0
+ARG DEEPSYMM_COMMIT=098adaf
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --no-deps "${DEEPSYMM_WHEEL_URL}"
+    PYV_NODOT=$(echo "${PYTHON_VERSION}" | tr -d '.') && \
+    uv pip install --no-deps \
+        "https://github.com/intel/DeepSymm/releases/download/v${DEEPSYMM_VERSION}/deep_symm-${DEEPSYMM_VERSION}+${DEEPSYMM_COMMIT}-cp${PYV_NODOT}-cp${PYV_NODOT}-linux_x86_64.whl"
 
 # Keep source-dependent layers near the end so frequent code-only changes
 # don't invalidate heavy dependency and UCX/NIXL layers.
