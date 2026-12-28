@@ -1330,6 +1330,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         elif not prestaged:
             quantized = fmt.hidden_quant is not None
             state = self.eplb_state
+            out_ids = symm_buffer.topk_idx[:num_tokens]
+            ws = None
             if (
                 shared_block_m == 240
                 and block_m_num_tokens == 8192
@@ -1337,27 +1339,28 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 and state.split_route_cfg is not None
                 and symm_buffer.num_max_tokens_per_rank == 9600
             ):
-                # Stage masked logical IDs. Only the receiver counts these routes.
-                kwargs.update(
-                    split_route_cfg=state.split_route_cfg,
-                    max_splits=self.num_experts - self.num_logical_experts,
-                    cumulative_local_expert_recv_stats=state.split_recv_stats,
-                )
-                state = None
+                ws = state.symm_split_dispatch
+                assert ws is not None
+                main = ws.dispatch(topk_ids, is_padding, state.split_route_cfg, out_ids)
+                kwargs["cumulative_local_expert_recv_stats"] = state.split_recv_stats
+                # Keep logical IDs separate from the side stream's physical IDs.
+                out_ids = ws.private_ids[:num_tokens]
             prepare_megamoe_inputs(
                 hidden_states,
                 topk_weights,
                 topk_ids,
                 symm_buffer.x[:num_tokens],
                 symm_buffer.x_sf[:num_tokens] if quantized else None,
-                symm_buffer.topk_idx[:num_tokens],
+                out_ids,
                 symm_buffer.topk_weights[:num_tokens],
                 is_padding=is_padding,
                 shared_x_sf=shared_x_sf,
                 shared_block_m=shared_block_m,
                 hidden_quant=fmt.hidden_quant,
-                eplb_state=state,
+                eplb_state=None if ws is not None else state,
             )
+            if ws is not None:
+                main.wait_event(ws.done)
         if fmt == MEGA_MOE_NVFP4_SM90:
             del kwargs["activation_clamp"]
             kwargs.update(

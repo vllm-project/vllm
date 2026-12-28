@@ -500,6 +500,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       DEFINES VLLM_ENABLE_COOPERATIVE_TOPK=1
     )
 
+    optional_cuda_sources(eplb_symm_split_dispatch
+      ARCHS 10.0a
+      SRCS "csrc/moe/eplb_symm_split_dispatch.cu"
+      DEFINES VLLM_ENABLE_EPLB_SYMM_SPLIT=1
+    )
+
     # Prefer native FP32 warp-max on the SM100 family.
     optional_cuda_sources(muse_spark_routing
       ARCHS ALL

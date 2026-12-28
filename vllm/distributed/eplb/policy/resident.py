@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Warm-start expert placement from resident weights and active hosts."""
 
+import math
 from dataclasses import dataclass
 from functools import cache
 
@@ -10,16 +11,20 @@ import torch
 
 from .abstract import AbstractEplbPolicy, EplbStats
 
+_PRIMARY_M = 16
+_MIN_TILE_GAIN = 1
+_MIN_FULL_STEPS = 32
+_MAX_INT16_TILES = 8191
+
 
 @dataclass(slots=True)
 class ResidentStats(EplbStats):
-    """Logical load history, active slots and per-layer split eligibility."""
-
     active: torch.Tensor
     plan_m: tuple[int, ...]
     protect: tuple[bool, ...]
     lag0: tuple[bool, ...] = ()
     full_routes: int = 0
+    primary_m: int = _PRIMARY_M
 
 
 class ResidentEplbPolicy(AbstractEplbPolicy):
@@ -42,15 +47,9 @@ class ResidentEplbPolicy(AbstractEplbPolicy):
             stats.num_gpus,
             stats.lag0,
             stats.full_routes,
+            stats.primary_m,
         )
         return torch.cat((torch.from_numpy(slots), torch.from_numpy(active)), dim=1)
-
-
-# Primary placement uses the same covariance objective with or without spares.
-_PRIMARY_M = 16
-_MIN_TILE_GAIN = 4
-_MIN_FULL_STEPS = 32
-_MAX_INT16_TILES = 8191
 
 
 def primary_mask(experts: int, size: int, ranks: int) -> np.ndarray:
@@ -206,7 +205,6 @@ def _spares(prev, active, out, live, rank, ranks, chosen, load):
 
 
 def _marginal(x, rank, prev, live, m, ranks):
-    """Choose spare hosts by replaying both Lag-0 sweeps for each trial."""
     steps, ne = x.shape
     capacity = len(prev) // ranks
     K = len(prev) - ne
@@ -375,7 +373,6 @@ def _install(prev, out, live, ids, dst, ranks):
 
 @cache
 def _kernels():
-    # Import Numba only in the resident planner process.
     from numba import njit
 
     compile_kernel = njit(cache=True, nogil=True)
@@ -391,23 +388,32 @@ def solve_resident(
     num_ranks: int,
     lag0: tuple[bool, ...] = (),
     full_routes: int = 0,
+    primary_m: int = _PRIMARY_M,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Plan resident slots from global logical [step, layer, expert] counts."""
     place, spares, marginal, install = _kernels()
     experts, size = history.shape[-1], prev.shape[1]
     prefix = primary_mask(experts, size, num_ranks)
     hosts = np.flatnonzero(prefix) // (size // num_ranks)
+    loads = torch.from_numpy(history)
+    if primary_m == 1:
+        tiles = loads.float()
+    else:
+        tiles = torch.where(loads > 0, 2 + (loads - 1) // primary_m, 0).float()
+    totals = tiles.sum(-1)
+    tiles.mul_(totals.clamp_min(1).rsqrt().unsqueeze(-1))
+    weights = tiles.transpose(0, 1).contiguous()
+    gram = weights.transpose(1, 2).bmm(weights)
+    gram *= (num_ranks**2 / totals.sum(0).clamp_min(1))[:, None, None]
+    grams = ((gram + gram.mT) * 0.5).numpy()
+    steps = (totals > 0).sum(0).clamp_min(1).tolist()
     out, live = prev.copy(), np.broadcast_to(prefix, prev.shape).copy()
     for layer in range(len(prev)):
         x = np.ascontiguousarray(history[:, layer], dtype=np.int32)
         # A flat modulo layout has no previous primary permutation.
         old = prev[layer, prefix] if active[layer, prefix].all() else np.arange(experts)
-        w = ((x + _PRIMARY_M - 1) // _PRIMARY_M).astype(np.float32)
-        w *= _PRIMARY_M
-        w /= np.sqrt(np.maximum(1, w.sum(1, keepdims=True)))
-        price = (w.mean(1) ** 2).sum()
-        w -= w.mean(1, keepdims=True)
-        out[layer, prefix], rank = place(w.T @ w, float(price), old, hosts, num_ranks)
+        price = num_ranks * (1.0 / (experts * math.sqrt(steps[layer])))
+        out[layer, prefix], rank = place(grams[layer], price, old, hosts, num_ranks)
         if size == experts:
             continue
         if (

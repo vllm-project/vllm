@@ -895,15 +895,6 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         # No-op: senders push into this rank's buffer in execute().
         pass
 
-    def execute(self) -> None:
-        with device_stream(self._stream):
-            self._barrier()  # Every peer's buffer rows are free to overwrite.
-            for tensors, dst_rank, row in self._sends:
-                for src, peer in zip(tensors, self._peer_buffers[dst_rank]):
-                    peer[row].copy_(src, non_blocking=True)
-            self._barrier()  # Every push has landed in its receiver's buffer.
-        self._sends.clear()
-
     def execute_packed(
         self,
         sends: Sequence[tuple[int, int, int, int]],
@@ -915,6 +906,15 @@ class SymmMemEplbCommunicator(EplbCommunicator):
                 for weight, dst in zip(expert_weights[layer], self._peer_buffers[peer]):
                     dst[row].copy_(weight[src], non_blocking=True)
             self._barrier()  # Every push has landed in its receiver's buffer.
+
+    def execute(self) -> None:
+        with device_stream(self._stream):
+            self._barrier()  # Every peer's buffer rows are free to overwrite.
+            for tensors, dst_rank, row in self._sends:
+                for src, peer in zip(tensors, self._peer_buffers[dst_rank]):
+                    peer[row].copy_(src, non_blocking=True)
+            self._barrier()  # Every push has landed in its receiver's buffer.
+        self._sends.clear()
 
     def _barrier(self) -> None:
         with gpu_sync_allowed():

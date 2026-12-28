@@ -332,10 +332,9 @@ vllm serve <target-moe-model> \
 
 ### Resident replicas
 
-For DeepSeek-V4.1 prefill with native NVIDIA MegaMoE, use `"policy":"resident"`.
-With eight DP ranks, the 384 logical experts occupy 48 primary slots per rank.
-Set `num_redundant_experts` to `8` for one spare per rank (392 physical slots,
-E392) or `16` for two spares per rank (400 physical slots, E400).
+For DeepSeek-V4.1 prefill on NVIDIA MegaMoE, `resident` reuses spare weights
+and scales to activate a second host for hot experts outside decoder replay
+layers. At DP8, choose 8 or 16 spares for 392 or 400 physical slots (E392 or E400).
 
 ```bash
 VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
@@ -344,26 +343,16 @@ VLLM_MOE_SKIP_PADDING=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --eplb-config '{"policy":"resident","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
 ```
 
-Resident EPLB starts with one active copy per expert. The planner balances primary
-hosts using 16-row tiles on every layer. Outside decoder replay layers, it
-can activate a second host for hot experts, reusing dormant weights and
-scales when available. Each layer publishes its new routes after its weights
-arrive. Resident EPLB disables EP weight filtering because the standard filter
-can skip primary weights. This can increase checkpoint I/O.
+Use single-node async EPLB with 2–8 DP ranks, linear placement and
+`symm_mem` or `torch_gloo` (default). Keep TP, PP and PCP at one. Slots must
+divide evenly across ranks with at most one spare per expert. Disable initial
+placement plans, speculation, elastic EP, fault tolerance, microbatching and
+migration batching. Loading all primaries disables EP filtering and can increase I/O.
 
-Use async EPLB on one node with two to eight DP ranks, linear placement and
-`symm_mem` or `torch_gloo` (the resident default). Leave TP, PP and PCP at one.
-The total slot count must divide evenly across ranks, with at most one extra
-slot per logical expert. Leave initial placement plans, speculative decoding,
-elastic EP, fault tolerance, microbatching and migration batching disabled.
-
-With [DeepGEMM #91](https://github.com/vllm-project/DeepGEMM/pull/91), the fused
-SM100 kernel splits work using the current batch's counts (Lag-0) only if
-it saves at least four tiles on the busiest rank. Otherwise all routes go
-to their primary hosts. This path requires eight 148-SM B200s, either the
-E392 or E400 layout above, padding skipping and
-masked 8192-token launches with 240-row tiles. Other launches and builds
-without the `min_tile_gain` packing option use the active replica map.
+Current-batch dynamic split routing requires E400 on eight 148-SM B200s with
+native peer atomics, the vLLM split operator, padding skipping and masked
+8192-token launches with 240-row tiles. Splitting must save at least one tile
+on the busiest rank. Other configurations use the active replica map.
 
 ### Decode and prefill aware incremental policy
 
