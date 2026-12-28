@@ -758,6 +758,12 @@ def _warmup_kernels(
             return
         blocks.ensure(num_reqs, decode_block_counts)
 
+    # With speculative decoding, the decode warmup step computes fp32 logits
+    # for num_reqs * decode_query_len tokens, which can exceed the memory
+    # profile's max_num_reqs logits budget and OOM on large-vocab models.
+    if decode_query_len > 1:
+        num_reqs = min(num_reqs, max(1, model_runner.max_num_reqs // decode_query_len))
+
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
 
     # SamplingParams exercising all sampling features.

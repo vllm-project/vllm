@@ -66,14 +66,24 @@ def _view_flashinfer_nvfp4_scale_out_as_int32(
 
 def _norm_input_weight_dtype_match(match: pm.Match) -> bool:
     """Prevent fusion when the norm input and weight dtypes differ (e.g. a Gemma
-    fp32 weight.float()+1 gamma), covering rms_norm and fused_add_rms_norm."""
+    fp32 weight.float()+1 gamma), or when the residual dtype differs from the input,
+    covering rms_norm and fused_add_rms_norm."""
     for node in match.nodes:
+        residual = None
         if node.target == _IR_RMS_NORM_OP:
             x, weight = node.args[0], node.args[1]
         elif node.target == _IR_FUSED_ADD_RMS_NORM_OP:
-            x, weight = node.args[0], node.args[2]
+            x, residual, weight = node.args[0], node.args[1], node.args[2]
         else:
             continue
+        # flashinfer_trtllm_fused_allreduce_norm writes residual back at x's dtype,
+        # so an fp32 residual stream over a 16-bit x must stay unfused.
+        if (
+            isinstance(residual, fx.Node)
+            and isinstance(x, fx.Node)
+            and residual.meta["val"].dtype != x.meta["val"].dtype
+        ):
+            return False
         if isinstance(x, fx.Node) and isinstance(weight, fx.Node):
             return x.meta["val"].dtype == weight.meta["val"].dtype
     return True

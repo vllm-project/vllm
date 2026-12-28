@@ -112,16 +112,26 @@ if (
 # TODO: extend rmsnorm quant kernels to support mixed input/weight dtypes,
 # and remove this check.
 def _rms_input_weight_dtype_match(match: pm.Match) -> bool:
-    """Prevent fusion when rms_norm input and weight dtypes differ."""
+    """Prevent fusion when rms_norm input and weight dtypes differ, or when the
+    residual dtype differs from the input."""
     for node in match.nodes:
+        residual = None
         if node.target == _RMS_NORM_OP:
             # rms_norm(x, weight, epsilon, variance_size)
             x, weight = node.args[0], node.args[1]
         elif node.target == _FUSED_ADD_RMS_NORM_OP:
             # fused_add_rms_norm(x, residual, weight, epsilon, variance_size)
-            x, weight = node.args[0], node.args[2]
+            x, residual, weight = node.args[0], node.args[1], node.args[2]
         else:
             continue
+        # Fused kernels write residual back at x's dtype, so an fp32 residual
+        # stream over a 16-bit x must stay unfused.
+        if (
+            isinstance(residual, fx.Node)
+            and isinstance(x, fx.Node)
+            and residual.meta["val"].dtype != x.meta["val"].dtype
+        ):
+            return False
         if isinstance(x, fx.Node) and isinstance(weight, fx.Node):
             return x.meta["val"].dtype == weight.meta["val"].dtype
     return True

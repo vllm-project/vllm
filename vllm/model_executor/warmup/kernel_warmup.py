@@ -18,6 +18,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.router import gate_linear as _gate_linear
 from vllm.model_executor.warmup.attention_warmup import (
     mixed_batch_attention_warmup,
 )
@@ -71,7 +72,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+LL_BF16_DISPATCH_MAX_TOKENS = getattr(_gate_linear, "LL_BF16_DISPATCH_MAX_TOKENS", 32)
+
 _LL_BF16_WARMUP_M_RANGE = range(1, 17)
+# Split-K kernels (K >= 2048) do not specialize per M, so warming up through
+# LL_BF16_DISPATCH_MAX_TOKENS avoids first-request JIT stalls at M=17..32.
+_LL_BF16_SPLITK_WARMUP_M_RANGE = range(17, LL_BF16_DISPATCH_MAX_TOKENS + 1)
 
 
 @contextmanager
@@ -96,6 +102,21 @@ def _outside_kv_cache_transient_window(worker: "Worker") -> Generator[None]:
         gc.collect()
         torch.accelerator.synchronize()
         torch.accelerator.reset_peak_memory_stats(worker.device)
+
+
+def _warmup_dcp_a2a_comm(worker: "Worker") -> None:
+    """Eagerly establish DCP NCCL all-to-all P2P connections at startup."""
+    pc = worker.vllm_config.parallel_config
+    if pc.decode_context_parallel_size <= 1 or pc.dcp_comm_backend != "a2a":
+        return
+    from vllm.distributed.parallel_state import get_dcp_group
+
+    dcp_group = get_dcp_group()
+    buf = torch.zeros(dcp_group.world_size, dtype=torch.bfloat16, device=worker.device)
+    torch.distributed.all_to_all_single(
+        torch.empty_like(buf), buf, group=dcp_group.device_group
+    )
+    torch.accelerator.synchronize()
 
 
 def _warmup_flashinfer_attention(worker: "Worker") -> None:
@@ -174,6 +195,14 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     ll_bf16_gemm_kernel.warmup(
         shapes=shapes,
         m_values=_LL_BF16_WARMUP_M_RANGE,
+    )
+    ll_bf16_gemm_kernel.warmup(
+        shapes=[
+            (K, N)
+            for K, N in shapes
+            if ll_bf16_gemm_kernel.dispatch(M=17, K=K, N=N).backend == "splitk"
+        ],
+        m_values=_LL_BF16_SPLITK_WARMUP_M_RANGE,
     )
 
 
@@ -391,6 +420,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             from vllm.models.deepseek_v41.amd import akr_warmup
 
             akr_warmup.prefill_warmup(worker)
+
+    if enable_jit_warmup:
+        _warmup_dcp_a2a_comm(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
