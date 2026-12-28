@@ -120,6 +120,7 @@ steps:
   - vllm/benchmarks/forward/
   - vllm/config/quantization.py
   - vllm/models/muse_spark/
+  - vllm/models/nemotron_shortcut/nvidia/moe/
   - vllm/model_executor/models/deepseek_v2.py
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/llama4.py
