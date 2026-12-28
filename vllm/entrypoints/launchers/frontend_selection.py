@@ -184,6 +184,14 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
         return "api-server-count"
     if hooks := _overridden_platform_hooks():
         return f"platform-hook: {', '.join(hooks)}"
+    # Rust loads a runtime adapter from a local path only under the configured
+    # prefixes; Python takes any path.
+    if (
+        getattr(args, "enable_lora", False)
+        and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+        and not envs.VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES
+    ):
+        return "runtime-lora-paths"
     plugins = _third_party_plugins(DEFAULT_PLUGINS_GROUP)
     if plugins := [p for p in plugins if not _frontend_neutral(p)]:
         return f"general-plugin: {', '.join(p.name for p in plugins)}"

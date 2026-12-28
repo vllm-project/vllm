@@ -116,6 +116,8 @@ is set to `True`.
 export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
 ```
 
+The Rust frontend loads adapters from a local path only under the directories listed in `VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES` (separated by `:`). If it is not set, `vllm serve` uses the Python frontend, which accepts any path.
+
 ### Using API Endpoints
 
 Loading a LoRA Adapter:
