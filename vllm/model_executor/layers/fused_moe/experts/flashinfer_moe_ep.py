@@ -27,8 +27,10 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     FlashInferMoeEpWeightFormat,
     FlashInferMoeEpWeights,
     apply_topk_in_fc1,
+    extract_fused_shared_expert_weights,
     flashinfer_moe_ep_unsupported_reasons,
     is_sm107_device,
+    release_fused_shared_expert_weights,
     sm90_weight_format,
     supports_current_device,
     validate_flashinfer_moe_ep_layer,
@@ -54,7 +56,9 @@ _supported_weight_quant_schemes: frozenset[QuantKey] = frozenset(
     (kNvfp4Static, kMxfp4Static, kFp8Static128BlockSym)
 )
 
-_supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU,))
+_supported_activations: frozenset[MoEActivation] = frozenset(
+    (MoEActivation.SILU, MoEActivation.SITU)
+)
 
 
 class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
@@ -73,14 +77,16 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             mxfp4_moe_ep_weights,
         )
 
-        # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
-        # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
+        # DeepGEMM, Hopper/SM107 CuTeDSL, and NVLinkOneSided (SM100/SM103/SM107)
+        # consume MXFP4 as stored; legacy SM100/SM103 CuTeDSL without
+        # NVLinkOneSided gets bf16 and requantizes.
         weights = mxfp4_moe_ep_weights(
             layer.moe_config.moe_backend,
             w13_weight,
             w2_weight,
             w13_weight_scale,
             w2_weight_scale,
+            top_k=layer.moe_config.experts_per_token,
         )
         return (
             weights.w13,
@@ -168,6 +174,10 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     def expects_unquantized_inputs(self) -> bool:
         return True
 
+    @property
+    def has_fused_shared_experts(self) -> bool:
+        return self._adapter is not None and self._adapter.has_fused_shared_experts
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -208,6 +218,13 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             else cast(FlashInferMoeEpWeightFormat, self.quant_config.weight_quant_dtype)
         )
         epilogue = epilogue_from_quant_config(self.quant_config)
+        if self._adapter is not None and (
+            is_sm107_device() or self._adapter._nvlink_one_sided
+        ):
+            raise NotImplementedError(
+                "reloading weights is not supported with "
+                f"{self.moe_config.moe_backend} on this kernel"
+            )
         if is_sm107_device():
             # Every rank refuses a reload here, before any collective.
             if getattr(layer, "_experts_sm107_loaded", False):
@@ -230,6 +247,14 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             else "weight_scale"
         )
         names = ("w13_weight", f"w13_{scale}", "w2_weight", f"w2_{scale}")
+        fused_shared = getattr(layer, "_fused_shared_experts", None)
+        shared_weights = (
+            extract_fused_shared_expert_weights(
+                fused_shared, device=layer.w13_weight.device
+            )
+            if fused_shared is not None
+            else None
+        )
         adapter = FlashInferMoeEp(
             self.moe_config,
             FlashInferMoeEpWeights(
@@ -244,7 +269,10 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
             ),
             weight_format=weight_format,
+            shared_weights=shared_weights,
         )
+        if fused_shared is not None:
+            release_fused_shared_expert_weights(fused_shared)
         adapter.warmup()
         for name, tensor in zip(names, adapter.kernel_weights()):
             getattr(layer, name).data = tensor
@@ -270,7 +298,9 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         if self._adapter is None:
             raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
-        output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
+        result = self._adapter(hidden_states, topk_ids, topk_weights, output=output)
+        if result is not output:
+            output.copy_(result)
 
 
 def epilogue_from_quant_config(
