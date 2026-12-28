@@ -737,12 +737,19 @@ def to_event_extra_keys(
     """
     if not extra_keys:
         return None
-    event_keys = [
-        None
-        if keys is None
-        else tuple(key[1:] if key[0] == "mm" else key[1] for key in keys)
-        for keys in extra_keys
-    ]
+    event_keys: list[tuple[Any, ...] | None] = []
+    # Consecutive blocks often carry the same LoRA metadata.
+    previous = None
+    untagged = None
+    for keys in extra_keys:
+        if keys != previous:
+            untagged = (
+                None
+                if keys is None
+                else tuple(key[1:] if key[0] == "mm" else key[1] for key in keys)
+            )
+            previous = keys
+        event_keys.append(untagged)
     return event_keys or None
 
 

@@ -4685,6 +4685,10 @@ def test_kv_cache_events_with_lora(blocks_to_cache: int):
     block_stored_event = events[-1]
     assert isinstance(block_stored_event, BlockStored)
     assert block_stored_event.lora_id == 42  # Should match lora_request.adapter_id
+    # Adjacent blocks share one immutable LoRA tuple per event.
+    extra_keys = block_stored_event.extra_keys
+    assert extra_keys == [("test_lora",)] * blocks_to_cache
+    assert all(keys is extra_keys[0] for keys in extra_keys)
     assert len(block_stored_event.block_hashes) == blocks_to_cache
     assert block_stored_event.block_size == block_size
 
