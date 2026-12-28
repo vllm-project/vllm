@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.fused_moe import (
@@ -19,7 +20,7 @@ class ZeroExpertRouter(BaseRouter):
 
     Routes over all experts (real + zero) using full e_score_correction_bias.
     Computes zero expert identity contributions as a side effect during routing.
-    Remaps zero expert IDs to real expert ID 0 (with weight 0) so downstream
+    Remaps zero expert IDs to a real expert ID (with weight 0) so downstream
     MoE computation can ignore them.
     """
 
@@ -88,10 +89,17 @@ class ZeroExpertRouter(BaseRouter):
             hidden_states=hidden_states,
         )
 
-        # Mask zero expert entries: remap zero expert IDs to 0 with weight 0
+        # Mask zero expert entries: remap them to a real expert ID with weight 0
         # so downstream MoE computation ignores them.
         zero_mask = topk_ids >= self.num_logical_experts
-        topk_ids[zero_mask] = 0
+        if rocm_aiter_ops.is_fused_moe_enabled():
+            # AITER keeps one slot per (token, expert): do not reuse a selected one.
+            candidates = torch.arange(self.top_k, device=topk_ids.device)
+            unused = (topk_ids.unsqueeze(-1) != candidates).all(dim=1)
+            filler = unused.int().argmax(dim=1, keepdim=True).to(topk_ids.dtype)
+            topk_ids = torch.where(zero_mask, filler, topk_ids)
+        else:
+            topk_ids[zero_mask] = 0
         topk_weights[zero_mask] = 0.0
 
         return topk_weights, topk_ids
